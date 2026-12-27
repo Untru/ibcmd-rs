@@ -1,0 +1,258 @@
+"""Offline checks for the shared #1487 driver. No database, files or subprocesses."""
+from contextlib import nullcontext
+from pathlib import Path
+import io
+import tarfile
+import unittest
+from unittest.mock import Mock, call, mock_open, patch
+
+import db_acceptance as driver
+import property_pilot as pilot
+
+
+class AcceptanceTests(unittest.TestCase):
+    def test_pilot_inputs_stay_distinct(self):
+        cases = list(driver.cases())
+        self.assertEqual(len(cases), len(set(cases)))
+        self.assertEqual([case for case in cases if case.operation == "new_file"],
+                         [c for c in pilot.cases() if c.operation == "new_file" and c.new is not None])
+        self.assertEqual(sum(c.operation == "new_file" for c in cases), 11)
+        self.assertIn(pilot.COMMENT, cases)
+        self.assertEqual([c for c in cases if c.operation == "full_file" and
+                          c.field == pilot.CLIENT and c.new is None],
+                         [c for c in pilot.cases() if c.operation == "full_file"
+                          and c.field == pilot.CLIENT and c.new is None])
+        for operation in ("full_file", "partial_file"):
+            self.assertIn(pilot.Case(operation, "CodeLength", "9", "0"), cases)
+            for value in (None, "", "false"):
+                self.assertIn(pilot.Case(operation, "CheckUnique", "true", value), cases)
+        for server in ("true", "false"):
+            self.assertIn(pilot.Case("full_file", pilot.CLIENT, "false", "true", server), cases)
+
+    def test_compare_reports_every_category_and_separate_dump_info(self):
+        initial = {"Configuration.xml": "1", "a": "2", driver.DUMP_INFO: "old"}
+        updated = {"Configuration.xml": "3", "b": "4", driver.DUMP_INFO: "new"}
+        delta = driver.compare(initial, updated)
+        for field in ("changed", "extra", "missing"):
+            self.assertEqual(delta[field], 1)
+        self.assertEqual(delta["first"], "Configuration.xml")
+        self.assertEqual(delta["config_dump_info"], ["old", "new"])
+        self.assertIsNone(driver.compare(initial, {**initial, driver.DUMP_INFO: "new"})["first"])
+        with self.assertRaisesRegex(ValueError, "reference root"):
+            driver.compare({}, {})
+
+    def setUp(self):
+        self.db = Mock()
+        self.db.stage.return_value = None
+        self.work = Path("virtual")
+        self.src = self.work / "source"
+        self.edited = self.work / "edited"
+        self.row = {"states": {}, "exports": {}}
+        self.old = dict(marker="marker", active="first", staged="empty", database="before")
+        self.pending = dict(self.old, staged="patch")
+        self.applied = dict(self.old, active="second", database="after")
+        self.valid = pilot.Case("full_file", "CodeLength", "9", "11")
+        self.invalid = pilot.Case("partial_file", pilot.CLIENT, "false", None)
+
+    def run_case(self, case, states, wrong=None, final=None):
+        reads = [state for state in states for _ in range(2)]
+        if final is not None:
+            reads[-1] = final
+        self.db.snapshot.side_effect = reads
+
+        def files(path):
+            prior = case.operation != "new_file" and path.name in ("source", "initial", "after_refusal")
+            return {"Configuration.xml": "root", case.path: "damaged" if path.name == wrong
+                    else "before" if prior else "after"}
+
+        with patch.object(driver, "inventory", side_effect=files):
+            driver.transition(self.db, self.work, self.row, case, self.src, self.edited)
+
+    def test_stage_apply_repeat_use_independent_reads(self):
+        self.db.stage.side_effect = [None, "no_changes"]
+        self.run_case(self.valid, [self.old, self.pending, self.applied, self.applied])
+        self.assertEqual(self.db.export.call_args_list, [
+            call(self.work / label, staged=label == "staged")
+            for label in ("initial", "staged", "active", "repeat")
+        ])
+        self.db.apply.assert_called_once_with()
+        self.assertEqual(self.db.stage.call_args_list, [call(self.edited, partial=None)] * 2)
+
+    def test_stale_stage_and_damaged_repeat_are_visible(self):
+        with self.assertRaisesRegex(ValueError, "missing staged"):
+            self.run_case(self.valid, [self.old, self.old])
+        self.db.apply.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "repeat differs"):
+            self.run_case(self.valid, [self.old, self.pending, self.applied, self.applied], "repeat")
+        self.assertEqual(self.row["exports"]["repeat"]["first"], self.valid.path)
+
+    def test_publication_before_apply_and_marker_loss_fail(self):
+        with self.assertRaisesRegex(ValueError, "early"):
+            self.run_case(self.valid, [self.old, self.applied])
+        with self.assertRaisesRegex(ValueError, "marker changed"):
+            self.run_case(self.valid, [self.old, self.pending, dict(self.applied, marker="other")])
+
+    def test_final_read_cannot_mutate_the_database(self):
+        for case, states in [
+            (pilot.Case("new_file", "CodeLength", None, "3"), [self.old]),
+            (self.invalid, [self.old, self.old]),
+            (self.valid, [self.old, self.pending, self.applied, self.applied]),
+        ]:
+            self.db.stage.return_value = "invalid_input" if case == self.invalid else None
+            final = dict(states[-1], database="changed by export")
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, "export changed"):
+                self.run_case(case, states, final=final)
+
+    def test_unsupported_stage_still_checks_active_and_pending_rows(self):
+        self.db.stage.side_effect = NotImplementedError("selected Catalog")
+        with self.assertRaisesRegex(NotImplementedError, "selected Catalog"):
+            self.run_case(self.valid, [self.old, self.old])
+        self.assertIn("failed_stage", self.row["states"])
+        with self.assertRaisesRegex(ValueError, "failed stage changed"):
+            self.run_case(self.valid, [self.old, self.pending])
+        self.db.apply.assert_not_called()
+
+    def test_refusal_requires_diagnostic_and_complete_snapshot(self):
+        self.db.stage.return_value = "invalid_input"
+        self.run_case(self.invalid, [self.old, self.old])
+        self.db.stage.assert_called_once_with(self.edited, partial=pilot.MODULE,
+                                              expected_field=pilot.CLIENT)
+        self.db.apply.assert_not_called()
+        for key in ("staged", "database", "backup"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "stored data"):
+                self.run_case(self.invalid, [self.old, dict(self.old, **{key: "changed"})])
+        for code in (None, "no_changes", "unavailable"):
+            self.db.stage.return_value = code
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "diagnosed"):
+                self.run_case(self.invalid, [self.old, self.old])
+
+    def test_unavailable_adapter_cannot_pass_and_cleanup_failure_wins(self):
+        args = Mock()
+        unavailable = Mock(side_effect=NotImplementedError("no database"))
+        for cleanup, expected in (("removed", "unchecked"), ("blocked", "failed")):
+            def workspace(parent, token, ledger, peak):
+                ledger.update(status=cleanup)
+                return nullcontext(self.work)
+            with patch.object(driver, "workspace", workspace):
+                row = driver.measure("File", pilot.BUILDS[0], self.valid, args, unavailable)
+            self.assertEqual(row["result"], expected)
+            self.assertEqual(row["reason"], "no database")
+
+    def test_pending_sql_keeps_files_out_of_generic_cleanup(self):
+        ledger = {}
+        with patch.object(driver, "free_space", return_value=({"v": 2**34}, {"v": 0})), \
+                patch.object(Path, "mkdir"), patch.object(Path, "lstat"), \
+                patch.object(driver, "remove_work") as remove:
+            with driver.workspace(self.work, "token", ledger, 1):
+                ledger["sql_pending"] = True
+            remove.assert_not_called()
+        self.assertEqual(ledger["status"], "blocked")
+        self.assertIn("after", ledger)
+
+    def test_database_cleanup_survives_context_exit_and_blocks_a_false_pass(self):
+        def workspace(parent, token, ledger, peak):
+            ledger.update(status="removed")
+            return nullcontext(self.work)
+
+        self.db.removed = False
+        self.db.size_bytes = 512
+        with patch.object(driver, "workspace", workspace), \
+                patch.object(driver, "extension", side_effect=NotImplementedError("unavailable")):
+            row = driver.measure("MSSQL", pilot.BUILDS[0], None, Mock(corpus_repo=None),
+                                 Mock(return_value=nullcontext(self.db)))
+        self.assertFalse(row["sql_removed"])
+        self.assertTrue(row["cleanup"]["sql_pending"])
+        self.assertEqual(row["sql_bytes"], 512)
+        self.assertEqual(row["result"], "failed")
+        self.assertEqual(row["reason"], "unavailable")
+
+    def test_absent_pilot_does_not_claim_historical_totals(self):
+        self.assertFalse(driver.p0_report(None, "binary", "fixtures")["passed"])
+        with patch.object(Path, "read_bytes", return_value=b'{"binary_sha256":"other"}'):
+            with self.assertRaisesRegex(ValueError, "different pilot"):
+                driver.p0_report(Path("report"), "binary", "fixtures")
+
+    def test_exact_pilot_row_needs_matching_values_and_reverse_tree(self):
+        item = dict(uuid="17af7d5b-d70f-5d41-b57b-9e0f4b0b05c4", present=True, value="false")
+        row = dict(operation="saved_cf", field="CheckUnique", old="true", new="false",
+                   short=False, server="true", server_input="true", requested_file=pilot.CATALOG,
+                   input=item, observed=item.copy(), input_sha256="a"*64, output_sha256="a"*64,
+                   prior_sha256="b"*64, reverse=dict(result="exact", output_sha256="b"*64),
+                   result="exact")
+        driver.check_pilot_edit(row)
+        for delta in (dict(observed=dict(item, value="true")), dict(output_sha256="b"*64),
+                      dict(requested_file=pilot.MODULE), dict(server_input="false"),
+                      dict(reverse=dict(result="exact", output_sha256="a"*64))):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                driver.check_pilot_edit({**row, **delta})
+
+    def test_archive_uses_project_gitlink_and_refuses_a_staged_change(self):
+        commit = "a" * 40
+        tree = f"160000 commit {commit}\t{driver.SUBMODULE}"
+        index = f"160000 {commit} 0\t{driver.SUBMODULE}"
+        with patch.object(driver, "git", side_effect=[tree, index, commit]) as git:
+            self.assertEqual(driver.fixture_revision(Path("corpus")), commit)
+            self.assertEqual(git.call_args.args[-1], commit + "^{commit}")
+        for repo in (None, Path("corpus")):
+            with self.subTest(repo=repo), patch.object(driver, "check_identity") as check, \
+                    patch.object(driver, "git", side_effect=[tree, index.replace(commit, "b" * 40)]):
+                with self.assertRaisesRegex(ValueError, "staged fixture"):
+                    driver.fixture_revision(repo)
+                check.assert_not_called()
+
+    def test_archive_copies_only_case_files_and_rejects_escapes(self):
+        build = pilot.BUILDS[0]
+        root = Path.cwd() / "virtual"
+        prefix = f"coverage/{build}/combined/native/"
+        for name in (pilot.ZERO, "Languages/../unrelated.xml"):
+            data = io.BytesIO()
+            with tarfile.open(mode="w", fileobj=data) as archive:
+                member = tarfile.TarInfo(prefix + name)
+                member.size = 3
+                archive.addfile(member, io.BytesIO(b"abc"))
+            with patch.object(driver.subprocess, "check_output", return_value=data.getvalue()) as git, \
+                    patch.object(Path, "mkdir"), patch.object(Path, "open", mock_open()) as output:
+                case = pilot.Case("full_file", "CodeLength", "9", "0")
+                if name == pilot.ZERO:
+                    driver.case_archive("repo", "a" * 40, build, root, case)
+                    output().write.assert_called_once_with(b"abc")
+                    self.assertEqual(git.call_args.args[0][-4:], [
+                        prefix + path for path in ("Configuration.xml", "Languages", pilot.ZERO, pilot.MODULE)
+                    ])
+                else:
+                    with self.assertRaisesRegex(ValueError, "unsafe corpus path"):
+                        driver.case_archive("repo", "a" * 40, build, root, case)
+                    output.assert_not_called()
+
+    def test_launcher_may_name_work_but_must_not_hold_it(self):
+        proc = Mock(pid=driver.os.getppid(), info={"username": "owner"})
+        proc.cwd.return_value = str(Path.cwd())
+        proc.cmdline.return_value = [str(self.work)]
+        proc.open_files.return_value = []
+        processes = Mock(NoSuchProcess=ProcessLookupError)
+        processes.Process.return_value.username.return_value = "owner"
+        processes.process_iter.return_value = [proc]
+        driver.check_idle(self.work, processes)
+        proc.cwd.return_value = str(self.work)
+        with self.assertRaisesRegex(ValueError, "active work directory"):
+            driver.check_idle(self.work, processes)
+        proc.pid = -100
+        with self.assertRaisesRegex(ValueError, "process in work"):
+            driver.check_idle(self.work, processes)
+
+    @unittest.skipUnless(driver.os.name == "nt", "Windows SID")
+    def test_windows_owner_sid_blocks_mismatched_directory_before_removal(self):
+        self.assertTrue(driver.windows_owner_sid())
+        self.assertTrue(driver.windows_owner_sid(Path(driver.__file__)))
+        work = Mock()
+        work.resolve.return_value = work
+        with patch.object(driver.os.path, "samestat", return_value=True), \
+                patch.object(driver, "windows_owner_sid", side_effect=[b"me", b"other"]):
+            with self.assertRaisesRegex(ValueError, "unexpected file owner"):
+                driver.remove_work(work, Mock(), {}, Mock())
+        work.iterdir.assert_not_called()
+        work.rmdir.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

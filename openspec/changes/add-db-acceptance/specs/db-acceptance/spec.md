@@ -1,0 +1,42 @@
+## ADDED Requirements
+
+### Requirement: Compare property changes on disposable databases
+
+The driver SHALL distinguish each supported build and database engine,
+check the staged and active data separately and record unavailable evidence.
+
+#### Scenario: Change and repeat
+
+- **GIVEN** a small public configuration and a marker row in its existing catalog
+- **WHEN** a full or supported partial import is applied and repeated
+- **THEN** the staged and active exports match the requested state
+- **AND** the UUID and marker survive both operations
+
+#### Scenario: Refused change
+
+- **GIVEN** an applied configuration and its stored database snapshot
+- **WHEN** an invalid input is refused with a diagnostic for the requested field
+- **THEN** the operation writes nothing to the database
+- **AND** the driver compares the complete snapshot and active export again
+
+#### Scenario: Missing access or evidence
+
+- **GIVEN** an unavailable adapter or unsupported operation
+- **WHEN** the matrix is collected
+- **THEN** that check stays unverified and cannot count as a pass
+- **AND** cleanup of each created resource is checked independently
+
+#### Scenario: Filtered measurement
+
+- **GIVEN** a report with only some cases or profiles
+- **WHEN** the report is rendered for review
+- **THEN** all nine groups show the recorded outcomes and the unrun cases
+- **AND** the driver verdict and P0 counts remain separate
+- **AND** replay filters identify the measured case without publishing local paths
+
+#### Scenario: Cleanup failure
+
+- **GIVEN** a case with a completed comparison
+- **WHEN** workspace removal is unverified or SQL database removal fails
+- **THEN** the driver records the failed row and stops the matrix
+- **AND** a successful comparison cannot override the cleanup failure
