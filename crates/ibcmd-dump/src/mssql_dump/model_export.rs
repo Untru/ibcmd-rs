@@ -543,6 +543,7 @@ impl PreparedDescriptor {
     fn checked(kind: &str) -> bool {
         kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND
             || ServiceDescriptor::supports(kind)
+            || DeferredDescriptor::requires_reference_validation(kind)
             || is_style_value(kind)
     }
 
@@ -566,6 +567,11 @@ impl PreparedDescriptor {
         if is_style_value(kind) {
             let (names, style) = StyleDescriptor::prepare(kind, tree, version)?;
             return Ok(Some((names, Self::Style(position, Box::new(style)))));
+        }
+        if DeferredDescriptor::requires_reference_validation(kind) {
+            let (names, object) = DeferredDescriptor::prepare(kind, tree, version)
+                .ok_or_else(|| anyhow!("invalid stored descriptor {kind}"))?;
+            return Ok(Some((names, Self::Deferred(Box::new(object)))));
         }
         Ok(Self::prepare_other(kind, tree, version))
     }
@@ -607,6 +613,9 @@ impl PreparedDescriptor {
         }
         let xml = match self {
             Self::Indexed(object) => object.into_xml(context),
+            Self::Deferred(object) if object.validate_before_publication() => {
+                object.render(&context.names)
+            }
             Self::CommonCommand(_, command) => command.into_xml(context),
             Self::Service(_, service) => service.into_xml(context),
             Self::Style(_, style) => style.into_xml(context),
@@ -2503,6 +2512,103 @@ mod tests {
             assert_eq!(fresh.xml, changed.as_bytes());
             assert_eq!(decodes(), 2);
         }
+    }
+
+    #[test]
+    fn constant_choice_parameter_publication_rejects_foreign_enum_uuid() -> Result<()> {
+        use crate::test_scratch::TestScratch;
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        let version = InfobaseConfigSourceVersion::V2_21;
+        let mut context = DescriptorContext::standalone(version.as_str());
+        context.index = ConfigIndex::build(&root)?;
+        let index = &context.index;
+        let violet = "Enum.CovPaletteEnum.EnumValue.Violet";
+        let value = index.uuid_of(violet).unwrap();
+        let other = index
+            .generated_types
+            .keys()
+            .filter(|name| name.starts_with("EnumRef.") && *name != "EnumRef.CovPaletteEnum")
+            .min()
+            .expect("second enum in combined");
+        let second = other.strip_prefix("EnumRef.").unwrap();
+        let constant = "Constants/CovExtendedEdit_true.xml";
+        let template = std::fs::read_to_string(root.join(constant))?;
+        let correct = index.generated_type_id("EnumRef.CovPaletteEnum").unwrap();
+        let foreign = index.generated_type_id(other).unwrap();
+        let pair = format!("{correct}.{value}");
+        let xml = template.replace("<ChoiceParameters/>", &format!(
+            r#"<ChoiceParameters><app:item name="Filter.Status"><app:value xsi:type="xr:DesignTimeRef">{pair}</app:value></app:item></ChoiceParameters>"#
+        ));
+        assert!(xml.contains(&pair));
+        let bad_xml = xml.replace(&pair, &format!("{foreign}.{value}"));
+        let error = compile_descriptor(
+            "Constant",
+            &root.join(constant),
+            bad_xml.as_bytes(),
+            &context,
+        )
+        .unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("does not belong to") && detail.contains(value),
+            "{detail}"
+        );
+        for (valid, missing_type) in [(true, false), (false, false), (false, true)] {
+            let mut rows = Vec::new();
+            for (kind, name, source) in [
+                ("Constant", "CovExtendedEdit_true", xml.clone()),
+                (
+                    "Enum",
+                    "CovPaletteEnum",
+                    std::fs::read_to_string(root.join("Enums/CovPaletteEnum.xml"))?,
+                ),
+                (
+                    "Enum",
+                    second,
+                    std::fs::read_to_string(root.join(format!("Enums/{second}.xml")))?,
+                ),
+            ] {
+                if missing_type && kind == "Enum" && name == second {
+                    continue;
+                }
+                let path = root.join(format!("{kind}s/{name}.xml"));
+                let mut bytes = compile_descriptor(kind, &path, source.as_bytes(), &context)?;
+                if kind == "Constant" && !valid {
+                    let stored = String::from_utf8(bytes)?;
+                    assert_eq!(stored.matches(correct).count(), 1);
+                    bytes = stored.replace(correct, foreign).into_bytes();
+                }
+                let id = index.uuid_of(&format!("{kind}.{name}")).unwrap();
+                rows.push(descriptor_row(id.into(), &parse_row(&bytes)?));
+            }
+            let out = TestScratch::new("ir-1481-publication");
+            let result = dump_table_rows_with_options(
+                &out, "Config", rows, false, false, false, true, version,
+            );
+            let path = out.join(constant);
+            if valid {
+                let report = result?;
+                assert_eq!(report.metadata_xml_rows, 3);
+                assert!(std::fs::read_to_string(path)?.contains(violet));
+            } else {
+                let error = result.err().expect("mismatched enum reference");
+                let detail = format!("{error:#}");
+                let expected = if missing_type {
+                    "unknown design-time type"
+                } else {
+                    "does not belong to"
+                };
+                assert!(detail.contains(expected), "{detail}");
+                assert!(detail.contains(foreign), "{detail}");
+                assert!(detail.contains(value), "{detail}");
+                assert!(!path.exists());
+                assert!(!out.join("Enums").exists());
+            }
+        }
+        Ok(())
     }
 
     #[test]
