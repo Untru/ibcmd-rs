@@ -917,6 +917,7 @@ impl DeferredDescriptor {
                     | IrCodec::CommonAttribute
                     | IrCodec::FunctionalOption
                     | IrCodec::FunctionalOptionsParameter
+                    | IrCodec::Constant
             )
         )
     }
@@ -1260,6 +1261,51 @@ mod tests {
         names.insert_name(target, "Catalog.Items");
         let xml = stored.render(&names)?;
         assert!(xml.contains("Catalog.Items") && !xml.contains(target));
+        Ok(())
+    }
+
+    #[test]
+    fn typed_value_reference_checks_predefined_and_base_owners() -> Result<()> {
+        use crate::metadata_model::ExportResolver;
+        use ibcmd_ir::typed_value::decode_design_time_ref;
+
+        let ty = "11111111-0000-4000-8000-000000000001";
+        let value = "22222222-0000-4000-8000-000000000002";
+        let mut names = export::NameIndex::default();
+        names.insert_type(ty, "CatalogRef.A");
+        names.insert_predefined("Catalog.B", value, "Other");
+        assert!(decode_design_time_ref(ty, value, &ExportResolver(&names)).is_err());
+        names.insert_predefined("Catalog.A", value, "Local");
+        assert_eq!(
+            decode_design_time_ref(ty, value, &ExportResolver(&names))?,
+            "Catalog.A.Local"
+        );
+
+        // An extension may lack an inherited value, but a known local
+        // value from a different enum is not an unresolved reference.
+        let mut extension = export::NameIndex::default();
+        extension.set_raw_unresolved_refs(true);
+        extension.insert_type(ty, "EnumRef.State");
+        assert_eq!(
+            decode_design_time_ref(ty, value, &ExportResolver(&extension))?,
+            format!("{ty}.{value}")
+        );
+        extension.insert_name(value, "Enum.Other.EnumValue.Open");
+        let error = decode_design_time_ref(ty, value, &ExportResolver(&extension)).unwrap_err();
+        assert!(error.to_string().contains("does not belong to Enum.State"));
+
+        let mut base = export::NameIndex::default();
+        base.set_raw_unresolved_refs(true);
+        base.insert_base_design_time_owner(ty, "Enum.State");
+        base.insert_base_enum_owner(ty, "Enum.State");
+        base.insert_base_known_id(value);
+        base.insert_base_enum_value(value, "Enum.State", "Enum.State.EnumValue.Open");
+        assert_eq!(
+            decode_design_time_ref(ty, value, &ExportResolver(&base))?,
+            "Enum.State.EnumValue.Open"
+        );
+        base.insert_base_enum_value(value, "Enum.Other", "Enum.Other.EnumValue.Open");
+        assert!(decode_design_time_ref(ty, value, &ExportResolver(&base)).is_err());
         Ok(())
     }
 

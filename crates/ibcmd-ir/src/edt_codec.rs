@@ -708,6 +708,11 @@ fn write_edt_typed_value(
             out.push_str(&format!("{nested}<value>{}</value>{eol}", escape_xml(d)));
             out.push_str(&format!("{indent}</{tag}>{eol}"));
         }
+        TypedValueIr::StoredDesignTimeRef { type_id, value_id } => {
+            let name = crate::typed_value::decode_design_time_ref(type_id, value_id, resolver)?;
+            let projected = TypedValueIr::DesignTimeRef(name);
+            write_edt_typed_value(out, indent, tag, &projected, eol, resolver)?;
+        }
         TypedValueIr::DesignTimeRef(r) => {
             out.push_str(&format!(
                 "{indent}<{tag} xsi:type=\"core:ReferenceValue\">{eol}"
@@ -716,6 +721,11 @@ fn write_edt_typed_value(
                 out.push_str(&format!("{nested}<value>{}</value>{eol}", escape_xml(r)));
             }
             out.push_str(&format!("{indent}</{tag}>{eol}"));
+        }
+        TypedValueIr::StoredMdObjectRef(uuid) => {
+            let name = crate::typed_value::resolve_name_or_raw(uuid, resolver)?;
+            let projected = TypedValueIr::MdObjectRef(name);
+            write_edt_typed_value(out, indent, tag, &projected, eol, resolver)?;
         }
         TypedValueIr::MdObjectRef(r) => {
             out.push_str(&format!(

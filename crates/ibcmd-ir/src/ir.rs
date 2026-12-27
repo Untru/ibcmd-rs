@@ -117,7 +117,13 @@ pub enum TypedValueIr {
     Decimal(String),
     DateTime(String),
     DesignTimeRef(String),
+    /// A stored reference, including typed empty and nil/nil pairs.
+    StoredDesignTimeRef {
+        type_id: String,
+        value_id: String,
+    },
     MdObjectRef(String),
+    StoredMdObjectRef(String),
     TypeDescription(Brace),
     AccountType(String),
     FixedArray(Vec<TypedValueIr>),
@@ -923,6 +929,12 @@ pub trait RefResolver {
         None
     }
 
+    /// Names of both local identities in an explicit XML or EDT reference.
+    /// Missing base-configuration identities are resolved separately.
+    fn local_reference_names(&self, type_id: &str, value_id: &str) -> Option<(&str, &str)> {
+        Some((self.type_name_of(type_id)?, self.name_of(value_id)?))
+    }
+
     /// Explicit QName override for a type id (e.g. `cfg:AnyRef`).
     fn type_qname_of(&self, _type_id: &str) -> Option<&str> {
         None
@@ -954,6 +966,11 @@ pub trait RefResolver {
     /// Resolves a predefined item UUID to its short name (export direction).
     fn predefined_item_name(&self, _uuid: &str) -> Option<&str> {
         None
+    }
+
+    /// A predefined item belongs to one metadata owner.
+    fn predefined_item_in(&self, _owner: &str, uuid: &str) -> Option<&str> {
+        self.predefined_item_name(uuid)
     }
 
     /// Resolves a base-configuration design-time owner (`Enum.X`, `Catalog.Y`) for an adopted type id.
