@@ -943,14 +943,36 @@ pub trait RefResolver {
         self.allow_raw_unresolved_refs()
     }
 
-    /// Whether an adopted tabular section inherits `LineNumberLength` when stored as `0`.
-    fn inherits_tabular_line_length(&self, _ts_uuid: &str) -> bool {
-        false
+    /// Optional source bindings for validation of an XML input.
+    fn base_validation(&self) -> Option<&dyn BaseValidation> {
+        None
     }
 
+    /// Optional evidence supplied by the export index after the row is read.
+    fn base_projection(&self) -> Option<&dyn BaseProjection> {
+        None
+    }
+}
+
+/// Source-only lookups for named inputs and omitted inherited properties.
+pub trait BaseValidation {
     /// Resolves a predefined item name on `kind.name` to its UUID (compile direction).
     fn predefined_item_id(&self, _kind: &str, _name: &str, _item: &str) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Returns the inherited `Type` pattern of an extended `Constant` when an
+    /// adopted `Constant` omits `<Type>` in its XML.
+    fn external_constant_pattern(&self, _base_id: &str) -> Option<Brace> {
+        None
+    }
+}
+
+/// Base facts for an export. A lookup must not rewrite the stored identifiers.
+pub trait BaseProjection {
+    /// Whether an adopted tabular section inherits `LineNumberLength` when stored as `0`.
+    fn inherits_tabular_line_length(&self, _ts_uuid: &str) -> bool {
+        false
     }
 
     /// Resolves a predefined item UUID to its short name (export direction).
@@ -981,12 +1003,6 @@ pub trait RefResolver {
     /// Returns `Some(true)` when a declared `Type` pattern is known to exclude `xs:string`
     /// (used to normalize empty-string `FillValue` to `<FillValue xsi:nil="true"/>`).
     fn type_excludes_string(&self, _pattern: &Brace) -> Option<bool> {
-        None
-    }
-
-    /// Returns the inherited `Type` pattern of an extended `Constant` when an
-    /// adopted `Constant` omits `<Type>` in its XML.
-    fn external_constant_pattern(&self, _base_id: &str) -> Option<Brace> {
         None
     }
 }

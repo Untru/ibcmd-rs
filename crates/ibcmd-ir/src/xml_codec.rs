@@ -598,23 +598,6 @@ fn decode_xml_object_node_with_types(
         }
     }
 
-    // Adopted `Constant` omitting `<Type>` inherits its base configuration's `Type` if available.
-    if kind == ObjectKind::Constant
-        && object.is_adopted()
-        && object
-            .get(ibcmd_format_schema::basic_feature::F_TYPE)
-            .is_none()
-        && let Some(base_id) = object
-            .get(ibcmd_format_schema::md_object::F_EXTENDED_OBJECT)
-            .and_then(IrValue::as_str)
-        && let Some(inherited) = resolver.external_constant_pattern(base_id)
-    {
-        object.set(
-            ibcmd_format_schema::basic_feature::F_TYPE,
-            IrValue::TypePattern(inherited),
-        );
-    }
-
     if let Some(child_objects) = obj_node.child("ChildObjects") {
         let mut child_ns = obj_namespaces.clone();
         child_ns.push(&child_objects.namespaces);

@@ -1148,6 +1148,75 @@ mod tests {
     use super::*;
     use ibcmd_restructure::brace_list;
 
+    #[test]
+    fn design_time_enum_uses_the_current_base_owner_and_value() -> Result<()> {
+        use super::super::ExportResolver;
+        use ibcmd_ir::typed_value::{
+            DESIGN_TIME_REF_TYPE, decode_design_time_ref, decode_typed_value_brace,
+            encode_typed_value_brace, write_typed_value_xml,
+        };
+
+        const TYPE: &str = "78df6e0c-aac8-4d2e-9f83-1c3481357376";
+        const VALUE: &str = "18673f91-f2eb-4535-a675-66ac1e5a2fa1";
+
+        // Decode once. The current base changes the XML projection, never the stored pair.
+        let wire = brace_list![
+            Brace::str("#"),
+            Brace::uuid(DESIGN_TIME_REF_TYPE),
+            brace_list![
+                Brace::num(0),
+                Brace::atom(TYPE.to_ascii_uppercase()),
+                Brace::atom(VALUE.to_ascii_uppercase()),
+            ],
+        ];
+        let mut index = NameIndex::default();
+        let stored = decode_typed_value_brace(&wire, &ExportResolver(&index))?;
+        let project = |index: &NameIndex| {
+            let resolver = ExportResolver(index);
+            let mut xml = String::new();
+            let result = write_typed_value_xml(&mut xml, "", "FillValue", &stored, &resolver);
+            assert_eq!(encode_typed_value_brace(&stored, &resolver).unwrap(), wire);
+            result.map(|()| xml)
+        };
+        let expected =
+            |name: &str| format!("<FillValue xsi:type=\"xr:DesignTimeRef\">{name}</FillValue>\r\n");
+        let wrong_owner = |index: &NameIndex| {
+            assert!(
+                project(index)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not belong")
+            );
+        };
+        assert!(
+            project(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown design-time type")
+        );
+
+        // A base type alone does not establish membership of a non-empty value.
+        index.insert_base_design_time_owner(TYPE, "Enum.State");
+        index.insert_base_enum_owner(TYPE, "Enum.State");
+        assert_eq!(
+            decode_design_time_ref(TYPE, NIL_UUID, &ExportResolver(&index))?,
+            "Enum.State.EmptyRef"
+        );
+        wrong_owner(&index);
+        index.set_raw_unresolved_refs(true);
+        assert_eq!(project(&index)?, expected(&format!("{TYPE}.{VALUE}")));
+        index.insert_base_known_id(VALUE);
+        wrong_owner(&index);
+
+        index.insert_base_enum_value(VALUE, "Enum.State", "Enum.State.EnumValue.Ready");
+        assert_eq!(project(&index)?, expected("Enum.State.EnumValue.Ready"));
+
+        // A second owner makes the same physical pair ambiguous.
+        index.insert_base_enum_value(VALUE, "Enum.Mode", "Enum.Mode.EnumValue.Auto");
+        wrong_owner(&index);
+        Ok(())
+    }
+
     /// Lines as the platform writes them: tabs, CRLF, no final newline.
     fn native(version: &str, lines: &[&str]) -> String {
         let mut text = format!(

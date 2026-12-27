@@ -1383,13 +1383,7 @@ fn adopted_inline_attributes_keep_their_binding_with_a_checked_type() {
     }
 }
 
-#[test]
-fn adopted_raw_section_allows_zero_only_for_inherited_length() {
-    use ibcmd_ir::db_object_codec::{decode_tabular_section_item, encode_tabular_section_item};
-    use ibcmd_ir::typed_value::OwnerContext;
-
-    let profile = ProfileId::V8_3_27;
-    let resolver = MapResolver::default();
+fn document_section_for_line_length(profile: ProfileId) -> IrObject {
     let mut section = decode_metadata_xml_with_resolver(
         make_document_xml("2.20").as_bytes(),
         ObjectKind::Document,
@@ -1403,6 +1397,105 @@ fn adopted_raw_section_allows_zero_only_for_inherited_length() {
     .find(|c| c.kind == ObjectKind::DocumentTabularSection)
     .unwrap();
     section.children.clear();
+    section
+}
+
+fn set_stored_document_line_length_zero(stored: &mut Brace) {
+    let wrapper = stored.as_list_mut().unwrap()[0].as_list_mut().unwrap();
+    *wrapper.last_mut().unwrap() = Brace::num(0);
+}
+
+#[test]
+fn normalized_cfe_section_requires_matching_base_for_inherited_zero() {
+    use ibcmd_ir::db_object_codec::{decode_tabular_section_item, encode_tabular_section_item};
+    use ibcmd_ir::ir::{BaseProjection, RefResolver};
+    use ibcmd_ir::typed_value::OwnerContext;
+
+    struct IndexedSection<'a>(&'a str);
+    impl BaseProjection for IndexedSection<'_> {
+        fn inherits_tabular_line_length(&self, uuid: &str) -> bool {
+            self.0 == uuid
+        }
+    }
+    impl RefResolver for IndexedSection<'_> {
+        fn uuid_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn name_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn base_projection(&self) -> Option<&dyn BaseProjection> {
+            Some(self)
+        }
+    }
+
+    let profile = ProfileId::V8_3_27;
+    let section = document_section_for_line_length(profile);
+    let indexed = IndexedSection(&section.uuid);
+    let encode = |value: &IrObject| {
+        encode_tabular_section_item(
+            value,
+            "Document",
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            &indexed,
+        )
+    };
+    let decode = |row: &Brace, resolver: &dyn RefResolver| {
+        let owner = OwnerContext {
+            kind: "Document",
+            full_name: "Document.Probe",
+        };
+        decode_tabular_section_item(row, section.kind, profile, owner, "Probe", resolver)
+    };
+
+    // CFE normalization leaves the UUID in a native header and adoption in the index.
+    let mut row = encode(&section).unwrap();
+    set_stored_document_line_length_zero(&mut row);
+    let other = IndexedSection("99990000-0000-4000-8000-000000000002");
+    let absent = MapResolver::default();
+    for resolver in [&absent as &dyn RefResolver, &other] {
+        let error = decode(&row, resolver).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid tabular line-number length"),
+            "{error}"
+        );
+    }
+    let mut decoded = decode(&row, &indexed).unwrap();
+    assert_eq!(
+        decoded.header.as_ref().unwrap().belonging,
+        ObjectBelonging::Native
+    );
+    assert_eq!(decoded.uuid, section.uuid);
+    assert!(decoded.inherited_line_length_zero);
+    assert_eq!(decoded.get(F_LINE_NUMBER_LENGTH), None);
+    assert_eq!(
+        encode(&decoded)
+            .unwrap()
+            .at(&[0, 2])
+            .and_then(Brace::as_atom),
+        Some("0")
+    );
+
+    decoded.set(F_LINE_NUMBER_LENGTH, IrValue::Int(7));
+    let explicit = encode(&decoded).unwrap();
+    let reread = decode(&explicit, &indexed).unwrap();
+    assert_eq!(reread.get(F_LINE_NUMBER_LENGTH), Some(&IrValue::Int(7)));
+    assert!(!reread.inherited_line_length_zero);
+    decoded.set(F_LINE_NUMBER_LENGTH, IrValue::Int(0));
+    assert!(encode(&decoded).is_err());
+}
+
+#[test]
+fn adopted_raw_section_allows_zero_only_for_inherited_length() {
+    use ibcmd_ir::db_object_codec::{decode_tabular_section_item, encode_tabular_section_item};
+    use ibcmd_ir::typed_value::OwnerContext;
+
+    let profile = ProfileId::V8_3_27;
+    let resolver = MapResolver::default();
+    let mut section = document_section_for_line_length(profile);
     let encode = |section: &IrObject| {
         encode_tabular_section_item(
             section,
@@ -1415,8 +1508,7 @@ fn adopted_raw_section_allows_zero_only_for_inherited_length() {
     };
     let decode_zero = |section: &IrObject| {
         let mut stored = encode(section);
-        let wrapper = stored.as_list_mut().unwrap()[0].as_list_mut().unwrap();
-        *wrapper.last_mut().unwrap() = Brace::num(0);
+        set_stored_document_line_length_zero(&mut stored);
         let owner = OwnerContext {
             kind: "Document",
             full_name: "Document.Probe",

@@ -138,14 +138,22 @@ mod tests {
         serialize(&compile(&object, &context).unwrap()).replace("\r\n", "")
     }
 
-    #[test]
-    fn an_adopted_constant_keeps_the_actual_main_type_without_controlling_type() {
-        let base_id = "cc5cbab1-d40b-5448-b379-20e3f477de96";
+    const BASE_CONSTANT: &str = "cc5cbab1-d40b-5448-b379-20e3f477de96";
+
+    fn adopted_constant_xml() -> String {
+        let base_id = BASE_CONSTANT;
         let mut xml = format!(r#"<Constant uuid="{JOB}"><InternalInfo>"#);
         for category in ["Manager", "ValueManager", "ValueKey"] {
             xml.push_str(&format!(r#"<GeneratedType category="{category}"><TypeId>{MODULE}</TypeId><ValueId>{MODULE}</ValueId></GeneratedType>"#));
         }
         xml.push_str(&format!(r#"</InternalInfo><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Adopted</Name><Comment/><ExtendedConfigurationObject>{base_id}</ExtendedConfigurationObject><DefaultForm/></Properties></Constant>"#));
+        xml
+    }
+
+    #[test]
+    fn an_adopted_constant_keeps_the_actual_main_type_without_controlling_type() {
+        let base_id = BASE_CONSTANT;
+        let xml = adopted_constant_xml();
         let constant = element(&xml);
         let object = ObjectXml {
             element: &constant,
@@ -182,6 +190,92 @@ mod tests {
         };
         let serialized = serialize(&compile(&own_type, &context).unwrap()).replace("\r\n", "");
         assert!(serialized.contains(r#"{"Pattern",{"B"}}"#));
+    }
+
+    #[test]
+    fn adopted_constant_binds_the_omitted_type_only_when_written() {
+        use super::super::{ContextResolver, decode_metadata_element_with_profile};
+        use ibcmd_format_schema::{
+            ObjectKind, ProfileId,
+            basic_feature::F_TYPE,
+            md_object::{F_ACTION_ON_CONFIGURATION_OBJECT_MISSING, F_EXTENDED_OBJECT},
+        };
+        use ibcmd_ir::IrValue;
+        use ibcmd_ir::brace_codec::{decode_constant_row, encode_constant_row};
+
+        let boolean = brace_list![Brace::str("Pattern"), brace_list![Brace::str("B")]];
+        for &profile in ProfileId::ALL {
+            let mut xml = adopted_constant_xml();
+            if profile == ProfileId::V8_5_4 {
+                xml = xml.replace("<DefaultForm/>", "<ActionOnConfigurationObjectMissing>Warning</ActionOnConfigurationObjectMissing><DefaultForm/>");
+            }
+            let base = |length| {
+                let mut cx = context();
+                cx.version = profile.xml_version().to_owned();
+                let pattern = brace_list![
+                    Brace::str("Pattern"),
+                    brace_list![Brace::str("S"), Brace::num(length), Brace::num(1)]
+                ];
+                cx.index
+                    .external_constant_patterns
+                    .insert(BASE_CONSTANT.to_owned(), pattern.clone());
+                (cx, pattern)
+            };
+            let first = base(10);
+            let second = base(20);
+            for explicit in [false, true] {
+                let source = if explicit {
+                    xml.replace(
+                        "<DefaultForm/>",
+                        "<Type><Type>xs:boolean</Type></Type><DefaultForm/>",
+                    )
+                } else {
+                    xml.clone()
+                };
+                let object = decode_metadata_element_with_profile(
+                    &element(&source),
+                    ObjectKind::Constant,
+                    profile,
+                    &first.0,
+                )
+                .unwrap();
+                assert_eq!(object.uuid, JOB);
+                assert_eq!(
+                    object.get(F_EXTENDED_OBJECT).and_then(IrValue::as_str),
+                    Some(BASE_CONSTANT)
+                );
+                assert_eq!(
+                    object.get(F_TYPE).and_then(IrValue::as_type_pattern),
+                    explicit.then_some(&boolean)
+                );
+                let original = object.clone();
+                for (cx, inherited) in [&first, &second] {
+                    let resolver = ContextResolver(cx);
+                    let stored = encode_constant_row(&object, profile, &resolver).unwrap();
+                    let decoded = decode_constant_row(&stored, profile, &resolver).unwrap();
+                    assert!(decoded.is_adopted());
+                    assert_eq!(decoded.uuid, JOB);
+                    assert_eq!(
+                        decoded.get(F_EXTENDED_OBJECT).and_then(IrValue::as_str),
+                        Some(BASE_CONSTANT)
+                    );
+                    let expected = if explicit { &boolean } else { inherited };
+                    assert_eq!(
+                        decoded.get(F_TYPE).and_then(IrValue::as_type_pattern),
+                        Some(expected)
+                    );
+                    if profile == ProfileId::V8_5_4 {
+                        assert_eq!(
+                            decoded
+                                .get(F_ACTION_ON_CONFIGURATION_OBJECT_MISSING)
+                                .and_then(IrValue::as_str),
+                            Some("Warning")
+                        );
+                    }
+                    assert_eq!(object, original);
+                }
+            }
+        }
     }
 
     #[test]

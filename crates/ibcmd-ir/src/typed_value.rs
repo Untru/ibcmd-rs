@@ -498,10 +498,11 @@ pub fn decode_design_time_ref(
     if type_id == NIL_UUID && value == NIL_UUID {
         return Ok(String::new());
     }
+    let base = resolver.base_projection();
     let owner = resolver
         .type_name_of(&type_id)
         .and_then(design_time_owner)
-        .or_else(|| resolver.base_design_time_owner(&type_id).map(str::to_owned));
+        .or_else(|| base?.base_design_time_owner(&type_id).map(str::to_owned));
     if let Some(owner) = owner {
         if value == NIL_UUID {
             return Ok(format!("{owner}.EmptyRef"));
@@ -512,11 +513,13 @@ pub fn decode_design_time_ref(
         {
             return Ok(full.to_owned());
         }
-        if let Some(item) = resolver.predefined_item_in(&owner, &value) {
-            return Ok(format!("{owner}.{item}"));
-        }
-        if let Some(base_enum) = resolver.resolve_base_enum_value(&type_id, &owner, &value)? {
-            return Ok(base_enum);
+        if let Some(base) = base {
+            if let Some(item) = base.predefined_item_in(&owner, &value) {
+                return Ok(format!("{owner}.{item}"));
+            }
+            if let Some(base_enum) = base.resolve_base_enum_value(&type_id, &owner, &value)? {
+                return Ok(base_enum);
+            }
         }
         if local.is_some() || !resolver.allow_raw_unresolved_db_refs() {
             bail!("design-time value {value} does not belong to {owner} (type {type_id})");
@@ -566,7 +569,8 @@ fn resolve_design_time_ref(
             .map(indexed_id)
             .ok_or_else(|| anyhow!("unknown enum value {text}"))?,
         [item] => resolver
-            .predefined_item_id(kind, name, item)?
+            .base_validation()
+            .map_or(Ok(None), |base| base.predefined_item_id(kind, name, item))?
             .ok_or_else(|| anyhow!("unknown predefined item {kind}.{name}.{item}"))?,
         _ => bail!("unsupported design-time reference {text}"),
     };

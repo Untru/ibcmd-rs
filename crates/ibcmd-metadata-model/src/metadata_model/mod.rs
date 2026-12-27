@@ -698,6 +698,12 @@ impl ibcmd_ir::RefResolver for ContextResolver<'_> {
         Some((&ty.name, value))
     }
 
+    fn base_validation(&self) -> Option<&dyn ibcmd_ir::ir::BaseValidation> {
+        Some(self)
+    }
+}
+
+impl ibcmd_ir::ir::BaseValidation for ContextResolver<'_> {
     fn predefined_item_id(&self, kind: &str, name: &str, item: &str) -> Result<Option<String>> {
         types::predefined_item_id(kind, name, item, self.0).map(Some)
     }
@@ -742,6 +748,12 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
         self.0.raw_unresolved_refs()
     }
 
+    fn base_projection(&self) -> Option<&dyn ibcmd_ir::ir::BaseProjection> {
+        Some(self)
+    }
+}
+
+impl ibcmd_ir::ir::BaseProjection for ExportResolver<'_> {
     fn inherits_tabular_line_length(&self, ts_uuid: &str) -> bool {
         self.0.inherits_tabular_line_length(ts_uuid)
     }
