@@ -19,6 +19,99 @@ use ibcmd_metadata_blob::parse_simple_metadata_xml_properties;
 use ibcmd_module_blob::pack_module_blob_bytes;
 
 #[test]
+fn dump_rejects_foreign_input_field_before_writing_catalog() -> Result<()> {
+    use crate::test_scratch::TestScratch;
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor, index::ConfigIndex,
+    };
+
+    let version = InfobaseConfigSourceVersion::V2_21;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+    let mut context = DescriptorContext::standalone(version.as_str());
+    context.index = ConfigIndex::build(&root)?;
+    let owner = "CovOwnedProducts";
+    let other = "CovOwnedProductsAlt";
+    let field = |name| format!("Catalog.{name}.Attribute.UnitOfMeasure");
+    let id = |name| context.index.uuid_of(&field(name)).unwrap();
+    let relative = format!("Catalogs/{owner}.xml");
+    for target in [owner, other] {
+        let mut rows = Vec::new();
+        for name in [owner, other] {
+            let path = root.join(format!("Catalogs/{name}.xml"));
+            let xml = std::fs::read_to_string(&path)?
+                .replace("cfg:CatalogRef.CovOwnedUnits", "xs:string")
+                .replace(
+                    "Catalog.CovOwnedProducts.StandardAttribute.Description",
+                    &field(owner),
+                );
+            let bytes = compile_descriptor("Catalog", &path, xml.as_bytes(), &context)?;
+            let mut stored = String::from_utf8(bytes)?;
+            if name == owner {
+                // Replace only the input field reference. Both declarations and
+                // the two identically named fields remain in the name index.
+                let segment = format!("{{0,{}}}", id(owner));
+                assert_eq!(stored.matches(&segment).count(), 1);
+                stored = stored.replace(&segment, &format!("{{0,{}}}", id(target)));
+            }
+            let binary = ibcmd_module_blob::deflate_raw(stored.as_bytes())?;
+            rows.push(config_row_from_binary(BinaryConfigRow {
+                file_name: context
+                    .index
+                    .uuid_of(&format!("Catalog.{name}"))
+                    .unwrap()
+                    .into(),
+                part_no: 0,
+                data_size: binary.len() as i64,
+                binary,
+            }));
+        }
+        let out = TestScratch::new("input-field-owner");
+        let previous = out.join("Configuration.xml");
+        std::fs::write(&previous, b"<Previous/>")?;
+        let result = dump_table_rows_with_options_mode(
+            &out,
+            true,
+            "Config",
+            rows,
+            false,
+            false,
+            false,
+            true,
+            version,
+            RootMetadataInventoryScope::Scoped,
+            SourceAssetCompletenessScope::Scoped,
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        let path = out.join(&relative);
+        if target == owner {
+            assert_eq!(result?.metadata_xml_rows, 2);
+            assert!(!previous.exists());
+            assert!(
+                std::fs::read_to_string(path)?
+                    .contains(&format!("<xr:Field>{}</xr:Field>", field(owner)))
+            );
+        } else {
+            let error = result.err().expect("foreign input field must stop export");
+            assert!(
+                matches!(
+                    error.downcast_ref::<ibcmd_ir::InvalidWireValue>(),
+                    Some(ibcmd_ir::InvalidWireValue::FieldReference { .. })
+                ),
+                "{error:#}"
+            );
+            assert_eq!(std::fs::read(&previous)?, b"<Previous/>");
+            assert_eq!(std::fs::read_dir(&out)?.count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn information_register_master_dimension_scan_keeps_only_a_proven_prefix() {
     let complete = vec![
         Some(("First".to_string(), true)),
