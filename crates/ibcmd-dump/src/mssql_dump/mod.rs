@@ -5700,14 +5700,11 @@ fn dump_table_rows_streamed(
         None => file_names.clone(),
     };
     if model_writer_enabled && let Some(model) = &model {
-        // A sync that removes entries also commits the retained files to
-        // the new tree. Their references may have lost a target even if
-        // their own versions did not change. Reuse the prepared results.
-        let prune = incremental.is_some_and(|plan| plan.is_sync())
-            && selection
-                .as_ref()
-                .is_some_and(|rows| !rows.removed.is_empty());
-        model.validate_reference_publication(if prune {
+        // Reuse the prepared references without converting unchanged rows.
+        let check_retained = selection
+            .as_ref()
+            .is_some_and(|rows| rows.check_retained_references);
+        model.validate_reference_publication(if check_retained {
             &file_names
         } else {
             &convert_file_names
