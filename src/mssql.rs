@@ -5817,7 +5817,7 @@ fn prepare_metadata_body_rows(
             // An offline compile (`cf load`) takes only the rows of the files
             // the tree edited: a body it could not compile is kept from the
             // base, and one the edit needed is missed by name there.
-            Err(error) if CF_LOAD_COMPILE.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(error) if offline_compile::active() => {
                 offline_compile::note_skipped(format!(
                     "{} {}: {error:#}",
                     xml_path.display(),
@@ -6268,8 +6268,7 @@ fn prepare_raw_template_body_row(
     let bytes = if matches!(
         kind,
         TemplateKind::DataCompositionSchema | TemplateKind::DataCompositionAppearanceTemplate
-    ) && crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-        .load(std::sync::atomic::Ordering::Relaxed)
+    ) && ibcmd_form_writer::xml_2_21_in_layout_8_3()
     {
         crate::module_blob::SourceBytes::Owned(palette_namespace_dropped(bytes.into_vec()))
     } else {
@@ -6376,10 +6375,7 @@ fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<
         .is_some_and(|(open, _)| {
             open.contains("xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"")
         });
-    if !root_declares_palette
-        || crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-            .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if !root_declares_palette || ibcmd_form_writer::xml_2_21_in_layout_8_3() {
         return Ok(packed);
     }
     let plain = crate::module_blob::inflate_raw(&packed)
@@ -6758,7 +6754,10 @@ fn stored_parent_configuration_row(
     body_id: &str,
     cf: &[u8],
 ) -> Option<Vec<u8>> {
-    if base_free(sql) || OFFLINE_STAGE.load(std::sync::atomic::Ordering::Relaxed) {
+    if base_free(sql)
+        || offline_compile::container(sql)
+        || OFFLINE_STAGE.load(std::sync::atomic::Ordering::Relaxed)
+    {
         return None;
     }
     let stored_name = BASE_ROW_ALIASES
@@ -7215,7 +7214,7 @@ fn prepare_form_body_row(
     // Preserve a stored inherited snapshot when patching an adopted form.
     // A descriptor-only adoption can acquire a body during the update. In
     // that case the native writer compiles the supplied layout and BaseForm.
-    if CF_LOAD_COMPILE.load(std::sync::atomic::Ordering::Relaxed)
+    if offline_compile::active()
         && !base_free(sql)
         && !form_xml.is_empty()
         && offline_compile::requires_adoption_adapter(&form_xml, descriptor)?
@@ -8818,7 +8817,8 @@ fn target_always_used_constants(
     }
     // Held in memory (a bulk stage) or in files, a row costs nothing; a
     // per-row stage asks for them a hundred at a time.
-    let in_hand = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_some()
+    let in_hand = offline_compile::container(sql)
+        || std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_some()
         || PREFETCHED_BASE_ROWS
             .get()
             .is_some_and(|(prefetched, _)| prefetched == database);
@@ -9094,14 +9094,8 @@ static BASE_ROW_ALIASES: std::sync::OnceLock<(String, std::collections::BTreeMap
 /// row, not a query, and every request fails instead of connecting.
 static OFFLINE_STAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Set only by the offline compile of `cf load`, which takes the rows of
-/// the files the tree edited: a body it cannot compile is noted and kept
-/// from the base there. Every other stage (`--script-only` too) still fails
-/// on it.
-static CF_LOAD_COMPILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 fn ensure_online(action: &str) -> Result<()> {
-    if OFFLINE_STAGE.load(std::sync::atomic::Ordering::Relaxed) {
+    if offline_compile::active() || OFFLINE_STAGE.load(std::sync::atomic::Ordering::Relaxed) {
         bail!("an offline --script-only stage would connect to SQL Server to {action}");
     }
     Ok(())
@@ -9142,6 +9136,9 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
 
 /// A missing row is allowed when compiling a new object; read failures still abort the stage.
 fn read_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<Option<Vec<u8>>> {
+    if offline_compile::container(sql) {
+        return offline_compile::row(file_name);
+    }
     if let Some((prefetched_database, rows)) = PREFETCHED_BASE_ROWS.get()
         && prefetched_database == database
     {

@@ -127,15 +127,32 @@ to the vocabulary used on export.
 | `AuxiliaryDefault*Form` | `Auxiliary*Form` for the eight known empty form references |
 | `ClientApplicationWindowsOpeningVariant` | `ClientApplicationWindowsOpenVariant` |
 | `InterfaceVersion85ConvertationMode` | `Version85InterfaceMigrationMode` |
-| `BinaryDataStorageMode`, `BinaryDataBlockStorageUseMode` | Omitted. Only the reported value `Use` is accepted. |
+| `BinaryDataStorageMode`, `BinaryDataBlockStorageUseMode` | Export omits the default `DontUse` and keeps `Use` when the layout has a slot. Layout 67 cannot store `BinaryDataBlockStorageUseMode=Use`. |
 
 An alias and its canonical name cannot occur together. An explicit
 `OpenDataInDialogs` / `DontUse` pair survives normalization. Layouts 67 and 68
 project that pair. Layout 76 also stores `OpenDataInTabs` / `Use` and rejects
 mixed pairs. When both properties are absent, the 8.5.1 layout 76 writer
 keeps the `OpenDataInTabs` / `Use` pair observed on 8.5.1.1150. That differs
-from the pair reported for 8.5.1.189. The issue also reports differences in
-two `CommonForms` files and `ConfigDumpInfo.xml`. Those files are outside the
+from the pair reported for 8.5.1.189.
+
+The 8.5.1.1150 and 8.5.1.1529 bootstrap/export tests use the same XML 2.21
+profile. They exercise both explicit pairs and check canonical output names.
+This checks the implementation for both build selectors. It does not establish
+a native build-specific default. For XML 2.22 (layout 79), omission of both
+properties gives `OpenDataInDialogs` / `DontUse`. An empty element counts as
+present. Empty or missing individual values fall back to `OpenDataInTabs`
+and `Use` respectively before the pair is checked. No separate assignment
+of the two physical fields has been established.
+
+| Rule | Where it applies |
+| --- | --- |
+| Early spelling | XML validation checks names and shape. The root writer also resolves aliases for callers that supply descriptors directly. The presence of an alias identifies that spelling. The version alone cannot identify 8.5.1.189. |
+| Older layouts | Layouts 67 and 68 project the 8.5 defaults. Only matching values can be written for the projected fields. XML 2.20 excludes the 8.5 window and migration properties. |
+| Storage | Layouts 76 and 79 accept only `0,0` or `1,1` in positions 67 and 68. Both directions use the same schema rule. |
+| Mobile support | The parser checks flag names and order. The permission message is separate from the 38 named flags in the controls. The number of entries alone does not establish a valid roster. |
+
+The issue also reports differences in two `CommonForms` files and `ConfigDumpInfo.xml`. Those files are outside the
 root comparison and remain unverified.
 
 **1 case accepted only by ibcmd-rs.** The writer can encode the

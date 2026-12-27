@@ -201,6 +201,23 @@ for validating its prerequisites. Windows-looking paths used only as parser
 input or expected values do not access the filesystem and remain ordinary unit
 test data.
 
+## PictureDecoration export regression (#1453)
+
+Use the four synthetic files from [issue #1453](https://github.com/Untru/ibcmd-rs/issues/1453)
+in a separate directory. Pass the built CLI and that directory to the test.
+The samples are independent of the pinned coverage submodule. This check is
+run explicitly and needs no installed platform.
+
+```text
+python3 tests/scripts/picture_decoration_export_test.py target/debug/ibcmd-rs /path/to/samples
+```
+
+The test checks the four input hashes before using each file, exports
+baseline and revision 2 CF and CFE to fresh directories, and checks every
+picture reference, item path, PNG length and SHA-256 against the documented
+Designer export. A successful process exit alone cannot establish that the
+images were written.
+
 ## MSSQL live suite
 
 `mssql-live-tests` contains tests that invoke `sqlcmd` against local SQL Server
@@ -252,3 +269,101 @@ export with it; its known gaps, each with its issue, are in
 `docs/test-audit.md`.
 Update the public corpus first, then its gitlink and converter code in a PR.
 Changing the corpus does not authorize removing an existing passing expectation.
+
+### Five-property pilot (#1437, #1468)
+
+Use an isolated checkout of the pinned fixtures. Verify the release archive
+and executable first, or build `cargo build --locked --profile iter` from a
+known revision and record the executable SHA-256. With Python 3.10+ run
+
+```text
+python3 -B -m unittest discover -s tools/coverage -p test_property_pilot.py
+python3 -B tools/coverage/property_pilot.py <ibcmd-rs> <new-report.json> --sha256 <executable-sha256>
+```
+
+All conversions use `ibcmd-rs --telemetry`. To replay one build add
+`--build 8.3.27.2214`, `--build 8.5.1.1150` or `--build 8.5.1.1529`.
+Each profile includes 90 cases and six additional empty-element probes
+(`reset_probes`). The latter test explicit empty input without assuming
+it means a reset. Select cases by operation, field, Server context,
+old and new value, and `short`. A null new value removes the tag.
+Add `--catalog-presence` for the separate #1475 matrix (109 extra
+cases per build). Each update starts with either of two explicit values.
+The selected import passes the actual Catalog path. A zero code length
+uses the description-only variant for both the original and the edit.
+`database_created` records whether a refused File creation left a database
+file. The File integration test checks CONFIG and CONFIGSAVE separately.
+
+Tree digests cover the sorted mapping of relative paths to file SHA-256
+values, excluding only ConfigDumpInfo.xml. The report hashes this file
+separately when present. An additional saved-CF control omits it from
+the copied input to isolate its effect on no-op detection.
+
+Totals list exact trees, changed trees and refusals, in order. Even
+`no_changes` counts as a refusal when the CLI returns nonzero. Its
+unchanged controls also require a matching re-export of the base CF.
+The pilot totals are historical observations. Independent checks use
+the saved CF and corresponding native top-level catalog and common
+module XML. They cannot establish how the platform treats an edited
+input. Each such row identifies its missing operation-specific reference.
+
+#### Check explicit values through EDT
+
+From the same pinned checkout, use the verified release executable and a fresh report path.
+
+```sh
+python3 -B -m unittest discover -s tools/coverage -p 'test_property_edt.py'
+python3 -B tools/coverage/property_edt.py <ibcmd-rs> <new-report.json> --sha256 <executable-sha256>
+```
+
+This separate regression test reuses 11 complete inputs per build. It converts
+XML to EDT, copies the project without `.ibcmd-provenance`, then converts the
+clean copy back to XML. The profiles are `edt-2025.2-xml-2.20` for 8.3.27.2214
+and `edt-2025.2.3-xml-2.21` for both 8.5.1 builds. The report checks the names,
+UUIDs and six values in the two MDO files, including the Server context.
+A null value in the EDT column records an absent tag. The XML trees must have
+the same digest under the pilot rules above. All 33 cases must pass.
+
+These are checks on ordinary objects in the converter. The results do not
+establish the platform defaults for omitted XML, extension inheritance or
+database updates. They stay outside the P0 counts below.
+
+#### Check the explicit P0 controls
+
+Run the pilot with all three profiles and a new report path:
+
+```sh
+python3 -B tools/coverage/property_pilot.py <ibcmd-rs> <new-report.json> --sha256 <executable-sha256> --require-p0
+```
+
+The full check compares the measured case identities with the recipe. It
+counts exact readbacks for 48 catalog updates, 24 common-module updates,
+33 complete CF creations, 33 complete File creations and 3 comment-only
+updates. The last three are extra small-CF cases under `comment_control`,
+outside the historical 90 rows per profile. The saved-CF check compares
+256 catalog and common-module XML files with the pinned native trees.
+
+For each exact explicit saved-CF edit the strict check also changes the
+single property back on the new export. It uses the **edited CF** as the
+second base. The returned tree must match the original export, excluding
+the service file `ConfigDumpInfo.xml`. The 15 reverse steps are reported
+in `p0.saved_cf_reversals`, separately from the 141 forward controls.
+Each forward row carries the result in `reverse` when attempted.
+
+Inspect `p0.passed`, `p0.counts`, `p0.targets` and `p0.failures`. The check
+returns 1 after saving completed measurements if an explicit control differs
+or is refused in either direction. An incomplete case inventory also returns 1 and records the
+reason instead of publishing partial counts. An invalid build filter,
+untrusted executable, mismatched native XML or failed safety check can abort
+before a report is created. Do not combine `--require-p0` with `--build`.
+
+An exact requested edit checks the resulting tree against the supplied
+input. It does not establish the platform's handling of missing tags or
+empty values. File update readbacks measure the imported configuration.
+Database apply, SQL and extension acceptance require separate evidence.
+
+### Saved property map (#1472)
+
+[Property-map replay and control boundaries](property-map.md) covers the
+three pinned combined configurations, inherited slots, explicit zeros,
+saved-CF edits and omissions, and the separate five-property pilot totals.

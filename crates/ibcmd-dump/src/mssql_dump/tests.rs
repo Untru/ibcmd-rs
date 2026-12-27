@@ -19,6 +19,99 @@ use ibcmd_metadata_blob::parse_simple_metadata_xml_properties;
 use ibcmd_module_blob::pack_module_blob_bytes;
 
 #[test]
+fn dump_rejects_foreign_input_field_before_writing_catalog() -> Result<()> {
+    use crate::test_scratch::TestScratch;
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor, index::ConfigIndex,
+    };
+
+    let version = InfobaseConfigSourceVersion::V2_21;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+    let mut context = DescriptorContext::standalone(version.as_str());
+    context.index = ConfigIndex::build(&root)?;
+    let owner = "CovOwnedProducts";
+    let other = "CovOwnedProductsAlt";
+    let field = |name| format!("Catalog.{name}.Attribute.UnitOfMeasure");
+    let id = |name| context.index.uuid_of(&field(name)).unwrap();
+    let relative = format!("Catalogs/{owner}.xml");
+    for target in [owner, other] {
+        let mut rows = Vec::new();
+        for name in [owner, other] {
+            let path = root.join(format!("Catalogs/{name}.xml"));
+            let xml = std::fs::read_to_string(&path)?
+                .replace("cfg:CatalogRef.CovOwnedUnits", "xs:string")
+                .replace(
+                    "Catalog.CovOwnedProducts.StandardAttribute.Description",
+                    &field(owner),
+                );
+            let bytes = compile_descriptor("Catalog", &path, xml.as_bytes(), &context)?;
+            let mut stored = String::from_utf8(bytes)?;
+            if name == owner {
+                // Replace only the input field reference. Both declarations and
+                // the two identically named fields remain in the name index.
+                let segment = format!("{{0,{}}}", id(owner));
+                assert_eq!(stored.matches(&segment).count(), 1);
+                stored = stored.replace(&segment, &format!("{{0,{}}}", id(target)));
+            }
+            let binary = ibcmd_module_blob::deflate_raw(stored.as_bytes())?;
+            rows.push(config_row_from_binary(BinaryConfigRow {
+                file_name: context
+                    .index
+                    .uuid_of(&format!("Catalog.{name}"))
+                    .unwrap()
+                    .into(),
+                part_no: 0,
+                data_size: binary.len() as i64,
+                binary,
+            }));
+        }
+        let out = TestScratch::new("input-field-owner");
+        let previous = out.join("Configuration.xml");
+        std::fs::write(&previous, b"<Previous/>")?;
+        let result = dump_table_rows_with_options_mode(
+            &out,
+            true,
+            "Config",
+            rows,
+            false,
+            false,
+            false,
+            true,
+            version,
+            RootMetadataInventoryScope::Scoped,
+            SourceAssetCompletenessScope::Scoped,
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        let path = out.join(&relative);
+        if target == owner {
+            assert_eq!(result?.metadata_xml_rows, 2);
+            assert!(!previous.exists());
+            assert!(
+                std::fs::read_to_string(path)?
+                    .contains(&format!("<xr:Field>{}</xr:Field>", field(owner)))
+            );
+        } else {
+            let error = result.err().expect("foreign input field must stop export");
+            assert!(
+                matches!(
+                    error.downcast_ref::<ibcmd_ir::InvalidWireValue>(),
+                    Some(ibcmd_ir::InvalidWireValue::FieldReference { .. })
+                ),
+                "{error:#}"
+            );
+            assert_eq!(std::fs::read(&previous)?, b"<Previous/>");
+            assert_eq!(std::fs::read_dir(&out)?.count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn information_register_master_dimension_scan_keeps_only_a_proven_prefix() {
     let complete = vec![
         Some(("First".to_string(), true)),
@@ -507,10 +600,8 @@ fn source_asset_discovery_fails_closed_for_recognized_family_decoder_misses() {
             .as_bytes(),
     );
     let subsystem_metadata = deflate_for_test(
-        format!(
-            "{{1,{{22,{{3,{{1,0,{subsystem_uuid}}},\"Admin\",{{1,\"en\",\"Admin\"}},\"\"}},1}}}}"
-        )
-        .as_bytes(),
+        subsystem_source_for_test(subsystem_uuid, "Admin", "Admin", true, false, false, &[])
+            .as_bytes(),
     );
     let invalid = deflate_for_test(b"{invalid-source-asset}");
     let row = |file_name: String, bytes: &[u8]| ConfigRow {
@@ -3286,12 +3377,16 @@ fn writes_service_module_text_to_source_layout_when_metadata_is_present() {
             .as_bytes(),
         );
     let web_uuid = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
-    let web_metadata = deflate_for_test(
+    let web_row = |children: &str| {
+        deflate_for_test(
             format!(
-                "{{1,\r\n{{4,\"http://example.com\",\r\n{{3,\r\n{{1,0,{web_uuid}}},\"Exchange\",{{1,\"en\",\"Exchange\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\r\n{{0,0}},\"exchange.1cws\",\r\n{{0}},0,20}},0}}"
+                "{{1,\r\n{{4,\"http://example.com\",\r\n{{3,\r\n{{1,0,{web_uuid}}},\"Exchange\",{{1,\"en\",\"Exchange\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},\r\n{{0,0}},\"exchange.1cws\",\r\n{{0}},0,20}},{children}}}"
             )
             .as_bytes(),
-        );
+        )
+    };
+    let collection = ibcmd_format_schema::web_service::WEB_OPERATIONS_COLLECTION_ID;
+    let web_metadata = web_row(&format!("1,{{{collection},0}}"));
     let text = b"Procedure Run()\r\nEndProcedure\r\n";
     let body = pack_module_blob_bytes(text, None, None).unwrap().blob;
     let rows = vec![
@@ -3320,6 +3415,17 @@ fn writes_service_module_text_to_source_layout_when_metadata_is_present() {
             binary_hex: encode_hex_for_test(&body),
         },
     ];
+
+    let mut broken = rows.clone();
+    let malformed = web_row("0");
+    broken[2].data_size = malformed.len() as i64;
+    broken[2].binary_hex = encode_hex_for_test(&malformed);
+    let error = dump_table_rows(&root, "Config", broken, false, true, true)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("WebService row"));
+    assert!(!root.join("HTTPServices/Api/Ext/Module.bsl").exists());
+    assert!(!root.join("WebServices/Exchange/Ext/Module.bsl").exists());
 
     let dumped = dump_table_rows(&root, "Config", rows, false, true, true).unwrap();
 
@@ -3454,7 +3560,7 @@ fn writes_constant_module_text_to_source_layout_when_metadata_is_present() {
     let uuid = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
     let metadata = deflate_for_test(
             format!(
-                "{{1,\r\n{{16,\r\n{{27,\r\n{{2,\r\n{{3,\r\n{{1,0,{uuid}}},\"UseFeature\",{{1,\"en\",\"Use feature\"}},\"Feature flag\",0,0,00000000-0000-0000-0000-000000000000,0}},{{\"Pattern\",{{\"B\"}}}}\r\n}},0,\r\n{{0}},\r\n{{1,\"en\",\"Use feature tip\"}},0,\"\",0,\r\n{{\"U\"}},\r\n{{\"U\"}},0,00000000-0000-0000-0000-000000000000,2,0,\r\n{{5006,0}},\r\n{{3,0,0}},\r\n{{0,0}},0,\r\n{{0}},\r\n{{\"S\",\"\"}},0,0,0}},00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,1,1,\r\n{{0}},\r\n{{0}},00000000-0000-0000-0000-000000000000,0,0,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,0,0}}\r\n}}\r\n}}"
+                "{{1,\r\n{{16,\r\n{{27,\r\n{{2,\r\n{{3,\r\n{{1,0,{uuid}}},\"UseFeature\",{{1,\"en\",\"Use feature\"}},\"Feature flag\",0,0,00000000-0000-0000-0000-000000000000,0}},{{\"Pattern\",{{\"B\"}}}}\r\n}},0,\r\n{{0}},\r\n{{1,\"en\",\"Use feature tip\"}},0,\"\",0,\r\n{{\"U\"}},\r\n{{\"U\"}},0,00000000-0000-0000-0000-000000000000,2,0,\r\n{{5006,0}},\r\n{{3,0,0}},\r\n{{0,0}},0,\r\n{{0}},\r\n{{\"S\",\"\"}},0,0,0}},00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,1,1,\r\n{{0}},\r\n{{0}},00000000-0000-0000-0000-000000000000,0,0,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,0,0}},0\r\n}}"
             )
             .as_bytes(),
         );
@@ -3712,7 +3818,7 @@ fn form_routing_distinguishes_direct_records_from_other_kinds() {
     for invalid in [
         form(14, ""),
         form(14, ",3"),
-        form(15, ",0,3"),
+        form(15, ",0,4"),
         form(12, "").replace(USE_PURPOSE_CLASS, id),
         form(12, "").replace(&purposes, "{1}"),
         form(12, "").replace(&purposes, &purposes.replace(",1}", ",3}")),
@@ -7944,7 +8050,7 @@ fn writes_scheduled_job_schedule_to_source_layout() {
     let module_uuid = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
     let module = deflate_for_test(
             format!(
-                "\u{feff}{{1,\r\n{{12,\r\n{{3,\r\n{{1,0,{module_uuid}}},\"Rates\",{{1,\"en\",\"Rates\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,0,1,1,1,2,0}}\r\n}},0}}"
+                "\u{feff}{{1,\r\n{{12,\r\n{{3,\r\n{{1,0,{module_uuid}}},\"Rates\",{{1,\"en\",\"Rates\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,0,1,1,1,2,0}},0}}"
             )
             .as_bytes(),
         );
@@ -7968,6 +8074,18 @@ fn writes_scheduled_job_schedule_to_source_layout() {
             binary_hex: encode_hex_for_test(&schedule),
         },
     ];
+
+    let mut incomplete = rows.clone();
+    incomplete.remove(1);
+    let error = dump_table_rows(&root, "Config", incomplete, false, false, true)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("MissingTarget"));
+    assert!(
+        !root
+            .join("ScheduledJobs/LoadRates/Ext/Schedule.xml")
+            .exists()
+    );
 
     let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
 
@@ -17043,11 +17161,9 @@ fn writes_subsystem_command_interface_to_source_layout() {
     let command_uuid = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee";
     let unknown_uuid = "ffffffff-ffff-4fff-ffff-ffffffffffff";
     let subsystem_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{subsystem_uuid}}},\"Admin\",{{1,\"en\",\"Admin\"}},\"\"}},1}}\r\n}}"
-            )
+        subsystem_source_for_test(subsystem_uuid, "Admin", "Admin", true, false, false, &[])
             .as_bytes(),
-        );
+    );
     let catalog_metadata = deflate_for_test(
             format!(
                 "{{1,\r\n{{57,\r\n{{0,\r\n{{3,\r\n{{1,0,{catalog_uuid}}},\"Products\",{{1,\"en\",\"Products\"}},\"\"}}\r\n}}\r\n}}\r\n}}"
@@ -17130,9 +17246,8 @@ fn writes_subsystem_command_interface_to_source_layout() {
 #[test]
 fn an_empty_subsystem_command_interface_is_a_native_omission() {
     const SUBSYSTEM: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
-    let descriptor = format!(
-        "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{SUBSYSTEM}}},\"Example\",{{1,\"en\",\"Example\"}},\"\"}},1}}\r\n}}"
-    );
+    let descriptor =
+        subsystem_source_for_test(SUBSYSTEM, "Example", "Example", true, false, false, &[]);
     let record = |file_name: String, text: &str| {
         let packed = deflate_for_test(text.as_bytes());
         ConfigRow {
@@ -17180,11 +17295,9 @@ fn writes_subsystem_command_interface_order_to_source_layout() {
     let document_uuid = "cccccccc-cccc-4ccc-cccc-cccccccccccc";
     let navigation_panel_ordinary_uuid = "77ea1b8f-dd79-4717-9dba-5628e7f348cf";
     let subsystem_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{subsystem_uuid}}},\"Sales\",{{1,\"en\",\"Sales\"}},\"\"}},1}}\r\n}}"
-            )
+        subsystem_source_for_test(subsystem_uuid, "Sales", "Sales", true, false, false, &[])
             .as_bytes(),
-        );
+    );
     let catalog_metadata = deflate_for_test(
             format!(
                 "{{1,\r\n{{57,\r\n{{0,\r\n{{3,\r\n{{1,0,{catalog_uuid}}},\"Customers\",{{1,\"en\",\"Customers\"}},\"\"}}\r\n}}\r\n}}\r\n}}"
@@ -17948,6 +18061,10 @@ fn subsystem_source_for_test(
     use_one_command: bool,
     child_uuids: &[&str],
 ) -> String {
+    use ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
+
+    let header = format!(r#"{{0,{{0,0,{subsystem_uuid}}},"{name}",{{1,"en","{synonym}"}},""}}"#);
+    let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
     let include_in_command_interface = if include_in_command_interface { 1 } else { 0 };
     let include_help_in_contents = if include_help_in_contents { 1 } else { 0 };
     let use_one_command = if use_one_command { 1 } else { 0 };
@@ -17956,7 +18073,7 @@ fn subsystem_source_for_test(
         .map(|uuid| format!(",{uuid}"))
         .collect::<String>();
     format!(
-        "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{subsystem_uuid}}},\"{name}\",{{1,\"en\",\"{synonym}\"}},\"\"}},\r\n{include_help_in_contents},0,{include_in_command_interface},{{4,0,{{0}},0,0,0,0}},{{0}},{{0}},{use_one_command}}},0,{{00000000-0000-0000-0000-000000000000,{}{children}}}}}",
+        "{{1,{{22,{header},{include_help_in_contents},{{0,0}},{include_in_command_interface},{picture},{{0}},{{0,0}},{use_one_command}}},1,{{{SUBSYSTEM_CHILD_COLLECTION_ID},{}{children}}}}}",
         child_uuids.len(),
     )
 }
@@ -20335,7 +20452,7 @@ fn template_index_rejects_wrong_identity_layout_and_common_template_flag() {
         (uuid, format!("{{2,\"4\",{header}}}")),
         (uuid, format!("{{4,4,{header}}}")),
         (uuid, format!("{{4,{header},4,1}}")),
-        (uuid, format!("{{5,{header},4,3}}")),
+        (uuid, format!("{{5,{header},4,4}}")),
         (uuid, format!("{{5,{header},4}}")),
     ] {
         let row = metadata_text_row_from_text(id, format!("{{1,{payload},0}}")).unwrap();
@@ -21374,13 +21491,13 @@ fn writes_style_body_xml_to_source_layout() {
         );
     let color_metadata = deflate_for_test(
             format!(
-                "{{1,{{3,0,{{\"#\",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{{3,2,{{37}}}}}},{{3,{{1,0,{color_uuid}}},\"ErrorBackColor\",{{1,\"en\",\"Error back color\"}},\"\"}}}},0}}"
+                "{{1,{{3,0,{{\"#\",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{{3,2,{{37}}}}}},{{3,{{1,0,{color_uuid}}},\"ErrorBackColor\",{{1,\"en\",\"Error back color\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}},0}}"
             )
             .as_bytes(),
         );
     let font_metadata = deflate_for_test(
             format!(
-                "{{1,{{3,1,{{\"#\",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{{7,2,60,{{-31}},700,0,0,0,1,100}},0}},{{3,{{1,0,{font_uuid}}},\"StrikeFont\",{{1,\"en\",\"Strike font\"}},\"\"}}}},0}}"
+                "{{1,{{3,1,{{\"#\",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{{7,2,60,{{-31}},700,0,0,0,1,100}},0}},{{3,{{1,0,{font_uuid}}},\"StrikeFont\",{{1,\"en\",\"Strike font\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}}},0}}"
             )
             .as_bytes(),
         );
@@ -24028,6 +24145,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
     };
     let dumped = dump_table_rows_with_options_mode(
         &root,
+        false,
         "Config",
         vec![
             row(form_uuid.to_owned(), metadata),

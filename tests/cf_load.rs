@@ -1211,3 +1211,195 @@ fn cfe_common_form_uuid_replacement_refuses_collision_with_existing_object() {
     );
     assert!(!out.exists());
 }
+
+#[test]
+fn explicit_catalog_edit_survives_reload() {
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage/8.3.27.2214/combined/configuration.cf.b64"),
+    )
+    .unwrap();
+    let base = fresh_output("load-catalog-base", "cf");
+    fs::write(&*base, ibcmd_1c_text::decode_base64_mime(&source).unwrap()).unwrap();
+    let tree = common::temp_dir("load-catalog-tree");
+    let out = fresh_output("load-catalog-output", "cf");
+    let back = common::temp_dir("load-catalog-check");
+    let export = |from: &Path, to: &Path| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["--telemetry", "cf", "export", "--platform", "8.3.27.2214"])
+            .arg(from)
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let load_edit = || {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "--telemetry",
+                "cf",
+                "load",
+                "--platform",
+                "8.3.27.2214",
+                "--base",
+            ])
+            .arg(&*base)
+            .arg(&*tree)
+            .arg(&*out)
+            .output()
+            .unwrap()
+    };
+    export(&base, &tree);
+    let path = tree.join("Catalogs/CovTemplate.xml");
+    let original = fs::read_to_string(&path).unwrap();
+    for (field, value) in [("CodeLength", "9"), ("LevelCount", "2")] {
+        let invalid = original.replace(
+            &format!("<{field}>{value}</{field}>"),
+            &format!("<{field}>4294967296</{field}>"),
+        );
+        assert_ne!(original, invalid);
+        fs::write(&path, invalid).unwrap();
+        let rejected = load_edit();
+        assert!(!rejected.status.success(), "accepted overflowing {field}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(field)
+                || String::from_utf8_lossy(&rejected.stdout).contains(field)
+        );
+        assert!(!out.exists());
+    }
+    let before = fs::read(&*base).unwrap();
+    for (field, value) in [
+        ("CodeLength", "9"),
+        ("LevelCount", "2"),
+        ("CheckUnique", "true"),
+        ("Autonumbering", "true"),
+    ] {
+        let tag = format!("<{field}>{value}</{field}>");
+        assert!(original.contains(&tag));
+        for replacement in [String::new(), format!("<{field}/>")] {
+            fs::write(&path, original.replace(&tag, &replacement)).unwrap();
+            let refused = load_edit();
+            assert!(!refused.status.success() && !out.exists(), "{field}");
+            assert!(fs::read(&*base).unwrap() == before);
+        }
+    }
+    let edited = original.replace(
+        "<CheckUnique>true</CheckUnique>",
+        "<CheckUnique>false</CheckUnique>",
+    );
+    assert_ne!(original, edited);
+    fs::write(&path, edited).unwrap();
+    let result = load_edit();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    export(&out, &back);
+    // ConfigDumpInfo tracks the changed generation of the edited object.
+    for dir in [&tree, &back] {
+        fs::remove_file(dir.join("ConfigDumpInfo.xml")).unwrap();
+    }
+    common::assert_tree_eq(&tree, &back);
+}
+
+#[test]
+fn stored_scalar_forward_and_reverse_preserve_tree() {
+    let coverage =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/1c-fixtures/coverage");
+    for profile in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        let combined = coverage.join(profile).join("combined");
+        let encoded = fs::read_to_string(combined.join("configuration.cf.b64")).unwrap();
+        let mut base = fresh_output("scalar-base", "cf");
+        fs::write(&*base, ibcmd_1c_text::decode_base64_mime(&encoded).unwrap()).unwrap();
+        let run = |verb: &str, input: &Path, output: &Path, source: Option<&Path>| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+            command
+                .args(["--telemetry", "cf", verb, "--platform", profile])
+                .arg(input)
+                .arg(output);
+            if let Some(source) = source {
+                command.arg("--base").arg(source);
+            }
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{profile} {verb}: {} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        let tree = common::temp_dir("scalar-input");
+        run("export", &base, &tree, None);
+        // Give each transition its own owner UUID. This checks every probe
+        // in two CF updates per build, without mixing edits on one owner.
+        let mut changes = Vec::new();
+        for probe in include_str!("../tools/coverage/property_probes.txt").lines() {
+            let path = tree.join(probe);
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            let (name, _) = stem.strip_prefix("Cov").unwrap().split_once('_').unwrap();
+            let original = fs::read_to_string(&path).unwrap();
+            let template = fs::read_to_string(path.with_file_name("CovTemplate.xml")).unwrap();
+            let value = |document: &str| {
+                ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(document.as_bytes())
+                    .unwrap()
+                    .object()
+                    .unwrap()
+                    .path(&["Properties", name])
+                    .unwrap()
+                    .text
+                    .clone()
+            };
+            let tag = |v: String| format!("<{name}>{v}</{name}>");
+            let edited = original.replacen(&tag(value(&original)), &tag(value(&template)), 1);
+            assert_ne!(edited, original, "{profile}/{probe}");
+            changes.push((path, edited, original));
+        }
+        assert_eq!(changes.len(), 188);
+        let relative = "Catalogs/CovTemplate.xml";
+        let path = tree.join(relative);
+        let original = fs::read_to_string(&path).unwrap();
+        let edited = original.replacen(
+            "<DescriptionLength>25</DescriptionLength>",
+            "<DescriptionLength>10</DescriptionLength>",
+            1,
+        );
+        assert_ne!(edited, original);
+        changes.push((path, edited, original));
+        // The stored flag becomes visible when this register gains a period.
+        // Exercise both projections in the same full-tree comparison.
+        let path = tree.join("InformationRegisters/CovMainFilterOnPeriod_true.xml");
+        let original = fs::read_to_string(&path).unwrap();
+        let edited = original
+            .replacen(
+                ">Nonperiodical</InformationRegisterPeriodicity>",
+                ">Day</InformationRegisterPeriodicity>",
+                1,
+            )
+            .replacen("<MainFilterOnPeriod>false", "<MainFilterOnPeriod>true", 1);
+        assert!(edited.contains(">Day</InformationRegisterPeriodicity>"));
+        assert!(edited.contains("<MainFilterOnPeriod>true</MainFilterOnPeriod>"));
+        changes.push((path, edited, original));
+        for reverse in [false, true] {
+            for (path, edited, original) in &changes {
+                fs::write(path, if reverse { original } else { edited }).unwrap();
+            }
+            let next = fresh_output("scalar-updated", "cf");
+            let back = common::temp_dir("scalar-check");
+            run("load", &tree, &next, Some(&base));
+            run("export", &next, &back, None);
+            for dir in [&tree, &back] {
+                let index = dir.join("ConfigDumpInfo.xml");
+                if index.exists() {
+                    fs::remove_file(index).unwrap();
+                }
+            }
+            common::assert_tree_eq(&tree, &back);
+            base = next;
+        }
+    }
+}

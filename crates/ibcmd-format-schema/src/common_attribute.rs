@@ -491,18 +491,60 @@ const SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_DATA_HISTORY),
 ];
 
+/// Historical revision `3` (13 slots): ends at `SeparatedDataUse`; the
+/// omitted extension separation and data-history fields project as
+/// `Separate` and `Use` on the 8.3.27 reader.
+const REV_3_SLOTS: &[SlotAccounting] = SLOTS.split_at(13).0;
+/// Historical revision `4` (14 slots): adds `ConfigurationExtensionsSeparation`
+/// and omits only `DataHistory`, which projects as `Use`.
+const REV_4_SLOTS: &[SlotAccounting] = SLOTS.split_at(14).0;
+
+pub const REV_3_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "3",
+    arity: 13,
+    slots: REV_3_SLOTS,
+};
+
+pub const REV_4_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "4",
+    arity: 14,
+    slots: REV_4_SLOTS,
+};
+
+const REV_5_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "5",
+    arity: 15,
+    slots: SLOTS,
+};
+
+/// Declarative owner revisions: current 5 (15 slots), historical 4 (14 slots)
+/// and 3 (13 slots); the older rows are layout prefixes.
+pub const OWNER_REVISIONS: &[RevisionSpec] = &[REV_5_SPEC, REV_4_SPEC, REV_3_SPEC];
+
 pub const BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::CommonAttribute,
     base_profile: ProfileId::V8_3_27,
-    revision: RevisionSpec {
-        revision_tag: "5",
-        arity: 15,
-        slots: SLOTS,
-    },
+    revision: REV_5_SPEC,
     fields: &[],
     child_collection_class: None,
     child_xml_tag: None,
     child_edt_tag: None,
 };
+
+pub fn record_revision(tag: &str, arity: usize) -> Option<&'static RevisionSpec> {
+    OWNER_REVISIONS
+        .iter()
+        .find(|spec| spec.revision_tag == tag && spec.arity == arity)
+}
+
+/// Values the platform gives fields omitted by historical CommonAttribute
+/// revisions. Current rev 5 rows carry every field explicitly.
+pub fn omitted_field_value(revision_tag: &str, field: FieldId) -> Option<&'static str> {
+    match (revision_tag, field) {
+        ("3", F_CONFIGURATION_EXTENSIONS_SEPARATION) => Some("Separate"),
+        ("3" | "4", F_DATA_HISTORY) => Some("Use"),
+        _ => None,
+    }
+}
 
 pub const DELTAS: &[ProfileDelta] = &[];
