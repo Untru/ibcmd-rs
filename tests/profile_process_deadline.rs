@@ -125,7 +125,7 @@ fn refuse_second_launch(marker: &Path) {
 fn scenario(name: &str, marker: &Path) {
     let began = Instant::now();
     let timeout = if name == "shared-deadline" {
-        Duration::from_secs(3)
+        Duration::from_secs(5)
     } else {
         Duration::from_secs(2)
     };
@@ -209,11 +209,17 @@ fn scenario(name: &str, marker: &Path) {
             assert!(message.contains("cycle 2 was not started"), "{message}");
             assert!(began.elapsed() < timeout + Duration::from_secs(1));
             if role != "timeout" {
+                // A holder may inherit both handles on Windows. Require a
+                // stream timeout, never a timeout of the direct process.
+                assert!(
+                    message.contains("rac stdout completion unproved")
+                        || message.contains("rac stderr completion unproved"),
+                    "{message}"
+                );
                 assert_eq!(
                     std::fs::read(marker.with_extension("exited")).unwrap(),
                     b"direct-exit"
                 );
-                assert!(message.contains("completion unproved"), "{message}");
             }
             refuse_second_launch(marker);
         }
@@ -362,7 +368,11 @@ fn helper(arguments: &[String]) -> ! {
             .write_all(&vec![b'x'; 1024 * 1024 + 1])
             .unwrap(),
         "timeout" => std::thread::sleep(Duration::from_secs(4)),
-        "holder" => std::thread::sleep(Duration::from_millis(arguments[2].parse().unwrap())),
+        "holder" => {
+            std::thread::sleep(Duration::from_millis(arguments[2].parse().unwrap()));
+            // Only the direct helper can attest to its exit.
+            std::process::exit(0);
+        }
         "inherited-stdout" | "inherited-stderr" | "overflow-inherited" => {
             let stdout = role != "inherited-stderr";
             if role == "overflow-inherited" {
@@ -371,12 +381,12 @@ fn helper(arguments: &[String]) -> ! {
             hold_stream(&marker, stdout, 4000);
         }
         "shared-deadline" => {
-            // Keep the direct helper alive for two seconds in total. Adding
-            // both spawn latencies to that budget can exhaust the caller's
-            // three seconds before it gets to observe the inherited streams.
+            // Allow for a slow launch before this helper starts. The longer
+            // holder outlives the 5s deadline and the 6s assertion bound,
+            // but fits a budget wrongly renewed at direct exit (2s + 5s).
             let started = Instant::now();
             hold_stream(&marker, true, 2600);
-            hold_stream(&marker, false, 4000);
+            hold_stream(&marker, false, 6200);
             std::thread::sleep(Duration::from_secs(2).saturating_sub(started.elapsed()));
         }
         "launch-marker" => std::fs::write(&marker, b"unexpected launch").unwrap(),
