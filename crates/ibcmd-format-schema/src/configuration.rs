@@ -21,6 +21,8 @@ pub const F_USE_PURPOSES: FieldId = FieldId("UsePurposes");
 pub use crate::basic_form::{USE_PURPOSE_VALUES, USE_PURPOSES_GUID};
 pub const F_SCRIPT_VARIANT: FieldId = FieldId("ScriptVariant");
 pub const F_DEFAULT_ROLES: FieldId = FieldId("DefaultRoles");
+/// The ordinary configuration also stores the first default role UUID (or NIL).
+pub const FIRST_DEFAULT_ROLE_SLOT: usize = 12;
 pub const F_VENDOR: FieldId = FieldId("Vendor");
 pub const F_VERSION: FieldId = FieldId("Version");
 pub const F_UPDATE_CATALOG_ADDRESS: FieldId = FieldId("UpdateCatalogAddress");

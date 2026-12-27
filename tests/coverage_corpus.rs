@@ -31,15 +31,38 @@ use coverage_compare::{
 };
 pub(crate) use coverage_compare::{TempDirectory, cf_export, decode_base64, read_tree};
 
-// A saved process with no child edits takes the base-preserving descriptor
-// path. Compare the stored row as well as its projection: a self-roundtrip
-// alone would miss rewriting an unrelated slot.
-fn check_saved_task_reference(build: &str) -> anyhow::Result<()> {
+fn saved_combined(
+    build: &str,
+) -> anyhow::Result<(PathBuf, String, ibcmd_cf::archive::PackedCfArchive)> {
     use std::io::Cursor;
 
     use anyhow::{Context, ensure};
     use ibcmd_cf::archive::decode_packed_archive;
     use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    let set = coverage_paths::root()
+        .join("coverage")
+        .join(build)
+        .join("combined");
+    let manifest: Value = serde_json::from_slice(&fs::read(set.join("manifest.json"))?)?;
+    let evidence = &manifest["evidence"];
+    ensure!(evidence["platform_version"] == build && evidence["status"] == "platform_proven");
+    let version = evidence["source_version"].as_str().context("XML version")?;
+    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64"))?);
+    ensure!(manifest["configuration_cf"]["decoded_sha256"] == sha256_hex(&cf));
+    let limits = ResourceLimits::for_input_bytes(cf.len() as u64);
+    let archive = decode_packed_archive(
+        Cursor::new(cf),
+        limits,
+        StorageProfileId::parse("storage:cf-cli")?,
+    )?;
+    Ok((set.join("native"), version.to_owned(), archive))
+}
+
+// A saved process with no child edits takes the base-preserving descriptor
+// path. Compare the stored row as well as its projection: a self-roundtrip
+// alone would miss rewriting an unrelated slot.
+fn check_saved_task_reference(build: &str) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
     use ibcmd_format_schema::{
         ObjectKind, ProfileId, ResolvedSchema, SlotAccounting, business_process,
     };
@@ -53,24 +76,8 @@ fn check_saved_task_reference(build: &str) -> anyhow::Result<()> {
     use ibcmd_module_blob::inflate_raw;
     use ibcmd_restructure::brace::{Brace, parse_row};
 
-    let set = coverage_paths::root()
-        .join("coverage")
-        .join(build)
-        .join("combined");
-    let manifest: Value = serde_json::from_slice(&fs::read(set.join("manifest.json"))?)?;
-    let evidence = &manifest["evidence"];
-    ensure!(evidence["platform_version"] == build && evidence["status"] == "platform_proven");
-    let version = evidence["source_version"].as_str().context("XML version")?;
-    let profile = ProfileId::from_xml_version(version).context("XML profile")?;
-    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64"))?);
-    ensure!(manifest["configuration_cf"]["decoded_sha256"] == sha256_hex(&cf));
-    let limits = ResourceLimits::for_input_bytes(cf.len() as u64);
-    let archive = decode_packed_archive(
-        Cursor::new(cf),
-        limits,
-        StorageProfileId::parse("storage:cf-cli")?,
-    )?;
-    let native = set.join("native");
+    let (native, version, archive) = saved_combined(build)?;
+    let profile = ProfileId::from_xml_version(&version).context("XML profile")?;
     let xml = fs::read_to_string(native.join("BusinessProcesses/CovTemplate.xml"))?;
     let files = [
         "Configuration.xml",
@@ -103,7 +110,7 @@ fn check_saved_task_reference(build: &str) -> anyhow::Result<()> {
     let (major, minor, patch) = index.compatibility_version().context("compatibility")?;
     let export = ExportContext {
         names: NameIndex::from_config_index(&index),
-        version: version.to_owned(),
+        version,
         compat: Compat(major, minor, patch),
     };
     let source = MetadataSourceContext::new(native.clone());
@@ -203,24 +210,122 @@ fn check_saved_task_reference(build: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-// The offline compiler owns a single set of prefetched rows per process.
-// Re-enter this test in a dedicated test process for each platform.
+fn check_saved_configuration_roles(build: &str) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use ibcmd_format_schema::configuration as cfg;
+    use ibcmd_metadata_model::metadata_model::index::ConfigIndex;
+    use ibcmd_module_blob::inflate_raw;
+    use ibcmd_restructure::brace::{Brace, parse_row};
+
+    let (native, _, archive) = saved_combined(build)?;
+    let tmp = TempDirectory::new();
+    fs::create_dir(tmp.0.join("Roles"))?;
+    let roles = ["CovNetworkRights", "CovObjectRights"];
+    let mut items = String::new();
+    for role in roles {
+        let file = format!("Roles/{role}.xml");
+        fs::copy(native.join(&file), tmp.0.join(file))?;
+        write!(
+            items,
+            "\t\t\t\t<xr:Item xsi:type=\"xr:MDObjectRef\">Role.{role}</xr:Item>\r\n"
+        )?;
+    }
+    let xml = fs::read_to_string(native.join("Configuration.xml"))?;
+    ensure!(xml.matches("<DefaultRoles/>").count() == 1);
+    fs::write(
+        tmp.0.join("Configuration.xml"),
+        xml.replace(
+            "<DefaultRoles/>",
+            &format!("<DefaultRoles>\r\n{items}\t\t\t</DefaultRoles>"),
+        ),
+    )?;
+    let index = ConfigIndex::build(&tmp.0)?;
+    let id = index
+        .configuration_uuid
+        .as_deref()
+        .context("Configuration")?;
+    let saved = |name: &str| {
+        archive
+            .entries()
+            .iter()
+            .find(|e| e.name() == name)
+            .map(|e| e.payload().to_vec())
+            .context("saved CF entry")
+    };
+    let base = saved(id)?;
+    let mut expected = parse_row(&inflate_raw(&base)?)?;
+    let tuple = ibcmd_metadata_blob::configuration_properties_mut(&mut expected)?
+        .as_list_mut()
+        .context("properties")?;
+    let [a, b] = roles.map(|name| index.uuid_of(&format!("Role.{name}")).unwrap());
+    ensure!(a != b);
+    tuple[cfg::FIRST_DEFAULT_ROLE_SLOT] = Brace::uuid(a);
+    let slot = cfg::property_slot(cfg::F_DEFAULT_ROLES).context("DefaultRoles")?;
+    let reference = |uuid| {
+        Brace::list(vec![
+            Brace::str("#"),
+            Brace::atom(ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID),
+            Brace::list(vec![Brace::num(1), Brace::uuid(uuid)]),
+        ])
+    };
+    tuple[slot] = Brace::list(vec![
+        Brace::num(0),
+        Brace::num(2),
+        reference(a),
+        reference(b),
+    ]);
+    let compiled = ibcmd_rs::mssql::compile_source_rows_offline(
+        &tmp.0,
+        [(id.to_owned(), base), ("root".to_owned(), saved("root")?)].into(),
+        &["Configuration.xml".to_owned()],
+        &[],
+    )?;
+    let (_, blob) = compiled
+        .rows
+        .iter()
+        .find(|(key, _)| key == id)
+        .context("recompiled root")?;
+    ensure!(
+        parse_row(&inflate_raw(blob)?)? == expected,
+        "{build}: unexpected configuration row"
+    );
+    Ok(())
+}
+
 #[test]
 fn saved_business_process_task_reference() -> anyhow::Result<()> {
-    const CHILD: &str = "IBCMD_TEST_TASK_REFERENCE_PROFILE";
-    if let Ok(build) = std::env::var(CHILD) {
-        check_saved_task_reference(&build)?;
+    check_saved_profiles(
+        "coverage_corpus::saved_business_process_task_reference",
+        "IBCMD_TEST_TASK_REFERENCE_PROFILE",
+        check_saved_task_reference,
+    )
+}
+
+#[test]
+fn saved_configuration_default_roles() -> anyhow::Result<()> {
+    check_saved_profiles(
+        "coverage_corpus::saved_configuration_default_roles",
+        "IBCMD_TEST_DEFAULT_ROLES_PROFILE",
+        check_saved_configuration_roles,
+    )
+}
+
+// The offline compiler owns a single set of prefetched rows per process.
+// Re-enter each test in a dedicated test process for each platform.
+fn check_saved_profiles(
+    test: &str,
+    child: &str,
+    check: fn(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if let Ok(build) = std::env::var(child) {
+        check(&build)?;
         println!("verified {build}");
         return Ok(());
     }
     for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
         let result = Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "coverage_corpus::saved_business_process_task_reference",
-                "--nocapture",
-            ])
-            .env(CHILD, build)
+            .args(["--exact", test, "--nocapture"])
+            .env(child, build)
             .output()?;
         let stdout = String::from_utf8_lossy(&result.stdout);
         anyhow::ensure!(

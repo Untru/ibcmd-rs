@@ -270,6 +270,11 @@ pub(crate) fn compile_source_rows_offline_with_base(
         let mut descriptor = patch_child_headers(xml, &object.metadata_blob, !extension)?;
         if configuration && let Some(doc) = xml {
             ibcmd_metadata_blob::patch_business_process_task(doc, &mut descriptor, &source)?;
+            ibcmd_metadata_model::metadata_model::root::patch_configuration_default_roles(
+                doc,
+                &mut descriptor,
+                &source,
+            )?;
         }
         rows.push((object.object_id.clone(), descriptor));
         for body in &object.body_rows {

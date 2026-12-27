@@ -6676,25 +6676,13 @@ fn patch_configuration_source_metadata(
     use crate::xml::MetadataXml;
     use ibcmd_format_schema::configuration as cfg;
     use ibcmd_restructure::brace::{self, Brace};
-    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as Root;
     let patched = patch_configuration_metadata_text(text, properties)?;
     let document = MetadataXml::parse(xml)?;
     let Some(version) = document.object()?.path(&["Properties", cfg::F_VERSION.0]) else {
         return Ok(patched);
     };
     let mut row = brace::parse_row(patched.as_bytes())?;
-    let mut tuple = &mut row;
-    for index in [
-        Root::ROOT_PROPERTIES_SECTION,
-        Root::SECTION_PAYLOAD,
-        Root::PAYLOAD_PROPERTIES,
-    ] {
-        tuple = tuple
-            .as_list_mut()
-            .and_then(|fields| fields.get_mut(index))
-            .context("configuration properties tuple is missing")?;
-    }
-    let fields = tuple
+    let fields = configuration_properties_mut(&mut row)?
         .as_list_mut()
         .context("configuration properties is not a tuple")?;
     let marker = fields.first().and_then(Brace::as_atom);
@@ -6717,6 +6705,26 @@ fn patch_configuration_source_metadata(
     }
     *stored = Brace::str(&version.text);
     String::from_utf8(brace::serialize_row(&row)).context("configuration row is not UTF-8")
+}
+
+/// Locate the native properties tuple shared by the configuration and extension
+/// envelopes. Each writer must check its own supported tuple revisions.
+pub fn configuration_properties_mut(
+    row: &mut ibcmd_restructure::brace::Brace,
+) -> Result<&mut ibcmd_restructure::brace::Brace> {
+    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as Root;
+    let mut tuple = row;
+    for index in [
+        Root::ROOT_PROPERTIES_SECTION,
+        Root::SECTION_PAYLOAD,
+        Root::PAYLOAD_PROPERTIES,
+    ] {
+        tuple = tuple
+            .as_list_mut()
+            .and_then(|fields| fields.get_mut(index))
+            .context("configuration properties tuple is missing")?;
+    }
+    Ok(tuple)
 }
 
 fn patch_configuration_metadata_text(

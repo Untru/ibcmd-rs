@@ -605,6 +605,80 @@ fn resolve(text: &str, kind: &str, context: &DescriptorContext) -> Result<String
         .ok_or_else(|| anyhow!("{text} is not in the tree"))
 }
 
+fn first_default_role(roles: &[String], context: &DescriptorContext) -> Result<Brace> {
+    Ok(roles
+        .first()
+        .map(|name| resolve(name, "Role", context))
+        .transpose()?
+        .as_deref()
+        .map_or_else(Brace::nil_uuid, Brace::uuid))
+}
+
+/// Apply an explicit DefaultRoles edit to a saved ordinary configuration.
+/// Extensions have a separate property-state protocol. A missing property
+/// means preserve, whereas an empty list clears both native fields.
+pub fn patch_configuration_default_roles(
+    doc: &MetadataXml,
+    blob: &mut Vec<u8>,
+    source: &ibcmd_metadata_blob::MetadataSourceContext,
+) -> Result<()> {
+    use ibcmd_module_blob::{deflate_raw, inflate_raw};
+
+    let object = doc.object()?;
+    if object.name != ObjectKind::Configuration.xml_name() {
+        return Ok(());
+    }
+    let Some(roles) = object.path(&["Properties", cfg::F_DEFAULT_ROLES.0]) else {
+        return Ok(());
+    };
+    let mut row = super::brace::parse_row(&inflate_raw(blob)?)?;
+    let tuple = ibcmd_metadata_blob::configuration_properties_mut(&mut row)?;
+    // Select by the saved revision. An 8.5 reader may be editing a V68 row.
+    // Preserve older, sparse layouts for the existing round-trip check.
+    let tag = tuple
+        .as_list()
+        .and_then(|fields| fields.first())
+        .and_then(Brace::as_atom);
+    let profile = match tag {
+        Some(tag) if tag == cfg::BASE.revision.revision_tag => ProfileId::V8_3_27,
+        Some(tag) if tag == cfg::V76.revision_tag => ProfileId::V8_5_1,
+        _ => return Ok(()),
+    };
+    let names = ibcmd_ir::xml_codec::decode_design_time_ref_list(
+        &super::xml_node_from_element(roles),
+        Some("Role"),
+    )?;
+    let version = doc.version().context("Configuration has no XML version")?;
+    let context = if names.is_empty() {
+        std::sync::Arc::new(DescriptorContext::standalone(version))
+    } else {
+        source
+            .cached_descriptor_context(|| DescriptorContext::from_source_context(source, version))?
+    };
+    let first = first_default_role(&names, &context)?;
+    let mut patch = ibcmd_ir::IrObject::new(
+        ObjectKind::Configuration,
+        object.attr("uuid").context("Configuration has no uuid")?,
+    );
+    patch.set(cfg::F_DEFAULT_ROLES, IrValue::RefList(names));
+    let mut updated = ibcmd_ir::brace_codec::patch_tuple_fields(
+        tuple,
+        &patch,
+        profile,
+        &ContextResolver(&context),
+    )?;
+    let mirror = updated
+        .as_list_mut()
+        .and_then(|fields| fields.get_mut(cfg::FIRST_DEFAULT_ROLE_SLOT))
+        .context("Configuration first default role is missing")?;
+    *mirror = first;
+    if *tuple != updated {
+        *tuple = updated;
+        *blob = deflate_raw(&serialize_row(&row))?;
+    }
+    Ok(())
+}
+
 pub(super) fn configuration_shape(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,
@@ -869,12 +943,10 @@ fn properties_tuple(
     if ir.get(cfg::F_KEEP_MAPPING).is_none() {
         ir.set(cfg::F_KEEP_MAPPING, IrValue::Bool(!extension));
     }
-    let first_role = ir
+    let roles = ir
         .get(cfg::F_DEFAULT_ROLES)
         .and_then(IrValue::as_ref_list)
-        .and_then(|roles| roles.first())
-        .map(|name| resolve(name, "Role", context))
-        .transpose()?;
+        .unwrap_or_default();
     if let Some(refs) = ir.get(cfg::F_CONTENT).and_then(IrValue::as_ref_list) {
         for name in refs {
             if context.index.uuid_of(name).is_none() {
@@ -886,9 +958,7 @@ fn properties_tuple(
     // Only non-property members are supplied here, in the schema's
     // DeferredUnmodeled order. The common encoder verifies the count.
     let mut extra = vec![
-        first_role
-            .as_deref()
-            .map_or_else(Brace::nil_uuid, Brace::uuid),
+        first_default_role(roles, context)?,
         permission_table(
             &permissions,
             functionalities.contains(&40),

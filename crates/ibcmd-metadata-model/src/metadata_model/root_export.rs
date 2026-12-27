@@ -1267,7 +1267,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             .and_then(Brace::as_atom)
             .ok_or_else(|| anyhow!("missing default role UUID"))?
     };
-    expect(t, 12, &first.to_ascii_lowercase())?;
+    expect(t, cfg::FIRST_DEFAULT_ROLE_SLOT, &first.to_ascii_lowercase())?;
     let content = refs(cfg::F_CONTENT)?;
     let content_refs = if elevated_legacy { &[][..] } else { content };
 
@@ -1522,20 +1522,132 @@ mod tests {
         text
     }
 
+    fn configuration_directory() -> crate::test_scratch::TestScratch {
+        let root = std::env::temp_dir().join(format!(
+            "ibcmd-export-configuration-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let scratch = crate::test_scratch::TestScratch::adopt(&root);
+        fs::create_dir_all(root.join("Languages")).unwrap();
+        scratch
+    }
+
+    #[test]
+    fn patching_configuration_sets_default_roles_in_source_order() -> anyhow::Result<()> {
+        use super::{NIL_UUID, cfg};
+        use crate::metadata_model::descriptor_patch::compile_or_patch_descriptor_blob;
+        use crate::metadata_model::root::patch_configuration_default_roles;
+        use crate::metadata_model::xml::MetadataXml;
+        use ibcmd_metadata_blob::MetadataSourceContext;
+        use ibcmd_module_blob::{deflate_raw, inflate_raw};
+
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase");
+        let reader = "33333333-3333-4333-8333-333333333333";
+        let writer = "44444444-4444-4444-8444-444444444444";
+        for (dir, dialect, shape) in [
+            ("empty-xml-8.3.27", "2.20", ConfigurationShape::V68),
+            ("empty-xml-8.5.1", "2.21", ConfigurationShape::V76),
+        ] {
+            let fixture = fixtures.join(dir);
+            let root = configuration_directory();
+            let language = "Languages/Русский.xml";
+            fs::copy(fixture.join(language), root.join(language))?;
+            fs::create_dir(root.join("Roles"))?;
+            for (name, uuid) in [("Reader", reader), ("Writer", writer)] {
+                let role = file(&[
+                    format!("\t<Role uuid=\"{uuid}\">"),
+                    format!("\t\t<Properties><Name>{name}</Name></Properties>"),
+                    "\t</Role>".into(),
+                ]);
+                fs::write(
+                    root.join("Roles").join(format!("{name}.xml")),
+                    role.replace("2.20", dialect),
+                )?;
+            }
+            let base = fs::read_to_string(fixture.join("Configuration.xml"))?.replace(
+                "</ChildObjects>",
+                "<Role>Reader</Role><Role>Writer</Role></ChildObjects>",
+            );
+            let path = root.join("Configuration.xml");
+            fs::write(&path, &base)?;
+            let context = DescriptorContext::new(&root, dialect)?;
+            let row = compile_descriptor("Configuration", &path, base.as_bytes(), &context)?;
+            assert_eq!(stored_shape(&parse_row(&row)?)?, shape);
+            let export = ExportContext {
+                names: NameIndex::from_config_index(&context.index),
+                version: dialect.into(),
+                compat: compatibility(&context),
+            };
+            let original = export_descriptor("Configuration", &row, &export)?;
+            assert!(original.contains("<DefaultRoles/>"));
+            let mut active = deflate_raw(&row)?;
+
+            // Edit the previous row, including a shorter list with the same first role.
+            for (roles, expected) in [
+                (&["Writer", "Reader"][..], Some(writer)),
+                (&["Reader", "Writer"], Some(reader)),
+                (&["Reader"], Some(reader)),
+                (&[], Some(NIL_UUID)),
+                (&["Writer", "Missing"], None),
+            ] {
+                let edited = if roles.is_empty() {
+                    original.clone()
+                } else {
+                    let items = roles
+                        .iter()
+                        .map(|name| {
+                            format!(
+                                "\t\t\t\t<xr:Item xsi:type=\"xr:MDObjectRef\">Role.{name}</xr:Item>\r\n"
+                            )
+                        })
+                        .collect::<String>();
+                    original.replace(
+                        "<DefaultRoles/>",
+                        &format!("<DefaultRoles>\r\n{items}\t\t\t</DefaultRoles>"),
+                    )
+                };
+                fs::write(&path, &edited)?;
+                let source = MetadataSourceContext::new(root.to_path_buf());
+                let doc = MetadataXml::parse(edited.as_bytes())?;
+                let mut blob =
+                    compile_or_patch_descriptor_blob(&active, edited.as_bytes(), Some(&source))?
+                        .blob;
+                let Some(first) = expected else {
+                    let before = blob.clone();
+                    let error =
+                        patch_configuration_default_roles(&doc, &mut blob, &source).unwrap_err();
+                    assert!(format!("{error:#}").contains("Role.Missing"), "{error:#}");
+                    assert_eq!(blob, before);
+                    assert_eq!(fs::read_to_string(&path)?, edited);
+                    continue;
+                };
+                patch_configuration_default_roles(&doc, &mut blob, &source)?;
+                let patched = inflate_raw(&blob)?;
+                let tree = parse_row(&patched)?;
+                super::expect(
+                    super::read_row(&tree)?.tuple,
+                    cfg::FIRST_DEFAULT_ROLE_SLOT,
+                    first,
+                )?;
+                assert_eq!(
+                    export_descriptor("Configuration", &patched, &export)?,
+                    edited
+                );
+                active = blob.clone();
+                patch_configuration_default_roles(&doc, &mut blob, &source)?;
+                assert_eq!(blob, active, "{shape:?} repeated {roles:?}");
+            }
+        }
+        Ok(())
+    }
+
     /// A configuration goes XML -> row -> XML and comes back byte for byte,
     /// and its row lists the objects it names.
     #[test]
     fn a_configuration_round_trips_through_its_row() {
-        let root = std::env::temp_dir().join(format!(
-            "ibcmd-export-configuration-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or_default()
-        ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
-        fs::create_dir_all(root.join("Languages")).unwrap();
+        let root = configuration_directory();
         let language_uuid = "22222222-2222-2222-2222-222222222222";
         fs::write(
             root.join("Languages").join("Русский.xml"),

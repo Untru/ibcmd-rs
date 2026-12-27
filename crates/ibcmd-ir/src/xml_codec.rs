@@ -1047,6 +1047,31 @@ pub(crate) fn decode_localized_xml(node: &XmlNode) -> Result<LocalizedText> {
     Ok(pairs)
 }
 
+/// Read the ordered Item children of a reference list, also for sparse
+/// updates where the rest of the object stays in the saved descriptor.
+pub fn decode_design_time_ref_list(
+    node: &XmlNode,
+    expected_kind: Option<&str>,
+) -> Result<Vec<String>> {
+    if !node.text.trim().is_empty() {
+        bail!("<{}> holds unexpected direct text", node.local);
+    }
+    let mut refs = Vec::with_capacity(node.children.len());
+    for item in &node.children {
+        if item.local != "Item" {
+            bail!("<{}> holds unexpected child <{}>", node.local, item.local);
+        }
+        let text = item.text.trim();
+        if let Some(expected) = expected_kind
+            && !text.starts_with(&format!("{expected}."))
+        {
+            bail!("<{}> expected `{expected}.*`, got `{text}`", node.local);
+        }
+        refs.push(text.to_owned());
+    }
+    Ok(refs)
+}
+
 fn decode_xml_field(
     node: &XmlNode,
     kind: ValueKind,
@@ -1058,25 +1083,9 @@ fn decode_xml_field(
     match kind {
         ValueKind::Localized => Ok(IrValue::Localized(decode_localized_xml(node)?)),
         ValueKind::DesignTimeRefList { expected_kind }
-        | ValueKind::CompactDesignTimeRefList { expected_kind } => {
-            if !node.text.trim().is_empty() {
-                bail!("<{}> holds unexpected direct text", node.local);
-            }
-            let mut refs = Vec::with_capacity(node.children.len());
-            for item in &node.children {
-                if item.local != "Item" {
-                    bail!("<{}> holds unexpected child <{}>", node.local, item.local);
-                }
-                let text = item.text.trim();
-                if let Some(expected) = expected_kind
-                    && !text.starts_with(&format!("{expected}."))
-                {
-                    bail!("<{}> expected `{expected}.*`, got `{text}`", node.local);
-                }
-                refs.push(text.to_owned());
-            }
-            Ok(IrValue::RefList(refs))
-        }
+        | ValueKind::CompactDesignTimeRefList { expected_kind } => Ok(IrValue::RefList(
+            decode_design_time_ref_list(node, expected_kind)?,
+        )),
         ValueKind::FunctionalOptionContent => {
             let mut refs = Vec::with_capacity(node.children.len());
             for item in &node.children {
