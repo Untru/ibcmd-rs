@@ -992,6 +992,7 @@ fn real_world_extension_reports_all_regressions() {
         label: &str,
     ) {
         let result = ibcmd_rs(&[
+            "--telemetry".as_ref(),
             "cf".as_ref(),
             "export".as_ref(),
             cfe.as_os_str(),
@@ -1135,9 +1136,15 @@ fn real_world_extension_reports_all_regressions() {
             "{build}: base-dependent source must refuse without base context"
         );
 
-        for (label, source) in [("canonical", native.clone()), ("raw", raw)] {
+        // The saved extension can have identical XML but a different property state.
+        for (label, source, previous) in [
+            ("canonical", &native, None),
+            ("raw", &raw, None),
+            ("from-native", &native, Some(&cfe)),
+        ] {
             let artifact = temp.0.join(format!("{label}.cfe"));
-            let result = ibcmd_rs(&[
+            let mut args: Vec<&std::ffi::OsStr> = vec![
+                "--telemetry".as_ref(),
                 "cf".as_ref(),
                 "bootstrap".as_ref(),
                 source.as_os_str(),
@@ -1146,7 +1153,11 @@ fn real_world_extension_reports_all_regressions() {
                 build.as_ref(),
                 "--base-source".as_ref(),
                 base.as_os_str(),
-            ]);
+            ];
+            if let Some(input) = previous {
+                args.extend(["--source-cfe".as_ref(), input.as_os_str()]);
+            }
+            let result = ibcmd_rs(&args);
             if !result.status.success() {
                 assert!(
                     !artifact.exists(),
