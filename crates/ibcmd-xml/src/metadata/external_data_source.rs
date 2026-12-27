@@ -278,7 +278,7 @@ fn decode_external_data_source(
         AttributeKind::Ordinary(name) if name.raw() == "version" => Some(attr.value()),
         _ => None,
     });
-    if !matches!(version, Some("2.20" | "2.21")) {
+    if !matches!(version, Some("2.20" | "2.21" | "2.22")) {
         return Err(invalid("unsupported ExternalDataSource XML dialect"));
     }
     if profile.as_str() != format!("xml-{}", version.expect("checked dialect")) {

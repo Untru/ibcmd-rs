@@ -40,7 +40,10 @@ impl Trace {
     pub(super) fn capture(&mut self, rows: &HashMap<String, PreparedRow>) {
         for (id, row) in rows {
             let state = match &row.descriptor {
-                PreparedDescriptor::CommonCommand(_) => ("CommonCommand", 0),
+                PreparedDescriptor::Style(..) => ("Style", 0),
+                PreparedDescriptor::CommonCommand(..) => ("CommonCommand", 0),
+                PreparedDescriptor::Service(..) => ("Service", 0),
+                PreparedDescriptor::References(_) => ("References", 0),
                 PreparedDescriptor::Indexed(object) => ("Indexed", object.pending_count()),
                 PreparedDescriptor::Deferred(object) => ("Deferred", object.capture_count()),
                 PreparedDescriptor::Configuration(_) => ("Configuration", 0),
@@ -145,6 +148,25 @@ fn benchmark_descriptors() {
     run(platform, version, copies, false);
 }
 
+pub(super) fn combined_archive(
+    platform: &str,
+) -> (std::path::PathBuf, ibcmd_cf::archive::PackedCfArchive) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/1c-fixtures/coverage")
+        .join(platform)
+        .join("combined");
+    let encoded = std::fs::read_to_string(root.join("configuration.cf.b64")).unwrap();
+    let bytes = ibcmd_1c_text::decode_base64_mime(&encoded).unwrap();
+    let limits = ResourceLimits::for_input_bytes(bytes.len() as u64);
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        std::io::Cursor::new(bytes),
+        limits,
+        StorageProfileId::parse("storage:cf-cli").unwrap(),
+    )
+    .unwrap();
+    (root, archive)
+}
+
 fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, check: bool) {
     let mut prepare = Duration::ZERO;
     let mut index = Duration::ZERO;
@@ -152,19 +174,7 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
     let mut retained = Vec::new();
     for _ in 0..copies {
         let start = Instant::now();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/1c-fixtures/coverage")
-            .join(platform)
-            .join("combined");
-        let encoded = std::fs::read_to_string(root.join("configuration.cf.b64")).unwrap();
-        let bytes = ibcmd_1c_text::decode_base64_mime(&encoded).unwrap();
-        let limits = ResourceLimits::for_input_bytes(bytes.len() as u64);
-        let archive = ibcmd_cf::archive::decode_packed_archive(
-            std::io::Cursor::new(bytes),
-            limits,
-            StorageProfileId::parse("storage:cf-cli").unwrap(),
-        )
-        .unwrap();
+        let (root, archive) = combined_archive(platform);
         let rows = archive
             .entries()
             .iter()
@@ -224,23 +234,13 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
                 prepared.stored.as_ref() == stored.as_ref(),
                 "{platform}/{kind}/{id}"
             );
-            if is_independent_leaf(kind) {
+            if is_independent_leaf(kind) || DeferredDescriptor::requires_reference_validation(kind)
+            {
                 assert!(
                     matches!(prepared.descriptor, PreparedDescriptor::Xml(_)),
                     "{platform}/{kind}/{id}"
                 );
-            }
-            if matches!(
-                kind,
-                "ScheduledJob"
-                    | "EventSubscription"
-                    | "DefinedType"
-                    | "SessionParameter"
-                    | "Constant"
-                    | "CommonAttribute"
-                    | "FunctionalOption"
-                    | "FunctionalOptionsParameter"
-            ) {
+            } else if matches!(kind, "DefinedType" | "SessionParameter") {
                 assert!(
                     matches!(prepared.descriptor, PreparedDescriptor::Deferred(_)),
                     "{platform}/{kind}/{id}"
@@ -272,12 +272,22 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             if let Some(trace) = &model.plan.trace {
                 let kind = model.plan.kind_of(id).unwrap();
                 let (state, fields) = trace.prepared[id];
+                if ServiceDescriptor::supports(kind) {
+                    assert_eq!(state, "Service", "{platform}/{kind}/{id}");
+                }
                 if kind == "CommonCommand" {
                     assert_eq!(state, "CommonCommand", "{platform}/{kind}/{id}");
                 }
                 let parsed = parses[id].stored.load(Ordering::Relaxed);
                 let normalized = parses[id].normalized.load(Ordering::Relaxed);
                 let upgraded = parses[id].upgraded.load(Ordering::Relaxed);
+                if matches!(kind, "StyleItem" | "PaletteColor") {
+                    assert_eq!(
+                        (state, fields, normalized, upgraded),
+                        ("Style", 0, 0, 0),
+                        "{platform}/{kind}/{id}"
+                    );
+                }
                 if normalized + upgraded > 0 {
                     eprintln!(
                         "{platform}/{kind}/{id} stored={parsed} normalized={normalized} upgraded={upgraded}"
@@ -295,13 +305,11 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
         if let Some(trace) = &model.plan.trace {
             check_inventory(&root.join("native"), files);
             if platform == "8.5.1.1529" {
-                // Classifying the normalized color and rendering the stored
-                // record currently require two separate syntax trees.
                 let id = "24ea7a52-6a4f-5c84-884e-d280279fff9c";
                 assert_eq!(model.plan.kind_of(id), Some("PaletteColor"));
                 assert_eq!(
                     parses[id].normalized.load(Ordering::Relaxed),
-                    1,
+                    0,
                     "{platform}/PaletteColor/{id}"
                 );
             }

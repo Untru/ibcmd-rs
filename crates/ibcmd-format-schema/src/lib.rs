@@ -72,6 +72,7 @@ pub mod palette_color;
 pub mod picture;
 pub mod pictures;
 pub mod profiles;
+pub mod queue;
 pub mod report;
 pub mod role;
 pub mod role_rights;
@@ -184,6 +185,9 @@ pub enum ObjectKind {
     CommonTemplate,
     StyleItem,
     PaletteColor,
+    Queue,
+    QueueAttribute,
+    QueueDimension,
     Interface,
     CommonCommand,
     CommandGroup,
@@ -346,6 +350,9 @@ impl ObjectKind {
         ObjectKind::CommonTemplate,
         ObjectKind::StyleItem,
         ObjectKind::PaletteColor,
+        ObjectKind::Queue,
+        ObjectKind::QueueAttribute,
+        ObjectKind::QueueDimension,
         ObjectKind::Interface,
         ObjectKind::CommonCommand,
         ObjectKind::CommandGroup,
@@ -508,6 +515,9 @@ impl ObjectKind {
             Self::CommonTemplate => "CommonTemplate",
             Self::StyleItem => "StyleItem",
             Self::PaletteColor => "PaletteColor",
+            Self::Queue => "Queue",
+            Self::QueueAttribute => "Attribute",
+            Self::QueueDimension => "Dimension",
             Self::Interface => "Interface",
             Self::CommonCommand => "CommonCommand",
             Self::CommandGroup => "CommandGroup",
@@ -671,6 +681,9 @@ impl ObjectKind {
             Self::CommonTemplate => Some("mdclass:CommonTemplate"),
             Self::StyleItem => Some("mdclass:StyleItem"),
             Self::PaletteColor => Some("mdclass:PaletteColor"),
+            Self::Queue => Some("mdclass:Queue"),
+            Self::QueueAttribute => None,
+            Self::QueueDimension => None,
             Self::Interface => Some("mdclass:Interface"),
             Self::CommonCommand => Some("mdclass:CommonCommand"),
             Self::CommandGroup => Some("mdclass:CommandGroup"),
@@ -1573,6 +1586,9 @@ fn class_for_kind(kind: ObjectKind) -> Option<md_object::MdClass> {
         ObjectKind::CommonTemplate => Some(md_object::MdClass::CommonTemplate),
         ObjectKind::StyleItem => Some(md_object::MdClass::StyleItem),
         ObjectKind::PaletteColor => Some(md_object::MdClass::PaletteColor),
+        ObjectKind::Queue => Some(md_object::MdClass::Queue),
+        ObjectKind::QueueAttribute => Some(md_object::MdClass::QueueAttribute),
+        ObjectKind::QueueDimension => Some(md_object::MdClass::QueueDimension),
         ObjectKind::Interface => Some(md_object::MdClass::Interface),
         ObjectKind::CommonCommand => Some(md_object::MdClass::CommonCommand),
         ObjectKind::CommandGroup => Some(md_object::MdClass::CommandGroup),
@@ -1814,6 +1830,9 @@ fn schema_definition(kind: ObjectKind) -> (&'static BaseObjectSchema, &'static [
         ObjectKind::CommonTemplate => (&common_template::BASE, common_template::DELTAS),
         ObjectKind::StyleItem => (&style_item::BASE, style_item::DELTAS),
         ObjectKind::PaletteColor => (&palette_color::BASE, palette_color::DELTAS),
+        ObjectKind::Queue => (&queue::BASE, queue::DELTAS),
+        ObjectKind::QueueAttribute => (&queue::ATTRIBUTE_BASE, queue::ATTRIBUTE_DELTAS),
+        ObjectKind::QueueDimension => (&queue::DIMENSION_BASE, queue::DIMENSION_DELTAS),
         ObjectKind::Interface => (&interface::BASE, interface::DELTAS),
         ObjectKind::CommonCommand => (&common_command::BASE, common_command::DELTAS),
         ObjectKind::CommandGroup => (&command_group::BASE, command_group::DELTAS),

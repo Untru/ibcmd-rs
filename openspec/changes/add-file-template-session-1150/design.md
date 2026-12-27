@@ -1,0 +1,4 @@
+# Design
+Reuse the 2.21 retained descriptor codec after identifying the exact build and File route. Keep the existing identity, body and inventory proofs. Limit the new selection to text. A changed compiled template body needs its retained owner included in version accounting even when descriptor bytes are identical. Avoid global version bumps which would invalidate unrelated objects. Keep apply validation intact. Verify persisted text with warm and fresh clients to distinguish publication errors from cached reads.
+## Repeatable editor plans
+The editor can prepare more than one plan in one process. A process-wide base table rejects the next call and can expose earlier diagnostics. Keep each container's rows, skipped-body diagnostics and lazy form constants with that compilation. Bind this context inside each parallel task, including tasks running on an existing worker, and restore the prior binding on exit. A process-wide reset would race concurrent plans.

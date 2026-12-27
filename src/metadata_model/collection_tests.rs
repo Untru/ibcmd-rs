@@ -1,9 +1,5 @@
-//! The kind-to-collection table (`index::ROOT_COLLECTIONS`) is the only one:
-//! `mssql_dump::root_family_folder`, `index::collection_of_kind` and
-//! `index::kind_of_collection` all read it. The expected pairs below are the
-//! two tables it replaced (the exporter's own `root_family_folder`, 46 original kinds,
-//! and the model's `kind_of_collection`, those 46 plus five nested kinds),
-//! carried as data.
+//! Check the exporter's root folders and the model's collection lookups
+//! against independent lists of expected (kind, folder) pairs.
 
 use std::collections::BTreeSet;
 
@@ -12,8 +8,7 @@ use crate::metadata_model::index::{
 };
 use crate::mssql_dump::root_family_folder;
 
-/// Original root families plus the independently supported WebSocketClient, Interface, and PaletteColor families.
-const ROOT_KINDS: [(&str, &str); 49] = [
+const ROOT_KINDS: &[(&str, &str)] = &[
     ("Role", "Roles"),
     ("Interface", "Interfaces"),
     ("CommonTemplate", "CommonTemplates"),
@@ -32,6 +27,7 @@ const ROOT_KINDS: [(&str, &str); 49] = [
     ("StyleItem", "StyleItems"),
     ("Bot", "Bots"),
     ("PaletteColor", "PaletteColors"),
+    ("Queue", "Queues"),
     ("CommonPicture", "CommonPictures"),
     ("ExchangePlan", "ExchangePlans"),
     ("WebService", "WebServices"),
@@ -65,8 +61,7 @@ const ROOT_KINDS: [(&str, &str); 49] = [
     ("IntegrationService", "IntegrationServices"),
 ];
 
-/// `(kind, folder)` of the remaining nested kinds.
-const NESTED_KINDS: [(&str, &str); 6] = [
+const NESTED_KINDS: &[(&str, &str)] = &[
     ("Form", "Forms"),
     ("Template", "Templates"),
     ("Recalculation", "Recalculations"),
@@ -77,7 +72,7 @@ const NESTED_KINDS: [(&str, &str); 6] = [
 
 #[test]
 fn every_root_kind_has_its_folder_in_both_directions() {
-    for (kind, folder) in ROOT_KINDS {
+    for &(kind, folder) in ROOT_KINDS {
         assert_eq!(collection_of_kind(kind), Some(folder), "{kind}");
         assert_eq!(root_family_folder(kind), Some(folder), "{kind}");
         assert_eq!(kind_of_collection(folder), Some(kind), "{folder}");
@@ -91,7 +86,7 @@ fn every_root_kind_has_its_folder_in_both_directions() {
 
 #[test]
 fn a_nested_kind_has_a_collection_but_no_root_family() {
-    for (kind, folder) in NESTED_KINDS {
+    for &(kind, folder) in NESTED_KINDS {
         assert_eq!(kind_of_collection(folder), Some(kind), "{folder}");
         assert_eq!(collection_of_kind(kind), None, "{kind}");
         assert_eq!(root_family_folder(kind), None, "{kind}");
@@ -121,29 +116,14 @@ fn a_name_that_is_no_kind_and_no_folder_is_none() {
 }
 
 #[test]
-fn the_table_is_exactly_the_two_it_replaced() {
-    let table: BTreeSet<_> = ROOT_COLLECTIONS.iter().copied().collect();
-    let expected: BTreeSet<_> = ROOT_KINDS
-        .iter()
-        .map(|&(kind, folder)| (folder, kind))
-        .collect();
-    assert_eq!(ROOT_COLLECTIONS.len(), 49);
-    assert_eq!(table, expected);
-    let nested: BTreeSet<_> = NESTED_COLLECTIONS.iter().copied().collect();
-    let expected_nested: BTreeSet<_> = NESTED_KINDS
-        .iter()
-        .map(|&(kind, folder)| (folder, kind))
-        .collect();
-    assert_eq!(NESTED_COLLECTIONS.len(), 6);
-    assert_eq!(nested, expected_nested);
-    // One folder per kind and one kind per folder, root and nested together.
-    let all: Vec<_> = ROOT_COLLECTIONS.iter().chain(NESTED_COLLECTIONS).collect();
-    assert_eq!(
-        all.iter().map(|pair| pair.0).collect::<BTreeSet<_>>().len(),
-        all.len()
-    );
-    assert_eq!(
-        all.iter().map(|pair| pair.1).collect::<BTreeSet<_>>().len(),
-        all.len()
-    );
+fn collections_have_expected_counts_and_unique_kinds_and_folders() {
+    assert_eq!(ROOT_COLLECTIONS.len(), ROOT_KINDS.len());
+    assert_eq!(NESTED_COLLECTIONS.len(), NESTED_KINDS.len());
+
+    let mut kinds = BTreeSet::new();
+    let mut folders = BTreeSet::new();
+    for &(folder, kind) in ROOT_COLLECTIONS.iter().chain(NESTED_COLLECTIONS) {
+        assert!(kinds.insert(kind), "duplicate kind {kind}");
+        assert!(folders.insert(folder), "duplicate folder {folder}");
+    }
 }

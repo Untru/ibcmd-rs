@@ -355,7 +355,11 @@ pub(crate) fn compile_edit(
         }
     }
     if !lost.is_empty() {
-        let skipped = crate::mssql::skipped_bodies();
+        let skipped = if prefixes.is_empty() {
+            Vec::new()
+        } else {
+            crate::mssql::skipped_bodies()
+        };
         return Err(anyhow::anyhow!(
             "the compiler wrote no entry for the edited files {}{}",
             lost.join(", "),
@@ -443,7 +447,7 @@ pub(crate) fn load_compiled(
     diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
     report: &mut LoadReport,
-    main: Option<super::ExtensionCompileContext<'_>>,
+    target: super::LoadTarget<super::ExtensionCompileContext<'_>>,
 ) -> std::result::Result<(), LoadError> {
     let (archive, limits) = decode_base(base)?;
     let base_rows = archive
@@ -457,7 +461,43 @@ pub(crate) fn load_compiled(
             )
         })
         .collect::<HashMap<_, _>>();
-    let edit = compile_edit_with_base_references(edited, base_rows, diff, keys, main)?;
+    let mut template_owners = Vec::new();
+    // File apply validates both generations for a changed common text
+    // template. Reuse its exact descriptor bytes when only the body changed:
+    // write_edit derives the version changes from the row keys.
+    if matches!(target, super::LoadTarget::File) && base_rows.contains_key("versions") {
+        let suffix = ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(
+            ibcmd_restructure::service_cache::COMMON_TEMPLATE_KIND,
+        )
+        .context("CommonTemplate has no body suffix")?;
+        for path in &diff.changed {
+            let Some(name) = path
+                .strip_prefix("CommonTemplates/")
+                .and_then(|path| path.strip_suffix("/Ext/Template.txt"))
+                .filter(|name| !name.contains('/'))
+            else {
+                continue;
+            };
+            let descriptor = format!("CommonTemplates/{name}.xml");
+            if let Some(owner) = keys.get(&descriptor)
+                && let Some(body) = keys.get(path)
+                && *body == format!("{owner}.{suffix}")
+                && let Some(stored) = base_rows.get(owner)
+            {
+                template_owners.push((owner, body, stored.clone()));
+            }
+        }
+    }
+    let main = match target {
+        super::LoadTarget::File => None,
+        super::LoadTarget::Archive(main) => main,
+    };
+    let mut edit = compile_edit_with_base_references(edited, base_rows, diff, keys, main)?;
+    for (owner, body, stored) in template_owners {
+        if edit.rows.contains_key(body) && !is_dropped(&edit.dropped, owner) {
+            edit.rows.entry(owner.clone()).or_insert(stored);
+        }
+    }
     write_edit(&archive, edit.rows, &edit.dropped, output, limits)?;
     report.compiled_objects = edit.prefixes.into_iter().collect();
     report.removed_objects = edit.removed.into_iter().collect();

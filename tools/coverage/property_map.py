@@ -1,4 +1,4 @@
-"""Audit saved owner scalars and the edit/omission evidence available for each."""
+"""Audit saved owner properties and the edit/omission evidence available for each."""
 import argparse
 from collections import Counter, defaultdict
 import csv
@@ -16,7 +16,7 @@ MD = "{http://v8.1c.ru/8.3/MDClasses}"
 CONTROL_LINK = "e8f9acadd3e3525812bcaa44693cd25e71905404"
 METAREAD = "41b15a08282eb5bce00e735882f25d35279e2ebe"
 HISTORY = dict(classes=26, fields=146, exact=69, cond=45, name=25, type=7,
-               matched=13357, outside_dictionary=10, source_rows="missing")
+               matched=13357, outside_dictionary=10, source_rows="reconstructed")
 PILOT = {("CommonModule" if name == pilot.CLIENT else "Catalog", name)
          for name, *_ in pilot.transitions()}
 
@@ -43,6 +43,35 @@ def inventory():
             or groups != dict(exact=75, cond=52, name=29, type=7)):
         raise ValueError("coverage inventory drift")
     return rows
+
+
+TASK = ("BusinessProcess", "Task")
+ADDRESSED = "BusinessProcesses/CovAddressedProcess.xml"
+EXTRA_CLASSES = {"ExchangePlan", "InformationRegister"}
+HISTORICAL_READS = {"8.3.27.2214": 4243, "8.5.1.1150": 4291, "8.5.1.1529": 4833}
+
+
+def historical_inventory(expanded):
+    rows = {key: row.copy() for key, row in expanded.items() if key[0] not in EXTRA_CLASSES}
+    rows[TASK] = dict(owner="BusinessProcess", folder="BusinessProcesses", field="Task",
+                      field_id="BusinessProcess.Task", context="owner", metaread="exact",
+                      line="55179", conditions="-")
+    help_field = rows["Subsystem", "IncludeHelpInContents"]
+    help_field["line"] = "57925|" + help_field["line"]
+    help_field["conditions"] = "57907|" + help_field["conditions"]
+    # Reproduce historical_controls.tsv at 672790045fc9d75981a064cfb0fa627f616a3dab.
+    # Group totals alone cannot detect a substitution within a class.
+    columns = ("owner", "field", "field_id", "metaread", "line", "conditions")
+    lines = ["\t".join(columns)]
+    lines.extend("\t".join(rows[key][col] for col in columns) for key in sorted(rows))
+    digest = sha256(("\n".join(lines) + "\n").encode()).hexdigest()
+    if digest != "2d6ccdc5299efb7f470d5f37140fc8bc6247b6d57cdefb66eb7321e414dc19ce":
+        raise ValueError("historical control keys or annotations changed")
+    groups = Counter(row["metaread"] for row in rows.values())
+    if (len({owner for owner, _ in rows}) != HISTORY["classes"] or not PILOT.issubset(rows)
+            or groups != {k: HISTORY[k] for k in ("exact", "cond", "name", "type")}):
+        raise ValueError("historical inventory drift")
+    return index_inventory(rows.values())
 
 
 def check_fields(expected, actual):
@@ -131,16 +160,31 @@ def isolated_fields(native):
     return pairs
 
 
+def owner_file(path, folders, historical):
+    parts = path.split("/")
+    if len(parts) < 2 or parts[0] not in folders or not path.endswith(".xml"):
+        return False
+    if len(parts) == 2:
+        return True
+    # The historical selection counts top-level owners only.
+    # Only subsystems nest owners. Ext/CommandInterface.xml is an asset.
+    return not historical and len(parts) % 2 == 0 and set(parts[::2]) == {"Subsystems"}
+
+
 def controls(build, index):
     root = pilot.combined(build) / "native"
     probes = isolated_fields(root)
-    check_fields(index, probes)
     # All three pinned profiles have the same named variants. A field
     # can survive the loss of its first variant but then exercise a different edit.
     expected = Path(__file__).with_name("property_probes.txt").read_text(encoding="utf-8").splitlines()
     actual = sorted(path for paths in probes.values() for path in paths)
     if actual != expected:
         raise ValueError(f"{build}: named probe drift {sorted(set(actual) ^ set(expected))}")
+    historical = not any(owner in EXTRA_CLASSES for owner, _ in index)
+    if historical:
+        probes = {key: paths for key, paths in probes.items() if key[0] not in EXTRA_CLASSES}
+        probes[TASK] = [ADDRESSED]
+    check_fields(index, probes)
     by_folder = defaultdict(list)
     for (owner, name), row in index.items():
         by_folder[owner, row["folder"]].append(name)
@@ -149,9 +193,12 @@ def controls(build, index):
     manifest = json.loads((root.parent / "manifest.json").read_bytes())
     folders = {folder for _, folder in by_folder}
     listed = (f["path"] for variant in manifest["variants"] for f in variant["files"])
-    expected_paths = Counter(path for path in listed if path.count("/") == 1
-                             and path.split("/")[0] in folders and path.endswith(".xml"))
-    paths = {folder: sorted((root / folder).glob("*.xml")) for folder in sorted(folders)}
+    expected_paths = Counter(path for path in listed if owner_file(path, folders, historical))
+    paths = {}
+    for folder in sorted(folders):
+        pattern = "**/*.xml" if folder == "Subsystems" and not historical else "*.xml"
+        paths[folder] = sorted(p for p in (root / folder).glob(pattern)
+                               if owner_file(p.relative_to(root).as_posix(), folders, historical))
     actual_paths = Counter(p.relative_to(root).as_posix() for files in paths.values() for p in files)
     if actual_paths != expected_paths:
         missing = expected_paths - actual_paths
@@ -175,8 +222,27 @@ def controls(build, index):
     for key, values in fields.items():
         if variant_paths(key[1], values) != sorted(probes[key]):
             raise ValueError(f"{key}: non-isolated or missing edit candidate")
+    if historical:
+        if sum(map(len, fields.values())) != HISTORICAL_READS[build]:
+            raise ValueError(f"{build}: historical read count drift")
+        bind_tasks(paths["Tasks"], fields[TASK])
     check_zeros(build, fields)
     return fields
+
+
+def bind_tasks(paths, values):
+    targets = {}
+    for path in paths:
+        _, uid, props = properties(path, "Task")
+        name = scalar(props, "Name", path)
+        if name is None or name.text != path.stem or name.text in targets:
+            raise ValueError(f"invalid or ambiguous task name in {path.name}")
+        targets[name.text] = uid
+    for path, row in values.items():
+        name = "CovAddressedTask" if path == ADDRESSED else "CovTask"
+        if row["value"] != "Task." + name or name not in targets:
+            raise ValueError(f"{path}: unexpected task reference")
+        row["target_uuid"] = targets[name]
 
 
 def stored(helper, build, base, fields):
@@ -195,11 +261,22 @@ def stored(helper, build, base, fields):
 def observation(path, owner, name):
     _, uid, props = properties(path, owner)
     node = scalar(props, name, path)
-    return dict(uuid=uid, present=node is not None, value=node.text if node is not None else None)
+    result = dict(uuid=uid, present=node is not None, value=node.text if node is not None else None)
+    if (owner, name) == TASK and result["value"] in ("Task.CovTask", "Task.CovAddressedTask"):
+        target = path.parent.parent / "Tasks" / (node.text.removeprefix("Task.") + ".xml")
+        if target.is_file():
+            _, target_id, target_props = properties(target, "Task")
+            target_name = scalar(target_props, "Name", target)
+            if target_name is not None and target_name.text == target.stem:
+                result["target_uuid"] = target_id
+    return result
 
 
 def variant_paths(name, values):
-    return sorted(p for p, r in values.items() if p.endswith(f"/Cov{name}_{r['value']}.xml"))
+    if name == "Task":
+        return [ADDRESSED] if ADDRESSED in values else []
+    return sorted(p for p, r in values.items()
+                  if p.count("/") == 1 and p.endswith(f"/Cov{name}_{r['value']}.xml"))
 
 
 def read_rows(work, index, fields, records):
@@ -222,7 +299,9 @@ def read_rows(work, index, fields, records):
                 raise ValueError(f"{key}: changed FieldId")
             exported = work / "src" / path
             observed = observation(exported, owner, name) if exported.is_file() else None
-            first = ("stored_slot" if slot["value"] != expected["value"] else
+            if key == TASK and source["revision"] != "30":
+                raise ValueError(f"{path}: unexpected process revision")
+            first = ("stored_slot" if slot["value"] != expected.get("target_uuid", expected["value"]) else
                      "cf_export" if expected != observed else None)
             result.append(dict(owner=owner, field=name, requested_file=path,
                                operation="read", reference=expected, observed=observed,
@@ -267,6 +346,8 @@ def edit(binary, build, saved, owner, path, case):
         data = change_owner(original, case.field, case.old, case.new)
         target.write_bytes(data)
         supplied = observation(target, owner, case.field)
+        if (owner, case.field) == TASK and case.new is not None and "target_uuid" not in supplied:
+            raise ValueError("missing replacement task")
         if supplied["present"] != (case.new is not None) or supplied["value"] != case.new:
             raise ValueError(f"wrong edit {owner}.{case.field}")
         error = pilot.measure_cf(binary, work, build, case, saved)
@@ -361,6 +442,7 @@ def main():
     parser.add_argument("helper", type=Path)
     parser.add_argument("report", type=Path)
     parser.add_argument("--sha256", required=True, help="trusted ibcmd-rs digest")
+    parser.add_argument("--inventory", choices=["expanded", "historical"], default="expanded")
     parser.add_argument("--mode", choices=["all", "pilot"], default="all")
     args = parser.parse_args()
     if args.report.exists():
@@ -374,12 +456,14 @@ def main():
     fixture = pilot.check_identity(pilot.ROOT)
     link = pilot.git(fixture, "rev-parse", "HEAD")
     index = inventory()
+    if args.inventory == "historical":
+        index = historical_inventory(index)
     reports = [profile(binary, args.helper.resolve(), b, index, args.mode) for b in pilot.BUILDS]
     if pilot.digest(binary) != args.sha256:
         raise ValueError("executable changed during measurement")
     report = dict(version=version, binary_sha256=args.sha256, fixtures=link, mode=args.mode,
                   control_link=CONTROL_LINK, changed_link=link != CONTROL_LINK, metaread=METAREAD,
-                  unsupported_layouts=OTHER_LAYOUTS,
+                  unsupported_layouts=OTHER_LAYOUTS, selection=args.inventory,
                   historical=HISTORY, inventory=list(index.values()), profiles=reports)
     with args.report.open("x", encoding="utf-8") as output:
         json.dump(report, output, sort_keys=True, indent=2)
