@@ -18,6 +18,7 @@ pub mod md_header;
 pub mod migrate;
 pub mod picture_codec;
 pub mod register_codec;
+mod service_storage;
 pub mod si_project;
 pub mod style_codec;
 pub mod type_pattern;

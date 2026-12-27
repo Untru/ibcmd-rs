@@ -2802,7 +2802,9 @@ fn export_direct_storage_rows_to_source(
     write_dump_info: bool,
     verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<StorageImageSourceExportReport> {
-    prepare_output_dir(output_dir, overwrite)?;
+    if !overwrite {
+        prepare_output_dir(output_dir, false)?;
+    }
     // Reuses the same eligibility rule the streamed MSSQL pipeline uses
     // (`MssqlExportInventoryPlan::config_dump_info_eligible`,
     // `crates/ibcmd-platform-spec/src/adapters/mssql_legacy.rs`) instead of
@@ -2823,6 +2825,7 @@ fn export_direct_storage_rows_to_source(
     );
     let dumped = dump_table_rows_with_options_mode(
         output_dir,
+        overwrite,
         MssqlConfigurationTableRole::Current.sql_name(),
         rows,
         false,
@@ -3226,6 +3229,7 @@ fn dump_table_rows_with_options(
 ) -> Result<DumpedTable> {
     dump_table_rows_with_options_mode(
         output_dir,
+        false,
         table,
         rows,
         write_binary_rows,
@@ -3252,6 +3256,7 @@ fn dump_table_rows_with_collect_all_source_asset_diagnostics(
 ) -> Result<DumpedTable> {
     dump_table_rows_with_options_mode(
         output_dir,
+        false,
         table,
         rows,
         false,
@@ -3272,6 +3277,7 @@ fn dump_table_rows_with_collect_all_source_asset_diagnostics(
 #[allow(clippy::too_many_arguments)]
 fn dump_table_rows_with_options_mode(
     output_dir: &Path,
+    replace_output: bool,
     table: &str,
     rows: Vec<ConfigRow>,
     write_binary_rows: bool,
@@ -3287,27 +3293,6 @@ fn dump_table_rows_with_options_mode(
     foreign: Option<&ForeignReferences>,
     verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<DumpedTable> {
-    let table_dir = output_dir.join(table);
-    if write_binary_rows {
-        fs::create_dir_all(&table_dir)
-            .with_context(|| format!("failed to create {}", table_dir.display()))?;
-    }
-    let inflated_dir = output_dir.join(format!("{table}_inflated"));
-    if inflate {
-        fs::create_dir_all(&inflated_dir)
-            .with_context(|| format!("failed to create {}", inflated_dir.display()))?;
-    }
-    let module_text_dir = output_dir.join(format!("{table}_module_text"));
-    // Only the legacy raw/debug fallback (see `dump_table_row_bytes`) ever
-    // writes directly under this root; every canonical module path creates
-    // its own parent directory lazily right before its own `fs::write`. A
-    // strict source export (`write_binary_rows == false`) never takes that
-    // fallback, so pre-creating an empty `{table}_module_text` directory
-    // here would be a stray artifact with no platform counterpart.
-    if extract_module_text && write_binary_rows {
-        fs::create_dir_all(&module_text_dir)
-            .with_context(|| format!("failed to create {}", module_text_dir.display()))?;
-    }
     let file_names_owned = rows
         .iter()
         .map(|row| row.file_name.clone())
@@ -3828,21 +3813,6 @@ fn dump_table_rows_with_options_mode(
         }
     }
 
-    // A row's own write error stays that row's: this path can go on past a
-    // failed row, so its files are written on the row's thread.
-    // Standalone CFE deliberately omits ConfigDumpInfo.xml, but a full
-    // extension source export still needs the same actual writer receipt.
-    // Recording the paths is independent of adding that database-only file.
-    let capture_source_receipt = (generate_config_dump_info && verified_cf.is_some())
-        || (extension::active().is_some()
-            && inventory_scope == RootMetadataInventoryScope::Full
-            && source_asset_scope == SourceAssetCompletenessScope::Full);
-    let output = OutputWriter::inline().with_existing_folder(output_dir);
-    let output = if capture_source_receipt {
-        output.recording_written()
-    } else {
-        output
-    };
     let active_extension = extension::active();
     let model_export = if extract_metadata_xml {
         let plan = model_export::ModelPlan::from_inputs(
@@ -3886,9 +3856,31 @@ fn dump_table_rows_with_options_mode(
         None
     };
     if let Some(model) = &model_export {
-        model.validate_command_publication(&file_names_owned)?;
-        model.validate_style_publication(&file_names_owned)?;
+        model.validate_reference_publication(&file_names_owned)?;
     }
+    prepare_dump_output(
+        output_dir,
+        table,
+        replace_output,
+        write_binary_rows,
+        inflate,
+        extract_module_text,
+    )?;
+    // A row's own write error stays that row's: this path can go on past a
+    // failed row, so its files are written on the row's thread.
+    // Standalone CFE deliberately omits ConfigDumpInfo.xml, but a full
+    // extension source export still needs the same actual writer receipt.
+    // Recording the paths is independent of adding that database-only file.
+    let capture_source_receipt = (generate_config_dump_info && verified_cf.is_some())
+        || (extension::active().is_some()
+            && inventory_scope == RootMetadataInventoryScope::Full
+            && source_asset_scope == SourceAssetCompletenessScope::Full);
+    let output = OutputWriter::inline().with_existing_folder(output_dir);
+    let output = if capture_source_receipt {
+        output.recording_written()
+    } else {
+        output
+    };
     let context = DumpRowContext {
         output: &output,
         fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
@@ -4314,30 +4306,6 @@ fn dump_table_rows_streamed(
         && selected_file_names.is_empty())
     .then(empty_configuration::interface_language)
     .transpose()?;
-    // Validate the default language before removing an existing export.
-    if replace_output {
-        prepare_output_dir(output_dir, true)?;
-    }
-
-    let table_dir = output_dir.join(table);
-    if write_binary_rows {
-        fs::create_dir_all(&table_dir)
-            .with_context(|| format!("failed to create {}", table_dir.display()))?;
-    }
-    let inflated_dir = output_dir.join(format!("{table}_inflated"));
-    if inflate {
-        fs::create_dir_all(&inflated_dir)
-            .with_context(|| format!("failed to create {}", inflated_dir.display()))?;
-    }
-    let module_text_dir = output_dir.join(format!("{table}_module_text"));
-    // See the identical comment in `dump_table_rows_with_options_mode`: only
-    // the legacy raw/debug fallback ever writes here, and strict source
-    // exports never take it.
-    if extract_module_text && write_binary_rows {
-        fs::create_dir_all(&module_text_dir)
-            .with_context(|| format!("failed to create {}", module_text_dir.display()))?;
-    }
-
     if let Some(language) = default_language {
         // Empty storage still owns native full-export validation. A reference
         // containing removed rows must refuse before publishing defaults.
@@ -4353,6 +4321,14 @@ fn dump_table_rows_streamed(
         if incremental.is_some_and(|plan| plan.is_native()) {
             incremental::prepare_output_dir(output_dir)?;
         }
+        prepare_dump_output(
+            output_dir,
+            table,
+            replace_output,
+            write_binary_rows,
+            inflate,
+            extract_module_text,
+        )?;
         let output = match sink {
             Some(sink) => OutputWriter::from_env_to_sink(sink),
             None => OutputWriter::from_env().with_existing_folder(output_dir),
@@ -5628,6 +5604,11 @@ fn dump_table_rows_streamed(
     timings.prepare_indexes_ms = elapsed_ms(prepare_started);
     cpu_add(&mut timings, "prepare", prepare_cpu);
     if profile_indexes_only() {
+        // The caller can still publish a profiling manifest. No source
+        // files are being published, so keep any existing export intact.
+        if replace_output {
+            incremental::prepare_output_dir(output_dir)?;
+        }
         return Ok(DumpedTable {
             rows: Vec::new(),
             failed_rows: Vec::new(),
@@ -5719,9 +5700,16 @@ fn dump_table_rows_streamed(
         None => file_names.clone(),
     };
     if model_writer_enabled && let Some(model) = &model {
-        model.validate_command_publication(&convert_file_names)?;
-        model.validate_style_publication(&convert_file_names)?;
+        model.validate_reference_publication(&convert_file_names)?;
     }
+    prepare_dump_output(
+        output_dir,
+        table,
+        replace_output,
+        write_binary_rows,
+        inflate,
+        extract_module_text,
+    )?;
     let use_range_filter = selected_file_names.is_empty()
         && selection
             .as_ref()
@@ -5887,24 +5875,14 @@ fn dump_table_rows_streamed(
                 source_asset_rows += dumped.source_asset_rows;
                 source_asset_completeness.merge(&dumped.source_assets);
                 if let Some(diagnostic) = dumped.metadata_xml_diagnostic {
-                    if context
-                        .model_export
-                        .is_some_and(|m| m.is_style_value(&dumped.manifest.file_name))
-                    {
-                        bail!(
-                            "{}: style XML was not written ({})",
-                            dumped.manifest.file_name,
-                            diagnostic.code
-                        );
-                    }
                     // A row fetched again after indexing may have changed.
-                    // Never checkpoint a command the writer did not emit.
+                    // Never checkpoint a checked descriptor the writer did not emit.
                     if context
                         .model_export
-                        .is_some_and(|m| m.is_common_command(&dumped.manifest.file_name))
+                        .is_some_and(|m| m.has_checked_references(&dumped.manifest.file_name))
                     {
                         bail!(
-                            "{}: CommonCommand XML was not written ({})",
+                            "{}: descriptor XML was not written ({})",
                             dumped.manifest.file_name,
                             diagnostic.code
                         );
@@ -15291,6 +15269,43 @@ fn metadata_id_from_module_file_name(file_name: &str) -> Option<&str> {
 }
 
 const MODULE_BODY_SUFFIXES: &[&str] = &["0", "1", "2", "3", "5", "6", "7", "8", "14", "15", "16"];
+
+// Both packed and streamed exports can reject references before the first
+// write. Only replace an existing export once that validation has succeeded.
+fn prepare_dump_output(
+    output_dir: &Path,
+    table: &str,
+    replace_output: bool,
+    write_binary_rows: bool,
+    inflate: bool,
+    extract_module_text: bool,
+) -> Result<()> {
+    if replace_output {
+        prepare_output_dir(output_dir, true)?;
+    }
+    let table_dir = output_dir.join(table);
+    if write_binary_rows {
+        fs::create_dir_all(&table_dir)
+            .with_context(|| format!("failed to create {}", table_dir.display()))?;
+    }
+    let inflated_dir = output_dir.join(format!("{table}_inflated"));
+    if inflate {
+        fs::create_dir_all(&inflated_dir)
+            .with_context(|| format!("failed to create {}", inflated_dir.display()))?;
+    }
+    let module_text_dir = output_dir.join(format!("{table}_module_text"));
+    // Only the legacy raw/debug fallback (see `dump_table_row_bytes`) ever
+    // writes directly under this root; every canonical module path creates
+    // its own parent directory lazily right before its own `fs::write`. A
+    // strict source export (`write_binary_rows == false`) never takes that
+    // fallback, so pre-creating an empty `{table}_module_text` directory
+    // here would be a stray artifact with no platform counterpart.
+    if extract_module_text && write_binary_rows {
+        fs::create_dir_all(&module_text_dir)
+            .with_context(|| format!("failed to create {}", module_text_dir.display()))?;
+    }
+    Ok(())
+}
 
 fn prepare_output_dir(path: &Path, overwrite: bool) -> Result<()> {
     if path.exists() {

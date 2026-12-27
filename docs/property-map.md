@@ -1,13 +1,15 @@
 # Saved owner property controls (#1472)
 
-For the later reconciliation of the 146 historical keys and the tests
-of forward and reverse edits, see [Historical property controls](historical-controls.md).
-The measurements and source status below describe the original audit.
+For the reconciliation of the 146 historical keys and the tests of
+forward and reverse edits, see [Historical property controls](historical-controls.md).
 
-Run at the revision under test. The base for this measurement is
-`1fa26645f5fa5f793979ce12d9eb4ecaf48f7473`. The control gitlink in
+The original expanded measurement used base
+`1fa26645f5fa5f793979ce12d9eb4ecaf48f7473`. To reproduce the historical
+audit after #1502 and #1507, use audit commit
+`d2774fef6acf76fcbfa1bbb96318665110bc145d` on top of
+`f2d0a4e8bc4f53a09fa4a53c96fe9aba977ad949`. Both measurements and
 [the original experiment](https://github.com/Untru/ibcmd-rs/issues/1437)
-and on this base is `e8f9acadd3e3525812bcaa44693cd25e71905404`.
+use fixture gitlink `e8f9acadd3e3525812bcaa44693cd25e71905404`.
 
 ```sh
 git submodule update --init --recursive
@@ -65,14 +67,22 @@ the schema. The dash records this gap. Slot positions, class IDs, FieldIds
 and XML order are different identifiers.
 
 Each read compares the saved CF owner selected by UUID, the independently
-saved XML and the CLI export. The field-specific inventory includes all
-top-level objects of the selected class and nested subsystem owners at
-every depth. Four nested subsystems contribute twelve reads per build
-across the three subsystem fields. Their full paths distinguish children
-from parents. Command interface files are not owners. Edit and omission
-probes still use only top-level templates and named variants.
-Before export the audit checks
-the XML paths in each selected folder against `combined/manifest.json`.
+saved XML and the CLI export. Both inventories include all top-level
+objects of each selected class. Only the default `--inventory expanded`
+also reads nested subsystem owners at every depth. Four children with
+three fields each add 12 reads per build, 36 across all three builds.
+Their full paths distinguish children from parents. Command interface
+files are not owners. Edit and omission probes still use only top-level
+templates and named variants.
+
+The 36 extra reads belong to the expanded inventory alone. The
+`--inventory historical` denominators stay at 4,243, 4,291 and 4,833
+(13,367 total, including the ten explicit zeros outside the dictionary).
+After merging, rerun both selections on the merged revision and check
+their per-build totals separately.
+
+Before export the audit checks the XML paths in each selected folder
+against `combined/manifest.json`.
 Missing or extra owners stop the run before publication, including owners
 outside the named variants.
 
@@ -94,17 +104,41 @@ a different variant's UUID or the converter itself.
 
 ## Source boundaries
 
-The original 146 rows and their dictionary were not attached to #1437.
-The cited totals do not determine their identities. We keep those counts
-separate and label the source rows missing. The named probes yield the
-same expanded inventory on 8.3.27.2214, 8.5.1.1150 and 8.5.1.1529.
-There is no evidence that simply discarding 17 current fields would
-recreate the original 141 non-pilot controls. A different gitlink is
-reported independently. Never promote current counts to historical proof.
+The original #1437 discussion contained aggregate counts. The
+[recovered keys](https://github.com/Untru/ibcmd-rs/blob/672790045fc9d75981a064cfb0fa627f616a3dab/tools/coverage/historical_controls.tsv)
+allow a separate reconstruction with `--inventory historical`. The default
+`expanded` run keeps all 163 scalar controls. Both use the same pinned
+fixtures. The historical run excludes eight ExchangePlan and ten
+InformationRegister controls and adds BusinessProcess.Task. It verifies
+the SHA-256 of the sorted six-column TSV (UTF-8, LF) before measurement.
+Subsystem.IncludeHelpInContents counts once. Vertical bars pair nodes
+57925 and 57952 with conditions 57907 and 57933 respectively.
+
+After setting `dir`, `binary` and `digest` above, reproduce both full reports
+with the same binaries and two unused paths. Run from the repository root.
+
+```sh
+(
+  set -e
+  for report in historical-1.json historical-2.json; do
+    python3 -B tools/coverage/property_map.py "$binary" "$dir/examples/property_slots" \
+      "$report" --sha256 "$digest" --inventory historical --mode all
+  done
+  cmp historical-1.json historical-2.json
+)
+```
+
+Full mode exercises all 141 non-pilot controls. For each of the
+17 revision-30 processes per build, compare the stored UUID with the Task
+owner selected by native XML name and verify the exported link and target.
+CovTemplate supplies the original Task.CovTask. CovAddressedProcess supplies
+Task.CovAddressedTask for the replacement. Remove the template's Task tag
+for omission. Both operations lack an independent platform witness on the
+same owner. See the case's `independent` status even for an exact readback.
 
 | Inventory | Classes | Fields | Exact unguarded | Conditional | Missing name | Missing type |
 |---|---:|---:|---:|---:|---:|---:|
-| #1437 aggregate | 26 | 146 | 69 | 45 | 25 | 7 |
+| Historical selection | 26 | 146 | 69 | 45 | 25 | 7 |
 | Named direct scalar probes | 28 | 163 | 75 | 52 | 29 | 7 |
 
 The static comparison uses only observations of the pinned
@@ -114,7 +148,7 @@ then the corresponding localized property in the owner's serialization
 tree. TSV `line` identifies that node. `conditions` lists enclosing
 condition lines, outermost first. No condition is evaluated as a current
 platform default. The older Catalog tree ends at revision 53.
-For the unmatched names keep the following distinctions.
+For the expanded selection keep the following distinctions.
 
 - Twenty data-history flags have no exact names in the ten affected class
   declarations. Eighteen are inherited. The two Constant flags have their
@@ -133,3 +167,32 @@ The report carries the source revision, per-class and pilot totals and
 per-case paths relative to `coverage/<build>/combined/native`. A changed
 case names the first differing observation. A missing operation-specific
 reference remains unverified even when the edited tag survives.
+
+## Historical measurements before and after #1502 and #1507
+
+| Build | Verified reads | Catalog zeros outside the original dictionary | Pilot reads | Task links |
+|---|---:|---:|---:|---:|
+| 8.3.27.2214 | 4,243/4,243 | 4 | 308/308 | 17/17 |
+| 8.5.1.1150 | 4,291/4,291 | 2 | 280/280 | 17/17 |
+| 8.5.1.1529 | 4,833/4,833 | 4 | 328/328 | 17/17 |
+
+The 13,357 observations include zeros in ChartOfAccounts and ScheduledJob.
+Ten additional explicit zeros outside the original dictionary belong to
+Catalog.CodeLength and Catalog.DescriptionLength (five each). All 13,367
+reads agreed on both bases. The inventory, saved CF hashes, read rows
+and input XML hashes for every transition were identical.
+
+Each build gave the following results for the same owner UUIDs.
+
+| Converter base | Pilot changes retained | Other changes retained | Task change retained (included in other) | Omissions refused |
+|---|---:|---:|---:|---:|
+| `58fc7b5b4` | 5/5 | 12/141 | 0/1 | 146/146 |
+| `f2d0a4e8b` | 5/5 | 141/141 | 1/1 | 146/146 |
+
+All 17 previously successful changes still passed on each build. The 129
+previously refused changes now survived readback, including the replacement
+of BusinessProcess.Task with Task.CovAddressedTask. Its exported name and
+target UUID agreed. Across the three builds all 438 omissions still returned
+`load_failed` (exit 2) without publishing a CF. A refusal supplies no
+readback value. None of the 876 transitions has an independent platform
+witness on the same owner. The audit makes no claim of edit parity.
