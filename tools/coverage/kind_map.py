@@ -126,7 +126,7 @@ def profile(build, controls, manifest, baseline):
 
 def report(corpus, xdto=None):
     controls = inventory()
-    if xdto:
+    if xdto is not None:
         verify_source(xdto, controls)
     revision = git(ROOT, "rev-parse", "HEAD").decode().strip()
     link = git(ROOT, "rev-parse", revision + ":" + SUBMODULE).decode().strip()
@@ -136,7 +136,8 @@ def report(corpus, xdto=None):
         manifest = json.loads(git(corpus, "show", f"{link}:{folder}/manifest.json"))
         baseline = json.loads(git(ROOT, "show", f"{revision}:tests/fixtures/{folder}/baseline.json"))
         profiles.append(profile(build, controls, manifest, baseline))
-    return dict(revision=revision, xdto=XDTO, fixtures=link, groups=GROUPS,
+    return dict(revision=revision, xdto=XDTO, xdto_verified=xdto is not None,
+                fixtures=link, groups=GROUPS,
                 inventory=controls, profiles=profiles, pending_controls=PROBES)
 
 

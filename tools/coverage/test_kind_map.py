@@ -1,4 +1,5 @@
 """Offline controls for kind_map. No XML or conversion process is needed."""
+import json
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -85,6 +86,22 @@ class KindMapTests(TestCase):
                 rows(source, [])
         with self.assertRaisesRegex(ValueError, "duplicate"):
             rows(manifest(), ["configuration", "configuration"])
+
+    def test_report_distinguishes_pinned_and_verified_xdto(self):
+        inputs = [b"revision", b"fixtures", json.dumps(manifest()).encode(), b'{"equal":[]}']
+        with patch.object(km, "BUILDS", [BUILD]), patch.object(km, "git", side_effect=inputs * 3), \
+                patch.object(km, "verify_source") as verify:
+            default = km.report("corpus")
+            verify.assert_not_called()
+            checked = km.report("corpus", xdto="generator")
+            verify.assert_called_once_with("generator", checked["inventory"])
+            verify.side_effect = ValueError("invalid classification")
+            with self.assertRaisesRegex(ValueError, "invalid classification"):
+                km.report("corpus", xdto="generator")
+        self.assertEqual(default["xdto"], km.XDTO)
+        self.assertEqual(checked["xdto"], default["xdto"])
+        self.assertIs(default["xdto_verified"], False)
+        self.assertIs(checked["xdto_verified"], True)
 
     def test_optional_checkout_must_match_the_pinned_table(self):
         with patch.object(km, "git", return_value=b""):

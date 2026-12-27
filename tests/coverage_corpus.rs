@@ -376,11 +376,11 @@ fn report_settings_storage_round_trips_and_rejects_a_missing_target() {
             format!("{error:#}").contains("unresolved reference SettingsStorage.NoSuchStorage"),
             "{build}: {error:#}"
         );
-        check_report_publication(&root, build, &linked, &dangling);
+        check_report_publication(&root, build, native, &linked, &dangling);
     }
 }
 
-fn check_report_publication(root: &Path, build: &str, linked: &str, dangling: &str) {
+fn check_report_publication(root: &Path, build: &str, native: &str, linked: &str, dangling: &str) {
     let configuration = fs::read_to_string(root.join("Configuration.xml")).unwrap();
     let (prefix, rest) = configuration.split_once("<ChildObjects>").unwrap();
     let (children, suffix) = rest.split_once("</ChildObjects>").unwrap();
@@ -417,6 +417,7 @@ fn check_report_publication(root: &Path, build: &str, linked: &str, dangling: &s
         build,
         &tree,
         REPORT,
+        Some(native),
         dangling,
         "SettingsStorage.NoSuchStorage",
     );
@@ -442,7 +443,7 @@ fn accounting_register_bootstrap_rejects_a_missing_chart() {
             CHART,
             &format!("<ChartOfAccounts>{missing}</ChartOfAccounts>"),
         );
-        check_reference_publication(build, &tree, REGISTER, &dangling, missing);
+        check_reference_publication(build, &tree, REGISTER, None, &dangling, missing);
     }
 }
 
@@ -450,22 +451,26 @@ fn check_reference_publication(
     build: &str,
     tree: &BTreeMap<String, String>,
     owner: &str,
+    unbound: Option<&str>,
     dangling: &str,
     missing: &str,
 ) {
     assert_eq!(tree.len(), 5);
     assert_ne!(tree[owner], dangling);
-    for (name, invalid) in [("linked.cf", false), ("dangling.cf", true)] {
+    let cases = [
+        ("linked.cf", tree[owner].as_str(), false),
+        ("dangling.cf", dangling, true),
+    ];
+    for (name, descriptor, invalid) in cases
+        .into_iter()
+        .chain(unbound.map(|xml| ("unbound.cf", xml, false)))
+    {
         let temp = TempDirectory::new();
         let input = temp.0.join("input");
         for (path, xml) in tree {
             let destination = input.join(path);
             fs::create_dir_all(destination.parent().unwrap()).unwrap();
-            let content = if invalid && path == owner {
-                dangling
-            } else {
-                xml
-            };
+            let content = if path == owner { descriptor } else { xml };
             fs::write(destination, content).unwrap();
         }
         let before = read_tree(&input);
@@ -520,7 +525,7 @@ fn check_reference_publication(
         assert!(export.status.success(), "{build}: {export:?}");
         assert!(
             read_tree(&temp.0.join("back")) == before,
-            "{build}: {owner} readback"
+            "{build}/{name}: {owner} readback"
         );
     }
 }

@@ -12,7 +12,10 @@ Use a fresh output name. Pass --corpus PATH for a separate local clone of
 commit, then reads manifests from the linked revision. It does not read
 working copies of metadata or invoke a converter. To check each classification
 against a local clone of [XDTO_generator](https://github.com/gridgt/XDTO_generator/tree/9d5f43155527ef746134f2b0602a38e510ca5c8b/data/defaults/kinds),
-add --xdto PATH. Git lazy fetching is disabled. The default input is
+add --xdto PATH. The `xdto` field always identifies the pinned commit.
+`xdto_verified` is true only when this run checked the generator against
+that commit. A failed check stops the run before publication.
+Git lazy fetching is disabled. The default input is
 [kind_controls.tsv](../tools/coverage/kind_controls.tsv), a digest-pinned
 index of the 49 source files, their blob IDs and normalized provenance.
 A dash means a missing collection or exact build.
