@@ -1044,6 +1044,45 @@ mod tests {
     }
 
     #[test]
+    fn catalog_input_by_string_accepts_its_explicit_attribute_uuid() -> Result<()> {
+        use crate::metadata_model::compile_descriptor;
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        let path = root.join("Catalogs/CovOwnedProducts.xml");
+        let source = std::fs::read_to_string(&path)?;
+        let context = DescriptorContext::new(&root, "2.21")?;
+        let field = "Catalog.CovOwnedProducts.Attribute.UnitOfMeasure";
+        let uuid = context.index.uuid_of(field).unwrap();
+        assert!(!context.index.objects_by_uuid.contains_key(uuid));
+        let compile = |target: &str| {
+            let xml = source.replace(
+                "Catalog.CovOwnedProducts.StandardAttribute.Description",
+                target,
+            );
+            assert_ne!(xml, source);
+            compile_descriptor("Catalog", &path, xml.as_bytes(), &context)
+        };
+        let expected = compile(field)?;
+        assert_eq!(compile(uuid)?, expected);
+        assert_eq!(compile(&format!("0:{uuid}"))?, expected);
+        let other = context
+            .index
+            .uuid_of("Catalog.CovOwnedProductsAlt.Attribute.UnitOfMeasure")
+            .unwrap();
+        assert!(compile(&format!("0:{other}")).is_err());
+        assert!(compile("0:30000000-0000-4000-8000-000000000999").is_err());
+        assert!(
+            compile(
+                "Catalog.CovOwnedProducts.TabularSection.Missing.StandardAttribute.Description"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn style_revision_three_round_trips_as_an_independent_ir_leaf() -> Result<()> {
         use crate::metadata_model::{
             brace::parse_row, compile_descriptor, descriptor_for_dialect, types::tests::element,

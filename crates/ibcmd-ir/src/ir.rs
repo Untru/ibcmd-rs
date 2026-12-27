@@ -12,13 +12,14 @@ use ibcmd_format_schema::{
 };
 use ibcmd_restructure::brace::Brace;
 
-/// Typed wire-value domain error emitted when a brace slot carries an out-of-range
-/// boolean or enum code (keeps invalid wire values distinct from structural errors).
+/// Invalid wire values must stay distinguishable from structural errors so a
+/// descriptor with a broken reference cannot fall back to another exporter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvalidWireValue {
     Boolean(String),
     Enumeration(i64),
     NonNumericEnumeration(String),
+    FieldReference { owner: String, target: String },
 }
 
 impl fmt::Display for InvalidWireValue {
@@ -28,6 +29,9 @@ impl fmt::Display for InvalidWireValue {
             Self::Enumeration(code) => write!(f, "code {code} is not mapped"),
             Self::NonNumericEnumeration(value) => {
                 write!(f, "expected an integer enum code, got {value}")
+            }
+            Self::FieldReference { owner, target } => {
+                write!(f, "field {target} does not belong to {owner}")
             }
         }
     }
@@ -127,16 +131,16 @@ impl TypedValueIr {
 
 /// Canonical `<LinkByType>` entry (`xr:DataPath` + `xr:LinkItem`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinkByTypeIr {
-    pub data_path: String,
+pub struct LinkByTypeIr<Path = String> {
+    pub data_path: Path,
     pub link_item: String,
 }
 
 /// Canonical `<xr:Link>` entry inside `<ChoiceParameterLinks>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChoiceParameterLinkIr {
+pub struct ChoiceParameterLinkIr<Path = String> {
     pub name: String,
-    pub data_path: String,
+    pub data_path: Path,
     pub value_change: String,
 }
 
