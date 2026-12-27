@@ -592,48 +592,75 @@ fn early_xml_221_root_properties_and_mobile_flags_survive_bootstrap_and_export()
         "<app:functionality><app:functionality>Biometrics</app:functionality><app:use>true</app:use></app:functionality>",
         "</UsedMobileApplicationFunctionalities>",
     );
-    for (properties, flags, expected, windows, migration) in [
+    let tabs = concat!(
+        "<ClientApplicationWindowsOpeningVariant>OpenDataInTabs</ClientApplicationWindowsOpeningVariant>",
+        "<Version85InterfaceMigrationMode>Use</Version85InterfaceMigrationMode>",
+    );
+    let root_xml = |properties: &str, flags: &str| {
+        configuration()
+            .replace("version=\"2.20\"", "version=\"2.21\"")
+            .replace("Version8_3_24", "Version8_5_1")
+            .replace("English", "Russian")
+            .replace("<Comment/>", &format!("<Comment/>{properties}{flags}"))
+    };
+    let execute = |platform: &str, action: &str, input: &Path, output: &Path| {
+        let matches = CfArgs::augment_args(clap::Command::new("cf"))
+            .try_get_matches_from([
+                "cf".as_ref(),
+                action.as_ref(),
+                input.as_os_str(),
+                output.as_os_str(),
+                "--platform".as_ref(),
+                platform.as_ref(),
+            ])
+            .unwrap();
+        run(CfArgs::from_arg_matches(&matches).unwrap())
+    };
+    for (platform, properties, flags, expected, windows, migration) in [
+        ("8.5.1.1150", tabs, one, vec![0], "OpenDataInTabs", "Use"),
+        ("8.5.1.1529", tabs, one, vec![0], "OpenDataInTabs", "Use"),
         (
+            "8.5.1.1150",
             early,
             mobile.as_str(),
             enabled.clone(),
             "OpenDataInDialogs",
             "DontUse",
         ),
-        ("", mobile.as_str(), enabled, "OpenDataInTabs", "Use"),
         (
+            "8.5.1.1529",
+            early,
+            mobile.as_str(),
+            enabled.clone(),
+            "OpenDataInDialogs",
+            "DontUse",
+        ),
+        (
+            "8.5.1",
+            "",
+            mobile.as_str(),
+            enabled,
+            "OpenDataInTabs",
+            "Use",
+        ),
+        (
+            "8.5.1",
             "",
             "<UsedMobileApplicationFunctionalities/>",
             vec![],
             "OpenDataInTabs",
             "Use",
         ),
-        ("", one, vec![0], "OpenDataInTabs", "Use"),
+        ("8.5.1", "", one, vec![0], "OpenDataInTabs", "Use"),
     ] {
-        let xml = configuration()
-            .replace("version=\"2.20\"", "version=\"2.21\"")
-            .replace("Version8_3_24", "Version8_5_1")
-            .replace("English", "Russian")
-            .replace("<Comment/>", &format!("<Comment/>{properties}{flags}"));
+        let xml = root_xml(properties, flags);
         let scratch = Scratch::new();
         let source = scratch.source("Configuration.xml", &xml);
         let cf = scratch.0.join("early.cf");
         let output = scratch.0.join("export");
-        let execute = |action: &str, input: &Path, output: &Path| {
-            let matches = CfArgs::augment_args(clap::Command::new("cf"))
-                .try_get_matches_from([
-                    "cf".as_ref(),
-                    action.as_ref(),
-                    input.as_os_str(),
-                    output.as_os_str(),
-                    "--platform".as_ref(),
-                    "8.5.1".as_ref(),
-                ])
-                .unwrap();
-            run(CfArgs::from_arg_matches(&matches).unwrap()).unwrap()
-        };
-        assert!(execute("bootstrap", &source, &cf).ok());
-        let CfCommandReport::Export(report) = execute("export", &cf, &output) else {
+        assert!(execute(platform, "bootstrap", &source, &cf).unwrap().ok());
+        let CfCommandReport::Export(report) = execute(platform, "export", &cf, &output).unwrap()
+        else {
             panic!("expected a CF export report");
         };
         assert_eq!(report.source_version, "2.21");
@@ -650,12 +677,58 @@ fn early_xml_221_root_properties_and_mobile_flags_survive_bootstrap_and_export()
         ] {
             assert!(root.contains(&property), "missing {property}: {root}");
         }
+        for tag in [
+            "ClientApplicationWindowsOpenVariant",
+            "Version85InterfaceMigrationMode",
+        ] {
+            assert_eq!(
+                root.matches(&format!("<{tag}")).count(),
+                1,
+                "{platform}: {tag}"
+            );
+        }
+        for alias in [
+            "ClientApplicationWindowsOpeningVariant",
+            "InterfaceVersion85ConvertationMode",
+        ] {
+            assert!(!root.contains(alias), "{platform} retained {alias}");
+        }
         assert_eq!(root.matches("<app:use>").count(), 38);
         let doc = XmlReader::from_slice(root.as_bytes()).unwrap();
         assert_eq!(
             ibcmd_xml::metadata::parse_configuration_mobile_functionalities(&doc).unwrap(),
             Some(expected)
         );
+    }
+
+    for (properties, reason) in [
+        (
+            format!(
+                "{tabs}<ClientApplicationWindowsOpenVariant>OpenDataInTabs</ClientApplicationWindowsOpenVariant>"
+            ),
+            "ClientApplicationWindowsOpeningVariant duplicates another property",
+        ),
+        (
+            tabs.replace(">Use<", ">Future<"),
+            "Version85InterfaceMigrationMode \"Future\" has unsupported storage",
+        ),
+    ] {
+        let xml = root_xml(&properties, one);
+        for platform in ["8.5.1.1150", "8.5.1.1529"] {
+            let scratch = Scratch::new();
+            let source = scratch.source("Configuration.xml", &xml);
+            let cf = scratch.0.join("blocked.cf");
+            let error = execute(platform, "bootstrap", &source, &cf).unwrap_err();
+            let CfCommandReport::Bootstrap(report) = error.report() else {
+                panic!("expected a CF bootstrap error");
+            };
+            assert!(
+                report.errors.iter().any(|e| e.message.contains(reason)),
+                "{platform}: {error}"
+            );
+            assert!(report.publication.is_none());
+            assert!(!cf.try_exists().unwrap(), "{platform} published {cf:?}");
+        }
     }
 }
 

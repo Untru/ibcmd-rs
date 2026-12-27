@@ -779,17 +779,13 @@ impl PreparedConfiguration {
 /// the values 8.5 gives a configuration without them, which it prints for a
 /// `{68,...}` tuple as `OpenDataInDialogs` and `DontUse` (ERP УХ under
 /// 8.5.1.1150). Which of the two fields holds which property is not known;
-/// any other pair is refused. `true` for the second pair.
-fn v76_defaults_of_8_3(tuple: &[Brace]) -> Result<bool> {
-    let pair = (
-        serialize(item(tuple, 67)?).replace("\r\n", ""),
-        serialize(item(tuple, 68)?).replace("\r\n", ""),
-    );
-    match (pair.0.as_str(), pair.1.as_str()) {
-        ("0", "0") => Ok(false),
-        ("1", "1") => Ok(true),
-        (a, b) => bail!("Configuration fields 67, 68 hold {a}, {b}; no known configuration does"),
-    }
+/// Any other pair is refused.
+fn v76_window_migration(tuple: &[Brace]) -> Result<cfg::WindowMigration> {
+    let first = serialize(item(tuple, 67)?).replace("\r\n", "");
+    let second = serialize(item(tuple, 68)?).replace("\r\n", "");
+    cfg::WindowMigration::from_stored(&first, &second).ok_or_else(|| {
+        anyhow!("Configuration fields 67, 68 hold {first}, {second}; no known configuration does")
+    })
 }
 
 /// A field the compiler writes as a constant: checked, not decoded.
@@ -926,7 +922,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         && own_shape == ConfigurationShape::V68
         && atom(item(t, 0)?)? == ConfigurationRecordLayout::V79_TAG
         && matches!(stored_compatibility(t)?, 80327 | VERSION_8_1_PACKED)
-        && v76_defaults_of_8_3(t)?
+        && v76_window_migration(t)? == cfg::WindowMigration::DIALOGS
         && ConfigurationRecordLayout::is_legacy_projection_854(
             atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
             atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,
@@ -937,7 +933,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         || shape == ConfigurationShape::V76
             && own_shape == ConfigurationShape::V68
             && stored_compatibility(t)? == 80327
-            && v76_defaults_of_8_3(t)?
+            && v76_window_migration(t)? == cfg::WindowMigration::DIALOGS
             && ConfigurationRecordLayout::is_8327_projection(
                 &context.version,
                 atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
@@ -987,8 +983,8 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             for (index, expected) in [(61, "0"), (63, "0"), (66, "0")] {
                 expect(t, index, expected)?;
             }
-            // 67 and 68 are read below (`v76_defaults_of_8_3`).
-            v76_defaults_of_8_3(t)?;
+            // 67 and 68 are read below (`v76_window_migration`).
+            v76_window_migration(t)?;
             for index in 69..77 {
                 expect(t, index, nil)?;
             }
@@ -1396,8 +1392,12 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     push(share_types);
     // A tuple older than 8.5 read by 8.5 gets the defaults 8.5 gives such a
     // configuration (ERP УХ); the 8.5 tuple stores either БСП's set or those
-    // same defaults (`v76_defaults_of_8_3`), checked above.
-    let tuple_8_5_1 = shape == ConfigurationShape::V76 && !v76_defaults_of_8_3(t)?;
+    // same defaults (`v76_window_migration`), checked above.
+    let pair = if shape == ConfigurationShape::V76 {
+        v76_window_migration(t)?
+    } else {
+        cfg::WindowMigration::DIALOGS
+    };
     if xml_2_21 {
         push(leaf(
             "MainClientApplicationWindowInterfaceVariant",
@@ -1407,14 +1407,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     }
     push(leaf("MainClientApplicationWindowMode", "Normal"));
     if xml_2_21 {
-        push(leaf(
-            "ClientApplicationWindowsOpenVariant",
-            if tuple_8_5_1 {
-                "OpenDataInTabs"
-            } else {
-                "OpenDataInDialogs"
-            },
-        ));
+        push(leaf(cfg::F_WINDOWS_OPEN_VARIANT.0, pair.window));
     }
     push(el("DefaultInterface"));
     if xml_2_21 {
@@ -1461,10 +1454,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     }
     push(property(cfg::F_INTERFACE_COMPAT_MODE)?);
     if xml_2_21 {
-        push(leaf(
-            "Version85InterfaceMigrationMode",
-            if tuple_8_5_1 { "Use" } else { "DontUse" },
-        ));
+        push(leaf(cfg::F_INTERFACE_MIGRATION.0, pair.migration));
     }
     push(leaf("DatabaseTablespacesUseMode", "DontUse"));
     push(property(cfg::F_COMPATIBILITY_MODE)?);
