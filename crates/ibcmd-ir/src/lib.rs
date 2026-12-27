@@ -18,6 +18,7 @@ pub mod md_header;
 pub mod migrate;
 pub mod picture_codec;
 pub mod register_codec;
+mod service_storage;
 pub mod si_project;
 pub mod style_codec;
 pub mod type_pattern;
@@ -27,9 +28,9 @@ pub mod xml_codec;
 
 pub use ir::{
     BorderIr, CharacteristicIr, ChoiceParameterIr, ChoiceParameterLinkIr, ColorIr, DbWriteCompat,
-    FontIr, FontKindIr, FormIr, GeneratedTypeIr, InvalidWireValue, IrObject, IrValue, LinkByTypeIr,
-    MapResolver, OwnedChildRefIr, PictureIr, RefResolver, StandardAttributeIr, StyleValueIr,
-    TypedValueIr, XdtoPackageRef, check_profile_representability, check_schema_representability,
-    validate_profile_compatibility,
+    FontIr, FontKindIr, FontReference, FormIr, GeneratedTypeIr, InvalidWireValue, IrObject,
+    IrValue, LinkByTypeIr, MapResolver, OwnedChildRefIr, PictureIr, RefResolver,
+    StandardAttributeIr, StyleValueIr, TypedValueIr, XdtoPackageRef,
+    check_profile_representability, check_schema_representability, validate_profile_compatibility,
 };
 pub use md_header::{MdObjectHeader, ObjectBelonging, PropertyState};
