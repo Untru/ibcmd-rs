@@ -244,6 +244,13 @@ fn write_edt_object_body(
         let Some(value) = object.get(spec.id) else {
             continue;
         };
+        let projected;
+        let value = if let IrValue::StoredList(list) = value {
+            projected = list.project(spec.id, resolver)?;
+            &projected
+        } else {
+            value
+        };
         if edt.implicit_default.is_some()
             && value.matches_default(edt.implicit_default)
             && !(extension.is_some() && spec.id == F_LINE_NUMBER_LENGTH)
@@ -251,7 +258,9 @@ fn write_edt_object_body(
             continue;
         }
         match (value, edt.list_mode) {
-            (IrValue::Pending(_), _) => anyhow::bail!("cannot encode unresolved metadata field"),
+            (IrValue::Pending(_) | IrValue::StoredList(_), _) => {
+                anyhow::bail!("cannot encode unresolved metadata field")
+            }
             (IrValue::Bool(b), _) => {
                 out.push_str(&format!(
                     "{field_indent}<{}>{}</{}>{eol}",
@@ -280,7 +289,19 @@ fn write_edt_object_body(
                     edt.tag,
                     field_indent,
                     eol,
-                ));
+                    resolver,
+                )?);
+            }
+            (IrValue::Handler { module, method }, _) => {
+                let name = crate::service_storage::handler_name(module, method, resolver)?;
+                if !name.is_empty() {
+                    out.push_str(&format!(
+                        "{field_indent}<{}>{}</{}>{eol}",
+                        edt.tag,
+                        escape_xml(&name),
+                        edt.tag
+                    ));
+                }
             }
             (IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s), _) => {
                 if !s.is_empty() {
@@ -424,7 +445,12 @@ fn write_edt_object_body(
             }
             (IrValue::XdtoPackages(items), _) => {
                 for item in items {
+                    let projected;
                     let (xsi_type, text) = match item {
+                        XdtoPackageRef::Uuid(id) => {
+                            projected = crate::service_storage::package_name(id, resolver)?;
+                            ("core:ReferenceValue", projected.as_str())
+                        }
                         XdtoPackageRef::Reference(r) => ("core:ReferenceValue", r.as_str()),
                         XdtoPackageRef::Namespace(ns) => ("core:StringValue", ns.as_str()),
                     };
@@ -482,7 +508,8 @@ fn write_edt_object_body(
                     edt.tag,
                     field_indent,
                     eol,
-                ));
+                    resolver,
+                )?);
             }
             (IrValue::StyleValue(value), _) => {
                 out.push_str(&crate::style_codec::encode_style_value_edt(
@@ -490,7 +517,8 @@ fn write_edt_object_body(
                     edt.tag,
                     field_indent,
                     eol,
-                ));
+                    resolver,
+                )?);
             }
             (IrValue::TypePattern(pattern), _) => {
                 if crate::type_pattern::is_empty_pattern(pattern) {
@@ -548,7 +576,7 @@ fn write_edt_object_body(
     }
 
     if let Some(child_tag) = schema.child_edt_tag {
-        for child in &object.child_names {
+        for child in crate::list_storage::child_names(object, resolver)?.iter() {
             out.push_str(&format!(
                 "{field_indent}<{child_tag}>{}</{child_tag}>{eol}",
                 escape_xml(child)
@@ -1233,7 +1261,7 @@ fn decode_edt_node_preserving(
                 check_enum_color(&color)?;
                 object.set(
                     spec.id,
-                    IrValue::Str(crate::style_codec::encode_color_designer(&color)),
+                    IrValue::Str(crate::style_codec::encode_color_designer(&color, resolver)?),
                 );
             }
             ValueKind::Color => {
@@ -1531,6 +1559,7 @@ fn decode_edt_node_preserving(
     }
 
     crate::command_storage::bind_command(&mut object, resolver)?;
+    crate::service_storage::bind(&mut object, resolver)?;
     let mut header = crate::ir::header_from_fields(&object, schema, &object.uuid);
     if enum_manager {
         let guid = ibcmd_format_schema::extension_properties::guid_for("Enum", "ManagerModule")

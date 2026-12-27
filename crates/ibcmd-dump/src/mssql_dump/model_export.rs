@@ -28,6 +28,10 @@ use ibcmd_metadata_model::metadata_model::export::{
 };
 use ibcmd_metadata_model::metadata_model::index::ConfigIndex;
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
+use ibcmd_metadata_model::metadata_model::{
+    command_references::{self, Diagnostic, InvalidReferences, ReferenceCode},
+    export::{ServiceDescriptor, StyleDescriptor},
+};
 
 /// Whether the export keeps its research summaries (the model plan, the
 /// name index) off stderr: the drop-in `infobase config export` prints only
@@ -173,7 +177,7 @@ impl DescriptorInput {
         std::sync::Arc::ptr_eq(original, tree).then(|| self.stored.clone())
     }
 
-    fn tree(&self) -> Result<std::sync::Arc<Brace>> {
+    pub(super) fn tree(&self) -> Result<std::sync::Arc<Brace>> {
         self.tree
             .get_or_init(|| {
                 #[cfg(test)]
@@ -513,9 +517,20 @@ struct PreparedRow {
     descriptor: PreparedDescriptor,
 }
 
+fn is_style_value(kind: &str) -> bool {
+    matches!(
+        kind,
+        ibcmd_schema::metadata_kind::STYLE_ITEM_KIND
+            | ibcmd_schema::metadata_kind::PALETTE_COLOR_KIND
+    )
+}
+
 enum PreparedDescriptor {
+    Style(usize, Box<StyleDescriptor>),
     Invalid(UnsupportedDescriptorValue),
-    CommonCommand(Box<CommonCommandDescriptor>),
+    CommonCommand(usize, Box<CommonCommandDescriptor>),
+    Service(usize, Box<ServiceDescriptor>),
+    References(Vec<Diagnostic>),
     Deferred(Box<DeferredDescriptor>),
     Indexed(Box<IndexedDescriptor>),
     Configuration(Box<PreparedConfiguration>),
@@ -525,10 +540,39 @@ enum PreparedDescriptor {
 }
 
 impl PreparedDescriptor {
-    fn prepare(kind: &str, tree: &Brace, version: &str) -> Result<Option<(ObjectNames, Self)>> {
+    fn checked(kind: &str) -> bool {
+        kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND
+            || ServiceDescriptor::supports(kind)
+            || DeferredDescriptor::requires_reference_validation(kind)
+            || is_style_value(kind)
+    }
+
+    fn prepare(
+        kind: &str,
+        tree: &Brace,
+        version: &str,
+        position: usize,
+    ) -> Result<Option<(ObjectNames, Self)>> {
         if kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND {
             let (names, command) = CommonCommandDescriptor::prepare(tree, version)?;
-            return Ok(Some((names, Self::CommonCommand(Box::new(command)))));
+            return Ok(Some((
+                names,
+                Self::CommonCommand(position, Box::new(command)),
+            )));
+        }
+        if ServiceDescriptor::supports(kind) {
+            let (names, service) = ServiceDescriptor::prepare(kind, tree, version)?;
+            return Ok(Some((names, Self::Service(position, Box::new(service)))));
+        }
+        if is_style_value(kind) {
+            let (names, style) = StyleDescriptor::prepare(kind, tree, version)?;
+            return Ok(Some((names, Self::Style(position, Box::new(style)))));
+        }
+        if DeferredDescriptor::requires_reference_validation(kind) {
+            let (names, object) = DeferredDescriptor::try_prepare(kind, tree, version)
+                .with_context(|| format!("invalid stored descriptor {kind}"))?
+                .ok_or_else(|| anyhow!("unsupported stored descriptor {kind}"))?;
+            return Ok(Some((names, Self::Deferred(Box::new(object)))));
         }
         Ok(Self::prepare_other(kind, tree, version))
     }
@@ -548,10 +592,34 @@ impl PreparedDescriptor {
         Some((names, Self::Deferred(Box::new(object))))
     }
 
+    fn diagnostics(&self, index: &NameIndex) -> Vec<Diagnostic> {
+        let mut errors = match self {
+            Self::CommonCommand(row, command) => command.diagnostics(index, *row),
+            Self::Service(row, service) => service.diagnostics(index, *row),
+            // Style XML always needs the resolved name, even for extensions.
+            Self::Style(row, style) => return style.diagnostics(index, *row),
+            _ => return Vec::new(),
+        };
+        // Extensions may inherit targets outside the local name index.
+        if index.raw_unresolved_refs() {
+            errors.retain(|d| d.code != ReferenceCode::MissingTarget);
+        }
+        errors
+    }
+
     fn resolve(self, context: &ExportContext) -> Self {
+        let failures = self.diagnostics(&context.names);
+        if !failures.is_empty() {
+            return Self::References(failures);
+        }
         let xml = match self {
             Self::Indexed(object) => object.into_xml(context),
-            Self::CommonCommand(command) => command.into_xml(context),
+            Self::Deferred(object) if object.validate_before_publication() => {
+                object.render(&context.names)
+            }
+            Self::CommonCommand(_, command) => command.into_xml(context),
+            Self::Service(_, service) => service.into_xml(context),
+            Self::Style(_, style) => style.into_xml(context),
             other => return other,
         };
         match xml {
@@ -575,6 +643,7 @@ pub(super) struct ModelExport {
     source_directories: HashMap<String, PathBuf>,
     extension: bool,
     pub(super) report: ModelIndexReport,
+    reference_positions: HashMap<String, usize>,
     prepared_rows: HashMap<String, PreparedRow>,
     #[cfg(test)]
     rows_reusing_headers: std::sync::atomic::AtomicUsize,
@@ -636,6 +705,19 @@ fn descriptor_directories(plan: &ModelPlan, names: &NameIndex) -> Result<HashMap
     Ok(paths)
 }
 
+// An unchanged subsystem can still supply its children's path. The schema
+// can verify its own header on the same tree even if a property is invalid.
+fn subsystem_owner_name(kind: &str, tree: &Brace, id: &str) -> Option<String> {
+    if kind != ibcmd_format_schema::subsystem::KIND {
+        return None;
+    }
+    let names = object_names(kind, tree).ok()?;
+    names
+        .uuid
+        .eq_ignore_ascii_case(id)
+        .then_some(names.full_name)
+}
+
 impl ModelExport {
     /// The name index and the decoders' context for one export.
     pub(super) fn build(
@@ -660,14 +742,23 @@ impl ModelExport {
         // Move each top-level input to its worker. Release its raw text and
         // syntax tree as soon as the prepared object has captured its fields.
         // Indexed parallel iteration keeps the original diagnostic order.
+        // Retain original positions even if a changed row must be parsed again.
+        let mut reference_positions = HashMap::new();
         let top_level = texts
             .iter()
-            .filter_map(|row| {
+            .enumerate()
+            .filter_map(|(position, row)| {
                 let id = &row.file_name;
-                let kind = plan.kinds.get(id).copied().or_else(|| {
-                    (plan.root.as_deref() == Some(id.as_str())).then_some("Configuration")
-                })?;
-                has_names(kind).then(|| (row, kind, inputs.remove(id)))
+                let kind = plan.kind_of(id)?;
+                if PreparedDescriptor::checked(kind) {
+                    reference_positions.insert(id.clone(), position);
+                }
+                // Owned rows take part in validation and re-reads but get
+                // their qualified names in the owner pass below.
+                if plan.owned_kinds.contains_key(id) {
+                    return None;
+                }
+                has_names(kind).then(|| (position, row, kind, inputs.remove(id)))
             })
             .collect::<Vec<_>>();
         let (named, mut prepared_children) = parallel::install_memory_bound_or_inline(|| {
@@ -675,7 +766,8 @@ impl ModelExport {
                 || {
                     top_level
                         .into_par_iter()
-                        .map(|(row, kind, input)| {
+                        .map(|(position, row, kind, input)| {
+                            let mut owner_name = None;
                             let result =
                                 (|| -> Result<(ObjectNames, Option<(String, PreparedRow)>)> {
                                     let stored = raw_by_name
@@ -713,18 +805,26 @@ impl ModelExport {
                                             |text, upgraded| {
                                                 let tree = model_tree(input, text, upgraded)?;
                                                 // Incremental export has no retained inputs until
-                                                // selection. Bind commands against the same full
+                                                // selection. Bind references against the same full
                                                 // index as in an ordinary export.
-                                                let command_without_input = input.is_none()
-                                                    && kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND;
-                                                if (selected || command_without_input)
+                                                let checked_without_input = input.is_none()
+                                                    && PreparedDescriptor::checked(kind);
+                                                if (selected || checked_without_input)
                                                     && !upgraded
                                                     && let Some((names, descriptor)) =
                                                         PreparedDescriptor::prepare(
                                                             kind,
                                                             &tree,
                                                             &plan.version,
-                                                        )?
+                                                            position,
+                                                        )
+                                                        .inspect_err(|_| {
+                                                            owner_name = subsystem_owner_name(
+                                                                kind,
+                                                                &tree,
+                                                                &row.file_name,
+                                                            );
+                                                        })?
                                                 {
                                                     #[cfg(test)]
                                                     plan.count_decode(&row.file_name);
@@ -764,7 +864,11 @@ impl ModelExport {
                                     };
                                     Ok((names, prepared))
                                 })();
-                            (kind, row.file_name.as_str(), result)
+                            (
+                                kind,
+                                row.file_name.as_str(),
+                                result.map_err(|error| (error, owner_name)),
+                            )
                         })
                         .collect::<Vec<_>>()
                 },
@@ -801,13 +905,16 @@ impl ModelExport {
                         prepared_rows.insert(file_name, row);
                     }
                 }
-                Err(error) => {
+                Err((error, owner_name)) => {
+                    if let Some(name) = owner_name {
+                        index.insert_name(file_name, &name);
+                    }
                     // The name pass can reject a present value before a relative
                     // path exists. Keep that refusal with the affected row only.
                     let line = format!("{error:#}");
                     let refusal = match error.downcast_ref::<UnsupportedDescriptorValue>() {
                         Some(value) => Some(PreparedDescriptor::Invalid(value.clone())),
-                        None if kind == ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND => {
+                        None if PreparedDescriptor::checked(kind) => {
                             Some(PreparedDescriptor::Unresolved(line.clone()))
                         }
                         None => None,
@@ -887,6 +994,32 @@ impl ModelExport {
                         return Ok(names);
                     }
                     let raw = raw_for_model(input, &stored)?;
+                    if DeferredDescriptor::requires_reference_validation(kind)
+                        && input.is_none_or(|input| input.selected)
+                    {
+                        // Incremental exports do not retain the selected inputs yet.
+                        let tree = model_tree(input, &raw, false)?;
+                        let (names, descriptor) = PreparedDescriptor::prepare(
+                            kind,
+                            &tree,
+                            &plan.version,
+                            *reference_positions.get(uuid).ok_or_else(|| {
+                                anyhow!("missing source position for {kind} {uuid}")
+                            })?,
+                        )?
+                        .ok_or_else(|| anyhow!("invalid stored descriptor {kind}"))?;
+                        let names = qualify_prepared_names(kind, names, &owner_name)?;
+                        #[cfg(test)]
+                        plan.count_decode(uuid);
+                        prepared_rows.insert(
+                            uuid.clone(),
+                            PreparedRow {
+                                stored: stored.into_owned().into(),
+                                descriptor,
+                            },
+                        );
+                        return Ok(names);
+                    }
                     let ((names, tree, headers), upgraded) =
                         decode_raw_or_upgraded_used(&raw, uuid, |text, upgraded| {
                             let tree = model_tree(input, text, upgraded)?;
@@ -916,6 +1049,17 @@ impl ModelExport {
                     }
                     Err(error) => {
                         let line = format!("{error:#}");
+                        if DeferredDescriptor::requires_reference_validation(kind)
+                            && let Some(row) = raw_by_name.get(uuid.as_str())
+                        {
+                            prepared_rows.insert(
+                                uuid.clone(),
+                                PreparedRow {
+                                    stored: row.binary_bytes()?.into_owned().into(),
+                                    descriptor: PreparedDescriptor::Unresolved(line.clone()),
+                                },
+                            );
+                        }
                         let line = line.lines().next().unwrap_or_default();
                         *report
                             .failures
@@ -1069,7 +1213,7 @@ impl ModelExport {
         if let Some(trace) = &mut plan.trace {
             trace.capture(&prepared_rows);
         }
-        // Resolve and serialize each selected database or command descriptor in one
+        // Resolve and serialize each selected descriptor in one
         // worker, freeing the IR before the next job. Keep any errors local
         // to this descriptor for the normal ordered validation/output pass.
         let prepared_rows = parallel::install_memory_bound_or_inline(|| {
@@ -1088,21 +1232,35 @@ impl ModelExport {
             source_directories,
             extension: extension_context.is_some(),
             report,
+            reference_positions,
             prepared_rows,
             #[cfg(test)]
             rows_reusing_headers: Default::default(),
         })
     }
 
-    pub(super) fn is_common_command(&self, id: &str) -> bool {
-        self.plan.kind_of(id) == Some(ibcmd_schema::metadata_kind::COMMON_COMMAND_KIND)
+    pub(super) fn has_checked_references(&self, id: &str) -> bool {
+        self.plan
+            .kind_of(id)
+            .is_some_and(PreparedDescriptor::checked)
     }
 
     /// Refuse a failed projection before writing any selected descriptor.
-    /// A dependency or an unchanged command is not part of this batch.
-    pub(super) fn validate_command_publication(&self, selected: &BTreeSet<String>) -> Result<()> {
+    /// A dependency or an unchanged descriptor is not part of this batch.
+    pub(super) fn validate_reference_publication(&self, selected: &BTreeSet<String>) -> Result<()> {
+        let failures = selected
+            .iter()
+            .filter_map(|id| self.prepared_rows.get(id))
+            .filter_map(|row| match &row.descriptor {
+                PreparedDescriptor::References(errors) => Some(errors.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
+        command_references::finish(failures)?;
         for id in selected {
-            if !self.is_common_command(id) {
+            if !self.has_checked_references(id) {
                 continue;
             }
             if let Some(row) = self.prepared_rows.get(id) {
@@ -1139,7 +1297,13 @@ impl ModelExport {
         {
             let result = match &prepared.descriptor {
                 PreparedDescriptor::Unresolved(message) => Err(anyhow!("{message}")),
-                PreparedDescriptor::Indexed(_) | PreparedDescriptor::CommonCommand(_) => {
+                PreparedDescriptor::References(errors) => {
+                    Err(InvalidReferences(errors.clone()).into())
+                }
+                PreparedDescriptor::Indexed(_)
+                | PreparedDescriptor::CommonCommand(..)
+                | PreparedDescriptor::Service(..)
+                | PreparedDescriptor::Style(..) => {
                     unreachable!("each indexed row is resolved before export")
                 }
                 PreparedDescriptor::Configuration(root) => {
@@ -1187,11 +1351,30 @@ impl ModelExport {
     ) -> Result<()> {
         #[cfg(test)]
         self.plan.count_decode(file_name);
+        if PreparedDescriptor::checked(kind) {
+            return self.checked_xml(kind, file_name, tree).map(|_| ());
+        }
         if try_decode_descriptor_ir(kind, tree, &self.context)?.is_some() {
             return Ok(());
         }
         self.decode_object_for_row(kind, file_name, tree, upgraded)
             .map(|_| ())
+    }
+
+    fn checked_xml(&self, kind: &str, file_name: &str, tree: &Brace) -> Result<String> {
+        let &position = self
+            .reference_positions
+            .get(file_name)
+            .ok_or_else(|| anyhow!("missing source position for {kind} {file_name}"))?;
+        let (_, prepared) = PreparedDescriptor::prepare(kind, tree, &self.plan.version, position)?
+            .ok_or_else(|| anyhow!("unsupported descriptor {kind}"))?;
+        match prepared.resolve(&self.context) {
+            PreparedDescriptor::References(errors) => Err(InvalidReferences(errors).into()),
+            PreparedDescriptor::Invalid(value) => Err(value.into()),
+            PreparedDescriptor::Unresolved(message) => bail!("{message}"),
+            PreparedDescriptor::Xml(xml) => Ok(xml),
+            _ => bail!("unresolved descriptor {kind}"),
+        }
     }
 
     fn render_parsed_row(
@@ -1203,9 +1386,10 @@ impl ModelExport {
     ) -> Result<RenderedRow> {
         #[cfg(test)]
         self.plan.count_decode(file_name);
-        if self.is_common_command(file_name) {
-            let (_, command) = CommonCommandDescriptor::prepare(tree, &self.plan.version)?;
-            return command.into_xml(&self.context).map(RenderedRow::Xml);
+        if PreparedDescriptor::checked(kind) {
+            return self
+                .checked_xml(kind, file_name, tree)
+                .map(RenderedRow::Xml);
         }
         if let Some(xml) = try_export_descriptor_xml(kind, tree, &self.context)? {
             return Ok(RenderedRow::Xml(xml));
@@ -1234,7 +1418,8 @@ impl ModelExport {
             |tree, upgraded| self.validate_parsed_row(kind, file_name, tree, upgraded),
         );
         if let Err(error) = result
-            && (kind == ibcmd_schema::interface::InterfaceLayout::KIND
+            && (PreparedDescriptor::checked(kind)
+                || kind == ibcmd_schema::interface::InterfaceLayout::KIND
                 || error.is::<UnsupportedDescriptorValue>())
         {
             return Err(error).context("stored descriptor has an unsupported value");
@@ -2431,6 +2616,219 @@ mod tests {
     }
 
     #[test]
+    fn incremental_publication_preserves_the_subsystem_child_count_error() -> Result<()> {
+        use ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
+
+        let id = "40000000-0000-4000-8000-000000000001";
+        let header = format!(r#"{{0,{{0,0,{id}}},"Root",{{0}},""}}"#);
+        let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
+        // The complete revision 22 descriptor declares two children but stores neither.
+        let text = format!(
+            "{{1,{{22,{header},1,{{0,0}},0,{picture},{{0}},{{0,0}},1}},1,{{{SUBSYSTEM_CHILD_COLLECTION_ID},2}}}}"
+        );
+        let rows = [descriptor_row(id.into(), &parse_row(text.as_bytes())?)];
+        let audit = build_metadata_text_rows_audited(&rows);
+        assert!(audit.misses.is_empty());
+        let plan = ModelPlan::from_inputs(
+            &rows,
+            &audit.rows,
+            InfobaseConfigSourceVersion::V2_21,
+            true,
+            Default::default(),
+        );
+        assert_eq!(plan.kind_of(id), Some("Subsystem"));
+        let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
+        model.validate_reference_publication(&BTreeSet::new())?;
+        let error = model
+            .validate_reference_publication(&BTreeSet::from([id.to_owned()]))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(id)
+                && message.contains("Subsystem child collection declares 2 items, holds 0"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_publication_rejects_a_sibling_claimed_as_a_nested_child() -> Result<()> {
+        use ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
+
+        let root = "40000000-0000-4000-8000-000000000001";
+        let branch = "40000000-0000-4000-8000-000000000002";
+        let leaf = "40000000-0000-4000-8000-000000000003";
+        let subsystem = |id: &str, name: &str, children: &[&str]| -> Result<ConfigRow> {
+            let header = format!(r#"{{0,{{0,0,{id}}},"{name}",{{0}},""}}"#);
+            let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
+            let mut nested = format!("{SUBSYSTEM_CHILD_COLLECTION_ID},{}", children.len());
+            for child in children {
+                nested.push(',');
+                nested.push_str(child);
+            }
+            let text = format!(
+                "{{1,{{22,{header},1,{{0,0}},0,{picture},{{0}},{{0,0}},1}},1,{{{nested}}}}}"
+            );
+            Ok(descriptor_row(id.into(), &parse_row(text.as_bytes())?))
+        };
+        // The root already owns both children. The branch still lists the leaf
+        // in its own stored row, even though the plan assigned the leaf once.
+        let rows = [
+            subsystem(root, "Root", &[branch, leaf])?,
+            subsystem(branch, "Branch", &[leaf])?,
+            subsystem(leaf, "Leaf", &[])?,
+        ];
+        let audit = build_metadata_text_rows_audited(&rows);
+        assert!(audit.misses.is_empty());
+        // Incremental selection happens after indexing. No retained inputs
+        // are available to the parallel child preparation pass.
+        let plan = ModelPlan::from_inputs(
+            &rows,
+            &audit.rows,
+            InfobaseConfigSourceVersion::V2_21,
+            true,
+            Default::default(),
+        );
+        assert_eq!(plan.owned_kinds.get(branch), Some(&"Subsystem"));
+        let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
+        assert_eq!(
+            model
+                .plan
+                .descriptor_decodes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            rows.len(),
+            "one decode for the root and one for each owned subsystem"
+        );
+        assert_eq!(
+            model.names().name(leaf),
+            Some("Subsystem.Root.Subsystem.Leaf")
+        );
+        let mut selected = BTreeSet::from([root.to_owned(), leaf.to_owned()]);
+        model.validate_reference_publication(&selected)?;
+        selected.insert(branch.to_owned());
+        let error = model.validate_reference_publication(&selected).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(branch) && message.contains("not owned by"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn functional_option_publication_rejects_missing_content_uuid() -> Result<()> {
+        use crate::test_scratch::TestScratch;
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        let version = InfobaseConfigSourceVersion::V2_21;
+        let mut context = DescriptorContext::standalone(version.as_str());
+        context.index = ConfigIndex::build(&root)?;
+        let flag = context.index.uuid_of("Constant.CovFlag").unwrap();
+        let option = context
+            .index
+            .uuid_of("FunctionalOption.CovTemplate_FO")
+            .unwrap();
+        let relative = "FunctionalOptions/CovTemplate_FO.xml";
+        let path = root.join(relative);
+        let template = std::fs::read_to_string(&path)?;
+        assert!(template.contains("<Location>Constant.CovFlag</Location>"));
+        let flag_path = root.join("Constants/CovFlag.xml");
+        let constant = compile_descriptor(
+            "Constant",
+            &flag_path,
+            &std::fs::read(&flag_path)?,
+            &context,
+        )?;
+        let missing = "8247f624-3ad0-4eaa-a95b-dcb09fc3e7f2";
+        assert!(
+            NameIndex::from_config_index(&context.index)
+                .name(missing)
+                .is_none()
+        );
+
+        // The Boolean location is present in both batches. Only the content target changes.
+        for target in [flag, missing] {
+            let item = format!("<xr:Object>{target}</xr:Object>");
+            let xml = template.replace("<Content/>", &format!("<Content>{item}</Content>"));
+            assert!(xml.contains(&item));
+            let bytes = compile_descriptor("FunctionalOption", &path, xml.as_bytes(), &context)?;
+            let rows = vec![
+                descriptor_row(option.into(), &parse_row(&bytes)?),
+                descriptor_row(flag.into(), &parse_row(&constant)?),
+            ];
+            let out = TestScratch::new("ir-1480-publication");
+            let result = dump_table_rows_with_options(
+                &out, "Config", rows, false, false, false, true, version,
+            );
+            let output = out.join(relative);
+            if target == flag {
+                assert_eq!(result?.metadata_xml_rows, 2);
+                let written = std::fs::read_to_string(output)?;
+                assert!(written.contains("<xr:Object>Constant.CovFlag</xr:Object>"));
+            } else {
+                let error = result.err().expect("missing content must stop publication");
+                assert!(format!("{error:#}").contains(missing), "{error:#}");
+                assert!(!output.exists());
+                assert!(!out.join("Constants/CovFlag.xml").exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_palette_refuses_a_missing_style_before_publication() {
+        let owner = "11111111-2222-4333-8444-555555555555";
+        let target = "11111111-2222-4333-8444-666666666666";
+        let header = format!(
+            r#"{{3,{{1,0,{owner}}},"Example",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+        );
+        let wire = format!("{{1,{{0,{header},{{4,3,{{0,{target}}},3}}}},0}}");
+        let tree = parse_row(wire.as_bytes()).unwrap();
+        let rows = [descriptor_row(owner.to_owned(), &tree)];
+        let selected = BTreeSet::from([owner.to_owned()]);
+        for retain in [true, false] {
+            let (audit, mut inputs) = audit_for_model(&rows, true);
+            if !retain {
+                inputs.clear();
+            }
+            let mut plan = ModelPlan::from_inputs(
+                &rows,
+                &audit.rows,
+                InfobaseConfigSourceVersion::V2_21,
+                true,
+                inputs,
+            );
+            plan.kinds.insert(owner.to_owned(), "PaletteColor");
+            let model =
+                ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None).unwrap();
+            model
+                .validate_reference_publication(&BTreeSet::new())
+                .unwrap();
+            let err = model.validate_reference_publication(&selected).unwrap_err();
+            let failures = &err.downcast_ref::<InvalidReferences>().unwrap().0;
+            assert_eq!(failures.len(), 1);
+            assert_eq!((failures[0].row, failures[0].owner.as_str()), (0, owner));
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("MissingTarget") && message.contains(target),
+                "{message}"
+            );
+            assert!(
+                model
+                    .validate_descriptor_values(owner, &rows[0].binary_bytes().unwrap())
+                    .is_err()
+            );
+            assert!(
+                model
+                    .render_parsed_row("PaletteColor", owner, &tree, false)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn referenced_descriptors_use_one_decode_for_qualified_names_and_xml() {
         use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
         let kinds = [
@@ -2555,7 +2953,7 @@ mod tests {
                     .any(|row| matches!(row.descriptor, PreparedDescriptor::Xml(_)))
             );
             let selected: BTreeSet<_> = commands.iter().map(|row| row.file_name.clone()).collect();
-            model.validate_command_publication(&selected).unwrap();
+            model.validate_reference_publication(&selected).unwrap();
             let ready_only = incomplete
                 .prepared_rows
                 .iter()
@@ -2563,17 +2961,26 @@ mod tests {
                 .map(|(id, _)| id.clone())
                 .collect();
             incomplete
-                .validate_command_publication(&ready_only)
+                .validate_reference_publication(&ready_only)
                 .unwrap();
             let error = incomplete
-                .validate_command_publication(&selected)
+                .validate_reference_publication(&selected)
                 .unwrap_err();
-            assert!(format!("{error:#}").contains("unresolved CommandGroup"));
+            let diagnostic = &error.downcast_ref::<InvalidReferences>().unwrap().0[0];
+            assert_eq!(
+                diagnostic.expected,
+                ibcmd_format_schema::command_group::KIND
+            );
+            let id = diagnostic.owner.as_str();
+            let refusal = incomplete
+                .validate_descriptor_values(id, &stored[id])
+                .unwrap_err();
+            assert!(refusal.is::<InvalidReferences>());
             let err =
                 extension::render_base_descriptors(Some(&incomplete), &audit.rows, &ids, &stored)
                     .unwrap_err();
             assert!(
-                format!("{err:#}").contains("unresolved CommandGroup"),
+                format!("{err:#}").contains("expected CommandGroup"),
                 "{platform}: {err:#}"
             );
         }
@@ -2704,6 +3111,216 @@ mod tests {
     }
 
     #[test]
+    fn selected_service_references_fail_in_source_order_before_publication() {
+        use ibcmd_format_schema::{ObjectKind, ProfileId, md_object::F_NAME, scheduled_job};
+        use ibcmd_ir::{IrObject, IrValue, MapResolver, brace_codec::encode_scheduled_job_row};
+        use ibcmd_metadata_model::metadata_model::command_references::{
+            InvalidReferences, ReferenceCode,
+        };
+        let first = "ffffffff-0000-4000-8000-000000000001";
+        let last = "11111111-0000-4000-8000-000000000002";
+        let missing = "aaaaaaaa-0000-4000-8000-000000000003";
+        for (profile, version) in [
+            (ProfileId::V8_3_27, InfobaseConfigSourceVersion::V2_20),
+            (ProfileId::V8_5_1, InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let job = |id: &str, name: &str, target: &str| {
+                let mut object = IrObject::new(ObjectKind::ScheduledJob, id);
+                object.set(F_NAME, IrValue::Str(name.into()));
+                object.set(
+                    scheduled_job::F_METHOD_NAME,
+                    IrValue::Handler {
+                        module: target.into(),
+                        method: "Run".into(),
+                    },
+                );
+                let tree =
+                    encode_scheduled_job_row(&object, profile, &MapResolver::default()).unwrap();
+                descriptor_row(id.into(), &tree)
+            };
+            // Source order deliberately opposes the sorted selection.
+            let rows = [job(first, "First", missing), job(last, "Last", first)];
+            let (audit, inputs) = audit_for_model(&rows, true);
+            let mut plan = ModelPlan::from_inputs(&rows, &audit.rows, version, true, inputs);
+            for row in &rows {
+                plan.kinds
+                    .insert(row.file_name.clone(), scheduled_job::KIND);
+            }
+            let model =
+                ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None).unwrap();
+            let original = rows[0].binary_bytes().unwrap();
+            let missing_error = model
+                .validate_descriptor_values(first, &original)
+                .unwrap_err();
+            assert_eq!(
+                missing_error.downcast_ref::<InvalidReferences>().unwrap().0[0].code,
+                ReferenceCode::MissingTarget
+            );
+            let retry = job(first, "First", last);
+            let retry_bytes = retry.binary_bytes().unwrap();
+            let refusal = model
+                .validate_descriptor_values(first, &retry_bytes)
+                .unwrap_err();
+            assert_eq!(
+                refusal.downcast_ref::<InvalidReferences>().unwrap().0[0].code,
+                ReferenceCode::WrongKind
+            );
+            let changed_row = job(last, "Last", missing);
+            let changed = changed_row.binary_bytes().unwrap();
+            for refusal in [
+                model
+                    .validate_descriptor_values(last, &changed)
+                    .unwrap_err(),
+                model
+                    .export_row(&audit.rows[1], &changed)
+                    .unwrap()
+                    .err()
+                    .unwrap(),
+            ] {
+                let failures = &refusal.downcast_ref::<InvalidReferences>().unwrap().0;
+                assert_eq!(failures.len(), 1);
+                assert_eq!(
+                    (
+                        failures[0].row,
+                        failures[0].owner.as_str(),
+                        failures[0].code
+                    ),
+                    (1, last, ReferenceCode::MissingTarget)
+                );
+            }
+            let selected = BTreeSet::from([first.to_owned(), last.to_owned()]);
+            let err = model.validate_reference_publication(&selected).unwrap_err();
+            let failures = &err.downcast_ref::<InvalidReferences>().unwrap().0;
+            assert_eq!(failures.len(), 2);
+            assert_eq!(
+                (
+                    failures[0].row,
+                    failures[0].owner.as_str(),
+                    failures[0].code
+                ),
+                (0, first, ReferenceCode::MissingTarget)
+            );
+            assert_eq!(
+                (
+                    failures[1].row,
+                    failures[1].owner.as_str(),
+                    failures[1].code
+                ),
+                (1, last, ReferenceCode::WrongKind)
+            );
+            let one = model
+                .validate_reference_publication(&BTreeSet::from([last.to_owned()]))
+                .unwrap_err();
+            assert_eq!(
+                one.downcast_ref::<InvalidReferences>().unwrap().0,
+                failures[1..]
+            );
+            model
+                .validate_reference_publication(&BTreeSet::new())
+                .unwrap();
+            let stored = rows
+                .iter()
+                .map(|r| (r.file_name.as_str(), r.binary_bytes().unwrap()))
+                .collect();
+            assert!(
+                extension::render_base_descriptors(Some(&model), &audit.rows, &selected, &stored)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_service_reference_preserves_previous_export_on_overwrite() {
+        use ibcmd_format_schema::{DESIGN_TIME_REFERENCE_CLASS_ID, web_service};
+        let missing = "aaaaaaaa-0000-4000-8000-000000000004";
+        for (platform, version) in [
+            ("8.3.27.2214", InfobaseConfigSourceVersion::V2_20),
+            ("8.5.1.1529", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let (root, archive) = measurements::combined_archive(platform);
+            let index = ConfigIndex::build(&root.join("native")).unwrap();
+            let id = index.objects["WebService.CovTemplate"].uuid.as_str();
+            let header = owner_header(id, "CovTemplate");
+            let collection = web_service::WEB_OPERATIONS_COLLECTION_ID;
+            let reference = DESIGN_TIME_REFERENCE_CLASS_ID;
+            let wire = format!(
+                r##"{{1,{{4,"http://example.invalid/ws",{header},{{0,1,{{"#",{reference},{{1,{missing}}}}}}},"order.1cws",{{1,"{missing}"}},0,20}},1,{{{collection},0}}}}"##
+            );
+            let packed = ibcmd_module_blob::deflate_raw(wire.as_bytes()).unwrap();
+            let dir = crate::test_scratch::TestScratch::new("overwrite-xdto");
+            let previous = dir.join("previous.xml");
+            fs::write(&previous, b"<previous/>").unwrap();
+            let check = |error: anyhow::Error| {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("MissingTarget") && message.contains(missing),
+                    "{message}"
+                );
+                assert_eq!(fs::read(&previous).unwrap(), b"<previous/>");
+                assert_eq!(count_output_files(&dir).unwrap(), 1);
+            };
+            check(
+                export_packed_entries_to_source(
+                    platform,
+                    vec![(id.into(), packed.clone())],
+                    &dir,
+                    true,
+                    version,
+                    None,
+                )
+                .err()
+                .unwrap(),
+            );
+
+            let rows =
+                offline_rows::OfflineRows::from_memory(archive.entries().iter().map(|entry| {
+                    let name = entry.name().to_string();
+                    let bytes = if name == id {
+                        packed.clone()
+                    } else {
+                        entry.payload().to_vec()
+                    };
+                    (name, std::sync::Arc::new(bytes))
+                }));
+            let _engine = ibcmd_cancel::engine();
+            let _active = offline_rows::activate_rows(rows).unwrap();
+            let plan = MssqlExportInventoryPlan::new(
+                MssqlConfigurationTableRole::Current,
+                false,
+                true,
+                true,
+                false,
+                true,
+            );
+            check(
+                dump_table_rows_streamed(
+                    &crate::sql::SqlExec::detached("synthetic service"),
+                    "",
+                    &BTreeSet::new(),
+                    plan,
+                    &dir,
+                    true,
+                    false,
+                    false,
+                    true,
+                    true,
+                    version,
+                    MoxelChartSeriesAutomaticName::Stored,
+                    false,
+                    None,
+                    false,
+                    true,
+                    None,
+                    false,
+                    None,
+                )
+                .err()
+                .unwrap(),
+            );
+        }
+    }
+
+    #[test]
     fn scheduled_job_resolves_a_module_stored_after_it() {
         use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
         use std::sync::Arc;
@@ -2778,14 +3395,14 @@ mod tests {
                     .prepared_rows
                     .get(&rows[0].file_name)
                     .map(|r| &r.descriptor),
-                Some(PreparedDescriptor::Deferred(_))
+                Some(PreparedDescriptor::Xml(_))
             ));
             assert!(matches!(
                 partial
                     .prepared_rows
                     .get(&rows[0].file_name)
                     .map(|r| &r.descriptor),
-                Some(PreparedDescriptor::Deferred(_))
+                Some(PreparedDescriptor::Xml(_))
             ));
             let job = partial
                 .export_row(&index[0], &rows[0].binary_bytes().unwrap())
@@ -2934,6 +3551,7 @@ mod tests {
             source_directories,
             extension: false,
             report: ModelIndexReport::default(),
+            reference_positions: HashMap::new(),
             prepared_rows: HashMap::new(),
             rows_reusing_headers: Default::default(),
         };

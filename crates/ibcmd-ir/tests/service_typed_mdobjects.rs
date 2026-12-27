@@ -171,6 +171,14 @@ fn assert_full_round_trip(
     for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
         // 1. IR -> Brace -> IR -> Brace (byte-identical)
         let brace_a = encode_row(object, profile, resolver).expect("encode brace A");
+        if matches!(
+            kind,
+            ObjectKind::ScheduledJob | ObjectKind::EventSubscription
+        ) {
+            let empty = MapResolver::default();
+            let stored = decode_row(&brace_a, profile, &empty).expect("decode before indexing");
+            assert_eq!(encode_row(&stored, profile, &empty).unwrap(), brace_a);
+        }
         let from_brace = decode_row(&brace_a, profile, resolver).expect("decode brace A");
         let brace_b = encode_row(&from_brace, profile, resolver).expect("encode brace B");
         assert_eq!(
@@ -577,9 +585,7 @@ fn session_parameter_round_trips_brace_xml_and_edt() {
     );
 }
 
-#[test]
-fn common_attribute_data_separation_and_content_round_trip() {
-    let resolver = synthetic_resolver();
+fn synthetic_common_attribute() -> IrObject {
     let mut obj = IrObject::new(ObjectKind::CommonAttribute, U_CA);
     obj.set(F_NAME, IrValue::Str("TenantSeparator".to_owned()));
     obj.set(
@@ -714,6 +720,13 @@ fn common_attribute_data_separation_and_content_round_trip() {
         IrValue::Enum(Some("Use".to_owned())),
     );
 
+    obj
+}
+
+#[test]
+fn common_attribute_data_separation_and_content_round_trip() {
+    let resolver = synthetic_resolver();
+    let obj = synthetic_common_attribute();
     assert_full_round_trip(
         &obj,
         &resolver,
@@ -828,6 +841,39 @@ fn functional_option_and_parameter_round_trip() {
         encode_functional_option_row,
         decode_functional_option_row,
     );
+
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        let mut row = encode_functional_option_row(&fo, profile, &resolver).unwrap();
+        let stored =
+            decode_functional_option_row(&row, profile, &ibcmd_ir::list_storage::StoredIds)
+                .unwrap();
+        assert_eq!(
+            encode_functional_option_row(&stored, profile, &MapResolver::default()).unwrap(),
+            row
+        );
+        let mut renamed = synthetic_resolver();
+        renamed.insert("Catalog.Products", U_CAT);
+        renamed.insert("Catalog.Products.Attribute.Client", U_CAT_ATTR);
+        renamed.insert("CommonForm.Select", U_COMMON_FORM);
+        for text in [
+            encode_metadata_xml_with_resolver(&stored, profile, &renamed).unwrap(),
+            encode_edt_mdo_with_resolver(&stored, profile, &renamed).unwrap(),
+        ] {
+            let first = text.find(">Catalog.Products<").unwrap();
+            let second = text.find(">Catalog.Products.Attribute.Client<").unwrap();
+            assert!(first < second && second < text.find(">CommonForm.Select<").unwrap());
+        }
+        // The outer packet is valid. The MDObjectRef inside must still be {1,uuid}.
+        let content = &mut row.as_list_mut().unwrap()[1].as_list_mut().unwrap()[3];
+        let entry = &mut content.as_list_mut().unwrap()[2];
+        let packet = &mut entry.as_list_mut().unwrap()[2];
+        let reference = &mut packet.as_list_mut().unwrap()[1];
+        reference.as_list_mut().unwrap()[2] = parse(&format!("{{0,{U_CAT}}}"));
+        assert!(
+            decode_functional_option_row(&row, profile, &ibcmd_ir::list_storage::StoredIds)
+                .is_err()
+        );
+    }
 
     // Non-empty FunctionalOptionsParameter
     let mut fop = IrObject::new(ObjectKind::FunctionalOptionsParameter, U_FOP);
@@ -1249,4 +1295,201 @@ fn common_attribute_content_requires_one_pair_per_declared_item() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn compact_use_preserves_order_and_rejects_invalid_references() {
+    use ibcmd_ir::typed_value::metadata_ref_uuid;
+
+    let first = "Catalog.SyntheticItems";
+    let second = "Catalog.SyntheticLocations";
+    let second_id = "11111111-4444-4000-8000-000000000099";
+    let partial = synthetic_resolver();
+    let mut index = synthetic_resolver();
+    index.insert(second, second_id);
+    let mut scope = IrObject::new(ObjectKind::FunctionalOptionsParameter, U_FOP);
+    scope.set(F_NAME, IrValue::Str("SyntheticScope".into()));
+    scope.set(F_SYNONYM, IrValue::Localized(Vec::new()));
+    scope.set(F_COMMENT, IrValue::Str(String::new()));
+    let field = functional_options_parameter::F_USE;
+
+    for (names, ids) in [
+        ([first, second], [U_CAT, second_id]),
+        ([second, first], [second_id, U_CAT]),
+    ] {
+        scope.set(field, IrValue::RefList(names.map(String::from).to_vec()));
+        assert_full_round_trip(
+            &scope,
+            &index,
+            encode_functional_options_parameter_row,
+            decode_functional_options_parameter_row,
+        );
+        let expected = Brace::List(vec![
+            Brace::num(0),
+            Brace::num(2),
+            metadata_ref_uuid(ids[0]),
+            metadata_ref_uuid(ids[1]),
+        ]);
+        for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+            let row = encode_functional_options_parameter_row(&scope, profile, &index).unwrap();
+            assert_eq!(row.as_list().unwrap()[1].as_list().unwrap()[2], expected);
+            let stored = decode_functional_options_parameter_row(
+                &row,
+                profile,
+                &ibcmd_ir::list_storage::StoredIds,
+            )
+            .unwrap();
+            assert_eq!(
+                encode_functional_options_parameter_row(&stored, profile, &MapResolver::default())
+                    .unwrap(),
+                row
+            );
+            assert!(encode_metadata_xml_with_resolver(&stored, profile, &partial).is_err());
+            assert!(encode_edt_mdo_with_resolver(&stored, profile, &partial).is_err());
+            assert_eq!(
+                encode_metadata_xml_with_resolver(&stored, profile, &index).unwrap(),
+                encode_metadata_xml_with_resolver(&scope, profile, &index).unwrap()
+            );
+            let missing = decode_functional_options_parameter_row(&row, profile, &partial)
+                .expect_err("missing second catalog");
+            assert!(format!("{missing:#}").contains(second_id));
+
+            let mut broken = row.clone();
+            let packet = &mut broken.as_list_mut().unwrap()[1].as_list_mut().unwrap()[2];
+            let entry = &mut packet.as_list_mut().unwrap()[3];
+            entry.as_list_mut().unwrap()[2] = Brace::List(vec![Brace::num(0), Brace::uuid(ids[1])]);
+            let malformed = decode_functional_options_parameter_row(&broken, profile, &index)
+                .expect_err("target wrapper must be {1, uuid}");
+            assert!(format!("{malformed:#}").contains("invalid design-time reference target"));
+
+            let mut cleared =
+                decode_functional_options_parameter_row(&row, profile, &index).unwrap();
+            assert_eq!(cleared.get(field), scope.get(field));
+            cleared.set(field, IrValue::RefList(Vec::new()));
+            let empty = encode_functional_options_parameter_row(&cleared, profile, &index).unwrap();
+            assert_eq!(
+                empty.as_list().unwrap()[1].as_list().unwrap()[2],
+                parse("{0}")
+            );
+            for packet in ["{0}", "{0,0}"] {
+                let mut input = empty.clone();
+                input.as_list_mut().unwrap()[1].as_list_mut().unwrap()[2] = parse(packet);
+                let stored = decode_functional_options_parameter_row(
+                    &input,
+                    profile,
+                    &ibcmd_ir::list_storage::StoredIds,
+                )
+                .unwrap();
+                assert_eq!(
+                    encode_functional_options_parameter_row(
+                        &stored,
+                        profile,
+                        &MapResolver::default()
+                    )
+                    .unwrap(),
+                    input
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn common_attribute_rename_preserves_content_order_and_wrapped_ids() -> anyhow::Result<()> {
+    use ibcmd_schema::common_attribute as layout;
+
+    let original = synthetic_resolver();
+    let mut renamed = synthetic_resolver();
+    let changes = [
+        ("Document.SyntheticOrder", "Document.Invoice", U_DOC),
+        ("Catalog.SyntheticItems", "Catalog.Products", U_CAT),
+        ("Constant.TenantFlag", "Constant.Enabled", U_CONST),
+        (
+            "SessionParameter.TenantKey",
+            "SessionParameter.Key",
+            U_SESS_VAL,
+        ),
+        (
+            "SessionParameter.TenantActive",
+            "SessionParameter.Active",
+            U_SESS_USE,
+        ),
+    ];
+    for (_, new, id) in changes {
+        renamed.insert(new, id);
+    }
+    let object = synthetic_common_attribute();
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        let mut row = encode_common_attribute_row(&object, profile, &original)?;
+        let payload = row
+            .at(&[layout::ROW_PAYLOAD_SLOT])
+            .unwrap()
+            .as_list()
+            .unwrap();
+        for (slot, id) in [
+            (layout::VALUE_PARAMETER_SLOT, U_SESS_VAL),
+            (layout::USE_PARAMETER_SLOT, U_SESS_USE),
+            (layout::CONDITIONAL_REFERENCE_SLOT, U_CONST),
+        ] {
+            assert_eq!(payload[slot], parse(&format!("{{1,{id}}}")));
+        }
+        let before =
+            decode_common_attribute_row(&row, profile, &ibcmd_ir::list_storage::StoredIds)?;
+        assert_eq!(
+            encode_common_attribute_row(&before, profile, &MapResolver::default())?,
+            row
+        );
+        let mut wrong = synthetic_resolver();
+        wrong.insert("Catalog.NotSessionParameter", U_SESS_VAL);
+        assert!(
+            encode_metadata_xml_with_resolver(&before, profile, &wrong)
+                .unwrap_err()
+                .to_string()
+                .contains("SessionParameter")
+        );
+        assert!(encode_edt_mdo_with_resolver(&before, profile, &wrong).is_err());
+        let xml = encode_metadata_xml_with_resolver(&before, profile, &renamed)?;
+        let edt = encode_edt_mdo_with_resolver(&before, profile, &renamed)?;
+        for (mut expected, actual) in [
+            (
+                encode_metadata_xml_with_resolver(&before, profile, &original)?,
+                &xml,
+            ),
+            (
+                encode_edt_mdo_with_resolver(&before, profile, &original)?,
+                &edt,
+            ),
+        ] {
+            for (old, new, _) in changes {
+                assert!(expected.contains(old), "missing {old}");
+                expected = expected.replace(old, new);
+            }
+            assert_eq!(&expected, actual);
+            assert!(
+                actual.find("Catalog.Products").unwrap() < actual.find("Document.Invoice").unwrap()
+            );
+        }
+        let kind = ObjectKind::CommonAttribute;
+        let from_xml =
+            decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &renamed)?;
+        let from_edt = decode_edt_mdo_with_resolver(edt.as_bytes(), kind, profile, &renamed)?;
+        for restored in [from_xml, from_edt] {
+            assert_eq!(
+                encode_common_attribute_row(&restored, profile, &renamed)?,
+                row
+            );
+        }
+
+        // Change only the wrapper version, keeping a known UUID and the original size.
+        let payload = row.as_list_mut().unwrap()[layout::ROW_PAYLOAD_SLOT]
+            .as_list_mut()
+            .unwrap();
+        payload[layout::VALUE_PARAMETER_SLOT] = parse(&format!("{{0,{U_SESS_VAL}}}"));
+        let error = decode_common_attribute_row(&row, profile, &renamed).unwrap_err();
+        assert_eq!(
+            error.root_cause().to_string(),
+            "CommonAttribute.DataSeparationValue: wrapped design-time ref must be {1, <uuid>}"
+        );
+    }
+    Ok(())
 }

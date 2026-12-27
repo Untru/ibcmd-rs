@@ -64,7 +64,13 @@ pub fn project_subsystem_si(
                 help_picture = Some((id, class_uuid, pic));
             }
             SiProjection::SubsystemContentReversed => {
-                if let Some(refs) = object.get(spec.id).and_then(IrValue::as_ref_list) {
+                if let Some(IrValue::StoredList(list)) = object.get(spec.id) {
+                    let refs = list
+                        .identities()
+                        .as_ref_list()
+                        .ok_or_else(|| anyhow!("invalid stored Subsystem.Content"))?;
+                    content_uuids_reversed.extend(refs.iter().rev().cloned());
+                } else if let Some(refs) = object.get(spec.id).and_then(IrValue::as_ref_list) {
                     content_uuids_reversed.reserve(refs.len());
                     for name in refs.iter().rev() {
                         let uuid = if let Some(found) = resolver.uuid_of(name) {
