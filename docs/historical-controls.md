@@ -32,7 +32,8 @@ records the keys recovered later from two matching 146-row lists of fields
 and MetaRead observations. Each list had one row per concrete owner and XML
 property. The TSV keeps those keys and public structural annotations. It
 excludes observed values, object names, platform data and dictionary contents.
-The [saved property map](property-map.md) retains its original source status.
+The [saved property map](property-map.md) labels the 146 keys as
+reconstructed. The original value dictionary remains unavailable to the audit.
 
 1. Join by concrete owner and XML property. Count the MetaTree categories
    once per pair. There are 69 unguarded nodes, 45 conditional matches,
