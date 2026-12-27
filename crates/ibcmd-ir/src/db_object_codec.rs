@@ -781,6 +781,7 @@ pub fn encode_db_object_row_with_builtins(
         .name_of(&object.uuid)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{kind_name}.{}", object.name()));
+    crate::typed_value::validate_link_owners(object, &full_name)?;
     let target_tag = if object.kind == ObjectKind::AccountingRegister
         && object
             .get(ibcmd_format_schema::accounting_register::F_PERIOD_ADJUSTMENT_LENGTH)
@@ -833,6 +834,36 @@ pub fn encode_db_object_row_with_builtins(
                 let field_spec = schema
                     .field(*field_id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
+                // A standard marker carries no owner on the wire. Check its
+                // qualified input before reducing it to that relative code.
+                if object.kind != ObjectKind::ExternalDataSourceTable
+                    && let Some(IrValue::FieldRefList(fields)) = object.get(*field_id)
+                {
+                    for field in fields {
+                        // ConfigIndex only has a forward map for inline children.
+                        // The descriptor already holds the declarations, even
+                        // when InputByString precedes them in the source.
+                        let text = field.trim();
+                        let id = text.strip_prefix("0:").unwrap_or(text);
+                        if is_uuid(id)
+                            && object.children.iter().any(|child| {
+                                let is_field = |member: &IrObject| {
+                                    member.uuid.eq_ignore_ascii_case(id)
+                                        && (basic_feature::attribute_wrapper_revisions(member.kind)
+                                            .is_some()
+                                            || member.kind == ObjectKind::DocumentJournalColumn)
+                                };
+                                is_field(child)
+                                    || (child.kind.xml_name()
+                                        == ibcmd_schema::metadata_kind::TABULAR_SECTION_KIND
+                                        && child.children.iter().any(is_field))
+                            })
+                        {
+                            continue;
+                        }
+                        crate::typed_value::validate_field_input(&full_name, field, resolver)?;
+                    }
+                }
                 let val = encode_db_field_value(
                     object.get(*field_id),
                     field_spec,
@@ -1112,7 +1143,7 @@ fn decode_db_field_value(
                 | ValueKind::Characteristics
         )
     {
-        return Ok(deferred::Source::Db(profile).retain(node));
+        return deferred::Source::Db(profile).retain_field(spec, node);
     }
     let label = spec.id.0;
     if matches!(
@@ -1295,6 +1326,9 @@ fn encode_db_field_value(
         (None, ValueKind::DesignTimeRef { .. }) => Ok(Brace::nil_uuid()),
         (Some(IrValue::RefList(refs)), ValueKind::DesignTimeRefList { .. }) => reference_list(refs),
         (None, ValueKind::DesignTimeRefList { .. }) => reference_list(&[]),
+        (Some(IrValue::Pending(field)), ValueKind::FieldRefList) => {
+            field.write_paths(spec.value_kind)
+        }
         (Some(IrValue::FieldRefList(fields)), ValueKind::FieldRefList) => {
             encode_field_ref_list_brace(fields, resolver)
         }
@@ -1458,7 +1492,8 @@ pub(crate) fn decode_attribute_body(
         {
             object.set(
                 *field_id,
-                deferred::Source::Attribute(schema.profile).retain(&body[index]),
+                deferred::Source::Attribute(schema.profile)
+                    .retain_field(field_spec, &body[index])?,
             );
             continue;
         }
@@ -1587,11 +1622,13 @@ pub fn encode_attribute_body_to(
         _ => NIL_UUID.to_owned(),
     };
     let links = match object.get(F_CHOICE_PARAMETER_LINKS) {
+        Some(IrValue::Pending(field)) => field.write_paths(ValueKind::ChoiceParameterLinks)?,
         Some(IrValue::ChoiceParameterLinks(v)) => encode_choice_parameter_links_brace(v, resolver)?,
         None => encode_choice_parameter_links_brace(&[], resolver)?,
         other => bail!("ChoiceParameterLinks: unexpected {other:?}"),
     };
     let link_by_type = match object.get(F_LINK_BY_TYPE) {
+        Some(IrValue::Pending(field)) => field.write_paths(ValueKind::LinkByType)?,
         Some(IrValue::LinkByType(v)) => encode_link_by_type_brace(v.as_ref(), resolver)?,
         None => encode_link_by_type_brace(None, resolver)?,
         other => bail!("LinkByType: unexpected {other:?}"),
