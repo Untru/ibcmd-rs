@@ -19,12 +19,14 @@ python -B tools/coverage/descriptor_consumers.py --revision $sha
 ## Команды, форматы и диагностика
 
 ```powershell
-cargo test --locked -p ibcmd-ir --test command_storage --test si_project_commands --test phase0_parity --test application_descriptors --test edt_metadata_values --test service_typed_mdobjects --test style_storage
+cargo test --locked -p ibcmd-format-schema -p ibcmd-schema --lib
+cargo test --locked -p ibcmd-ir --test basic_db_object_slice --test adopted_common_attribute --test command_storage --test si_project_commands --test phase0_parity --test application_descriptors --test edt_metadata_values --test service_typed_mdobjects --test style_storage
 cargo test --locked -p ibcmd-restructure-engine --test bootstrap -- --exact seed_cache_bodies_match_the_independent_27_and_85_measurements
+cargo test --locked -p ibcmd-metadata-model --test common_command_revisions --test style_references --test subsystems_integrations_clean
 cargo test --locked -p ibcmd-metadata-model --lib -- command_references::tests::
 foreach ($workers in 1, 4) {
     $env:IBCMD_RS_WORKERS = "$workers"
-    cargo test --locked -p ibcmd-dump --lib -- selected_service_references_fail_in_source_order_before_publication invalid_service_reference_preserves_previous_export_on_overwrite --test-threads=1
+    cargo test --locked -p ibcmd-dump --lib -- selected_service_references_fail_in_source_order_before_publication invalid_service_reference_preserves_previous_export_on_overwrite selected_projection_and_reference_errors_keep_source_positions_across_eds dump_rejects_catalog_command_picture_pointing_to_its_owner_before_overwrite dump_rejects_foreign_input_field_before_writing_catalog --test-threads=1
 }
 Remove-Item Env:IBCMD_RS_WORKERS
 ```
