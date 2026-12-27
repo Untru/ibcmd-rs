@@ -2130,6 +2130,35 @@ fn attribute_characteristics_and_legacy_write_compat_roundtrip() {
         Some("56"),
         "Legacy8_3_24 writes Catalog rev 56"
     );
+    // An indexed reader defers the links, but the nested value can already
+    // be written from its physical representation without an index.
+    struct BeforeIndex;
+    impl ibcmd_ir::RefResolver for BeforeIndex {
+        fn defer_indexed_fields(&self) -> bool {
+            true
+        }
+        fn name_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn uuid_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+    }
+    let pending = decode_catalog_row(&legacy_row, ProfileId::V8_3_27, &BeforeIndex).unwrap();
+    let field = ibcmd_format_schema::basic_feature::F_CHOICE_PARAMETERS;
+    let value = pending.children[0].get(field).unwrap();
+    assert_eq!(Some(value), cat_ir.children[0].get(field));
+    cat_ir.children[0].set(field, value.clone());
+    assert_eq!(
+        encode_catalog_row(
+            &cat_ir,
+            ProfileId::V8_3_27,
+            DbWriteCompat::Legacy8_3_24,
+            &resolver
+        )
+        .unwrap(),
+        legacy_row
+    );
     let decoded = decode_catalog_row(&legacy_row, ProfileId::V8_3_27, &resolver)
         .expect("decode Legacy8_3_24 Catalog");
     let decoded_attr = decoded

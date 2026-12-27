@@ -60,7 +60,7 @@ use crate::typed_value::{
     OwnerContext, decode_bool_wire, decode_characteristics_brace,
     decode_choice_parameter_links_brace, decode_choice_parameters_brace, decode_enum_wire,
     decode_field_ref_list_brace, decode_link_by_type_brace, decode_localized_brace,
-    decode_standard_attributes_brace, decode_typed_value_brace, encode_characteristics_brace,
+    decode_standard_attributes_brace, decode_stored_value, encode_characteristics_brace,
     encode_choice_parameter_links_brace, encode_choice_parameters_brace, encode_enum_wire,
     encode_field_ref_list_brace, encode_link_by_type_brace, encode_standard_attributes_brace,
     encode_typed_value_brace, line_number_marker, resolve_name_or_raw, resolve_uuid_or_explicit,
@@ -1176,9 +1176,7 @@ fn decode_db_field_value(
         ValueKind::Bool => Ok(IrValue::Bool(decode_bool_wire(node)?)),
         ValueKind::Int => Ok(IrValue::Int(as_i64(node, label)?)),
         ValueKind::UInt => Ok(IrValue::UInt(as_atom(node, label)?.parse()?)),
-        ValueKind::TypedValue => Ok(IrValue::TypedValue(decode_typed_value_brace(
-            node, resolver,
-        )?)),
+        ValueKind::TypedValue => Ok(IrValue::TypedValue(decode_stored_value(node)?)),
         ValueKind::Str => Ok(IrValue::Str(as_str(node, label)?.replace("\r\n", "\n"))),
         ValueKind::Localized => Ok(IrValue::Localized(decode_localized_brace(node, label)?)),
         ValueKind::Uuid => Ok(IrValue::Uuid(as_atom(node, label)?.to_ascii_lowercase())),
@@ -1497,15 +1495,12 @@ pub(crate) fn decode_attribute_body(
             );
             continue;
         }
-        // Nested typed values and data paths need the completed index. A
-        // raw string cannot distinguish literal text from a stored identity.
+        // Paths and inherited field semantics need the completed index.
+        // Choice parameters already carry their stored identities.
         if matches!(kind, ObjectKind::Constant | ObjectKind::CommonAttribute)
             && matches!(
                 field_spec.value_kind,
-                ValueKind::TypedValue
-                    | ValueKind::LinkByType
-                    | ValueKind::ChoiceParameterLinks
-                    | ValueKind::ChoiceParameters
+                ValueKind::TypedValue | ValueKind::LinkByType | ValueKind::ChoiceParameterLinks
             )
             && resolver.defer_attribute_field(*field_id, &body[index])
         {
@@ -1681,9 +1676,7 @@ fn decode_fill_value_brace(
     if empty_string && resolver.type_excludes_string(type_pattern) == Some(true) {
         return Ok(IrValue::TypedValue(TypedValueIr::Undefined));
     }
-    Ok(IrValue::TypedValue(decode_typed_value_brace(
-        node, resolver,
-    )?))
+    Ok(IrValue::TypedValue(decode_stored_value(node)?))
 }
 
 /// Decode the structured fields retained by a names-first descriptor reader.
@@ -1732,9 +1725,7 @@ fn decode_attribute_field(
             as_atom(node, label)?,
             resolver,
         )?)),
-        ValueKind::TypedValue => Ok(IrValue::TypedValue(decode_typed_value_brace(
-            node, resolver,
-        )?)),
+        ValueKind::TypedValue => Ok(IrValue::TypedValue(decode_stored_value(node)?)),
         ValueKind::LinkByType => Ok(IrValue::LinkByType(decode_link_by_type_brace(
             node, owner, resolver,
         )?)),
