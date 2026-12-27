@@ -40,6 +40,7 @@ impl Trace {
     pub(super) fn capture(&mut self, rows: &HashMap<String, PreparedRow>) {
         for (id, row) in rows {
             let state = match &row.descriptor {
+                PreparedDescriptor::Style(_) => ("Style", 0),
                 PreparedDescriptor::CommonCommand(_) => ("CommonCommand", 0),
                 PreparedDescriptor::Indexed(object) => ("Indexed", object.pending_count()),
                 PreparedDescriptor::Deferred(object) => ("Deferred", object.capture_count()),
@@ -278,6 +279,13 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
                 let parsed = parses[id].stored.load(Ordering::Relaxed);
                 let normalized = parses[id].normalized.load(Ordering::Relaxed);
                 let upgraded = parses[id].upgraded.load(Ordering::Relaxed);
+                if matches!(kind, "StyleItem" | "PaletteColor") {
+                    assert_eq!(
+                        (state, fields, normalized, upgraded),
+                        ("Style", 0, 0, 0),
+                        "{platform}/{kind}/{id}"
+                    );
+                }
                 if normalized + upgraded > 0 {
                     eprintln!(
                         "{platform}/{kind}/{id} stored={parsed} normalized={normalized} upgraded={upgraded}"
@@ -295,13 +303,11 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
         if let Some(trace) = &model.plan.trace {
             check_inventory(&root.join("native"), files);
             if platform == "8.5.1.1529" {
-                // Classifying the normalized color and rendering the stored
-                // record currently require two separate syntax trees.
                 let id = "24ea7a52-6a4f-5c84-884e-d280279fff9c";
                 assert_eq!(model.plan.kind_of(id), Some("PaletteColor"));
                 assert_eq!(
                     parses[id].normalized.load(Ordering::Relaxed),
-                    1,
+                    0,
                     "{platform}/PaletteColor/{id}"
                 );
             }

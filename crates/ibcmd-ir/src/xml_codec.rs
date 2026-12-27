@@ -2016,14 +2016,14 @@ fn write_xml_field(
             }
         }
         IrValue::Color(color) => {
-            let spelled = crate::style_codec::encode_color_designer(color);
+            let spelled = crate::style_codec::encode_color_designer(color, resolver)?;
             out.push_str(&format!(
                 "{indent}<{tag}>{}</{tag}>\r\n",
                 escape_xml(&spelled)
             ));
         }
         IrValue::StyleValue(value) => {
-            let node = crate::style_codec::encode_style_value_designer(value, tag);
+            let node = crate::style_codec::encode_style_value_designer(value, tag, resolver)?;
             write_xml_node(out, &node, indent)?;
         }
         IrValue::TypePattern(pattern) => {
