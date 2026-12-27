@@ -100,6 +100,16 @@ class ComparisonTests(TestCase):
         with self.assertRaisesRegex(ValueError, "incremental"):
             d1.compare(self.before, self.after)
 
+    def test_incremental_evidence_includes_tuple_reuse_and_invalid_child_count(self):
+        for name in ("incremental_tuple_descriptors_render_without_decoding_again",
+                     "incremental_publication_preserves_the_subsystem_child_count_error"):
+            with self.subTest(name=name):
+                after = copy.deepcopy(self.after)
+                rows = after["incremental"]["4"]
+                rows[:] = [path for path in rows if not path.endswith("::" + name)]
+                with self.assertRaisesRegex(ValueError, "incremental"):
+                    d1.compare(self.before, after)
+
     def test_final_state_and_independent_counters(self):
         for bad in (dict(stored=2), dict(normalized=1), dict(upgraded=1), dict(files=0),
                     dict(decodes=0), dict(fields=1), dict(state="Tree"), dict(state="Pending"),

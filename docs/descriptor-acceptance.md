@@ -51,7 +51,7 @@ cargo test --locked -p ibcmd-format-schema -p ibcmd-schema --lib
 cargo test --locked -p ibcmd-ir --test basic_db_object_slice --test adopted_common_attribute --test field_owner_projection --test command_storage --test si_project_commands --test phase0_parity --test application_descriptors --test edt_metadata_values --test service_typed_mdobjects --test style_storage
 cargo test --locked -p ibcmd-restructure-engine --test bootstrap -- --exact seed_cache_bodies_match_the_independent_27_and_85_measurements
 cargo test --locked -p ibcmd-metadata-model --test command_group_clean --test common_command_revisions --test style_references --test subsystems_integrations_clean
-cargo test --locked -p ibcmd-metadata-model --lib -- command_references::tests:: ir_codec::tests:: design_time_enum_uses_the_current_base_owner_and_value adopted_constant_
+cargo test --locked -p ibcmd-metadata-model --lib -- command_references::tests:: ir_codec::tests:: design_time_enum_ adopted_constant_
 $dumpChecks = @(
     'selected_service_references_fail_in_source_order_before_publication'
     'invalid_service_reference_preserves_previous_export_on_overwrite'
@@ -66,6 +66,8 @@ $dumpChecks = @(
 foreach ($workers in 1, 4) {
     $env:IBCMD_RS_WORKERS = "$workers"
     cargo test --locked -p ibcmd-dump --lib -- @dumpChecks --test-threads=1
+    cargo test --locked -p ibcmd-rs --lib --no-default-features -- stored_objects::descriptor_read_tests:: --test-threads=1
+    cargo test --locked -p ibcmd-dump --test v010_scheme_and_mssql_scope -- --exact selected_subsystem_reads_its_later_owner_without_publishing_dependencies --test-threads=1
 }
 Remove-Item Env:IBCMD_RS_WORKERS
 ```
@@ -74,6 +76,8 @@ Remove-Item Env:IBCMD_RS_WORKERS
 - **Проекция подсистемы.** На обоих профилях `stored_subsystem_projects_late_children_and_renamed_content` проверяет обратный порядок UUID в проекции `.si` и повторное кодирование исходной записи без разрешения имён.
 - **Побайтовая эквивалентность.** Тест `bootstrap` сверяет SHA-256 распакованных тел выбранных `.si`. Равенство полей проекции само по себе такой проверки не даёт.
 - **Ошибки.** Проверьте, что при каждой ширине пула прошли все девять тестов из `$dumpChecks`. В `errors_follow_source_order_and_preserve_storage` сравниваются диагностики при одном и четырёх потоках. Для выбранных сервисов ожидайте `MissingTarget` перед `WrongKind` в порядке исходных строк. При отказе с перезаписью предыдущая выгрузка должна сохраниться.
+- **Выборочная выгрузка.** Для каждого числа потоков проверьте `changed_handler_during_read_file_refuses_then_retries` и `changed_versions_during_descriptor_conversion_refuse_then_retry_fresh` в корневой библиотеке. После отказа и повторного чтения задания публикуется только запрошенный файл. В отдельной программе `v010_scheme_and_mssql_scope` должен пройти ровно один выбранный тест. Для дочерней подсистемы он читает объявленного позже владельца без публикации зависимостей.
+- **Контекст основы.** В группе `design_time_enum_` на итоговом SHA подтвердите, что при смене основы принадлежность значения проверяется заново. В группе `adopted_constant_` отдельно проверьте `adopted_constant_choice_parameter_checks_base_owner_after_decode`. Пропущенная проверка остаётся открытой даже при успешном завершении других тестов.
 
 ## Корпус и расширения
 
@@ -88,5 +92,21 @@ if ((git rev-parse HEAD) -ne $sha -or (git status --porcelain)) { throw 'Изм�
 `coverage_sets_hold_their_baseline` проверяет сохранённые CF относительно baseline. Для обратного пути `coverage_sets_round_trip_through_ibcmd_rs_writers` начинает с XML и сравнивает пути и байты после записи и чтения. Файловая ИБ применяется только к конфигурациям. Совпадение распакованных записей CF и детерминированность повторной упаковки учитывайте отдельно от совпадения всего контейнера с исходным файлом.
 
 Для CFE проверьте `real_world_extension_reports_all_regressions` с контекстом основной конфигурации на 8.3.27.2214, 8.5.1.1150 и 8.5.1.1529. На каждой сборке сохраните три результата для `native-cfe`, `canonical` и `raw`. В каждом ожидается `55/55 files exact, 0 differing/missing/extra`. При расхождении тест выводит общее число и список путей. Отказы платформы, неизвестные результаты и пропуски вынесите отдельно. Офлайн-проверки не подтверждают применение расширения в SQL.
+
+### Строгий отказ при смене основной конфигурации (#1484)
+
+На общем SHA отдельно проверьте сохранность каталога при перезаписи. Зафиксированный отказ на 8.3.27.2214 в версии 0.0.14-alpha затронул предыдущий XML и два посторонних файла. Этот сценарий остаётся открытым до успешного повторения на кандидате. Используйте только изолированную синтетическую фикстуру и проверяемый CLI. Сохраните SHA кандидата, gitlink, SHA-256 CLI и CFE, код выхода и диагностику. Направляйте журнал и временные данные за пределы сравниваемого дерева.
+
+1. Из `coverage/8.3.27.2214/extensions/combined-real-world` возьмите две отдельные копии `input/base` как A и B и копию `native/CovCombined` как input. В A добавьте в `Enums/CovExternalEnum.xml` значение `ExternalValue` с UUID `4ec2a254-dd56-4cd7-9c46-54de26f93001`. В B оставьте список значений пустым и назначьте тот же UUID самому перечислению. В `input/Catalogs/Cov_ExternalRefs.xml` один раз замените `Enum.CovExternalEnum.EmptyRef` на `Enum.CovExternalEnum.EnumValue.ExternalValue`.
+2. Соберите CFE с A и выгрузите его с A. Для обеих команд требуется код 0. Для экспорта ожидается ноль записей `opaque`. Сверьте все 55 исходных файлов с input по путям и байтам. Служебные `.ibcmd/` и `ConfigDumpInfo.xml` исключайте только из этой первой сверки.
+3. Добавьте в export файлы `.user/notes.txt` и `keep.txt` с непустым содержимым. Перед последней командой запишите для всех обычных файлов A, B, input, CFE и export относительный путь и SHA-256. Включите скрытые и служебные файлы. Повторите снимок после отказа. Используйте один и тот же CFE и каталог вывода.
+
+```text
+ibcmd-rs --telemetry cf bootstrap input out.cfe --platform 8.3.27.2214 --base-source A
+ibcmd-rs --telemetry cf export out.cfe export --platform 8.3.27.2214 --base-source A --fail-on-opaque
+ibcmd-rs --telemetry cf export out.cfe export --platform 8.3.27.2214 --base-source B --fail-on-opaque --overwrite
+```
+
+Для этого известного конфликта требуется отказ до очистки каталога с ненулевым кодом, указанием UUID значения и `Enum.CovExternalEnum`. В версии 0.0.14-alpha получен код 2 с `opaque_export_refused`. Укажите фактический код и причину раннего отказа на кандидате. [Общее поведение при позднем отказе](COMMANDS.md) проверяется отдельно. Требуется полное совпадение снимков до и после, включая `export/Catalogs/Cov_ExternalRefs.xml`, оба добавленных файла и состояние индекса. Зафиксируйте список отсутствующих, изменённых и лишних путей. Любое отличие или отказ по другой причине блокирует приёмку. Положительный тест `nonempty_enum_value_from_main_configuration_round_trips` покрывает только A → A. После проверки удалите собственный временный каталог и подтвердите его отсутствие.
 
 На том же SHA отдельно выполните [замеры D1](descriptor-measurements.md). Приложите к итогам сравнение с D1, перечень расхождений и первый воспроизводимый пример каждого сбоя. До выяснения причин регрессии оставьте приёмку открытой.

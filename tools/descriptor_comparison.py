@@ -12,8 +12,10 @@ CASES = (("8.3.27.2214", 1), ("8.5.1.1529", 1), ("8.5.1.1529", 8))
 WORKERS = (1, 4)
 INCREMENTAL = tuple("mssql_dump::model_export::tests::" + name for name in (
     "incremental_interface_reuses_preflight_xml_before_selection",
+    "incremental_publication_preserves_the_subsystem_child_count_error",
     "incremental_publication_rejects_a_sibling_claimed_as_a_nested_child",
     "incremental_subsystems_reuse_ownership_trees_before_selection",
+    "incremental_tuple_descriptors_render_without_decoding_again",
     "scheduled_job_resolves_a_module_stored_after_it",
 ))
 STAGES = ("prepare", "index", "output")
