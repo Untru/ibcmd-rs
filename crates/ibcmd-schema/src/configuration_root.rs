@@ -36,6 +36,7 @@ const CHILD_XML_ORDER: &[&str] = &[
     "DefinedType",
     "Bot",
     "PaletteColor",
+    "Queue",
     "CommonCommand",
     "CommandGroup",
     "Constant",
@@ -331,14 +332,15 @@ mod tests {
             "IntegrationService",
         ];
         let current = child_xml_order();
-        assert_eq!(current.len(), prior.len() + 2);
+        assert_eq!(current.len(), prior.len() + 3);
         assert_eq!(
             current
                 .iter()
                 .copied()
                 .filter(|kind| *kind != crate::external_data_source::KIND
                     && *kind != crate::interface::InterfaceLayout::KIND
-                    && *kind != "PaletteColor")
+                    && *kind != "PaletteColor"
+                    && *kind != "Queue")
                 .collect::<Vec<_>>(),
             prior
                 .into_iter()
@@ -363,6 +365,7 @@ mod tests {
         assert_eq!(current[interface + 1], "SessionParameter");
         let (bot, _) = child_xml_kind("Bot").unwrap();
         assert_eq!(current[bot + 1], "PaletteColor");
+        assert_eq!(current[bot + 2], "Queue");
         assert_eq!(child_xml_kind("Unproved435"), None);
         assert_eq!(child_xml_kind("externaldatasource"), None);
     }

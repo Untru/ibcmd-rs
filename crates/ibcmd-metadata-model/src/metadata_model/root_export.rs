@@ -201,17 +201,6 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
                     uuids.len()
                 );
             }
-            if index == 0
-                && class_id == ibcmd_format_schema::configuration_root::V79_EMPTY_SLOT
-                && tuple.is_some_and(|t| {
-                    t.len() == ConfigurationRecordLayout::V79_MEMBERS
-                        && t.first().and_then(Brace::as_atom)
-                            == Some(ConfigurationRecordLayout::V79_TAG)
-                })
-                && uuids.is_empty()
-            {
-                continue;
-            }
             let known = section
                 .slots
                 .iter()
@@ -234,9 +223,12 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
         ("67", 60) => ConfigurationShape::V67,
         ("68", 61) => ConfigurationShape::V68,
         ("76", 77) => ConfigurationShape::V76,
-        // The shared layout is valid only for the measured four-member suffix.
+        // Validate the measured 8.5.4 four-member V79 suffix.
         (ConfigurationRecordLayout::V79_TAG, ConfigurationRecordLayout::V79_MEMBERS)
-            if tuple[ConfigurationRecordLayout::V79_TAIL_START..] == super::v79_tail() =>
+            if ibcmd_ir::v79_tail::parse_v79_tail(
+                &tuple[ConfigurationRecordLayout::V79_TAIL_START..],
+            )
+            .is_ok() =>
         {
             ConfigurationShape::V76
         }
@@ -779,17 +771,13 @@ impl PreparedConfiguration {
 /// the values 8.5 gives a configuration without them, which it prints for a
 /// `{68,...}` tuple as `OpenDataInDialogs` and `DontUse` (ERP УХ under
 /// 8.5.1.1150). Which of the two fields holds which property is not known;
-/// any other pair is refused. `true` for the second pair.
-fn v76_defaults_of_8_3(tuple: &[Brace]) -> Result<bool> {
-    let pair = (
-        serialize(item(tuple, 67)?).replace("\r\n", ""),
-        serialize(item(tuple, 68)?).replace("\r\n", ""),
-    );
-    match (pair.0.as_str(), pair.1.as_str()) {
-        ("0", "0") => Ok(false),
-        ("1", "1") => Ok(true),
-        (a, b) => bail!("Configuration fields 67, 68 hold {a}, {b}; no known configuration does"),
-    }
+/// Any other pair is refused.
+fn v76_window_migration(tuple: &[Brace]) -> Result<cfg::WindowMigration> {
+    let first = serialize(item(tuple, 67)?).replace("\r\n", "");
+    let second = serialize(item(tuple, 68)?).replace("\r\n", "");
+    cfg::WindowMigration::from_stored(&first, &second).ok_or_else(|| {
+        anyhow!("Configuration fields 67, 68 hold {first}, {second}; no known configuration does")
+    })
 }
 
 /// A field the compiler writes as a constant: checked, not decoded.
@@ -926,7 +914,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         && own_shape == ConfigurationShape::V68
         && atom(item(t, 0)?)? == ConfigurationRecordLayout::V79_TAG
         && matches!(stored_compatibility(t)?, 80327 | VERSION_8_1_PACKED)
-        && v76_defaults_of_8_3(t)?
+        && v76_window_migration(t)? == cfg::WindowMigration::DIALOGS
         && ConfigurationRecordLayout::is_legacy_projection_854(
             atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
             atom(item(t, ConfigurationRecordLayout::V76_INTERFACE_MODE)?)?,
@@ -937,7 +925,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         || shape == ConfigurationShape::V76
             && own_shape == ConfigurationShape::V68
             && stored_compatibility(t)? == 80327
-            && v76_defaults_of_8_3(t)?
+            && v76_window_migration(t)? == cfg::WindowMigration::DIALOGS
             && ConfigurationRecordLayout::is_8327_projection(
                 &context.version,
                 atom(item(t, ConfigurationRecordLayout::INTERFACE_MODE)?)?,
@@ -987,8 +975,8 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             for (index, expected) in [(61, "0"), (63, "0"), (66, "0")] {
                 expect(t, index, expected)?;
             }
-            // 67 and 68 are read below (`v76_defaults_of_8_3`).
-            v76_defaults_of_8_3(t)?;
+            // 67 and 68 are read below (`v76_window_migration`).
+            v76_window_migration(t)?;
             for index in 69..77 {
                 expect(t, index, nil)?;
             }
@@ -1396,8 +1384,12 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     push(share_types);
     // A tuple older than 8.5 read by 8.5 gets the defaults 8.5 gives such a
     // configuration (ERP УХ); the 8.5 tuple stores either БСП's set or those
-    // same defaults (`v76_defaults_of_8_3`), checked above.
-    let tuple_8_5_1 = shape == ConfigurationShape::V76 && !v76_defaults_of_8_3(t)?;
+    // same defaults (`v76_window_migration`), checked above.
+    let pair = if shape == ConfigurationShape::V76 {
+        v76_window_migration(t)?
+    } else {
+        cfg::WindowMigration::DIALOGS
+    };
     if xml_2_21 {
         push(leaf(
             "MainClientApplicationWindowInterfaceVariant",
@@ -1407,14 +1399,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     }
     push(leaf("MainClientApplicationWindowMode", "Normal"));
     if xml_2_21 {
-        push(leaf(
-            "ClientApplicationWindowsOpenVariant",
-            if tuple_8_5_1 {
-                "OpenDataInTabs"
-            } else {
-                "OpenDataInDialogs"
-            },
-        ));
+        push(leaf(cfg::F_WINDOWS_OPEN_VARIANT.0, pair.window));
     }
     push(el("DefaultInterface"));
     if xml_2_21 {
@@ -1461,12 +1446,17 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     }
     push(property(cfg::F_INTERFACE_COMPAT_MODE)?);
     if xml_2_21 {
-        push(leaf(
-            "Version85InterfaceMigrationMode",
-            if tuple_8_5_1 { "Use" } else { "DontUse" },
-        ));
+        push(leaf(cfg::F_INTERFACE_MIGRATION.0, pair.migration));
     }
     push(leaf("DatabaseTablespacesUseMode", "DontUse"));
+    if platform.xml_format() == ibcmd_platform::XmlFormat::V2_22
+        && t.len() == ConfigurationRecordLayout::V79_MEMBERS
+        && let Some(mode) =
+            ibcmd_ir::v79_tail::parse_v79_tail(&t[ConfigurationRecordLayout::V79_TAIL_START..])?
+                .dynamic_restructuring_xml()
+    {
+        push(leaf(cfg::F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE.0, mode));
+    }
     push(property(cfg::F_COMPATIBILITY_MODE)?);
     push(el("DefaultConstantsForm"));
 
@@ -2120,6 +2110,98 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn configuration_v79_round_trips_dynamic_data_restructuring_use_mode() {
+        let root = std::env::temp_dir().join(format!(
+            "ibcmd-root-v79-dyn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let root = root.as_path();
+        let template = include_str!(
+            "../../../../crates/ibcmd-dump/src/mssql_dump/empty_configuration/Configuration_8_5_4.xml"
+        );
+        let cfg_use = template
+            .replace("@CONFIGURATION@", "10000000-0000-4000-8000-000000000010")
+            .replace("@OBJECT1@", "10000000-0000-4000-8000-000000000001")
+            .replace("@OBJECT2@", "10000000-0000-4000-8000-000000000002")
+            .replace("@OBJECT3@", "10000000-0000-4000-8000-000000000003")
+            .replace("@OBJECT4@", "10000000-0000-4000-8000-000000000004")
+            .replace("@OBJECT5@", "10000000-0000-4000-8000-000000000005")
+            .replace("@OBJECT6@", "10000000-0000-4000-8000-000000000006")
+            .replace("@OBJECT7@", "10000000-0000-4000-8000-000000000007")
+            .replace("@NAME@", "DynUseTest")
+            .replace("@SCRIPT@", "Russian")
+            .replace("@LANGUAGE@", "Русский");
+        let lang_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.22">
+	<Language uuid="10000000-0000-4000-8000-000000000011">
+		<Properties>
+			<Name>Русский</Name>
+			<Synonym/>
+			<Comment/>
+			<LanguageCode>ru</LanguageCode>
+		</Properties>
+	</Language>
+</MetaDataObject>"#;
+        fs::create_dir_all(root.join("Languages")).unwrap();
+        fs::write(root.join("Languages/Русский.xml"), lang_xml).unwrap();
+
+        for (xml, expected_slot_80, expect_tag) in [
+            (cfg_use.clone(), "0", true),
+            (
+                cfg_use.replace(
+                    "<DynamicDataRestructuringUseMode>Use</DynamicDataRestructuringUseMode>",
+                    "",
+                ),
+                "1",
+                false,
+            ),
+            (
+                cfg_use.replace(
+                    "<DynamicDataRestructuringUseMode>Use</DynamicDataRestructuringUseMode>",
+                    "<DynamicDataRestructuringUseMode>DontUse</DynamicDataRestructuringUseMode>",
+                ),
+                "1",
+                false,
+            ),
+        ] {
+            let cfg_path = root.join("Configuration.xml");
+            fs::write(&cfg_path, &xml).unwrap();
+            let context = DescriptorContext::new(root, "2.22").unwrap();
+            let bytes =
+                compile_descriptor("Configuration", &cfg_path, xml.as_bytes(), &context).unwrap();
+            let row = parse_row(&bytes).unwrap();
+            let tuple = row.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+            assert_eq!(tuple[0].as_atom(), Some("79"));
+            assert_eq!(tuple.len(), 81);
+            assert_eq!(tuple[80].as_atom(), Some(expected_slot_80));
+            let exported = export_descriptor(
+                "Configuration",
+                &bytes,
+                &ExportContext {
+                    names: NameIndex::from_config_index(&context.index),
+                    version: "2.22".into(),
+                    compat: compatibility(&context),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                exported.contains(
+                    "<DynamicDataRestructuringUseMode>Use</DynamicDataRestructuringUseMode>"
+                ),
+                expect_tag
+            );
+            assert!(!exported.contains(
+                "<DynamicDataRestructuringUseMode>DontUse</DynamicDataRestructuringUseMode>"
+            ));
         }
     }
 }

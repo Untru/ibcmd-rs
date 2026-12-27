@@ -37,6 +37,11 @@ impl Compat {
         self >= Self(8, 5, 1)
     }
 
+    #[doc(hidden)]
+    pub fn since_8_5_4(self) -> bool {
+        self >= Self(8, 5, 4)
+    }
+
     /// `Version8_3_24` -> `Compat(8, 3, 24)`.
     #[doc(hidden)]
     pub fn parse(text: &str) -> Option<Self> {

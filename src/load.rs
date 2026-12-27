@@ -688,6 +688,29 @@ pub fn load_onto_base(
     load_onto_base_with_main_source(edited, base, output, source_version, None)
 }
 
+/// Only File publication requires a retained text template owner's
+/// generation to advance together with the body in this overlay.
+pub(super) enum LoadTarget<T> {
+    File,
+    Archive(Option<T>),
+}
+
+pub(crate) fn load_file_edit(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+) -> std::result::Result<LoadReport, LoadError> {
+    load_onto_base_with_context(
+        edited,
+        base,
+        output,
+        source_version,
+        LoadTarget::File,
+        ScratchScope::Default,
+    )
+}
+
 /// Context-aware extension load. The base reference index is read once and
 /// reused for both exports and descriptor compilation, so the comparison
 /// cannot silently switch its names between the input and output files.
@@ -703,7 +726,7 @@ pub(crate) fn load_onto_base_with_main_source(
         base,
         output,
         source_version,
-        main_source,
+        LoadTarget::Archive(main_source),
         ScratchScope::Default,
     )
 }
@@ -713,10 +736,10 @@ fn load_onto_base_with_context(
     base: &Path,
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
-    main_source: Option<&Path>,
+    target: LoadTarget<&Path>,
     scratch_scope: ScratchScope<'_>,
 ) -> std::result::Result<LoadReport, LoadError> {
-    let main = if let Some(source) = main_source {
+    let main = if let LoadTarget::Archive(Some(source)) = target {
         crate::extension::base_context::require_separate_destination(source, output)?;
         Some(crate::extension::base_context::read(
             source,
@@ -852,7 +875,10 @@ fn load_onto_base_with_context(
                 &diff,
                 &keys,
                 &mut report,
-                compile_context,
+                match target {
+                    LoadTarget::File => LoadTarget::File,
+                    LoadTarget::Archive(_) => LoadTarget::Archive(compile_context),
+                },
             )?;
         }
         if verify {
