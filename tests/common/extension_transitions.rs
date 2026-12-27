@@ -232,26 +232,30 @@ fn job_and_dialog_updates_match_native_cfe_trees() {
         );
         return;
     }
+    // Each native variant has its own file count. A removal must also
+    // discard the files that only existed in the larger tree.
+    let baseline = ("CovRestructureBaseline", 15);
+    let update = ("CovRestructureUpdate", 33);
+    let two_jobs = ("CovRestructureTwoJobs", 34);
+    let plain_jobs = ("CovRestructureTwoPlainJobs", 34);
+    let dialog = ("CovRestructureDialogBaseline", 21);
+    let import_dialog = ("CovRestructureDialogUpdate", 26);
+    let defaults = ("CovRestructureDialogDefaults", 26);
     for build in ["8.3.27.2214", "8.5.1.1150"] {
-        // The two versions differ in the second job's Predefined flag.
-        check_cfe_cycle(
-            build,
-            "CovRestructureTwoJobs",
-            "CovRestructureTwoPlainJobs",
-            34,
-        );
-        // The dialog moves Confirm into a group and adds a command bar button.
-        check_cfe_cycle(
-            build,
-            "CovRestructureDialogUpdate",
-            "CovRestructureDialogDefaults",
-            26,
-        );
+        check_cfe_cycle(build, baseline, update);
+        check_cfe_cycle(build, update, plain_jobs);
+        // Change only the second job's Predefined flag and the version.
+        check_cfe_cycle(build, two_jobs, plain_jobs);
+        check_cfe_cycle(build, baseline, dialog);
+        // Add a root module and a form under the existing data processor.
+        check_cfe_cycle(build, dialog, import_dialog);
+        // Move Confirm into a group and add a command bar button.
+        check_cfe_cycle(build, import_dialog, defaults);
     }
     println!("{DONE}");
 }
 
-fn check_cfe_cycle(build: &str, a: &str, b: &str, expected_files: usize) {
+fn check_cfe_cycle(build: &str, a: (&str, usize), b: (&str, usize)) {
     use super::{Verdict, compare_complete_tree, copy_tree, coverage_root, read_tree, sha256_hex};
     use ibcmd_rs::cli::{CfArgs, CfBootstrapArgs, CfCommands, CfCompression, CfExportArgs};
     use ibcmd_rs::commands::cf::run;
@@ -266,7 +270,7 @@ fn check_cfe_cycle(build: &str, a: &str, b: &str, expected_files: usize) {
     copy_tree(&set.join("input/base"), &base);
     let archive = |id: &str| temp.0.join(format!("{id}.cfe"));
     // Return to A from both the rebuilt B and the platform's original B.
-    for (id, target, previous) in [
+    for (id, (target, expected_files), previous) in [
         ("a", a, None),
         ("b", b, None),
         ("forward", b, Some("a")),
@@ -346,7 +350,8 @@ fn check_cfe_cycle(build: &str, a: &str, b: &str, expected_files: usize) {
     assert_eq!(
         compare_complete_tree(&read_tree(&set.join("input/base")), &read_tree(&base)),
         Verdict::Equal,
-        "{build}/{a} base"
+        "{build}/{} base",
+        a.0
     );
 }
 
