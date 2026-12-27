@@ -68,11 +68,36 @@ python -B tools/measure-descriptors.py --compare $d1Report $candidateReport --re
 ## Команды, форматы и диагностика
 
 ```powershell
+function Assert-DescriptorChecks([string[]]$Lines, [string[]]$Names) {
+    foreach ($name in $Names) {
+        if (@($Lines -ceq "test $name ... ok").Count -ne 1) {
+            throw "Ожидался один успешный результат $name"
+        }
+    }
+}
 cargo test --locked -p ibcmd-format-schema -p ibcmd-schema --lib
-cargo test --locked -p ibcmd-ir --test basic_db_object_slice --test adopted_common_attribute --test field_owner_projection --test command_storage --test si_project_commands --test phase0_parity --test application_descriptors --test edt_metadata_values --test service_typed_mdobjects --test style_storage
-cargo test --locked -p ibcmd-restructure-engine --test bootstrap -- --exact seed_cache_bodies_match_the_independent_27_and_85_measurements
-cargo test --locked -p ibcmd-metadata-model --test command_group_clean --test common_command_revisions --test style_references --test subsystems_integrations_clean
-cargo test --locked -p ibcmd-metadata-model --lib -- command_references::tests:: ir_codec::tests:: design_time_enum_ adopted_constant_
+cargo test --locked -p ibcmd-ir --test basic_db_object_slice --test adopted_common_attribute --test field_owner_projection --test command_storage --test si_project_commands --test phase0_parity --test application_descriptors --test edt_metadata_values --test service_typed_mdobjects --test style_storage -- --color never |
+    Tee-Object -Variable irLog
+Assert-DescriptorChecks $irLog @(
+    'catalog_fields_bind_after_indexing_and_reject_same_named_foreign_fields'
+    'section_paths_preserve_both_segments_and_check_each_link_after_indexing'
+    'functional_option_and_parameter_round_trip'
+    'compact_use_preserves_order_and_rejects_invalid_references'
+    'common_attribute_rename_preserves_content_order_and_wrapped_ids'
+)
+cargo test --locked -p ibcmd-restructure-engine --test bootstrap -- --exact seed_cache_bodies_match_the_independent_27_and_85_measurements --color never |
+    Tee-Object -Variable bootstrapLog
+Assert-DescriptorChecks $bootstrapLog 'seed_cache_bodies_match_the_independent_27_and_85_measurements'
+cargo test --locked -p ibcmd-metadata-model --test command_group_clean --test common_command_revisions --test style_references --test subsystems_integrations_clean -- --color never |
+    Tee-Object -Variable modelLog
+Assert-DescriptorChecks $modelLog @(
+    'stored_subsystem_projects_late_children_and_renamed_content'
+    'command_identity_survives_rename_and_failed_projection'
+    'all_fields_roundtrip_through_xml_edt_and_brace'
+)
+cargo test --locked -p ibcmd-metadata-model --lib -- command_references::tests:: ir_codec::tests:: design_time_enum_ adopted_constant_ --color never |
+    Tee-Object -Variable referenceLog
+Assert-DescriptorChecks $referenceLog 'metadata_model::command_references::tests::errors_follow_source_order_and_preserve_storage'
 $dumpChecks = @(
     'mssql_dump::model_export::tests::combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml'
     'mssql_dump::model_export::tests::conflicting_descriptor_paths_preserve_previous_export_on_overwrite'
@@ -97,13 +122,6 @@ $scopeChecks = @(
     'selected_subsystem_reads_its_later_owner_without_publishing_dependencies'
     'incremental_subsystem_keeps_the_unselected_owner_name'
 )
-function Assert-DescriptorChecks([string[]]$Lines, [string[]]$Names) {
-    foreach ($name in $Names) {
-        if (@($Lines -ceq "test $name ... ok").Count -ne 1) {
-            throw "Ожидался один успешный результат $name"
-        }
-    }
-}
 $priorWorkers = $env:IBCMD_RS_WORKERS
 try {
     foreach ($workers in 1, 4) {
@@ -129,6 +147,7 @@ try {
 ```
 
 - **Команды.** На 8.3.27 и 8.5.1 тест `command_identity_survives_rename_and_failed_projection` проверяет имена в XML и EDT после переименования и совпадение физической записи после повторного чтения. Сверьте ревизию, UUID, картинку и группу. В `command_group_clean` полный цикл XML, EDT и физической записи группы проверяется на 8.5.1.
+- **Списки ссылок.** Для `FunctionalOptionsParameter.Use` сравните XML и EDT при хранении имён и UUID в обоих порядках пары каталогов. Неполный индекс должен остановить обе проекции. Проверьте также порядок `FunctionalOption.Content` и сохранность обёрток UUID в `CommonAttribute` после переименования.
 - **Проекция подсистемы.** На обоих профилях `stored_subsystem_projects_late_children_and_renamed_content` проверяет обратный порядок UUID в проекции `.si` и повторное кодирование исходной записи без разрешения имён.
 - **Побайтовая эквивалентность.** Тест `bootstrap` сверяет SHA-256 распакованных тел выбранных `.si`. Равенство полей проекции само по себе такой проверки не даёт.
 - **Ошибки.** При каждой ширине пула блок требует 14 результатов экспорта, два результата чтения и два результата выбора подсистемы по полным именам. Параметр `--show-output` выводит диагностику после строк статуса. При конфликте путей `Probe` и `probe` предыдущий файл должен остаться единственным и сохранить исходные байты. При ошибке одной заимствованной формы не должен остаться её модуль, а исправный соседний документ должен выгрузиться. В `errors_follow_source_order_and_preserve_storage` сравниваются диагностики при одном и четырёх потоках. Для выбранных сервисов ожидайте `MissingTarget` перед `WrongKind` в порядке исходных строк. При отказе с перезаписью предыдущая выгрузка должна сохраниться.
@@ -159,6 +178,7 @@ $syncChecks = @(
     'export_base_sync::sync_removes_what_the_configuration_no_longer_has'
     'export_base_sync::sync_rejects_a_removed_content_target_of_an_unchanged_functional_option'
     'export_base_sync::sync_rejects_a_removed_catalog_attribute_of_an_unchanged_functional_option'
+    'export_base_sync::sync_rejects_a_removed_attribute_in_an_unchanged_catalog_choice_link'
 )
 $syncOutput = cargo test --locked -p ibcmd-rs --no-default-features --test integration -- --exact @syncChecks --test-threads=1 --color never
 $syncOutput
@@ -182,17 +202,18 @@ foreach ($route in 'native-cfe', 'canonical', 'raw') { Assert-CovCombinedRoute $
 if ((git rev-parse HEAD) -ne $sha -or (git status --porcelain)) { throw 'Изменились входы проверки' }
 ```
 
-Для инкрементальной выгрузки нужны пять успешных результатов `export_base_sync` по точным именам. В первых трёх проверках `manifest.json` в сравнение не входит.
+Для инкрементальной выгрузки нужны шесть успешных результатов `export_base_sync` по точным именам. В первых трёх проверках `manifest.json` в сравнение не входит.
 
 - В `a_changed_row_writes_its_own_files_and_no_other` байты каждого файла сверяются с полной выгрузкой. У каждого файла, кроме `ConfigDumpInfo.xml`, должна быть ровно одна строка-владелец. В итоговой ревизии с #1486 на 8.3.27.2214 дополнительно проверьте, что тест требует отдельных владельцев для `Catalogs/CorpusList.xml` и `Catalogs/CorpusList/Forms/ListForm.xml`. Одна проверка отсутствия дублей этого не доказывает.
 - В `nothing_changed_writes_config_dump_info_alone` при отсутствии изменений из файлов дерева выгрузки записывается только `ConfigDumpInfo.xml`, а `--sync` сохраняет дерево.
 - В `sync_removes_what_the_configuration_no_longer_has` один `--base` оставляет прежние файлы. С `--sync` удаляются три устаревших файла выгрузки. Байты `README.md` и `.git/HEAD` должны сохраниться.
 - В `sync_rejects_a_removed_content_target_of_an_unchanged_functional_option` удаляется справочник, на который ссылается неизменённая функциональная опция.
 - В `sync_rejects_a_removed_catalog_attribute_of_an_unchanged_functional_option` справочник остаётся в корне, но теряет реквизит `OptionFlag`. В исходном `ConfigDumpInfo.xml` сверьте пару UUID владельца и реквизита с путём из `Content`. Строка и версия функциональной опции не меняются.
+- В `sync_rejects_a_removed_attribute_in_an_unchanged_catalog_choice_link` реквизит `OptionFlag` удалён из `Catalog.CovTemplate`, а в другом справочнике `CovAutonumbering_false` осталась ссылка на него в `ChoiceParameterLinks`. Проверьте `xr:DataPath` до удаления, а также неизменность байтов строки и версии зависимого справочника.
 
-В последних двух сценариях на 8.3.27.2342 полная выгрузка и `--base --sync` должны завершиться отказом с UUID удалённой цели в stderr. Сравните файлы каждого каталога назначения до и после попытки. Полная выгрузка не должна создать ни одного файла, а синхронизация должна сохранить все пути и байты прежней выгрузки, включая `ConfigDumpInfo.xml` и `manifest.json`.
+В последних трёх сценариях на 8.3.27.2342 полная выгрузка и `--base --sync` должны завершиться отказом с UUID удалённой цели в stderr. Сравните файлы каждого каталога назначения до и после попытки. Полная выгрузка не должна создать ни одного файла, а синхронизация должна сохранить все пути и байты прежней выгрузки, включая `ConfigDumpInfo.xml` и `manifest.json`.
 
-Эти пять проверок не измеряют число разборов дескриптора.
+Эти шесть проверок не измеряют число разборов дескриптора.
 
 `coverage_sets_hold_their_baseline` проверяет сохранённые CF относительно baseline. Для обратного пути `coverage_sets_round_trip_through_ibcmd_rs_writers` начинает с XML и сравнивает пути и байты после записи и чтения. Файловая ИБ применяется только к конфигурациям. Совпадение распакованных записей CF и детерминированность повторной упаковки учитывайте отдельно от совпадения всего контейнера с исходным файлом.
 

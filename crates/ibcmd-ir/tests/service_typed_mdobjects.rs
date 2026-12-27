@@ -1350,6 +1350,10 @@ fn compact_use_preserves_order_and_rejects_invalid_references() {
                 encode_metadata_xml_with_resolver(&stored, profile, &index).unwrap(),
                 encode_metadata_xml_with_resolver(&scope, profile, &index).unwrap()
             );
+            assert_eq!(
+                encode_edt_mdo_with_resolver(&stored, profile, &index).unwrap(),
+                encode_edt_mdo_with_resolver(&scope, profile, &index).unwrap()
+            );
             let missing = decode_functional_options_parameter_row(&row, profile, &partial)
                 .expect_err("missing second catalog");
             assert!(format!("{missing:#}").contains(second_id));
