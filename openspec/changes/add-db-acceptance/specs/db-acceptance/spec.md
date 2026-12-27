@@ -42,6 +42,14 @@ check the staged and active data separately and record unavailable evidence.
 - **AND** the driver verdict and P0 counts remain separate
 - **AND** replay filters identify the measured case without publishing local paths
 
+#### Scenario: Compare inventory scope with database outcomes
+
+- **GIVEN** a completed measurement and the same clean project and fixture revisions
+- **WHEN** the public report includes the historical field map and the metadata kind map
+- **THEN** XML observations and available read references are separate from database outcomes
+- **AND** pilot field counts preserve verified refusals, unchecked cases and unrun cases separately
+- **AND** a mismatched revision or unfinished identity check prevents the combined report
+
 #### Scenario: Cleanup failure
 
 - **GIVEN** a case with a completed comparison

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 import db_acceptance as driver
+import property_map
 import property_pilot as pilot
 
 
@@ -135,12 +136,87 @@ def render(report):
     return "\n".join(out)
 
 
+def source_counts():
+    # The kind map arrives with #1476. Keep ordinary lab reports usable
+    # independently of that tool and of an initialized fixture submodule.
+    import kind_map
+
+    fields = property_map.historical_inventory(property_map.inventory())
+    kinds = kind_map.report(pilot.fixture_root())
+    rows = []
+    for build, profile in zip(pilot.BUILDS, kinds["profiles"], strict=True):
+        driver.require(profile["build"] == build, "unexpected kind profile")
+        controls = property_map.controls(build, fields)
+        references = profile["summary"]["with_reference"]
+        rows.append((build, sum(map(len, controls.values())), references,
+                     profile["summary"]["kinds"] - references))
+    return rows
+
+
+def source_maps(report):
+    revision = report["revision"]
+    driver.require(report["end_verified"] is True and re.fullmatch("[0-9a-f]{40}", revision),
+                   "unverified source revision")
+    identity = driver.source_identity(revision, None, True)
+    driver.require(report["source"] == identity and report["fixtures"] == identity["gitlink_head"],
+                   "source map revision mismatch")
+    cli = digest(report["binary_sha256"])
+    driver.require(cli != "absent", "missing CLI digest")
+    counts = source_counts()
+    driver.require(driver.source_identity(revision, None, True) == identity, "source map drift")
+
+    fields = property_map.HISTORY["fields"]
+    pilot_fields = property_map.PILOT
+    owners = {owner for owner, _ in pilot_fields}
+    kinds = counts[0][2] + counts[0][3]
+    out = ["## Source inventory and database scope", "",
+           f"Project `{revision}` · fixtures `{report['fixtures']}` · CLI SHA-256 {cli}", "",
+           "Historical field controls and XML references describe available inputs. "
+           "They provide no database or round-trip verdict.", "",
+           line("Build", "Fields", "XML scalars", "Kinds", "Read references (not run)", "No reference"),
+           line(*(["---"] * 6))]
+    for build, scalars, references, missing in counts:
+        out.append(line(build, fields, scalars, kinds, references, missing))
+
+    # Case definitions, not observed results, determine the full denominator.
+    by_name = {name: owner for owner, name in pilot_fields}
+    planned = Counter(case["field"] for case in CASES if case != driver.EXTENSION
+                      and case["field"] != pilot.COMMENT.field)
+    driver.require(set(planned) == set(by_name) and len(by_name) == len(pilot_fields),
+                   "database pilot fields changed")
+    outcomes = {field: Counter() for field in planned}
+    for group in report["profiles"]:
+        for row, _ in validated_rows(group):
+            case = row["case"]
+            if case != driver.EXTENSION and case["field"] in outcomes:
+                outcomes[case["field"]][row["result"]] += 1
+
+    out += ["", f"The historical map covers {property_map.HISTORY['classes']} owner classes. "
+            f"The database pilot directly targets {len(pilot_fields)} fields on {len(owners)} kinds. "
+            f"{fields - len(pilot_fields)} fields and {kinds - len(owners)} kinds have no direct "
+            "pilot case. Comment and CovCombined remain separate matrix controls.", "",
+            line("Owner", "Field", *RESULTS, "not run"), line(*(["---"] * 7))]
+    for owner, field in sorted(pilot_fields):
+        measured = outcomes[field]
+        remaining = planned[field] * len(GROUPS) - measured.total()
+        out.append(line(owner, field, *(measured[k] for k in RESULTS), remaining))
+    return "\n".join(out)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--source-maps", action="store_true",
+                        help="include same-revision field and kind inventories")
     args = parser.parse_args()
     try:
-        print(render(json.loads(args.report.read_bytes())))
+        report = json.loads(args.report.read_bytes())
+        text = render(report)
+        if args.source_maps:
+            text += "\n\n" + source_maps(report)
+        print(text)
+    except ModuleNotFoundError:
+        parser.error("source maps require the field and kind tools on the same project revision")
     except (OSError, KeyError, ValueError, IndexError, TypeError, AttributeError):
         parser.error("cannot read a valid database acceptance report")
 

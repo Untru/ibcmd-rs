@@ -168,6 +168,33 @@ difference. Only recognized public fixture names are shown. Use the
 validated `--build`, `--engine` and `--case` filters in the verified lab.
 A case number is meaningful only with its matching case definition.
 
+### Source maps
+
+After integrating [#1476](https://github.com/Untru/ibcmd-rs/issues/1476),
+use a clean checkout of the report's exact commit with its pinned fixture
+submodule initialized and clean. The report must include matching `source`
+metadata and `end_verified=true`. The driver records this clean identity
+only for an unfiltered run with `--p0`. Keep the report outside both
+checkouts. Render filtered measurements without `--source-maps`.
+
+```sh
+python -B tools/coverage/db_acceptance_report.py "$REPORT" --source-maps
+```
+
+Keep `revision`, `fixtures` and `binary_sha256` with the tables. For each
+build, the historical map counts explicit XML scalars across 146 fields
+on 26 owners. The kind map lists reference counts for 49 kinds and separates
+`not_run` from `no_reference`. The 438 field/build pairs and saved references
+describe source coverage. Database results require separate measurements.
+
+The database table counts `exact`, `refused`, `unchecked`, `failed` and
+`not run` separately for each of five fields. These are Catalog
+`CheckUnique`, `Autonumbering`, `CodeLength` and `LevelCount`, and CommonModule
+`ClientOrdinaryApplication`. The direct matrix leaves 141 fields and 47 kinds
+outside its scope. The five fields account for 639 of the 657 planned rows.
+The remaining rows cover nine comment controls and nine `CovCombined`
+operations. P0 keeps its own totals.
+
 ## What each row proves
 
 The property cases take two languages, one catalog and one common module from
@@ -187,6 +214,12 @@ replacement is visible.
 | 72 | Validate the base and CovCombined inputs before opening the adapter. Track extension publication separately. |
 
 A full matrix has 73 rows per group and 657 rows overall.
+
+Cases 40–64 request selected Catalog compilation. That accounts for 75
+planned rows across the three File profiles. When the File backend reports
+this operation as unsupported, the driver checks that the staged state
+is unchanged and records `unchecked`. A changed state or failed cleanup
+fails the case.
 
 ### Case 72 extension inputs
 
