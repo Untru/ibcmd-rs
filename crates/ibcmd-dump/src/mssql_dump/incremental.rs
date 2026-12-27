@@ -233,6 +233,10 @@ impl IncrementalExport {
             .flat_map(|base| base.entries.iter().map(|entry| entry.id.as_str()))
     }
 
+    pub(crate) fn is_sync(&self) -> bool {
+        self.sync
+    }
+
     pub(crate) fn is_native(&self) -> bool {
         self.native_versions
     }

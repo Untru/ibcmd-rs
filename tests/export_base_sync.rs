@@ -772,6 +772,121 @@ fn replace_group(rows: &Path, value: &str) {
 }
 
 #[test]
+fn sync_rejects_a_removed_content_target_of_an_unchanged_functional_option() -> anyhow::Result<()> {
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+    use ibcmd_module_blob::{deflate_raw, inflate_raw};
+    use ibcmd_restructure::configuration_service::parse_root_plain;
+
+    let dir = common::temp_dir("sync-missing-option-target");
+    let coverage = fixture("1c-fixtures/coverage/8.3.27.2342");
+    let set = coverage.join("functionaloptions");
+    let source = dir.join("source");
+    copy_tree(&set.join("native"), &source);
+    let catalog = source.join("Catalogs/CovTemplate.xml");
+    fs::create_dir_all(catalog.parent().unwrap())?;
+    fs::copy(
+        coverage.join("catalogs/native/Catalogs/CovTemplate.xml"),
+        &catalog,
+    )?;
+    let context = DescriptorContext::new(&source, "2.20")?;
+    let target = context.index.uuid_of("Catalog.CovTemplate").unwrap();
+    let option = context
+        .index
+        .uuid_of("FunctionalOption.CovTemplate")
+        .unwrap();
+    let path = source.join("FunctionalOptions/CovTemplate.xml");
+    let xml = fs::read_to_string(&path)?.replace(
+        "<Content/>",
+        "<Content><xr:Object>Catalog.CovTemplate</xr:Object></Content>",
+    );
+    assert!(xml.contains("<Location>Constant.CovFlag</Location>"));
+    assert!(xml.contains("<xr:Object>Catalog.CovTemplate</xr:Object>"));
+
+    // Both snapshots keep identical Content and Location bytes and the same option version.
+    let old = dir.join("old");
+    let new = dir.join("new");
+    rows_of(&set.join("configuration.cf.b64"), &new);
+    let row = |rows: &Path, id: &str| rows.join(format!("{id}__part0.bin"));
+    let content = compile_descriptor("FunctionalOption", &path, xml.as_bytes(), &context)?;
+    fs::write(row(&new, option), deflate_raw(&content)?)?;
+    copy_tree(&new, &old);
+    let descriptor = compile_descriptor("Catalog", &catalog, &fs::read(&catalog)?, &context)?;
+    fs::write(row(&old, target), deflate_raw(&descriptor)?)?;
+    let config = parse_root_plain(&inflate_raw(&fs::read(row(&old, "root"))?)?)?.configuration_uuid;
+    let roster = root::export::patch_root_collections(
+        &inflate_raw(&fs::read(row(&old, &config))?)?,
+        &BTreeMap::from([("Catalog".to_owned(), vec![target.to_owned()])]),
+    )?;
+    fs::write(row(&old, &config), deflate_raw(&roster)?)?;
+
+    // Build two complete Config inventories. Only the catalog disappears and the roster changes.
+    let fresh = || uuid::Uuid::new_v4().to_string();
+    let mut versions = common::files(&new)
+        .into_keys()
+        .map(|path| path.strip_suffix("__part0.bin").unwrap().to_owned())
+        .filter(|id| id != "deleted")
+        .map(|id| (id, fresh()))
+        .collect::<BTreeMap<_, _>>();
+    let write_versions = |rows: &Path, entries: &BTreeMap<String, String>| -> anyhow::Result<()> {
+        let names = entries.keys().cloned().collect::<Vec<_>>();
+        let mut ids = std::iter::once(fresh()).chain(entries.values().cloned());
+        let bytes = root::versions_row(&names, || ids.next().unwrap());
+        fs::write(row(rows, "versions"), deflate_raw(&bytes)?)?;
+        Ok(())
+    };
+    write_versions(&new, &versions)?;
+    assert!(versions.insert(target.to_owned(), fresh()).is_none());
+    assert!(versions.insert(config, fresh()).is_some());
+    versions.insert("versions".to_owned(), fresh());
+    write_versions(&old, &versions)?;
+
+    let out = dir.join("output");
+    let run = |rows: &Path, dest: &Path, sync: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        cmd.args(["--telemetry", "mssql-dump-config", "--rows-dir"])
+            .arg(rows)
+            .args([
+                "--extract-metadata-xml",
+                "--extract-module-text",
+                "--no-binary-rows",
+                "--platform",
+                "8.3.27.2342",
+                "-o",
+            ])
+            .arg(dest);
+        if sync {
+            cmd.arg("--base")
+                .arg(dest.join("ConfigDumpInfo.xml"))
+                .arg("--sync");
+        }
+        cmd.output()
+    };
+    let first = run(&old, &out, false)?;
+    assert!(first.status.success(), "{first:?}");
+    let checkpoint = config_dump_info(&out);
+    let listed = entries(&checkpoint);
+    assert!(listed.contains(&("FunctionalOption.CovTemplate".to_owned(), option.to_owned())));
+    assert!(listed.contains(&("Catalog.CovTemplate".to_owned(), target.to_owned())));
+    let before = common::files(&out);
+    assert!(before.contains_key("Catalogs/CovTemplate.xml"));
+    assert!(
+        std::str::from_utf8(&before["FunctionalOptions/CovTemplate.xml"])?
+            .contains("<xr:Object>Catalog.CovTemplate</xr:Object>")
+    );
+    for (dest, sync) in [(dir.join("full"), false), (out.clone(), true)] {
+        let result = run(&new, &dest, sync)?;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "sync={sync}: stale option accepted"
+        );
+        assert!(stderr.contains(target), "sync={sync}: {stderr}");
+        assert!(common::files(&out) == before, "previous export changed");
+    }
+    Ok(())
+}
+
+#[test]
 fn refused_command_does_not_advance_the_checkpoint_or_prune_its_xml() {
     let dir = common::temp_dir("refused-command-sync");
     let rows = dir.join("rows");
