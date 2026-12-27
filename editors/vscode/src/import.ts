@@ -79,6 +79,7 @@ const kinds: Record<string, string> = {
   IntegrationServices: "IntegrationService",
   Bots: "Bot",
   PaletteColors: "PaletteColor",
+  Queues: "Queue",
   ExternalDataSources: "ExternalDataSource",
 };
 function owner(path: string): string {

@@ -57,6 +57,15 @@ pub const F_COMPATIBILITY_MODE: FieldId = FieldId("CompatibilityMode");
 // 8.5.1 (XML 2.21 / rev 76) delta fields:
 pub const F_CAPTION: FieldId = FieldId("Caption");
 pub const F_SHORT_CAPTION: FieldId = FieldId("ShortCaption");
+// 8.5.4 (XML 2.22 / rev 79) tail properties:
+pub const F_DEFAULT_EXTENSION_PROPERTY_CHECK_ACTION: FieldId =
+    FieldId("DefaultExtensionPropertyCheckAction");
+pub const F_ACTION_ON_EXTENDED_OBJECTS_MISSING: FieldId =
+    FieldId("ActionOnExtendedConfigurationObjectsMissing");
+pub const F_TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE: FieldId =
+    FieldId("TypeReductionByConfigurationExtensionMode");
+pub const F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE: FieldId =
+    FieldId("DynamicDataRestructuringUseMode");
 
 /// Extension-root borrowed property flags that EDT marks `Checked` under
 /// `Customization` / `AddOn` extensions (synthesized on Designer -> EDT because
@@ -113,6 +122,55 @@ pub static BINARY_DATA_BLOCK_STORAGE_USE_MODE_VALUES: ValueMap = ValueMap::new(&
         edt: Some("DontUse"),
     },
 ]);
+
+pub static DYNAMIC_DATA_RESTRUCTURING_USE_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Use"),
+        edt: Some("Use"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DontUse"),
+        edt: Some("DontUse"),
+    },
+]);
+
+pub static TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("TransformValues"),
+        edt: Some("TransformValues"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DeleteData"),
+        edt: Some("DeleteData"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Deny"),
+        edt: Some("Deny"),
+    },
+]);
+
+/// Wire keys in `Configuration` V79 slot 78 (`ActionOnExtendedConfigurationObjectsMissing`),
+/// ordered as stored in the brace map (`103..=100`), with their Designer XML element names
+/// and measured 8.5.4 default wire codes (`Error=0`, `Warning=1`, `Ignore=2`, `Auto=3`).
+pub const EXTENDED_OBJECTS_MISSING_WIRE_SLOTS: &[(i64, &str, i64)] = &[
+    (103, "ExtendedObject", 0),
+    (102, "CheckedObject", 0),
+    (101, "NotifiedObject", 1),
+    (100, "AdoptedObject", 1),
+];
+
+/// XML child order inside `<ActionOnExtendedConfigurationObjectsMissing>` (`100..=103`).
+pub const EXTENDED_OBJECTS_MISSING_XML_ORDER: &[(i64, &str)] = &[
+    (100, "AdoptedObject"),
+    (101, "NotifiedObject"),
+    (102, "CheckedObject"),
+    (103, "ExtendedObject"),
+];
 
 pub static OBJECT_AUTONUMERATION_MODE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {

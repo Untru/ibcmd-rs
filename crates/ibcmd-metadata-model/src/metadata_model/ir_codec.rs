@@ -206,16 +206,21 @@ fn descriptor_profiles(
     // Report and Enum use the configuration compatibility mode for their
     // writer, even when the XML dialect exposes a newer optional field.
     Ok(if matches!(kind, ObjectKind::Enum | ObjectKind::Report) {
-        (
-            profile.max(ProfileId::V8_5_1),
-            if writer_layout && kind == ObjectKind::Report {
-                profile
-            } else if compatibility(context).since_8_5_1() {
-                profile.max(ProfileId::V8_5_1)
+        let compat = compatibility(context);
+        let write_profile = if writer_layout && kind == ObjectKind::Report {
+            profile
+        } else if kind == ObjectKind::Report && compat.since_8_5_4() {
+            profile.max(ProfileId::V8_5_4)
+        } else if compat.since_8_5_1() {
+            if kind == ObjectKind::Report {
+                ProfileId::V8_5_1
             } else {
-                ProfileId::V8_3_27
-            },
-        )
+                profile.max(ProfileId::V8_5_1)
+            }
+        } else {
+            ProfileId::V8_3_27
+        };
+        (profile.max(ProfileId::V8_5_1), write_profile)
     } else {
         (profile, profile)
     })
@@ -1047,11 +1052,11 @@ mod tests {
             let stored = crate::metadata_model::brace::serialize(&header.encode_to(revision)?);
             parse_row(format!("{{1,{{{tag},{stored},0{suffix}}},0}}").as_bytes())
         };
-        for (tag, suffix) in [(4, ""), (5, ",0"), (5, ",1"), (5, ",2")] {
+        for (tag, suffix) in [(4, ""), (5, ",0"), (5, ",1"), (5, ",2"), (5, ",3")] {
             let names = export::object_names("CommonTemplate", &row(tag, suffix)?)?;
             assert_eq!(names.full_name, "CommonTemplate.Sample");
         }
-        assert!(export::object_names("CommonTemplate", &row(5, ",3")?).is_err());
+        assert!(export::object_names("CommonTemplate", &row(5, ",4")?).is_err());
         Ok(())
     }
 

@@ -1046,6 +1046,16 @@ impl RefResolver for MapResolver {
 }
 
 fn check_palette_representability(object: &IrObject, target_profile: ProfileId) -> Result<()> {
+    if matches!(
+        object.kind,
+        ObjectKind::Queue | ObjectKind::QueueAttribute | ObjectKind::QueueDimension
+    ) && target_profile < ProfileId::V8_5_4
+    {
+        bail!(
+            "{:?} requires profile V8_5_4+, cannot be represented in target profile {target_profile:?} (loss_policy=error)",
+            object.kind
+        );
+    }
     if target_profile >= ProfileId::V8_5_1 {
         return Ok(());
     }

@@ -387,24 +387,53 @@ pub(crate) fn compile_descriptor_with_reference(
                 )?;
             }
         }
-        if kind == "CommonForm"
-            && element.path(&["Properties", "FormType"]).is_none()
-            && let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(xml)?
-            && let Some(form_type) = context.source.external_common_form_type(&main_uuid)
-        {
-            element
-                .children
-                .iter_mut()
-                .find(|field| field.name == "Properties")
-                .context("CommonForm Properties")?
-                .children
-                .push(Element {
-                    name: "FormType".into(),
-                    text: form_type.into(),
-                    ..Default::default()
-                });
-        }
         let mut synthesized = fill_uncontrolled(&mut element);
+        if matches!(kind, "CommonForm" | "Form")
+            && is_adopted(&element)
+            && element.path(&["Properties", "FormType"]).is_none()
+        {
+            if kind == "CommonForm"
+                && let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(xml)?
+                && let Some(form_type) = context.source.external_common_form_type(&main_uuid)
+            {
+                element
+                    .children
+                    .iter_mut()
+                    .find(|field| field.name == "Properties")
+                    .context("CommonForm Properties")?
+                    .children
+                    .push(Element {
+                        name: "FormType".into(),
+                        text: form_type.into(),
+                        ..Default::default()
+                    });
+            } else {
+                let inferred = if path
+                    .parent()
+                    .and_then(|dir| {
+                        path.file_stem()
+                            .map(|stem| dir.join(stem).join("Ext/Form.xml"))
+                    })
+                    .is_some_and(|form_xml| form_xml.is_file())
+                {
+                    "Managed"
+                } else {
+                    "Ordinary"
+                };
+                element
+                    .children
+                    .iter_mut()
+                    .find(|field| field.name == "Properties")
+                    .context("Form Properties")?
+                    .children
+                    .push(Element {
+                        name: "FormType".into(),
+                        text: inferred.into(),
+                        ..Default::default()
+                    });
+                synthesized.push("FormType".to_owned());
+            }
+        }
         if kind == "Language" && element.path(&["Properties", "LanguageCode"]).is_none() {
             element
                 .children
@@ -575,6 +604,9 @@ fn collect_headers(
                 "Synonym",
                 "ConfigurationExtensionPurpose",
                 "KeepMappingToExtendedConfigurationObjectsByIDs",
+                "DefaultExtensionPropertyCheckAction",
+                "TypeReductionByConfigurationExtensionMode",
+                "ActionOnExtendedConfigurationObjectsMissing",
                 "NamePrefix",
                 "ConfigurationExtensionCompatibilityMode",
                 "ScriptVariant",
@@ -1096,7 +1128,7 @@ fn fill_slot(
         Slot::Flag(name) => (*name, "false"),
         Slot::Number(name) => (*name, "0"),
         Slot::Code(name, table) => (*name, table.first().map(|v| v.0).unwrap_or_default()),
-        Slot::Modern(inner) | Slot::Since8_5_1(inner) => {
+        Slot::Modern(inner) | Slot::Since8_5_1(inner) | Slot::Since8_5_4(inner) => {
             fill_slot(p, inner, prefix, synthesized);
             return;
         }
@@ -1982,6 +2014,26 @@ mod tests {
                 .iter()
                 .any(|field| field.as_atom() == Some(BASE))
         );
+
+        let auto_xml = xml.replace(
+            "<ActionOnConfigurationExtensionChangeError>Ignore</ActionOnConfigurationExtensionChangeError>",
+            "<ActionOnConfigurationExtensionChangeError>Auto</ActionOnConfigurationExtensionChangeError>",
+        );
+        let auto_bytes = compile_descriptor(
+            "CommonTemplate",
+            Path::new("CommonTemplates/Sample.xml"),
+            auto_xml.as_bytes(),
+            &ctx,
+        )?;
+        let auto_text = std::str::from_utf8(
+            auto_bytes
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(&auto_bytes),
+        )?;
+        let auto_tree = crate::metadata_model::brace::parse_row(auto_text.as_bytes())?;
+        let auto_payload = auto_tree.at(&[1]).and_then(|n| n.as_list()).unwrap();
+        assert_eq!(auto_payload[0].as_atom(), Some("5"));
+        assert_eq!(auto_payload[3].as_atom(), Some("3"));
         Ok(())
     }
 
