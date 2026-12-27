@@ -1396,6 +1396,14 @@ fn encode_xml_object_node(
             continue;
         }
         let Some(value) = object.get(spec.id) else {
+            // Keep a sparse Designer input sparse. Storage requires the actual
+            // values, so re-projecting IR must not make it appear complete.
+            if object.kind == ObjectKind::Catalog
+                && !adopted_db
+                && ibcmd_format_schema::catalog::EXPLICIT_SCALARS.contains(&spec.id)
+            {
+                continue;
+            }
             if spec.xml.empty_style == XmlEmptyStyle::SelfClosing {
                 if let Some(default_xml) = spec.xml.default_xml {
                     out.push_str(&format!(
