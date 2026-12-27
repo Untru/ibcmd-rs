@@ -1009,6 +1009,17 @@ fn real_world_extension_reports_all_regressions() {
                 String::from_utf8_lossy(&result.stderr)
             ));
         }
+        // A change from Extended to Recorded is invisible in the exported XML.
+        let state = extension_transitions::default_roles_state(
+            cfe,
+            &reference["Configuration.xml"],
+            &format!("{build}/{label}"),
+        );
+        if state != Some(3) {
+            failures.push(format!(
+                "{build}/{label}: DefaultRoles {state:?}, expected Extended (3)"
+            ));
+        }
         let actual = read_tree(out);
         let differences: Vec<_> = reference
             .keys()

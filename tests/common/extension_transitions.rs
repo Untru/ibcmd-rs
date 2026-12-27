@@ -323,7 +323,11 @@ fn check_cfe_cycle(build: &str, a: (&str, usize), b: (&str, usize)) {
             );
             fs::write(&file, bytes).unwrap();
         }
-        check_default_roles(&file, &expected["Configuration.xml"], &context);
+        assert_eq!(
+            default_roles_state(&file, &expected["Configuration.xml"], &context),
+            Some(3),
+            "{context} DefaultRoles"
+        );
         let output = temp.0.join(id);
         run(CfArgs {
             command: CfCommands::Export(CfExportArgs {
@@ -357,7 +361,7 @@ fn check_cfe_cycle(build: &str, a: (&str, usize), b: (&str, usize)) {
 
 // The native and rebuilt CFE can export identical XML even if DefaultRoles
 // has changed from Extended (3) to Recorded (2). Inspect the stored header.
-fn check_default_roles(path: &Path, xml: &[u8], context: &str) {
+pub(super) fn default_roles_state(path: &Path, xml: &[u8], context: &str) -> Option<u8> {
     use ibcmd_format_schema::extension_properties::guid_for;
     use ibcmd_rs::extension::adoption;
     use ibcmd_rs::metadata_model::root::MODULE_GROUP_CLASS_ID;
@@ -383,5 +387,5 @@ fn check_default_roles(path: &Path, xml: &[u8], context: &str) {
         .unwrap_or_else(|| panic!("{context} missing configuration header"));
     assert!(header.adopted, "{context}");
     let roles = guid_for("Configuration", "DefaultRoles").unwrap();
-    assert_eq!(header.state(roles), Some(3), "{context} DefaultRoles");
+    header.state(roles)
 }
