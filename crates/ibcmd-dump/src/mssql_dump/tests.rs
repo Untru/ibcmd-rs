@@ -24024,6 +24024,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
     };
     let dumped = dump_table_rows_with_options_mode(
         &root,
+        false,
         "Config",
         vec![
             row(form_uuid.to_owned(), metadata),

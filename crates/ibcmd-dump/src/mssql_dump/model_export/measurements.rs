@@ -148,6 +148,25 @@ fn benchmark_descriptors() {
     run(platform, version, copies, false);
 }
 
+pub(super) fn combined_archive(
+    platform: &str,
+) -> (std::path::PathBuf, ibcmd_cf::archive::PackedCfArchive) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/1c-fixtures/coverage")
+        .join(platform)
+        .join("combined");
+    let encoded = std::fs::read_to_string(root.join("configuration.cf.b64")).unwrap();
+    let bytes = ibcmd_1c_text::decode_base64_mime(&encoded).unwrap();
+    let limits = ResourceLimits::for_input_bytes(bytes.len() as u64);
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        std::io::Cursor::new(bytes),
+        limits,
+        StorageProfileId::parse("storage:cf-cli").unwrap(),
+    )
+    .unwrap();
+    (root, archive)
+}
+
 fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, check: bool) {
     let mut prepare = Duration::ZERO;
     let mut index = Duration::ZERO;
@@ -155,19 +174,7 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
     let mut retained = Vec::new();
     for _ in 0..copies {
         let start = Instant::now();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/1c-fixtures/coverage")
-            .join(platform)
-            .join("combined");
-        let encoded = std::fs::read_to_string(root.join("configuration.cf.b64")).unwrap();
-        let bytes = ibcmd_1c_text::decode_base64_mime(&encoded).unwrap();
-        let limits = ResourceLimits::for_input_bytes(bytes.len() as u64);
-        let archive = ibcmd_cf::archive::decode_packed_archive(
-            std::io::Cursor::new(bytes),
-            limits,
-            StorageProfileId::parse("storage:cf-cli").unwrap(),
-        )
-        .unwrap();
+        let (root, archive) = combined_archive(platform);
         let rows = archive
             .entries()
             .iter()

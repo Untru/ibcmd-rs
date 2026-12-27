@@ -2990,6 +2990,97 @@ mod tests {
     }
 
     #[test]
+    fn invalid_service_reference_preserves_previous_export_on_overwrite() {
+        use ibcmd_format_schema::{DESIGN_TIME_REFERENCE_CLASS_ID, web_service};
+        let missing = "aaaaaaaa-0000-4000-8000-000000000004";
+        for (platform, version) in [
+            ("8.3.27.2214", InfobaseConfigSourceVersion::V2_20),
+            ("8.5.1.1529", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let (root, archive) = measurements::combined_archive(platform);
+            let index = ConfigIndex::build(&root.join("native")).unwrap();
+            let id = index.objects["WebService.CovTemplate"].uuid.as_str();
+            let header = owner_header(id, "CovTemplate");
+            let collection = web_service::WEB_OPERATIONS_COLLECTION_ID;
+            let reference = DESIGN_TIME_REFERENCE_CLASS_ID;
+            let wire = format!(
+                r##"{{1,{{4,"http://example.invalid/ws",{header},{{0,1,{{"#",{reference},{{1,{missing}}}}}}},"order.1cws",{{1,"{missing}"}},0,20}},1,{{{collection},0}}}}"##
+            );
+            let packed = ibcmd_module_blob::deflate_raw(wire.as_bytes()).unwrap();
+            let dir = crate::test_scratch::TestScratch::new("overwrite-xdto");
+            let previous = dir.join("previous.xml");
+            fs::write(&previous, b"<previous/>").unwrap();
+            let check = |error: anyhow::Error| {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("MissingTarget") && message.contains(missing),
+                    "{message}"
+                );
+                assert_eq!(fs::read(&previous).unwrap(), b"<previous/>");
+                assert_eq!(count_output_files(&dir).unwrap(), 1);
+            };
+            check(
+                export_packed_entries_to_source(
+                    platform,
+                    vec![(id.into(), packed.clone())],
+                    &dir,
+                    true,
+                    version,
+                    None,
+                )
+                .err()
+                .unwrap(),
+            );
+
+            let rows =
+                offline_rows::OfflineRows::from_memory(archive.entries().iter().map(|entry| {
+                    let name = entry.name().to_string();
+                    let bytes = if name == id {
+                        packed.clone()
+                    } else {
+                        entry.payload().to_vec()
+                    };
+                    (name, std::sync::Arc::new(bytes))
+                }));
+            let _engine = ibcmd_cancel::engine();
+            let _active = offline_rows::activate_rows(rows).unwrap();
+            let plan = MssqlExportInventoryPlan::new(
+                MssqlConfigurationTableRole::Current,
+                false,
+                true,
+                true,
+                false,
+                true,
+            );
+            check(
+                dump_table_rows_streamed(
+                    &crate::sql::SqlExec::detached("synthetic service"),
+                    "",
+                    &BTreeSet::new(),
+                    plan,
+                    &dir,
+                    true,
+                    false,
+                    false,
+                    true,
+                    true,
+                    version,
+                    MoxelChartSeriesAutomaticName::Stored,
+                    false,
+                    None,
+                    false,
+                    true,
+                    None,
+                    false,
+                    None,
+                )
+                .err()
+                .unwrap(),
+            );
+        }
+    }
+
+    #[test]
     fn scheduled_job_resolves_a_module_stored_after_it() {
         use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
         use std::sync::Arc;
