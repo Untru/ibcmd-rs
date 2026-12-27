@@ -121,8 +121,9 @@ fn duplicate_cannot_offset_missing_descriptor() {
     assert!(!exactly_once(&ids, &["a".into(), "a".into()]));
 }
 
-const CASES: [(&str, InfobaseConfigSourceVersion); 2] = [
+const CASES: [(&str, InfobaseConfigSourceVersion); 3] = [
     ("8.3.27.2214", InfobaseConfigSourceVersion::V2_20),
+    ("8.5.1.1150", InfobaseConfigSourceVersion::V2_21),
     ("8.5.1.1529", InfobaseConfigSourceVersion::V2_21),
 ];
 
