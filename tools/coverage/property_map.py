@@ -131,6 +131,14 @@ def isolated_fields(native):
     return pairs
 
 
+def owner_file(path, folders):
+    parts = path.split("/")
+    if len(parts) < 2 or parts[0] not in folders or not path.endswith(".xml"):
+        return False
+    # Only subsystems nest owners. Ext/CommandInterface.xml is an asset.
+    return len(parts) == 2 or (len(parts) % 2 == 0 and set(parts[::2]) == {"Subsystems"})
+
+
 def controls(build, index):
     root = pilot.combined(build) / "native"
     probes = isolated_fields(root)
@@ -149,9 +157,12 @@ def controls(build, index):
     manifest = json.loads((root.parent / "manifest.json").read_bytes())
     folders = {folder for _, folder in by_folder}
     listed = (f["path"] for variant in manifest["variants"] for f in variant["files"])
-    expected_paths = Counter(path for path in listed if path.count("/") == 1
-                             and path.split("/")[0] in folders and path.endswith(".xml"))
-    paths = {folder: sorted((root / folder).glob("*.xml")) for folder in sorted(folders)}
+    expected_paths = Counter(path for path in listed if owner_file(path, folders))
+    paths = {}
+    for folder in sorted(folders):
+        pattern = "**/*.xml" if folder == "Subsystems" else "*.xml"
+        paths[folder] = sorted(p for p in (root / folder).glob(pattern)
+                               if owner_file(p.relative_to(root).as_posix(), folders))
     actual_paths = Counter(p.relative_to(root).as_posix() for files in paths.values() for p in files)
     if actual_paths != expected_paths:
         missing = expected_paths - actual_paths
@@ -199,7 +210,8 @@ def observation(path, owner, name):
 
 
 def variant_paths(name, values):
-    return sorted(p for p, r in values.items() if p.endswith(f"/Cov{name}_{r['value']}.xml"))
+    return sorted(p for p, r in values.items()
+                  if p.count("/") == 1 and p.endswith(f"/Cov{name}_{r['value']}.xml"))
 
 
 def read_rows(work, index, fields, records):
