@@ -82,10 +82,17 @@ def refusal(report, expected_field=None):
     # Full import errors can include paths, database names and XML differences.
     # Keep the refusal unchecked and expose only the operation that failed.
     if report.get("operation") == "infobase config import":
+        patch = "не удалось загрузить дерево поверх конфигурации файловой базы:"
+        # Only the exact public pilot path is safe to include. Other diagnostics
+        # may name private files. A failed round trip is never a verified refusal.
+        if error == (patch + " the loaded file does not export back to the edited tree -- "
+                     "the compiler does not write these faithfully yet, so nothing was written: "
+                     "Catalogs/CovTemplate.xml"):
+            raise NotImplementedError("SQL import: tree patch: round-trip mismatch in Catalogs/CovTemplate.xml")
         for prefix, step in (
             ("failed to read the config table:", "config read"),
             ("не удалось собрать .cf из CONFIG файловой базы:", "config archive"),
-            ("не удалось загрузить дерево поверх конфигурации файловой базы:", "tree patch"),
+            (patch, "tree patch"),
             ("Не удалось проверить результат загрузки:", "verification failed"),
             ("Загрузка отменена: конфигурация базы после неё не совпала бы с деревом ",
              "verification mismatch"),

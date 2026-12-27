@@ -395,20 +395,30 @@ class SqlAcceptance(unittest.TestCase):
         self.run_process.side_effect = None
         self.run_process.return_value = subprocess.CompletedProcess([], 1)
         unknown = "unclassified SQL import refusal"
-        for partial, message, expected in [
+        tree_patch = "не удалось загрузить дерево поверх конфигурации файловой базы: "
+        mismatch = (tree_patch + "the loaded file does not export back to the edited tree -- "
+                    "the compiler does not write these faithfully yet, so nothing was written: "
+                    "Catalogs/CovTemplate.xml")
+        generic = "SQL import: tree patch"
+        prefixes = [
             (None, "failed to read the config table: ", "SQL import: config read"),
             (None, "не удалось собрать .cf из CONFIG файловой базы: ", "SQL import: config archive"),
-            (None, "не удалось загрузить дерево поверх конфигурации файловой базы: ",
-             "SQL import: tree patch"),
+            (None, tree_patch, generic),
             (None, "Не удалось проверить результат загрузки: ", "SQL import: verification failed"),
             (None, "Загрузка отменена: конфигурация базы после неё не совпала бы с деревом ",
              "SQL import: verification mismatch"),
             (None, "не удалось записать configsave базы ", "SQL import: configsave write"),
             (None, "other: failed to read the config table: ", unknown),
             ("Catalogs/CovTemplate.xml", "failed to read the config table: ", unknown),
+        ]
+        cases = [(partial, prefix + "private diagnostic", expected) for partial, prefix, expected in prefixes]
+        for partial, message, expected in cases + [
+            (None, mismatch, generic + ": round-trip mismatch in Catalogs/CovTemplate.xml"),
+            (None, mismatch + " private diagnostic", generic),
+            (None, mismatch.replace("CovTemplate.xml", "Other.xml"), generic),
         ]:
             operation = "infobase config import" + (" files" if partial else "")
-            receipt = dict(operation=operation, ok=False, error=message + "private diagnostic")
+            receipt = dict(operation=operation, ok=False, error=message)
             with self.subTest(operation=operation, message=message), \
                     patch.object(Path, "is_file", return_value=True), \
                     patch.object(Path, "read_text", return_value=sql.json.dumps(receipt)):
