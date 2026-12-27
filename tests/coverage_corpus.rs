@@ -130,6 +130,24 @@ fn check_saved_task_reference(build: &str) -> anyhow::Result<()> {
     let task = "<Task>Task.CovTask</Task>";
     ensure!(xml.matches(task).count() == 1);
     let change = |name: &str| xml.replace(task, &format!("<Task>{name}</Task>"));
+
+    // This checks the saved descriptor patch only. Platform defaults for
+    // missing and empty references still need independent observations.
+    let line = xml
+        .split_inclusive('\n')
+        .find(|line| line.trim() == task)
+        .context("expected Task on its own line")?;
+    let omitted = xml.replacen(line, "", 1);
+    let retained = parse_row(&inflate_raw(&write(base, &omitted)?)?)?;
+    ensure!(retained == original, "{build} omitted Task changed the row");
+    ensure!(project(&retained)? == xml, "{build} lost the stored Task");
+
+    let error = write(base, &change("")).expect_err("accepted an empty Task");
+    ensure!(
+        error.to_string() == "empty BusinessProcess.Task",
+        "{build} rejected the empty Task for a different reason ({error:#})"
+    );
+
     let edited = change("Task.CovTemplate");
     let forward = write(base, &edited)?;
     let changed = parse_row(&inflate_raw(&forward)?)?;

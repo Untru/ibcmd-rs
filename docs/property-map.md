@@ -67,9 +67,22 @@ the schema. The dash records this gap. Slot positions, class IDs, FieldIds
 and XML order are different identifiers.
 
 Each read compares the saved CF owner selected by UUID, the independently
-saved XML and the CLI export. The field-specific inventory includes all
-top-level objects of the selected class. Before export the audit checks
-the XML paths in each selected folder against `combined/manifest.json`.
+saved XML and the CLI export. Both inventories include all top-level
+objects of each selected class. Only the default `--inventory expanded`
+also reads nested subsystem owners at every depth. Four children with
+three fields each add 12 reads per build, 36 across all three builds.
+Their full paths distinguish children from parents. Command interface
+files are not owners. Edit and omission probes still use only top-level
+templates and named variants.
+
+The 36 extra reads belong to the expanded inventory alone. The
+`--inventory historical` denominators stay at 4,243, 4,291 and 4,833
+(13,367 total, including the ten explicit zeros outside the dictionary).
+After merging, rerun both selections on the merged revision and check
+their per-build totals separately.
+
+Before export the audit checks the XML paths in each selected folder
+against `combined/manifest.json`.
 Missing or extra owners stop the run before publication, including owners
 outside the named variants.
 
