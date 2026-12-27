@@ -2273,12 +2273,20 @@ fn form_descriptor_rejects_untyped_or_malformed_purposes_and_unknown_suffixes() 
     let row = parse_row(valid.as_bytes()).unwrap();
     decode_form_descriptor_row(&row, ObjectKind::CatalogForm, ProfileId::V8_5_4)
         .expect("a typed purpose uses a case-insensitive class UUID");
+    let auto = parse_row(format!("{{15,{header},0,1,{{0}},2,3}}").as_bytes()).unwrap();
+    let form =
+        decode_form_descriptor_row(&auto, ObjectKind::CatalogForm, ProfileId::V8_5_4).unwrap();
+    assert_eq!(
+        form.get(ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR)
+            .and_then(IrValue::as_str),
+        Some("Auto")
+    );
     for (purposes, suffix) in [
         (format!(r##"{{1,{{"#",{wrong},1}}}}"##), "1"),
         (format!(r##"{{1,{{"!",{class},1}}}}"##), "1"),
         (format!(r##"{{1,{{"#",{class},1,2}}}}"##), "1"),
         (format!(r##"{{0,{{"#",{class},1}}}}"##), "1"),
-        ("{0}".to_string(), "3"),
+        ("{0}".to_string(), "4"),
     ] {
         let raw = format!("{{15,{header},0,1,{purposes},2,{suffix}}}");
         let row = parse_row(raw.as_bytes()).unwrap();
