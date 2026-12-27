@@ -25,6 +25,9 @@ pub(super) enum Mode {
     All,
     Plain,
     NoRecorder,
+    NoRecorderLink,
+    NoChartLink,
+    NoResource,
     NonBalance,
     Multiline,
 }
@@ -57,6 +60,18 @@ pub(super) fn extend_source(
         children.push_str(&format!("<{KIND}>{name}</{KIND}>"));
         let relative = format!("AccountingRegisters/{name}.xml");
         let mut xml = std::fs::read_to_string(tree.join(&relative)).unwrap();
+        if mode == Mode::NoChartLink {
+            let begin = xml.find("<ChartOfAccounts>").unwrap() + "<ChartOfAccounts>".len();
+            let end = xml.find("</ChartOfAccounts>").unwrap();
+            assert!(xml[begin..end].starts_with("ChartOfAccounts."));
+            xml.replace_range(begin..end, "");
+        }
+        if mode == Mode::NoResource {
+            assert_eq!(xml.matches("<Resource ").count(), 1);
+            let begin = xml.find("<Resource ").unwrap();
+            let end = xml.find("</Resource>").unwrap() + "</Resource>".len();
+            xml.replace_range(begin..end, "");
+        }
         if mode == Mode::NonBalance {
             xml = xml.replace("<Balance>true</Balance>", "<Balance>false</Balance>");
         }
@@ -79,7 +94,15 @@ pub(super) fn extend_source(
             if mode != Mode::All {
                 let begin = xml.find("<RegisterRecords>").unwrap();
                 let end = xml.find("</RegisterRecords>").unwrap() + "</RegisterRecords>".len();
-                xml.replace_range(begin..end, &format!("<RegisterRecords><xr:Item xsi:type=\"xr:MDObjectRef\">{KIND}.{BASE}</xr:Item></RegisterRecords>"));
+                let records = if mode == Mode::NoRecorderLink {
+                    String::new()
+                } else {
+                    format!("<xr:Item xsi:type=\"xr:MDObjectRef\">{KIND}.{BASE}</xr:Item>")
+                };
+                xml.replace_range(
+                    begin..end,
+                    &format!("<RegisterRecords>{records}</RegisterRecords>"),
+                );
             }
             files.push((source.join(relative), Arc::new(xml.into_bytes())));
         }
@@ -119,6 +142,51 @@ fn normalize(node: &mut Brace, aliases: &BTreeMap<String, String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[test]
+fn accounting_register_rejects_a_missing_dependency() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let baseline = staged(profile, Mode::Plain);
+        plan(&baseline, &opts).unwrap();
+        for (mode, kind, reason) in [
+            (
+                Mode::NoRecorderLink,
+                "Document",
+                "accounting register requires one measured recorder",
+            ),
+            (
+                Mode::NoChartLink,
+                KIND,
+                "unbound accounting chart reference",
+            ),
+            (
+                Mode::NoResource,
+                KIND,
+                "unmeasured accounting register member inventory",
+            ),
+        ] {
+            let input = staged(profile, mode);
+            let ids = descriptor_names(&baseline, kind);
+            assert_eq!(descriptor_names(&input, kind), ids);
+            let changed = ids
+                .iter()
+                .filter(|id| baseline.staged_rows[*id] != input.staged_rows[*id])
+                .count();
+            assert_eq!(changed, 1, "{profile:?} {mode:?}");
+            let Err(err) = plan(&input, &opts) else {
+                panic!("{profile:?} accepted {mode:?}");
+            };
+            assert!(
+                format!("{err:#}").contains(reason),
+                "{profile:?} {mode:?}: {err:#}"
+            );
+        }
     }
 }
 

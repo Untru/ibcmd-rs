@@ -1525,11 +1525,12 @@ fn encode_xml_object_node(
             out.push_str(&format!("{inner_indent}</ChildObjects>\r\n"));
         }
     } else if let Some(child_tag) = schema.child_xml_tag {
-        if object.child_names.is_empty() {
+        let child_names = crate::list_storage::child_names(object, resolver)?;
+        if child_names.is_empty() {
             out.push_str(&format!("{inner_indent}<ChildObjects/>\r\n"));
         } else {
             out.push_str(&format!("{inner_indent}<ChildObjects>\r\n"));
-            for child_name in &object.child_names {
+            for child_name in child_names.iter() {
                 out.push_str(&format!(
                     "{prop_indent}<{child_tag}>{}</{child_tag}>\r\n",
                     escape_xml(child_name)
@@ -1747,6 +1748,10 @@ fn write_xml_field(
             let value = IrValue::Str(crate::service_storage::handler_name(
                 module, method, resolver,
             )?);
+            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+        }
+        IrValue::StoredList(list) => {
+            let value = list.project(spec.id, resolver)?;
             write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
         }
         IrValue::StoredCommandGroup(group) => {

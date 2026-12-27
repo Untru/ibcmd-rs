@@ -550,6 +550,10 @@ struct DeferredResolver {
     attribute_fields: std::cell::RefCell<Vec<(FieldId, Brace)>>,
 }
 impl RefResolver for DeferredResolver {
+    fn retain_reference_lists(&self) -> bool {
+        !self.indexed
+    }
+
     fn defer_indexed_fields(&self) -> bool {
         self.indexed
     }
@@ -901,7 +905,16 @@ pub struct DeferredDescriptor {
 
 impl DeferredDescriptor {
     pub fn requires_reference_validation(kind: &str) -> bool {
-        matches!(for_kind(kind), Some(IrCodec::Constant))
+        matches!(
+            for_kind(kind),
+            Some(
+                IrCodec::Subsystem
+                    | IrCodec::CommonAttribute
+                    | IrCodec::FunctionalOption
+                    | IrCodec::FunctionalOptionsParameter
+                    | IrCodec::Constant
+            )
+        )
     }
 
     pub fn validate_before_publication(&self) -> bool {
@@ -917,25 +930,33 @@ impl DeferredDescriptor {
     /// These codecs can preserve every unresolved reference, without
     /// guessing a qualified name.
     pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
-        let codec = for_kind(kind)?;
-        let profile = super::profile_for_version(version).ok()?;
+        Self::try_prepare(kind, row, version).ok().flatten()
+    }
+
+    /// A required projection must distinguish unsupported kinds from bad input.
+    pub fn try_prepare(
+        kind: &str,
+        row: &Brace,
+        version: &str,
+    ) -> Result<Option<(export::ObjectNames, Self)>> {
+        let Some(codec) = for_kind(kind) else {
+            return Ok(None);
+        };
+        let profile = super::profile_for_version(version)?;
         let capture = DeferredResolver::default();
         let object = match codec {
-            IrCodec::Subsystem => {
-                ibcmd_ir::brace_codec::decode_subsystem_with_child_ids(row, profile, &capture)
-            }
-            IrCodec::CommandGroup
+            IrCodec::Subsystem
+            | IrCodec::CommandGroup
             | IrCodec::DefinedType
             | IrCodec::SessionParameter
             | IrCodec::Constant
             | IrCodec::CommonAttribute
             | IrCodec::FunctionalOption
             | IrCodec::FunctionalOptionsParameter => decode_row_ir(codec, row, profile, &capture),
-            _ => return None,
-        }
-        .ok()?;
-        let names = object.names().ok()?;
-        Some((
+            _ => return Ok(None),
+        }?;
+        let names = object.names()?;
+        Ok(Some((
             names,
             Self {
                 object,
@@ -943,7 +964,7 @@ impl DeferredDescriptor {
                 picture_lookup: capture.picture_lookup.get(),
                 profile,
             },
-        ))
+        )))
     }
 
     pub fn render(&self, names: &export::NameIndex) -> Result<String> {
@@ -960,10 +981,7 @@ impl DeferredDescriptor {
                 &resolver,
             )?;
         }
-        if !object.child_uuids.is_empty() && object.kind == ObjectKind::Subsystem {
-            let children = ibcmd_ir::brace_codec::subsystem_child_names(&object, &resolver)?;
-            object.to_mut().child_names = children;
-        }
+
         // Scalar database references use the same refusal policy as the
         // ordinary brace codec. Empty strings already represent nil UUIDs.
         let resolve = |identity: &str| {
@@ -985,14 +1003,6 @@ impl DeferredDescriptor {
                 {
                     Some(IrValue::Ref(resolve(identity)?))
                 }
-                IrValue::CommonAttributeContent(entries) => {
-                    let mut entries = entries.clone();
-                    for entry in &mut entries {
-                        entry.metadata = resolve(&entry.metadata)?;
-                        entry.conditional_separation = resolve(&entry.conditional_separation)?;
-                    }
-                    Some(IrValue::CommonAttributeContent(entries))
-                }
                 IrValue::Picture(PictureIr::Ref {
                     reference,
                     load_transparent,
@@ -1007,11 +1017,6 @@ impl DeferredDescriptor {
                             pixel: *pixel,
                         })
                     }),
-                IrValue::RefList(ids) if !ids.is_empty() => Some(IrValue::RefList(
-                    ids.iter()
-                        .map(|id| names.name(id).unwrap_or(id).to_owned())
-                        .collect(),
-                )),
                 _ => None,
             };
             if let Some(value) = resolved {
@@ -1048,6 +1053,45 @@ mod tests {
             assert_eq!(names.full_name, "CommonTemplate.Sample");
         }
         assert!(export::object_names("CommonTemplate", &row(5, ",3")?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_input_by_string_accepts_its_explicit_attribute_uuid() -> Result<()> {
+        use crate::metadata_model::compile_descriptor;
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        let path = root.join("Catalogs/CovOwnedProducts.xml");
+        let source = std::fs::read_to_string(&path)?;
+        let context = DescriptorContext::new(&root, "2.21")?;
+        let field = "Catalog.CovOwnedProducts.Attribute.UnitOfMeasure";
+        let uuid = context.index.uuid_of(field).unwrap();
+        assert!(!context.index.objects_by_uuid.contains_key(uuid));
+        let compile = |target: &str| {
+            let xml = source.replace(
+                "Catalog.CovOwnedProducts.StandardAttribute.Description",
+                target,
+            );
+            assert_ne!(xml, source);
+            compile_descriptor("Catalog", &path, xml.as_bytes(), &context)
+        };
+        let expected = compile(field)?;
+        assert_eq!(compile(uuid)?, expected);
+        assert_eq!(compile(&format!("0:{uuid}"))?, expected);
+        let other = context
+            .index
+            .uuid_of("Catalog.CovOwnedProductsAlt.Attribute.UnitOfMeasure")
+            .unwrap();
+        assert!(compile(&format!("0:{other}")).is_err());
+        assert!(compile("0:30000000-0000-4000-8000-000000000999").is_err());
+        assert!(
+            compile(
+                "Catalog.CovOwnedProducts.TabularSection.Missing.StandardAttribute.Description"
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -1170,6 +1214,48 @@ mod tests {
             assert_eq!(row.at(&[1, 0]), Some(&Brace::num(expected)));
             assert_eq!(crate::metadata_model::brace::serialize_row(&row), bytes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_use_respects_inherited_targets_and_rebinds_on_each_projection() -> Result<()> {
+        use ibcmd_format_schema::{functional_options_parameter, md_object::F_NAME};
+        let profile = ProfileId::V8_3_27;
+        let target = "22222222-0000-4000-8000-000000000002";
+        let mut object = IrObject::new(
+            ObjectKind::FunctionalOptionsParameter,
+            "11111111-0000-4000-8000-000000000001",
+        );
+        object.set(F_NAME, IrValue::Str("Scope".into()));
+        object.set(
+            functional_options_parameter::F_USE,
+            IrValue::RefList(vec![target.into()]),
+        );
+        let row = encode_row_ir(
+            IrCodec::FunctionalOptionsParameter,
+            &object,
+            profile,
+            &MapResolver::default(),
+        )?;
+        let (_, stored) = DeferredDescriptor::prepare(
+            functional_options_parameter::KIND,
+            &row,
+            profile.xml_version(),
+        )
+        .unwrap();
+        let mut names = export::NameIndex::default();
+        assert!(
+            stored
+                .render(&names)
+                .unwrap_err()
+                .to_string()
+                .contains(target)
+        );
+        names.set_raw_unresolved_refs(true);
+        assert!(stored.render(&names)?.contains(target));
+        names.insert_name(target, "Catalog.Items");
+        let xml = stored.render(&names)?;
+        assert!(xml.contains("Catalog.Items") && !xml.contains(target));
         Ok(())
     }
 
