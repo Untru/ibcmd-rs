@@ -28,7 +28,7 @@ impl RefResolver for StoredIds {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Wrapper {
-    DesignTime,
+    DesignTime { counted: bool },
     Compact { counted: bool },
     Wrapped,
     FunctionalOption,
@@ -68,7 +68,9 @@ pub(crate) fn retain(
 ) -> Result<IrValue> {
     let fields = as_list(node, label)?;
     let wrapper = match kind {
-        ValueKind::DesignTimeRefList { .. } if fields.len() > 1 => Wrapper::DesignTime,
+        ValueKind::DesignTimeRefList { .. } => Wrapper::DesignTime {
+            counted: fields.len() > 1,
+        },
         ValueKind::CompactDesignTimeRefList { .. } => Wrapper::Compact {
             counted: fields.len() > 1,
         },
@@ -119,17 +121,18 @@ impl StoredList {
                 };
                 *tag = Brace::num(*version);
             }
-            (Wrapper::Compact { counted }, ValueKind::CompactDesignTimeRefList { .. }) => {
-                // The reader also accepts counted empty lists. Do not shorten those on write.
-                if *counted
-                    && let Brace::List(fields) = node
-                    && fields.len() == 1
-                {
-                    fields.push(Brace::num(0));
+            (Wrapper::DesignTime { counted }, ValueKind::DesignTimeRefList { .. })
+            | (Wrapper::Compact { counted }, ValueKind::CompactDesignTimeRefList { .. }) => {
+                // The two encoders use different defaults for empty lists.
+                if let Brace::List(fields) = node {
+                    match (*counted, fields.len()) {
+                        (true, 1) => fields.push(Brace::num(0)),
+                        (false, 2) => fields.truncate(1),
+                        _ => {}
+                    }
                 }
             }
-            (Wrapper::DesignTime, ValueKind::DesignTimeRefList { .. })
-            | (Wrapper::Wrapped, ValueKind::WrappedDesignTimeRef { .. })
+            (Wrapper::Wrapped, ValueKind::WrappedDesignTimeRef { .. })
             | (Wrapper::FunctionalOption, ValueKind::FunctionalOptionContent) => {}
             _ => bail!("{label}: incompatible stored list wrapper"),
         }
