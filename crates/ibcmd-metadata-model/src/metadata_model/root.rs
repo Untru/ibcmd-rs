@@ -139,13 +139,24 @@ pub fn configuration_facts(xml: &[u8]) -> Result<ConfigurationFacts> {
     let uses_palette_colors = object
         .child("ChildObjects")
         .is_some_and(|children| children.children_named("PaletteColor").next().is_some());
-    let features = if uses_palette_colors {
-        vec![ibcmd_platform::feature_uuid(
+    let uses_queues = object
+        .child("ChildObjects")
+        .is_some_and(|children| children.children_named("Queue").next().is_some());
+    let mut features = Vec::new();
+    if compatibility == 80504 {
+        features.push(ibcmd_platform::feature_uuid(
+            ibcmd_platform::FEATURE_V853_BASE,
+        )?);
+        if uses_queues {
+            features.push(ibcmd_platform::feature_uuid(
+                ibcmd_platform::FEATURE_QUEUES,
+            )?);
+        }
+    } else if uses_palette_colors {
+        features.push(ibcmd_platform::feature_uuid(
             ibcmd_platform::FEATURE_PALETTE_COLORS,
-        )?]
-    } else {
-        Vec::new()
-    };
+        )?);
+    }
     Ok(ConfigurationFacts {
         uuid,
         compatibility,
@@ -207,9 +218,9 @@ pub fn version_storage_format(
     use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
     match compatibility {
         compatibility if compatibility < 80500 => Ok(ConfigurationVersionFormat::V216),
-        80501 => Ok(ConfigurationVersionFormat::V217),
+        80501 | 80504 => Ok(ConfigurationVersionFormat::V217),
         _ => bail!(
-            "no stored `version` row of compatibility {} is measured (only 8.5.1, БСП 8.5): its format number and feature list are unknown",
+            "no stored `version` row of compatibility {} is measured (only 8.5.1, 8.5.4): its format number and feature list are unknown",
             compatibility
         ),
     }
@@ -2136,6 +2147,30 @@ mod tests {
         assert_eq!(
             version_row(&bare).unwrap(),
             "\u{feff}{\r\n{217,0,\r\n{80501,0}\r\n}\r\n}".as_bytes()
+        );
+        // 8.5.4.2072 measured rows: base feature (empty & PaletteColor) + Queue feature.
+        let facts_8_5_4_base = ConfigurationFacts {
+            compatibility: 80504,
+            shape: ConfigurationShape::V76,
+            features: vec!["3b294bed-fed0-4338-ba85-4a9e4d03f4ed"],
+            ..facts.clone()
+        };
+        assert_eq!(
+            version_row(&facts_8_5_4_base).unwrap(),
+            "\u{feff}{\r\n{217,0,\r\n{80504,1,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}\r\n}\r\n}\r\n}"
+                .as_bytes()
+        );
+        let facts_8_5_4_queue = ConfigurationFacts {
+            features: vec![
+                "3b294bed-fed0-4338-ba85-4a9e4d03f4ed",
+                "d9a36878-00ca-4552-aca4-ca39ced07242",
+            ],
+            ..facts_8_5_4_base
+        };
+        assert_eq!(
+            version_row(&facts_8_5_4_queue).unwrap(),
+            "\u{feff}{\r\n{217,0,\r\n{80504,2,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed},\r\n{d9a36878-00ca-4552-aca4-ca39ced07242}\r\n}\r\n}\r\n}"
+                .as_bytes()
         );
         let unmeasured = ConfigurationFacts {
             compatibility: 80502,

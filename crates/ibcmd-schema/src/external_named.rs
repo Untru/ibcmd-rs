@@ -64,7 +64,7 @@ impl ExternalNamedKind {
     }
     pub fn property_available(self, property: &str, edition: &str) -> bool {
         self.properties().contains(&property)
-            && (property != "UseInInterfaceCompatibilityMode" || edition == "2.21")
+            && (property != "UseInInterfaceCompatibilityMode" || matches!(edition, "2.21" | "2.22"))
     }
 }
 
