@@ -121,6 +121,21 @@ the empty lists and changed only the index. Check the register UUID
 `871264e6-ce17-5ce2-b849-5619f2230281` and document UUID
 `68e07f2f-bb93-5113-8f0d-5cd0c8f3f599` throughout.
 
+For a dangling chart control, keep all five files, the resource and
+the recorder link. In the register alone replace
+`ChartOfAccounts.CovAccounts` with `ChartOfAccounts.NoSuchChart`.
+Both builds on v0.0.14-alpha returned exit code 2 and
+`base_free_compile_failed` with the unresolved reference. The CLI reported
+zero storage entries and no publication. The output CF was absent and
+all five inputs were unchanged. The linked controls exported exactly.
+
+The [CLI regressions](../tests/coverage_corpus.rs) check publication for
+both a report and an accounting register. Run them on the candidate build.
+
+~~~sh
+cargo test --locked -p ibcmd-rs --test integration --no-default-features -- coverage_corpus::report_settings_storage_round_trips_and_rejects_a_missing_target coverage_corpus::accounting_register_bootstrap_rejects_a_missing_chart
+~~~
+
 First-publication planning is a separate check. The [planner test](../crates/ibcmd-restructure-engine/tests/bootstrap/accounting_registers.rs)
 uses **combined** AccountingRegister.CovTemplate_Bk on **8.3.27.2214 and
 8.5.1.1529**. It expects the complete plan to succeed and each isolated
