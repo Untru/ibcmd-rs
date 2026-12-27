@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import unicodedata
 import xml.etree.ElementTree as ET
 from uuid import UUID, uuid4
 
@@ -84,7 +85,7 @@ def case_archive(repo, revision, build, destination, case):
     prefix = f"coverage/{build}/"
     if case is None:
         prefix += "extensions/combined-real-world/"
-        paths = ["input/base", "native/" + EXTENSION]
+        paths = ["manifest.json", "input/base", "native/" + EXTENSION]
     else:
         prefix += "combined/native/"
         paths = ["Configuration.xml", "Languages",
@@ -245,24 +246,57 @@ def transition(db, work, row, case, source, edited):
     readback(db, work, row, "repeat", expected, repeated)
 
 
+def base_digest(tree):
+    # Match input_tree_digest in the fixture generator extension_restructure_set.py.
+    digest = sha256()
+    for name, data in sorted((unicodedata.normalize("NFC", path.relative_to(tree).as_posix()),
+                              path.read_bytes()) for path in tree.rglob("*") if path.is_file()):
+        digest.update(name.encode("utf-8") + b"\0" + data)
+    return digest.hexdigest()
+
+
+def extension_inputs(fixture, build):
+    base, source = fixture / "input/base", fixture / "native" / EXTENSION
+    manifest = json.loads((fixture / "manifest.json").read_bytes())
+    evidence = manifest["evidence"]
+    variant, = (item for item in manifest["variants"] if item["name"] == EXTENSION)
+    require(evidence["platform_version"] == build
+            and evidence["status"] == variant["status"] == "platform_proven",
+            "unverified extension profile")
+    require(base_digest(base) == manifest["proven_inputs_sha256"]["input/base"],
+            "extension base digest mismatch")
+    files = variant["files"]
+    expected = {item["path"].removeprefix(EXTENSION + "/"): item["sha256"] for item in files
+                if item["path"].startswith(EXTENSION + "/")}
+    require(len(expected) == len(files) and inventory(source) == expected,
+            "extension file inventory mismatch")
+
+    def witness(tree, name, adopted=False):
+        path = f"Catalogs/{name}.xml"
+        obj, = ET.fromstring((tree / path).read_bytes())
+        require(obj.tag.rsplit("}", 1)[-1] == "Catalog", "expected catalog witness")
+        props, = obj.findall("{*}Properties")
+        roles = [tag.text for tag in props.findall("{*}ObjectBelonging")]
+        links = props.findall("{*}ExtendedConfigurationObject")
+        require(roles == (["Adopted"] if adopted else []) and len(links) == int(adopted),
+                f"unexpected catalog ownership for {name}")
+        lengths = props.findall("{*}CodeLength")
+        require(len(lengths) == 1 and lengths[0].text == "9" and not len(lengths[0]),
+                f"unexpected CodeLength for {name}")
+        return dict(path=path, uuid=str(UUID(obj.attrib["uuid"])), code_length=9,
+                    base_uuid=str(UUID(links[0].text or "")) if adopted else None)
+
+    original = witness(base, "CovBase")
+    borrowed = witness(source, "CovBase", adopted=True)
+    own = witness(source, "Cov_Own")
+    require(borrowed["base_uuid"] == original["uuid"], "extension refers to a different base catalog")
+    return {"Adopted": borrowed, "Own": own}
+
+
 def extension(db, fixture, work, row):
     base, source = work / "base", work / "extension"
     shutil.copytree(fixture / "input/base", base)
     shutil.copytree(fixture / "native" / EXTENSION, source)
-    objects = {}
-    for path in sorted(source.glob("*/*.xml")):
-        obj = ET.parse(path).getroot()[0]
-        props = obj.find("{*}Properties")
-        if props is None or not obj.get("uuid"):
-            continue
-        kind = props.findtext("{*}ObjectBelonging")
-        if kind is None and props.find("{*}ExtendedConfigurationObject") is None:
-            kind = "Own"
-        if kind in ("Own", "Adopted"):
-            objects.setdefault(kind, dict(path=path.relative_to(source).as_posix(),
-                                          uuid=str(UUID(obj.attrib["uuid"]))))
-    require(objects.keys() == {"Own", "Adopted"}, "missing own or adopted extension witness")
-    row["objects"] = objects
     before, expected = inventory(base), inventory(source)
     db.create(base)
     baseline = snapshot(db, row, "created")
@@ -498,19 +532,20 @@ def measure(engine, build, case, args, open_adapter, row=None):
         row["sql_name"] = "ibcmd_accept_" + token
     try:
         with workspace(args.scratch, token, row["cleanup"], args.peak_gib) as work:
+            if case is None:
+                native = (case_archive(args.corpus_repo, args.fixtures, build, work / "pinned", case)
+                          if args.corpus_repo is not None else
+                          pilot.combined(build).parent / "extensions/combined-real-world")
+                row["objects"] = extension_inputs(native, build)
             try:
                 with open_adapter(engine, args.binary, build, work, token) as db:
-                    if case is None and not hasattr(db, "extension"):
-                        raise NotImplementedError("extension unavailable")
-                    if args.corpus_repo is not None:
-                        native = case_archive(args.corpus_repo, args.fixtures, build, work / "pinned", case)
-                    elif case is None:
-                        native = pilot.combined(build).parent / "extensions/combined-real-world"
-                    else:
-                        native = pilot.combined(build) / "native"
                     if case is None:
+                        if not hasattr(db, "extension"):
+                            raise NotImplementedError("extension unavailable")
                         extension(db, native, work, row)
                     else:
+                        native = (case_archive(args.corpus_repo, args.fixtures, build, work / "pinned", case)
+                                  if args.corpus_repo is not None else pilot.combined(build) / "native")
                         source, edited, row["uuid"] = prepare(work, case, native)
                         transition(db, work, row, case, source, edited)
             finally:

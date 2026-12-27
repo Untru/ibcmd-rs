@@ -19,6 +19,14 @@ check the staged and active data separately and record unavailable evidence.
 - **THEN** the operation writes nothing to the database
 - **AND** the driver compares the complete snapshot and active export again
 
+#### Scenario: Validate extension inputs before opening the adapter
+
+- **GIVEN** the pinned base and CovCombined extension for the requested build
+- **WHEN** case 72 checks the manifest, catalog roles, base UUID link and code lengths
+- **THEN** an invalid pair fails before any adapter opens or database is created
+- **AND** a valid pair records both catalog identities even if the adapter is unavailable
+- **AND** the unavailable operation stays unchecked with empty states and exports
+
 #### Scenario: Missing access or evidence
 
 - **GIVEN** an unavailable adapter or unsupported operation

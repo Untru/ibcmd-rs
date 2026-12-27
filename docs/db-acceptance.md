@@ -184,12 +184,49 @@ replacement is visible.
 | 65–68 | Replace the module with both Server settings and both directions of ClientOrdinaryApplication. |
 | 69 | Replay the pilot comment control as a full database edit. |
 | 70–71 | Omit ClientOrdinaryApplication in a full replacement from each prior value with Server enabled. |
-| 72 | Use the matching `extensions/combined-real-world/input/base` and `native/CovCombined`. Require own and adopted UUIDs, an exact extension export and an unchanged base. |
+| 72 | Validate the base and CovCombined inputs before opening the adapter. Track extension publication separately. |
 
-A full matrix has 73 rows per group and 657 rows overall. The current
-adapters have no extension operation. Case 72 therefore stays `unchecked`
-when the adapter is available and cleanup succeeds. Full acceptance is
-still open.
+A full matrix has 73 rows per group and 657 rows overall.
+
+### Case 72 extension inputs
+
+For each of 8.3.27.2214, 8.5.1.1150 and 8.5.1.1529, pair `input/base`
+with `native/CovCombined` under that build's
+`coverage/<build>/extensions/combined-real-world/`. The driver checks
+`manifest.json` before opening the adapter. The requested build must
+match `evidence.platform_version`. Both the evidence and the
+`CovCombined` variant must have status `platform_proven`. Check the eight
+base files against `proven_inputs_sha256["input/base"]` and all 55 native
+extension files against the variant's file list and SHA-256 digests.
+
+All three catalogs have `CodeLength` 9. The adopted `CovBase` must declare
+`ObjectBelonging` as `Adopted` and link through `ExtendedConfigurationObject`
+to the actual UUID of `input/base/Catalogs/CovBase.xml`. The extension's
+own `Cov_Own` has no such link. Each validated row records two objects.
+Paths are relative to `native/CovCombined`.
+
+| Object | `path` | `uuid` | `code_length` | `base_uuid` |
+| --- | --- | --- | --- | --- |
+| `objects.Adopted` | `Catalogs/CovBase.xml` | `47735296-34a3-5246-a45b-69f19c61b48a` | 9 | `193974b9-daaa-5b64-9d7e-cf3491c0991d` |
+| `objects.Own` | `Catalogs/Cov_Own.xml` | `5cc05c17-3d84-5275-a6f2-39139fd5fbd0` | 9 | `null` |
+
+For an input check without a database, leave `IBCMD_FILE_SNAPSHOT` unset.
+Use the full driver checkout commit as `DRIVER_SHA` and a fresh report path.
+With a local corpus repository containing the pin, omit `--build` to cover
+all three pairs in one filtered run.
+
+```sh
+python -B tools/coverage/db_acceptance.py "$BIN" "$CASE_REPORT" --sha256 "$SHA256" \
+  --revision "$DRIVER_SHA" --corpus-repo "$CORPUS_REPO" \
+  --scratch "$SCRATCH" --peak-gib "$PEAK_GIB" --engine File --case 72
+```
+
+An invalid pair yields `failed` before database creation. With valid inputs,
+an unavailable adapter or missing extension support yields `unchecked`
+when cleanup succeeds. In both cases `states` and `exports` stay empty.
+Inspect the JSON rows even though the filtered run exits 1. The current
+adapters lack extension support. Acceptance still requires an exact
+extension export and an unchanged active base after publication.
 
 ### Publication and refusal
 

@@ -182,6 +182,92 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(ledger["status"], "blocked")
         self.assertIn("after", ledger)
 
+    def test_extension_validates_catalog_links_before_opening_a_database(self):
+        build = pilot.BUILDS[0]
+        fixture = self.work / "pinned"
+        source = fixture / "native/CovCombined"
+        adopted, own = "Catalogs/CovBase.xml", "Catalogs/Cov_Own.xml"
+        base_id = "193974b9-daaa-5b64-9d7e-cf3491c0991d"
+        adopted_id = "47735296-34a3-5246-a45b-69f19c61b48a"
+        own_id = "5cc05c17-3d84-5275-a6f2-39139fd5fbd0"
+        role = "<ObjectBelonging>Adopted</ObjectBelonging>"
+        link = f"<ExtendedConfigurationObject>{base_id}</ExtendedConfigurationObject>"
+
+        def catalog(uuid, name, properties=""):
+            return (f'<MetaDataObject xmlns="test"><Catalog uuid="{uuid}"><Properties>'
+                    f'<Name>{name}</Name>{properties}<CodeLength>9</CodeLength>'
+                    '</Properties></Catalog></MetaDataObject>').encode()
+
+        base = catalog(base_id, "CovBase")
+        borrowed = catalog(adopted_id, "CovBase", role + link)
+        local = catalog(own_id, "Cov_Own")
+
+        def workspace(parent, token, ledger, peak):
+            ledger.update(status="removed")
+            return nullcontext(self.work)
+
+        def measure(main=base, first=borrowed, second=local, bad_hash=None, duplicate=False):
+            files = {source / adopted: first, source / own: second}
+            entries = [dict(path="CovCombined/" + path.relative_to(source).as_posix(),
+                            size=len(data), sha256=driver.sha256(data).hexdigest())
+                       for path, data in files.items()]
+            if duplicate:
+                entries.append(entries[0])
+            if bad_hash == "extension":
+                entries[-1]["sha256"] = "0" * 64
+            evidence = dict(platform_version=build, source_version="2.20", status="platform_proven")
+            variant = dict(name="CovCombined", status="platform_proven", files=entries)
+            base_hash = driver.sha256(b"Catalogs/CovBase.xml\0" + main).hexdigest()
+            inputs = {"input/base": "0" * 64 if bad_hash == "base" else base_hash}
+            manifest = dict(evidence=evidence, variants=[variant], proven_inputs_sha256=inputs)
+            files[fixture / "manifest.json"] = json.dumps(manifest).encode()
+            files[fixture / "input/base" / adopted] = main
+            db = Mock(spec=["create"])
+            adapter = Mock(return_value=nullcontext(db))
+            args = Mock(corpus_repo=Path("corpus"), fixtures="pin")
+            with (
+                patch.object(driver, "workspace", workspace),
+                patch.object(driver, "case_archive", return_value=fixture) as archive,
+                patch.object(Path, "read_bytes", autospec=True, side_effect=files.__getitem__),
+                patch.object(Path, "rglob", autospec=True,
+                             side_effect=lambda root, pattern: [p for p in files if p.is_relative_to(root)]),
+                patch.object(Path, "is_file", return_value=True),
+            ):
+                row = driver.measure("File", build, None, args, adapter)
+            archive.assert_called_once_with(args.corpus_repo, args.fixtures, build, fixture, None)
+            db.create.assert_not_called()
+            self.assertEqual((row["states"], row["exports"]), ({}, {}))
+            self.assertEqual(row["cleanup"]["status"], "removed")
+            return row, adapter
+
+        row, adapter = measure()
+        adapter.assert_called_once()
+        self.assertEqual(row["result"], "unchecked")
+        self.assertEqual(row["objects"], {
+            "Adopted": dict(path=adopted, uuid=adopted_id, code_length=9, base_uuid=base_id),
+            "Own": dict(path=own, uuid=own_id, code_length=9, base_uuid=None),
+        })
+        # Regenerate hashes for each malformed XML to exercise the semantic checks.
+        for change in (
+            dict(main=catalog("00000000-0000-4000-8000-000000000001", "CovBase")),
+            dict(first=borrowed.replace(base_id.encode(), own_id.encode())),
+            dict(first=catalog(adopted_id, "CovBase", role)),
+            dict(first=catalog(adopted_id, "CovBase", link)),
+            dict(first=catalog(adopted_id, "CovBase"), second=catalog(own_id, "Cov_Own", role + link)),
+            dict(second=catalog(own_id, "Cov_Own", link)),
+            dict(main=base.replace(b">9<", b">11<")),
+            dict(first=borrowed.replace(b">9<", b">11<")),
+            dict(second=local.replace(b">9<", b">11<")),
+            dict(bad_hash="extension"),
+            dict(bad_hash="base"),
+            dict(duplicate=True),
+        ):
+            with self.subTest(change=change):
+                row, adapter = measure(**change)
+                adapter.assert_not_called()
+                self.assertEqual(row["result"], "failed")
+                self.assertFalse(row.get("objects"))
+
     def test_database_cleanup_survives_context_exit_and_blocks_a_false_pass(self):
         def workspace(parent, token, ledger, peak):
             ledger.update(status="removed")
@@ -190,6 +276,7 @@ class AcceptanceTests(unittest.TestCase):
         self.db.removed = False
         self.db.size_bytes = 512
         with patch.object(driver, "workspace", workspace), \
+                patch.object(driver, "extension_inputs", return_value={}), \
                 patch.object(driver, "extension", side_effect=NotImplementedError("unavailable")):
             row = driver.measure("MSSQL", pilot.BUILDS[0], None, Mock(corpus_repo=None),
                                  Mock(return_value=nullcontext(self.db)))
