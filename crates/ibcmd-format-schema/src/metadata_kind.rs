@@ -107,6 +107,7 @@ pub fn configuration_object_source_folder(class: &str) -> Option<&'static str> {
         "ExternalDataSource" => "ExternalDataSources",
         "FilterCriterion" => "FilterCriteria",
         "InformationRegister" => "InformationRegisters",
+        "Queue" => "Queues",
         "Report" => "Reports",
         "Sequence" => "Sequences",
         "SettingsStorage" => "SettingsStorages",
@@ -138,6 +139,7 @@ pub fn is_configuration_field_tag(local: &str) -> bool {
 pub fn metadata_type_source_folder(generated_type_name: &str) -> Option<&'static str> {
     let prefix = generated_type_name.split_once('.')?.0;
     match prefix {
+        "QueueMessage" | "QueueManager" => Some("Queues"),
         "BusinessProcessObject"
         | "BusinessProcessRef"
         | "BusinessProcessSelection"
@@ -356,7 +358,8 @@ pub fn decoder_group_for_kind(kind: &str) -> Option<MetadataDecoderGroup> {
         | "Task"
         | "Report"
         | "DataProcessor"
-        | "Enum" => Objects,
+        | "Enum"
+        | "Queue" => Objects,
         "InformationRegister"
         | "AccumulationRegister"
         | "AccountingRegister"

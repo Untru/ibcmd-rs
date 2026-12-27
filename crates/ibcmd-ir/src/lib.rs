@@ -24,6 +24,7 @@ pub mod si_project;
 pub mod style_codec;
 pub mod type_pattern;
 pub mod typed_value;
+pub mod v79_tail;
 mod wire;
 pub mod xml_codec;
 

@@ -201,17 +201,6 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
                     uuids.len()
                 );
             }
-            if index == 0
-                && class_id == ibcmd_format_schema::configuration_root::V79_EMPTY_SLOT
-                && tuple.is_some_and(|t| {
-                    t.len() == ConfigurationRecordLayout::V79_MEMBERS
-                        && t.first().and_then(Brace::as_atom)
-                            == Some(ConfigurationRecordLayout::V79_TAG)
-                })
-                && uuids.is_empty()
-            {
-                continue;
-            }
             let known = section
                 .slots
                 .iter()
@@ -234,9 +223,12 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
         ("67", 60) => ConfigurationShape::V67,
         ("68", 61) => ConfigurationShape::V68,
         ("76", 77) => ConfigurationShape::V76,
-        // The shared layout is valid only for the measured four-member suffix.
+        // Validate the measured 8.5.4 four-member V79 suffix.
         (ConfigurationRecordLayout::V79_TAG, ConfigurationRecordLayout::V79_MEMBERS)
-            if tuple[ConfigurationRecordLayout::V79_TAIL_START..] == super::v79_tail() =>
+            if ibcmd_ir::v79_tail::parse_v79_tail(
+                &tuple[ConfigurationRecordLayout::V79_TAIL_START..],
+            )
+            .is_ok() =>
         {
             ConfigurationShape::V76
         }
@@ -1467,6 +1459,14 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         ));
     }
     push(leaf("DatabaseTablespacesUseMode", "DontUse"));
+    if platform.xml_format() == ibcmd_platform::XmlFormat::V2_22
+        && t.len() == ConfigurationRecordLayout::V79_MEMBERS
+        && let Some(mode) =
+            ibcmd_ir::v79_tail::parse_v79_tail(&t[ConfigurationRecordLayout::V79_TAIL_START..])?
+                .dynamic_restructuring_xml()
+    {
+        push(leaf(cfg::F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE.0, mode));
+    }
     push(property(cfg::F_COMPATIBILITY_MODE)?);
     push(el("DefaultConstantsForm"));
 
@@ -2120,6 +2120,98 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn configuration_v79_round_trips_dynamic_data_restructuring_use_mode() {
+        let root = std::env::temp_dir().join(format!(
+            "ibcmd-root-v79-dyn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let root = root.as_path();
+        let template = include_str!(
+            "../../../../crates/ibcmd-dump/src/mssql_dump/empty_configuration/Configuration_8_5_4.xml"
+        );
+        let cfg_use = template
+            .replace("@CONFIGURATION@", "10000000-0000-4000-8000-000000000010")
+            .replace("@OBJECT1@", "10000000-0000-4000-8000-000000000001")
+            .replace("@OBJECT2@", "10000000-0000-4000-8000-000000000002")
+            .replace("@OBJECT3@", "10000000-0000-4000-8000-000000000003")
+            .replace("@OBJECT4@", "10000000-0000-4000-8000-000000000004")
+            .replace("@OBJECT5@", "10000000-0000-4000-8000-000000000005")
+            .replace("@OBJECT6@", "10000000-0000-4000-8000-000000000006")
+            .replace("@OBJECT7@", "10000000-0000-4000-8000-000000000007")
+            .replace("@NAME@", "DynUseTest")
+            .replace("@SCRIPT@", "Russian")
+            .replace("@LANGUAGE@", "Русский");
+        let lang_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.22">
+	<Language uuid="10000000-0000-4000-8000-000000000011">
+		<Properties>
+			<Name>Русский</Name>
+			<Synonym/>
+			<Comment/>
+			<LanguageCode>ru</LanguageCode>
+		</Properties>
+	</Language>
+</MetaDataObject>"#;
+        fs::create_dir_all(root.join("Languages")).unwrap();
+        fs::write(root.join("Languages/Русский.xml"), lang_xml).unwrap();
+
+        for (xml, expected_slot_80, expect_tag) in [
+            (cfg_use.clone(), "0", true),
+            (
+                cfg_use.replace(
+                    "<DynamicDataRestructuringUseMode>Use</DynamicDataRestructuringUseMode>",
+                    "",
+                ),
+                "1",
+                false,
+            ),
+            (
+                cfg_use.replace(
+                    "<DynamicDataRestructuringUseMode>Use</DynamicDataRestructuringUseMode>",
+                    "<DynamicDataRestructuringUseMode>DontUse</DynamicDataRestructuringUseMode>",
+                ),
+                "1",
+                false,
+            ),
+        ] {
+            let cfg_path = root.join("Configuration.xml");
+            fs::write(&cfg_path, &xml).unwrap();
+            let context = DescriptorContext::new(root, "2.22").unwrap();
+            let bytes =
+                compile_descriptor("Configuration", &cfg_path, xml.as_bytes(), &context).unwrap();
+            let row = parse_row(&bytes).unwrap();
+            let tuple = row.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+            assert_eq!(tuple[0].as_atom(), Some("79"));
+            assert_eq!(tuple.len(), 81);
+            assert_eq!(tuple[80].as_atom(), Some(expected_slot_80));
+            let exported = export_descriptor(
+                "Configuration",
+                &bytes,
+                &ExportContext {
+                    names: NameIndex::from_config_index(&context.index),
+                    version: "2.22".into(),
+                    compat: compatibility(&context),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                exported.contains(
+                    "<DynamicDataRestructuringUseMode>Use</DynamicDataRestructuringUseMode>"
+                ),
+                expect_tag
+            );
+            assert!(!exported.contains(
+                "<DynamicDataRestructuringUseMode>DontUse</DynamicDataRestructuringUseMode>"
+            ));
         }
     }
 }

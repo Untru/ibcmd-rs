@@ -79,8 +79,8 @@ impl ExternalArtifactKind {
         }
     }
     pub fn property_available(self, name: &str, version: &str) -> bool {
-        matches!(version, "2.20" | "2.21")
+        matches!(version, "2.20" | "2.21" | "2.22")
             && self.properties().contains(&name)
-            && (name != "AuxiliaryVariantForm" || version == "2.21")
+            && (name != "AuxiliaryVariantForm" || matches!(version, "2.21" | "2.22"))
     }
 }

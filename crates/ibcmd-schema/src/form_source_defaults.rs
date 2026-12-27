@@ -26,10 +26,10 @@ pub const IMPLICIT_TABLE_ADDITIONS: [(&str, &str, &str); 3] = [
     ("SearchControlAddition", "SearchControl", "SearchControl"),
 ];
 
-/// The 2.21 form projection derives ShowCommandBar from CommandBarLocation.
+/// The 2.21/2.22 form projection derives ShowCommandBar from CommandBarLocation.
 /// The 2.20 projection does not emit ShowCommandBar.
 pub fn derived_show_command_bar(edition: &str, location: &str) -> Option<&'static str> {
-    if edition != "2.21" {
+    if !matches!(edition, "2.21" | "2.22") {
         return None;
     }
     match location {
