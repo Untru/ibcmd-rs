@@ -1277,6 +1277,34 @@ fn explicit_catalog_edit_survives_reload() {
     );
     assert_ne!(original, edited);
     fs::write(&path, edited).unwrap();
+    // A valid catalog edit must not be published if a sibling module lost a
+    // required flag. Restore just that module and retry on the same paths.
+    let before = fs::read(&*base).unwrap();
+    for (module, value) in [
+        ("CovServer_true", "true"),
+        ("CovClientOrdinaryApplication_false", "false"),
+    ] {
+        let module_path = tree.join(format!("CommonModules/{module}.xml"));
+        let saved = fs::read_to_string(&module_path).unwrap();
+        let flag = format!("<ClientOrdinaryApplication>{value}</ClientOrdinaryApplication>");
+        let missing = saved.replacen(&flag, "", 1);
+        assert_ne!(saved, missing, "{module}");
+        fs::write(&module_path, missing).unwrap();
+        let refused = load_edit();
+        assert_eq!(refused.status.code(), Some(2), "{module}");
+        let report: serde_json::Value = serde_json::from_slice(&refused.stderr).unwrap();
+        let error = &report["errors"][0];
+        assert_eq!(error["code"], "load_failed");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("missing property")
+                && message.contains("CommonModule.ClientOrdinaryApplication"),
+            "{module}: {message}"
+        );
+        assert!(!out.exists(), "{module}");
+        assert!(fs::read(&*base).unwrap() == before, "{module} changed base");
+        fs::write(module_path, saved).unwrap();
+    }
     let result = load_edit();
     assert!(
         result.status.success(),
