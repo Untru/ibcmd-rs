@@ -33,6 +33,8 @@ pub const EXTERNAL_CLASS_UUID: &str = "e41aff26-25cf-4bb6-b6c1-3f478a75f374";
 pub const ATTRIBUTES_COLLECTION_CLASS: &str = "7e7123e0-29e2-11d6-a3c7-0050bae0a776";
 pub const FORMS_COLLECTION_CLASS: &str = "a3b368c0-29e2-11d6-a3c7-0050bae0a776";
 pub const TABULAR_SECTIONS_COLLECTION_CLASS: &str = "b077d780-29e2-11d6-a3c7-0050bae0a776";
+pub const TABULAR_SECTION_ATTRIBUTES_COLLECTION_CLASS: &str =
+    "c339c860-29e2-11d6-a3c7-0050bae0a776";
 pub const COMMANDS_COLLECTION_CLASS: &str = "e7ff38c0-ec3c-47a0-ae90-20c73ca72246";
 
 pub const F_MAIN_DATA_COMPOSITION_SCHEMA: FieldId = FieldId("Report.MainDataCompositionSchema");

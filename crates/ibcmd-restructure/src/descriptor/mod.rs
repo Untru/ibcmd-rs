@@ -1013,20 +1013,24 @@ static REPORT: Layout = Layout {
     collections: &[
         (TEMPLATES, Coll::Templates),
         (
-            "7e7123e0-29e2-11d6-a3c7-0050bae0a776",
+            ibcmd_format_schema::report::ATTRIBUTES_COLLECTION_CLASS,
             attributes(AttributeWrapper::Bare, AttributeWrapper::Bare),
         ),
-        ("a3b368c0-29e2-11d6-a3c7-0050bae0a776", Coll::Forms),
         (
-            "b077d780-29e2-11d6-a3c7-0050bae0a776",
+            ibcmd_format_schema::report::FORMS_COLLECTION_CLASS,
+            Coll::Forms,
+        ),
+        (
+            ibcmd_format_schema::report::TABULAR_SECTIONS_COLLECTION_CLASS,
             Coll::TabularSections {
                 wrapper: versioned(TsWrapper::Bare(0), TsWrapper::Bare(0)),
-                attribute_class: "c339c860-29e2-11d6-a3c7-0050bae0a776",
+                attribute_class:
+                    ibcmd_format_schema::report::TABULAR_SECTION_ATTRIBUTES_COLLECTION_CLASS,
                 attribute: AttributeWrapper::Bare,
             },
         ),
         (
-            "e7ff38c0-ec3c-47a0-ae90-20c73ca72246",
+            ibcmd_format_schema::report::COMMANDS_COLLECTION_CLASS,
             Coll::Commands(CommandWrapper::Bare),
         ),
     ],

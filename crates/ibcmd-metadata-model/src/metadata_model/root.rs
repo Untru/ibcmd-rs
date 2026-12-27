@@ -327,205 +327,26 @@ const PERMISSION_CLASS_ID: &str = ibcmd_format_schema::configuration_root::PERMI
 const SHARE_REQUEST_TYPE_CLASS_ID: &str =
     ibcmd_format_schema::configuration_root::SHARE_REQUEST_TYPE_CLASS_ID;
 
-/// Decoded values of the four 8.5.4 (`V79`) Configuration tuple tail slots
-/// (indices 77..81).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct V79Tail {
-    /// Slot 77: `DefaultExtensionPropertyCheckAction` (`0=Error, 1=Warning, 2=Ignore, 3=Auto`).
-    pub default_property_check_action: i64,
-    /// Slot 78: `ActionOnExtendedConfigurationObjectsMissing` in wire key order `[103, 102, 101, 100]`
-    /// (`ExtendedObject`, `CheckedObject`, `NotifiedObject`, `AdoptedObject`).
-    pub missing_objects_actions: [i64; 4],
-    /// Slot 79: `TypeReductionByConfigurationExtensionMode` (`0=TransformValues, 1=DeleteData, 2=Deny`).
-    pub type_reduction_mode: i64,
-    /// Slot 80: `DynamicDataRestructuringUseMode` (`0=Use, 1=DontUse`).
-    pub dynamic_restructuring_use_mode: i64,
-}
-
-impl V79Tail {
-    pub(super) fn encode(self) -> [Brace; 4] {
-        use ibcmd_format_schema::configuration::EXTENDED_OBJECTS_MISSING_WIRE_SLOTS;
-        use ibcmd_format_schema::configuration_root::V79_OPTION_CLASS;
-        let mut options = vec![Brace::num(EXTENDED_OBJECTS_MISSING_WIRE_SLOTS.len() as i64)];
-        for ((key, _, _), value) in EXTENDED_OBJECTS_MISSING_WIRE_SLOTS
-            .iter()
-            .zip(self.missing_objects_actions)
-        {
-            options.push(brace_list![
-                brace_list![Brace::str("N"), Brace::num(*key)],
-                brace_list![
-                    Brace::str("#"),
-                    Brace::uuid(V79_OPTION_CLASS),
-                    brace_list![Brace::uuid(V79_OPTION_CLASS), Brace::num(value)]
-                ],
-            ]);
-        }
-        [
-            Brace::num(self.default_property_check_action),
-            Brace::List(options),
-            Brace::num(self.type_reduction_mode),
-            Brace::num(self.dynamic_restructuring_use_mode),
-        ]
-    }
-}
-
-pub(super) fn parse_v79_tail(slice: &[Brace]) -> Result<V79Tail> {
-    use ibcmd_format_schema::configuration::EXTENDED_OBJECTS_MISSING_WIRE_SLOTS;
-    use ibcmd_format_schema::configuration_root::V79_OPTION_CLASS;
-
-    if slice.len() != 4 {
-        bail!("V79 tail requires 4 slots, found {}", slice.len());
-    }
-    let parse_code = |node: &Brace, max: i64, label: &str| -> Result<i64> {
-        let code = node
-            .as_atom()
-            .and_then(|s| s.parse::<i64>().ok())
-            .ok_or_else(|| anyhow!("invalid {label} in V79 tail"))?;
-        if !(0..=max).contains(&code) {
-            bail!("unsupported {label} code {code} in V79 tail");
-        }
-        Ok(code)
-    };
-    let default_property_check_action =
-        parse_code(&slice[0], 3, "DefaultExtensionPropertyCheckAction")?;
-    let options = slice[1]
-        .as_list()
-        .ok_or_else(|| anyhow!("V79 slot 78 is not a list"))?;
-    if options.len() != 5 || options[0].as_atom() != Some("4") {
-        bail!("V79 slot 78 must hold 4 entries");
-    }
-    let mut missing_objects_actions = [0i64; 4];
-    for (idx, ((expected_key, _, _), entry)) in EXTENDED_OBJECTS_MISSING_WIRE_SLOTS
-        .iter()
-        .zip(&options[1..])
-        .enumerate()
-    {
-        let pair = entry
-            .as_list()
-            .ok_or_else(|| anyhow!("V79 slot 78 entry is not a list"))?;
-        if pair.len() != 2 {
-            bail!("V79 slot 78 entry has wrong arity");
-        }
-        let key_pair = pair[0]
-            .as_list()
-            .ok_or_else(|| anyhow!("V79 slot 78 key is not a list"))?;
-        if key_pair.len() != 2
-            || key_pair[0].as_str() != Some("N")
-            || key_pair[1].as_atom().and_then(|s| s.parse::<i64>().ok()) != Some(*expected_key)
-        {
-            bail!("V79 slot 78 key mismatch at entry {idx}");
-        }
-        let val_wrap = pair[1]
-            .as_list()
-            .ok_or_else(|| anyhow!("V79 slot 78 value wrapper is not a list"))?;
-        if val_wrap.len() != 3
-            || val_wrap[0].as_str() != Some("#")
-            || val_wrap[1].as_atom() != Some(V79_OPTION_CLASS)
-        {
-            bail!("V79 slot 78 value wrapper mismatch at entry {idx}");
-        }
-        let inner = val_wrap[2]
-            .as_list()
-            .ok_or_else(|| anyhow!("V79 slot 78 inner value is not a list"))?;
-        if inner.len() != 2 || inner[0].as_atom() != Some(V79_OPTION_CLASS) {
-            bail!("V79 slot 78 inner class mismatch at entry {idx}");
-        }
-        missing_objects_actions[idx] =
-            parse_code(&inner[1], 3, "ActionOnExtendedConfigurationObjectsMissing")?;
-    }
-    let type_reduction_mode =
-        parse_code(&slice[2], 2, "TypeReductionByConfigurationExtensionMode")?;
-    let dynamic_restructuring_use_mode =
-        parse_code(&slice[3], 1, "DynamicDataRestructuringUseMode")?;
-    Ok(V79Tail {
-        default_property_check_action,
-        missing_objects_actions,
-        type_reduction_mode,
-        dynamic_restructuring_use_mode,
-    })
-}
-
 fn v79_tail_from_xml(p: &Element, extension: bool, compatibility: u32) -> Result<[Brace; 4]> {
-    use ibcmd_format_schema::configuration::{
-        DYNAMIC_DATA_RESTRUCTURING_USE_MODE_VALUES, EXTENDED_OBJECTS_MISSING_WIRE_SLOTS,
-        TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE_VALUES,
-    };
-    use ibcmd_format_schema::md_object::ACTION_ON_CONFIGURATION_OBJECT_MISSING_VALUES;
-
-    let parse_action = |value: &str, property: &str| -> Result<i64> {
-        ACTION_ON_CONFIGURATION_OBJECT_MISSING_VALUES
-            .from_xml(Some(value.trim()))
-            .and_then(|entry| entry.brace.parse::<i64>().ok())
-            .ok_or_else(|| anyhow!("Configuration.{property} has unsupported value `{value}`"))
-    };
-
-    let default_property_check_action = match p.child("DefaultExtensionPropertyCheckAction") {
-        Some(el) if !el.text.trim().is_empty() => {
-            parse_action(&el.text, "DefaultExtensionPropertyCheckAction")?
-        }
-        _ => 1, // Warning
-    };
-
-    let mut missing_objects_actions = [0, 0, 1, 1];
-    if let Some(el) = p.child("ActionOnExtendedConfigurationObjectsMissing") {
-        let mut seen = BTreeSet::new();
-        for child in &el.children {
-            let Some(pos) = EXTENDED_OBJECTS_MISSING_WIRE_SLOTS
+    let missing_vec = p
+        .child(cfg::F_ACTION_ON_EXTENDED_OBJECTS_MISSING.0)
+        .map(|el| {
+            el.children
                 .iter()
-                .position(|(_, tag, _)| *tag == child.name)
-            else {
-                bail!(
-                    "Configuration.ActionOnExtendedConfigurationObjectsMissing has unknown child <{}>",
-                    child.name
-                );
-            };
-            if !seen.insert(pos) {
-                bail!(
-                    "Configuration.ActionOnExtendedConfigurationObjectsMissing duplicates <{}>",
-                    child.name
-                );
-            }
-            missing_objects_actions[pos] =
-                parse_action(&child.text, "ActionOnExtendedConfigurationObjectsMissing")?;
-        }
-    }
-
-    let type_reduction_mode = match p.child("TypeReductionByConfigurationExtensionMode") {
-        Some(el) if !el.text.trim().is_empty() => {
-            TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE_VALUES
-                .from_xml(Some(el.text.trim()))
-                .and_then(|entry| entry.brace.parse::<i64>().ok())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Configuration.TypeReductionByConfigurationExtensionMode has unsupported value `{}`",
-                        el.text
-                    )
-                })?
-        }
-        _ => 0, // TransformValues
-    };
-
-    let dynamic_restructuring_use_mode = match p.child("DynamicDataRestructuringUseMode") {
-        Some(el) if !el.text.trim().is_empty() => DYNAMIC_DATA_RESTRUCTURING_USE_MODE_VALUES
-            .from_xml(Some(el.text.trim()))
-            .and_then(|entry| entry.brace.parse::<i64>().ok())
-            .ok_or_else(|| {
-                anyhow!(
-                    "Configuration.DynamicDataRestructuringUseMode has unsupported value `{}`",
-                    el.text
-                )
-            })?,
-        _ if extension && compatibility >= 80504 => 0, // Use
-        _ => 1,                                        // DontUse
-    };
-
-    Ok(V79Tail {
-        default_property_check_action,
-        missing_objects_actions,
-        type_reduction_mode,
-        dynamic_restructuring_use_mode,
-    }
-    .encode())
+                .map(|c| (c.name.as_str(), c.text.as_str()))
+                .collect::<Vec<_>>()
+        });
+    ibcmd_ir::v79_tail::encode_v79_tail_from_xml(
+        p.child(cfg::F_DEFAULT_EXTENSION_PROPERTY_CHECK_ACTION.0)
+            .map(|e| e.text.as_str()),
+        missing_vec.as_deref(),
+        p.child(cfg::F_TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE.0)
+            .map(|e| e.text.as_str()),
+        p.child(cfg::F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE.0)
+            .map(|e| e.text.as_str()),
+        extension,
+        compatibility,
+    )
 }
 
 fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
@@ -1081,12 +902,7 @@ fn properties_tuple(
         share_request_types(p)?,
     ];
     if !v79 {
-        for prop in [
-            "DefaultExtensionPropertyCheckAction",
-            "ActionOnExtendedConfigurationObjectsMissing",
-            "TypeReductionByConfigurationExtensionMode",
-            "DynamicDataRestructuringUseMode",
-        ] {
+        for &prop in ibcmd_ir::v79_tail::V79_ONLY_PROPERTIES {
             if p.child(prop).is_some() {
                 bail!("Configuration.{prop} requires XML 2.22");
             }

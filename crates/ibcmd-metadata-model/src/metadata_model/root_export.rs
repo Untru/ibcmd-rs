@@ -225,8 +225,10 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
         ("76", 77) => ConfigurationShape::V76,
         // Validate the measured 8.5.4 four-member V79 suffix.
         (ConfigurationRecordLayout::V79_TAG, ConfigurationRecordLayout::V79_MEMBERS)
-            if super::parse_v79_tail(&tuple[ConfigurationRecordLayout::V79_TAIL_START..])
-                .is_ok() =>
+            if ibcmd_ir::v79_tail::parse_v79_tail(
+                &tuple[ConfigurationRecordLayout::V79_TAIL_START..],
+            )
+            .is_ok() =>
         {
             ConfigurationShape::V76
         }
@@ -1459,11 +1461,11 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     push(leaf("DatabaseTablespacesUseMode", "DontUse"));
     if platform.xml_format() == ibcmd_platform::XmlFormat::V2_22
         && t.len() == ConfigurationRecordLayout::V79_MEMBERS
-        && super::parse_v79_tail(&t[ConfigurationRecordLayout::V79_TAIL_START..])?
-            .dynamic_restructuring_use_mode
-            == 0
+        && let Some(mode) =
+            ibcmd_ir::v79_tail::parse_v79_tail(&t[ConfigurationRecordLayout::V79_TAIL_START..])?
+                .dynamic_restructuring_xml()
     {
-        push(leaf("DynamicDataRestructuringUseMode", "Use"));
+        push(leaf(cfg::F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE.0, mode));
     }
     push(property(cfg::F_COMPATIBILITY_MODE)?);
     push(el("DefaultConstantsForm"));

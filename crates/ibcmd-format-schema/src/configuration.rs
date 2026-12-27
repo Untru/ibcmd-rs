@@ -57,6 +57,15 @@ pub const F_COMPATIBILITY_MODE: FieldId = FieldId("CompatibilityMode");
 // 8.5.1 (XML 2.21 / rev 76) delta fields:
 pub const F_CAPTION: FieldId = FieldId("Caption");
 pub const F_SHORT_CAPTION: FieldId = FieldId("ShortCaption");
+// 8.5.4 (XML 2.22 / rev 79) tail properties:
+pub const F_DEFAULT_EXTENSION_PROPERTY_CHECK_ACTION: FieldId =
+    FieldId("DefaultExtensionPropertyCheckAction");
+pub const F_ACTION_ON_EXTENDED_OBJECTS_MISSING: FieldId =
+    FieldId("ActionOnExtendedConfigurationObjectsMissing");
+pub const F_TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE: FieldId =
+    FieldId("TypeReductionByConfigurationExtensionMode");
+pub const F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE: FieldId =
+    FieldId("DynamicDataRestructuringUseMode");
 
 /// Extension-root borrowed property flags that EDT marks `Checked` under
 /// `Customization` / `AddOn` extensions (synthesized on Designer -> EDT because

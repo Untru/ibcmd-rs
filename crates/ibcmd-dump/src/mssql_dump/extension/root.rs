@@ -254,58 +254,15 @@ pub(crate) fn extension_root_xml(
         Some(keep_mapping),
     );
     if xml_222 {
-        let (default_check_action, type_reduction, missing_actions) = if fields.len()
-            == cfg::V79.arity
-        {
-            let check_raw = field(77, "DefaultExtensionPropertyCheckAction")?;
-            let check = ibcmd_format_schema::md_object::ACTION_ON_CONFIGURATION_OBJECT_MISSING_VALUES
-                    .from_brace(check_raw)
-                    .and_then(|entry| entry.xml)
-                    .ok_or_else(|| {
-                        ExtensionRootRejection::new(
-                            uuid,
-                            "extension_root_invalid_default_check_action",
-                            format!("unsupported DefaultExtensionPropertyCheckAction `{check_raw}` in field[77]"),
-                        )
-                    })?;
-            let reduction_raw = field(79, "TypeReductionByConfigurationExtensionMode")?;
-            let reduction = cfg::TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE_VALUES
-                    .from_brace(reduction_raw)
-                    .and_then(|entry| entry.xml)
-                    .ok_or_else(|| {
-                        ExtensionRootRejection::new(
-                            uuid,
-                            "extension_root_invalid_type_reduction_mode",
-                            format!("unsupported TypeReductionByConfigurationExtensionMode `{reduction_raw}` in field[79]"),
-                        )
-                    })?;
-            let missing_raw = field(78, "ActionOnExtendedConfigurationObjectsMissing")?;
-            let missing = extended_objects_missing_xml(missing_raw).ok_or_else(|| {
-                    ExtensionRootRejection::new(
-                        uuid,
-                        "extension_root_invalid_missing_objects_actions",
-                        format!("invalid ActionOnExtendedConfigurationObjectsMissing `{missing_raw}` in field[78]"),
-                    )
-                })?;
-            (check, reduction, missing)
-        } else {
-            (
-                "Warning",
-                "TransformValues",
-                default_extended_objects_missing_xml(),
-            )
-        };
-        push_optional_simple_property_xml(
-            &mut insert,
-            "DefaultExtensionPropertyCheckAction",
-            Some(default_check_action),
-        );
-        push_optional_simple_property_xml(
-            &mut insert,
-            "TypeReductionByConfigurationExtensionMode",
-            Some(type_reduction),
-        );
-        insert.push_str(&missing_actions);
+        let resilience =
+            ibcmd_ir::v79_tail::extension_v79_resilience_xml(fields).map_err(|error| {
+                ExtensionRootRejection::new(
+                    uuid,
+                    "extension_root_invalid_resilience_properties",
+                    error,
+                )
+            })?;
+        insert.push_str(&resilience);
     }
     let name_prefix_raw = field(cfg::EXTENSION_NAME_PREFIX_SLOT, cfg::F_NAME_PREFIX.0)?;
     let name_prefix = parse_1c_quoted_string(name_prefix_raw).ok_or_else(|| {
@@ -702,73 +659,6 @@ fn default_roles(field: &str, object_refs: &BTreeMap<String, String>) -> Option<
         return None;
     };
     Some(roles)
-}
-
-fn format_extended_objects_missing_xml(actions: &BTreeMap<i64, &'static str>) -> Option<String> {
-    let mut xml = String::from("\t\t\t<ActionOnExtendedConfigurationObjectsMissing>\r\n");
-    for &(key, tag) in cfg::EXTENDED_OBJECTS_MISSING_XML_ORDER {
-        let value = *actions.get(&key)?;
-        xml.push_str(&format!("\t\t\t\t<xr:{tag}>{value}</xr:{tag}>\r\n"));
-    }
-    xml.push_str("\t\t\t</ActionOnExtendedConfigurationObjectsMissing>\r\n");
-    Some(xml)
-}
-
-fn default_extended_objects_missing_xml() -> String {
-    let mut actions = BTreeMap::new();
-    for &(key, _, default_code) in cfg::EXTENDED_OBJECTS_MISSING_WIRE_SLOTS {
-        let value = match default_code {
-            0 => "Error",
-            1 => "Warning",
-            2 => "Ignore",
-            3 => "Auto",
-            _ => unreachable!(),
-        };
-        actions.insert(key, value);
-    }
-    format_extended_objects_missing_xml(&actions).expect("all default keys present")
-}
-
-fn extended_objects_missing_xml(field: &str) -> Option<String> {
-    use ibcmd_format_schema::configuration_root::V79_OPTION_CLASS;
-    use ibcmd_format_schema::md_object::ACTION_ON_CONFIGURATION_OBJECT_MISSING_VALUES;
-
-    let node = ibcmd_restructure::brace::parse_row(field.as_bytes()).ok()?;
-    let items = node.as_list()?;
-    if items.len() != 5 || items.first().and_then(|n| n.as_atom()) != Some("4") {
-        return None;
-    }
-    let mut actions = BTreeMap::new();
-    for entry in &items[1..] {
-        let pair = entry.as_list()?;
-        if pair.len() != 2 {
-            return None;
-        }
-        let key_pair = pair[0].as_list()?;
-        if key_pair.len() != 2 || key_pair[0].as_str() != Some("N") {
-            return None;
-        }
-        let key = key_pair[1].as_atom()?.parse::<i64>().ok()?;
-        let val_wrap = pair[1].as_list()?;
-        if val_wrap.len() != 3
-            || val_wrap[0].as_str() != Some("#")
-            || val_wrap[1].as_atom() != Some(V79_OPTION_CLASS)
-        {
-            return None;
-        }
-        let inner = val_wrap[2].as_list()?;
-        if inner.len() != 2 || inner[0].as_atom() != Some(V79_OPTION_CLASS) {
-            return None;
-        }
-        let code = inner[1].as_atom()?;
-        let xml_name = ACTION_ON_CONFIGURATION_OBJECT_MISSING_VALUES
-            .from_brace(code)?
-            .xml?;
-        if actions.insert(key, xml_name).is_some() {
-            return None;
-        }
-    }
-    format_extended_objects_missing_xml(&actions)
 }
 
 #[cfg(test)]
