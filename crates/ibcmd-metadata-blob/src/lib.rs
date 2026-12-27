@@ -30,7 +30,10 @@
 mod interface_assets;
 pub mod role_rights_writer;
 mod task_reference;
+pub use stored_scalar::patch_report_storage_references;
 pub use task_reference::patch_business_process_task;
+#[cfg(test)]
+mod report_reference_tests;
 pub mod xml;
 
 #[doc(hidden)]
@@ -6325,6 +6328,20 @@ mod stored_scalar {
 
     type Span = Range<usize>;
 
+    fn owner_fields(text: &str) -> Result<Vec<Span>> {
+        let start = text.len() - text.trim_start_matches('\u{feff}').trim_start().len();
+        let root = scan_braced_fields(text, start)?;
+        let [tag, owner, count, collections @ ..] = root.as_slice() else {
+            bail!("malformed row");
+        };
+        ensure!(
+            &text[tag.clone()] == catalog::ROW_TAG
+                && text[count.clone()].parse::<usize>().ok() == Some(collections.len()),
+            "invalid owner envelope"
+        );
+        scan_braced_fields(text, owner.start)
+    }
+
     fn revision<'a>(
         text: &str,
         slots: &[Span],
@@ -6359,6 +6376,96 @@ mod stored_scalar {
             std::slice::from_ref(&basic_feature::TYPED_HEADER),
         )?;
         header(text, &inner, layout)
+    }
+
+    /// Bind both report targets against the complete ordinary configuration.
+    /// The scalar overlay alone can also receive partial and external sources.
+    pub fn patch_report_storage_references(
+        doc: &xml::MetadataXml,
+        blob: &mut Vec<u8>,
+        source: &super::MetadataSourceContext,
+    ) -> Result<()> {
+        use ibcmd_format_schema::report;
+        use ibcmd_module_blob::{deflate_raw, inflate_raw};
+        use uuid::Uuid;
+
+        let object = doc.object()?;
+        if object.name != report::KIND {
+            return Ok(());
+        }
+        let props = object
+            .child("Properties")
+            .context("Report.Properties missing")?;
+        let profile = doc
+            .version()
+            .and_then(ProfileId::from_xml_version)
+            .context("unsupported Report XML version")?;
+        let schema = ResolvedSchema::resolve_cached(ObjectKind::Report, profile);
+        let mut targets = Vec::new();
+        for id in [report::F_VARIANTS_STORAGE, report::F_SETTINGS_STORAGE] {
+            let spec = schema.field(id).context("Report storage field missing")?;
+            let mut nodes = props.children_named(spec.xml.tag);
+            let Some(node) = nodes.next() else { continue };
+            ensure!(
+                nodes.next().is_none() && node.children.is_empty() && !node.is_nil(),
+                "expected one {} reference",
+                id.0
+            );
+            let IrValue::Ref(name) = IrValue::parse_text(spec.value_kind, Some(&node.text))
+                .with_context(|| format!("invalid {}", id.0))?
+            else {
+                bail!("expected {} reference", id.0);
+            };
+            let target = if name.is_empty() {
+                Uuid::nil()
+            } else {
+                ensure!(
+                    name.split_once('.')
+                        .is_some_and(|(_, n)| !n.is_empty() && !n.contains(['.', '/', '\\', ':'])),
+                    "invalid {} reference {name}",
+                    id.0
+                );
+                let uuid = source
+                    .resolve_metadata_reference_uuid(&name)
+                    .with_context(|| format!("cannot resolve {} reference {name}", id.0))?;
+                let uuid = Uuid::parse_str(&uuid)?;
+                ensure!(!uuid.is_nil(), "missing {} UUID for {name}", id.0);
+                uuid
+            };
+            targets.push((id, target));
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        let mut text = String::from_utf8(inflate_raw(blob)?)?;
+        let slots = owner_fields(&text)?;
+        let layout = revision(&text, &slots, report::OWNER_REVISIONS)?;
+        let header = header(&text, &slots, layout)?;
+        ensure!(
+            header.belonging != ObjectBelonging::Adopted
+                && object
+                    .attr("uuid")
+                    .is_some_and(|id| header.uuid.eq_ignore_ascii_case(id)),
+            "unexpected Report owner"
+        );
+        let mut edits = Vec::new();
+        for (id, target) in targets {
+            let span = layout
+                .slot(&slots, SlotAccounting::Field(id))
+                .with_context(|| format!("missing {} slot", id.0))?;
+            if Uuid::parse_str(&text[span.clone()])? != target {
+                edits.push((span, target));
+            }
+        }
+        if !edits.is_empty() {
+            edits.sort_unstable_by_key(|(span, _)| std::cmp::Reverse(span.start));
+            for (span, target) in edits {
+                text.replace_range(span.clone(), &target.to_string());
+            }
+            *blob = deflate_raw(text.as_bytes())?;
+        }
+        Ok(())
     }
 
     fn wire(kind: ValueKind, old: &str, input: &str) -> Result<String> {
@@ -6525,18 +6632,7 @@ mod stored_scalar {
                 }
             )
         };
-        let start = text.len() - text.trim_start_matches('\u{feff}').trim_start().len();
-        let root = scan_braced_fields(&text, start).with_context(error)?;
-        let [tag, owner, count, collections @ ..] = root.as_slice() else {
-            bail!("{}: malformed row", error());
-        };
-        ensure!(
-            &text[tag.clone()] == catalog::ROW_TAG
-                && text[count.clone()].parse::<usize>().ok() == Some(collections.len()),
-            "{}: invalid owner envelope",
-            error()
-        );
-        let slots = scan_braced_fields(&text, owner.start).with_context(error)?;
+        let slots = owner_fields(&text).with_context(error)?;
         let mut targets = Vec::new();
         let header = if form_commands {
             // Use the outer wrapper here. Its command flag does not belong

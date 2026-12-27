@@ -270,6 +270,14 @@ pub(crate) fn compile_source_rows_offline_with_base(
         let mut descriptor = patch_child_headers(xml, &object.metadata_blob, !extension)?;
         if configuration && let Some(doc) = xml {
             ibcmd_metadata_blob::patch_business_process_task(doc, &mut descriptor, &source)?;
+            // ERF also has a root and projects ExternalReport as Report.
+            if external_owner.is_none() && main.is_none() {
+                ibcmd_metadata_blob::patch_report_storage_references(
+                    doc,
+                    &mut descriptor,
+                    &source,
+                )?;
+            }
         }
         rows.push((object.object_id.clone(), descriptor));
         for body in &object.body_rows {
