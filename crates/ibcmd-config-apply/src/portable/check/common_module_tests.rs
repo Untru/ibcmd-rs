@@ -1,16 +1,20 @@
 //! Single-owner flags in selected and full File stages.
 use super::{
-    BootstrapProfile::Platform85, ConfigurationSnapshot, SourceAssetRegistry, SourceAssetRole,
-    StoredRow, file_flag,
+    BootstrapProfile::{self, Platform83, Platform85},
+    ConfigurationSnapshot, SourceAssetRegistry, SourceAssetRole, StoredRow, file_flag,
 };
 use crate::{
-    mssql_config_apply::first_route_tests::{repair_stage, stage_profile},
+    mssql_config_apply::first_route_tests::{
+        repair_stage, scheduled_job_stage_profile, stage_profile,
+    },
+    portable::ExistingStructuralBuild,
     snapshot::StoredTimestamp,
 };
 use ibcmd_metadata_model::metadata_model::descriptor_patch::compile_common_module_descriptor_blob;
 use ibcmd_module_blob::{
     pack_module_blob_bytes_base_free, patch_versions_blob_bytes, unpack_module_blob_text,
 };
+use ibcmd_platform_spec::platform::parse;
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapOptions;
 
 const MODULE: &str = include_str!(concat!(
@@ -55,7 +59,14 @@ fn publish_first(mut seed: ConfigurationSnapshot) -> ConfigurationSnapshot {
 }
 
 fn selected(xml: &str, edit_body: bool) -> ConfigurationSnapshot {
-    let mut source = publish_first(stage_profile(true));
+    select_module(publish_first(stage_profile(true)), xml, edit_body)
+}
+
+fn select_module(
+    mut source: ConfigurationSnapshot,
+    xml: &str,
+    edit_body: bool,
+) -> ConfigurationSnapshot {
     let active = |name: &str| {
         source
             .active
@@ -96,6 +107,15 @@ fn selected(xml: &str, edit_body: bool) -> ConfigurationSnapshot {
     source
 }
 
+fn other_flag(xml: &str) -> String {
+    let changed = xml.replace(
+        "<ExternalConnection>true</ExternalConnection>",
+        "<ExternalConnection>false</ExternalConnection>",
+    );
+    assert_ne!(xml, changed);
+    changed
+}
+
 #[test]
 fn only_the_ordinary_client_flag_is_admitted() {
     let edited = edited_module();
@@ -112,11 +132,7 @@ fn only_the_ordinary_client_flag_is_admitted() {
     // Other CommonModule flags are also harmless to the schema checker.
     // Neither an isolated change nor a second edit belongs on this route.
     for xml in [MODULE, edited.as_str()] {
-        let other = xml.replace(
-            "<ExternalConnection>true</ExternalConnection>",
-            "<ExternalConnection>false</ExternalConnection>",
-        );
-        assert_ne!(xml, other);
+        let other = other_flag(xml);
         let source = selected(&other, false);
         assert!(
             !super::compare_held_descriptors(&source, Platform85)
@@ -184,7 +200,6 @@ fn file_context(source: &ConfigurationSnapshot) -> crate::portable::ChangeContex
 
 fn assert_flag_publication(source: &ConfigurationSnapshot, owner: &str) {
     use crate::portable::plan_change;
-    use ibcmd_platform_spec::platform::parse;
 
     let now = StoredTimestamp::File([0; 7]);
     let context = file_context(source);
@@ -298,8 +313,7 @@ fn full_file_flags_require_one_owner_in_either_direction() {
 
 #[test]
 fn full_file_refuses_two_individually_supported_catalog_flags() {
-    use crate::portable::{ExistingStructuralBuild, plan_change};
-    use ibcmd_platform_spec::platform::parse;
+    use crate::portable::plan_change;
 
     let (source, owner) = full_flags(&["CheckUnique", "Autonumbering"], true);
     let verdict = super::compare_held_descriptors(&source, Platform85).unwrap();
@@ -337,4 +351,175 @@ fn full_flag_cannot_also_delete_a_module_body() {
         .unwrap();
     replace_bytes(deleted, ibcmd_module_blob::deleted_row(&[body]).unwrap());
     assert!(!matches!(file_flag(&source, Platform85), Ok(Some(_))));
+}
+
+#[test]
+fn file_publishes_module_flag_in_both_directions_for_each_stage() -> anyhow::Result<()> {
+    for (version, profile, structural) in [
+        (
+            "8.3.27.2214",
+            Platform83,
+            Some(ExistingStructuralBuild::Platform83_2214),
+        ),
+        ("8.5.1.1150", Platform85, None),
+        (
+            "8.5.1.1529",
+            Platform85,
+            Some(ExistingStructuralBuild::Platform85_1529),
+        ),
+    ] {
+        check_file_flag_cycle(version, profile, structural)?;
+    }
+    Ok(())
+}
+
+fn check_file_flag_cycle(
+    version: &str,
+    profile: BootstrapProfile,
+    structural: Option<ExistingStructuralBuild>,
+) -> anyhow::Result<()> {
+    use crate::{file_apply, snapshot::file, test_scratch::TestScratch};
+    use ibcmd_filedb::{ConfigRow, Timestamp, backup_file, open_for_write};
+    use std::fs;
+
+    let path = std::env::temp_dir().join(format!("ibcmd-file-flag-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&path)?;
+    let dir = TestScratch::adopt(path);
+    let db = dir.join("1Cv8.1CD");
+    let backup = backup_file(&db);
+    let mut seed = flate2::read::GzDecoder::new(
+        &include_bytes!("../../../../../tests/fixtures/file-infobase/ru-empty.1CD.gz")[..],
+    );
+    std::io::copy(&mut seed, &mut fs::File::create(&db)?)?;
+
+    let target = parse(version)?;
+    let apply =
+        || file_apply::apply_with_target(&db, Some(profile), None, structural, Some(target));
+    let read = || -> anyhow::Result<ConfigurationSnapshot> {
+        Ok(file::read(&mut open_for_write(&db)?)?.configuration)
+    };
+    let stage = |rows: &[StoredRow], hour| {
+        let clock = Timestamp::new(2026, 12, 1, hour, 0, 0).unwrap();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|r| ConfigRow {
+                file_name: r.name.clone(),
+                part_no: r.part,
+                creation: clock,
+                modified: clock,
+                attributes: r.attributes,
+                data_size: r.data_size,
+                binary: r.bytes.clone(),
+            })
+            .collect();
+        open_for_write(&db)?.replace("CONFIGSAVE", &rows)
+    };
+
+    let seed = if profile == Platform83 {
+        scheduled_job_stage_profile(false, false)
+    } else {
+        stage_profile(true)
+    };
+    stage(&seed.staged, 1)?;
+    apply()?;
+    let owner = ibcmd_metadata_blob::parse_common_module_properties(MODULE.as_bytes())?.uuid;
+    let body = format!("{owner}.0");
+    assert!(read()?.active.iter().any(|row| row.name == body));
+    let module_xml = |xml: &str| {
+        let version = if profile == Platform83 {
+            "2.20"
+        } else {
+            "2.21"
+        };
+        xml.replace("version=\"2.21\"", &format!("version=\"{version}\""))
+    };
+    let original = module_xml(MODULE);
+    let edited = module_xml(&edited_module());
+    for (hour, full, xml) in [
+        (2, false, &edited),
+        (3, false, &original),
+        (4, true, &edited),
+        (5, true, &original),
+    ] {
+        let mut source = select_module(read()?, xml, false);
+        assert_eq!(source.staged.len(), 4);
+        if full {
+            // Full File stages also include every unchanged row and an empty deletion list.
+            for row in &source.active {
+                if !source.staged.iter().any(|r| r.name == row.name) {
+                    source.staged.push(row.clone());
+                }
+            }
+            let mut marker = source.staged[0].clone();
+            marker.name = "deleted".into();
+            replace_bytes(&mut marker, ibcmd_module_blob::deleted_row(&[])?);
+            source.staged.push(marker);
+        }
+        stage(&source.staged, hour)?;
+        let before = read()?;
+        assert_eq!(
+            file_flag(&before, profile)?.as_deref(),
+            Some(owner.as_str())
+        );
+        let pending = before.validate_for_publication()?.staged.unwrap();
+        let image = fs::read(&db)?;
+        let applied = apply()?;
+        assert!(!applied.nothing_to_apply);
+        assert_eq!(applied.generation, Some(pending.to_string()));
+        assert_eq!(applied.restructured_tables, 0);
+        let after = read()?;
+        assert!(after.staged.is_empty());
+        assert_eq!(after.active.len(), before.active.len());
+        assert_eq!(after.validate_for_publication()?.active, Some(pending));
+        assert!(after.params == before.params);
+        assert!(after.schema_storage == before.schema_storage);
+        assert!(after.published_schema == before.published_schema);
+        for row in &after.active {
+            // Even a full stage with fresh clocks must retain the original body and services.
+            let changed = row.name == owner || row.name == "versions";
+            let expected = if changed {
+                &before.staged
+            } else {
+                &before.active
+            };
+            assert!(
+                expected.contains(row),
+                "unexpected row or clock: {}",
+                row.name
+            );
+        }
+        let published = fs::read(&db)?;
+        assert!(fs::read(&backup)? == image);
+        let repeat = apply()?;
+        assert!(repeat.nothing_to_apply);
+        assert_eq!(repeat.generation, applied.generation);
+        assert!(fs::read(&db)? == published);
+        assert!(fs::read(&backup)? == image);
+    }
+    // A second module flag must stop publication without discarding the pending rows.
+    let mixed = select_module(read()?, &other_flag(&edited), false);
+    stage(&mixed.staged, 6)?;
+    let pending = fs::read(&db)?;
+    let previous_backup = fs::read(&backup)?;
+    let held = read()?;
+    let check = super::compare_held_descriptors(&held, profile)?;
+    assert!(!check.incomplete && !check.needs_restructuring);
+    assert_eq!(check.objects.len(), 1);
+    assert_eq!(check.objects[0].id, owner);
+    assert_eq!(check.objects[0].changes, 2);
+    assert_eq!(file_flag(&held, profile)?, None);
+    let error = apply().unwrap_err();
+    // 1150 stops before the structural fallback because it has no structural build.
+    let reason = if structural.is_some() {
+        "requires a declared retained Catalog"
+    } else {
+        "existing File structural publication requires an explicit exact supported build"
+    };
+    assert!(
+        format!("{error:#}").contains(reason),
+        "{version}: {error:#}"
+    );
+    assert!(fs::read(&db)? == pending);
+    assert!(fs::read(&backup)? == previous_backup);
+    Ok(())
 }
