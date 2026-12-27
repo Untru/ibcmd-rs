@@ -2,7 +2,7 @@
 import argparse
 import base64
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -47,6 +47,9 @@ class Case:
         if self.field == CLIENT:
             return MODULE
         return ZERO if self.new == "0" else CATALOG
+
+
+COMMENT = Case("small_cf", "Comment", "", "Coverage1437")
 
 
 def transitions():
@@ -129,7 +132,10 @@ def change(path, name, value):
 
 def edit(tree, case):
     path = tree / case.path
-    if case.short:
+    if case == COMMENT:
+        path.write_bytes(replace_once(path.read_bytes(), b"<Comment/>",
+                                      f"<Comment>{case.new}</Comment>".encode()))
+    elif case.short:
         data = path.read_bytes()
         start = b"<Comment/>" if case.field == CLIENT else b"</Name>"
         rest = data.split(start)[1].split(b"</Properties>")[0]
@@ -178,34 +184,57 @@ def run(binary, cwd, *args, measure=False):
     raise RuntimeError(f"{args}: exit {result.returncode} {result.stderr[:1000]!r}")
 
 
-def measure_cf(binary, work, build, case, saved):
+def write_cf(binary, work, build, *, base, source, output, export, unchanged=False):
     platform = ("--platform", build)
-    base = work / "base.cf"
-    if case.operation == "new_cf":
-        cmd = ("cf", "bootstrap", "--base-free", "edit", "out.cf")
+    if base is None:
+        cmd = ("cf", "bootstrap", "--base-free", source, output)
     else:
-        if case.operation == "saved_cf":
-            base = saved / "base.cf"
-        else:
-            run(binary, work, "cf", "bootstrap", "--base-free", "src", base, *platform)
-            run(binary, work, "cf", "export", base, "before", *platform)
-            if tree_digest(work / "before") != tree_digest(work / "src"):
-                raise ValueError(f"{case}: initial CF export differs from source")
         original = digest(base)
-        cmd = ("cf", "load", "edit", "out.cf", "--base", base)
+        cmd = ("cf", "load", source, output, "--base", base)
     error = run(binary, work, *cmd, *platform, measure=True)
-    if case.old is not None and digest(base) != original:
+    if base is not None and digest(base) != original:
         raise ValueError("base CF changed")
     if error:
-        if (work / "out.cf").exists():
+        if (work / output).exists():
             raise ValueError("output CF published after refusal")
-        if error["code"] == "no_changes" and case.unchanged:
-            run(binary, work, "cf", "export", base, "after", *platform)
-            if tree_digest(work / "after") != tree_digest(work / "edit"):
+        if error["code"] == "no_changes" and unchanged:
+            run(binary, work, "cf", "export", base, export, *platform)
+            if tree_digest(work / export) != tree_digest(work / source):
                 raise ValueError("base export differs from unchanged control")
     else:
-        run(binary, work, "cf", "export", "out.cf", "after", *platform)
+        run(binary, work, "cf", "export", output, export, *platform)
     return error
+
+
+def measure_cf(binary, work, build, case, saved):
+    base = None
+    if case.operation == "saved_cf":
+        base = saved / "base.cf"
+    elif case.operation == "small_cf":
+        platform = ("--platform", build)
+        base = work / "base.cf"
+        run(binary, work, "cf", "bootstrap", "--base-free", "src", base, *platform)
+        run(binary, work, "cf", "export", base, "before", *platform)
+        if tree_digest(work / "before") != tree_digest(work / "src"):
+            raise ValueError(f"{case}: initial CF export differs from source")
+    return write_cf(binary, work, build, base=base, source="edit", output="out.cf",
+                    export="after", unchanged=case.unchanged)
+
+
+def reverse_saved(binary, work, build, case, prior_sha256):
+    # Start with the edited CF and its own export, including the new dump info.
+    forward = work / "out.cf"
+    change(work / "after" / case.path, case.field, case.old)
+    if tree_digest(work / "after") != prior_sha256:
+        raise ValueError(f"{case}: reverse input differs from the original tree")
+    base_hash = digest(forward)
+    error = write_cf(binary, work, build, base=forward, source="after",
+                     output="return.cf", export="returned")
+    if error:
+        return dict(base_sha256=base_hash, result="refused", error=error)
+    output = tree_digest(work / "returned")
+    return dict(base_sha256=base_hash, output_sha256=output,
+                result="exact" if output == prior_sha256 else "changed")
 
 
 def measure_file(binary, work, build, case):
@@ -238,7 +267,7 @@ def observe(binary, work, build, case, saved, *, without_dump_info=False):
         small_tree(combined(build) / "native", src, case.path == ZERO)
         if case.server == "false":
             change(src / MODULE, "Server", case.server)
-        if case.old is not None:
+        if case.old is not None and case != COMMENT:
             change(src / case.path, case.field, case.old)
     prior = read(src, case)
     server = ET.parse(src / MODULE).findtext(".//{*}Properties/{*}Server")
@@ -306,14 +335,71 @@ def prepare_saved(binary, build, saved):
     return dict(saved_cf_sha256=saved_hash, matched_native_xml=counts)
 
 
-def profile(binary, build):
+def check_p0(profiles):
+    """Check explicit edits and complete creations, separately from omission probes."""
+    if Counter(p["build"] for p in profiles) != Counter(BUILDS):
+        raise ValueError("P0 requires each of the three builds exactly once")
+    counts = dict(catalog_update=0, module_update=0, comment_update=0,
+                  cf_create=0, file_create=0, native_xml=0)
+    failures = []
+    reversed_edits = 0
+    expected = Counter(cases())
+    catalogs = {"8.3.27.2214": 74, "8.5.1.1150": 67, "8.5.1.1529": 79}
+    for profile in profiles:
+        build = profile["build"]
+        reference = profile["independent"]["matched_native_xml"]
+        if reference != {"Catalogs": catalogs[build], "CommonModules": 12}:
+            raise ValueError(f"{build}: P0 native XML inventory changed")
+        counts["native_xml"] += sum(reference.values())
+        if not profile.get("comment_control"):
+            raise ValueError(f"{build}: missing Comment control")
+        rows = profile["cases"] + [profile["comment_control"]]
+        observed = [Case(**{f.name: row[f.name] for f in fields(Case)}) for row in rows]
+        actual = Counter(observed[:-1])
+        if actual != expected:
+            raise ValueError(f"{build}: missing {expected - actual}, extra {actual - expected}")
+        if observed[-1] != COMMENT:
+            raise ValueError(f"{build}: unexpected Comment control {observed[-1]}")
+        for case, row in zip(observed, rows, strict=True):
+            if case.new is None or case.unchanged:
+                continue
+            if case == COMMENT:
+                group = "comment_update"
+            elif case.operation == "new_cf":
+                group = "cf_create"
+            elif case.operation == "new_file":
+                group = "file_create"
+            else:
+                group = "module_update" if case.field == CLIENT else "catalog_update"
+            if row["result"] == "exact":
+                counts[group] += 1
+                if case.operation == "saved_cf":
+                    reverse = row.get("reverse", {}).get("result", "missing")
+                    if reverse == "exact":
+                        reversed_edits += 1
+                    else:
+                        failures.append(f"{build}: {case}: reverse {reverse}")
+            else:
+                failures.append(f"{build}: {case}: {row['result']}")
+    targets = dict(catalog_update=48, module_update=24, comment_update=3,
+                   cf_create=33, file_create=33, native_xml=256)
+    return dict(passed=not failures and counts == targets, counts=counts,
+                targets=targets, saved_cf_reversals=reversed_edits, failures=failures)
+
+
+def profile(binary, build, *, require_p0=False):
     with tempfile.TemporaryDirectory() as root:
         saved = Path(root)
         reference = prepare_saved(binary, build, saved)
 
         def measure(case, *, without_dump_info=False):
-            with tempfile.TemporaryDirectory() as work:
-                return observe(binary, Path(work), build, case, saved, without_dump_info=without_dump_info)
+            with tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                row = observe(binary, work, build, case, saved, without_dump_info=without_dump_info)
+                if (require_p0 and case.operation == "saved_cf" and case.new is not None
+                        and not case.unchanged and row["result"] == "exact"):
+                    row["reverse"] = reverse_saved(binary, work, build, case, row["prior_sha256"])
+                return row
 
         rows = []
         for case in cases():
@@ -323,6 +409,7 @@ def profile(binary, build):
         resets = [measure(c) for c in reset_probes()]
         control, = (c for c in cases() if c.operation == "saved_cf" and c.unchanged)
         no_info = measure(control, without_dump_info=True)
+        extra = {"comment_control": measure(COMMENT)} if require_p0 else {}
     totals = {}
     for operation, original in PILOT.items():
         counts = Counter(r["result"] for r in rows if r["operation"] == operation)
@@ -333,7 +420,7 @@ def profile(binary, build):
         totals[operation] = {"pilot": original, "measured": actual, "no_changes_controls": unchanged}
         print(build, operation, "pilot", original, "measured", actual, flush=True)
     return dict(build=build, independent=reference, totals=totals, cases=rows,
-                reset_probes=resets, control_without_dump_info=no_info)
+                reset_probes=resets, control_without_dump_info=no_info, **extra)
 
 
 def main():
@@ -342,7 +429,11 @@ def main():
     parser.add_argument("report", type=Path)
     parser.add_argument("--sha256", required=True, help="trusted executable digest")
     parser.add_argument("--build", choices=BUILDS)
+    parser.add_argument("--require-p0", action="store_true",
+                        help="check all explicit P0 controls on all three builds")
     args = parser.parse_args()
+    if args.require_p0 and args.build:
+        parser.error("--require-p0 requires all three builds, omit --build")
     if args.report.exists():
         parser.error("choose a new report path")
     binary = args.binary.resolve()
@@ -354,11 +445,20 @@ def main():
     fixture = check_identity(ROOT)
     builds = [args.build] if args.build else BUILDS
     report = dict(version=version, binary_sha256=args.sha256, fixtures=git(fixture, "rev-parse", "HEAD"),
-                  profiles=[profile(binary, build) for build in builds])
+                  profiles=[profile(binary, build, require_p0=args.require_p0) for build in builds])
     if digest(binary) != args.sha256:
         raise ValueError("executable changed during measurement")
+    if args.require_p0:
+        try:
+            report["p0"] = check_p0(report["profiles"])
+        except ValueError as exc:
+            report["p0"] = dict(passed=False, failures=[str(exc)])
     with args.report.open("x", encoding="utf-8") as output:
         json.dump(report, output, indent=2)
+    if args.require_p0:
+        print(json.dumps(report["p0"], indent=2))
+        if not report["p0"]["passed"]:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
