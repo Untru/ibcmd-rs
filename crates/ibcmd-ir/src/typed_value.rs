@@ -2085,7 +2085,10 @@ pub fn decode_common_attribute_content_brace(
         bail!("{label}: missing content header")
     };
     let count = usize::try_from(as_i64(count, label)?)?;
-    if as_i64(tag, label)? != layout::CONTENT_VERSION
+    let tag = as_i64(tag, label)?;
+    let legacy_v1 = tag == layout::LEGACY_CONTENT_VERSION;
+    let legacy_v2 = tag == layout::LEGACY_CONTENT_VERSION_2;
+    if (tag != layout::CONTENT_VERSION && !legacy_v1 && !legacy_v2)
         || count.checked_mul(layout::CONTENT_ITEM_WIDTH) != Some(entries.len())
     {
         bail!("{label}: invalid CommonAttribute content header or count");

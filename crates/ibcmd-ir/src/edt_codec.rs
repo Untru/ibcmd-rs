@@ -83,10 +83,11 @@ pub fn encode_edt_mdo_with_eol_to(
 
 fn object_needs_core_ns(object: &IrObject, schema: &ResolvedSchema) -> bool {
     let own = schema.edt_fields_iter().any(|spec| match spec.value_kind {
-        ValueKind::Picture => object
-            .get(spec.id)
-            .and_then(IrValue::as_picture)
-            .is_some_and(|p| !p.is_empty()),
+        ValueKind::Picture => match object.get(spec.id) {
+            Some(IrValue::StoredPicture(p)) => p.present,
+            Some(IrValue::Picture(p)) => !p.is_empty(),
+            _ => false,
+        },
         ValueKind::TypedValue => matches!(
             object.get(spec.id),
             Some(IrValue::TypedValue(v)) if !v.is_undefined()
@@ -279,7 +280,19 @@ fn write_edt_object_body(
                     edt.tag,
                     field_indent,
                     eol,
-                ));
+                    resolver,
+                )?);
+            }
+            (IrValue::Handler { module, method }, _) => {
+                let name = crate::service_storage::handler_name(module, method, resolver)?;
+                if !name.is_empty() {
+                    out.push_str(&format!(
+                        "{field_indent}<{}>{}</{}>{eol}",
+                        edt.tag,
+                        escape_xml(&name),
+                        edt.tag
+                    ));
+                }
             }
             (IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s), _) => {
                 if !s.is_empty() {
@@ -423,7 +436,12 @@ fn write_edt_object_body(
             }
             (IrValue::XdtoPackages(items), _) => {
                 for item in items {
+                    let projected;
                     let (xsi_type, text) = match item {
+                        XdtoPackageRef::Uuid(id) => {
+                            projected = crate::service_storage::package_name(id, resolver)?;
+                            ("core:ReferenceValue", projected.as_str())
+                        }
                         XdtoPackageRef::Reference(r) => ("core:ReferenceValue", r.as_str()),
                         XdtoPackageRef::Namespace(ns) => ("core:StringValue", ns.as_str()),
                     };
@@ -452,6 +470,24 @@ fn write_edt_object_body(
                     out.push_str(&format!("{field_indent}</{}>{eol}", edt.tag));
                 }
             }
+            (IrValue::StoredCommandGroup(group), _) => {
+                let name = group.reference(resolver)?;
+                if !name.is_empty() {
+                    out.push_str(&format!(
+                        "{field_indent}<{}>{}</{}>{eol}",
+                        edt.tag,
+                        escape_xml(&name),
+                        edt.tag
+                    ));
+                }
+            }
+            (IrValue::StoredPicture(picture), _) => {
+                out.push_str(&crate::picture_codec::encode_edt_field(
+                    &picture.project(Some(resolver))?,
+                    edt.tag,
+                    eol,
+                )?);
+            }
             (IrValue::Picture(picture), _) => {
                 out.push_str(&crate::picture_codec::encode_edt_field(
                     picture, edt.tag, eol,
@@ -463,7 +499,8 @@ fn write_edt_object_body(
                     edt.tag,
                     field_indent,
                     eol,
-                ));
+                    resolver,
+                )?);
             }
             (IrValue::StyleValue(value), _) => {
                 out.push_str(&crate::style_codec::encode_style_value_edt(
@@ -471,7 +508,8 @@ fn write_edt_object_body(
                     edt.tag,
                     field_indent,
                     eol,
-                ));
+                    resolver,
+                )?);
             }
             (IrValue::TypePattern(pattern), _) => {
                 if crate::type_pattern::is_empty_pattern(pattern) {
@@ -787,10 +825,36 @@ pub fn decode_edt_inline_entity(
     decode_edt_mdo(bytes, kind, profile)
 }
 
+/// Reads an ordinary module before applying the implicit EDT value of
+/// ClientOrdinaryApplication. As with Designer XML, a missing field is absent
+/// from the input map and an explicit reset is `Some(IrValue::Bool(false))`.
+pub fn decode_common_module_input(bytes: &[u8], profile: ProfileId) -> Result<IrObject> {
+    let doc = parse_xml_root(bytes)?;
+    if doc.local != ObjectKind::CommonModule.xml_name() {
+        bail!("expected an EDT CommonModule");
+    }
+    let input = decode_edt_node_preserving(
+        &doc,
+        ObjectKind::CommonModule,
+        profile,
+        &MapResolver::default(),
+        Some(ibcmd_format_schema::common_module::F_CLIENT_ORDINARY_APPLICATION),
+    )?;
+    validate_profile_compatibility(&input, profile)?;
+    Ok(input)
+}
+
 /// Decodes an EDT `.mdo` document into [`IrObject`] using `ResolvedSchema`,
 /// automatically restoring EDT's declared implicit defaults for omitted fields.
+/// Qualified CommonCommand group and picture names stay unbound until an
+/// indexed writer resolves them. Use the resolver variant for eager binding.
 pub fn decode_edt_mdo(bytes: &[u8], kind: ObjectKind, profile: ProfileId) -> Result<IrObject> {
-    decode_edt_mdo_with_resolver(bytes, kind, profile, &MapResolver::default())
+    decode_edt_mdo_with_resolver(
+        bytes,
+        kind,
+        profile,
+        &crate::command_storage::StandaloneText,
+    )
 }
 
 /// Decodes EDT `.mdo` XML with an explicit reference/type resolver.
@@ -909,6 +973,16 @@ fn decode_edt_node(
     kind: ObjectKind,
     profile: ProfileId,
     resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_edt_node_preserving(doc, kind, profile, resolver, None)
+}
+
+fn decode_edt_node_preserving(
+    doc: &XmlNode,
+    kind: ObjectKind,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+    preserve_absence: Option<ibcmd_format_schema::FieldId>,
 ) -> Result<IrObject> {
     let schema = ResolvedSchema::resolve_cached(kind, profile);
     let uuid = doc
@@ -1178,7 +1252,7 @@ fn decode_edt_node(
                 check_enum_color(&color)?;
                 object.set(
                     spec.id,
-                    IrValue::Str(crate::style_codec::encode_color_designer(&color)),
+                    IrValue::Str(crate::style_codec::encode_color_designer(&color, resolver)?),
                 );
             }
             ValueKind::Color => {
@@ -1459,6 +1533,15 @@ fn decode_edt_node(
                 object.set(spec.id, IrValue::Str(String::new()));
             }
             other => {
+                // Both the tuple and Designer XML writers already resolve the
+                // schema default. Preserve omission until then, so a descriptor
+                // update cannot mistake an absent tag for an explicit reset.
+                if preserve_absence == Some(spec.id)
+                    && !object.is_adopted()
+                    && edt.implicit_default == spec.xml.default_xml
+                {
+                    continue;
+                }
                 if let Some(default_val) = edt.implicit_default {
                     object.set(spec.id, IrValue::parse_text(other, Some(default_val))?);
                 }
@@ -1466,6 +1549,8 @@ fn decode_edt_node(
         }
     }
 
+    crate::command_storage::bind_command(&mut object, resolver)?;
+    crate::service_storage::bind(&mut object, resolver)?;
     let mut header = crate::ir::header_from_fields(&object, schema, &object.uuid);
     if enum_manager {
         let guid = ibcmd_format_schema::extension_properties::guid_for("Enum", "ManagerModule")

@@ -270,7 +270,11 @@ const OWNER_REV_37_SLOTS: &[SlotAccounting] = &[
 ];
 
 /// Declarative owner revisions: current 37 (51 slots), legacy 36 (50 slots),
-/// historical 35 (49 slots).
+/// historical 35 (49 slots), 34 (47 slots, pre-data-history write flags),
+/// 33 (46 slots, pre-`DataHistory`), 32 (45 slots,
+/// pre-`IncludeConfigurationExtensions`). Every older row is the matching
+/// prefix of the current slot layout; the platform appends new properties at
+/// the tail.
 pub const OWNER_REVISIONS: &[RevisionSpec] = &[
     RevisionSpec {
         revision_tag: "37",
@@ -287,13 +291,27 @@ pub const OWNER_REVISIONS: &[RevisionSpec] = &[
         arity: 49,
         slots: OWNER_REV_37_SLOTS.split_at(49).0,
     },
+    RevisionSpec {
+        revision_tag: "34",
+        arity: 47,
+        slots: OWNER_REV_37_SLOTS.split_at(47).0,
+    },
+    RevisionSpec {
+        revision_tag: "33",
+        arity: 46,
+        slots: OWNER_REV_37_SLOTS.split_at(46).0,
+    },
+    RevisionSpec {
+        revision_tag: "32",
+        arity: 45,
+        slots: OWNER_REV_37_SLOTS.split_at(45).0,
+    },
 ];
 
-/// These stored plans share the generated type pairs, ThisNode and header.
-/// Keep their unverified property tails out of `OWNER_REVISIONS`, which also
-/// drives full descriptor decoding and writing.
+/// Older stored plans predate the version floor required for full descriptor
+/// decoding. Keep only the identity prefix available for name indexing.
 pub fn identity_only_slots(tag: &str, arity: usize) -> Option<&'static [SlotAccounting]> {
-    if !matches!((tag, arity), ("31" | "32", 45) | ("33", 46)) {
+    if !matches!((tag, arity), ("31", 45)) {
         return None;
     }
     let header = OWNER_REV_37_SLOTS

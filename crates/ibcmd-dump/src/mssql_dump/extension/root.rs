@@ -457,7 +457,8 @@ pub(crate) fn extension_root_xml(
         // the 8.3 spelling follows member 38 alone.
         let interface = if paired {
             // Native V76 stores a pair: (3,3) Taxi, (3,6) 8.5+Taxi,
-            // (2,2) Taxi+8.2. Use the same evidenced authority as CF roots.
+            // (2,2) Taxi+8.2, (1,1) 8.2+Taxi. Use the same evidenced
+            // authority as CF roots.
             let mode = refs::configuration_v76_interface_mode(text, uuid)
                 .map_err(|error| {
                     ExtensionRootRejection::new(
@@ -831,38 +832,40 @@ mod tests {
         };
         use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout as Layout;
 
-        let (text, context) = compiled_extension_root("2.22", "Version8_5_4", "79")?;
-        let mut row = parse_row(text.as_bytes())?;
-        let fields = tuple_mut(&mut row);
-        fields[Layout::INTERFACE_MODE] = Brace::num(0);
-        fields[Layout::V76_INTERFACE_MODE] = Brace::num(0);
-        let xml = extension_root_xml(
-            &context,
-            &serialize(&row),
-            ROOT_UUID,
-            &BTreeMap::new(),
-            InfobaseConfigSourceVersion::V2_22,
-        )
-        .map_err(|error| anyhow::anyhow!("{error}"))?
-        .expect("compiled extension root");
-        let exported = MetadataXml::parse(xml.as_bytes())?;
-        let object = ObjectXml {
-            element: exported.object()?,
-            kind: "Configuration",
-            uuid: ROOT_UUID.into(),
-            name: "Probe".into(),
-            path: std::path::Path::new("Configuration.xml"),
-        };
-        let properties = object.element.child("Properties").unwrap();
-        assert!(properties.child("CompatibilityMode").is_none());
-        assert_eq!(
-            properties.child_text("InterfaceCompatibilityMode"),
-            Some("Version8_2")
-        );
-        let mut rebuilt = root::compile(&object, &DescriptorContext::standalone("2.22"))?;
-        let fields = tuple_mut(&mut rebuilt);
-        assert_eq!(fields[Layout::INTERFACE_MODE], Brace::num(0));
-        assert_eq!(fields[Layout::V76_INTERFACE_MODE], Brace::num(0));
+        for (first, second, mode) in [(0, 0, "Version8_2"), (1, 1, "Version8_2EnableTaxi")] {
+            let (text, context) = compiled_extension_root("2.22", "Version8_5_4", "79")?;
+            let mut row = parse_row(text.as_bytes())?;
+            let fields = tuple_mut(&mut row);
+            fields[Layout::INTERFACE_MODE] = Brace::num(first);
+            fields[Layout::V76_INTERFACE_MODE] = Brace::num(second);
+            let xml = extension_root_xml(
+                &context,
+                &serialize(&row),
+                ROOT_UUID,
+                &BTreeMap::new(),
+                InfobaseConfigSourceVersion::V2_22,
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .expect("compiled extension root");
+            let exported = MetadataXml::parse(xml.as_bytes())?;
+            let object = ObjectXml {
+                element: exported.object()?,
+                kind: "Configuration",
+                uuid: ROOT_UUID.into(),
+                name: "Probe".into(),
+                path: std::path::Path::new("Configuration.xml"),
+            };
+            let properties = object.element.child("Properties").unwrap();
+            assert!(properties.child("CompatibilityMode").is_none());
+            assert_eq!(
+                properties.child_text("InterfaceCompatibilityMode"),
+                Some(mode)
+            );
+            let mut rebuilt = root::compile(&object, &DescriptorContext::standalone("2.22"))?;
+            let fields = tuple_mut(&mut rebuilt);
+            assert_eq!(fields[Layout::INTERFACE_MODE], Brace::num(first));
+            assert_eq!(fields[Layout::V76_INTERFACE_MODE], Brace::num(second));
+        }
         Ok(())
     }
 

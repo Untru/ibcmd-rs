@@ -440,6 +440,11 @@ pub const OWNER_REVISIONS: &[RevisionSpec] = &[
         slots: REV_40_SLOTS,
     },
     RevisionSpec {
+        revision_tag: "39",
+        arity: 51,
+        slots: REV_40_SLOTS.split_at(51).0,
+    },
+    RevisionSpec {
         revision_tag: "38",
         arity: 51,
         slots: REV_40_SLOTS.split_at(51).0,

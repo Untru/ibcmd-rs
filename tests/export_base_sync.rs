@@ -743,3 +743,176 @@ fn the_options_need_a_source_export_of_the_whole_configuration() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+const COMMAND_ID: &str = "1fcf0022-79f4-5912-8092-3cef95d5ab37";
+const COMMAND_FIXTURE: &str =
+    "1c-fixtures/coverage/8.3.27.2342/commoncommands/configuration.cf.b64";
+const MISSING_GROUP: &str = "11111111-2222-4333-8444-555555555555";
+
+fn replace_in_row(rows: &Path, id: &str, old: &str, new: &str) {
+    use std::io::{Read, Write};
+
+    let row = rows.join(format!("{id}__part0.bin"));
+    let mut decoded = String::new();
+    flate2::read::DeflateDecoder::new(fs::File::open(&row).unwrap())
+        .read_to_string(&mut decoded)
+        .unwrap();
+    let invalid = decoded.replacen(old, new, 1);
+    assert_ne!(invalid, decoded);
+    let mut encoded =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoded.write_all(invalid.as_bytes()).unwrap();
+    fs::write(row, encoded.finish().unwrap()).unwrap();
+}
+
+fn replace_group(rows: &Path, value: &str) {
+    let group = ibcmd_format_schema::form_commands::common_command_group_uuid("ActionsPanelCreate")
+        .unwrap();
+    replace_in_row(rows, COMMAND_ID, group, value);
+}
+
+#[test]
+fn refused_command_does_not_advance_the_checkpoint_or_prune_its_xml() {
+    let dir = common::temp_dir("refused-command-sync");
+    let rows = dir.join("rows");
+    let out = dir.join("out");
+    rows_of(&fixture(COMMAND_FIXTURE), &rows);
+    let full = dir.join("full");
+    let run = |sync: bool| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .env_remove("IBCMD_RS_FAIL_ON_MODEL_FALLBACK")
+            .args(["--telemetry", "mssql-dump-config", "--rows-dir"])
+            .arg(&rows)
+            .args([
+                "--model-export",
+                "--extract-metadata-xml",
+                "--extract-module-text",
+                "--no-binary-rows",
+                "--platform",
+                "8.3.27.2342",
+            ])
+            .args(sync.then_some("--sync"))
+            .arg("-o")
+            .arg(if sync { &out } else { &full })
+            .output()
+            .unwrap()
+    };
+    let valid = run(true);
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    let checkpoint = out.join("ConfigDumpInfo.xml");
+    let command = out.join("CommonCommands/CovGroup_ActionsPanelCreate.xml");
+    let prior = fs::read(&command).unwrap();
+    let id = COMMAND_ID;
+    assert!(fs::read_to_string(&checkpoint).unwrap().contains(id));
+
+    replace_group(&rows, MISSING_GROUP);
+    // Make --sync select this row, just as a changed Config version would.
+    let previous = fs::read_to_string(&checkpoint).unwrap();
+    let original = with_version_moved(&previous, id).into_bytes();
+    assert_ne!(original, previous.as_bytes());
+    fs::write(&checkpoint, &original).unwrap();
+    for sync in [true, false] {
+        let refused = run(sync);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "sync={sync}: {stderr}");
+        assert!(stderr.contains(MISSING_GROUP), "sync={sync}: {stderr}");
+        assert_eq!(fs::read(&checkpoint).unwrap(), original);
+        assert_eq!(fs::read(&command).unwrap(), prior);
+        assert!(!full.join("ConfigDumpInfo.xml").exists());
+        assert!(
+            !full
+                .join("CommonCommands/CovGroup_ActionsPanelCreate.xml")
+                .exists()
+        );
+    }
+
+    let sibling = "CommonCommands/CovGroup_ActionsPanelReports.xml";
+    assert!(out.join(sibling).is_file());
+    replace_in_row(&rows, COMMAND_ID, MISSING_GROUP, "bad");
+    let refused = run(false);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(!full.join(sibling).exists(), "published sibling: {stderr}");
+    assert!(stderr.contains("bad command group uuid"), "{stderr}");
+}
+
+#[test]
+fn refused_command_preserves_indexed_cf_update() {
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+    let dir = common::temp_dir("refused-command-update");
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("source.cf");
+    let tree = dir.join("tree");
+    let scratch = dir.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let rows = dir.join("rows");
+    let source = fixture(COMMAND_FIXTURE);
+    fs::write(&input, decode_base64(&fs::read_to_string(&source).unwrap())).unwrap();
+    let export = |flag: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .env_remove("IBCMD_RS_FAIL_ON_MODEL_FALLBACK")
+            .env("TMPDIR", &scratch)
+            .env("TEMP", &scratch)
+            .env("TMP", &scratch)
+            .args(["--telemetry", "cf", "export"])
+            .arg(&input)
+            .arg(&tree)
+            .arg(flag)
+            .output()
+            .unwrap()
+    };
+    let valid = export("--index");
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    let before = common::files(&tree);
+    assert!(before.contains_key(".ibcmd/index.tsv"));
+    assert!(before.contains_key("CommonCommands/CovGroup_ActionsPanelCreate.xml"));
+
+    rows_of(&source, &rows);
+    replace_group(&rows, MISSING_GROUP);
+    // A changed descriptor version forces --update down the full export path.
+    replace_in_row(
+        &rows,
+        "versions",
+        &format!(r#""{COMMAND_ID}",55a6abd4-7ec6-450e-87ff-84fbabee5666"#),
+        &format!(r#""{COMMAND_ID}",55a6abd4-7ec6-450e-87ff-84fbabee5667"#),
+    );
+    let entries = common::files(&rows)
+        .into_iter()
+        .map(|(name, data)| {
+            Format15Element::named(name.strip_suffix("__part0.bin").unwrap(), Some(data))
+        })
+        .collect();
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let refused = export("--update");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(MISSING_GROUP)
+            || String::from_utf8_lossy(&refused.stdout).contains(MISSING_GROUP),
+        "{stderr}"
+    );
+    assert_eq!(common::files(&tree), before);
+    for entry in fs::read_dir(scratch).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(
+            !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("ibcmd-update-full-"),
+            "left {path:?}"
+        );
+    }
+}

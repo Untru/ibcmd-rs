@@ -170,6 +170,20 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
         "{inflated}"
     );
     assert!(inflated.contains(",1,1,{0},{0},"), "{inflated}");
+
+    // The legacy sparse Type/UseStandardCommands edit works without a
+    // declared version. It must not opt other fields into a profile.
+    let field = "UpdateDataHistoryImmediatelyAfterWrite";
+    let edited = std::str::from_utf8(xml).unwrap().replace(
+        "</Properties>",
+        &format!("<{field}>true</{field}></Properties>"),
+    );
+    for version in ["", " version=\"2.22\""] {
+        let input = edited.replace("<MetaDataObject ", &format!("<MetaDataObject{version} "));
+        let error = compile_or_patch_descriptor_blob(&base_blob, input.as_bytes(), None)
+            .expect_err("unconfirmed scalar profile");
+        assert!(format!("{error:#}").contains(field));
+    }
 }
 
 #[test]

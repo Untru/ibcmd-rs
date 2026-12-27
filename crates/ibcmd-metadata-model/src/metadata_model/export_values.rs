@@ -15,28 +15,10 @@ pub(crate) struct Header {
 }
 
 /// Whether `items` has the structural shape of a supported md header.
-/// Revision V4 is variable-length; its counts are validated by the codec.
+/// Every known header revision (including legacy V0-V2) is validated by the
+/// schema-driven header codec rather than by hard-coded revision branches.
 pub(crate) fn header_layout(items: &[Brace]) -> bool {
-    use ibcmd_format_schema::md_object::MdHeaderRevision;
-    let Some(tag) = items.first().and_then(Brace::as_atom) else {
-        return false;
-    };
-    match MdHeaderRevision::from_tag(tag) {
-        Some(MdHeaderRevision::V3) => items.len() == 9,
-        Some(MdHeaderRevision::V4) => {
-            items.len() >= 11
-                && items.get(1).and_then(Brace::as_list).is_some_and(|id| {
-                    id.len() == 3
-                        && id[1]
-                            .as_atom()
-                            .is_some_and(MdHeaderRevision::is_identity_zero)
-                })
-                && items.get(2).and_then(Brace::as_str).is_some()
-                && items.get(3).and_then(Brace::as_list).is_some()
-                && items.get(4).and_then(Brace::as_str).is_some()
-        }
-        _ => false,
-    }
+    ibcmd_ir::md_header::MdObjectHeader::decode(&Brace::List(items.to_vec())).is_ok()
 }
 
 pub(crate) fn header(node: &Brace) -> Result<Header> {
@@ -108,4 +90,33 @@ pub(crate) fn code_text(node: &Brace, table: &[(&'static str, i64)]) -> Result<&
         .iter()
         .find_map(|(name, value)| (*value == code).then_some(*name))
         .ok_or_else(|| UnsupportedDescriptorValue::Enumeration(code).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata_model::brace::parse_row;
+
+    #[test]
+    fn header_layout_accepts_every_known_md_header_revision() {
+        let uuid = "11111111-1111-4111-8111-111111111111";
+        let nil = "00000000-0000-0000-0000-000000000000";
+        for raw in [
+            format!(r#"{{0,{{0,0,{uuid}}},"Sample",{{0}},""}}"#),
+            format!(r#"{{1,{{0,0,{uuid}}},"Sample",{{0}},"",0,0}}"#),
+            format!(r#"{{2,{{1,0,{uuid}}},"Sample",{{0}},"",0,0,{nil}}}"#),
+            format!(r#"{{3,{{1,0,{uuid}}},"Sample",{{0}},"",0,0,{nil},0}}"#),
+        ] {
+            let row = parse_row(raw.as_bytes()).unwrap();
+            assert!(header_layout(row.as_list().unwrap()), "{raw}");
+        }
+        for malformed in [
+            r#"{0,{0,0,11111111-1111-4111-8111-111111111111},"Sample",{0}}"#.to_owned(),
+            r#"{1,{1,0,11111111-1111-4111-8111-111111111111},"Sample",{0},"",0}"#.to_owned(),
+            r#"{2,{1,0,11111111-1111-4111-8111-111111111111},"Sample",{0},"",0,0}"#.to_owned(),
+        ] {
+            let row = parse_row(malformed.as_bytes()).unwrap();
+            assert!(!header_layout(row.as_list().unwrap()), "{malformed}");
+        }
+    }
 }

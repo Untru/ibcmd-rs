@@ -69,6 +69,27 @@ fn decode_design_time_ref_list(
     allow_unresolved: bool,
     label: &str,
 ) -> Result<Vec<String>> {
+    decode_reference_ids(node, label)?
+        .into_iter()
+        .map(|uuid| {
+            let uuid = uuid.to_ascii_lowercase();
+            match resolver.name_of(&uuid) {
+                Some(name) => {
+                    if let Some(kind) = expected_kind
+                        && !name.starts_with(&format!("{kind}."))
+                    {
+                        bail!("{label}: expected `{kind}.*`, resolved `{name}`");
+                    }
+                    Ok(name.to_owned())
+                }
+                None if allow_unresolved => Ok(uuid),
+                None => bail!("{label}: unresolved object uuid `{uuid}`"),
+            }
+        })
+        .collect()
+}
+
+fn decode_reference_ids(node: &Brace, label: &str) -> Result<Vec<String>> {
     let items = as_list(node, label)?;
     if as_i64(item(items, 0, label)?, label)? != 0 {
         bail!("{label}: design-time ref list must start with 0");
@@ -105,20 +126,7 @@ fn decode_design_time_ref_list(
         if target.len() != 2 || as_i64(&target[0], label)? != 1 {
             bail!("{label}: invalid design-time reference target");
         }
-        let uuid = as_atom(&target[1], label)?.to_ascii_lowercase();
-        let resolved = match resolver.name_of(&uuid) {
-            Some(name) => {
-                if let Some(kind) = expected_kind
-                    && !name.starts_with(&format!("{kind}."))
-                {
-                    bail!("{label}: expected `{kind}.*`, resolved `{name}`");
-                }
-                name.to_owned()
-            }
-            None if allow_unresolved => uuid,
-            None => bail!("{label}: unresolved object uuid `{uuid}`"),
-        };
-        out.push(resolved);
+        out.push(as_atom(&target[1], label)?.to_owned());
     }
     Ok(out)
 }
@@ -667,18 +675,28 @@ fn encode_field_value(
         }
         (value, ValueKind::XdtoQName { .. }) => encode_xdto_qname(value, label),
         (IrValue::XdtoPackages(items), ValueKind::XdtoPackageList) => {
-            let refs: Vec<String> = items
+            let refs = items
                 .iter()
-                .filter_map(|item| match item {
-                    XdtoPackageRef::Reference(r) => Some(r.clone()),
+                .filter_map(|entry| match entry {
                     XdtoPackageRef::Namespace(_) => None,
+                    XdtoPackageRef::Uuid(id) => Some(Ok(id.clone())),
+                    XdtoPackageRef::Reference(name) => {
+                        Some(crate::service_storage::package_uuid(name, resolver))
+                    }
                 })
-                .collect();
-            encode_design_time_ref_list(&refs, None, resolver, label)
+                .collect::<Result<Vec<_>>>()?;
+            crate::typed_value::encode_metadata_ref_list(&refs, |uuid| {
+                if !is_uuid(uuid) {
+                    bail!("{label}: invalid XDTO package UUID");
+                }
+                Ok(uuid.to_owned())
+            })
         }
         (IrValue::KeyValueStrings(pairs), ValueKind::KeyValueStringList) => {
             Ok(encode_key_value_string_list(pairs))
         }
+        (IrValue::StoredCommandGroup(g), ValueKind::CommandGroup) => Ok(g.encode()),
+        (IrValue::StoredPicture(p), ValueKind::Picture) => Ok(p.encode_current()),
         (IrValue::Picture(p), ValueKind::Picture) => {
             crate::picture_codec::encode_brace(p, resolver, label)
         }
@@ -839,9 +857,11 @@ pub fn decode_tuple_members(
                 object.set(*type_field_id, pat);
             }
             SlotAccounting::HandlerModule(field_id) => {
-                let uuid = as_atom(&items[index], "handler module")?.to_ascii_lowercase();
-                let resolved = crate::typed_value::resolve_name_or_raw(&uuid, resolver)?;
-                handler_modules.push((*field_id, resolved));
+                let uuid = as_atom(&items[index], "handler module")?;
+                if !is_uuid(uuid) {
+                    bail!("invalid handler module UUID: {uuid}");
+                }
+                handler_modules.push((*field_id, uuid.to_owned()));
             }
             SlotAccounting::HandlerMethod(field_id) => {
                 let method = as_str(&items[index], "handler method")?.to_owned();
@@ -889,6 +909,22 @@ pub fn decode_tuple_members(
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
                 let label = format!("{:?}.{}", schema.kind, field_id.0);
                 let val = match (spec.brace, spec.value_kind) {
+                    (_, ValueKind::CommandGroup) if schema.kind == ObjectKind::CommonCommand => {
+                        IrValue::StoredCommandGroup(
+                            crate::command_storage::StoredCommandGroup::decode(
+                                &items[index],
+                                &label,
+                            )?,
+                        )
+                    }
+                    (_, ValueKind::Picture)
+                        if matches!(schema.kind, ObjectKind::CommonCommand | ObjectKind::Bot) =>
+                    {
+                        IrValue::StoredPicture(crate::command_storage::StoredPicture::decode(
+                            &items[index],
+                            &label,
+                        )?)
+                    }
                     (BraceSlot::TuplePair(first, second), ValueKind::Enum(map)) => {
                         let pair_code = format!(
                             "{},{}",
@@ -901,13 +937,10 @@ pub fn decode_tuple_members(
                         IrValue::Enum(entry.xml.map(str::to_owned))
                     }
                     (_, ValueKind::XdtoPackageList) => {
-                        let refs = decode_design_time_ref_list(
-                            &items[index],
-                            None,
-                            resolver,
-                            resolver.allow_raw_unresolved_refs(),
-                            &label,
-                        )?;
+                        let refs = decode_reference_ids(&items[index], &label)?;
+                        if refs.iter().any(|id| !is_uuid(id)) {
+                            bail!("{label}: invalid XDTO package UUID");
+                        }
                         let second_slot = revision
                             .slots
                             .iter()
@@ -917,7 +950,7 @@ pub fn decode_tuple_members(
                             })?;
                         let namespaces = decode_string_list(&items[second_slot], &label)?;
                         let mut combined = Vec::with_capacity(refs.len() + namespaces.len());
-                        combined.extend(refs.into_iter().map(XdtoPackageRef::Reference));
+                        combined.extend(refs.into_iter().map(XdtoPackageRef::Uuid));
                         combined.extend(namespaces.into_iter().map(XdtoPackageRef::Namespace));
                         IrValue::XdtoPackages(combined)
                     }
@@ -949,14 +982,13 @@ pub fn decode_tuple_members(
             .find(|(id, _)| *id == field_id)
             .map(|(_, m)| m.as_str())
             .unwrap_or("");
-        let combined = if module.is_empty() && method.is_empty() {
-            String::new()
-        } else if method.is_empty() {
-            module
-        } else {
-            format!("{module}.{method}")
-        };
-        object.set(field_id, IrValue::Str(combined));
+        object.set(
+            field_id,
+            IrValue::Handler {
+                module,
+                method: method.to_owned(),
+            },
+        );
     }
 
     for produced in schema.produced_types {
@@ -1146,22 +1178,12 @@ fn encode_tuple_with_deferred(
                 )?);
             }
             SlotAccounting::HandlerModule(field_id) => {
-                let text = object
-                    .get(*field_id)
-                    .and_then(IrValue::as_str)
-                    .unwrap_or("");
-                let label = format!("{}.{}", schema.kind.xml_name(), field_id.0);
-                let (module, _) = encode_handler_pair(text, resolver, &label)?;
-                tuple_items.push(module);
+                let (uuid, _) = handler_pair(object.get(*field_id), resolver, field_id.0)?;
+                tuple_items.push(Brace::uuid(&uuid));
             }
             SlotAccounting::HandlerMethod(field_id) => {
-                let text = object
-                    .get(*field_id)
-                    .and_then(IrValue::as_str)
-                    .unwrap_or("");
-                let label = format!("{}.{}", schema.kind.xml_name(), field_id.0);
-                let (_, method) = encode_handler_pair(text, resolver, &label)?;
-                tuple_items.push(method);
+                let (_, method) = handler_pair(object.get(*field_id), resolver, field_id.0)?;
+                tuple_items.push(Brace::str(method));
             }
             SlotAccounting::ConstDefault(raw) | SlotAccounting::IgnoredWithDefault(raw) => {
                 tuple_items.push(parse_const_default(raw)?);
@@ -1178,7 +1200,18 @@ fn encode_tuple_with_deferred(
                     fallback = default_missing_field_value(spec, &label)?;
                     &fallback
                 };
-                let encoded = if matches!(spec.brace, BraceSlot::TuplePair(..)) {
+                // Standalone XML and EDT readers can leave names unbound.
+                // A stored literal stays literal, but an unresolved name
+                // must never become one through the generic picture codec.
+                let encoded = if matches!(
+                    *field_id,
+                    ibcmd_format_schema::common_command::F_PICTURE
+                        | ibcmd_format_schema::bot::F_PICTURE
+                ) && let IrValue::Picture(picture) = value
+                {
+                    crate::command_storage::StoredPicture::from_picture(picture, resolver)?
+                        .encode_current()
+                } else if matches!(spec.brace, BraceSlot::TuplePair(..)) {
                     let (first, _) = enum_pair(spec.value_kind, value, &label)?;
                     Brace::atom(first)
                 } else {
@@ -1228,7 +1261,7 @@ fn encode_tuple_with_deferred(
                             .iter()
                             .filter_map(|item| match item {
                                 XdtoPackageRef::Namespace(ns) => Some(ns.clone()),
-                                XdtoPackageRef::Reference(_) => None,
+                                XdtoPackageRef::Reference(_) | XdtoPackageRef::Uuid(_) => None,
                             })
                             .collect();
                         tuple_items.push(encode_string_list(&namespaces));
@@ -2121,6 +2154,18 @@ pub fn decode_inline_row_with_revision(
     resolver: &dyn RefResolver,
     revision_lookup: impl FnOnce(&str, usize) -> Option<&'static ibcmd_format_schema::RevisionSpec>,
 ) -> Result<IrObject> {
+    Ok(decode_inline_row_with_revision_spec(kind, row, profile, resolver, revision_lookup)?.0)
+}
+
+/// Like [`decode_inline_row_with_revision`], returning the matched revision
+/// alongside the decoded object.
+pub fn decode_inline_row_with_revision_spec(
+    kind: ObjectKind,
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+    revision_lookup: impl FnOnce(&str, usize) -> Option<&'static ibcmd_format_schema::RevisionSpec>,
+) -> Result<(IrObject, &'static ibcmd_format_schema::RevisionSpec)> {
     let schema = ResolvedSchema::resolve_cached(kind, profile);
     let label = format!("{} row", kind.xml_name());
     let root = as_list(row, &label)?;
@@ -2149,7 +2194,7 @@ pub fn decode_inline_row_with_revision(
     if !schema.inline_children.is_empty() {
         object.children = decode_inline_collections(&root[3..], schema, profile, resolver)?;
     }
-    Ok(object)
+    Ok((object, revision))
 }
 
 /// Decodes a row with zero or more inline child collections (`{1, <tuple>, K, <collections>...}`).
@@ -2229,13 +2274,20 @@ pub fn encode_web_service_row(
     encode_inline_row(object, profile, resolver)
 }
 
-/// Decodes an `HTTPService` descriptor row with inline `URLTemplate` -> `Method` children.
+/// Decodes an `HTTPService` descriptor row (rev `2` or historical rev `1`)
+/// with inline `URLTemplate` -> `Method` children.
 pub fn decode_http_service_row(
     row: &Brace,
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    decode_inline_row(ObjectKind::HTTPService, row, profile, resolver)
+    decode_inline_row_with_revision(
+        ObjectKind::HTTPService,
+        row,
+        profile,
+        resolver,
+        ibcmd_format_schema::http_service::record_revision,
+    )
 }
 
 /// Encodes an `HTTPService` [`IrObject`] with inline `URLTemplate` -> `Method` children.
@@ -2499,29 +2551,39 @@ fn encode_functional_option_content(refs: &[String], resolver: &dyn RefResolver)
     Ok(Brace::List(out))
 }
 
-fn encode_handler_pair(
-    text: &str,
+pub(crate) fn handler_pair<'a>(
+    value: Option<&'a IrValue>,
     resolver: &dyn RefResolver,
     label: &str,
-) -> Result<(Brace, Brace)> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok((Brace::nil_uuid(), Brace::str("")));
+) -> Result<(String, &'a str)> {
+    let text = match value {
+        Some(IrValue::Handler { module, method }) if is_uuid(module) => {
+            return Ok((module.clone(), method));
+        }
+        Some(IrValue::Str(text)) => text.trim(),
+        None => "",
+        _ => bail!("{label}: invalid handler"),
+    };
+    if text.is_empty() {
+        return Ok((NIL_UUID.to_owned(), ""));
     }
-    let parts: Vec<&str> = trimmed.split('.').collect();
-    if parts.len() == 2 && is_uuid(parts[0]) {
-        return Ok((
-            Brace::uuid(&parts[0].to_ascii_lowercase()),
-            Brace::str(parts[1]),
-        ));
+    let Some((module, method)) = text.rsplit_once('.') else {
+        bail!("{label}: invalid handler {text}");
+    };
+    if is_uuid(module) {
+        return Ok((module.to_owned(), method));
     }
-    if parts.len() != 3 || parts[0] != "CommonModule" {
-        bail!("{label}: handler must be `CommonModule.<Module>.<Method>`, got `{trimmed}`");
+    if !module
+        .strip_prefix("CommonModule.")
+        .is_some_and(|s| !s.is_empty() && !s.contains('.'))
+    {
+        bail!("{label}: expected CommonModule.<Module>.<Method>, got {text}");
     }
-    let module_ref = format!("CommonModule.{}", parts[1]);
-    let uuid = crate::typed_value::resolve_uuid_or_explicit(&module_ref, resolver)
-        .map_err(|err| anyhow!("{label}: {err}"))?;
-    Ok((Brace::uuid(&uuid), Brace::str(parts[2])))
+    let uuid = crate::typed_value::resolve_uuid_or_explicit(module, resolver)?;
+    if !is_uuid(&uuid) {
+        bail!("{label}: invalid module UUID");
+    }
+    Ok((uuid, method))
 }
 
 /// Decodes a `WebSocketClient` descriptor row `{1, {0, <header>, ...}, 0}`.
@@ -2569,7 +2631,18 @@ pub fn decode_constant_row_allowing_rev14(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    decode_inline_row_with_revision(
+    Ok(decode_constant_row_with_revision(row, profile, resolver)?.0)
+}
+
+/// Decodes a `Constant` descriptor row and returns the schema revision that
+/// admitted it, so callers can gate historical-only projections without
+/// repeating the envelope layout.
+pub fn decode_constant_row_with_revision(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<(IrObject, &'static ibcmd_format_schema::RevisionSpec)> {
+    decode_inline_row_with_revision_spec(
         ObjectKind::Constant,
         row,
         profile,
@@ -2678,7 +2751,29 @@ pub fn decode_common_attribute_row(
     profile: ProfileId,
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
-    decode_standard_row(ObjectKind::CommonAttribute, row, profile, resolver)
+    use ibcmd_format_schema::common_attribute as schema;
+    let mut object = decode_inline_row_with_revision(
+        ObjectKind::CommonAttribute,
+        row,
+        profile,
+        resolver,
+        schema::record_revision,
+    )?;
+    let revision_tag = row
+        .as_list()
+        .and_then(|root| root.get(1))
+        .and_then(Brace::as_list)
+        .and_then(|payload| payload.first())
+        .and_then(Brace::as_atom)
+        .ok_or_else(|| anyhow!("CommonAttribute row has no revision tag"))?;
+    let resolved = ResolvedSchema::resolve_cached(ObjectKind::CommonAttribute, profile);
+    for spec in &resolved.fields {
+        if let Some(default_xml) = schema::omitted_field_value(revision_tag, spec.id) {
+            let value = default_ir_value(spec.value_kind, default_xml, spec.id.0)?;
+            object.set(spec.id, value);
+        }
+    }
+    Ok(object)
 }
 
 pub fn encode_common_attribute_row(

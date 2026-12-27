@@ -79,6 +79,8 @@ impl PictureIr {
 /// reference or an external XML namespace string.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum XdtoPackageRef {
+    /// Physical metadata target, distinct even from a UUID-shaped namespace.
+    Uuid(String),
     Reference(String),
     Namespace(String),
 }
@@ -233,6 +235,11 @@ pub enum ColorIr {
     Web(String),
     Windows(String),
     Style(String),
+    StyleUuid(String),
+    StyleCode(i32),
+    WindowsCode(i32),
+    WebCode(i32),
+    PaletteIndex(u8),
     /// 1C:Enterprise 8.5.1+ palette color (`pal:<Name>` / `Palette.<Name>`).
     Palette(String),
 }
@@ -246,12 +253,22 @@ pub enum FontKindIr {
     AutoFont,
 }
 
+/// Textual references originate in XML/EDT. Stored references never
+/// need a name lookup to re-encode their slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontReference {
+    Name(String),
+    StyleUuid(String),
+    StyleCode(i32),
+    WindowsCode(i32),
+}
+
 /// Canonical 1C UI font value across CF brace (`{7,...}` / `{8,...}`),
 /// Designer XML (`v8ui:Font`), and EDT `.mdo` (`core:FontDef` / `core:FontRef`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontIr {
     pub kind: FontKindIr,
-    pub reference: Option<String>,
+    pub reference: Option<FontReference>,
     pub face_name: Option<String>,
     pub height: Option<i64>,
     pub bold: Option<bool>,
@@ -311,6 +328,13 @@ pub enum IrValue {
     ChoiceParameterLinks(Vec<ChoiceParameterLinkIr>),
     ChoiceParameters(Vec<ChoiceParameterIr>),
     Picture(PictureIr),
+    Handler {
+        module: String,
+        method: String,
+    },
+    /// Physical identities. Text projections bind names on demand.
+    StoredPicture(crate::command_storage::StoredPicture),
+    StoredCommandGroup(crate::command_storage::StoredCommandGroup),
     Color(ColorIr),
     StyleValue(StyleValueIr),
     /// Canonical `{"Pattern",...}` type description (e.g. `CommandParameterType`).
@@ -428,6 +452,9 @@ impl IrValue {
             (Self::Localized(v), None) => v.is_empty(),
             (Self::RefList(v) | Self::FieldRefList(v) | Self::EnumList(v), None) => v.is_empty(),
             (Self::XdtoQName { namespace, name }, None) => namespace.is_empty() && name.is_empty(),
+            (Self::Handler { module, method }, None) => {
+                module == ibcmd_restructure::brace::NIL_UUID && method.is_empty()
+            }
             (Self::XdtoPackages(v), None) => v.is_empty(),
             (Self::KeyValueStrings(v), None) => v.is_empty(),
             (Self::CommonAttributeContent(v), None) => v.is_empty(),
@@ -851,6 +878,12 @@ pub trait RefResolver {
     fn uuid_of(&self, full_name: &str) -> Option<&str>;
     fn name_of(&self, uuid: &str) -> Option<&str>;
 
+    /// Standalone text conversion can carry qualified command names until
+    /// an indexed writer binds them. A supplied index must resolve them now.
+    fn defer_command_names(&self) -> bool {
+        false
+    }
+
     /// Only a stored picture UUID needs lookup. Legacy literal references
     /// keep their spelling even if they look like a raw UUID reference.
     fn picture_name_of(&self, uuid: &str) -> Option<&str> {
@@ -1014,8 +1047,10 @@ fn check_palette_representability(object: &IrObject, target_profile: ProfileId) 
     for (&field_id, value) in &object.fields {
         if matches!(
             value,
-            IrValue::Color(ColorIr::Palette(_))
-                | IrValue::StyleValue(StyleValueIr::Color(ColorIr::Palette(_)))
+            IrValue::Color(ColorIr::Palette(_) | ColorIr::PaletteIndex(_))
+                | IrValue::StyleValue(StyleValueIr::Color(
+                    ColorIr::Palette(_) | ColorIr::PaletteIndex(_)
+                ))
         ) {
             bail!(
                 "{:?}.{}: palette color cannot be represented in target profile {:?} (loss_policy=error)",

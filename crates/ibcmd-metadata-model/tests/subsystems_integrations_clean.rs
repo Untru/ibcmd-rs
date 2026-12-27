@@ -28,6 +28,7 @@ use ibcmd_metadata_model::metadata_model::export::{
 };
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+use ibcmd_restructure::brace::Brace;
 
 fn round_trip_xml_brace_edt(
     kind: ObjectKind,
@@ -48,6 +49,11 @@ fn round_trip_xml_brace_edt(
     let from_xml = decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, resolver)
         .expect("decode Designer XML");
     let row = encode_row(&from_xml, profile, resolver).expect("encode Brace row");
+    if matches!(kind, ObjectKind::WebService | ObjectKind::Bot) {
+        let empty = MapResolver::default();
+        let stored = decode_row(&row, profile, &empty).unwrap();
+        assert_eq!(encode_row(&stored, profile, &empty).unwrap(), row);
+    }
     let from_brace = decode_row(&row, profile, resolver).expect("decode Brace row");
     assert_eq!(from_brace.uuid, from_xml.uuid);
     assert_eq!(from_brace.fields, from_xml.fields);
@@ -505,6 +511,8 @@ fn web_service_rev3_upgrade_and_nested_operations_parameters_round_trip() {
 
     let mut resolver = MapResolver::default();
     resolver.insert("XDTOPackage.SyntheticPkg", pkg_id);
+    let second = "33333333-3333-4333-8333-333333333300";
+    resolver.insert("XDTOPackage.Second", second);
 
     // 1. Historical rev 3 (6 members: omits ReuseSessions and SessionMaxAge).
     let dtr = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID;
@@ -598,7 +606,9 @@ fn web_service_rev3_upgrade_and_nested_operations_parameters_round_trip() {
             web_service::F_XDTO_PACKAGES,
             IrValue::XdtoPackages(vec![
                 XdtoPackageRef::Reference("XDTOPackage.SyntheticPkg".to_owned()),
+                XdtoPackageRef::Reference("XDTOPackage.Second".to_owned()),
                 XdtoPackageRef::Namespace("http://v8.1c.ru/8.1/data/core".to_owned()),
+                XdtoPackageRef::Namespace(pkg_id.to_owned()),
             ]),
         )
         .set(
@@ -632,6 +642,45 @@ fn web_service_rev3_upgrade_and_nested_operations_parameters_round_trip() {
         assert!(mdo.contains("<operations uuid=\"33333333-3333-4333-8333-333333333302\">"));
         assert!(mdo.contains("<parameters uuid=\"33333333-3333-4333-8333-333333333303\">"));
 
+        let stored = decode_web_service_row(&row, profile, &MapResolver::default()).unwrap();
+        assert_eq!(
+            stored.get(web_service::F_XDTO_PACKAGES),
+            Some(&IrValue::XdtoPackages(vec![
+                XdtoPackageRef::Uuid(pkg_id.into()),
+                XdtoPackageRef::Uuid(second.into()),
+                XdtoPackageRef::Namespace("http://v8.1c.ru/8.1/data/core".into()),
+                XdtoPackageRef::Namespace(pkg_id.into())
+            ]))
+        );
+        let (_, service) =
+            ibcmd_metadata_model::metadata_model::export::ServiceDescriptor::prepare(
+                web_service::KIND,
+                &row,
+                profile.xml_version(),
+            )
+            .unwrap();
+        let mut names = NameIndex::default();
+        names.add_named_child("CommonModule.Other", second);
+        let errors = service.diagnostics(&names, 7);
+        use ibcmd_metadata_model::metadata_model::command_references::ReferenceCode;
+        assert_eq!(errors.len(), 2);
+        assert_eq!(
+            (errors[0].target.as_str(), errors[0].code),
+            (pkg_id, ReferenceCode::MissingTarget)
+        );
+        assert_eq!(
+            (errors[1].target.as_str(), errors[1].code),
+            (second, ReferenceCode::WrongKind)
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|d| d.row == 7 && d.field == web_service::F_XDTO_PACKAGES && d.owner == ws_id)
+        );
+        let mut complete = NameIndex::default();
+        complete.add_named_child("XDTOPackage.SyntheticPkg", pkg_id);
+        complete.add_named_child("XDTOPackage.Second", second);
+        assert!(service.diagnostics(&complete, 7).is_empty());
         // Verify object_names collects nested Operation + Parameter without requiring resolver!
         let names = object_names("WebService", &row).unwrap();
         assert_eq!(names.full_name, "WebService.OrderGateway");
@@ -735,6 +784,42 @@ fn http_service_templates_and_methods_round_trip() {
             m2_id.to_owned()
         )));
     }
+}
+
+#[test]
+fn http_service_rev1_projects_default_session_properties() {
+    let svc_id = "44444444-4444-4444-8444-444444444411";
+    let mut svc = IrObject::new(ObjectKind::HTTPService, svc_id);
+    svc.set(F_NAME, IrValue::Str("LegacyGateway".to_owned()))
+        .set(F_SYNONYM, IrValue::Localized(Vec::new()))
+        .set(F_COMMENT, IrValue::Str(String::new()))
+        .set(http_service::F_ROOT_URL, IrValue::Str("legacy".to_owned()))
+        .set(
+            http_service::F_REUSE_SESSIONS,
+            IrValue::Enum(Some("AutoUse".to_owned())),
+        )
+        .set(http_service::F_SESSION_MAX_AGE, IrValue::UInt(99));
+
+    let resolver = MapResolver::default();
+    let canonical = encode_http_service_row(&svc, ProfileId::V8_3_27, &resolver).unwrap();
+    let mut root = canonical.as_list().unwrap().to_vec();
+    let payload = root[1].as_list().unwrap();
+    root[1] = Brace::List(vec![Brace::num(1), payload[1].clone(), payload[2].clone()]);
+
+    let decoded =
+        decode_http_service_row(&Brace::List(root), ProfileId::V8_3_27, &resolver).unwrap();
+    assert_eq!(
+        decoded.get(http_service::F_ROOT_URL),
+        Some(&IrValue::Str("legacy".to_owned()))
+    );
+    assert_eq!(
+        decoded.get(http_service::F_REUSE_SESSIONS),
+        Some(&IrValue::Enum(Some("DontUse".to_owned())))
+    );
+    assert_eq!(
+        decoded.get(http_service::F_SESSION_MAX_AGE),
+        Some(&IrValue::UInt(20))
+    );
 }
 
 #[test]
@@ -894,6 +979,18 @@ fn bot_round_trips_predefined_and_pictures() {
         );
         assert!(mdo.contains("<predefined>true</predefined>"));
         assert!(mdo.contains("CommonPicture.BotAvatar"));
+        let (_, bot) = ibcmd_metadata_model::metadata_model::export::ServiceDescriptor::prepare(
+            bot::KIND,
+            &row,
+            profile.xml_version(),
+        )
+        .unwrap();
+        let mut index = NameIndex::default();
+        let errors = bot.diagnostics(&index, 3);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].target, pic_id);
+        index.add_named_child("CommonPicture.BotAvatar", pic_id);
+        assert!(bot.diagnostics(&index, 3).is_empty());
         let names = object_names("Bot", &row).unwrap();
         assert_eq!(names.full_name, "Bot.NotifyBot");
     }

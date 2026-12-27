@@ -83,30 +83,37 @@ pub enum V76InterfaceCompatibility {
     /// Legacy `0/0` pair stored in an 8.5-compatible tree and projected to
     /// XML 2.22 only; the legacy XML spelling has separate layout rules.
     Version8_2,
-    Taxi,
-    Version8_5EnableTaxi,
-    TaxiEnableVersion8_5,
+    Version8_2EnableTaxi,
     TaxiEnableVersion8_2,
+    Taxi,
+    TaxiEnableVersion8_5,
+    Version8_5,
+    Version8_5EnableTaxi,
 }
 
 impl V76InterfaceCompatibility {
     pub fn from_stored_codes(first: u8, second: u8) -> Option<Self> {
         match (first, second) {
             (0, 0) => Some(Self::Version8_2),
+            (1, 1) => Some(Self::Version8_2EnableTaxi),
+            (2, 2) => Some(Self::TaxiEnableVersion8_2),
             (3, 3) => Some(Self::Taxi),
             (3, 4) => Some(Self::TaxiEnableVersion8_5),
+            (3, 5) => Some(Self::Version8_5),
             (3, 6) => Some(Self::Version8_5EnableTaxi),
-            (2, 2) => Some(Self::TaxiEnableVersion8_2),
             _ => None,
         }
     }
 
     pub fn from_xml_name(name: &str) -> Option<Self> {
         match name {
+            "Version8_2" => Some(Self::Version8_2),
             "Taxi" => Some(Self::Taxi),
-            "TaxiEnableVersion8_5" => Some(Self::TaxiEnableVersion8_5),
-            "Version8_5EnableTaxi" => Some(Self::Version8_5EnableTaxi),
+            "Version8_2EnableTaxi" => Some(Self::Version8_2EnableTaxi),
             "TaxiEnableVersion8_2" => Some(Self::TaxiEnableVersion8_2),
+            "TaxiEnableVersion8_5" => Some(Self::TaxiEnableVersion8_5),
+            "Version8_5" => Some(Self::Version8_5),
+            "Version8_5EnableTaxi" => Some(Self::Version8_5EnableTaxi),
             _ => None,
         }
     }
@@ -114,31 +121,50 @@ impl V76InterfaceCompatibility {
     pub fn xml_name(self) -> &'static str {
         match self {
             Self::Version8_2 => "Version8_2",
+            Self::Version8_2EnableTaxi => "Version8_2EnableTaxi",
             Self::Taxi => "Taxi",
             Self::TaxiEnableVersion8_5 => "TaxiEnableVersion8_5",
             Self::Version8_5EnableTaxi => "Version8_5EnableTaxi",
             Self::TaxiEnableVersion8_2 => "TaxiEnableVersion8_2",
+            Self::Version8_5 => "Version8_5",
         }
     }
 
     /// The 8.5 interface lexeme was added in XML 2.21. Common Taxi modes
-    /// retain the existing earlier-edition vocabulary. The legacy `0/0`
-    /// pair projects only to XML 2.22.
+    /// retain the existing earlier-edition vocabulary. Both the paired `0/0`
+    /// form and the independent single-coordinate V68 `Version8_2` spelling
+    /// are admitted in the supported editions.
     pub fn supports_xml_dialect(self, dialect: &str) -> bool {
         match self {
-            Self::Version8_2 => dialect == "2.22",
-            Self::Taxi | Self::TaxiEnableVersion8_2 => true,
-            Self::Version8_5EnableTaxi | Self::TaxiEnableVersion8_5 => {
+            Self::Version8_2
+            | Self::Version8_2EnableTaxi
+            | Self::Taxi
+            | Self::TaxiEnableVersion8_2 => true,
+            Self::Version8_5 | Self::Version8_5EnableTaxi | Self::TaxiEnableVersion8_5 => {
                 matches!(dialect, "2.21" | "2.22")
             }
         }
     }
 
+    /// The V68 layout stores the mode as one coordinate, so its legacy
+    /// spellings, including `Version8_2EnableTaxi`, are independent of the
+    /// paired V76/V79 projection. The 8.5-only modes require the paired
+    /// layout.
+    pub fn supports_single_coordinate_xml_dialect(self, dialect: &str) -> bool {
+        matches!(dialect, "2.20" | "2.21" | "2.22")
+            && !matches!(
+                self,
+                Self::Version8_5 | Self::Version8_5EnableTaxi | Self::TaxiEnableVersion8_5
+            )
+    }
+
     pub fn stored_codes(self) -> (u8, u8) {
         match self {
             Self::Version8_2 => (0, 0),
+            Self::Version8_2EnableTaxi => (1, 1),
             Self::Taxi => (3, 3),
             Self::TaxiEnableVersion8_5 => (3, 4),
+            Self::Version8_5 => (3, 5),
             Self::Version8_5EnableTaxi => (3, 6),
             Self::TaxiEnableVersion8_2 => (2, 2),
         }
@@ -192,10 +218,12 @@ mod tests {
     #[test]
     fn v76_interface_pairs_have_exact_independent_inverses() {
         for (a, b, name) in [
-            (3, 3, "Taxi"),
-            (3, 6, "Version8_5EnableTaxi"),
-            (3, 4, "TaxiEnableVersion8_5"),
+            (1, 1, "Version8_2EnableTaxi"),
             (2, 2, "TaxiEnableVersion8_2"),
+            (3, 3, "Taxi"),
+            (3, 4, "TaxiEnableVersion8_5"),
+            (3, 5, "Version8_5"),
+            (3, 6, "Version8_5EnableTaxi"),
         ] {
             let mode = V76InterfaceCompatibility::from_stored_codes(a, b).unwrap();
             assert_eq!(mode.xml_name(), name);
@@ -210,18 +238,42 @@ mod tests {
         assert_eq!(legacy.xml_name(), "Version8_2");
         assert_eq!(legacy.stored_codes(), (0, 0));
         assert!(legacy.supports_xml_dialect("2.22"));
-        assert!(!legacy.supports_xml_dialect("2.21"));
-        // The legacy spelling is admitted only by the root export's
-        // compatibility-aware layout rules, not as a generic V76 XML lexeme.
-        assert_eq!(V76InterfaceCompatibility::from_xml_name("Version8_2"), None);
+        assert!(legacy.supports_xml_dialect("2.21"));
+        assert!(legacy.supports_single_coordinate_xml_dialect("2.20"));
+        assert!(legacy.supports_single_coordinate_xml_dialect("2.21"));
+        assert!(legacy.supports_single_coordinate_xml_dialect("2.22"));
+        for enable_taxi in [
+            V76InterfaceCompatibility::Version8_2EnableTaxi,
+            V76InterfaceCompatibility::from_stored_codes(1, 1).unwrap(),
+        ] {
+            assert_eq!(
+                enable_taxi,
+                V76InterfaceCompatibility::from_xml_name("Version8_2EnableTaxi").unwrap()
+            );
+            assert!(enable_taxi.supports_xml_dialect("2.20"));
+            assert!(enable_taxi.supports_xml_dialect("2.21"));
+            assert!(enable_taxi.supports_xml_dialect("2.22"));
+            assert!(enable_taxi.supports_single_coordinate_xml_dialect("2.20"));
+            assert!(enable_taxi.supports_single_coordinate_xml_dialect("2.21"));
+            assert!(enable_taxi.supports_single_coordinate_xml_dialect("2.22"));
+        }
+        // The legacy spelling is admitted by the compatibility-aware layout
+        // rules and by the independent single-coordinate V68 form.
+        assert_eq!(
+            V76InterfaceCompatibility::from_xml_name("Version8_2"),
+            Some(legacy)
+        );
         for a in 0..=9 {
             for b in 0..=9 {
-                if !matches!((a, b), (0, 0) | (2, 2) | (3, 3) | (3, 4) | (3, 6)) {
+                if !matches!(
+                    (a, b),
+                    (0, 0) | (1, 1) | (2, 2) | (3, 3) | (3, 4) | (3, 5) | (3, 6)
+                ) {
                     assert_eq!(V76InterfaceCompatibility::from_stored_codes(a, b), None);
                 }
             }
         }
-        for name in ["Version8_2EnableTaxi", "Version8_5", "Taxi ", "taxi", ""] {
+        for name in ["Taxi ", "taxi", ""] {
             assert_eq!(V76InterfaceCompatibility::from_xml_name(name), None);
         }
     }

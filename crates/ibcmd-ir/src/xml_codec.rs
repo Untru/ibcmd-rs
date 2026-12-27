@@ -254,6 +254,8 @@ pub(crate) fn parse_xml_root(bytes: &[u8]) -> Result<XmlNode> {
 ///
 /// When `strict_unknown` is `true`, any XML child inside `<Properties>` that is
 /// not declared in `ResolvedSchema(kind, profile)` fails closed.
+/// Qualified CommonCommand group and picture names stay unbound until an
+/// indexed writer resolves them. Use the resolver variant for eager binding.
 pub fn decode_metadata_xml(
     bytes: &[u8],
     kind: ObjectKind,
@@ -265,7 +267,7 @@ pub fn decode_metadata_xml(
         kind,
         profile,
         strict_unknown,
-        &MapResolver::default(),
+        &crate::command_storage::StandaloneText,
     )
 }
 
@@ -741,6 +743,8 @@ fn decode_xml_object_node_with_types(
         }
     }
 
+    crate::command_storage::bind_command(&mut object, resolver)?;
+    crate::service_storage::bind(&mut object, resolver)?;
     let mut header = crate::ir::header_from_fields(&object, schema, &object.uuid);
     if kind == ObjectKind::Enum
         && object.is_adopted()
@@ -1393,6 +1397,14 @@ fn encode_xml_object_node(
             continue;
         }
         let Some(value) = object.get(spec.id) else {
+            // Keep a sparse Designer input sparse. Storage requires the actual
+            // values, so re-projecting IR must not make it appear complete.
+            if object.kind == ObjectKind::Catalog
+                && !adopted_db
+                && ibcmd_format_schema::catalog::EXPLICIT_SCALARS.contains(&spec.id)
+            {
+                continue;
+            }
             if spec.xml.empty_style == XmlEmptyStyle::SelfClosing {
                 if let Some(default_xml) = spec.xml.default_xml {
                     out.push_str(&format!(
@@ -1731,6 +1743,20 @@ fn write_xml_field(
         IrValue::UInt(n) => {
             out.push_str(&format!("{indent}<{tag}>{n}</{tag}>\r\n"));
         }
+        IrValue::Handler { module, method } => {
+            let value = IrValue::Str(crate::service_storage::handler_name(
+                module, method, resolver,
+            )?);
+            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+        }
+        IrValue::StoredCommandGroup(group) => {
+            let value = IrValue::Ref(group.reference(resolver)?);
+            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+        }
+        IrValue::StoredPicture(picture) => {
+            let value = IrValue::Picture(picture.project(Some(resolver))?);
+            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+        }
         IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s) => {
             if s.is_empty() {
                 if empty_style == XmlEmptyStyle::SelfClosing {
@@ -1853,13 +1879,14 @@ fn write_xml_field(
                     out.push_str(&format!("{indent}\t</xr:Item>\r\n"));
                 };
                 for item in items {
-                    if let XdtoPackageRef::Reference(r) = item {
-                        write_pkg(out, "xr:MDObjectRef", r);
-                    }
-                }
-                for item in items {
-                    if let XdtoPackageRef::Namespace(ns) = item {
-                        write_pkg(out, "xs:string", ns);
+                    match item {
+                        XdtoPackageRef::Uuid(id) => write_pkg(
+                            out,
+                            "xr:MDObjectRef",
+                            &crate::service_storage::package_name(id, resolver)?,
+                        ),
+                        XdtoPackageRef::Reference(r) => write_pkg(out, "xr:MDObjectRef", r),
+                        XdtoPackageRef::Namespace(ns) => write_pkg(out, "xs:string", ns),
                     }
                 }
                 out.push_str(&format!("{indent}</{tag}>\r\n"));
@@ -2005,14 +2032,14 @@ fn write_xml_field(
             }
         }
         IrValue::Color(color) => {
-            let spelled = crate::style_codec::encode_color_designer(color);
+            let spelled = crate::style_codec::encode_color_designer(color, resolver)?;
             out.push_str(&format!(
                 "{indent}<{tag}>{}</{tag}>\r\n",
                 escape_xml(&spelled)
             ));
         }
         IrValue::StyleValue(value) => {
-            let node = crate::style_codec::encode_style_value_designer(value, tag);
+            let node = crate::style_codec::encode_style_value_designer(value, tag, resolver)?;
             write_xml_node(out, &node, indent)?;
         }
         IrValue::TypePattern(pattern) => {
