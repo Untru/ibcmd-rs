@@ -13,3 +13,4 @@ libc = "0.2"
 
 [dev-dependencies]
 flate2 = "1.1"
+ibcmd-restructure = { path = "../ibcmd-restructure" }
