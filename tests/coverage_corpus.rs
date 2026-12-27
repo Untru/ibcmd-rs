@@ -314,6 +314,72 @@ fn indexed_attribute_wrappers_resolve_forward_references_like_direct_export() {
 }
 
 #[test]
+fn report_settings_storage_round_trips_and_rejects_a_missing_target() {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor,
+        export::{ExportContext, NameIndex, export_descriptor},
+        objects::parts::compatibility,
+    };
+    use std::sync::Arc;
+
+    const REPORT: &str = "d1c282eb-605b-5a41-8b4e-794d2338ff9c";
+    const STORAGE: &str = "13bb5da6-bf0b-51c8-9c19-0037bd07a53b";
+    for (build, version) in [
+        ("8.3.27.2214", "2.20"),
+        ("8.5.1.1150", "2.21"),
+        ("8.5.1.1529", "2.21"),
+    ] {
+        let root = Path::new("tests/fixtures/1c-fixtures/coverage")
+            .join(build)
+            .join("combined/native");
+        let files = [
+            "Reports/CovTemplate.xml",
+            "SettingsStorages/CovTemplate.xml",
+        ]
+        .map(|name| {
+            let path = root.join(name);
+            let bytes = fs::read(&path).unwrap();
+            (path, Arc::new(bytes))
+        });
+        assert!(root.join("Configuration.xml").is_file());
+        let context = DescriptorContext::with_files(&root, version, &files).unwrap();
+        assert_eq!(context.index.uuid_of("Report.CovTemplate"), Some(REPORT));
+        assert_eq!(
+            context.index.uuid_of("SettingsStorage.CovTemplate"),
+            Some(STORAGE)
+        );
+        let export = ExportContext {
+            names: NameIndex::from_config_index(&context.index),
+            version: version.to_owned(),
+            compat: compatibility(&context),
+        };
+        let (path, bytes) = &files[0];
+        let native = std::str::from_utf8(bytes).unwrap();
+        let compile = |xml: &str| compile_descriptor("Report", path, xml.as_bytes(), &context);
+        let linked = native.replace(
+            "<SettingsStorage/>",
+            "<SettingsStorage>SettingsStorage.CovTemplate</SettingsStorage>",
+        );
+        for (input, bound) in [(native, false), (linked.as_str(), true)] {
+            let stored = compile(input).unwrap();
+            let wire = std::str::from_utf8(&stored).unwrap();
+            assert_eq!(wire.contains(STORAGE), bound, "{build}");
+            let xml = export_descriptor("Report", &stored, &export).unwrap();
+            assert_eq!(xml, input, "{build}");
+        }
+        let dangling = linked.replace(
+            "SettingsStorage.CovTemplate",
+            "SettingsStorage.NoSuchStorage",
+        );
+        let error = compile(&dangling).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unresolved reference SettingsStorage.NoSuchStorage"),
+            "{build}: {error:#}"
+        );
+    }
+}
+
+#[test]
 fn fixed_array_choice_parameter_uses_the_schema_type_in_both_directions() {
     use ibcmd_format_schema::builtin_types::{ARRAY_VALUE_TYPE, FIXED_ARRAY_TYPE};
     use ibcmd_metadata_model::metadata_model::{
