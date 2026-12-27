@@ -8,6 +8,7 @@ description = "Portable native database schema and extension migration planning"
 
 [dependencies]
 ibcmd-1c-text = { path = "../ibcmd-1c-text" }
+ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 anyhow = "1.0"
 flate2 = "1.1"
 ibcmd-schema = { path = "../ibcmd-schema" }

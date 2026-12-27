@@ -496,7 +496,7 @@ fn load_onto_target(
         let output = scratch.join("staged.cf");
         crate::mssql_dump::config_save::write_rows_cf(published, &base, false)
             .context("не удалось собрать .cf из CONFIG файловой базы")?;
-        match crate::load::load_onto_base(source_root, &base, &output, source_version) {
+        match crate::load::load_file_edit(source_root, &base, &output, source_version) {
             Ok(_) => read_cf_entries(&output),
             // The tree is the target's configuration: the stage is its rows.
             Err(crate::load::LoadError::NoChanges) => read_cf_entries(&base),

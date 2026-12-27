@@ -833,3 +833,79 @@ fn mssql_dump_common_form_succeeds_and_conflicting_owned_form_still_reports_unce
         );
     }
 }
+
+#[test]
+fn incremental_subsystem_keeps_the_unselected_owner_name() -> anyhow::Result<()> {
+    use ibcmd_module_blob::{deflate_raw, inflate_raw};
+    use ibcmd_restructure::brace::{Brace, parse_row, serialize_row};
+    use ibcmd_xml::config_dump_info::ConfigDumpInfo;
+
+    const OWNER: &str = "7b1d4f0e-2c3a-4e5f-9a1b-000000000101";
+    const CHILD: &str = "7b1d4f0e-2c3a-4e5f-9a1b-000000000102";
+    const CHILD_XML: &str = "Subsystems/Верх/Subsystems/Низ.xml";
+    let temp = TempDirectory::new("incremental-subsystem");
+    let rows = temp.path().join("rows");
+    fs::create_dir(&rows)?;
+    let bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/external/nested_subsystems/input.cf"),
+    )?;
+    let archive = decode_packed_archive(
+        Cursor::new(bytes),
+        ResourceLimits::default(),
+        StorageProfileId::parse("storage:cf-cli")?,
+    )?;
+    for entry in archive.entries() {
+        fs::write(
+            rows.join(format!("{}__part0.bin", entry.name())),
+            entry.payload(),
+        )?;
+    }
+    let full = temp.path().join("full");
+    let mut args = scope_dump_args(&rows, &full, vec![], vec![]);
+    run_scope_dump(&args, DumpHooks::default())?;
+    let info = fs::read(full.join("ConfigDumpInfo.xml"))?;
+
+    // A bad IncludeHelpInContents leaves the identity and child list intact.
+    let path = rows.join(format!("{OWNER}__part0.bin"));
+    let mut owner = parse_row(&inflate_raw(&fs::read(&path)?)?)?;
+    owner.as_list_mut().unwrap()[1].as_list_mut().unwrap()[2] = Brace::num(99);
+    fs::write(path, deflate_raw(&serialize_row(&owner))?)?;
+
+    let base = temp.path().join("base.xml");
+    args.base = Some(base.clone());
+    for changed in [CHILD, OWNER] {
+        let mut reference = ConfigDumpInfo::parse(&info)?;
+        let entry = reference
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == changed)
+            .unwrap();
+        let first = if entry.config_version.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        entry.config_version.replace_range(..1, first);
+        fs::write(&base, reference.to_native_bytes()?)?;
+        args.output_dir = temp.path().join(changed);
+        let result = run_scope_dump(&args, DumpHooks::default());
+        if changed == CHILD {
+            let summary = result?.incremental.unwrap();
+            assert_eq!(summary.mode, "incremental");
+            assert_eq!(summary.changed_entries, 1);
+            assert_eq!(
+                fs::read(args.output_dir.join(CHILD_XML))?,
+                fs::read(full.join(CHILD_XML))?
+            );
+        } else {
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(
+                message.contains(OWNER) && message.contains("expected 0/1, got 99"),
+                "{message}"
+            );
+        }
+        assert!(!args.output_dir.join("Subsystems/Верх.xml").exists());
+    }
+    Ok(())
+}

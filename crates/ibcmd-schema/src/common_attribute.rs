@@ -25,6 +25,14 @@ pub const HEADER_IDENTITY_VERSION: usize = 0;
 pub const HEADER_IDENTITY_RESERVED: usize = 1;
 pub const CONTENT_SLOT: usize = 2;
 pub const CONTENT_VERSION: i64 = 3;
+/// Pre-2.8 rows store content header version 1 with the same item layout
+/// and `Use` tuple as version 3. The measured input has two items, one Use
+/// and one DontUse; every item field is validated by the same decoder.
+pub const LEGACY_CONTENT_VERSION: i64 = 1;
+/// Pre-2.8 rows also store content header version 2. Re-serializing a
+/// version-1 descriptor through the 8.3.13 XML writer yields version 2 with
+/// the same item layout; every item is validated by the same decoder.
+pub const LEGACY_CONTENT_VERSION_2: i64 = 2;
 pub const CONTENT_COUNT_SLOT: usize = 1;
 pub const CONTENT_ITEMS_START: usize = 2;
 pub const CONTENT_ITEM_WIDTH: usize = 2;

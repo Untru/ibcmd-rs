@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::{FieldId, ObjectKind, ProfileId};
 use ibcmd_ir::db_object_codec::{self, db_wire_spec};
 use ibcmd_ir::ir::{DbWriteCompat, IrObject, RefResolver};
@@ -206,16 +206,21 @@ fn descriptor_profiles(
     // Report and Enum use the configuration compatibility mode for their
     // writer, even when the XML dialect exposes a newer optional field.
     Ok(if matches!(kind, ObjectKind::Enum | ObjectKind::Report) {
-        (
-            profile.max(ProfileId::V8_5_1),
-            if writer_layout && kind == ObjectKind::Report {
-                profile
-            } else if compatibility(context).since_8_5_1() {
-                profile.max(ProfileId::V8_5_1)
+        let compat = compatibility(context);
+        let write_profile = if writer_layout && kind == ObjectKind::Report {
+            profile
+        } else if kind == ObjectKind::Report && compat.since_8_5_4() {
+            profile.max(ProfileId::V8_5_4)
+        } else if compat.since_8_5_1() {
+            if kind == ObjectKind::Report {
+                ProfileId::V8_5_1
             } else {
-                ProfileId::V8_3_27
-            },
-        )
+                profile.max(ProfileId::V8_5_1)
+            }
+        } else {
+            ProfileId::V8_3_27
+        };
+        (profile.max(ProfileId::V8_5_1), write_profile)
     } else {
         (profile, profile)
     })
@@ -301,6 +306,37 @@ fn encode_db_row(
     db_object_codec::encode_db_object_row(object, spec, profile, compat, resolver)
 }
 
+fn decode_constant_row_for_export(
+    row: &Brace,
+    profile: ProfileId,
+    resolver: &dyn ibcmd_ir::RefResolver,
+) -> Result<IrObject> {
+    use ibcmd_format_schema::constant;
+    use ibcmd_ir::ir::GeneratedTypeIr;
+    let (mut object, revision) =
+        ibcmd_ir::brace_codec::decode_constant_row_with_revision(row, profile, resolver)?;
+    if object.generated_type("ValueKey").is_none() {
+        if *revision != constant::REV_14_SPEC {
+            bail!("Constant record omits ConstantValueKey outside rev 14");
+        }
+        let derive = |domain: &[u8]| {
+            ibcmd_compiler_families::compiler::identity::derive_generation_uuid_v8(
+                domain,
+                &[object.uuid.as_bytes(), object.name().as_bytes()],
+            )
+            .to_string()
+        };
+        let type_id = derive(b"constant-value-key-type");
+        let value_id = derive(b"constant-value-key-value");
+        object.generated_types.push(GeneratedTypeIr {
+            category: "ValueKey".to_owned(),
+            type_id,
+            value_id,
+        });
+    }
+    Ok(object)
+}
+
 pub(crate) fn decode_row_ir(
     codec: IrCodec,
     row: &Brace,
@@ -329,7 +365,7 @@ pub(crate) fn decode_row_ir(
         IrCodec::IntegrationService => bc::decode_integration_service_row(row, profile, resolver),
         IrCodec::Bot => bc::decode_bot_row(row, profile, resolver),
         IrCodec::WebSocketClient => bc::decode_websocket_client_row(row, profile, resolver),
-        IrCodec::Constant => ibcmd_ir::brace_codec::decode_constant_row(row, profile, resolver),
+        IrCodec::Constant => decode_constant_row_for_export(row, profile, resolver),
         IrCodec::DefinedType => {
             ibcmd_ir::brace_codec::decode_defined_type_row(row, profile, resolver)
         }
@@ -489,24 +525,6 @@ pub(crate) fn parse_export_element(xml: &str) -> Result<Element> {
         .ok_or_else(|| anyhow!("encoded metadata XML missing root object element"))
 }
 
-/// Placeholder resolver used exclusively during the first-pass `object_names`
-/// scan, before the cross-object `NameIndex` exists. It satisfies custom
-/// `StyleItem` UUID references structurally while full export uses
-/// `ExportResolver(&context.names)` and fails closed on dangling UUIDs.
-#[derive(Default)]
-struct NamesPassStyleResolver(std::cell::OnceCell<String>);
-
-impl RefResolver for NamesPassStyleResolver {
-    fn uuid_of(&self, _full_name: &str) -> Option<&str> {
-        None
-    }
-
-    fn name_of(&self, uuid: &str) -> Option<&str> {
-        // A style or palette descriptor has a single typed value.
-        (self.0.get_or_init(|| uuid.to_owned()) == uuid).then_some("StyleItem.__pending__")
-    }
-}
-
 pub(crate) struct RawUnresolvedResolver;
 
 impl RefResolver for RawUnresolvedResolver {
@@ -533,12 +551,14 @@ pub(super) fn indexed_resolver() -> impl RefResolver {
 #[derive(Default)]
 struct DeferredResolver {
     indexed: bool,
-    handler: bool,
-    module: std::cell::OnceCell<String>,
     picture_lookup: std::cell::Cell<bool>,
     attribute_fields: std::cell::RefCell<Vec<(FieldId, Brace)>>,
 }
 impl RefResolver for DeferredResolver {
+    fn retain_reference_lists(&self) -> bool {
+        !self.indexed
+    }
+
     fn defer_indexed_fields(&self) -> bool {
         self.indexed
     }
@@ -547,10 +567,7 @@ impl RefResolver for DeferredResolver {
         None
     }
 
-    fn name_of(&self, uuid: &str) -> Option<&str> {
-        if self.handler {
-            self.module.get_or_init(|| uuid.to_owned());
-        }
+    fn name_of(&self, _uuid: &str) -> Option<&str> {
         None
     }
 
@@ -581,17 +598,12 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
             row,
             db_wire_spec(kind).expect("registered DB descriptor"),
         )?,
-        IrCodec::StyleItem | IrCodec::PaletteColor => decode_row_ir(
-            codec,
-            row,
-            ProfileId::V8_5_1,
-            &NamesPassStyleResolver::default(),
-        )?,
-        IrCodec::Constant => ibcmd_ir::brace_codec::decode_constant_row_allowing_rev14(
-            row,
-            ProfileId::V8_3_27,
-            &RawUnresolvedResolver,
-        )?,
+        IrCodec::StyleItem | IrCodec::PaletteColor => {
+            decode_row_ir(codec, row, ProfileId::V8_5_1, &RawUnresolvedResolver)?
+        }
+        IrCodec::Constant => {
+            decode_constant_row_for_export(row, ProfileId::V8_3_27, &RawUnresolvedResolver)?
+        }
         IrCodec::FilterCriterion => ibcmd_ir::brace_codec::decode_filter_criterion_names(
             row,
             ProfileId::V8_3_27,
@@ -607,6 +619,222 @@ pub(crate) fn names(codec: IrCodec, row: &Brace) -> Result<export::ObjectNames> 
     object.names()
 }
 
+/// Style rows keep the physical value until the name index is complete.
+pub struct StyleDescriptor {
+    object: IrObject,
+    profile: ProfileId,
+}
+
+impl StyleDescriptor {
+    pub fn prepare(kind: &str, row: &Brace, version: &str) -> Result<(export::ObjectNames, Self)> {
+        let profile = super::profile_for_version(version)?;
+        let Some(codec @ (IrCodec::StyleItem | IrCodec::PaletteColor)) = for_kind(kind) else {
+            bail!("expected StyleItem or PaletteColor, got {kind}");
+        };
+        let object = decode_row_ir(codec, row, profile, &RawUnresolvedResolver)?;
+        Ok((object.names()?, Self { object, profile }))
+    }
+
+    pub fn diagnostics(
+        &self,
+        index: &export::NameIndex,
+        row: usize,
+    ) -> Vec<super::command_references::Diagnostic> {
+        use ibcmd_ir::ir::{ColorIr, FontReference, IrValue, StyleValueIr};
+        self.object
+            .fields
+            .iter()
+            .filter_map(|(&field, value)| {
+                let target = match value {
+                    IrValue::Color(ColorIr::StyleUuid(uuid))
+                    | IrValue::StyleValue(StyleValueIr::Color(ColorIr::StyleUuid(uuid))) => uuid,
+                    IrValue::StyleValue(StyleValueIr::Font(font)) => {
+                        let Some(FontReference::StyleUuid(uuid)) = &font.reference else {
+                            return None;
+                        };
+                        uuid
+                    }
+                    _ => return None,
+                };
+                super::command_references::check_target(
+                    index,
+                    row,
+                    &self.object.uuid,
+                    field,
+                    target,
+                    "StyleItem",
+                )
+            })
+            .collect()
+    }
+
+    pub fn into_xml(self, context: &export::ExportContext) -> Result<String> {
+        ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(
+            &self.object,
+            self.profile,
+            &super::ExportResolver(&context.names),
+        )
+    }
+}
+
+/// A command needs the complete name index only for projection. Its IR
+/// already holds all the referenced identities when it contributes its name.
+pub struct CommonCommandDescriptor {
+    object: IrObject,
+    profile: ProfileId,
+}
+
+impl CommonCommandDescriptor {
+    pub fn prepare(row: &Brace, version: &str) -> Result<(export::ObjectNames, Self)> {
+        let profile = super::profile_for_version(version)?;
+        let object =
+            ibcmd_ir::brace_codec::decode_common_command_row(row, profile, &RawUnresolvedResolver)?;
+        Ok((object.names()?, Self { object, profile }))
+    }
+
+    pub fn diagnostics(
+        &self,
+        index: &export::NameIndex,
+        row: usize,
+    ) -> Vec<super::command_references::Diagnostic> {
+        use super::command_references::{CommandReferences, diagnostics};
+        use ibcmd_format_schema::common_command::{F_GROUP, F_PICTURE};
+        use ibcmd_ir::IrValue;
+        let (Some(IrValue::StoredCommandGroup(group)), Some(IrValue::StoredPicture(picture))) =
+            (self.object.get(F_GROUP), self.object.get(F_PICTURE))
+        else {
+            unreachable!("command storage decoder always provides group and picture")
+        };
+        diagnostics(
+            index,
+            CommandReferences {
+                row,
+                owner: &self.object.uuid,
+                group,
+                picture,
+            },
+        )
+    }
+
+    /// This is the post-index boundary for command reference checks.
+    pub fn into_xml(self, context: &export::ExportContext) -> Result<String> {
+        ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(
+            &self.object,
+            self.profile,
+            &CommandNames(&context.names),
+        )
+    }
+}
+
+/// Service references are already physical identities at the names pass.
+pub struct ServiceDescriptor {
+    object: IrObject,
+    profile: ProfileId,
+}
+
+impl ServiceDescriptor {
+    pub fn supports(kind: &str) -> bool {
+        matches!(
+            for_kind(kind),
+            Some(
+                IrCodec::ScheduledJob
+                    | IrCodec::EventSubscription
+                    | IrCodec::WebService
+                    | IrCodec::Bot
+            )
+        )
+    }
+
+    pub fn prepare(kind: &str, row: &Brace, version: &str) -> Result<(export::ObjectNames, Self)> {
+        let codec = for_kind(kind)
+            .filter(|_| Self::supports(kind))
+            .ok_or_else(|| anyhow!("unsupported service {kind}"))?;
+        let profile = super::profile_for_version(version)?;
+        let object = decode_row_ir(codec, row, profile, &RawUnresolvedResolver)?;
+        Ok((object.names()?, Self { object, profile }))
+    }
+
+    pub fn diagnostics(
+        &self,
+        index: &export::NameIndex,
+        row: usize,
+    ) -> Vec<super::command_references::Diagnostic> {
+        use super::command_references::check_target;
+        use ibcmd_format_schema::{common_module, common_picture, xdto_package};
+        use ibcmd_ir::{
+            command_storage::PictureSourceIr,
+            ir::{IrValue, XdtoPackageRef},
+        };
+        let mut failures = Vec::new();
+        for (&field, value) in &self.object.fields {
+            let mut check = |target: &str, expected| {
+                failures.extend(check_target(
+                    index,
+                    row,
+                    &self.object.uuid,
+                    field,
+                    target,
+                    expected,
+                ))
+            };
+            match value {
+                IrValue::Handler { module, method }
+                    if module != super::brace::NIL_UUID || !method.is_empty() =>
+                {
+                    check(module, common_module::KIND)
+                }
+                IrValue::XdtoPackages(items) => {
+                    for item in items {
+                        if let XdtoPackageRef::Uuid(uuid) = item {
+                            check(uuid, xdto_package::KIND);
+                        }
+                    }
+                }
+                IrValue::StoredPicture(picture) => {
+                    if let PictureSourceIr::Uuid(uuid) = picture.source() {
+                        check(uuid, common_picture::KIND);
+                    }
+                }
+                _ => {}
+            }
+        }
+        failures
+    }
+
+    pub fn into_xml(self, context: &export::ExportContext) -> Result<String> {
+        ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(
+            &self.object,
+            self.profile,
+            &CommandNames(&context.names),
+        )
+    }
+}
+
+// Unlike standalone descriptor inspection, a full model must resolve
+// command targets. Extensions can explicitly permit inherited identities.
+struct CommandNames<'a>(&'a export::NameIndex);
+impl RefResolver for CommandNames<'_> {
+    fn uuid_of(&self, _name: &str) -> Option<&str> {
+        None
+    }
+
+    fn name_of(&self, uuid: &str) -> Option<&str> {
+        self.0.name(uuid)
+    }
+
+    fn allow_raw_unresolved_refs(&self) -> bool {
+        self.0.raw_unresolved_refs()
+    }
+
+    fn type_name_of(&self, id: &str) -> Option<&str> {
+        self.0.type_name(id)
+    }
+
+    fn type_qname_of(&self, id: &str) -> Option<&str> {
+        self.0.type_override(id)
+    }
+}
+
 /// Database objects contribute their inline names and generated types before
 /// the fields which depend on those names can be resolved.
 pub struct IndexedDescriptor {
@@ -615,6 +843,19 @@ pub struct IndexedDescriptor {
 }
 
 impl IndexedDescriptor {
+    #[cfg(feature = "test-fixtures")]
+    pub fn pending_count(&self) -> usize {
+        fn count(object: &IrObject) -> usize {
+            object
+                .fields
+                .values()
+                .filter(|v| matches!(v, ibcmd_ir::ir::IrValue::Pending(_)))
+                .count()
+                + object.children.iter().map(count).sum::<usize>()
+        }
+        count(&self.object)
+    }
+
     pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
         let (object, profile) = if kind == ibcmd_schema::external_data_source::KIND {
             let object = super::external_data_source::decode_indexed(row).ok()?;
@@ -662,65 +903,78 @@ impl IndexedDescriptor {
 /// original nodes. Neither the whole row nor rendered XML is retained.
 pub struct DeferredDescriptor {
     object: IrObject,
-    handler_module: Option<String>,
     attribute_fields: Vec<(FieldId, Brace)>,
     picture_lookup: bool,
-    style_uuid: Option<String>,
     profile: ProfileId,
 }
 
 impl DeferredDescriptor {
-    /// These codecs can preserve every unresolved reference, including a
-    /// command's type pattern, without guessing a qualified name.
+    pub fn requires_reference_validation(kind: &str) -> bool {
+        matches!(
+            for_kind(kind),
+            Some(
+                IrCodec::Subsystem
+                    | IrCodec::CommonAttribute
+                    | IrCodec::FunctionalOption
+                    | IrCodec::FunctionalOptionsParameter
+                    | IrCodec::Constant
+            )
+        )
+    }
+
+    pub fn validate_before_publication(&self) -> bool {
+        Self::requires_reference_validation(self.object.kind.xml_name())
+    }
+
+    /// Captures retained separately from ordinary identity-valued fields.
+    #[cfg(feature = "test-fixtures")]
+    pub fn capture_count(&self) -> usize {
+        self.attribute_fields.len() + usize::from(self.picture_lookup)
+    }
+
+    /// These codecs can preserve every unresolved reference, without
+    /// guessing a qualified name.
     pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
-        let codec = for_kind(kind)?;
-        let profile = super::profile_for_version(version).ok()?;
-        let capture = DeferredResolver {
-            // Both classes have one handler. Its module is their only
-            // name lookup. Type patterns retain their original type ids.
-            handler: matches!(codec, IrCodec::ScheduledJob | IrCodec::EventSubscription),
-            ..Default::default()
+        Self::try_prepare(kind, row, version).ok().flatten()
+    }
+
+    /// A required projection must distinguish unsupported kinds from bad input.
+    pub fn try_prepare(
+        kind: &str,
+        row: &Brace,
+        version: &str,
+    ) -> Result<Option<(export::ObjectNames, Self)>> {
+        let Some(codec) = for_kind(kind) else {
+            return Ok(None);
         };
-        let style = NamesPassStyleResolver::default();
+        let profile = super::profile_for_version(version)?;
+        let capture = DeferredResolver::default();
         let object = match codec {
-            IrCodec::StyleItem | IrCodec::PaletteColor => {
-                decode_row_ir(codec, row, profile, &style)
-            }
-            IrCodec::Subsystem => {
-                ibcmd_ir::brace_codec::decode_subsystem_with_child_ids(row, profile, &capture)
-            }
-            IrCodec::CommonCommand
+            IrCodec::Subsystem
             | IrCodec::CommandGroup
-            | IrCodec::Bot
-            | IrCodec::WebService
             | IrCodec::DefinedType
             | IrCodec::SessionParameter
-            | IrCodec::ScheduledJob
-            | IrCodec::EventSubscription
             | IrCodec::Constant
             | IrCodec::CommonAttribute
             | IrCodec::FunctionalOption
             | IrCodec::FunctionalOptionsParameter => decode_row_ir(codec, row, profile, &capture),
-            _ => return None,
-        }
-        .ok()?;
-        let names = object.names().ok()?;
-        Some((
+            _ => return Ok(None),
+        }?;
+        let names = object.names()?;
+        Ok(Some((
             names,
             Self {
                 object,
-                style_uuid: style.0.into_inner(),
-                handler_module: capture.module.into_inner(),
                 attribute_fields: capture.attribute_fields.into_inner(),
                 picture_lookup: capture.picture_lookup.get(),
                 profile,
             },
-        ))
+        )))
     }
 
     pub fn render(&self, names: &export::NameIndex) -> Result<String> {
         use ibcmd_format_schema::common_command::EXPLICIT_UUID_REFERENCE_PREFIX;
-        use ibcmd_ir::ir::{IrValue, PictureIr, XdtoPackageRef};
+        use ibcmd_ir::ir::{IrValue, PictureIr};
 
         let resolver = super::ExportResolver(names);
         let mut object = Cow::Borrowed(&self.object);
@@ -732,31 +986,7 @@ impl DeferredDescriptor {
                 &resolver,
             )?;
         }
-        if let Some(uuid) = &self.style_uuid {
-            use ibcmd_ir::ir::{ColorIr, StyleValueIr};
-            let full = names
-                .name(uuid)
-                .ok_or_else(|| anyhow!("unresolved StyleItem uuid {uuid}"))?;
-            let name = full
-                .strip_prefix("StyleItem.")
-                .ok_or_else(|| anyhow!("{full} is not a StyleItem"))?;
-            for value in object.to_mut().fields.values_mut() {
-                match value {
-                    IrValue::Color(ColorIr::Style(s))
-                    | IrValue::StyleValue(StyleValueIr::Color(ColorIr::Style(s))) => {
-                        name.clone_into(s)
-                    }
-                    IrValue::StyleValue(StyleValueIr::Font(font)) => {
-                        font.reference = Some(format!("style:{name}"))
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !object.child_uuids.is_empty() && object.kind == ObjectKind::Subsystem {
-            let children = ibcmd_ir::brace_codec::subsystem_child_names(&object, &resolver)?;
-            object.to_mut().child_names = children;
-        }
+
         // Scalar database references use the same refusal policy as the
         // ordinary brace codec. Empty strings already represent nil UUIDs.
         let resolve = |identity: &str| {
@@ -768,10 +998,6 @@ impl DeferredDescriptor {
         };
         for (id, value) in &self.object.fields {
             let resolved = match value {
-                IrValue::Ref(reference) if object.kind == ObjectKind::CommonCommand => reference
-                    .strip_prefix(EXPLICIT_UUID_REFERENCE_PREFIX)
-                    .and_then(|uuid| names.name(uuid))
-                    .map(|name| IrValue::Ref(name.to_owned())),
                 IrValue::Ref(identity)
                     if matches!(
                         object.kind,
@@ -781,30 +1007,6 @@ impl DeferredDescriptor {
                     ) =>
                 {
                     Some(IrValue::Ref(resolve(identity)?))
-                }
-                IrValue::CommonAttributeContent(entries) => {
-                    let mut entries = entries.clone();
-                    for entry in &mut entries {
-                        entry.metadata = resolve(&entry.metadata)?;
-                        entry.conditional_separation = resolve(&entry.conditional_separation)?;
-                    }
-                    Some(IrValue::CommonAttributeContent(entries))
-                }
-                IrValue::Str(handler)
-                    if matches!(
-                        *id,
-                        ibcmd_format_schema::scheduled_job::F_METHOD_NAME
-                            | ibcmd_format_schema::event_subscription::F_HANDLER
-                    ) =>
-                {
-                    if let Some(module) = &self.handler_module {
-                        let method = handler
-                            .strip_prefix(module)
-                            .ok_or_else(|| anyhow!("handler module and method disagree"))?;
-                        Some(IrValue::Str(format!("{}{method}", resolve(module)?)))
-                    } else {
-                        None
-                    }
                 }
                 IrValue::Picture(PictureIr::Ref {
                     reference,
@@ -820,22 +1022,6 @@ impl DeferredDescriptor {
                             pixel: *pixel,
                         })
                     }),
-                IrValue::RefList(ids) if !ids.is_empty() => Some(IrValue::RefList(
-                    ids.iter()
-                        .map(|id| names.name(id).unwrap_or(id).to_owned())
-                        .collect(),
-                )),
-                IrValue::XdtoPackages(items) if !items.is_empty() => Some(IrValue::XdtoPackages(
-                    items
-                        .iter()
-                        .map(|entry| match entry {
-                            XdtoPackageRef::Reference(id) => {
-                                XdtoPackageRef::Reference(names.name(id).unwrap_or(id).to_owned())
-                            }
-                            XdtoPackageRef::Namespace(_) => entry.clone(),
-                        })
-                        .collect(),
-                )),
                 _ => None,
             };
             if let Some(value) = resolved {
@@ -867,11 +1053,50 @@ mod tests {
             let stored = crate::metadata_model::brace::serialize(&header.encode_to(revision)?);
             parse_row(format!("{{1,{{{tag},{stored},0{suffix}}},0}}").as_bytes())
         };
-        for (tag, suffix) in [(4, ""), (5, ",0"), (5, ",1"), (5, ",2")] {
+        for (tag, suffix) in [(4, ""), (5, ",0"), (5, ",1"), (5, ",2"), (5, ",3")] {
             let names = export::object_names("CommonTemplate", &row(tag, suffix)?)?;
             assert_eq!(names.full_name, "CommonTemplate.Sample");
         }
-        assert!(export::object_names("CommonTemplate", &row(5, ",3")?).is_err());
+        assert!(export::object_names("CommonTemplate", &row(5, ",4")?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_input_by_string_accepts_its_explicit_attribute_uuid() -> Result<()> {
+        use crate::metadata_model::compile_descriptor;
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        let path = root.join("Catalogs/CovOwnedProducts.xml");
+        let source = std::fs::read_to_string(&path)?;
+        let context = DescriptorContext::new(&root, "2.21")?;
+        let field = "Catalog.CovOwnedProducts.Attribute.UnitOfMeasure";
+        let uuid = context.index.uuid_of(field).unwrap();
+        assert!(!context.index.objects_by_uuid.contains_key(uuid));
+        let compile = |target: &str| {
+            let xml = source.replace(
+                "Catalog.CovOwnedProducts.StandardAttribute.Description",
+                target,
+            );
+            assert_ne!(xml, source);
+            compile_descriptor("Catalog", &path, xml.as_bytes(), &context)
+        };
+        let expected = compile(field)?;
+        assert_eq!(compile(uuid)?, expected);
+        assert_eq!(compile(&format!("0:{uuid}"))?, expected);
+        let other = context
+            .index
+            .uuid_of("Catalog.CovOwnedProductsAlt.Attribute.UnitOfMeasure")
+            .unwrap();
+        assert!(compile(&format!("0:{other}")).is_err());
+        assert!(compile("0:30000000-0000-4000-8000-000000000999").is_err());
+        assert!(
+            compile(
+                "Catalog.CovOwnedProducts.TabularSection.Missing.StandardAttribute.Description"
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -994,6 +1219,93 @@ mod tests {
             assert_eq!(row.at(&[1, 0]), Some(&Brace::num(expected)));
             assert_eq!(crate::metadata_model::brace::serialize_row(&row), bytes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_use_respects_inherited_targets_and_rebinds_on_each_projection() -> Result<()> {
+        use ibcmd_format_schema::{functional_options_parameter, md_object::F_NAME};
+        let profile = ProfileId::V8_3_27;
+        let target = "22222222-0000-4000-8000-000000000002";
+        let mut object = IrObject::new(
+            ObjectKind::FunctionalOptionsParameter,
+            "11111111-0000-4000-8000-000000000001",
+        );
+        object.set(F_NAME, IrValue::Str("Scope".into()));
+        object.set(
+            functional_options_parameter::F_USE,
+            IrValue::RefList(vec![target.into()]),
+        );
+        let row = encode_row_ir(
+            IrCodec::FunctionalOptionsParameter,
+            &object,
+            profile,
+            &MapResolver::default(),
+        )?;
+        let (_, stored) = DeferredDescriptor::prepare(
+            functional_options_parameter::KIND,
+            &row,
+            profile.xml_version(),
+        )
+        .unwrap();
+        let mut names = export::NameIndex::default();
+        assert!(
+            stored
+                .render(&names)
+                .unwrap_err()
+                .to_string()
+                .contains(target)
+        );
+        names.set_raw_unresolved_refs(true);
+        assert!(stored.render(&names)?.contains(target));
+        names.insert_name(target, "Catalog.Items");
+        let xml = stored.render(&names)?;
+        assert!(xml.contains("Catalog.Items") && !xml.contains(target));
+        Ok(())
+    }
+
+    #[test]
+    fn typed_value_reference_checks_predefined_and_base_owners() -> Result<()> {
+        use crate::metadata_model::ExportResolver;
+        use ibcmd_ir::typed_value::decode_design_time_ref;
+
+        let ty = "11111111-0000-4000-8000-000000000001";
+        let value = "22222222-0000-4000-8000-000000000002";
+        let mut names = export::NameIndex::default();
+        names.insert_type(ty, "CatalogRef.A");
+        names.insert_predefined("Catalog.B", value, "Other");
+        assert!(decode_design_time_ref(ty, value, &ExportResolver(&names)).is_err());
+        names.insert_predefined("Catalog.A", value, "Local");
+        assert_eq!(
+            decode_design_time_ref(ty, value, &ExportResolver(&names))?,
+            "Catalog.A.Local"
+        );
+
+        // An extension may lack an inherited value, but a known local
+        // value from a different enum is not an unresolved reference.
+        let mut extension = export::NameIndex::default();
+        extension.set_raw_unresolved_refs(true);
+        extension.insert_type(ty, "EnumRef.State");
+        assert_eq!(
+            decode_design_time_ref(ty, value, &ExportResolver(&extension))?,
+            format!("{ty}.{value}")
+        );
+        extension.insert_name(value, "Enum.Other.EnumValue.Open");
+        let error = decode_design_time_ref(ty, value, &ExportResolver(&extension)).unwrap_err();
+        assert!(error.to_string().contains("does not belong to Enum.State"));
+
+        let mut base = export::NameIndex::default();
+        base.set_raw_unresolved_refs(true);
+        base.insert_base_design_time_owner(ty, "Enum.State");
+        base.insert_base_enum_owner(ty, "Enum.State");
+        base.insert_base_known_id(value);
+        base.insert_base_enum_value(value, "Enum.State", "Enum.State.EnumValue.Open");
+        assert_eq!(
+            decode_design_time_ref(ty, value, &ExportResolver(&base))?,
+            "Enum.State.EnumValue.Open"
+        );
+        base.insert_base_enum_value(value, "Enum.Other", "Enum.Other.EnumValue.Open");
+        assert!(decode_design_time_ref(ty, value, &ExportResolver(&base)).is_err());
         Ok(())
     }
 

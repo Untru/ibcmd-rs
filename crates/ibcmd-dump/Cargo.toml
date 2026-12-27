@@ -87,6 +87,7 @@ uuid = { version = "1.19", features = ["v4"] }
 walkdir = "2.5"
 
 [dev-dependencies]
+ibcmd-metadata-model = { path = "../ibcmd-metadata-model", features = ["test-fixtures"] }
 # The body-profile fixtures of the codec tests, as the root has them.
 ibcmd-compiler = { path = "../ibcmd-compiler", features = ["test-fixtures"] }
 ibcmd-compiler-families = { path = "../ibcmd-compiler-families", features = ["test-fixtures"] }
