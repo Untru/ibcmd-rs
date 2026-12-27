@@ -600,10 +600,8 @@ fn source_asset_discovery_fails_closed_for_recognized_family_decoder_misses() {
             .as_bytes(),
     );
     let subsystem_metadata = deflate_for_test(
-        format!(
-            "{{1,{{22,{{3,{{1,0,{subsystem_uuid}}},\"Admin\",{{1,\"en\",\"Admin\"}},\"\"}},1}}}}"
-        )
-        .as_bytes(),
+        subsystem_source_for_test(subsystem_uuid, "Admin", "Admin", true, false, false, &[])
+            .as_bytes(),
     );
     let invalid = deflate_for_test(b"{invalid-source-asset}");
     let row = |file_name: String, bytes: &[u8]| ConfigRow {
@@ -17163,11 +17161,9 @@ fn writes_subsystem_command_interface_to_source_layout() {
     let command_uuid = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee";
     let unknown_uuid = "ffffffff-ffff-4fff-ffff-ffffffffffff";
     let subsystem_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{subsystem_uuid}}},\"Admin\",{{1,\"en\",\"Admin\"}},\"\"}},1}}\r\n}}"
-            )
+        subsystem_source_for_test(subsystem_uuid, "Admin", "Admin", true, false, false, &[])
             .as_bytes(),
-        );
+    );
     let catalog_metadata = deflate_for_test(
             format!(
                 "{{1,\r\n{{57,\r\n{{0,\r\n{{3,\r\n{{1,0,{catalog_uuid}}},\"Products\",{{1,\"en\",\"Products\"}},\"\"}}\r\n}}\r\n}}\r\n}}"
@@ -17250,9 +17246,8 @@ fn writes_subsystem_command_interface_to_source_layout() {
 #[test]
 fn an_empty_subsystem_command_interface_is_a_native_omission() {
     const SUBSYSTEM: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
-    let descriptor = format!(
-        "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{SUBSYSTEM}}},\"Example\",{{1,\"en\",\"Example\"}},\"\"}},1}}\r\n}}"
-    );
+    let descriptor =
+        subsystem_source_for_test(SUBSYSTEM, "Example", "Example", true, false, false, &[]);
     let record = |file_name: String, text: &str| {
         let packed = deflate_for_test(text.as_bytes());
         ConfigRow {
@@ -17300,11 +17295,9 @@ fn writes_subsystem_command_interface_order_to_source_layout() {
     let document_uuid = "cccccccc-cccc-4ccc-cccc-cccccccccccc";
     let navigation_panel_ordinary_uuid = "77ea1b8f-dd79-4717-9dba-5628e7f348cf";
     let subsystem_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{subsystem_uuid}}},\"Sales\",{{1,\"en\",\"Sales\"}},\"\"}},1}}\r\n}}"
-            )
+        subsystem_source_for_test(subsystem_uuid, "Sales", "Sales", true, false, false, &[])
             .as_bytes(),
-        );
+    );
     let catalog_metadata = deflate_for_test(
             format!(
                 "{{1,\r\n{{57,\r\n{{0,\r\n{{3,\r\n{{1,0,{catalog_uuid}}},\"Customers\",{{1,\"en\",\"Customers\"}},\"\"}}\r\n}}\r\n}}\r\n}}"
@@ -18068,6 +18061,10 @@ fn subsystem_source_for_test(
     use_one_command: bool,
     child_uuids: &[&str],
 ) -> String {
+    use ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
+
+    let header = format!(r#"{{0,{{0,0,{subsystem_uuid}}},"{name}",{{1,"en","{synonym}"}},""}}"#);
+    let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
     let include_in_command_interface = if include_in_command_interface { 1 } else { 0 };
     let include_help_in_contents = if include_help_in_contents { 1 } else { 0 };
     let use_one_command = if use_one_command { 1 } else { 0 };
@@ -18076,7 +18073,7 @@ fn subsystem_source_for_test(
         .map(|uuid| format!(",{uuid}"))
         .collect::<String>();
     format!(
-        "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{subsystem_uuid}}},\"{name}\",{{1,\"en\",\"{synonym}\"}},\"\"}},\r\n{include_help_in_contents},0,{include_in_command_interface},{{4,0,{{0}},0,0,0,0}},{{0}},{{0}},{use_one_command}}},0,{{00000000-0000-0000-0000-000000000000,{}{children}}}}}",
+        "{{1,{{22,{header},{include_help_in_contents},{{0,0}},{include_in_command_interface},{picture},{{0}},{{0,0}},{use_one_command}}},1,{{{SUBSYSTEM_CHILD_COLLECTION_ID},{}{children}}}}}",
         child_uuids.len(),
     )
 }
