@@ -10,6 +10,11 @@ D1_HARNESS = "ddae9eb4c6c35065969406fd565a5ea3d51241e11b6715a0b90be810db1a8e6c"
 D1_MODEL = "83a14cf861571e17559d18bcb714ff731772d78495c404594ef337ef7fc1b476"
 CASES = (("8.3.27.2214", 1), ("8.5.1.1529", 1), ("8.5.1.1529", 8))
 WORKERS = (1, 4)
+INCREMENTAL = tuple("mssql_dump::model_export::tests::" + name for name in (
+    "incremental_interface_reuses_preflight_xml_before_selection",
+    "incremental_publication_rejects_a_sibling_claimed_as_a_nested_child",
+    "scheduled_job_resolves_a_module_stored_after_it",
+))
 STAGES = ("prepare", "index", "output")
 TIMES = tuple(f"{s}_ms" for s in STAGES) + ("projection_ms", "wall_ms", "cpu_ms", "peak_MiB")
 PHASE_CPU = tuple(f"{s}_cpu_ms" for s in STAGES)
@@ -93,6 +98,8 @@ def compare(before, after):
     env = after["environment"]
     check(env["profile"] == "iter" and env["os"] in ("win32", "linux", "darwin")
           and env["machine"] and env["rustc"] and env["build_flags"], "missing build provenance")
+    check(after.get("incremental") == {str(w): list(INCREMENTAL) for w in WORKERS},
+          "missing or inconsistent incremental checks")
     old, base = index(before, False)
     new, current = index(after, True)
     check(old == new, "different inventory, paths or XML between revisions")
@@ -104,4 +111,4 @@ def compare(before, after):
                             delta_percent={k: round(100 * (v / base[key][k] - 1), 2)
                                            for k, v in values.items()}))
     return dict(baseline=before["revision"], candidate=after["revision"],
-                fixtures=after["fixtures"], cases=changes)
+                fixtures=after["fixtures"], incremental=after["incremental"], cases=changes)

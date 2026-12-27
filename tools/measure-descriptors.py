@@ -10,8 +10,8 @@ import re
 import subprocess
 import sys
 
-from descriptor_comparison import (BASELINE, CASES, D1_HARNESS, D1_MODEL, PHASE_CPU, PHASE_PEAK,
-                                   TIMES, WORKERS, check, compare, medians)
+from descriptor_comparison import (BASELINE, CASES, D1_HARNESS, D1_MODEL, INCREMENTAL,
+                                   PHASE_CPU, PHASE_PEAK, TIMES, WORKERS, check, compare, medians)
 from descriptor_process import phase_peaks, run
 
 TEST = "mssql_dump::model_export::measurements::benchmark_descriptors"
@@ -86,6 +86,15 @@ def sample(command, env, workers, copies, detailed):
     return result
 
 
+def incremental(binary, workers):
+    # libtest exits successfully even when a requested test is missing.
+    command = [binary, "--exact", "--test-threads=1", *INCREMENTAL]
+    text, *_ = run(command, dict(os.environ, IBCMD_RS_WORKERS=str(workers)))
+    passed = sorted(re.findall(r"^test (\S+) \.\.\. ok$", text, re.M))
+    check(passed == list(INCREMENTAL), f"incomplete incremental checks ({workers} workers): {passed}")
+    return passed
+
+
 def measure(detailed):
     report = provenance()
     command = build()
@@ -112,7 +121,9 @@ def measure(detailed):
             report["cases"].append(case)
             if not detailed:
                 print("median", target, copies, workers, *(round(summary[k], 2) for k in TIMES), flush=True)
-    check(provenance() == {k: v for k, v in report.items() if k != "cases"},
+    if detailed and report["revision"] != BASELINE:
+        report["incremental"] = {str(w): incremental(command[0], w) for w in WORKERS}
+    check(provenance() == {k: v for k, v in report.items() if k not in ("cases", "incremental")},
           "inputs changed during the benchmark")
     return report
 

@@ -19,6 +19,8 @@ def report(revision):
                 model_sha256=d1.D1_MODEL if revision == d1.BASELINE else "d" * 64,
                 fixtures="e" * 40, cases=[], environment=dict(
         profile="iter", os="win32", machine="machine", rustc="rustc version", build_flags="flags"))
+    if revision != d1.BASELINE:
+        data["incremental"] = {str(w): list(d1.INCREMENTAL) for w in d1.WORKERS}
     for platform, copies in d1.CASES:
         for workers in d1.WORKERS:
             samples = [dict.fromkeys(d1.TIMES + d1.PHASE_CPU + d1.PHASE_PEAK, v) for v in (12, 11, 90)]
@@ -87,6 +89,11 @@ class ComparisonTests(TestCase):
             case["observation"]["groups"][0].update(state="Ir", fields=2)
         self.assertEqual(len(d1.compare(self.before, self.after)["cases"]), 6)
 
+    def test_missing_incremental_evidence_fails(self):
+        self.after["incremental"] = {"1": [], "4": []}
+        with self.assertRaisesRegex(ValueError, "incremental"):
+            d1.compare(self.before, self.after)
+
     def test_final_state_and_independent_counters(self):
         for bad in (dict(stored=2), dict(normalized=1), dict(upgraded=1), dict(files=0),
                     dict(decodes=0), dict(fields=1), dict(state="Tree"), dict(state="Pending"),
@@ -122,6 +129,19 @@ class RunnerTests(TestCase):
                 runner.checked_output(output, 4)
         with self.assertRaises(ValueError):
             runner.checked_output(line + "test result: ok. 1 passed; 0 failed", 1)
+
+    def test_filtered_success_cannot_hide_a_missing_incremental_test(self):
+        runner = load_runner()
+        lines = [f"test {name} ... ok\n" for name in d1.INCREMENTAL]
+        with mock.patch.object(runner, "run") as run:
+            run.return_value = ("".join(lines[1:]) + "test result: ok. 2 passed; 0 failed",)
+            with self.assertRaisesRegex(ValueError, "incomplete incremental"):
+                runner.incremental("test.exe", 4)
+            run.return_value = ("".join(reversed(lines)),)
+            self.assertEqual(runner.incremental("test.exe", 4), list(d1.INCREMENTAL))
+            args, env = run.call_args.args
+            self.assertEqual(args, ["test.exe", "--exact", "--test-threads=1", *d1.INCREMENTAL])
+            self.assertEqual(env["IBCMD_RS_WORKERS"], "4")
 
     def test_windows_probe_is_separate_from_timing(self):
         runner = load_runner()
