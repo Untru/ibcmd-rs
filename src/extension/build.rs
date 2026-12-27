@@ -1986,6 +1986,52 @@ mod tests {
     }
 
     #[test]
+    fn adopted_configuration_default_roles_respect_explicit_control() -> Result<()> {
+        let empty = adopted_action_header("2.21", "Configuration", "")?;
+        assert_eq!(
+            empty,
+            [
+                Brace::num(1),
+                Brace::num(0),
+                Brace::nil_uuid(),
+                Brace::num(0)
+            ]
+        );
+
+        const ID: &str = "e3000000-0000-4000-8000-000000000012";
+        let xml = format!(
+            r#"<MetaDataObject version="2.22"><Configuration uuid="{ID}">
+              <InternalInfo>
+                <xr:PropertyState><xr:Property>DefaultRoles</xr:Property><xr:State>CheckedManual</xr:State></xr:PropertyState>
+              </InternalInfo>
+              <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><DefaultRoles/></Properties>
+            </Configuration></MetaDataObject>"#
+        );
+        let doc = MetadataXml::parse(xml.as_bytes())?;
+        let ctx = DescriptorContext::standalone("2.22");
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+        let (guid, _) = property_control("Configuration", "DefaultRoles")?;
+        let (v4, tail) = &headers[ID];
+        assert!(*v4);
+        assert_eq!(
+            tail.as_slice(),
+            [
+                Brace::num(1),
+                Brace::num(1),
+                Brace::uuid(guid),
+                Brace::num(2),
+                Brace::nil_uuid(),
+                Brace::num(0),
+                Brace::num(1),
+                Brace::uuid(guid),
+                Brace::num(3),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn adopted_property_states_from_xml_restore_the_native_header() -> Result<()> {
         const ID: &str = "e3000000-0000-4000-8000-000000000012";
         use ibcmd_format_schema::extension_properties::guid_for;
@@ -1997,6 +2043,14 @@ mod tests {
             ("Task", "MainAddressingAttribute", "", 2),
             ("BusinessProcess", "Task", "", 2),
             ("Catalog", "DefaultFolderForm", "", 2),
+            ("Configuration", "DefaultLanguage", "Language.Sample", 2),
+            ("Configuration", "DefaultRoles", "", 3),
+            (
+                "Configuration",
+                "DefaultRoles",
+                r#"<xr:Item xsi:type="xr:MDObjectRef">Role.Sample</xr:Item>"#,
+                3,
+            ),
         ] {
             let xml = format!(
                 r#"<MetaDataObject version="2.20"><{kind} uuid="{ID}"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/><{property}>{value}</{property}></Properties></{kind}></MetaDataObject>"#

@@ -189,6 +189,7 @@ pub fn suppresses_empty_extended_state(element: &str, name: &str) -> bool {
 #[derive(Clone, Copy)]
 enum PropertyStates {
     Standard,
+    ImplicitExtended,
     RecordedOnly,
     UncontrolledOrExtended,
 }
@@ -196,7 +197,7 @@ enum PropertyStates {
 impl PropertyStates {
     fn allows(self, state: u8) -> bool {
         match self {
-            Self::Standard => true,
+            Self::Standard | Self::ImplicitExtended => true,
             Self::RecordedOnly => state == 2,
             Self::UncontrolledOrExtended => matches!(state, 0 | 3),
         }
@@ -205,7 +206,7 @@ impl PropertyStates {
     fn implicit_state(self) -> u8 {
         match self {
             Self::Standard | Self::RecordedOnly => 2,
-            Self::UncontrolledOrExtended => 3,
+            Self::ImplicitExtended | Self::UncontrolledOrExtended => 3,
         }
     }
 }
@@ -438,7 +439,12 @@ const ELEMENT_RULES: &[PropertyRule] = {
         rule(&["Configuration"], Block("MainSectionCommandInterface")),
         rule(&["Configuration"], Block("ClientApplicationInterface")),
         rule(&["Configuration"], Property("DefaultLanguage")),
-        rule(&["Configuration"], Property("DefaultRoles")),
+        // Native extensions omit PropertyState for extended role lists.
+        // Keep explicit states valid, including CheckedManual in XML 2.22.
+        PropertyRule {
+            states: PropertyStates::ImplicitExtended,
+            ..rule(&["Configuration"], Property("DefaultRoles"))
+        },
         rule(&["Configuration"], Block("ManagedApplicationModule")),
         rule(&["Configuration"], Block("SessionModule")),
         rule(&["Configuration"], Block("ExternalConnectionModule")),
