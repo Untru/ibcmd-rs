@@ -42,6 +42,17 @@ class AcceptanceReport(unittest.TestCase):
         self.assertNotIn("private", text)
         self.assertIn("--build 8.3.27.2214 --engine File --case 12", text)
 
+    def test_matching_exports_count_only_the_stages_actually_compared(self):
+        group = profile("8.3.27.2214", "File", [11, 12])
+        matched = dict(missing=0, changed=0, extra=0, first=None, config_dump_info=[None, None])
+        group["rows"][0].update(result="unchecked", exports=dict(initial=matched))
+        group["rows"][1].update(result="refused", exports=dict(initial=matched, after_refusal=matched))
+        group["counts"] = dict(unchecked=1, refused=1)
+        self.data["profiles"] = [group]
+        text = report.render(self.data)
+        self.assertIn("| 8.3.27.2214 | File | 2 | 0 | 0 | 0 | 1 | 0 | 0 |", text)
+        self.assertIn("| 8.5.1.1529 | PostgreSQL | 0 | 0 | 0 | 0 | 0 | 0 | 0 |", text)
+
     def test_file_differences_and_dump_info_have_separate_counts(self):
         self.group["counts"] = {"failed": 1}
         self.row.update(result="failed", cleanup={"path": "private"}, reason="private")

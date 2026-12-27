@@ -162,7 +162,13 @@ measured counts, targets and saved CF reversals. Missing counts stay unknown.
 
 The second table sums file differences over all compared exports. Its last
 five columns count equal, absent on both sides, added, removed and changed
-`ConfigDumpInfo.xml` files separately. The first source difference per group
+`ConfigDumpInfo.xml` files separately. The stage table counts actual tree
+comparisons, including mismatches. A case that stops at the initial export
+contributes nothing to the staged, active or repeat columns. The refusal
+column counts readbacks after rejected inputs. Only the case verdict
+confirms a diagnosed refusal and an unchanged database.
+
+The first source difference per group
 takes precedence over an unsuccessful case and then a dump information
 difference. Only recognized public fixture names are shown. Use the
 validated `--build`, `--engine` and `--case` filters in the verified lab.

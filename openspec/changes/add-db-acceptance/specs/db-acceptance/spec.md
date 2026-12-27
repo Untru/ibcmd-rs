@@ -39,6 +39,7 @@ check the staged and active data separately and record unavailable evidence.
 - **GIVEN** a report with only some cases or profiles
 - **WHEN** the report is rendered for review
 - **THEN** all nine groups show the recorded outcomes and the unrun cases
+- **AND** each group shows how many exports were compared at each stage
 - **AND** the driver verdict and P0 counts remain separate
 - **AND** replay filters identify the measured case without publishing local paths
 

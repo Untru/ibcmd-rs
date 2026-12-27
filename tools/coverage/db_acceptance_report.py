@@ -61,6 +61,7 @@ def summarize(group):
             issue = f"{result} · `{replay}`"
         for stage, delta in row["exports"].items():
             driver.require(stage in STAGES, "unknown export")
+            exports[stage] += 1
             exports.update({key: number(delta[key]) for key in DELTAS})
             left, right = delta["config_dump_info"]
             if left == right:
@@ -96,12 +97,13 @@ def render(report):
         driver.require(key in GROUPS and key not in groups, "unexpected profile")
         groups[key] = summarize(group)
 
-    rows, exports, first = [], [], []
+    rows, exports, stages, first = [], [], [], []
     total = 0
     for build, engine in GROUPS:
         counts, diffs, issue = groups.get((build, engine), (Counter(), Counter(), None))
         total += counts.total()
         rows.append(line(build, engine, *(counts[k] for k in RESULTS), len(CASES) - counts.total()))
+        stages.append(line(build, engine, *(diffs[k] for k in STAGES)))
         exports.append(line(build, engine, *(diffs[k] for k in DELTAS),
                             *(diffs[k] for k in ("same", "absent", "added", "removed", "different"))))
         if issue:
@@ -119,6 +121,10 @@ def render(report):
            "ConfigDumpInfo.xml comparisons separately.", "",
            line("Build", "Engine", *DELTAS, "same", "both absent", "added", "removed", "different"),
            line(*(["---"] * 10)), *exports, "",
+           "## Compared exports by stage", "",
+           "Each count includes matching and differing trees. Zero means no comparison was recorded. "
+           "An initial readback alone cannot verify a later write or refusal.", "",
+           line("Build", "Engine", *STAGES), line(*(["---"] * (2 + len(STAGES)))), *stages, "",
            "## First difference per group", "",
            "Source differences take priority over failed or unchecked cases, then dump information. "
            "Append the filters to the driver arguments in the verified lab.", "",
