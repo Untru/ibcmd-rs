@@ -705,6 +705,19 @@ fn descriptor_directories(plan: &ModelPlan, names: &NameIndex) -> Result<HashMap
     Ok(paths)
 }
 
+// An unchanged subsystem can still supply its children's path. The schema
+// can verify its own header on the same tree even if a property is invalid.
+fn subsystem_owner_name(kind: &str, tree: &Brace, id: &str) -> Option<String> {
+    if kind != ibcmd_format_schema::subsystem::KIND {
+        return None;
+    }
+    let names = object_names(kind, tree).ok()?;
+    names
+        .uuid
+        .eq_ignore_ascii_case(id)
+        .then_some(names.full_name)
+}
+
 impl ModelExport {
     /// The name index and the decoders' context for one export.
     pub(super) fn build(
@@ -754,6 +767,7 @@ impl ModelExport {
                     top_level
                         .into_par_iter()
                         .map(|(position, row, kind, input)| {
+                            let mut owner_name = None;
                             let result =
                                 (|| -> Result<(ObjectNames, Option<(String, PreparedRow)>)> {
                                     let stored = raw_by_name
@@ -803,7 +817,14 @@ impl ModelExport {
                                                             &tree,
                                                             &plan.version,
                                                             position,
-                                                        )?
+                                                        )
+                                                        .inspect_err(|_| {
+                                                            owner_name = subsystem_owner_name(
+                                                                kind,
+                                                                &tree,
+                                                                &row.file_name,
+                                                            );
+                                                        })?
                                                 {
                                                     #[cfg(test)]
                                                     plan.count_decode(&row.file_name);
@@ -843,7 +864,11 @@ impl ModelExport {
                                     };
                                     Ok((names, prepared))
                                 })();
-                            (kind, row.file_name.as_str(), result)
+                            (
+                                kind,
+                                row.file_name.as_str(),
+                                result.map_err(|error| (error, owner_name)),
+                            )
                         })
                         .collect::<Vec<_>>()
                 },
@@ -880,7 +905,10 @@ impl ModelExport {
                         prepared_rows.insert(file_name, row);
                     }
                 }
-                Err(error) => {
+                Err((error, owner_name)) => {
+                    if let Some(name) = owner_name {
+                        index.insert_name(file_name, &name);
+                    }
                     // The name pass can reject a present value before a relative
                     // path exists. Keep that refusal with the affected row only.
                     let line = format!("{error:#}");
