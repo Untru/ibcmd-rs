@@ -82,12 +82,14 @@ Remove-Item Env:IBCMD_RS_WORKERS
 ## Корпус и расширения
 
 ```powershell
-cargo test --locked -p ibcmd-rs --no-default-features --test integration -- coverage_corpus:: cf_roundtrip:: edt_conversion_cli:: direct_edt_import:: cfe_adopted_properties_bootstrap:: cfe_source_roundtrip:: extension_export:: --nocapture
+cargo test --locked -p ibcmd-rs --no-default-features --test integration -- coverage_corpus:: cf_roundtrip:: edt_conversion_cli:: direct_edt_import:: cfe_adopted_properties_bootstrap:: cfe_source_roundtrip:: extension_export:: export_base_sync::a_changed_row_writes_its_own_files_and_no_other export_base_sync::nothing_changed_writes_config_dump_info_alone --nocapture
 cargo test --locked -p ibcmd-dump --test v010_cfe_export
 $env:IBCMD_ROUND_TRIP_ALL = '1'
 cargo test --locked -p ibcmd-rs --no-default-features --test coverage_round_trip -- --nocapture
 if ((git rev-parse HEAD) -ne $sha -or (git status --porcelain)) { throw 'Изменились входы проверки' }
 ```
+
+Для инкрементальной выгрузки проверьте оба результата `export_base_sync` по имени. В `a_changed_row_writes_its_own_files_and_no_other` на 8.3.27.2214 сверяются байты с полной выгрузкой и принадлежность XML справочника `CorpusList` и его формы `ListForm` разным строкам. В `nothing_changed_writes_config_dump_info_alone` при отсутствии изменений из файлов дерева выгрузки записывается только `ConfigDumpInfo.xml`, а `--sync` сохраняет дерево. Служебный `manifest.json` в сравнение не входит. Эти проверки не измеряют число разборов дескриптора.
 
 `coverage_sets_hold_their_baseline` проверяет сохранённые CF относительно baseline. Для обратного пути `coverage_sets_round_trip_through_ibcmd_rs_writers` начинает с XML и сравнивает пути и байты после записи и чтения. Файловая ИБ применяется только к конфигурациям. Совпадение распакованных записей CF и детерминированность повторной упаковки учитывайте отдельно от совпадения всего контейнера с исходным файлом.
 
