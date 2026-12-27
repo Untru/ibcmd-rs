@@ -729,6 +729,7 @@ pub fn owned_object_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
 
 pub use super::ir_codec::{
     CommonCommandDescriptor, DeferredDescriptor, IndexedDescriptor, ServiceDescriptor,
+    StyleDescriptor,
 };
 pub use super::root::export::PreparedConfiguration;
 
