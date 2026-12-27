@@ -72,7 +72,7 @@ foreach ($workers in 1, 4) {
     $env:IBCMD_RS_WORKERS = "$workers"
     cargo test --locked -p ibcmd-dump --lib -- @dumpChecks --test-threads=1 --nocapture
     cargo test --locked -p ibcmd-rs --lib --no-default-features -- stored_objects::descriptor_read_tests:: --test-threads=1
-    cargo test --locked -p ibcmd-dump --test v010_scheme_and_mssql_scope -- --exact selected_subsystem_reads_its_later_owner_without_publishing_dependencies --test-threads=1
+    cargo test --locked -p ibcmd-dump --test v010_scheme_and_mssql_scope -- --exact selected_subsystem_reads_its_later_owner_without_publishing_dependencies incremental_subsystem_keeps_the_unselected_owner_name --test-threads=1
 }
 Remove-Item Env:IBCMD_RS_WORKERS
 ```
@@ -82,20 +82,27 @@ Remove-Item Env:IBCMD_RS_WORKERS
 - **Побайтовая эквивалентность.** Тест `bootstrap` сверяет SHA-256 распакованных тел выбранных `.si`. Равенство полей проекции само по себе такой проверки не даёт.
 - **Ошибки.** Проверьте, что при каждой ширине пула прошли все двенадцать тестов из `$dumpChecks`. При конфликте путей `Probe` и `probe` предыдущий файл должен остаться единственным и сохранить исходные байты. При ошибке одной заимствованной формы не должен остаться её модуль, а исправный соседний документ должен выгрузиться. В `errors_follow_source_order_and_preserve_storage` сравниваются диагностики при одном и четырёх потоках. Для выбранных сервисов ожидайте `MissingTarget` перед `WrongKind` в порядке исходных строк. При отказе с перезаписью предыдущая выгрузка должна сохраниться.
 - **Память при отборе объектов.** Из вывода `combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml` сохраните строки `incremental kind=total` для 8.3.27.2214 и 8.5.1.1529 при каждом числе потоков. Сопоставьте число входов, `payload_bytes` и `cached_trees` с теми же данными до изменения отбора. Снимок сделан до построения плана. Сумма длин `stored` и `raw` не включает память деревьев и накладные расходы аллокатора. Пиковая память полного экспорта измеряется отдельно.
-- **Выборочная выгрузка.** Для каждого числа потоков проверьте `changed_handler_during_read_file_refuses_then_retries` и `changed_versions_during_descriptor_conversion_refuse_then_retry_fresh` в корневой библиотеке. После отказа и повторного чтения задания публикуется только запрошенный файл. В отдельной программе `v010_scheme_and_mssql_scope` должен пройти ровно один выбранный тест. Для дочерней подсистемы он читает объявленного позже владельца без публикации зависимостей.
+- **Выборочная выгрузка.** Для каждого числа потоков проверьте `changed_handler_during_read_file_refuses_then_retries` и `changed_versions_during_descriptor_conversion_refuse_then_retry_fresh` в корневой библиотеке. После отказа и повторного чтения задания публикуется только запрошенный файл. В `v010_scheme_and_mssql_scope` должны пройти оба выбранных теста. Первый читает объявленного позже владельца дочерней подсистемы без публикации зависимостей. Второй проверяет путь и байты дочернего XML при неверном `IncludeHelpInContents` владельца. При выборе самого владельца ожидается отказ с его UUID и текстом `expected 0/1, got 99`. В обоих случаях XML владельца не записывается.
 - **Контекст основы.** В группе `design_time_enum_` на итоговом SHA подтвердите, что при смене основы принадлежность значения проверяется заново. В группе `adopted_constant_` отдельно проверьте `adopted_constant_choice_parameter_checks_base_owner_after_decode`. Пропущенная проверка остаётся открытой даже при успешном завершении других тестов.
+
+- **Пустое содержимое подсистемы.** В уже выбранном `stored_subsystem_projects_late_children_and_renamed_content` убедитесь, что проверены обе записи пустого `Content`, `{0}` и `{0,0}`. При повторном кодировании должна сохраниться исходная запись, а XML должен совпасть с результатом прямого чтения.
 
 ## Корпус и расширения
 
 ```powershell
-cargo test --locked -p ibcmd-rs --no-default-features --test integration -- coverage_corpus:: cf_roundtrip:: edt_conversion_cli:: direct_edt_import:: cfe_adopted_properties_bootstrap:: cfe_source_roundtrip:: extension_export:: export_base_sync::a_changed_row_writes_its_own_files_and_no_other export_base_sync::nothing_changed_writes_config_dump_info_alone --nocapture
+cargo test --locked -p ibcmd-rs --no-default-features --test integration -- coverage_corpus:: cf_roundtrip:: edt_conversion_cli:: direct_edt_import:: cfe_adopted_properties_bootstrap:: cfe_source_roundtrip:: extension_export:: export_base_sync::a_changed_row_writes_its_own_files_and_no_other export_base_sync::nothing_changed_writes_config_dump_info_alone export_base_sync::sync_removes_what_the_configuration_no_longer_has export_base_sync::sync_rejects_a_removed_content_target_of_an_unchanged_functional_option --nocapture
 cargo test --locked -p ibcmd-dump --test v010_cfe_export
 $env:IBCMD_ROUND_TRIP_ALL = '1'
 cargo test --locked -p ibcmd-rs --no-default-features --test coverage_round_trip -- --nocapture
 if ((git rev-parse HEAD) -ne $sha -or (git status --porcelain)) { throw 'Изменились входы проверки' }
 ```
 
-Для инкрементальной выгрузки проверьте оба результата `export_base_sync` по имени. В `a_changed_row_writes_its_own_files_and_no_other` на 8.3.27.2214 сверяются байты с полной выгрузкой и принадлежность XML справочника `CorpusList` и его формы `ListForm` разным строкам. В `nothing_changed_writes_config_dump_info_alone` при отсутствии изменений из файлов дерева выгрузки записывается только `ConfigDumpInfo.xml`, а `--sync` сохраняет дерево. Служебный `manifest.json` в сравнение не входит. Эти проверки не измеряют число разборов дескриптора.
+Для инкрементальной выгрузки проверьте четыре результата `export_base_sync` по имени. В `a_changed_row_writes_its_own_files_and_no_other` на 8.3.27.2214 сверяются байты с полной выгрузкой и принадлежность XML справочника `CorpusList` и его формы `ListForm` разным строкам. В `nothing_changed_writes_config_dump_info_alone` при отсутствии изменений из файлов дерева выгрузки записывается только `ConfigDumpInfo.xml`, а `--sync` сохраняет дерево. В первых трёх проверках `manifest.json` в сравнение не входит.
+
+- В `sync_removes_what_the_configuration_no_longer_has` один `--base` оставляет прежние файлы. С `--sync` удаляются три устаревших файла выгрузки. Байты `README.md` и `.git/HEAD` должны сохраниться.
+- В `sync_rejects_a_removed_content_target_of_an_unchanged_functional_option` на 8.3.27.2342 неизменённая функциональная опция ссылается на удалённый справочник. При полной выгрузке в отдельный каталог и при `--base --sync` ожидается отказ с UUID цели в stderr. После каждой попытки набор файлов и байты прежней выгрузки, включая `ConfigDumpInfo.xml` и `manifest.json`, должны остаться прежними.
+
+Эти четыре проверки не измеряют число разборов дескриптора.
 
 `coverage_sets_hold_their_baseline` проверяет сохранённые CF относительно baseline. Для обратного пути `coverage_sets_round_trip_through_ibcmd_rs_writers` начинает с XML и сравнивает пути и байты после записи и чтения. Файловая ИБ применяется только к конфигурациям. Совпадение распакованных записей CF и детерминированность повторной упаковки учитывайте отдельно от совпадения всего контейнера с исходным файлом.
 
