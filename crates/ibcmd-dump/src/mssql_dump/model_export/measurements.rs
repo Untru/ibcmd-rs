@@ -2,6 +2,7 @@
 //! unrelated exports can run concurrently in this test binary.
 use super::*;
 use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+use sha2::{Digest, Sha256};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -129,9 +130,86 @@ const CASES: [(&str, InfobaseConfigSourceVersion); 2] = [
     ("8.5.1.1529", InfobaseConfigSourceVersion::V2_21),
 ];
 
+// Keep the trace and XML hashing out of the timed samples.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Check,
+    Observe,
+    Timed,
+    Phases,
+}
+
+impl Mode {
+    fn boundary(self, phase: &str) -> u64 {
+        if self == Self::Phases {
+            eprintln!("\ndescriptor_phase {phase}");
+            // The sampler can read the process peak before this phase
+            // starts (or before verification resumes after output).
+            #[cfg(windows)]
+            if std::env::var("DESCRIPTOR_ACK").as_deref() == Ok("1") {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "ok");
+            }
+            super::super::process_cpu_ms()
+        } else {
+            0
+        }
+    }
+}
+
+// The BTreeMap sorts by physical id. Frame every component so adjacent
+// values cannot alias. Paths in the inventory use the same separator on
+// every host, while XML bytes are never normalized.
+fn fingerprints(rendered: &BTreeMap<String, (PathBuf, Vec<u8>)>) -> (String, String) {
+    fn component(hash: &mut Sha256, bytes: &[u8]) {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    let mut inventory = Sha256::new();
+    let mut output = Sha256::new();
+    for (id, (path, xml)) in rendered {
+        component(&mut inventory, id.as_bytes());
+        component(
+            &mut inventory,
+            path.to_str().unwrap().replace('\\', "/").as_bytes(),
+        );
+        component(&mut output, id.as_bytes());
+        component(&mut output, xml);
+    }
+    (
+        format!("{:x}", inventory.finalize()),
+        format!("{:x}", output.finalize()),
+    )
+}
+
+#[test]
+fn descriptor_fingerprints_distinguish_identity_path_and_bytes() {
+    let sample = |id: &str, path: &str, xml: &[u8]| {
+        fingerprints(&BTreeMap::from([(
+            id.to_owned(),
+            (PathBuf::from(path), xml.to_vec()),
+        )]))
+    };
+    let (inventory, output) = sample("a", "dir/file.xml", b"<a/>\n");
+    assert_eq!(
+        sample("a", r"dir\file.xml", b"<a/>\n"),
+        (inventory.clone(), output.clone())
+    );
+    let renamed = sample("a", "dir/new.xml", b"<a/>\n");
+    assert_ne!(renamed.0, inventory);
+    assert_eq!(renamed.1, output);
+    let edited = sample("a", "dir/file.xml", b"<a/>\r\n");
+    assert_eq!(edited.0, inventory);
+    assert_ne!(edited.1, output);
+    let replaced = sample("b", "dir/file.xml", b"<a/>\n");
+    assert_ne!(replaced.0, inventory);
+    assert_ne!(replaced.1, output);
+}
+
 pub(super) fn check_combined() {
     for (platform, version) in CASES {
-        run(platform, version, 1, true);
+        run(platform, version, 1, Mode::Check);
     }
 }
 
@@ -145,7 +223,18 @@ fn benchmark_descriptors() {
         "8" => 8,
         _ => panic!("expected 1 or 8 combined configurations"),
     };
-    run(platform, version, copies, false);
+    let observe = std::env::var("DESCRIPTOR_OBSERVE").as_deref() == Ok("1");
+    let phases = std::env::var("DESCRIPTOR_PHASES").as_deref() == Ok("1");
+    let mode = if observe {
+        assert_eq!(copies, 1, "observe exactly one combined configuration");
+        assert!(!phases, "collect observations separately from timings");
+        Mode::Observe
+    } else if phases {
+        Mode::Phases
+    } else {
+        Mode::Timed
+    };
+    run(platform, version, copies, mode);
 }
 
 pub(super) fn combined_archive(
@@ -167,12 +256,16 @@ pub(super) fn combined_archive(
     (root, archive)
 }
 
-fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, check: bool) {
+fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, mode: Mode) {
     let mut prepare = Duration::ZERO;
     let mut index = Duration::ZERO;
+    let mut projection = Duration::ZERO;
     let mut output = Duration::ZERO;
     let mut retained = Vec::new();
+    let mut cpu = [0_u64; 3];
+    let mut cpu_available = mode == Mode::Phases && cfg!(windows);
     for _ in 0..copies {
+        let start_cpu = mode.boundary("prepare");
         let start = Instant::now();
         let (root, archive) = combined_archive(platform);
         let rows = archive
@@ -206,15 +299,18 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             .collect::<Vec<_>>();
         prepare += start.elapsed();
         let mut parses = BTreeMap::<String, Arc<Parses>>::new();
-        if check {
+        if matches!(mode, Mode::Check | Mode::Observe) {
             plan.trace = Some(Trace::default());
             for (id, input) in &plan.inputs {
                 parses.insert(id.clone(), input.parses.clone());
             }
         }
+        let index_cpu = mode.boundary("index");
         let start = Instant::now();
         let model = ModelExport::build(plan, &rows, &texts, &items, None, None, None).unwrap();
         index += start.elapsed();
+        projection += model.report.projection;
+        let output_cpu = mode.boundary("output");
         let start = Instant::now();
         let raw = rows
             .iter()
@@ -264,6 +360,17 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
         let rendered =
             extension::render_base_descriptors(Some(&model), &texts, &ids, &unchanged).unwrap();
         output += start.elapsed();
+        let idle_cpu = mode.boundary("idle");
+        if cpu_available {
+            let samples = [start_cpu, index_cpu, output_cpu, idle_cpu];
+            for (total, times) in cpu.iter_mut().zip(samples.windows(2)) {
+                if times[1] == 0 || times[1] < times[0] {
+                    cpu_available = false;
+                    break;
+                }
+                *total += times[1] - times[0];
+            }
+        }
         assert!(!ids.is_empty());
         assert_eq!(ids, model.prepared_rows.keys().cloned().collect());
         assert_eq!(ids, rendered.keys().cloned().collect());
@@ -327,6 +434,29 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
                 "{platform}: missing or duplicate decode"
             );
             assert_eq!(ids, trace.prepared.keys().cloned().collect());
+            if mode == Mode::Observe {
+                let (inventory, xml) = fingerprints(&rendered);
+                let groups: Vec<_> = counts
+                    .iter()
+                    .map(|(&(kind, state), row)| {
+                        // The exact ID checks above prove one decode and one file per row.
+                        serde_json::json!({
+                            "kind": kind, "state": state, "registered_ir": has_ir_codec(kind),
+                            "rows": row.rows, "stored": row.stored, "normalized": row.normalized,
+                            "upgraded": row.upgraded, "decodes": row.rows, "fields": row.fields,
+                            "files": row.rows,
+                        })
+                    })
+                    .collect();
+                let observation = serde_json::json!({
+                    "platform": platform,
+                    "workers": ibcmd_parallel::install_memory_bound_or_inline(rayon::current_num_threads),
+                    "archive": rows.len(), "texts": texts.len(), "descriptors": ids.len(),
+                    "outside_descriptors": rows.len() - ids.len(),
+                    "inventory_sha256": inventory, "xml_sha256": xml, "groups": groups,
+                });
+                eprintln!("\ndescriptor_observation {observation}");
+            }
             let normalized_total: usize = counts.values().map(|c| c.normalized).sum();
             let upgraded_total: usize = counts.values().map(|c| c.upgraded).sum();
             for ((kind, state), row) in counts {
@@ -354,11 +484,18 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
         }
         retained.push((model, rendered));
     }
+    // GetProcessTimes can be too coarse for a short stage. Do not
+    // represent an unavailable or sub-tick sample as zero CPU cost.
+    if cpu_available && !cpu.contains(&0) {
+        let [prepare, index, output] = cpu;
+        eprintln!("descriptor_cpu_ms prepare={prepare} index={index} output={output}");
+    }
     let workers = ibcmd_parallel::install_memory_bound_or_inline(rayon::current_num_threads);
     eprintln!(
-        "descriptor_ms workers={workers} prepare={:.3} index={:.3} output={:.3}",
+        "\ndescriptor_ms workers={workers} prepare={:.3} index={:.3} output={:.3} projection={:.3}",
         prepare.as_secs_f64() * 1000.,
         index.as_secs_f64() * 1000.,
-        output.as_secs_f64() * 1000.
+        output.as_secs_f64() * 1000.,
+        projection.as_secs_f64() * 1000.
     );
 }

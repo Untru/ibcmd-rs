@@ -486,6 +486,10 @@ pub(super) struct LegacyNames<'a> {
 /// What the index was built from.
 #[derive(Debug, Default, Clone, Serialize)]
 pub(super) struct ModelIndexReport {
+    /// Wall time of the parallel resolution and XML pass within the index stage.
+    #[cfg(test)]
+    #[serde(skip)]
+    projection: std::time::Duration,
     /// Rows read through `object_names`, by kind.
     pub(super) rows_by_kind: BTreeMap<String, usize>,
     /// Top-level rows of kinds without `object_names`, named from their
@@ -1138,6 +1142,8 @@ impl ModelExport {
         // Resolve and serialize each selected descriptor in one
         // worker, freeing the IR before the next job. Keep any errors local
         // to this descriptor for the normal ordered validation/output pass.
+        #[cfg(test)]
+        let projection_start = std::time::Instant::now();
         let prepared_rows = parallel::install_memory_bound_or_inline(|| {
             prepared_rows
                 .into_par_iter()
@@ -1147,6 +1153,10 @@ impl ModelExport {
                 })
                 .collect()
         });
+        #[cfg(test)]
+        {
+            report.projection = projection_start.elapsed();
+        }
 
         Ok(Self {
             context,
