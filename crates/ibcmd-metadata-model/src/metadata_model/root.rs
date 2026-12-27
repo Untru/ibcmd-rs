@@ -755,6 +755,7 @@ fn properties_tuple(
             }
         }
     } else {
+        use cfg::WindowMigration as Pair;
         use ibcmd_schema::configuration_v85_projection as v85;
         for name in v85::AUXILIARY_FORM_NAMES {
             require_default(p, name, &[], &context.version)?;
@@ -766,10 +767,13 @@ fn properties_tuple(
             ),
             ("ClientApplicationTheme", &[v85::THEME][..]),
             (
-                "ClientApplicationWindowsOpenVariant",
-                &["OpenDataInTabs", "OpenDataInDialogs"][..],
+                cfg::F_WINDOWS_OPEN_VARIANT.0,
+                &[Pair::TABS.window, Pair::DIALOGS.window][..],
             ),
-            ("Version85InterfaceMigrationMode", &["Use", "DontUse"][..]),
+            (
+                cfg::F_INTERFACE_MIGRATION.0,
+                &[Pair::TABS.migration, Pair::DIALOGS.migration][..],
+            ),
         ] {
             require_default(p, name, expected, &context.version)?;
         }
@@ -909,15 +913,8 @@ fn properties_tuple(
         }
     }
     if shape == ConfigurationShape::V76 {
-        let (dialogs, dont_use) = if v79
-            && p.child("ClientApplicationWindowsOpenVariant").is_none()
-            && p.child("Version85InterfaceMigrationMode").is_none()
-        {
-            (1, 1)
-        } else {
-            v76_window_and_migration(p)?
-        };
-        extra.extend([Brace::num(dialogs), Brace::num(dont_use)]);
+        let pair = v76_window_and_migration(p, schema.profile)?;
+        extra.extend([Brace::num(pair.code), Brace::num(pair.code)]);
         if v79 {
             extra.extend(v79_tail_from_xml(p, extension, extension_compatibility)?);
         }
@@ -947,27 +944,22 @@ fn properties_tuple(
     Ok(tuple)
 }
 
-/// Fields 67 and 68 of the 8.5 tuple: `0,0` for `OpenDataInTabs` with the
-/// 8.5 interface migration (БСП 3.2.1.356 under 8.5.1.1150), `1,1` for
-/// `OpenDataInDialogs` with `DontUse` -- what 8.5.1.1529 stored for a tree
-/// that names neither property, and what 8.5 prints for a configuration
-/// without them (`mssql_dump::refs::configuration_properties_8_5_1`). Which
-/// field holds which is not known, so only these two pairs are written.
-fn v76_window_and_migration(p: &Element) -> Result<(i64, i64)> {
-    let text = |name: &str, default: &'static str| match text_of(p, name) {
-        "" => default,
-        text => text,
-    };
-    match (
-        text("ClientApplicationWindowsOpenVariant", "OpenDataInTabs"),
-        text("Version85InterfaceMigrationMode", "Use"),
-    ) {
-        ("OpenDataInTabs", "Use") => Ok((0, 0)),
-        ("OpenDataInDialogs", "DontUse") => Ok((1, 1)),
-        (window, migration) => bail!(
-            "Configuration <ClientApplicationWindowsOpenVariant> {window:?} with <Version85InterfaceMigrationMode> {migration:?}: no 8.5 tuple on record stores them"
-        ),
-    }
+fn v76_window_and_migration(p: &Element, profile: ProfileId) -> Result<cfg::WindowMigration> {
+    let value = |id: ibcmd_format_schema::FieldId| p.child(id.0).map(|child| child.text.trim());
+    let window = value(cfg::F_WINDOWS_OPEN_VARIANT);
+    let migration = value(cfg::F_INTERFACE_MIGRATION);
+    cfg::WindowMigration::from_xml(profile, window, migration).ok_or_else(|| {
+        let defaults = cfg::WindowMigration::TABS;
+        anyhow!(
+            "Configuration <{}> {:?} with <{}> {:?}: no 8.5 tuple on record stores them",
+            cfg::F_WINDOWS_OPEN_VARIANT.0,
+            window.filter(|s| !s.is_empty()).unwrap_or(defaults.window),
+            cfg::F_INTERFACE_MIGRATION.0,
+            migration
+                .filter(|s| !s.is_empty())
+                .unwrap_or(defaults.migration),
+        )
+    })
 }
 
 /// Refuse a known interface lexeme unavailable in the selected XML edition.
@@ -2048,6 +2040,58 @@ mod tests {
             ] {
                 assert!(tuple(changed, shape).is_err(), "{shape:?}: {changed}");
             }
+        }
+        // Each spelling alone projects to the same pair. Even equal values
+        // cannot be supplied twice, in either document order.
+        for (alias, canonical, value) in [
+            (
+                "ClientApplicationWindowsOpeningVariant",
+                "ClientApplicationWindowsOpenVariant",
+                "OpenDataInDialogs",
+            ),
+            (
+                "InterfaceVersion85ConvertationMode",
+                "Version85InterfaceMigrationMode",
+                "DontUse",
+            ),
+        ] {
+            let early_only = old_defaults.replace(canonical, alias);
+            let duplicate = format!("<{alias}>{value}</{alias}>");
+            for shape in [
+                ConfigurationShape::V67,
+                ConfigurationShape::V68,
+                ConfigurationShape::V76,
+            ] {
+                assert_eq!(
+                    tuple(&early_only, shape).unwrap(),
+                    tuple(old_defaults, shape).unwrap()
+                );
+                for input in [
+                    format!("{duplicate}{old_defaults}"),
+                    format!("{old_defaults}{duplicate}"),
+                ] {
+                    let error = tuple(&input, shape).unwrap_err().to_string();
+                    assert!(
+                        error.contains("duplicates another property"),
+                        "{shape:?}: {error}"
+                    );
+                }
+            }
+        }
+        for mode in ["Use", "Future"] {
+            let input = old_defaults.replace("DontUse", mode);
+            let error = tuple(&input, ConfigurationShape::V76)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Version85InterfaceMigrationMode")
+                    && error.contains(if mode == "Use" {
+                        "no 8.5 tuple on record"
+                    } else {
+                        "has unsupported storage in XML"
+                    }),
+                "{mode}: {error}"
+            );
         }
         for (window, migration, code) in [
             ("OpenDataInTabs", "Use", "0"),
