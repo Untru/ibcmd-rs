@@ -586,28 +586,55 @@ fn unavailable_use_always_keeps_alternative_xml_221() {
     check_unavailable_path(21, true);
 }
 
-const LIST_FORM: &str = "Catalogs/CovErpParityZeroCode/Forms/ListForm/Ext/Form.xml";
+struct CatalogList {
+    build: &'static str,
+    minor: u16,
+    owner: &'static str,
+    field: &'static str,
+    label: &'static str,
+    other: &'static str,
+}
 
-fn catalog_list_source(with_code: bool) -> tempfile::TempDir {
+const ZERO_CODE: CatalogList = CatalogList {
+    build: "8.5.1.1529",
+    minor: 21,
+    owner: "CovErpParityZeroCode",
+    field: "Code",
+    label: "Код",
+    other: "Description",
+};
+
+const ZERO_DESC: CatalogList = CatalogList {
+    build: "8.3.27.2214",
+    minor: 20,
+    owner: "CovErpParityZeroDesc",
+    field: "Description",
+    label: "Наименование",
+    other: "Code",
+};
+
+fn catalog_list_source(case: &CatalogList, length: Option<u16>) -> (tempfile::TempDir, String) {
     use std::fs;
 
     let native = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        .join("../../tests/fixtures/1c-fixtures/coverage")
+        .join(case.build)
+        .join("combined/native");
     let input = tempfile::tempdir().unwrap();
     let root = input.path();
     // Isolate this list from unrelated forms, retaining the native language order.
     let config = fs::read_to_string(native.join("Configuration.xml")).unwrap();
     let (head, rest) = config.split_once("<ChildObjects>").unwrap();
     let (children, tail) = rest.split_once("</ChildObjects>").unwrap();
+    let owner = case.owner;
+    let catalog_entry = format!("<Catalog>{owner}</Catalog>");
     let selected: String = children
         .split_inclusive('\n')
         .filter(|line| {
             matches!(
                 line.trim(),
-                "" | "<Language>Русский</Language>"
-                    | "<Language>English</Language>"
-                    | "<Catalog>CovErpParityZeroCode</Catalog>"
-            )
+                "" | "<Language>Русский</Language>" | "<Language>English</Language>"
+            ) || line.trim() == catalog_entry
         })
         .collect();
     fs::write(
@@ -615,37 +642,41 @@ fn catalog_list_source(with_code: bool) -> tempfile::TempDir {
         format!("{head}<ChildObjects>{selected}</ChildObjects>{tail}"),
     )
     .unwrap();
+    let list = format!("Catalogs/{owner}/Forms/ListForm");
+    let form_path = format!("{list}/Ext/Form.xml");
     for name in [
         "Languages/Русский.xml",
         "Languages/English.xml",
-        "Catalogs/CovErpParityZeroCode/Forms/ListForm.xml",
-        LIST_FORM,
+        &format!("{list}.xml"),
+        &form_path,
     ] {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::copy(native.join(name), path).unwrap();
     }
-    let catalog = "Catalogs/CovErpParityZeroCode.xml";
-    let mut descriptor = fs::read_to_string(native.join(catalog)).unwrap();
-    let zero = "<CodeLength>0</CodeLength>";
-    assert!(descriptor.contains(zero));
-    if with_code {
-        descriptor = descriptor.replace(zero, "<CodeLength>9</CodeLength>");
+    let catalog = format!("Catalogs/{owner}.xml");
+    let mut descriptor = fs::read_to_string(native.join(&catalog)).unwrap();
+    let tag = format!("{}Length", case.field);
+    let zero = format!("<{tag}>0</{tag}>");
+    assert_eq!(descriptor.matches(&zero).count(), 1);
+    if let Some(length) = length {
+        descriptor = descriptor.replace(&zero, &format!("<{tag}>{length}</{tag}>"));
     }
     fs::write(root.join(catalog), descriptor).unwrap();
-    input
+    (input, form_path)
 }
 
-fn check_catalog_list_code(with_code: bool) {
-    let input = catalog_list_source(with_code);
+fn check_catalog_list(case: &CatalogList, length: Option<u16>) {
+    let (input, form_path) = catalog_list_source(case, length);
     let source = read_xml_source(input.path(), ReaderLimits::default()).unwrap();
-    let rich = "<DataPath>~Список.Code~Список.Код</DataPath>";
+    let (field, label) = (case.field, case.label);
+    let rich = format!("<DataPath>~Список.{field}~Список.{label}</DataPath>");
     assert!(
-        std::str::from_utf8(bytes(&source, LIST_FORM))
+        std::str::from_utf8(bytes(&source, &form_path))
             .unwrap()
-            .contains(rich)
+            .contains(&rich)
     );
-    let options = options(21);
+    let options = options(case.minor);
     let project = read_directory_source(input.path())
         .unwrap()
         .xml_to_edt(&options)
@@ -656,35 +687,54 @@ fn check_catalog_list_code(with_code: bool) {
     assert_eq!(original.tree, source);
 
     let returned = edt_to_xml(&Project::from_tree(clean).unwrap(), &options).unwrap();
-    let form = std::str::from_utf8(bytes(&returned.tree, LIST_FORM)).unwrap();
-    assert!(form.contains(if with_code {
-        "<DataPath>Список.Code</DataPath>"
+    let form = std::str::from_utf8(bytes(&returned.tree, &form_path)).unwrap();
+    let expected = if length.is_some() {
+        assert!(
+            read_native_data_path_annotation(
+                bytes(&returned.tree, "ConfigDumpInfo.xml"),
+                FormatVersion::new(2, case.minor)
+            )
+            .unwrap()
+            .is_some()
+        );
+        format!("<DataPath>Список.{field}</DataPath>")
     } else {
         rich
-    }));
-    assert!(form.contains("<DataPath>Список.Description</DataPath>"));
-    // When Code is available, only the manifest can recover the alternative.
-    let body = form_body(&returned.tree, 21, "CovErpParityZeroCode");
-    let code = body.items[0]
+    };
+    assert!(form.contains(&expected));
+    assert!(form.contains(&format!("<DataPath>Список.{}</DataPath>", case.other)));
+    // Available fields need the annotation to restore the alternative on reread.
+    let body = form_body(&returned.tree, case.minor, case.owner);
+    let item = body.items[0]
         .children
         .iter()
-        .find(|item| item.name == "Код")
+        .find(|item| item.name == label)
         .unwrap();
-    let Some(PropertyValue::DataPath(path)) = code.get(ff::F_DATA_PATH) else {
-        panic!("missing compound catalog code path");
+    let Some(PropertyValue::DataPath(path)) = item.get(ff::F_DATA_PATH) else {
+        panic!("missing compound catalog {field} path");
     };
-    assert_eq!(path.segments, ["Список", "Code"]);
-    assert_eq!(path.extra_paths, ["Список.Код"]);
+    assert_eq!(path.segments, ["Список", field]);
+    assert_eq!(path.extra_paths, [format!("Список.{label}")]);
 }
 
 #[test]
 fn catalog_list_zero_length_code_keeps_alternative_xml_221() {
-    check_catalog_list_code(false);
+    check_catalog_list(&ZERO_CODE, None);
 }
 
 #[test]
 fn catalog_list_available_code_restores_alternative_xml_221() {
-    check_catalog_list_code(true);
+    check_catalog_list(&ZERO_CODE, Some(9));
+}
+
+#[test]
+fn catalog_list_zero_length_description_keeps_alternative_xml_220() {
+    check_catalog_list(&ZERO_DESC, None);
+}
+
+#[test]
+fn catalog_list_available_description_restores_alternative_xml_220() {
+    check_catalog_list(&ZERO_DESC, Some(25));
 }
 
 #[test]
