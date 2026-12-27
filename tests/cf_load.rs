@@ -1239,8 +1239,9 @@ fn explicit_catalog_edit_survives_reload() {
             String::from_utf8_lossy(&result.stderr)
         );
     };
+    let before = fs::read(&*base).unwrap();
     let load_edit = |target: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
             .args([
                 "--telemetry",
                 "cf",
@@ -1253,7 +1254,13 @@ fn explicit_catalog_edit_survives_reload() {
             .arg(&*tree)
             .arg(target)
             .output()
-            .unwrap()
+            .unwrap();
+        assert!(
+            fs::read(&*base).unwrap() == before,
+            "cf load changed the base for {}",
+            target.display()
+        );
+        result
     };
     export(&base, &tree);
     let path = tree.join("Catalogs/CovTemplate.xml");
@@ -1273,7 +1280,6 @@ fn explicit_catalog_edit_survives_reload() {
         );
         assert!(!out.exists());
     }
-    let before = fs::read(&*base).unwrap();
     for (field, value) in [
         ("CodeLength", "9"),
         ("LevelCount", "2"),
@@ -1286,7 +1292,6 @@ fn explicit_catalog_edit_survives_reload() {
             fs::write(&path, original.replace(&tag, &replacement)).unwrap();
             let refused = load_edit(&out);
             assert!(!refused.status.success() && !out.exists(), "{field}");
-            assert!(fs::read(&*base).unwrap() == before);
         }
     }
     let edited = original.replace(
@@ -1297,7 +1302,6 @@ fn explicit_catalog_edit_survives_reload() {
     fs::write(&path, edited).unwrap();
     // A valid catalog edit must not be published if a sibling module lost a
     // required flag. Restore the module before trying the next invalid input.
-    let before = fs::read(&*base).unwrap();
     for (module, value) in [
         ("CovServer_true", "true"),
         ("CovClientOrdinaryApplication_false", "false"),
@@ -1320,7 +1324,6 @@ fn explicit_catalog_edit_survives_reload() {
             "{module}: {message}"
         );
         assert!(!out.exists(), "{module}");
-        assert!(fs::read(&*base).unwrap() == before, "{module} changed base");
         fs::write(module_path, saved).unwrap();
     }
     let check_reload = |target: &Path| {
