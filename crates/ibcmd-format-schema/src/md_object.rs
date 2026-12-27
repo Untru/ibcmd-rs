@@ -246,13 +246,14 @@ impl ActionOnConfigurationObjectMissing {
 }
 
 /// `ActionOnConfigurationExtensionChangeError` wire codes (`Error=0`,
-/// `Warning=1`, `Ignore=2`).
+/// `Warning=1`, `Ignore=2`, `Auto=3`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ActionOnConfigurationExtensionChangeError {
     Error,
     #[default]
     Warning,
     Ignore,
+    Auto,
 }
 
 impl ActionOnConfigurationExtensionChangeError {
@@ -261,6 +262,7 @@ impl ActionOnConfigurationExtensionChangeError {
             Self::Error => "0",
             Self::Warning => "1",
             Self::Ignore => "2",
+            Self::Auto => "3",
         }
     }
 
@@ -269,6 +271,7 @@ impl ActionOnConfigurationExtensionChangeError {
             Self::Error => "Error",
             Self::Warning => "Warning",
             Self::Ignore => "Ignore",
+            Self::Auto => "Auto",
         }
     }
 
@@ -277,6 +280,7 @@ impl ActionOnConfigurationExtensionChangeError {
             "0" => Some(Self::Error),
             "1" => Some(Self::Warning),
             "2" => Some(Self::Ignore),
+            "3" => Some(Self::Auto),
             _ => None,
         }
     }
@@ -286,6 +290,7 @@ impl ActionOnConfigurationExtensionChangeError {
             "Error" => Some(Self::Error),
             "Warning" => Some(Self::Warning),
             "Ignore" => Some(Self::Ignore),
+            "Auto" => Some(Self::Auto),
             _ => None,
         }
     }
@@ -329,6 +334,11 @@ pub const ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR_VALUES: ValueMap = Valu
         brace: "2",
         xml: Some("Ignore"),
         edt: Some("Ignore"),
+    },
+    EnumEntry {
+        brace: "3",
+        xml: Some("Auto"),
+        edt: Some("Auto"),
     },
 ]);
 
@@ -548,6 +558,9 @@ pub enum MdClass {
     CommonTemplate,
     StyleItem,
     PaletteColor,
+    Queue,
+    QueueAttribute,
+    QueueDimension,
     Interface,
     BasicCommand,
     CommonCommand,
@@ -832,6 +845,9 @@ pub fn class_schema(class: MdClass) -> Option<&'static ClassSchema> {
         MdClass::CommonTemplate => Some(&crate::common_template::COMMON_TEMPLATE),
         MdClass::StyleItem => Some(&crate::style_item::STYLE_ITEM),
         MdClass::PaletteColor => Some(&crate::palette_color::PALETTE_COLOR),
+        MdClass::Queue => Some(&crate::queue::QUEUE),
+        MdClass::QueueAttribute => Some(&crate::queue::QUEUE_ATTRIBUTE),
+        MdClass::QueueDimension => Some(&crate::queue::QUEUE_DIMENSION),
         MdClass::Interface => Some(&crate::interface::INTERFACE),
         MdClass::BasicCommand => Some(&crate::common_command::BASIC_COMMAND),
         MdClass::CommonCommand => Some(&crate::common_command::COMMON_COMMAND),

@@ -305,21 +305,30 @@ pub fn decode_db_object_names(row: &Brace, spec: &DbObjectWireSpec) -> Result<Ir
             }
             DbCollectionKind::SimpleInline(kind) => {
                 let schema = ResolvedSchema::resolve_cached(kind, ProfileId::V8_3_27);
-                let header_slot = schema
+                let (header_slot, is_typed_header) = schema
                     .revision
                     .slots
                     .iter()
-                    .position(|slot| {
-                        matches!(slot, SlotAccounting::Header | SlotAccounting::WrappedHeader)
+                    .enumerate()
+                    .find_map(|(i, slot)| match slot {
+                        SlotAccounting::Header | SlotAccounting::WrappedHeader => Some((i, false)),
+                        SlotAccounting::TypedHeader(_) => Some((i, true)),
+                        _ => None,
                     })
                     .ok_or_else(|| anyhow!("missing child header"))?;
                 for stored in members {
                     let tuple = inline_tuple(stored)?;
-                    let head = MdObjectHeader::decode(item(
+                    let slot_node = item(
                         as_list(tuple, kind.xml_name())?,
                         header_slot,
                         kind.xml_name(),
-                    )?)?;
+                    )?;
+                    let header_node = if is_typed_header {
+                        item(as_list(slot_node, "typed header")?, 1, "typed header")?
+                    } else {
+                        slot_node
+                    };
+                    let head = MdObjectHeader::decode(header_node)?;
                     let mut child = IrObject::new(kind, &head.uuid);
                     child.set(F_NAME, IrValue::Str(head.name.clone()));
                     child.header = Some(head);
@@ -368,10 +377,16 @@ pub fn decode_db_object_row(
 
     // An 8.5 writer can store a newer report under 8.3.27 compatibility.
     // Decode its full row before projecting it to the requested dialect.
-    let owner_profile = if matches!(spec.kind, ObjectKind::Report | ObjectKind::ExternalReport)
-        && owner_tag == spec.modern_owner_tag
-    {
-        profile.max(ibcmd_format_schema::report::AUXILIARY_VARIANT_FORM_FIELD.min_profile)
+    let owner_profile = if matches!(spec.kind, ObjectKind::Report | ObjectKind::ExternalReport) {
+        if spec.kind == ObjectKind::Report && owner_tag == "21" {
+            profile.max(ibcmd_format_schema::report::MAIN_ANALYTICS_SYSTEM_SCHEMA_FIELD.min_profile)
+        } else if (spec.kind == ObjectKind::Report && owner_tag == "20")
+            || (spec.kind == ObjectKind::ExternalReport && owner_tag == spec.modern_owner_tag)
+        {
+            profile.max(ibcmd_format_schema::report::AUXILIARY_VARIANT_FORM_FIELD.min_profile)
+        } else {
+            profile
+        }
     } else {
         profile
     };

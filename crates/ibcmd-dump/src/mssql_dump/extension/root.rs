@@ -253,6 +253,60 @@ pub(crate) fn extension_root_xml(
         "KeepMappingToExtendedConfigurationObjectsByIDs",
         Some(keep_mapping),
     );
+    if xml_222 {
+        let (default_check_action, type_reduction, missing_actions) = if fields.len()
+            == cfg::V79.arity
+        {
+            let check_raw = field(77, "DefaultExtensionPropertyCheckAction")?;
+            let check = ibcmd_format_schema::md_object::ACTION_ON_CONFIGURATION_OBJECT_MISSING_VALUES
+                    .from_brace(check_raw)
+                    .and_then(|entry| entry.xml)
+                    .ok_or_else(|| {
+                        ExtensionRootRejection::new(
+                            uuid,
+                            "extension_root_invalid_default_check_action",
+                            format!("unsupported DefaultExtensionPropertyCheckAction `{check_raw}` in field[77]"),
+                        )
+                    })?;
+            let reduction_raw = field(79, "TypeReductionByConfigurationExtensionMode")?;
+            let reduction = cfg::TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE_VALUES
+                    .from_brace(reduction_raw)
+                    .and_then(|entry| entry.xml)
+                    .ok_or_else(|| {
+                        ExtensionRootRejection::new(
+                            uuid,
+                            "extension_root_invalid_type_reduction_mode",
+                            format!("unsupported TypeReductionByConfigurationExtensionMode `{reduction_raw}` in field[79]"),
+                        )
+                    })?;
+            let missing_raw = field(78, "ActionOnExtendedConfigurationObjectsMissing")?;
+            let missing = extended_objects_missing_xml(missing_raw).ok_or_else(|| {
+                    ExtensionRootRejection::new(
+                        uuid,
+                        "extension_root_invalid_missing_objects_actions",
+                        format!("invalid ActionOnExtendedConfigurationObjectsMissing `{missing_raw}` in field[78]"),
+                    )
+                })?;
+            (check, reduction, missing)
+        } else {
+            (
+                "Warning",
+                "TransformValues",
+                default_extended_objects_missing_xml(),
+            )
+        };
+        push_optional_simple_property_xml(
+            &mut insert,
+            "DefaultExtensionPropertyCheckAction",
+            Some(default_check_action),
+        );
+        push_optional_simple_property_xml(
+            &mut insert,
+            "TypeReductionByConfigurationExtensionMode",
+            Some(type_reduction),
+        );
+        insert.push_str(&missing_actions);
+    }
     let name_prefix_raw = field(cfg::EXTENSION_NAME_PREFIX_SLOT, cfg::F_NAME_PREFIX.0)?;
     let name_prefix = parse_1c_quoted_string(name_prefix_raw).ok_or_else(|| {
         ExtensionRootRejection::new(
@@ -650,6 +704,73 @@ fn default_roles(field: &str, object_refs: &BTreeMap<String, String>) -> Option<
     Some(roles)
 }
 
+fn format_extended_objects_missing_xml(actions: &BTreeMap<i64, &'static str>) -> Option<String> {
+    let mut xml = String::from("\t\t\t<ActionOnExtendedConfigurationObjectsMissing>\r\n");
+    for &(key, tag) in cfg::EXTENDED_OBJECTS_MISSING_XML_ORDER {
+        let value = *actions.get(&key)?;
+        xml.push_str(&format!("\t\t\t\t<xr:{tag}>{value}</xr:{tag}>\r\n"));
+    }
+    xml.push_str("\t\t\t</ActionOnExtendedConfigurationObjectsMissing>\r\n");
+    Some(xml)
+}
+
+fn default_extended_objects_missing_xml() -> String {
+    let mut actions = BTreeMap::new();
+    for &(key, _, default_code) in cfg::EXTENDED_OBJECTS_MISSING_WIRE_SLOTS {
+        let value = match default_code {
+            0 => "Error",
+            1 => "Warning",
+            2 => "Ignore",
+            3 => "Auto",
+            _ => unreachable!(),
+        };
+        actions.insert(key, value);
+    }
+    format_extended_objects_missing_xml(&actions).expect("all default keys present")
+}
+
+fn extended_objects_missing_xml(field: &str) -> Option<String> {
+    use ibcmd_format_schema::configuration_root::V79_OPTION_CLASS;
+    use ibcmd_format_schema::md_object::ACTION_ON_CONFIGURATION_OBJECT_MISSING_VALUES;
+
+    let node = ibcmd_restructure::brace::parse_row(field.as_bytes()).ok()?;
+    let items = node.as_list()?;
+    if items.len() != 5 || items.first().and_then(|n| n.as_atom()) != Some("4") {
+        return None;
+    }
+    let mut actions = BTreeMap::new();
+    for entry in &items[1..] {
+        let pair = entry.as_list()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        let key_pair = pair[0].as_list()?;
+        if key_pair.len() != 2 || key_pair[0].as_str() != Some("N") {
+            return None;
+        }
+        let key = key_pair[1].as_atom()?.parse::<i64>().ok()?;
+        let val_wrap = pair[1].as_list()?;
+        if val_wrap.len() != 3
+            || val_wrap[0].as_str() != Some("#")
+            || val_wrap[1].as_atom() != Some(V79_OPTION_CLASS)
+        {
+            return None;
+        }
+        let inner = val_wrap[2].as_list()?;
+        if inner.len() != 2 || inner[0].as_atom() != Some(V79_OPTION_CLASS) {
+            return None;
+        }
+        let code = inner[1].as_atom()?;
+        let xml_name = ACTION_ON_CONFIGURATION_OBJECT_MISSING_VALUES
+            .from_brace(code)?
+            .xml?;
+        if actions.insert(key, xml_name).is_some() {
+            return None;
+        }
+    }
+    format_extended_objects_missing_xml(&actions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,6 +987,96 @@ mod tests {
             assert_eq!(fields[Layout::INTERFACE_MODE], Brace::num(first));
             assert_eq!(fields[Layout::V76_INTERFACE_MODE], Brace::num(second));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn extension_root_222_round_trips_resilience_properties() -> anyhow::Result<()> {
+        use ibcmd_metadata_model::metadata_model::{
+            DescriptorContext, ObjectXml, brace::serialize, root, xml::MetadataXml,
+        };
+
+        let xml = format!(
+            r#"<MetaDataObject version="2.22"><Configuration uuid="{ROOT_UUID}">
+              <InternalInfo>
+                <xr:ContainedObject><xr:ClassId>9cd510cd-abfc-11d4-9434-004095e12fc7</xr:ClassId><xr:ObjectId>10000000-0000-4000-8000-000000000001</xr:ObjectId></xr:ContainedObject>
+                <xr:ContainedObject><xr:ClassId>9fcd25a0-4822-11d4-9414-008048da11f9</xr:ClassId><xr:ObjectId>10000000-0000-4000-8000-000000000002</xr:ObjectId></xr:ContainedObject>
+                <xr:ContainedObject><xr:ClassId>e3687481-0a87-462c-a166-9f34594f9bba</xr:ClassId><xr:ObjectId>10000000-0000-4000-8000-000000000003</xr:ObjectId></xr:ContainedObject>
+                <xr:ContainedObject><xr:ClassId>9de14907-ec23-4a07-96f0-85521cb6b53b</xr:ClassId><xr:ObjectId>10000000-0000-4000-8000-000000000004</xr:ObjectId></xr:ContainedObject>
+                <xr:ContainedObject><xr:ClassId>51f2d5d8-ea4d-4064-8892-82951750031e</xr:ClassId><xr:ObjectId>10000000-0000-4000-8000-000000000005</xr:ObjectId></xr:ContainedObject>
+                <xr:ContainedObject><xr:ClassId>e68182ea-4237-4383-967f-90c1e3370bc7</xr:ClassId><xr:ObjectId>10000000-0000-4000-8000-000000000006</xr:ObjectId></xr:ContainedObject>
+                <xr:ContainedObject><xr:ClassId>fb282519-d103-4dd3-bc12-cb271d631dfc</xr:ClassId><xr:ObjectId>10000000-0000-4000-8000-000000000007</xr:ObjectId></xr:ContainedObject>
+              </InternalInfo>
+              <Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging>
+                <Name>ResProbe</Name>
+                <Synonym/>
+                <Comment/>
+                <ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>
+                <ActionOnConfigurationObjectMissing>Auto</ActionOnConfigurationObjectMissing>
+                <KeepMappingToExtendedConfigurationObjectsByIDs>true</KeepMappingToExtendedConfigurationObjectsByIDs>
+                <DefaultExtensionPropertyCheckAction>Auto</DefaultExtensionPropertyCheckAction>
+                <TypeReductionByConfigurationExtensionMode>Deny</TypeReductionByConfigurationExtensionMode>
+                <ActionOnExtendedConfigurationObjectsMissing>
+                  <xr:AdoptedObject>Error</xr:AdoptedObject>
+                  <xr:NotifiedObject>Warning</xr:NotifiedObject>
+                  <xr:CheckedObject>Ignore</xr:CheckedObject>
+                  <xr:ExtendedObject>Auto</xr:ExtendedObject>
+                </ActionOnExtendedConfigurationObjectsMissing>
+                <NamePrefix>Res_</NamePrefix>
+                <ConfigurationExtensionCompatibilityMode>Version8_5_4</ConfigurationExtensionCompatibilityMode>
+                <ScriptVariant>Russian</ScriptVariant>
+                <Vendor/>
+                <Version/>
+                <Caption/>
+                <ShortCaption/>
+                <BriefInformation/>
+                <DetailedInformation/>
+                <Copyright/>
+                <VendorInformationAddress/>
+                <ConfigurationInformationAddress/>
+              </Properties>
+              <ChildObjects/>
+            </Configuration></MetaDataObject>"#
+        );
+        let parsed = MetadataXml::parse(xml.as_bytes())?;
+        let object = ObjectXml {
+            element: parsed.object()?,
+            kind: "Configuration",
+            uuid: ROOT_UUID.into(),
+            name: "ResProbe".into(),
+            path: std::path::Path::new("Configuration.xml"),
+        };
+        let descriptor = root::compile(&object, &DescriptorContext::standalone("2.22"))?;
+        let normalized = super::super::normalize_descriptor(&serialize(&descriptor))?;
+        let module = normalized.adopted[0].uuid.clone();
+        let context = ExtensionContext::new(normalized.adopted).with_root_header(Some(module));
+        let out = extension_root_xml(
+            &context,
+            &normalized.text,
+            ROOT_UUID,
+            &BTreeMap::new(),
+            InfobaseConfigSourceVersion::V2_22,
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .expect("compiled extension root");
+        let exported = MetadataXml::parse(out.as_bytes())?;
+        let props = exported.object()?.child("Properties").unwrap();
+        assert_eq!(
+            props.child_text("DefaultExtensionPropertyCheckAction"),
+            Some("Auto")
+        );
+        assert_eq!(
+            props.child_text("TypeReductionByConfigurationExtensionMode"),
+            Some("Deny")
+        );
+        let missing = props
+            .child("ActionOnExtendedConfigurationObjectsMissing")
+            .expect("ActionOnExtendedConfigurationObjectsMissing");
+        assert_eq!(missing.child_text("AdoptedObject"), Some("Error"));
+        assert_eq!(missing.child_text("NotifiedObject"), Some("Warning"));
+        assert_eq!(missing.child_text("CheckedObject"), Some("Ignore"));
+        assert_eq!(missing.child_text("ExtendedObject"), Some("Auto"));
         Ok(())
     }
 

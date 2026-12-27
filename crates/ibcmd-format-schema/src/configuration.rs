@@ -114,6 +114,55 @@ pub static BINARY_DATA_BLOCK_STORAGE_USE_MODE_VALUES: ValueMap = ValueMap::new(&
     },
 ]);
 
+pub static DYNAMIC_DATA_RESTRUCTURING_USE_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Use"),
+        edt: Some("Use"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DontUse"),
+        edt: Some("DontUse"),
+    },
+]);
+
+pub static TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("TransformValues"),
+        edt: Some("TransformValues"),
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("DeleteData"),
+        edt: Some("DeleteData"),
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("Deny"),
+        edt: Some("Deny"),
+    },
+]);
+
+/// Wire keys in `Configuration` V79 slot 78 (`ActionOnExtendedConfigurationObjectsMissing`),
+/// ordered as stored in the brace map (`103..=100`), with their Designer XML element names
+/// and measured 8.5.4 default wire codes (`Error=0`, `Warning=1`, `Ignore=2`, `Auto=3`).
+pub const EXTENDED_OBJECTS_MISSING_WIRE_SLOTS: &[(i64, &str, i64)] = &[
+    (103, "ExtendedObject", 0),
+    (102, "CheckedObject", 0),
+    (101, "NotifiedObject", 1),
+    (100, "AdoptedObject", 1),
+];
+
+/// XML child order inside `<ActionOnExtendedConfigurationObjectsMissing>` (`100..=103`).
+pub const EXTENDED_OBJECTS_MISSING_XML_ORDER: &[(i64, &str)] = &[
+    (100, "AdoptedObject"),
+    (101, "NotifiedObject"),
+    (102, "CheckedObject"),
+    (103, "ExtendedObject"),
+];
+
 pub static OBJECT_AUTONUMERATION_MODE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
