@@ -3814,6 +3814,7 @@ fn dump_table_rows_with_options_mode(
     }
 
     let active_extension = extension::active();
+    let mut field_rows = Vec::new();
     let model_export = if extract_metadata_xml {
         let plan = model_export::ModelPlan::from_inputs(
             &rows,
@@ -3836,6 +3837,7 @@ fn dump_table_rows_with_options_mode(
                 template_refs: &template_refs,
             };
             let complete = plan.names_from_rows_alone(metadata_texts);
+            field_rows = field_reference_rows(&plan, &rows);
             match model_export::ModelExport::build(
                 plan,
                 &rows,
@@ -3857,6 +3859,7 @@ fn dump_table_rows_with_options_mode(
     };
     if let Some(model) = &model_export {
         model.validate_reference_publication(&file_names_owned)?;
+        validate_selected_fields(model, &field_rows, &file_names_owned)?;
     }
     prepare_dump_output(
         output_dir,
@@ -5566,6 +5569,7 @@ fn dump_table_rows_streamed(
     // `--model-export`: the descriptors of the modelled kinds are decoded
     // from their rows; names come from an index of the whole row set, so a
     // run that fetched only part of it keeps the legacy converters.
+    let mut field_rows = Vec::new();
     let model = if let Some(plan) = model_plan {
         let started = Instant::now();
         let model_cpu = process_cpu_ms();
@@ -5584,6 +5588,7 @@ fn dump_table_rows_streamed(
             template_refs: &template_refs,
         };
         let complete = plan.names_from_rows_alone(&index_metadata_texts);
+        field_rows = field_reference_rows(&plan, &metadata_rows);
         let active_extension = extension::active();
         let model = model_export::ModelExport::build(
             plan,
@@ -5701,6 +5706,7 @@ fn dump_table_rows_streamed(
     };
     if model_writer_enabled && let Some(model) = &model {
         model.validate_reference_publication(&convert_file_names)?;
+        validate_selected_fields(model, &field_rows, &convert_file_names)?;
     }
     prepare_dump_output(
         output_dir,
@@ -6688,6 +6694,53 @@ fn merge_config_rows_by_file_name(
     rows.into_values().collect()
 }
 
+// Only these descriptors can contain owner-relative database field paths.
+// Keep borrowed rows across index construction, including rows whose audit
+// could not infer a kind without the root descriptor.
+fn field_reference_rows<'a>(
+    plan: &model_export::ModelPlan,
+    rows: &'a [ConfigRow],
+) -> Vec<&'a ConfigRow> {
+    let kinds = ibcmd_format_schema::ObjectKind::ALL
+        .iter()
+        .copied()
+        .filter(|kind| ibcmd_ir::db_object_codec::db_wire_spec(*kind).is_some())
+        .map(ibcmd_format_schema::ObjectKind::xml_name)
+        .collect::<BTreeSet<_>>();
+    rows.iter()
+        .filter(|row| {
+            plan.kind_of(&row.file_name)
+                .is_some_and(|kind| kinds.contains(kind))
+        })
+        .collect()
+}
+
+fn invalid_field_reference(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ibcmd_ir::InvalidWireValue>(),
+        Some(ibcmd_ir::InvalidWireValue::FieldReference { .. })
+    )
+}
+
+fn validate_selected_fields(
+    model: &model_export::ModelExport,
+    rows: &[&ConfigRow],
+    selected: &BTreeSet<String>,
+) -> Result<()> {
+    // Matching bytes reuse the indexed result. Leave other diagnostics to the
+    // ordinary row policy and exclude dependencies and unchanged descriptors.
+    for row in rows {
+        if selected.contains(&row.file_name)
+            && let Err(error) =
+                model.validate_descriptor_values(&row.file_name, &row.binary_bytes()?)
+            && invalid_field_reference(&error)
+        {
+            return Err(error).context(row.file_name.clone());
+        }
+    }
+    Ok(())
+}
+
 fn dump_table_row(context: &DumpRowContext<'_>, row: &ConfigRow) -> Result<DumpedRow> {
     let bytes = row
         .binary_bytes()
@@ -6812,6 +6865,14 @@ fn dump_table_row_bytes(
                     .or(context.model_export)
                     .and_then(|model| model.export_row(row, bytes))
             });
+        // A field belonging to another object cannot be exported by falling
+        // back to another reader. Keep the typed refusal for the caller.
+        let modelled = match modelled {
+            Some(Err(error)) if invalid_field_reference(&error) => {
+                return Err(error).context(file_name.to_owned());
+            }
+            other => other,
+        };
         // A rendered descriptor has already passed the same model decoder.
         // Keep explicit validation for fallbacks and non-rendered paths.
         let rendered = matches!(modelled, Some(Ok(_)));
