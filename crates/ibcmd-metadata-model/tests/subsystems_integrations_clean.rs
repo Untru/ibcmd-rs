@@ -1160,12 +1160,27 @@ fn stored_subsystem_projects_late_children_and_renamed_content() {
             metadata_ref_uuid(cat_id),
             metadata_ref_uuid(doc_id),
         ]);
-        assert!(
-            row.as_list().unwrap()[1]
-                .as_list()
-                .unwrap()
-                .contains(&content)
-        );
+        for wire in ["{0,0}", "{0}"] {
+            let mut empty = row.clone();
+            let fields = empty.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+            let slot = fields.iter_mut().find(|field| **field == content).unwrap();
+            *slot = parse_row(wire.as_bytes()).unwrap();
+            let direct = decode_subsystem_row(&empty, profile, &names).unwrap();
+            assert_eq!(
+                direct.get(subsystem::F_CONTENT),
+                Some(&IrValue::RefList(vec![]))
+            );
+            let stored = decode_subsystem_row(&empty, profile, &ibcmd_ir::list_storage::StoredIds)
+                .unwrap_or_else(|error| panic!("{profile:?} {wire}: {error:#}"));
+            assert_eq!(
+                encode_subsystem_row(&stored, profile, &MapResolver::default()).unwrap(),
+                empty
+            );
+            assert_eq!(
+                encode_metadata_xml_with_resolver(&stored, profile, &names).unwrap(),
+                encode_metadata_xml_with_resolver(&direct, profile, &names).unwrap()
+            );
+        }
         for (cat, doc, leaf) in [
             ("Catalog.Alpha", "Document.Beta", "OpsLeaf"),
             ("Catalog.Parts", "Document.Sale", "Details"),
