@@ -67,11 +67,30 @@ fn dump_rejects_foreign_input_field_before_writing_catalog() -> Result<()> {
             }));
         }
         let out = TestScratch::new("input-field-owner");
-        let result =
-            dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version);
+        let previous = out.join("Configuration.xml");
+        std::fs::write(&previous, b"<Previous/>")?;
+        let result = dump_table_rows_with_options_mode(
+            &out,
+            true,
+            "Config",
+            rows,
+            false,
+            false,
+            false,
+            true,
+            version,
+            RootMetadataInventoryScope::Scoped,
+            SourceAssetCompletenessScope::Scoped,
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
         let path = out.join(&relative);
         if target == owner {
             assert_eq!(result?.metadata_xml_rows, 2);
+            assert!(!previous.exists());
             assert!(
                 std::fs::read_to_string(path)?
                     .contains(&format!("<xr:Field>{}</xr:Field>", field(owner)))
@@ -85,8 +104,8 @@ fn dump_rejects_foreign_input_field_before_writing_catalog() -> Result<()> {
                 ),
                 "{error:#}"
             );
-            assert!(!out.join(format!("Catalogs/{other}.xml")).exists());
-            assert!(!path.exists());
+            assert_eq!(std::fs::read(&previous)?, b"<Previous/>");
+            assert_eq!(std::fs::read_dir(&out)?.count(), 1);
         }
     }
     Ok(())
