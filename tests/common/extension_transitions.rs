@@ -6,7 +6,19 @@ use ibcmd_rs::metadata_model::xml::parse_element_tree;
 use ibcmd_rs::mssql_extension_restructure::plan_from_source_trees_for_profile;
 use ibcmd_rs::mssql_platform_profile::MssqlNativePlatformProfile;
 use serde_json::Value;
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
+
+fn read_cfe(path: &Path) -> ibcmd_cf::archive::CfArchive {
+    let packed = fs::read(path).unwrap();
+    decode_archive_uniform(
+        std::io::Cursor::new(&packed),
+        ResourceLimits::for_input_bytes(packed.len() as u64),
+        StorageProfileId::parse("storage:cf-cli").unwrap(),
+        StorageProvenance::new("versioned CFE").unwrap(),
+        PayloadEncoding::RawDeflate,
+    )
+    .unwrap()
+}
 
 #[test]
 fn generated_extension_transitions() {
@@ -40,17 +52,7 @@ fn generated_extension_transitions() {
         )
         .unwrap();
         let state = super::measured_state(&facts);
-        let archive = |case: &str| {
-            let packed = fs::read(work.join(format!("{case}.cfe"))).unwrap();
-            decode_archive_uniform(
-                std::io::Cursor::new(&packed),
-                ResourceLimits::for_input_bytes(packed.len() as u64),
-                StorageProfileId::parse("mssql-extension-8.3.27").unwrap(),
-                StorageProvenance::new("generated versioned CFE").unwrap(),
-                PayloadEncoding::RawDeflate,
-            )
-            .unwrap()
-        };
+        let archive = |case: &str| read_cfe(&work.join(format!("{case}.cfe")));
         let before = archive("before");
         let profile = match platform {
             "8.3.27.2214" => MssqlNativePlatformProfile::Platform8_3_27_2214,
@@ -317,6 +319,7 @@ fn check_cfe_cycle(build: &str, a: &str, b: &str, expected_files: usize) {
             );
             fs::write(&file, bytes).unwrap();
         }
+        check_default_roles(&file, &expected["Configuration.xml"], &context);
         let output = temp.0.join(id);
         run(CfArgs {
             command: CfCommands::Export(CfExportArgs {
@@ -345,4 +348,35 @@ fn check_cfe_cycle(build: &str, a: &str, b: &str, expected_files: usize) {
         Verdict::Equal,
         "{build}/{a} base"
     );
+}
+
+// The native and rebuilt CFE can export identical XML even if DefaultRoles
+// has changed from Extended (3) to Recorded (2). Inspect the stored header.
+fn check_default_roles(path: &Path, xml: &[u8], context: &str) {
+    use ibcmd_format_schema::extension_properties::guid_for;
+    use ibcmd_rs::extension::adoption;
+    use ibcmd_rs::metadata_model::root::MODULE_GROUP_CLASS_ID;
+
+    let doc = parse_element_tree(xml).unwrap();
+    let cfg = doc.child("Configuration").unwrap();
+    let module = cfg
+        .child("InternalInfo")
+        .unwrap()
+        .children_named("ContainedObject")
+        .find(|e| e.child_text("ClassId") == Some(MODULE_GROUP_CLASS_ID))
+        .and_then(|e| e.child_text("ObjectId"))
+        .unwrap_or_else(|| panic!("{context} missing module group"));
+
+    // The row is keyed by the configuration, its header by the module group.
+    let archive = read_cfe(path);
+    let row = archive
+        .entry(cfg.attr("uuid").unwrap())
+        .unwrap_or_else(|| panic!("{context} missing configuration row"));
+    let text = std::str::from_utf8(row.unpacked_payload()).unwrap();
+    let header = adoption::header_of(text, module)
+        .and_then(adoption::parse)
+        .unwrap_or_else(|| panic!("{context} missing configuration header"));
+    assert!(header.adopted, "{context}");
+    let roles = guid_for("Configuration", "DefaultRoles").unwrap();
+    assert_eq!(header.state(roles), Some(3), "{context} DefaultRoles");
 }
