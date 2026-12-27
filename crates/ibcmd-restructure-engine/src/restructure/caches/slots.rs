@@ -78,6 +78,7 @@ impl OwnerSlotRole {
 pub enum SlotGate {
     Modern,
     Since8_5_1,
+    Since8_5_4,
 }
 
 /// Recipes declared by the existing table, not a bound configuration compatibility.
@@ -86,14 +87,16 @@ pub enum OwnerBranch {
     Before8_3_27,
     From8_3_27,
     From8_5_1,
+    From8_5_4,
 }
 
 impl OwnerBranch {
-    fn flags(self) -> (bool, bool) {
+    fn flags(self) -> (bool, bool, bool) {
         match self {
-            Self::Before8_3_27 => (false, false),
-            Self::From8_3_27 => (true, false),
-            Self::From8_5_1 => (true, true),
+            Self::Before8_3_27 => (false, false, false),
+            Self::From8_3_27 => (true, false, false),
+            Self::From8_5_1 => (true, true, false),
+            Self::From8_5_4 => (true, true, true),
         }
     }
 }
@@ -279,7 +282,8 @@ struct DeclaredSlot {
 fn declared_slots(
     slots: &'static [Slot],
     modern: bool,
-    since: bool,
+    since_8_5_1: bool,
+    since_8_5_4: bool,
 ) -> Result<(Vec<DeclaredSlot>, usize)> {
     let mut facts = Vec::new();
     let mut position = 0usize;
@@ -290,6 +294,7 @@ fn declared_slots(
             let (gate, nested) = match inner {
                 Slot::Modern(nested) => (SlotGate::Modern, *nested),
                 Slot::Since8_5_1(nested) => (SlotGate::Since8_5_1, *nested),
+                Slot::Since8_5_4(nested) => (SlotGate::Since8_5_4, *nested),
                 _ => break,
             };
             gates.try_reserve(1)?;
@@ -297,7 +302,7 @@ fn declared_slots(
             inner = nested;
         }
         let role = match *inner {
-            Slot::Tag(..) => OwnerSlotRole::RecordTag,
+            Slot::Tag(..) | Slot::Tag4(..) => OwnerSlotRole::RecordTag,
             Slot::Generated(category) => OwnerSlotRole::GeneratedPair(category),
             Slot::Header => OwnerSlotRole::Header,
             Slot::WrappedHeader => OwnerSlotRole::WrappedHeader,
@@ -317,7 +322,9 @@ fn declared_slots(
             Slot::ThisNode => OwnerSlotRole::ThisNode,
             Slot::Const(value) => OwnerSlotRole::Constant(value),
             Slot::Nil => OwnerSlotRole::NilSentinel,
-            Slot::Modern(_) | Slot::Since8_5_1(_) => unreachable!("gates already unwrapped"),
+            Slot::Modern(_) | Slot::Since8_5_1(_) | Slot::Since8_5_4(_) => {
+                unreachable!("gates already unwrapped")
+            }
         };
         let width = if matches!(role, OwnerSlotRole::GeneratedPair(_)) {
             2
@@ -326,7 +333,8 @@ fn declared_slots(
         };
         let stored = gates.iter().all(|gate| match gate {
             SlotGate::Modern => modern,
-            SlotGate::Since8_5_1 => since,
+            SlotGate::Since8_5_1 => since_8_5_1,
+            SlotGate::Since8_5_4 => since_8_5_4,
         });
         let range = if stored {
             let end = position
@@ -354,17 +362,23 @@ impl RecordMap {
     /// The map of `kind` for a record starting with `tag`.
     pub fn new(kind: &str, tag: i64) -> Result<Self> {
         let layout = layout(kind).with_context(|| format!("no layout for {kind}"))?;
-        let Some(Slot::Tag(old, new, latest)) = layout.slots.first().copied() else {
-            bail!("the {kind} layout does not start with its tag");
+        let (modern, since_8_5_1, since_8_5_4) = match layout.slots.first().copied() {
+            Some(Slot::Tag(old, new, latest)) => {
+                (tag != old, tag == latest && latest != new, false)
+            }
+            Some(Slot::Tag4(old, new, v851, v854)) => (
+                tag != old,
+                (tag == v851 && v851 != new) || (tag == v854 && v854 != new),
+                tag == v854 && v854 != v851,
+            ),
+            _ => bail!("the {kind} layout does not start with its tag"),
         };
-        let modern = tag != old;
-        let since_8_5_1 = tag == latest && latest != new;
         let mut map = Self {
             names: HashMap::new(),
             generated: Vec::new(),
             header: usize::MAX,
         };
-        for fact in declared_slots(layout.slots, modern, since_8_5_1)?.0 {
+        for fact in declared_slots(layout.slots, modern, since_8_5_1, since_8_5_4)?.0 {
             let Some(range) = fact.range else {
                 continue;
             };
@@ -450,19 +464,26 @@ fn inspect_layout<'a>(
         inspection.unknown = Some(UnknownLayoutReason::UnknownKind);
         return Ok(inspection);
     };
-    let Some(Slot::Tag(old, modern, latest)) = slots.first().copied() else {
-        bail!("the {kind} layout does not start with its tag");
+    let branches: Vec<(OwnerBranch, i64)> = match slots.first().copied() {
+        Some(Slot::Tag(old, modern, latest)) => vec![
+            (OwnerBranch::Before8_3_27, old),
+            (OwnerBranch::From8_3_27, modern),
+            (OwnerBranch::From8_5_1, latest),
+        ],
+        Some(Slot::Tag4(old, modern, v851, v854)) => vec![
+            (OwnerBranch::Before8_3_27, old),
+            (OwnerBranch::From8_3_27, modern),
+            (OwnerBranch::From8_5_1, v851),
+            (OwnerBranch::From8_5_4, v854),
+        ],
+        _ => bail!("the {kind} layout does not start with its tag"),
     };
-    for (branch, declared_tag) in [
-        (OwnerBranch::Before8_3_27, old),
-        (OwnerBranch::From8_3_27, modern),
-        (OwnerBranch::From8_5_1, latest),
-    ] {
+    for (branch, declared_tag) in branches {
         if declared_tag != actual_tag {
             continue;
         }
-        let (modern, since) = branch.flags();
-        let (declared, expected_width) = declared_slots(slots, modern, since)?;
+        let (modern, since_8_5_1, since_8_5_4) = branch.flags();
+        let (declared, expected_width) = declared_slots(slots, modern, since_8_5_1, since_8_5_4)?;
         let mut facts = Vec::new();
         facts.try_reserve(declared.len())?;
         for fact in declared {

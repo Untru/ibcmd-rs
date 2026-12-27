@@ -62,6 +62,8 @@ pub type StandardSections = &'static [(&'static str, i64, Codes)];
 pub enum Slot {
     /// The record version: before 8.3.27, from 8.3.27, from 8.5.1.
     Tag(i64, i64, i64),
+    /// The record version with a distinct 8.5.4 revision.
+    Tag4(i64, i64, i64, i64),
     /// Two slots: TypeId and ValueId of the generated type of a category.
     Generated(&'static str),
     /// `<md base>`
@@ -103,6 +105,8 @@ pub enum Slot {
     Modern(&'static Slot),
     /// A slot only compatibility 8.5.1 and later stores.
     Since8_5_1(&'static Slot),
+    /// A slot only compatibility 8.5.4 and later stores.
+    Since8_5_4(&'static Slot),
 }
 
 /// A record wrapper that changed with compatibility 8.3.27.
@@ -984,10 +988,10 @@ static TASK: Layout = Layout {
     ],
 };
 
-/// Report, tag 19 (18 slots) or, from compatibility 8.5.1, 20 (19 slots).
+/// Report, tag 19 (18 slots), tag 20 (19 slots, 8.5.1) or tag 21 (20 slots, 8.5.4).
 static REPORT: Layout = Layout {
     slots: &[
-        Tag(19, 19, 20),
+        Tag4(19, 19, 20, 21),
         Generated("Object"),
         WrappedHeader,
         Reference("DefaultForm"),
@@ -1004,24 +1008,29 @@ static REPORT: Layout = Layout {
         Localized("Explanation"),
         Reference("AuxiliarySettingsForm"),
         Since8_5_1(&Reference("AuxiliaryVariantForm")),
+        Since8_5_4(&Reference("MainAnalyticsSystemSchema")),
     ],
     collections: &[
         (TEMPLATES, Coll::Templates),
         (
-            "7e7123e0-29e2-11d6-a3c7-0050bae0a776",
+            ibcmd_format_schema::report::ATTRIBUTES_COLLECTION_CLASS,
             attributes(AttributeWrapper::Bare, AttributeWrapper::Bare),
         ),
-        ("a3b368c0-29e2-11d6-a3c7-0050bae0a776", Coll::Forms),
         (
-            "b077d780-29e2-11d6-a3c7-0050bae0a776",
+            ibcmd_format_schema::report::FORMS_COLLECTION_CLASS,
+            Coll::Forms,
+        ),
+        (
+            ibcmd_format_schema::report::TABULAR_SECTIONS_COLLECTION_CLASS,
             Coll::TabularSections {
                 wrapper: versioned(TsWrapper::Bare(0), TsWrapper::Bare(0)),
-                attribute_class: "c339c860-29e2-11d6-a3c7-0050bae0a776",
+                attribute_class:
+                    ibcmd_format_schema::report::TABULAR_SECTION_ATTRIBUTES_COLLECTION_CLASS,
                 attribute: AttributeWrapper::Bare,
             },
         ),
         (
-            "e7ff38c0-ec3c-47a0-ae90-20c73ca72246",
+            ibcmd_format_schema::report::COMMANDS_COLLECTION_CLASS,
             Coll::Commands(CommandWrapper::Bare),
         ),
     ],

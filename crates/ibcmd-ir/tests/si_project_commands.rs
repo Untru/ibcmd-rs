@@ -207,3 +207,43 @@ fn command_group_projection_reads_category_picture_and_tooltip() {
         }
     );
 }
+
+#[test]
+fn common_command_si_rejects_nil_in_both_representations() {
+    use ibcmd_ir::command_storage::StoredCommandGroup;
+    use ibcmd_restructure::brace::NIL_UUID;
+
+    let mut command = IrObject::new(ObjectKind::CommonCommand, U);
+    command.set(cmd::F_REPRESENTATION, IrValue::Enum(Some("Text".into())));
+    command.set(
+        cmd::F_PARAMETER_USE_MODE,
+        IrValue::Enum(Some("Single".into())),
+    );
+    let stored = |id| {
+        let wire = parse_row(format!("{{1,{id}}}").as_bytes()).unwrap();
+        IrValue::StoredCommandGroup(StoredCommandGroup::decode(&wire, "Group").unwrap())
+    };
+    let resolver = MapResolver::default();
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        command.set(cmd::F_GROUP, stored(GROUP));
+        assert_eq!(
+            project_common_command_si(&command, profile, &resolver)
+                .unwrap()
+                .group,
+            GROUP
+        );
+        for value in [
+            IrValue::Ref(String::new()),
+            stored(NIL_UUID),
+            IrValue::Ref(format!("{}{NIL_UUID}", cmd::EXPLICIT_UUID_REFERENCE_PREFIX)),
+        ] {
+            command.set(cmd::F_GROUP, value);
+            let error = project_common_command_si(&command, profile, &resolver).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("common command group is missing")
+            );
+        }
+    }
+}

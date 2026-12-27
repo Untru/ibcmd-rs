@@ -9,6 +9,8 @@
     "platform.form_layout": "8.5.1",
     "platform.dcs.empty_picture": "readable",
     "platform.feature.palette-colors": "2dd2d9e1-40c8-430b-a433-a81ec6856ab0",
+    "platform.feature.queues": "d9a36878-00ca-4552-aca4-ca39ced07242",
+    "platform.feature.v853-base": "3b294bed-fed0-4338-ba85-4a9e4d03f4ed",
     "platform.form.default_button_importance": "main"
   },
   "evidence": [

@@ -208,7 +208,7 @@ fn normalized(
     // In an adopted 2.21 form with a snapshot, the ordinary handler block
     // reads back with code 0 spelled as Before. The handler and event order
     // still participate in the complete comparison.
-    if edition == "2.21"
+    if matches!(edition, "2.21" | "2.22")
         && adopted_form
         && matches!(
             (parent, expected.name().raw()),
@@ -247,7 +247,7 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
         root.name().raw() == "MetaDataObject"
             && namespace(root) == Some("http://v8.1c.ru/8.3/MDClasses")
     };
-    if !valid || !matches!(edition, "2.20" | "2.21") {
+    if !valid || !matches!(edition, "2.20" | "2.21" | "2.22") {
         return false;
     }
     let descriptor_form = !body
@@ -557,7 +557,7 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
     let root = expected.root();
     if root.name().raw() != "Form"
         || namespace(root) != Some("http://v8.1c.ru/8.3/xcf/logform")
-        || !matches!(attr(root, "version"), Some("2.20" | "2.21"))
+        || !matches!(attr(root, "version"), Some("2.20" | "2.21" | "2.22"))
     {
         return None;
     }

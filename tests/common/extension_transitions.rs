@@ -205,3 +205,144 @@ fn generated_extension_transitions() {
         );
     }
 }
+
+// The command API records the export platform process-wide. Keep these
+// selections out of the other coverage tests, even when they run in parallel.
+#[test]
+fn job_and_dialog_updates_match_native_cfe_trees() {
+    const CHILD: &str = "IBCMD_TEST_NATIVE_CFE_CYCLES";
+    const DONE: &str = "verified job and dialog cycles";
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "extension_transitions::job_and_dialog_updates_match_native_cfe_trees",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains(DONE),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    for build in ["8.3.27.2214", "8.5.1.1150"] {
+        // The two versions differ in the second job's Predefined flag.
+        check_cfe_cycle(
+            build,
+            "CovRestructureTwoJobs",
+            "CovRestructureTwoPlainJobs",
+            34,
+        );
+        // The dialog moves Confirm into a group and adds a command bar button.
+        check_cfe_cycle(
+            build,
+            "CovRestructureDialogUpdate",
+            "CovRestructureDialogDefaults",
+            26,
+        );
+    }
+    println!("{DONE}");
+}
+
+fn check_cfe_cycle(build: &str, a: &str, b: &str, expected_files: usize) {
+    use super::{Verdict, compare_complete_tree, copy_tree, coverage_root, read_tree, sha256_hex};
+    use ibcmd_rs::cli::{CfArgs, CfBootstrapArgs, CfCommands, CfCompression, CfExportArgs};
+    use ibcmd_rs::commands::cf::run;
+
+    let set = coverage_root().join(build).join("extensions/restructuring");
+    let platform = ibcmd_rs::platform::parse(build).unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["evidence"]["platform_version"], build);
+    let temp = TempDirectory::new();
+    let base = temp.0.join("base");
+    copy_tree(&set.join("input/base"), &base);
+    let archive = |id: &str| temp.0.join(format!("{id}.cfe"));
+    // Return to A from both the rebuilt B and the platform's original B.
+    for (id, target, previous) in [
+        ("a", a, None),
+        ("b", b, None),
+        ("forward", b, Some("a")),
+        ("reverse", a, Some("forward")),
+        ("independent", a, Some("b")),
+    ] {
+        let context = format!("{build}/{target}/{id}");
+        let source = set.join("native").join(target);
+        let expected = read_tree(&source);
+        assert_eq!(expected.len(), expected_files, "{context}");
+        let file = archive(id);
+        if let Some(previous) = previous {
+            let input = temp.0.join(format!("{id}-source"));
+            copy_tree(&source, &input);
+            run(CfArgs {
+                command: CfCommands::Bootstrap(CfBootstrapArgs {
+                    source_dir: input,
+                    output: file.clone(),
+                    source_limits: Default::default(),
+                    platform: Some(platform),
+                    source_version: platform.xml_version(),
+                    base_source: Some(base.clone()),
+                    extension_source: None,
+                    source_cfe: Some(archive(previous)),
+                    target_profile: String::new(),
+                    profile_dir: None,
+                    revision: None,
+                    storage_version: 5,
+                    page_size: None,
+                    reserved: 0,
+                    base_free: false,
+                }),
+            })
+            .unwrap_or_else(|e| panic!("{context} bootstrap: {e}"));
+        } else {
+            let variant = manifest["variants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == target)
+                .unwrap_or_else(|| panic!("{context} missing variant"));
+            assert_eq!(variant["status"], "platform_proven", "{context}");
+            let input = &variant["file"];
+            let path = set.join(input["path"].as_str().unwrap());
+            let bytes = decode_base64(&fs::read(path).unwrap());
+            assert_eq!(
+                sha256_hex(&bytes),
+                input["decoded_sha256"].as_str().unwrap(),
+                "{context}"
+            );
+            fs::write(&file, bytes).unwrap();
+        }
+        let output = temp.0.join(id);
+        run(CfArgs {
+            command: CfCommands::Export(CfExportArgs {
+                input: file,
+                output_dir: output.clone(),
+                profile: "storage:cf-cli".into(),
+                compression: CfCompression::RawDeflate,
+                platform: Some(platform),
+                source_version: platform.xml_version(),
+                base_source: Some(base.clone()),
+                overwrite: false,
+                index: false,
+                fail_on_opaque: true,
+                update: false,
+            }),
+        })
+        .unwrap_or_else(|e| panic!("{context} export: {e}"));
+        assert_eq!(
+            compare_complete_tree(&expected, &read_tree(&output)),
+            Verdict::Equal,
+            "{context}"
+        );
+    }
+    assert_eq!(
+        compare_complete_tree(&read_tree(&set.join("input/base")), &read_tree(&base)),
+        Verdict::Equal,
+        "{build}/{a} base"
+    );
+}
