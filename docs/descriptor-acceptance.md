@@ -34,6 +34,25 @@ python -B tools/coverage/descriptor_consumers.py --revision $sha
 3. В отдельное окно запустите P0 и матрицу БД. Для них нужен один проверенный CLI и тот же корпус. Сохраните журнал происхождения CLI с полным SHA исходников, профилем и SHA-256 бинарника. Для File также сохраните SHA-256 утилиты снимков. Тестовый файл D1, CLI и утилита снимков собираются раздельно. Версия CLI или совпадение пути не связывает его с коммитом. Если связь не доказана, приёмка остаётся открытой.
 4. После успешной матрицы свяжите её исходный отчёт с замерами без повторной сборки. Ниже `$bin`, `$sha256`, `$pilot`, `$dbReport`, `$scratch`, `$peakGiB`, `$d1Report`, `$candidateReport` и `$linkedReport` задаёт оператор по журналу. Используйте абсолютные пути и новые имена выходных файлов вне репозитория. Подготовьте существующий приватный `$scratch`, а файлы отчётов разместите вне него. Задайте `IBCMD_FILE_SNAPSHOT`, настройки выделенных экземпляров SQL и резерв под параллельные работы по инструкции `docs/db-acceptance.md` из общего коммита.
 
+Для пробы одной строки укажите вместе `--engine`, `--build` и `--case`, например `--engine MSSQL --build 8.3.27.2214 --case 15`. Для полной матрицы снимите все три фильтра. В одном изолированном сеансе нужны сразу оба разрешённых экземпляра SQL и утилита File. До запуска сверьте для каждого клиента путь и хеш, для каждого сервера его процесс и привязку только к loopback по [правилам стенда](db-acceptance.md#windows-sql-lab). Подготовьте защищённое окружение PostgreSQL. Следующая проверка выполняется без соединений. Она выявляет пропущенные настройки, но не подтверждает изоляцию. Если стенд неполный, сохраните замеры D1 отдельно. Склеивать отчёты отдельных СУБД нельзя.
+
+```powershell
+@'
+import os, pathlib, shutil, sys
+for key in ('IBCMD_ACCEPT_MSSQL_PORT', 'IBCMD_ACCEPT_PG_PORT'):
+    port = os.environ.get(key, '')
+    if not (port.isascii() and port.isdecimal() and len(port) <= 5 and 1 <= int(port) <= 65535):
+        sys.exit('Проверьте ' + key)
+if not all(os.environ.get(key) for key in ('IBCMD_ACCEPT_PG_USER', 'IBCMD_ACCEPT_PG_PASSWORD')):
+    sys.exit('Проверьте защищённое окружение PostgreSQL')
+snapshot = pathlib.Path(os.environ.get('IBCMD_FILE_SNAPSHOT', ''))
+if not snapshot.is_absolute() or not snapshot.is_file():
+    sys.exit('Проверьте IBCMD_FILE_SNAPSHOT')
+if not all(shutil.which(client) for client in ('sqlcmd', 'psql')):
+    sys.exit('Проверьте пути к обоим клиентам SQL')
+'@ | python -B -X utf8 -
+```
+
 ```powershell
 if (Test-Path -LiteralPath $linkedReport) { throw 'Итоговый отчёт уже существует' }
 if ((Get-FileHash -LiteralPath $bin -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha256) { throw 'CLI изменён' }
@@ -81,7 +100,7 @@ $scopeChecks = @(
 function Assert-DescriptorChecks([string[]]$Lines, [string[]]$Names) {
     foreach ($name in $Names) {
         if (@($Lines -ceq "test $name ... ok").Count -ne 1) {
-            throw "Ожидался один успешный результат $name при $env:IBCMD_RS_WORKERS потоках"
+            throw "Ожидался один успешный результат $name"
         }
     }
 }
@@ -122,8 +141,18 @@ try {
 
 ## Корпус и расширения
 
+Выполните блок в том же сеансе с функцией `Assert-DescriptorChecks`. Вывод `--show-output` отделяет строки статуса от диагностики. Для [карты видов](kind-map.md) проверьте пять результатов внутри `coverage_corpus::`. В отдельном наборе `coverage_round_trip` имена тестов идут без префикса модуля.
+
 ```powershell
-cargo test --locked -p ibcmd-rs --no-default-features --test integration -- coverage_corpus:: cf_roundtrip:: edt_conversion_cli:: direct_edt_import:: cfe_adopted_properties_bootstrap:: cfe_source_roundtrip:: extension_export:: --nocapture
+cargo test --locked -p ibcmd-rs --no-default-features --test integration -- coverage_corpus:: cf_roundtrip:: edt_conversion_cli:: direct_edt_import:: cfe_adopted_properties_bootstrap:: cfe_source_roundtrip:: extension_export:: --color never --show-output |
+    Tee-Object -Variable corpusLog
+Assert-DescriptorChecks $corpusLog @(
+    'coverage_corpus::coverage_sets_hold_their_baseline'
+    'coverage_corpus::report_settings_storage_round_trips_and_rejects_a_missing_target'
+    'coverage_corpus::accounting_register_bootstrap_rejects_a_missing_chart'
+    'coverage_corpus::accounting_record_set_filter_survives_two_base_free_cycles'
+    'coverage_corpus::empty_composition_picture_values_follow_the_explicit_build'
+)
 $syncChecks = @(
     'export_base_sync::a_changed_row_writes_its_own_files_and_no_other'
     'export_base_sync::nothing_changed_writes_config_dump_info_alone'
@@ -133,12 +162,23 @@ $syncChecks = @(
 )
 $syncOutput = cargo test --locked -p ibcmd-rs --no-default-features --test integration -- --exact @syncChecks --test-threads=1 --color never
 $syncOutput
-foreach ($name in $syncChecks) {
-    if ($syncOutput -cnotcontains "test $name ... ok") { throw "Нет успешного результата $name" }
-}
+Assert-DescriptorChecks $syncOutput $syncChecks
 cargo test --locked -p ibcmd-dump --test v010_cfe_export
 $env:IBCMD_ROUND_TRIP_ALL = '1'
-cargo test --locked -p ibcmd-rs --no-default-features --test coverage_round_trip -- --nocapture
+cargo test --locked -p ibcmd-rs --no-default-features --test coverage_round_trip -- --color never --show-output |
+    Tee-Object -Variable roundTripLog
+Assert-DescriptorChecks $roundTripLog @(
+    'coverage_sets_round_trip_through_ibcmd_rs_writers'
+    'real_world_extension_reports_all_regressions'
+    'foreign_base_enum_preserves_previous_extension_export'
+)
+function Assert-CovCombinedRoute([string]$Route) {
+    foreach ($build in '8.3.27.2214', '8.5.1.1150', '8.5.1.1529') {
+        $expected = "$build/${Route}: 55/55 files exact, 0 differing/missing/extra"
+        if (@($roundTripLog -ceq $expected).Count -ne 1) { throw "Ожидалась одна строка $expected" }
+    }
+}
+foreach ($route in 'native-cfe', 'canonical', 'raw') { Assert-CovCombinedRoute $route }
 if ((git rev-parse HEAD) -ne $sha -or (git status --porcelain)) { throw 'Изменились входы проверки' }
 ```
 
@@ -157,6 +197,12 @@ if ((git rev-parse HEAD) -ne $sha -or (git status --porcelain)) { throw 'Изм�
 `coverage_sets_hold_their_baseline` проверяет сохранённые CF относительно baseline. Для обратного пути `coverage_sets_round_trip_through_ibcmd_rs_writers` начинает с XML и сравнивает пути и байты после записи и чтения. Файловая ИБ применяется только к конфигурациям. Совпадение распакованных записей CF и детерминированность повторной упаковки учитывайте отдельно от совпадения всего контейнера с исходным файлом.
 
 Для CFE проверьте `real_world_extension_reports_all_regressions` с контекстом основной конфигурации на 8.3.27.2214, 8.5.1.1150 и 8.5.1.1529. На каждой сборке сохраните три результата для `native-cfe`, `canonical` и `raw`. В каждом ожидается `55/55 files exact, 0 differing/missing/extra`. При расхождении тест выводит общее число и список путей. Отказы платформы, неизвестные результаты и пропуски вынесите отдельно. Офлайн-проверки не подтверждают применение расширения в SQL.
+
+При проверке #1526 дополнительно потребуйте результат пересборки с `--source-cfe` для каждой из трёх платформ. Выполните следующую команду в том же сеансе по сохранённому выводу. Без этих трёх строк оставьте сценарий #1526 открытым. В самом тесте проверьте наличие проверки состояния `DefaultRoles` (Extended, 3). Равенство 55 файлов не доказывает сохранность этого состояния.
+
+```powershell
+Assert-CovCombinedRoute 'from-native'
+```
 
 ### Строгий отказ при смене основной конфигурации (#1484)
 
