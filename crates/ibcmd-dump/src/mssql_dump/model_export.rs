@@ -980,6 +980,8 @@ impl ModelExport {
                         )?
                         .ok_or_else(|| anyhow!("invalid stored descriptor {kind}"))?;
                         let names = qualify_prepared_names(kind, names, &owner_name)?;
+                        #[cfg(test)]
+                        plan.count_decode(uuid);
                         prepared_rows.insert(
                             uuid.clone(),
                             PreparedRow {
@@ -2624,6 +2626,14 @@ mod tests {
         );
         assert_eq!(plan.owned_kinds.get(branch), Some(&"Subsystem"));
         let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
+        assert_eq!(
+            model
+                .plan
+                .descriptor_decodes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            rows.len(),
+            "one decode for the root and one for each owned subsystem"
+        );
         assert_eq!(
             model.names().name(leaf),
             Some("Subsystem.Root.Subsystem.Leaf")
