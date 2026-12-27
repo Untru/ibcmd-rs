@@ -208,6 +208,13 @@ fn descriptor_fingerprints_distinguish_identity_path_and_bytes() {
 }
 
 pub(super) fn check_combined() {
+    // The intermediate build has its own XML, but no historical D1 timing.
+    run(
+        "8.5.1.1150",
+        InfobaseConfigSourceVersion::V2_21,
+        1,
+        Mode::Check,
+    );
     for (platform, version) in CASES {
         run(platform, version, 1, Mode::Check);
     }
