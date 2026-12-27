@@ -234,21 +234,13 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
                 prepared.stored.as_ref() == stored.as_ref(),
                 "{platform}/{kind}/{id}"
             );
-            if is_independent_leaf(kind) {
+            if is_independent_leaf(kind) || DeferredDescriptor::requires_reference_validation(kind)
+            {
                 assert!(
                     matches!(prepared.descriptor, PreparedDescriptor::Xml(_)),
                     "{platform}/{kind}/{id}"
                 );
-            }
-            if matches!(
-                kind,
-                "DefinedType"
-                    | "SessionParameter"
-                    | "Constant"
-                    | "CommonAttribute"
-                    | "FunctionalOption"
-                    | "FunctionalOptionsParameter"
-            ) {
+            } else if matches!(kind, "DefinedType" | "SessionParameter" | "Constant") {
                 assert!(
                     matches!(prepared.descriptor, PreparedDescriptor::Deferred(_)),
                     "{platform}/{kind}/{id}"

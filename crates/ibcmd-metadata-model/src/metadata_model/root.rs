@@ -139,13 +139,24 @@ pub fn configuration_facts(xml: &[u8]) -> Result<ConfigurationFacts> {
     let uses_palette_colors = object
         .child("ChildObjects")
         .is_some_and(|children| children.children_named("PaletteColor").next().is_some());
-    let features = if uses_palette_colors {
-        vec![ibcmd_platform::feature_uuid(
+    let uses_queues = object
+        .child("ChildObjects")
+        .is_some_and(|children| children.children_named("Queue").next().is_some());
+    let mut features = Vec::new();
+    if compatibility == 80504 {
+        features.push(ibcmd_platform::feature_uuid(
+            ibcmd_platform::FEATURE_V853_BASE,
+        )?);
+        if uses_queues {
+            features.push(ibcmd_platform::feature_uuid(
+                ibcmd_platform::FEATURE_QUEUES,
+            )?);
+        }
+    } else if uses_palette_colors {
+        features.push(ibcmd_platform::feature_uuid(
             ibcmd_platform::FEATURE_PALETTE_COLORS,
-        )?]
-    } else {
-        Vec::new()
-    };
+        )?);
+    }
     Ok(ConfigurationFacts {
         uuid,
         compatibility,
@@ -207,9 +218,9 @@ pub fn version_storage_format(
     use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
     match compatibility {
         compatibility if compatibility < 80500 => Ok(ConfigurationVersionFormat::V216),
-        80501 => Ok(ConfigurationVersionFormat::V217),
+        80501 | 80504 => Ok(ConfigurationVersionFormat::V217),
         _ => bail!(
-            "no stored `version` row of compatibility {} is measured (only 8.5.1, БСП 8.5): its format number and feature list are unknown",
+            "no stored `version` row of compatibility {} is measured (only 8.5.1, 8.5.4): its format number and feature list are unknown",
             compatibility
         ),
     }
@@ -291,11 +302,12 @@ use ibcmd_format_schema::configuration_root::{
     RootSlotSince as SlotSince, RootSlotSpec as Slot,
 };
 
-fn slot_in_shape(slot: &Slot, shape: ConfigurationShape) -> bool {
+fn slot_in_shape(slot: &Slot, shape: ConfigurationShape, v79: bool) -> bool {
     match slot.since {
         SlotSince::Always => true,
         SlotSince::V68 => shape != ConfigurationShape::V67,
         SlotSince::V76 => shape == ConfigurationShape::V76,
+        SlotSince::V79 => shape == ConfigurationShape::V76 && v79,
     }
 }
 
@@ -315,26 +327,26 @@ const PERMISSION_CLASS_ID: &str = ibcmd_format_schema::configuration_root::PERMI
 const SHARE_REQUEST_TYPE_CLASS_ID: &str =
     ibcmd_format_schema::configuration_root::SHARE_REQUEST_TYPE_CLASS_ID;
 
-/// Physical defaults appended after the V76 properties on 8.5.4.2072.
-pub(super) fn v79_tail() -> [Brace; 4] {
-    use ibcmd_format_schema::configuration_root::{V79_OPTION_CLASS, V79_OPTION_KEYS};
-    let mut options = vec![Brace::num(V79_OPTION_KEYS.len() as i64)];
-    for key in V79_OPTION_KEYS {
-        options.push(brace_list![
-            brace_list![Brace::str("N"), Brace::num(key)],
-            brace_list![
-                Brace::str("#"),
-                Brace::uuid(V79_OPTION_CLASS),
-                brace_list![Brace::uuid(V79_OPTION_CLASS), Brace::num(0)]
-            ],
-        ]);
-    }
-    [
-        Brace::num(0),
-        Brace::List(options),
-        Brace::num(0),
-        Brace::num(1),
-    ]
+fn v79_tail_from_xml(p: &Element, extension: bool, compatibility: u32) -> Result<[Brace; 4]> {
+    let missing_vec = p
+        .child(cfg::F_ACTION_ON_EXTENDED_OBJECTS_MISSING.0)
+        .map(|el| {
+            el.children
+                .iter()
+                .map(|c| (c.name.as_str(), c.text.as_str()))
+                .collect::<Vec<_>>()
+        });
+    ibcmd_ir::v79_tail::encode_v79_tail_from_xml(
+        p.child(cfg::F_DEFAULT_EXTENSION_PROPERTY_CHECK_ACTION.0)
+            .map(|e| e.text.as_str()),
+        missing_vec.as_deref(),
+        p.child(cfg::F_TYPE_REDUCTION_BY_CONFIGURATION_EXTENSION_MODE.0)
+            .map(|e| e.text.as_str()),
+        p.child(cfg::F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE.0)
+            .map(|e| e.text.as_str()),
+        extension,
+        compatibility,
+    )
 }
 
 fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
@@ -344,11 +356,12 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
     let contained = contained_objects(object.element, &object.uuid);
     let children = child_objects(object, context)?;
 
+    let v79 = context.platform().xml_format() == ibcmd_platform::XmlFormat::V2_22;
     // Every child kind must have a slot in this shape.
     let known = SECTIONS
         .iter()
         .flat_map(|section| section.slots.iter())
-        .filter(|slot| slot_in_shape(slot, shape))
+        .filter(|slot| slot_in_shape(slot, shape, v79))
         .filter_map(|slot| slot.kind)
         .collect::<BTreeSet<_>>();
     if let Some((kind, _)) = children
@@ -374,10 +387,10 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
                     section.class_id
                 )
             })?;
-        let mut slots = section
+        let slots = section
             .slots
             .iter()
-            .filter(|slot| slot_in_shape(slot, shape))
+            .filter(|slot| slot_in_shape(slot, shape, v79))
             .map(|slot| {
                 let uuids = slot
                     .kind
@@ -389,21 +402,6 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
                 Brace::List(items)
             })
             .collect::<Vec<_>>();
-        if context.platform().xml_format() == ibcmd_platform::XmlFormat::V2_22
-            && matches!(section.wrapper, Wrapper::Properties)
-        {
-            let at = slots
-                .len()
-                .checked_sub(2)
-                .context("missing final configuration slots")?;
-            slots.insert(
-                at,
-                brace_list![
-                    Brace::uuid(ibcmd_format_schema::configuration_root::V79_EMPTY_SLOT),
-                    Brace::num(0)
-                ],
-            );
-        }
         let count = Brace::num(slots.len() as i64);
         let identity = brace_list![Brace::num(1), Brace::num(0), Brace::uuid(contained_id)];
         let body = match section.wrapper {
@@ -907,11 +905,18 @@ fn properties_tuple(
         functionality_table(&functionalities, shape, &messages),
         share_request_types(p)?,
     ];
+    if !v79 {
+        for &prop in ibcmd_ir::v79_tail::V79_ONLY_PROPERTIES {
+            if p.child(prop).is_some() {
+                bail!("Configuration.{prop} requires XML 2.22");
+            }
+        }
+    }
     if shape == ConfigurationShape::V76 {
         let pair = v76_window_and_migration(p, schema.profile)?;
         extra.extend([Brace::num(pair.code), Brace::num(pair.code)]);
         if v79 {
-            extra.extend(v79_tail());
+            extra.extend(v79_tail_from_xml(p, extension, extension_compatibility)?);
         }
     }
     if extension || compatibility != VERSION_8_1_PACKED {
@@ -2180,6 +2185,30 @@ mod tests {
         assert_eq!(
             version_row(&bare).unwrap(),
             "\u{feff}{\r\n{217,0,\r\n{80501,0}\r\n}\r\n}".as_bytes()
+        );
+        // 8.5.4.2072 measured rows: base feature (empty & PaletteColor) + Queue feature.
+        let facts_8_5_4_base = ConfigurationFacts {
+            compatibility: 80504,
+            shape: ConfigurationShape::V76,
+            features: vec!["3b294bed-fed0-4338-ba85-4a9e4d03f4ed"],
+            ..facts.clone()
+        };
+        assert_eq!(
+            version_row(&facts_8_5_4_base).unwrap(),
+            "\u{feff}{\r\n{217,0,\r\n{80504,1,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}\r\n}\r\n}\r\n}"
+                .as_bytes()
+        );
+        let facts_8_5_4_queue = ConfigurationFacts {
+            features: vec![
+                "3b294bed-fed0-4338-ba85-4a9e4d03f4ed",
+                "d9a36878-00ca-4552-aca4-ca39ced07242",
+            ],
+            ..facts_8_5_4_base
+        };
+        assert_eq!(
+            version_row(&facts_8_5_4_queue).unwrap(),
+            "\u{feff}{\r\n{217,0,\r\n{80504,2,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed},\r\n{d9a36878-00ca-4552-aca4-ca39ced07242}\r\n}\r\n}\r\n}"
+                .as_bytes()
         );
         let unmeasured = ConfigurationFacts {
             compatibility: 80502,
