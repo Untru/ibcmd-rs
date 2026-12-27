@@ -1104,3 +1104,142 @@ fn websocket_client_round_trips_all_profiles_and_validates_strictly() {
         .is_err()
     );
 }
+
+#[test]
+fn stored_subsystem_projects_late_children_and_renamed_content() {
+    use ibcmd_ir::brace_codec::subsystem_child_names;
+    use ibcmd_ir::typed_value::metadata_ref_uuid;
+
+    let branch = "Subsystem.OpsRoot.Subsystem.OpsBranch";
+    let branch_id = "11111111-1111-4111-8111-111111111102";
+    let leaf_id = "11111111-1111-4111-8111-111111111103";
+    let cat_id = "ffffffff-1111-4111-8111-111111111104";
+    let doc_id = "11111111-1111-4111-8111-111111111105";
+    let mut source = IrObject::new(ObjectKind::Subsystem, branch_id);
+    source.set(F_NAME, IrValue::Str("OpsBranch".into()));
+    source.set(
+        F_SYNONYM,
+        IrValue::Localized(vec![("en".into(), "Branch".into())]),
+    );
+    source.set(F_COMMENT, IrValue::Str(String::new()));
+    source.set(subsystem::F_INCLUDE_HELP_IN_CONTENTS, IrValue::Bool(true));
+    source.set(
+        subsystem::F_INCLUDE_IN_COMMAND_INTERFACE,
+        IrValue::Bool(true),
+    );
+    source.set(subsystem::F_USE_ONE_COMMAND, IrValue::Bool(true));
+    source.set(
+        subsystem::F_EXPLANATION,
+        IrValue::Localized(vec![("en".into(), "Help".into())]),
+    );
+    source.set(subsystem::F_PICTURE, IrValue::Picture(PictureIr::default()));
+    source.set(
+        subsystem::F_CONTENT,
+        IrValue::RefList(vec!["Catalog.Alpha".into(), "Document.Beta".into()]),
+    );
+    source.child_names.push("OpsLeaf".into());
+
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        let mut names = MapResolver::default();
+        names.insert(branch, branch_id);
+        names.insert("Catalog.Alpha", cat_id);
+        names.insert("Document.Beta", doc_id);
+        names.insert(format!("{branch}.Subsystem.OpsLeaf"), leaf_id);
+        let row = encode_subsystem_row(&source, profile, &names).unwrap();
+        let pending =
+            decode_subsystem_row(&row, profile, &ibcmd_ir::list_storage::StoredIds).unwrap();
+        assert_eq!(
+            encode_subsystem_row(&pending, profile, &MapResolver::default()).unwrap(),
+            row
+        );
+        let si = project_subsystem_si(&pending, profile, &MapResolver::default()).unwrap();
+        assert_eq!(si.content_uuids_reversed, [doc_id, cat_id]);
+        let content = Brace::List(vec![
+            Brace::num(0),
+            Brace::num(2),
+            metadata_ref_uuid(cat_id),
+            metadata_ref_uuid(doc_id),
+        ]);
+        for wire in ["{0,0}", "{0}"] {
+            let mut empty = row.clone();
+            let fields = empty.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+            let slot = fields.iter_mut().find(|field| **field == content).unwrap();
+            *slot = parse_row(wire.as_bytes()).unwrap();
+            let direct = decode_subsystem_row(&empty, profile, &names).unwrap();
+            assert_eq!(
+                direct.get(subsystem::F_CONTENT),
+                Some(&IrValue::RefList(vec![]))
+            );
+            let stored = decode_subsystem_row(&empty, profile, &ibcmd_ir::list_storage::StoredIds)
+                .unwrap_or_else(|error| panic!("{profile:?} {wire}: {error:#}"));
+            assert_eq!(
+                encode_subsystem_row(&stored, profile, &MapResolver::default()).unwrap(),
+                empty
+            );
+            assert_eq!(
+                encode_metadata_xml_with_resolver(&stored, profile, &names).unwrap(),
+                encode_metadata_xml_with_resolver(&direct, profile, &names).unwrap()
+            );
+        }
+        for (cat, doc, leaf) in [
+            ("Catalog.Alpha", "Document.Beta", "OpsLeaf"),
+            ("Catalog.Parts", "Document.Sale", "Details"),
+        ] {
+            let mut index = MapResolver::default();
+            index.insert(branch, branch_id);
+            index.insert(cat, cat_id);
+            index.insert(doc, doc_id);
+            assert!(encode_metadata_xml_with_resolver(&pending, profile, &index).is_err());
+            assert_eq!(pending.child_uuids, [leaf_id]);
+            assert!(subsystem_child_names(&pending, &index).is_err());
+            index.insert(format!("Subsystem.Other.Subsystem.{leaf}"), leaf_id);
+            assert!(subsystem_child_names(&pending, &index).is_err());
+            index.insert(format!("{branch}.Subsystem.{leaf}"), leaf_id);
+            assert_eq!(subsystem_child_names(&pending, &index).unwrap(), [leaf]);
+
+            let xml = encode_metadata_xml_with_resolver(&pending, profile, &index).unwrap();
+            let mut unrelated = MapResolver::default();
+            unrelated.insert(branch, branch_id);
+            unrelated.insert(cat, cat_id);
+            unrelated.insert(doc, doc_id);
+            unrelated.insert(format!("Subsystem.{leaf}"), leaf_id);
+            let from_xml = decode_metadata_xml_with_resolver(
+                xml.as_bytes(),
+                ObjectKind::Subsystem,
+                profile,
+                true,
+                &unrelated,
+            )
+            .unwrap();
+            assert_eq!(from_xml.child_names, [leaf]);
+            assert!(from_xml.child_uuids.is_empty());
+            let error = encode_subsystem_row(&from_xml, profile, &unrelated).unwrap_err();
+            assert!(error.to_string().contains("unresolved child subsystem"));
+            let item =
+                |name: &str| format!(r#"<xr:Item xsi:type="xr:MDObjectRef">{name}</xr:Item>"#);
+            assert!(xml.find(&item(cat)).unwrap() < xml.find(&item(doc)).unwrap());
+            let (decoded, rebuilt, mdo) = round_trip_xml_brace_edt(
+                ObjectKind::Subsystem,
+                profile,
+                &xml,
+                &index,
+                decode_subsystem_row,
+                encode_subsystem_row,
+            );
+            assert_eq!(
+                encode_edt_mdo_with_resolver(&pending, profile, &index).unwrap(),
+                mdo
+            );
+            assert_eq!(decoded.child_names, [leaf]);
+            assert_eq!(decoded.child_uuids, [leaf_id]);
+            assert_eq!(rebuilt, row);
+            assert!(mdo.contains(&format!("<subsystems>{leaf}</subsystems>")));
+            assert!(
+                mdo.find(&format!("<content>{cat}</content>")).unwrap()
+                    < mdo.find(&format!("<content>{doc}</content>")).unwrap()
+            );
+            let si = project_subsystem_si(&decoded, profile, &index).unwrap();
+            assert_eq!(si.content_uuids_reversed, [doc_id, cat_id]);
+        }
+    }
+}

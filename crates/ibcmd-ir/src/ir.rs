@@ -333,6 +333,7 @@ pub enum IrValue {
         method: String,
     },
     /// Physical identities. Text projections bind names on demand.
+    StoredList(crate::list_storage::StoredList),
     StoredPicture(crate::command_storage::StoredPicture),
     StoredCommandGroup(crate::command_storage::StoredCommandGroup),
     Color(ColorIr),
@@ -888,6 +889,11 @@ pub trait RefResolver {
     /// keep their spelling even if they look like a raw UUID reference.
     fn picture_name_of(&self, uuid: &str) -> Option<&str> {
         self.name_of(uuid)
+    }
+
+    /// Keep list members as physical identities through the name pass.
+    fn retain_reference_lists(&self) -> bool {
+        false
     }
 
     /// Prepare database descriptors for a later resolve_indexed_fields call.

@@ -14,6 +14,7 @@ pub mod db_object_codec;
 pub mod edt_codec;
 pub mod form_xml_codec;
 pub mod ir;
+pub mod list_storage;
 pub mod md_header;
 pub mod migrate;
 pub mod picture_codec;

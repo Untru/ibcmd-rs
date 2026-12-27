@@ -5700,7 +5700,15 @@ fn dump_table_rows_streamed(
         None => file_names.clone(),
     };
     if model_writer_enabled && let Some(model) = &model {
-        model.validate_reference_publication(&convert_file_names)?;
+        // Reuse the prepared references without converting unchanged rows.
+        let check_retained = selection
+            .as_ref()
+            .is_some_and(|rows| rows.check_retained_references);
+        model.validate_reference_publication(if check_retained {
+            &file_names
+        } else {
+            &convert_file_names
+        })?;
     }
     prepare_dump_output(
         output_dir,
