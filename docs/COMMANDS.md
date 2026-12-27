@@ -997,8 +997,9 @@ ibcmd-rs --telemetry mssql-dump-config --server sql01 --database MyBase ^
   `support`, не реализованные режимы `data-separation`, `extension create/update/delete`, `sign`;
 - `config generation-id` для расширений, удалённого/управляемого соединения
   или аутентификации внутреннего пользователя 1С;
-- параметры выгрузки `--file` для CFE вне допущенной локальной области, EPF/ERF и несовместимых режимов, `--archive`, а также `--base` и `--sync`
-  вместе с `--extension`; `import --out` для CFE с необходимым контекстом основной конфигурации и серверных контекстов; `--extension` у
+- параметр выгрузки `--file` для CFE вне допущенной локальной области, EPF/ERF и несовместимых режимов,
+  `--archive` у `export info` и `export status`,
+  `import --out` для CFE с необходимым контекстом основной конфигурации и серверных контекстов, `--extension` у
   `import files`; применения основной конфигурации
   с `--sqlcmd`; сохранения `--extension`;
   общие `--pid`, `--remote`;
@@ -1961,8 +1962,10 @@ ConfigDumpInfo is not included. Output paths containing links/reparse points
 are rejected; unknown objects are resolved before any output files are written.
 `--extension=<name>` (`-e`) is supported across `export info`, `export status`,
 `export objects`, and incremental `export --base` / `--sync` on File, MSSQL, and
-PostgreSQL through the same verified extension export pipeline. Archives (`-A`)
-remain explicitly unsupported on these commands.
+PostgreSQL through the same verified extension export pipeline.
+`export objects` accepts `--archive` (`-A`) with `--out=<file.zip>`.
+`--archive` conflicts with `--sync` and is unavailable for `export info` and
+`export status`.
 PostgreSQL uses the same main-configuration query code and a single held
 read-only snapshot; explicit and implicit profile replay against clean-room
 fixtures is verified. Live PostgreSQL acceptance on both target platform
