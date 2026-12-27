@@ -569,8 +569,9 @@ impl PreparedDescriptor {
             return Ok(Some((names, Self::Style(position, Box::new(style)))));
         }
         if DeferredDescriptor::requires_reference_validation(kind) {
-            let (names, object) = DeferredDescriptor::prepare(kind, tree, version)
-                .ok_or_else(|| anyhow!("invalid stored descriptor {kind}"))?;
+            let (names, object) = DeferredDescriptor::try_prepare(kind, tree, version)
+                .with_context(|| format!("invalid stored descriptor {kind}"))?
+                .ok_or_else(|| anyhow!("unsupported stored descriptor {kind}"))?;
             return Ok(Some((names, Self::Deferred(Box::new(object)))));
         }
         Ok(Self::prepare_other(kind, tree, version))
@@ -2584,6 +2585,42 @@ mod tests {
         assert!(expected.contains("Enum.CovPaletteEnum.EnumValue.Violet"));
         let (_, prepared) = DeferredDescriptor::prepare("Constant", &tree, version).unwrap();
         assert_eq!(prepared.render(&export.names).unwrap(), expected);
+    }
+
+    #[test]
+    fn incremental_publication_preserves_the_subsystem_child_count_error() -> Result<()> {
+        use ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
+
+        let id = "40000000-0000-4000-8000-000000000001";
+        let header = format!(r#"{{0,{{0,0,{id}}},"Root",{{0}},""}}"#);
+        let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
+        // The complete revision 22 descriptor declares two children but stores neither.
+        let text = format!(
+            "{{1,{{22,{header},1,{{0,0}},0,{picture},{{0}},{{0,0}},1}},1,{{{SUBSYSTEM_CHILD_COLLECTION_ID},2}}}}"
+        );
+        let rows = [descriptor_row(id.into(), &parse_row(text.as_bytes())?)];
+        let audit = build_metadata_text_rows_audited(&rows);
+        assert!(audit.misses.is_empty());
+        let plan = ModelPlan::from_inputs(
+            &rows,
+            &audit.rows,
+            InfobaseConfigSourceVersion::V2_21,
+            true,
+            Default::default(),
+        );
+        assert_eq!(plan.kind_of(id), Some("Subsystem"));
+        let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
+        model.validate_reference_publication(&BTreeSet::new())?;
+        let error = model
+            .validate_reference_publication(&BTreeSet::from([id.to_owned()]))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(id)
+                && message.contains("Subsystem child collection declares 2 items, holds 0"),
+            "{message}"
+        );
+        Ok(())
     }
 
     #[test]

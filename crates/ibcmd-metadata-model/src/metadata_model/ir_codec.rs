@@ -929,8 +929,19 @@ impl DeferredDescriptor {
     /// These codecs can preserve every unresolved reference, without
     /// guessing a qualified name.
     pub fn prepare(kind: &str, row: &Brace, version: &str) -> Option<(export::ObjectNames, Self)> {
-        let codec = for_kind(kind)?;
-        let profile = super::profile_for_version(version).ok()?;
+        Self::try_prepare(kind, row, version).ok().flatten()
+    }
+
+    /// A required projection must distinguish unsupported kinds from bad input.
+    pub fn try_prepare(
+        kind: &str,
+        row: &Brace,
+        version: &str,
+    ) -> Result<Option<(export::ObjectNames, Self)>> {
+        let Some(codec) = for_kind(kind) else {
+            return Ok(None);
+        };
+        let profile = super::profile_for_version(version)?;
         let capture = DeferredResolver::default();
         let object = match codec {
             IrCodec::Subsystem
@@ -941,11 +952,10 @@ impl DeferredDescriptor {
             | IrCodec::CommonAttribute
             | IrCodec::FunctionalOption
             | IrCodec::FunctionalOptionsParameter => decode_row_ir(codec, row, profile, &capture),
-            _ => return None,
-        }
-        .ok()?;
-        let names = object.names().ok()?;
-        Some((
+            _ => return Ok(None),
+        }?;
+        let names = object.names()?;
+        Ok(Some((
             names,
             Self {
                 object,
@@ -953,7 +963,7 @@ impl DeferredDescriptor {
                 picture_lookup: capture.picture_lookup.get(),
                 profile,
             },
-        ))
+        )))
     }
 
     pub fn render(&self, names: &export::NameIndex) -> Result<String> {
