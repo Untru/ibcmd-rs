@@ -1325,26 +1325,30 @@ fn exact_851529_selected_module_flag_uses_ordinary_transaction() {
         "<ClientOrdinaryApplication>true</ClientOrdinaryApplication>",
         "<ClientOrdinaryApplication>false</ClientOrdinaryApplication>",
     );
-    let mut source = ordinary_existing_85();
-    let active = |name: &str| source.active.iter().find(|r| r.name == name).unwrap();
-    let descriptor =
-        compile_common_module_descriptor_blob(&active(&owner).bytes, edited.as_bytes()).unwrap();
-    let versions = patch_versions_blob_bytes(
-        &active("versions").bytes,
-        std::slice::from_ref(&owner),
-        true,
-    )
-    .unwrap();
-    source.staged = vec![
-        active("root").clone(),
-        active("version").clone(),
-        stored(&owner, descriptor.blob),
-        stored("versions", versions.blob),
-    ];
-    for row in &mut source.staged {
-        row.creation = StoredTimestamp::SqlServer(IMPORT_TIME.into());
-        row.modified = row.creation.clone();
-    }
+    let stage_flag = |mut source: ConfigurationSnapshot| {
+        let active = |name: &str| source.active.iter().find(|r| r.name == name).unwrap();
+        let descriptor =
+            compile_common_module_descriptor_blob(&active(&owner).bytes, edited.as_bytes())
+                .unwrap();
+        let versions = patch_versions_blob_bytes(
+            &active("versions").bytes,
+            std::slice::from_ref(&owner),
+            true,
+        )
+        .unwrap();
+        source.staged = vec![
+            active("root").clone(),
+            active("version").clone(),
+            stored(&owner, descriptor.blob),
+            stored("versions", versions.blob),
+        ];
+        for row in &mut source.staged {
+            row.creation = StoredTimestamp::SqlServer(IMPORT_TIME.into());
+            row.modified = row.creation.clone();
+        }
+        source
+    };
+    let source = stage_flag(ordinary_existing_85());
 
     let mut options = ConfigApplyOptions::new(
         "synthetic",
@@ -1369,6 +1373,17 @@ fn exact_851529_selected_module_flag_uses_ordinary_transaction() {
             .all(|table| matches!(table.as_str(), "Config" | "ConfigSave" | "Files"))
     );
     assert!(plan_with_gate(&mock_registration(source, true), &options, &NeverGate).is_err());
+
+    // An exchange node in DBNames requires registration even without physical registration tables.
+    let with_node = stage_flag(node_refresh_source(true, false));
+    assert!(crate::portable::registration_work(&with_node).unwrap());
+    let error = plan_with_gate(&mock(with_node), &options, &NeverGate)
+        .err()
+        .expect("module flag requires a registration transition");
+    assert!(
+        format!("{error:#}")
+            .contains("existing application nodes require a shared change-registration transition")
+    );
 }
 
 #[test]
