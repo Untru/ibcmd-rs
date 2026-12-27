@@ -5705,16 +5705,18 @@ fn dump_table_rows_streamed(
         None => file_names.clone(),
     };
     if model_writer_enabled && let Some(model) = &model {
-        // Reuse the prepared references without converting unchanged rows.
+        // A retained descriptor can point to a removed field in another
+        // catalog. Validate that reference without rewriting the descriptor.
         let check_retained = selection
             .as_ref()
             .is_some_and(|rows| rows.check_retained_references);
-        model.validate_reference_publication(if check_retained {
+        let reference_rows = if check_retained {
             &file_names
         } else {
             &convert_file_names
-        })?;
-        validate_selected_fields(model, &field_rows, &convert_file_names)?;
+        };
+        model.validate_reference_publication(reference_rows)?;
+        validate_selected_fields(model, &field_rows, reference_rows)?;
     }
     prepare_dump_output(
         output_dir,
@@ -6736,7 +6738,7 @@ fn validate_selected_fields(
     selected: &BTreeSet<String>,
 ) -> Result<()> {
     // Matching bytes reuse the indexed result. Leave other diagnostics to the
-    // ordinary row policy and exclude dependencies and unchanged descriptors.
+    // ordinary row policy. The caller chooses which references need validation.
     for row in rows {
         if selected.contains(&row.file_name)
             && let Err(error) =
