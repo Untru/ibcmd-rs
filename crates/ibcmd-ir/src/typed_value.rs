@@ -477,6 +477,17 @@ pub fn parse_date_digits(text: &str) -> Result<String> {
     Ok(digits)
 }
 
+fn design_time_owner(type_name: &str) -> Option<String> {
+    let (prefix, object) = type_name.split_once('.')?;
+    let family = ref_family(prefix)?;
+    Some(format!("{family}.{object}"))
+}
+
+fn explicit_design_time_pair(text: &str) -> Option<(&str, &str)> {
+    text.split_once('.')
+        .filter(|(ty, value)| is_uuid(ty) && is_uuid(value))
+}
+
 pub fn decode_design_time_ref(
     type_id: &str,
     value: &str,
@@ -489,27 +500,29 @@ pub fn decode_design_time_ref(
     }
     let owner = resolver
         .type_name_of(&type_id)
-        .and_then(|type_name| {
-            let (prefix, object) = type_name.split_once('.')?;
-            let family = ref_family(prefix)?;
-            Some(format!("{family}.{object}"))
-        })
+        .and_then(design_time_owner)
         .or_else(|| resolver.base_design_time_owner(&type_id).map(str::to_owned));
     if let Some(owner) = owner {
         if value == NIL_UUID {
             return Ok(format!("{owner}.EmptyRef"));
         }
-        if let Some(full) = resolver.name_of(&value)
+        let local = resolver.name_of(&value);
+        if let Some(full) = local
             && full.starts_with(&format!("{owner}.EnumValue."))
         {
             return Ok(full.to_owned());
         }
-        if let Some(item) = resolver.predefined_item_name(&value) {
+        if let Some(item) = resolver.predefined_item_in(&owner, &value) {
             return Ok(format!("{owner}.{item}"));
         }
         if let Some(base_enum) = resolver.resolve_base_enum_value(&type_id, &owner, &value)? {
             return Ok(base_enum);
         }
+        if local.is_some() || !resolver.allow_raw_unresolved_db_refs() {
+            bail!("design-time value {value} does not belong to {owner} (type {type_id})");
+        }
+    } else if !resolver.allow_raw_unresolved_db_refs() {
+        bail!("unknown design-time type {type_id} for value {value}");
     }
     Ok(format!("{type_id}.{value}"))
 }
@@ -533,10 +546,7 @@ fn resolve_design_time_ref(
     if text.is_empty() {
         return Ok((NIL_UUID.to_owned(), NIL_UUID.to_owned()));
     }
-    if let Some((left, right)) = text.split_once('.')
-        && is_uuid(left)
-        && is_uuid(right)
-    {
+    if let Some((left, right)) = explicit_design_time_pair(text) {
         return Ok((left.to_ascii_lowercase(), right.to_ascii_lowercase()));
     }
     let parts = text.split('.').collect::<Vec<_>>();
@@ -563,7 +573,21 @@ fn resolve_design_time_ref(
     Ok((type_id, value_id))
 }
 
+/// Preserve the public text representation of a top-level metadata reference.
 pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
+    let stored = decode_stored_value(node)?;
+    if let TypedValueIr::StoredMdObjectRef(uuid) = stored {
+        return Ok(TypedValueIr::MdObjectRef(if uuid == NIL_UUID {
+            String::new()
+        } else {
+            resolver.name_of(&uuid).unwrap_or(&uuid).to_owned()
+        }));
+    }
+    Ok(stored)
+}
+
+/// Parse nested typed values without requiring a complete metadata index.
+pub(crate) fn decode_stored_value(node: &Brace) -> Result<TypedValueIr> {
     let fields = as_list(node, "typed value")?;
     let tag = fields.first().and_then(Brace::as_str).unwrap_or_default();
     Ok(match tag {
@@ -584,31 +608,31 @@ pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Res
             let payload = item(fields, 2, "typed # payload")?;
             match type_id {
                 DESIGN_TIME_REF_TYPE => {
-                    let pair = as_list(payload, "design-time ref")?;
-                    TypedValueIr::DesignTimeRef(decode_design_time_ref(
-                        as_atom(
-                            item(pair, 1, "design-time ref type")?,
-                            "design-time ref type",
-                        )?,
-                        as_atom(
-                            item(pair, 2, "design-time ref value")?,
-                            "design-time ref value",
-                        )?,
-                        resolver,
-                    )?)
+                    let [version, ty, value] = as_list(payload, "design-time ref")? else {
+                        bail!("invalid design-time reference pair");
+                    };
+                    let type_id = as_atom(ty, "design-time ref type")?;
+                    let value_id = as_atom(value, "design-time ref value")?;
+                    if as_i64(version, "design-time ref version")? != 0
+                        || !is_uuid(type_id)
+                        || !is_uuid(value_id)
+                    {
+                        bail!("invalid design-time reference pair {type_id}.{value_id}");
+                    }
+                    TypedValueIr::StoredDesignTimeRef {
+                        type_id: type_id.to_owned(),
+                        value_id: value_id.to_owned(),
+                    }
                 }
                 DESIGN_TIME_REFERENCE_CLASS_ID => {
-                    let reference = as_list(payload, "md object ref")?;
-                    let uuid = as_atom(
-                        item(reference, 1, "md object ref uuid")?,
-                        "md object ref uuid",
-                    )?;
-                    let name = if uuid == NIL_UUID {
-                        String::new()
-                    } else {
-                        resolver.name_of(uuid).unwrap_or(uuid).to_owned()
+                    let [version, id] = as_list(payload, "md object ref")? else {
+                        bail!("invalid metadata reference");
                     };
-                    TypedValueIr::MdObjectRef(name)
+                    let uuid = as_atom(id, "md object ref uuid")?;
+                    if as_i64(version, "md object ref version")? != 1 || !is_uuid(uuid) {
+                        bail!("invalid metadata reference {uuid}");
+                    }
+                    TypedValueIr::StoredMdObjectRef(uuid.to_owned())
                 }
                 TYPE_DESCRIPTION_TYPE => TypedValueIr::TypeDescription(payload.clone()),
                 ACCOUNT_TYPE_TYPE => TypedValueIr::AccountType(
@@ -634,7 +658,7 @@ pub fn decode_typed_value_brace(node: &Brace, resolver: &dyn RefResolver) -> Res
                     }
                     let mut out = Vec::with_capacity(count);
                     for member in &members[1..] {
-                        out.push(decode_typed_value_brace(member, resolver)?);
+                        out.push(decode_stored_value(member)?);
                     }
                     TypedValueIr::FixedArray(out)
                 }
@@ -680,6 +704,13 @@ pub fn encode_typed_value_brace(value: &TypedValueIr, resolver: &dyn RefResolver
         TypedValueIr::DateTime(dt) => {
             brace_list![Brace::str("D"), Brace::atom(parse_date_digits(dt)?)]
         }
+        TypedValueIr::StoredDesignTimeRef { type_id, value_id } => {
+            brace_list![
+                Brace::str("#"),
+                Brace::uuid(DESIGN_TIME_REF_TYPE),
+                brace_list![Brace::num(0), Brace::atom(type_id), Brace::atom(value_id)],
+            ]
+        }
         TypedValueIr::DesignTimeRef(text) => {
             let (type_id, value_id) = encode_design_time_ref(text, resolver)?;
             brace_list![
@@ -688,13 +719,9 @@ pub fn encode_typed_value_brace(value: &TypedValueIr, resolver: &dyn RefResolver
                 brace_list![Brace::num(0), Brace::uuid(&type_id), Brace::uuid(&value_id)],
             ]
         }
+        TypedValueIr::StoredMdObjectRef(uuid) => metadata_ref_uuid(uuid),
         TypedValueIr::MdObjectRef(full_name) => {
-            let uuid = if full_name.is_empty() {
-                NIL_UUID.to_owned()
-            } else {
-                resolve_uuid_or_explicit(full_name, resolver)?
-            };
-            metadata_ref_uuid(&uuid)
+            metadata_ref_uuid(&metadata_ref_id(full_name, resolver)?)
         }
         TypedValueIr::TypeDescription(pattern) => {
             brace_list![
@@ -731,6 +758,43 @@ pub fn encode_typed_value_brace(value: &TypedValueIr, resolver: &dyn RefResolver
     })
 }
 
+// Standalone text conversion carries names. Indexed XML and EDT readers
+// bind them once, before a later rename can change their meaning.
+fn bind_design_time_ref(text: &str, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
+    if resolver.defer_command_names() {
+        return Ok(TypedValueIr::DesignTimeRef(text.to_owned()));
+    }
+    let (type_id, value_id) = encode_design_time_ref(text, resolver)?;
+    if value_id != NIL_UUID
+        && explicit_design_time_pair(text).is_some()
+        && let Some((ty, target)) = resolver.local_reference_names(&type_id, &value_id)
+        && (ty.starts_with("EnumRef.") || target.starts_with("Enum."))
+    {
+        let owner = design_time_owner(ty).unwrap_or_else(|| ty.to_owned());
+        if !target.starts_with(&format!("{owner}.EnumValue.")) {
+            bail!("design-time value {value_id} does not belong to {owner} (type {type_id})");
+        }
+    }
+    Ok(TypedValueIr::StoredDesignTimeRef { type_id, value_id })
+}
+
+fn metadata_ref_id(text: &str, resolver: &dyn RefResolver) -> Result<String> {
+    if text.is_empty() {
+        Ok(NIL_UUID.to_owned())
+    } else {
+        resolve_uuid_or_explicit(text, resolver)
+    }
+}
+
+fn bind_metadata_ref(text: &str, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
+    if resolver.defer_command_names() {
+        return Ok(TypedValueIr::MdObjectRef(text.to_owned()));
+    }
+    Ok(TypedValueIr::StoredMdObjectRef(metadata_ref_id(
+        text, resolver,
+    )?))
+}
+
 pub fn decode_typed_value_xml(node: &XmlNode, resolver: &dyn RefResolver) -> Result<TypedValueIr> {
     if node
         .attr("xsi:nil")
@@ -745,8 +809,8 @@ pub fn decode_typed_value_xml(node: &XmlNode, resolver: &dyn RefResolver) -> Res
         Some("xs:boolean") => Ok(TypedValueIr::Bool(node.text.trim() == "true")),
         Some("xs:decimal") => Ok(TypedValueIr::Decimal(node.text.trim().to_owned())),
         Some("xs:dateTime") => Ok(TypedValueIr::DateTime(node.text.trim().to_owned())),
-        Some("xr:DesignTimeRef") => Ok(TypedValueIr::DesignTimeRef(node.text.trim().to_owned())),
-        Some("xr:MDObjectRef") => Ok(TypedValueIr::MdObjectRef(node.text.trim().to_owned())),
+        Some("xr:DesignTimeRef") => bind_design_time_ref(node.text.trim(), resolver),
+        Some("xr:MDObjectRef") => bind_metadata_ref(node.text.trim(), resolver),
         Some("v8:TypeDescription") => Ok(TypedValueIr::TypeDescription(
             crate::type_pattern::decode_designer(node, resolver)?,
         )),
@@ -807,6 +871,11 @@ pub fn write_typed_value_xml(
                 escape_xml(dt)
             ));
         }
+        TypedValueIr::StoredDesignTimeRef { type_id, value_id } => {
+            let name = decode_design_time_ref(type_id, value_id, resolver)?;
+            let projected = TypedValueIr::DesignTimeRef(name);
+            write_typed_value_xml(out, indent, tag, &projected, resolver)?;
+        }
         TypedValueIr::DesignTimeRef(r) => {
             if r.is_empty() {
                 out.push_str(&format!(
@@ -818,6 +887,11 @@ pub fn write_typed_value_xml(
                     escape_xml(r)
                 ));
             }
+        }
+        TypedValueIr::StoredMdObjectRef(uuid) => {
+            let name = resolve_name_or_raw(uuid, resolver)?;
+            let projected = TypedValueIr::MdObjectRef(name);
+            write_typed_value_xml(out, indent, tag, &projected, resolver)?;
         }
         TypedValueIr::MdObjectRef(r) => {
             if r.is_empty() {
@@ -1055,7 +1129,7 @@ pub fn write_choice_parameter_links_xml(
 
 pub fn decode_choice_parameters_brace(
     node: &Brace,
-    resolver: &dyn RefResolver,
+    _resolver: &dyn RefResolver,
 ) -> Result<Vec<ChoiceParameterIr>> {
     let fields = as_list(node, "ChoiceParameters")?;
     let count = usize::try_from(as_i64(
@@ -1069,7 +1143,7 @@ pub fn decode_choice_parameters_brace(
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
         let name = as_str(item(fields, 2 + 2 * idx, "param name")?, "param name")?.to_owned();
-        let value = decode_typed_value_brace(item(fields, 3 + 2 * idx, "param value")?, resolver)?;
+        let value = decode_stored_value(item(fields, 3 + 2 * idx, "param value")?)?;
         out.push(ChoiceParameterIr { name, value });
     }
     Ok(out)
@@ -1331,7 +1405,7 @@ fn decode_standard_attribute_bag(
         }
     };
     let fill_value = match values.get(bag::KEY_FILL_VALUE) {
-        Some(node) => decode_typed_value_brace(node, resolver)?,
+        Some(node) => decode_stored_value(node)?,
         None => TypedValueIr::Undefined,
     };
     // An empty-string StandardAttribute FillValue is normalized to the
@@ -1358,7 +1432,7 @@ fn decode_standard_attribute_bag(
         fill_from_filling_value,
         create_on_input,
         type_reduction_mode,
-        max_value: decode_typed_value_brace(get(bag::KEY_MAX_VALUE)?, resolver)?,
+        max_value: decode_stored_value(get(bag::KEY_MAX_VALUE)?)?,
         tool_tip: decode_localized_brace(payload(bag::KEY_TOOL_TIP)?, "ToolTip")?,
         extended_edit: flag(bag::KEY_EXTENDED_EDIT)?,
         format: decode_localized_brace(payload(bag::KEY_FORMAT)?, "Format")?,
@@ -1369,7 +1443,7 @@ fn decode_standard_attribute_bag(
         password_mode: flag(bag::KEY_PASSWORD_MODE)?,
         data_history,
         mark_negatives: flag(bag::KEY_MARK_NEGATIVES)?,
-        min_value: decode_typed_value_brace(get(bag::KEY_MIN_VALUE)?, resolver)?,
+        min_value: decode_stored_value(get(bag::KEY_MIN_VALUE)?)?,
         synonym: decode_localized_brace(payload(bag::KEY_SYNONYM)?, "Synonym")?,
         comment: text(bag::KEY_COMMENT)?,
         full_text_search: decode_enum_xml_str(
@@ -1817,10 +1891,7 @@ pub fn decode_characteristics_brace(
             types_from: types_from.clone(),
             key_field: field(8, &types_from)?,
             types_filter_field: field(6, &types_from)?,
-            types_filter_value: decode_typed_value_brace(
-                item(fields, 7, "TypesFilterValue")?,
-                resolver,
-            )?,
+            types_filter_value: decode_stored_value(item(fields, 7, "TypesFilterValue")?)?,
             data_path_field: field(9, &types_from)?,
             multiple_values_use_field: field(10, &types_from)?,
             values_from: values_from.clone(),
@@ -2275,18 +2346,14 @@ pub fn decode_typed_value_edt(node: &XmlNode, resolver: &dyn RefResolver) -> Res
                 .trim()
                 .to_owned(),
         )),
-        Some("core:ReferenceValue") => Ok(TypedValueIr::DesignTimeRef(
-            node.child_text("value")
-                .unwrap_or_default()
-                .trim()
-                .to_owned(),
-        )),
-        Some("core:MDObjectRefValue") => Ok(TypedValueIr::MdObjectRef(
-            node.child_text("value")
-                .unwrap_or_default()
-                .trim()
-                .to_owned(),
-        )),
+        Some("core:ReferenceValue") => bind_design_time_ref(
+            node.child_text("value").unwrap_or_default().trim(),
+            resolver,
+        ),
+        Some("core:MDObjectRefValue") => bind_metadata_ref(
+            node.child_text("value").unwrap_or_default().trim(),
+            resolver,
+        ),
         Some("core:TypeDescriptionValue") => {
             let inner = node.child("value").unwrap_or(node);
             Ok(TypedValueIr::TypeDescription(
