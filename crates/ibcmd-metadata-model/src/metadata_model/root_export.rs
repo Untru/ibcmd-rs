@@ -1036,6 +1036,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         bail!("the mobile functionality table does not open with 2");
     }
     let pairs = number(item(table, 1)?)? as usize;
+    let physical_v67 = shape == ConfigurationShape::V67 && promoted.is_none();
     let legacy_short_table = shape == ConfigurationShape::V67 && pairs == FUNCTIONALITIES.len() - 1;
     let expected_pairs = if legacy_short_table {
         FUNCTIONALITIES.len() - 1
@@ -1051,6 +1052,9 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     let mut used = BTreeSet::new();
     for ((id, _), pair) in FUNCTIONALITIES.iter().zip(&table[2..2 + pairs]) {
         let fields = list(pair)?;
+        if physical_v67 && !matches!(fields, [_, _]) {
+            bail!("mobile functionality {id} must be an id and flag pair");
+        }
         if number(item(fields, 0)?)? != i64::from(*id) {
             bail!("mobile functionality {id} is out of order: {}", short(pair));
         }
@@ -1128,26 +1132,32 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
                 .ok_or_else(|| anyhow!("mobile permission has no measured legacy capability"))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let expected_40 = serialize(&permission_table(
-        &permissions,
-        used.contains(&40),
-        &descriptions,
-    ))
-    .replace("\r\n", "");
+    let all_incoming = used.contains(&40);
+    let expected_40 =
+        serialize(&permission_table(&permissions, all_incoming, &descriptions)).replace("\r\n", "");
     let expected_permissions = permission_flags(&legacy_permissions, &descriptions);
-    let stored_40 = serialize(item(t, 40)?).replace("\r\n", "");
+    let stored_map = item(t, 40)?;
+    let stored_40 = serialize(stored_map).replace("\r\n", "");
     let stored_permissions = item(
         t,
         ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD,
     )?;
-    let current_matches = stored_40 == expected_40 && stored_permissions == &expected_permissions;
+    let matches_map = |expected: &str, permissions: &BTreeSet<u32>| {
+        stored_40 == expected
+            || (physical_v67
+                && !all_incoming
+                && descriptions.is_empty()
+                && stored_map == &super::permission_map(permissions, false, &descriptions, true))
+    };
+    let current_matches =
+        matches_map(&expected_40, &permissions) && stored_permissions == &expected_permissions;
 
     let old_permissions = legacy_writer_permissions_of(&used);
     let old_expected_40 =
         serialize(&permission_table(&old_permissions, false, &BTreeMap::new())).replace("\r\n", "");
     let old_expected_permissions = legacy_writer_permission_flags(&old_permissions, &descriptions);
-    let old_writer_matches =
-        stored_40 == old_expected_40 && stored_permissions == &old_expected_permissions;
+    let old_writer_matches = matches_map(&old_expected_40, &old_permissions)
+        && stored_permissions == &old_expected_permissions;
     if !current_matches && !old_writer_matches {
         expect(t, 40, &expected_40)?;
         bail!(
@@ -2159,6 +2169,116 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn v67_1448_mobile_table_variants_preserve_permissions() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty-xml-8.3.27");
+        let path = root.join("Configuration.xml");
+        let context = DescriptorContext::new(&root, "2.20").unwrap();
+        let xml = fs::read_to_string(&path)
+            .unwrap()
+            .replace("Version8_3_27", "Version8_3_12");
+        let bytes = compile_descriptor("Configuration", &path, xml.as_bytes(), &context).unwrap();
+        let original = parse_row(&bytes).unwrap();
+        assert_eq!(stored_shape(&original).unwrap(), ConfigurationShape::V67);
+        let export = ExportContext {
+            names: NameIndex::from_config_index(&context.index),
+            version: "2.20".to_string(),
+            compat: compatibility(&context),
+        };
+        let render = |row: &Brace| {
+            let bytes = crate::metadata_model::brace::serialize_row(row);
+            export_descriptor("Configuration", &bytes, &export)
+        };
+        let expected = render(&original).unwrap();
+        let index = SECTIONS
+            .iter()
+            .position(|section| matches!(section.wrapper, super::Wrapper::Properties))
+            .unwrap();
+        for (explicit, omit_undefined) in [(false, true), (true, false), (true, true)] {
+            let mut row = original.clone();
+            let tuple = row.as_list_mut().unwrap()[3 + index].as_list_mut().unwrap()[1]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap();
+            if explicit {
+                let flags = tuple[53].as_list_mut().unwrap();
+                assert_eq!(flags[1], Brace::num(37));
+                flags[1] = Brace::num(38);
+                flags.insert(
+                    flags.len() - 1,
+                    Brace::List(vec![Brace::num(41), Brace::num(0)]),
+                );
+            }
+            if omit_undefined {
+                let map = tuple[40].as_list_mut().unwrap();
+                assert_eq!(map[0], Brace::num(28));
+                map[0] = Brace::num(27);
+                let undefined = map.remove(2);
+                assert_eq!(undefined.at(&[0, 0]), Some(&Brace::str("U")));
+            }
+            assert_eq!(render(&row).unwrap(), expected);
+            if omit_undefined {
+                let mut wrong_flag = row.clone();
+                let map = wrong_flag.as_list_mut().unwrap()[3 + index]
+                    .as_list_mut()
+                    .unwrap()[1]
+                    .as_list_mut()
+                    .unwrap()[1]
+                    .as_list_mut()
+                    .unwrap()[40]
+                    .as_list_mut()
+                    .unwrap();
+                let value = &mut map[1].as_list_mut().unwrap()[1].as_list_mut().unwrap()[1];
+                *value = Brace::flag(*value == Brace::num(0));
+                assert!(render(&wrong_flag).is_err());
+            }
+            let mut opaque = row.clone();
+            let flags = opaque.as_list_mut().unwrap()[3 + index]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap()[53]
+                .as_list_mut()
+                .unwrap();
+            let last_pair = flags.len() - 2;
+            flags[last_pair]
+                .as_list_mut()
+                .unwrap()
+                .push(Brace::List(vec![Brace::num(99)]));
+            assert!(render(&opaque).is_err());
+            if explicit {
+                let mut conflict = row.clone();
+                let flags = conflict.as_list_mut().unwrap()[3 + index]
+                    .as_list_mut()
+                    .unwrap()[1]
+                    .as_list_mut()
+                    .unwrap()[1]
+                    .as_list_mut()
+                    .unwrap()[53]
+                    .as_list_mut()
+                    .unwrap();
+                *flags.last_mut().unwrap() = Brace::num(1);
+                assert!(render(&conflict).is_err());
+            }
+            let mut invalid = row.clone();
+            let map = invalid.as_list_mut().unwrap()[3 + index]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap()[40]
+                .as_list_mut()
+                .unwrap();
+            map[1] = map[3].clone();
+            assert!(render(&invalid).is_err());
         }
     }
 

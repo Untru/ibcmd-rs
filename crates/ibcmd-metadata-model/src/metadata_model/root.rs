@@ -1696,12 +1696,25 @@ fn permission_table(
     all_incoming_share_types: bool,
     descriptions: &BTreeMap<u32, &Brace>,
 ) -> Brace {
+    permission_map(permissions, all_incoming_share_types, descriptions, false)
+}
+
+fn permission_map(
+    permissions: &BTreeSet<u32>,
+    all_incoming_share_types: bool,
+    descriptions: &BTreeMap<u32, &Brace>,
+    numeric_only: bool,
+) -> Brace {
     let with_13 = permissions.contains(&13) || descriptions.contains_key(&13);
     let with_14 = permissions.contains(&14) || descriptions.contains_key(&14);
     let with_15 = permissions.contains(&15) || descriptions.contains_key(&15);
-    let order = ibcmd_schema::metadata_record_upgrades::configuration_permission_map_order(
+    let mut order = ibcmd_schema::metadata_record_upgrades::configuration_permission_map_order(
         with_13, with_14, with_15,
     );
+    // Only the base V67 order was observed without the disabled Undefined entry.
+    if numeric_only && !all_incoming_share_types && !with_13 && !with_14 && !with_15 {
+        order.retain(Option::is_some);
+    }
     let mut items = vec![Brace::num(order.len() as i64)];
     for id in &order {
         let key = match id {
