@@ -90,6 +90,22 @@ def cases():
         yield Case("partial_file", CLIENT, old, None)
 
 
+def catalog_presence():
+    """Additional #1475 controls, outside the fixed historical denominator."""
+    for operation in ("new_cf", "new_file", "small_cf", "full_file", "partial_file"):
+        creating = operation.startswith("new_")
+        for field, _, first, second in transitions():
+            if field == CLIENT:
+                continue
+            for old, explicit in [(first, second), (second, first)]:
+                yield Case(operation, field, None if creating else old, explicit)
+                if not creating or old == first:
+                    for invalid in (None, ""):
+                        yield Case(operation, field, None if creating else old, invalid)
+        # Both endpoints use the same description-only catalog and UUID.
+        yield Case(operation, "CodeLength", None if creating else "9", "0")
+
+
 def reset_probes():
     # Keep explicit empty elements out of the historical 90-case denominator.
     for field, server, first, _ in transitions():
@@ -178,6 +194,13 @@ def run(binary, cwd, *args, measure=False):
         error = json.loads(result.stderr)["errors"][0]
         if error["code"] in ("load_failed", "base_free_compile_failed", "no_changes"):
             return dict(exit=result.returncode, code=error["code"])
+    if measure and args[:4] == ("infobase", "config", "import", "files") and result.returncode == 1:
+        # Telemetry may append report instructions to the diagnostic.
+        errors = [line for line in result.stderr.splitlines() if line.startswith(b"[ERROR]")]
+        if errors == [
+            b"[ERROR] selected Catalog descriptor compilation is not yet supported on this backend; nothing written"
+        ]:
+            return dict(exit=1, code="selected_catalog_unsupported")
     if measure and args[0] == "infobase" and result.returncode in (255, 4294967295, -1):
         if b"[ERROR]" in result.stderr:
             return dict(exit=result.returncode, code="file_error")
@@ -244,15 +267,22 @@ def measure_file(binary, work, build, case):
     if case.operation == "new_file":
         error = run(binary, work, *create, "--import=edit", measure=True)
         if error:
+            # Creation precedes import. The integration test checks the two
+            # configuration tables inside any retained empty database.
+            error["database_created"] = (work / "db/1Cv8.1CD").exists()
             return error
     else:
         run(binary, work, *create, "--import=src")
         run(binary, work, *export, "before")
         if tree_digest(work / "before") != tree_digest(work / "src"):
             raise ValueError("initial File export differs from source")
-        selection = ("files", *db, "--base-dir=edit", "--partial", MODULE)
+        selection = ("files", *db, "--base-dir=edit", "--partial", case.path)
         args = selection if case.operation == "partial_file" else (*db, "edit")
+        database = work / "db/1Cv8.1CD"
+        before = digest(database)
         error = run(binary, work, "infobase", "config", "import", *args, measure=True)
+        if error and digest(database) != before:
+            raise ValueError("File database changed after refused import")
     run(binary, work, *export, "after")
     if error and tree_digest(work / "before") != tree_digest(work / "after"):
         raise ValueError("File export changed after refused import")
@@ -387,7 +417,7 @@ def check_p0(profiles):
                 targets=targets, saved_cf_reversals=reversed_edits, failures=failures)
 
 
-def profile(binary, build, *, require_p0=False):
+def profile(binary, build, *, catalog=False, require_p0=False):
     with tempfile.TemporaryDirectory() as root:
         saved = Path(root)
         reference = prepare_saved(binary, build, saved)
@@ -410,6 +440,12 @@ def profile(binary, build, *, require_p0=False):
         control, = (c for c in cases() if c.operation == "saved_cf" and c.unchanged)
         no_info = measure(control, without_dump_info=True)
         extra = {"comment_control": measure(COMMENT)} if require_p0 else {}
+        catalog_rows = []
+        if catalog:
+            for case in catalog_presence():
+                if not catalog_rows or catalog_rows[-1]["operation"] != case.operation:
+                    print(build, "catalog", case.operation, flush=True)
+                catalog_rows.append(measure(case))
     totals = {}
     for operation, original in PILOT.items():
         counts = Counter(r["result"] for r in rows if r["operation"] == operation)
@@ -419,6 +455,8 @@ def profile(binary, build, *, require_p0=False):
                         for r in rows)
         totals[operation] = {"pilot": original, "measured": actual, "no_changes_controls": unchanged}
         print(build, operation, "pilot", original, "measured", actual, flush=True)
+    if catalog:
+        extra["catalog_presence"] = catalog_rows
     return dict(build=build, independent=reference, totals=totals, cases=rows,
                 reset_probes=resets, control_without_dump_info=no_info, **extra)
 
@@ -429,6 +467,7 @@ def main():
     parser.add_argument("report", type=Path)
     parser.add_argument("--sha256", required=True, help="trusted executable digest")
     parser.add_argument("--build", choices=BUILDS)
+    parser.add_argument("--catalog-presence", action="store_true", help="include #1475 controls")
     parser.add_argument("--require-p0", action="store_true",
                         help="check all explicit P0 controls on all three builds")
     args = parser.parse_args()
@@ -445,7 +484,7 @@ def main():
     fixture = check_identity(ROOT)
     builds = [args.build] if args.build else BUILDS
     report = dict(version=version, binary_sha256=args.sha256, fixtures=git(fixture, "rev-parse", "HEAD"),
-                  profiles=[profile(binary, build, require_p0=args.require_p0) for build in builds])
+                  profiles=[profile(binary, build, catalog=args.catalog_presence, require_p0=args.require_p0) for build in builds])
     if digest(binary) != args.sha256:
         raise ValueError("executable changed during measurement")
     if args.require_p0:
