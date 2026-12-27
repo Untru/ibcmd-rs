@@ -1546,9 +1546,20 @@ mod tests {
             .join("../../tests/fixtures/file-infobase");
         let reader = "33333333-3333-4333-8333-333333333333";
         let writer = "44444444-4444-4444-8444-444444444444";
-        for (dir, dialect, shape) in [
-            ("empty-xml-8.3.27", "2.20", ConfigurationShape::V68),
-            ("empty-xml-8.5.1", "2.21", ConfigurationShape::V76),
+        for (dir, dialect, shape, pair_code) in [
+            ("empty-xml-8.3.27", "2.20", ConfigurationShape::V68, None),
+            (
+                "empty-xml-8.5.1",
+                "2.21",
+                ConfigurationShape::V76,
+                Some("1"),
+            ),
+            (
+                "empty-xml-8.5.1",
+                "2.21",
+                ConfigurationShape::V76,
+                Some("0"),
+            ),
         ] {
             let fixture = fixtures.join(dir);
             let root = configuration_directory();
@@ -1570,11 +1581,27 @@ mod tests {
                 "</ChildObjects>",
                 "<Role>Reader</Role><Role>Writer</Role></ChildObjects>",
             );
+            // Cover both observed V76 pairs while changing only the role list.
+            let base = if pair_code == Some("0") {
+                base.replace(">OpenDataInDialogs<", ">OpenDataInTabs<")
+                    .replace(
+                        ">DontUse</Version85InterfaceMigrationMode>",
+                        ">Use</Version85InterfaceMigrationMode>",
+                    )
+            } else {
+                base
+            };
             let path = root.join("Configuration.xml");
             fs::write(&path, &base)?;
             let context = DescriptorContext::new(&root, dialect)?;
             let row = compile_descriptor("Configuration", &path, base.as_bytes(), &context)?;
-            assert_eq!(stored_shape(&parse_row(&row)?)?, shape);
+            let initial = parse_row(&row)?;
+            assert_eq!(stored_shape(&initial)?, shape);
+            if let Some(code) = pair_code {
+                let tuple = super::read_row(&initial)?.tuple;
+                super::expect(tuple, 67, code)?;
+                super::expect(tuple, 68, code)?;
+            }
             let export = ExportContext {
                 names: NameIndex::from_config_index(&context.index),
                 version: dialect.into(),
@@ -1629,11 +1656,12 @@ mod tests {
                 patch_configuration_default_roles(&doc, &mut blob, &source)?;
                 let patched = inflate_raw(&blob)?;
                 let tree = parse_row(&patched)?;
-                super::expect(
-                    super::read_row(&tree)?.tuple,
-                    cfg::FIRST_DEFAULT_ROLE_SLOT,
-                    first,
-                )?;
+                let tuple = super::read_row(&tree)?.tuple;
+                super::expect(tuple, cfg::FIRST_DEFAULT_ROLE_SLOT, first)?;
+                if let Some(code) = pair_code {
+                    super::expect(tuple, 67, code)?;
+                    super::expect(tuple, 68, code)?;
+                }
                 assert_eq!(
                     export_descriptor("Configuration", &patched, &export)?,
                     edited
