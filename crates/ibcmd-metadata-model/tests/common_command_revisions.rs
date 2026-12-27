@@ -225,9 +225,8 @@ fn reads_every_historical_record_layout_and_writes_the_current_one() {
             command.get(F_NAME),
             Some(&IrValue::Str("Команда".to_owned()))
         );
-        assert_eq!(
-            command.get(layout::F_GROUP),
-            Some(&IrValue::Ref(format!("0:{GROUP}")))
+        assert!(
+            matches!(command.get(layout::F_GROUP), Some(IrValue::StoredCommandGroup(group)) if group.uuid() == GROUP)
         );
         assert_eq!(
             command.get(layout::F_REPRESENTATION),
@@ -357,21 +356,23 @@ fn all_inherited_fields_roundtrip_through_xml_edt_and_brace() {
         &resolver,
     )
     .expect("decode CommonCommand XML 2.21");
-    assert_eq!(
-        object.get(layout::F_GROUP),
-        Some(&IrValue::Ref("CommandGroup.Team".to_owned()))
+    assert!(
+        matches!(object.get(layout::F_GROUP), Some(IrValue::StoredCommandGroup(group)) if group.uuid() == team)
     );
     assert_eq!(
         object.get(layout::F_REPRESENTATION),
         Some(&IrValue::Enum(Some("PictureAndText".to_owned())))
     );
+    let Some(IrValue::StoredPicture(print)) = object.get(layout::F_PICTURE) else {
+        panic!("missing command picture");
+    };
+    assert!(print.present && print.load_transparent);
+    assert_eq!(print.pixel, (3, 4));
     assert_eq!(
-        object.get(layout::F_PICTURE),
-        Some(&IrValue::Picture(ibcmd_ir::PictureIr::Ref {
-            reference: "StdPicture.Print".to_owned(),
-            load_transparent: true,
-            pixel: Some((3, 4)),
-        }))
+        print.source(),
+        &ibcmd_ir::command_storage::PictureSourceIr::Code(
+            ibcmd_format_schema::pictures::picture_code("StdPicture.Print").unwrap()
+        )
     );
     assert_eq!(
         object.get(layout::F_SHORTCUT),
@@ -457,4 +458,233 @@ fn xml_compilation_emits_the_current_record_layout() {
     let header_node = &details[9];
     assert_eq!(header_node.as_list().unwrap()[0].as_atom(), Some("3"));
     assert_eq!(details[1].as_list().unwrap()[0].as_atom(), Some("4"));
+}
+
+struct NoIndex;
+
+impl ibcmd_ir::RefResolver for NoIndex {
+    fn name_of(&self, id: &str) -> Option<&str> {
+        panic!("premature name lookup for {id}")
+    }
+    fn uuid_of(&self, name: &str) -> Option<&str> {
+        panic!("premature ID lookup for {name}")
+    }
+}
+
+#[test]
+fn command_identity_survives_rename_and_failed_projection() -> anyhow::Result<()> {
+    use ibcmd_ir::edt_codec::{decode_edt_mdo_with_resolver, encode_edt_mdo_with_resolver};
+    use ibcmd_ir::si_project::project_common_command_si;
+    use ibcmd_ir::xml_codec::{
+        decode_metadata_xml_with_resolver, encode_metadata_xml_with_resolver,
+    };
+    use ibcmd_metadata_model::metadata_model::export::CommonCommandDescriptor;
+
+    let image = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let ty = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let row = canonical_root("0")
+        .replace(
+            picture("4"),
+            &format!(r#"{{4,1,{{0,{image}}},"",1,2,0,0,""}}"#),
+        )
+        .replace(
+            r#"{"Pattern"}"#,
+            &format!(r##"{{"Pattern",{{"#",{ty}}}}}"##),
+        );
+    let row = parse_row(row.as_bytes())?;
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        let command = decode_common_command_row(&row, profile, &NoIndex)?;
+        assert_eq!(encode_common_command_row(&command, profile, &NoIndex)?, row);
+        let si = project_common_command_si(&command, profile, &NoIndex)?;
+        assert_eq!(si.group, GROUP);
+        assert!(
+            matches!(si.picture, ibcmd_ir::PictureIr::Ref{reference,..} if reference == format!("0:{image}"))
+        );
+        let mut names = MapResolver::default();
+        names.insert_type("CatalogRef.Area", ty);
+        assert!(encode_metadata_xml_with_resolver(&command, profile, &names).is_err());
+        names.insert("CommandGroup.Old", GROUP);
+        assert!(encode_edt_mdo_with_resolver(&command, profile, &names).is_err());
+        names.insert("CommonPicture.Before", image);
+        let before = encode_metadata_xml_with_resolver(&command, profile, &names)?;
+        assert!(before.contains("CommandGroup.Old") && before.contains("CommonPicture.Before"));
+        names.insert("CommandGroup.New", GROUP);
+        names.insert("CommonPicture.After", image);
+        let xml = encode_metadata_xml_with_resolver(&command, profile, &names)?;
+        let edt = encode_edt_mdo_with_resolver(&command, profile, &names)?;
+        let transparent = xml.replace(
+            "<xr:LoadTransparent>false</xr:LoadTransparent>",
+            "<xr:LoadTransparent>true</xr:LoadTransparent>",
+        );
+        let incompatible = decode_metadata_xml_with_resolver(
+            transparent.as_bytes(),
+            ObjectKind::CommonCommand,
+            profile,
+            true,
+            &names,
+        )?;
+        assert!(
+            encode_edt_mdo_with_resolver(&incompatible, profile, &names)
+                .unwrap_err()
+                .to_string()
+                .contains("LoadTransparent")
+        );
+        for text in [&xml, &edt] {
+            assert!(text.contains("CommandGroup.New") && text.contains("CommonPicture.After"));
+            assert!(text.contains("CatalogRef.Area"));
+        }
+        let kind = ObjectKind::CommonCommand;
+        for imported in [
+            decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &names)?,
+            decode_edt_mdo_with_resolver(edt.as_bytes(), kind, profile, &names)?,
+        ] {
+            assert_eq!(
+                encode_common_command_row(&imported, profile, &NoIndex)?,
+                row
+            );
+        }
+        assert!(
+            decode_metadata_xml_with_resolver(before.as_bytes(), kind, profile, true, &names)
+                .is_err()
+        );
+        assert_eq!(encode_common_command_row(&command, profile, &NoIndex)?, row);
+    }
+
+    let mut context = ExportContext {
+        names: NameIndex::default(),
+        version: "2.20".to_owned(),
+        compat: Compat(8, 3, 27),
+    };
+    context.names.add_named_child("CommandGroup.Team", GROUP);
+    let (_, command) = CommonCommandDescriptor::prepare(&row, &context.version)?;
+    assert!(
+        command
+            .into_xml(&context)
+            .unwrap_err()
+            .to_string()
+            .contains(image)
+    );
+    Ok(())
+}
+
+#[test]
+fn command_keeps_system_group_and_picture_sources_before_indexing() -> anyhow::Result<()> {
+    use ibcmd_ir::si_project::project_common_command_si;
+    let profile = ProfileId::V8_3_27;
+    let group =
+        ibcmd_format_schema::form_commands::common_command_group_uuid("FormCommandBarImportant")
+            .unwrap();
+    for (wire, expected) in [
+        (r#"{4,1,{0},"",-1,-1,1,0,""}"#, "0"),
+        (r#"{4,1,{-13},"",-1,-1,1,0,""}"#, "StdPicture.Print"),
+        (
+            r#"{4,1,{0,6ff3ddbd-56e3-4ddf-a5bf-048c1e2dfb2f},"",-1,-1,1,0,""}"#,
+            "StdPicture.User",
+        ),
+        (
+            r#"{4,1,{0},"CommonPicture.Literal",-1,-1,1,0,""}"#,
+            "CommonPicture.Literal",
+        ),
+    ] {
+        let row = canonical_root("0")
+            .replace(GROUP, group)
+            .replace(picture("4"), wire);
+        let row = parse_row(row.as_bytes())?;
+        let command = decode_common_command_row(&row, profile, &NoIndex)?;
+        assert_eq!(encode_common_command_row(&command, profile, &NoIndex)?, row);
+        assert_eq!(
+            project_common_command_si(&command, profile, &NoIndex)?.group,
+            group
+        );
+        let xml =
+            ibcmd_ir::xml_codec::encode_metadata_xml_with_resolver(&command, profile, &NoIndex)?;
+        assert!(xml.contains("<Group>FormCommandBarImportant</Group>"));
+        assert!(xml.contains(&format!("<xr:Ref>{expected}</xr:Ref>")));
+    }
+    Ok(())
+}
+
+#[test]
+fn command_references_require_top_level_targets_in_both_directions() -> anyhow::Result<()> {
+    use ibcmd_ir::edt_codec::{decode_edt_mdo_with_resolver, encode_edt_mdo_with_resolver};
+    use ibcmd_ir::xml_codec::{
+        decode_metadata_xml_with_resolver, encode_metadata_xml_with_resolver,
+    };
+
+    let profile = ProfileId::V8_3_27;
+    let kind = ObjectKind::CommonCommand;
+    let image = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let row = canonical_root("0").replace(
+        picture("4"),
+        &format!(r#"{{4,1,{{0,{image}}},"",-1,-1,0,0,""}}"#),
+    );
+    let row = parse_row(row.as_bytes())?;
+    let command = decode_common_command_row(&row, profile, &NoIndex)?;
+    let mut names = MapResolver::default();
+    names.insert("CommandGroup.Team", GROUP);
+    names.insert("CommonPicture.Icon", image);
+    let xml = encode_metadata_xml_with_resolver(&command, profile, &names)?;
+    let edt = encode_edt_mdo_with_resolver(&command, profile, &names)?;
+    // Standalone converters have no project index. Keep qualified names
+    // through text conversion so that a later writer can bind them.
+    let unbound_edt = ibcmd_ir::edt_codec::decode_edt_mdo(edt.as_bytes(), kind, profile)?;
+    let unbound_xml =
+        ibcmd_ir::xml_codec::decode_metadata_xml(xml.as_bytes(), kind, profile, true)?;
+    for converted in [
+        ibcmd_ir::xml_codec::encode_metadata_xml(&unbound_edt, profile)?,
+        ibcmd_ir::edt_codec::encode_edt_mdo(&unbound_xml, profile)?,
+    ] {
+        assert!(converted.contains("CommandGroup.Team"));
+        assert!(converted.contains("CommonPicture.Icon"));
+    }
+    let mut group_only = MapResolver::default();
+    group_only.insert("CommandGroup.Team", GROUP);
+    for unbound in [unbound_edt, unbound_xml] {
+        let error = encode_common_command_row(&unbound, profile, &group_only).unwrap_err();
+        assert!(format!("{error:#}").contains("CommonPicture.Icon"));
+        assert_eq!(encode_common_command_row(&unbound, profile, &names)?, row);
+    }
+    for (id, name, invalid) in [
+        (
+            GROUP,
+            "CommandGroup.Team",
+            "CommandGroup.Team.Attribute.Code",
+        ),
+        (GROUP, "CommandGroup.Team", "CommandGroup."),
+        (image, "CommonPicture.Icon", "CommonPicture.Icon.Form.Child"),
+        (image, "CommonPicture.Icon", "CommonPicture."),
+    ] {
+        let mut malformed = names.clone();
+        malformed.insert(invalid, id);
+        assert!(
+            encode_metadata_xml_with_resolver(&command, profile, &malformed).is_err(),
+            "{invalid}"
+        );
+        assert!(
+            encode_edt_mdo_with_resolver(&command, profile, &malformed).is_err(),
+            "{invalid}"
+        );
+        assert!(
+            decode_metadata_xml_with_resolver(
+                xml.replace(name, invalid).as_bytes(),
+                kind,
+                profile,
+                true,
+                &malformed
+            )
+            .is_err(),
+            "{invalid}"
+        );
+        assert!(
+            decode_edt_mdo_with_resolver(
+                edt.replace(name, invalid).as_bytes(),
+                kind,
+                profile,
+                &malformed
+            )
+            .is_err(),
+            "{invalid}"
+        );
+    }
+    Ok(())
 }

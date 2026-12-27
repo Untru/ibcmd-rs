@@ -94,6 +94,7 @@ const plurals: Record<string, string> = {
   FunctionalOptionsParameter: "FunctionalOptionsParameters",
   Interface: "Interfaces",
   PaletteColor: "PaletteColors",
+  Queue: "Queues",
 };
 export const labels: Record<string, string> = {
   Configuration: "Конфигурация",
@@ -166,6 +167,7 @@ export const labels: Record<string, string> = {
   FunctionalOptionsParameter: "Параметры функциональных опций",
   Interface: "Интерфейсы",
   PaletteColor: "Цвета палитры",
+  Queue: "Очереди",
 };
 const common = new Set([
   "Subsystem",
@@ -198,6 +200,7 @@ const common = new Set([
   "Bot",
   "Interface",
   "PaletteColor",
+  "Queue",
 ]);
 export function relativePath(file: string): string {
   if (

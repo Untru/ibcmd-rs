@@ -65,6 +65,7 @@ pub(super) fn decode(
         "DefaultVariantForm",
         "AuxiliaryVariantForm",
         "MainDataCompositionSchema",
+        "MainAnalyticsSystemSchema",
         "VariantsStorage",
         "SettingsStorage",
     ] {

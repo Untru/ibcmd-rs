@@ -122,6 +122,7 @@ pub const ROOT_COLLECTIONS: &[(&str, &str)] = &[
     ("IntegrationServices", "IntegrationService"),
     ("Bots", "Bot"),
     ("PaletteColors", "PaletteColor"),
+    ("Queues", "Queue"),
     ("ExternalDataSources", "ExternalDataSource"),
 ];
 

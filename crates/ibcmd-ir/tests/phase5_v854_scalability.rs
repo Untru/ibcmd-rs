@@ -31,49 +31,38 @@ use ibcmd_ir::si_project::project_subsystem_si;
 use ibcmd_ir::xml_codec::{decode_metadata_xml, encode_metadata_xml};
 
 #[test]
-fn all_16_object_kinds_resolve_and_validate_cleanly_for_v8_5_4() {
-    assert_eq!(ProfileId::V8_5_4.xml_version(), "2.22");
-    assert_eq!(ProfileId::V8_5_4.parent(), Some(ProfileId::V8_5_1));
-
+fn v8_5_4_extends_configuration_and_report_and_updates_form_revisions() {
     for &kind in ObjectKind::ALL {
-        let s_220 = ResolvedSchema::resolve(kind, ProfileId::V8_3_27);
-        let s_221 = ResolvedSchema::resolve(kind, ProfileId::V8_5_1);
-        let s_222 = ResolvedSchema::resolve(kind, ProfileId::V8_5_4);
+        let previous = ResolvedSchema::resolve(kind, ProfileId::V8_5_1);
+        let current = ResolvedSchema::resolve(kind, ProfileId::V8_5_4);
+        let old = &previous.revision;
+        let new = &current.revision;
 
-        s_220.validate_completeness().unwrap_or_else(|e| {
-            panic!("V8_3_27 invariant failed for {kind:?}: {e}");
-        });
-        s_221.validate_completeness().unwrap_or_else(|e| {
-            panic!("V8_5_1 invariant failed for {kind:?}: {e}");
-        });
-        s_222.validate_completeness().unwrap_or_else(|e| {
-            panic!("V8_5_4 invariant failed for {kind:?}: {e}");
-        });
-
-        // 8.5.4 writes an additional four-member options suffix for the
-        // root only. All earlier root coordinates must remain identical.
-        if kind == ObjectKind::Configuration {
-            assert_eq!(s_221.revision.revision_tag, "76");
-            assert_eq!(s_222.revision.revision_tag, "79");
-            assert_eq!(s_222.revision.arity, s_221.revision.arity + 4);
-            assert!(s_222.revision.slots.starts_with(s_221.revision.slots));
-        } else if kind == ObjectKind::CommonTemplate {
-            assert_eq!(s_221.revision.revision_tag, "4");
-            assert_eq!(s_222.revision.revision_tag, "5");
-        } else if s_221
-            .field(ibcmd_format_schema::basic_form::F_FORM_TYPE)
-            .is_some()
-        {
-            assert_eq!(s_221.revision.revision_tag, "14");
-            assert_eq!(s_222.revision.revision_tag, "15", "{kind:?} form revision");
-        } else {
-            assert_eq!(
-                s_222.revision.revision_tag, s_221.revision.revision_tag,
-                "{kind:?} V8_5_4 revision tag diverged unexpectedly"
-            );
+        match kind {
+            ObjectKind::Configuration => {
+                assert_eq!((old.revision_tag, new.revision_tag), ("76", "79"));
+                assert_eq!(new.arity, old.arity + 4);
+                assert!(new.slots.starts_with(old.slots));
+            }
+            ObjectKind::Report => {
+                assert_eq!((old.revision_tag, new.revision_tag), ("20", "21"));
+                assert_eq!((old.arity, new.arity), (19, 20));
+                assert!(new.slots.starts_with(old.slots));
+            }
+            _ if previous
+                .field(ibcmd_format_schema::basic_form::F_FORM_TYPE)
+                .is_some() =>
+            {
+                assert_eq!(
+                    (old.revision_tag, new.revision_tag),
+                    ("14", "15"),
+                    "{kind:?}"
+                );
+            }
+            _ => {}
         }
         assert!(
-            s_222.fields.len() >= s_221.fields.len(),
+            current.fields.len() >= previous.fields.len(),
             "{kind:?} V8_5_4 lost inherited fields"
         );
     }

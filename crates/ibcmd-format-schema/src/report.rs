@@ -33,9 +33,12 @@ pub const EXTERNAL_CLASS_UUID: &str = "e41aff26-25cf-4bb6-b6c1-3f478a75f374";
 pub const ATTRIBUTES_COLLECTION_CLASS: &str = "7e7123e0-29e2-11d6-a3c7-0050bae0a776";
 pub const FORMS_COLLECTION_CLASS: &str = "a3b368c0-29e2-11d6-a3c7-0050bae0a776";
 pub const TABULAR_SECTIONS_COLLECTION_CLASS: &str = "b077d780-29e2-11d6-a3c7-0050bae0a776";
+pub const TABULAR_SECTION_ATTRIBUTES_COLLECTION_CLASS: &str =
+    "c339c860-29e2-11d6-a3c7-0050bae0a776";
 pub const COMMANDS_COLLECTION_CLASS: &str = "e7ff38c0-ec3c-47a0-ae90-20c73ca72246";
 
 pub const F_MAIN_DATA_COMPOSITION_SCHEMA: FieldId = FieldId("Report.MainDataCompositionSchema");
+pub const F_MAIN_ANALYTICS_SYSTEM_SCHEMA: FieldId = FieldId("Report.MainAnalyticsSystemSchema");
 pub const F_DEFAULT_SETTINGS_FORM: FieldId = FieldId("Report.DefaultSettingsForm");
 pub const F_AUXILIARY_SETTINGS_FORM: FieldId = FieldId("Report.AuxiliarySettingsForm");
 pub const F_DEFAULT_VARIANT_FORM: FieldId = FieldId("Report.DefaultVariantForm");
@@ -52,6 +55,29 @@ pub const AUXILIARY_VARIANT_FORM_FIELD: FieldSpec = FieldSpec {
         "AuxiliaryVariantForm",
         "auxiliaryVariantForm",
     )
+};
+
+pub const MAIN_ANALYTICS_SYSTEM_SCHEMA_FIELD: FieldSpec = FieldSpec {
+    id: F_MAIN_ANALYTICS_SYSTEM_SCHEMA,
+    property_id: None,
+    since: crate::SchemaRevision::V3,
+    value_kind: crate::ValueKind::DesignTimeRef {
+        expected_kind: None,
+    },
+    min_profile: ProfileId::V8_5_4,
+    brace: crate::BraceSlot::RecordField,
+    xml: crate::XmlBinding {
+        tag: "MainAnalyticsSystemSchema",
+        namespace: None,
+        empty_style: crate::XmlEmptyStyle::SelfClosing,
+        default_xml: None,
+    },
+    edt: Some(crate::EdtBinding {
+        tag: "mainAnalyticsSystemSchema",
+        implicit_default: None,
+        list_mode: crate::EdtListMode::None,
+    }),
+    si: None,
 };
 
 const REPORT_SHARED_FIELDS: &[FieldSpec] = &[
@@ -229,8 +255,8 @@ pub const EXTERNAL_REPORT: ClassSchema = ClassSchema {
     edt_order: None,
 };
 
-/// Wire revision 20 (19 slots, 8.5.1+) and revision 19 (18 slots, 8.3.27).
-const OWNER_REV_20_SLOTS: &[SlotAccounting] = &[
+/// Wire revision 21 (20 slots, 8.5.4), revision 20 (19 slots, 8.5.1) and revision 19 (18 slots, 8.3.27).
+const OWNER_REV_21_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,                           // 0
     SlotAccounting::GeneratedTypeId("Object"),             // 1
     SlotAccounting::GeneratedValueId("Object"),            // 2
@@ -250,18 +276,24 @@ const OWNER_REV_20_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_EXPLANATION),                  // 16
     SlotAccounting::Field(F_AUXILIARY_SETTINGS_FORM),      // 17
     SlotAccounting::Field(F_AUXILIARY_VARIANT_FORM),       // 18 (since 8.5.1)
+    SlotAccounting::Field(F_MAIN_ANALYTICS_SYSTEM_SCHEMA), // 19 (since 8.5.4)
 ];
 
 pub const OWNER_REVISIONS: &[RevisionSpec] = &[
     RevisionSpec {
+        revision_tag: "21",
+        arity: 20,
+        slots: OWNER_REV_21_SLOTS,
+    },
+    RevisionSpec {
         revision_tag: "20",
         arity: 19,
-        slots: OWNER_REV_20_SLOTS,
+        slots: OWNER_REV_21_SLOTS.split_at(19).0,
     },
     RevisionSpec {
         revision_tag: "19",
         arity: 18,
-        slots: OWNER_REV_20_SLOTS.split_at(18).0,
+        slots: OWNER_REV_21_SLOTS.split_at(18).0,
     },
 ];
 
@@ -344,23 +376,38 @@ const V8_5_1_ADDED: &[DeltaField] = &[DeltaField {
     edt_anchor: Some(OrderAnchor::After("defaultVariantForm")),
 }];
 
+const V8_5_4_ADDED: &[DeltaField] = &[DeltaField {
+    spec: MAIN_ANALYTICS_SYSTEM_SCHEMA_FIELD,
+    xml_anchor: OrderAnchor::After("MainDataCompositionSchema"),
+    edt_anchor: Some(OrderAnchor::After("mainDataCompositionSchema")),
+}];
+
 pub const BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::Report,
     base_profile: ProfileId::V8_3_27,
-    revision: OWNER_REVISIONS[1],
+    revision: OWNER_REVISIONS[2],
     fields: &[],
     child_collection_class: None,
     child_xml_tag: None,
     child_edt_tag: None,
 };
 
-pub const DELTAS: &[ProfileDelta] = &[ProfileDelta {
-    profile: ProfileId::V8_5_1,
-    revision_override: Some(OWNER_REVISIONS[0]),
-    added_fields: V8_5_1_ADDED,
-    override_fields: &[],
-    compatibility_rules: &[],
-}];
+pub const DELTAS: &[ProfileDelta] = &[
+    ProfileDelta {
+        profile: ProfileId::V8_5_1,
+        revision_override: Some(OWNER_REVISIONS[1]),
+        added_fields: V8_5_1_ADDED,
+        override_fields: &[],
+        compatibility_rules: &[],
+    },
+    ProfileDelta {
+        profile: ProfileId::V8_5_4,
+        revision_override: Some(OWNER_REVISIONS[0]),
+        added_fields: V8_5_4_ADDED,
+        override_fields: &[],
+        compatibility_rules: &[],
+    },
+];
 
 pub const EXTERNAL_BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::ExternalReport,

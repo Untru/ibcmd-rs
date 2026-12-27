@@ -10,8 +10,10 @@ pub const ROOT_ENVELOPE_TAG: &str = "2";
 /// Tag, identity, section count and footer around the variable set of sections.
 pub const ROOT_NON_SECTION_FIELDS: usize = 4;
 
-/// Empty slot introduced in the 8.5.4 properties section (V79).
-pub const V79_EMPTY_SLOT: &str = "c2d63c52-1e2e-45af-bb2d-490d6cf869bf";
+/// Queue metadata class UUID introduced in 1C:Enterprise 8.5.4 (V79 properties section).
+pub const QUEUE_CLASS_ID: &str = "c2d63c52-1e2e-45af-bb2d-490d6cf869bf";
+/// Legacy alias kept for compatibility with callers referencing the 8.5.4 slot.
+pub const V79_EMPTY_SLOT: &str = QUEUE_CLASS_ID;
 pub const V79_OPTION_CLASS: &str = "6a4b6382-60b7-4dee-8a24-9c72c8bf7b98";
 pub const V79_OPTION_KEYS: [i64; 4] = [103, 102, 101, 100];
 
@@ -31,6 +33,7 @@ pub enum RootSlotSince {
     Always,
     V68,
     V76,
+    V79,
 }
 
 /// Wrapper shape of one Configuration root section.
@@ -102,6 +105,11 @@ pub const SECTION_1_SLOTS: &[RootSlotSpec] = &[
     },
     slot("af547940-3268-434f-a3e7-e47d6d2638c3", "FunctionalOption"),
     slot("c045099e-13b9-4fb6-9d50-fca00202971e", "DefinedType"),
+    RootSlotSpec {
+        class_id: QUEUE_CLASS_ID,
+        kind: Some("Queue"),
+        since: RootSlotSince::V79,
+    },
     slot("cc9df798-7c94-4616-97d2-7aa0b7bc515e", "XDTOPackage"),
     slot("d26096fb-7a5d-4df9-af63-47d04771fa9b", "WSReference"),
 ];
@@ -257,6 +265,7 @@ pub const ROOT_CLASSES: &[(&str, &str)] = &[
     ("39bddf6a-0c3c-452b-921c-d99cfa1c2f1b", "Interface"),
     ("9cd510ce-abfc-11d4-9434-004095e12fc7", "Language"),
     ("102f6202-43fa-40b0-8898-acd3876daacb", "PaletteColor"),
+    (QUEUE_CLASS_ID, "Queue"),
     ("631b75a0-29e2-11d6-a3c7-0050bae0a776", "Report"),
     ("09736b02-9cac-4e3f-b4f7-d3e9576ab948", "Role"),
     ("11bdaf85-d5ad-4d91-bb24-aa0eee139052", "ScheduledJob"),
@@ -394,7 +403,7 @@ mod tests {
             .filter_map(|slot| slot.kind.map(|kind| (slot.class_id, kind)))
             .collect();
         let from_classes: BTreeSet<(&str, &str)> = ROOT_CLASSES.iter().copied().collect();
-        assert_eq!(from_sections.len(), 49);
+        assert_eq!(from_sections.len(), 50);
         assert_eq!(from_sections, from_classes);
         assert_eq!(root_class_kind(CATALOG_CLASS_ID), Some("Catalog"));
         assert_eq!(
