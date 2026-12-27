@@ -1,6 +1,8 @@
 use super::*;
 
 const PALETTE: &str = "2dd2d9e1-40c8-430b-a433-a81ec6856ab0";
+const QUEUES: &str = "d9a36878-00ca-4552-aca4-ca39ced07242";
+const V853_BASE: &str = "3b294bed-fed0-4338-ba85-4a9e4d03f4ed";
 
 #[test]
 fn every_known_build_and_release_declares_its_xml_layout_and_features() {
@@ -72,14 +74,22 @@ fn every_known_build_and_release_declares_its_xml_layout_and_features() {
             XmlFormat::V2_22,
             FormLayout::V8_5_1,
             false,
-            &[("palette-colors", PALETTE)][..],
+            &[
+                ("palette-colors", PALETTE),
+                ("queues", QUEUES),
+                ("v853-base", V853_BASE),
+            ][..],
         ),
         (
             "8.5.4.2072",
             XmlFormat::V2_22,
             FormLayout::V8_5_1,
             true,
-            &[("palette-colors", PALETTE)][..],
+            &[
+                ("palette-colors", PALETTE),
+                ("queues", QUEUES),
+                ("v853-base", V853_BASE),
+            ][..],
         ),
     ] {
         let platform = parse(name).unwrap();

@@ -28,6 +28,7 @@ use ibcmd_metadata_model::metadata_model::export::{
 };
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+use ibcmd_restructure::brace::Brace;
 
 fn round_trip_xml_brace_edt(
     kind: ObjectKind,
@@ -48,6 +49,11 @@ fn round_trip_xml_brace_edt(
     let from_xml = decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, resolver)
         .expect("decode Designer XML");
     let row = encode_row(&from_xml, profile, resolver).expect("encode Brace row");
+    if matches!(kind, ObjectKind::WebService | ObjectKind::Bot) {
+        let empty = MapResolver::default();
+        let stored = decode_row(&row, profile, &empty).unwrap();
+        assert_eq!(encode_row(&stored, profile, &empty).unwrap(), row);
+    }
     let from_brace = decode_row(&row, profile, resolver).expect("decode Brace row");
     assert_eq!(from_brace.uuid, from_xml.uuid);
     assert_eq!(from_brace.fields, from_xml.fields);
@@ -505,6 +511,8 @@ fn web_service_rev3_upgrade_and_nested_operations_parameters_round_trip() {
 
     let mut resolver = MapResolver::default();
     resolver.insert("XDTOPackage.SyntheticPkg", pkg_id);
+    let second = "33333333-3333-4333-8333-333333333300";
+    resolver.insert("XDTOPackage.Second", second);
 
     // 1. Historical rev 3 (6 members: omits ReuseSessions and SessionMaxAge).
     let dtr = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID;
@@ -598,7 +606,9 @@ fn web_service_rev3_upgrade_and_nested_operations_parameters_round_trip() {
             web_service::F_XDTO_PACKAGES,
             IrValue::XdtoPackages(vec![
                 XdtoPackageRef::Reference("XDTOPackage.SyntheticPkg".to_owned()),
+                XdtoPackageRef::Reference("XDTOPackage.Second".to_owned()),
                 XdtoPackageRef::Namespace("http://v8.1c.ru/8.1/data/core".to_owned()),
+                XdtoPackageRef::Namespace(pkg_id.to_owned()),
             ]),
         )
         .set(
@@ -632,6 +642,45 @@ fn web_service_rev3_upgrade_and_nested_operations_parameters_round_trip() {
         assert!(mdo.contains("<operations uuid=\"33333333-3333-4333-8333-333333333302\">"));
         assert!(mdo.contains("<parameters uuid=\"33333333-3333-4333-8333-333333333303\">"));
 
+        let stored = decode_web_service_row(&row, profile, &MapResolver::default()).unwrap();
+        assert_eq!(
+            stored.get(web_service::F_XDTO_PACKAGES),
+            Some(&IrValue::XdtoPackages(vec![
+                XdtoPackageRef::Uuid(pkg_id.into()),
+                XdtoPackageRef::Uuid(second.into()),
+                XdtoPackageRef::Namespace("http://v8.1c.ru/8.1/data/core".into()),
+                XdtoPackageRef::Namespace(pkg_id.into())
+            ]))
+        );
+        let (_, service) =
+            ibcmd_metadata_model::metadata_model::export::ServiceDescriptor::prepare(
+                web_service::KIND,
+                &row,
+                profile.xml_version(),
+            )
+            .unwrap();
+        let mut names = NameIndex::default();
+        names.add_named_child("CommonModule.Other", second);
+        let errors = service.diagnostics(&names, 7);
+        use ibcmd_metadata_model::metadata_model::command_references::ReferenceCode;
+        assert_eq!(errors.len(), 2);
+        assert_eq!(
+            (errors[0].target.as_str(), errors[0].code),
+            (pkg_id, ReferenceCode::MissingTarget)
+        );
+        assert_eq!(
+            (errors[1].target.as_str(), errors[1].code),
+            (second, ReferenceCode::WrongKind)
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|d| d.row == 7 && d.field == web_service::F_XDTO_PACKAGES && d.owner == ws_id)
+        );
+        let mut complete = NameIndex::default();
+        complete.add_named_child("XDTOPackage.SyntheticPkg", pkg_id);
+        complete.add_named_child("XDTOPackage.Second", second);
+        assert!(service.diagnostics(&complete, 7).is_empty());
         // Verify object_names collects nested Operation + Parameter without requiring resolver!
         let names = object_names("WebService", &row).unwrap();
         assert_eq!(names.full_name, "WebService.OrderGateway");
@@ -735,6 +784,42 @@ fn http_service_templates_and_methods_round_trip() {
             m2_id.to_owned()
         )));
     }
+}
+
+#[test]
+fn http_service_rev1_projects_default_session_properties() {
+    let svc_id = "44444444-4444-4444-8444-444444444411";
+    let mut svc = IrObject::new(ObjectKind::HTTPService, svc_id);
+    svc.set(F_NAME, IrValue::Str("LegacyGateway".to_owned()))
+        .set(F_SYNONYM, IrValue::Localized(Vec::new()))
+        .set(F_COMMENT, IrValue::Str(String::new()))
+        .set(http_service::F_ROOT_URL, IrValue::Str("legacy".to_owned()))
+        .set(
+            http_service::F_REUSE_SESSIONS,
+            IrValue::Enum(Some("AutoUse".to_owned())),
+        )
+        .set(http_service::F_SESSION_MAX_AGE, IrValue::UInt(99));
+
+    let resolver = MapResolver::default();
+    let canonical = encode_http_service_row(&svc, ProfileId::V8_3_27, &resolver).unwrap();
+    let mut root = canonical.as_list().unwrap().to_vec();
+    let payload = root[1].as_list().unwrap();
+    root[1] = Brace::List(vec![Brace::num(1), payload[1].clone(), payload[2].clone()]);
+
+    let decoded =
+        decode_http_service_row(&Brace::List(root), ProfileId::V8_3_27, &resolver).unwrap();
+    assert_eq!(
+        decoded.get(http_service::F_ROOT_URL),
+        Some(&IrValue::Str("legacy".to_owned()))
+    );
+    assert_eq!(
+        decoded.get(http_service::F_REUSE_SESSIONS),
+        Some(&IrValue::Enum(Some("DontUse".to_owned())))
+    );
+    assert_eq!(
+        decoded.get(http_service::F_SESSION_MAX_AGE),
+        Some(&IrValue::UInt(20))
+    );
 }
 
 #[test]
@@ -894,6 +979,18 @@ fn bot_round_trips_predefined_and_pictures() {
         );
         assert!(mdo.contains("<predefined>true</predefined>"));
         assert!(mdo.contains("CommonPicture.BotAvatar"));
+        let (_, bot) = ibcmd_metadata_model::metadata_model::export::ServiceDescriptor::prepare(
+            bot::KIND,
+            &row,
+            profile.xml_version(),
+        )
+        .unwrap();
+        let mut index = NameIndex::default();
+        let errors = bot.diagnostics(&index, 3);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].target, pic_id);
+        index.add_named_child("CommonPicture.BotAvatar", pic_id);
+        assert!(bot.diagnostics(&index, 3).is_empty());
         let names = object_names("Bot", &row).unwrap();
         assert_eq!(names.full_name, "Bot.NotifyBot");
     }
@@ -1006,4 +1103,143 @@ fn websocket_client_round_trips_all_profiles_and_validates_strictly() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn stored_subsystem_projects_late_children_and_renamed_content() {
+    use ibcmd_ir::brace_codec::subsystem_child_names;
+    use ibcmd_ir::typed_value::metadata_ref_uuid;
+
+    let branch = "Subsystem.OpsRoot.Subsystem.OpsBranch";
+    let branch_id = "11111111-1111-4111-8111-111111111102";
+    let leaf_id = "11111111-1111-4111-8111-111111111103";
+    let cat_id = "ffffffff-1111-4111-8111-111111111104";
+    let doc_id = "11111111-1111-4111-8111-111111111105";
+    let mut source = IrObject::new(ObjectKind::Subsystem, branch_id);
+    source.set(F_NAME, IrValue::Str("OpsBranch".into()));
+    source.set(
+        F_SYNONYM,
+        IrValue::Localized(vec![("en".into(), "Branch".into())]),
+    );
+    source.set(F_COMMENT, IrValue::Str(String::new()));
+    source.set(subsystem::F_INCLUDE_HELP_IN_CONTENTS, IrValue::Bool(true));
+    source.set(
+        subsystem::F_INCLUDE_IN_COMMAND_INTERFACE,
+        IrValue::Bool(true),
+    );
+    source.set(subsystem::F_USE_ONE_COMMAND, IrValue::Bool(true));
+    source.set(
+        subsystem::F_EXPLANATION,
+        IrValue::Localized(vec![("en".into(), "Help".into())]),
+    );
+    source.set(subsystem::F_PICTURE, IrValue::Picture(PictureIr::default()));
+    source.set(
+        subsystem::F_CONTENT,
+        IrValue::RefList(vec!["Catalog.Alpha".into(), "Document.Beta".into()]),
+    );
+    source.child_names.push("OpsLeaf".into());
+
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        let mut names = MapResolver::default();
+        names.insert(branch, branch_id);
+        names.insert("Catalog.Alpha", cat_id);
+        names.insert("Document.Beta", doc_id);
+        names.insert(format!("{branch}.Subsystem.OpsLeaf"), leaf_id);
+        let row = encode_subsystem_row(&source, profile, &names).unwrap();
+        let pending =
+            decode_subsystem_row(&row, profile, &ibcmd_ir::list_storage::StoredIds).unwrap();
+        assert_eq!(
+            encode_subsystem_row(&pending, profile, &MapResolver::default()).unwrap(),
+            row
+        );
+        let si = project_subsystem_si(&pending, profile, &MapResolver::default()).unwrap();
+        assert_eq!(si.content_uuids_reversed, [doc_id, cat_id]);
+        let content = Brace::List(vec![
+            Brace::num(0),
+            Brace::num(2),
+            metadata_ref_uuid(cat_id),
+            metadata_ref_uuid(doc_id),
+        ]);
+        for wire in ["{0,0}", "{0}"] {
+            let mut empty = row.clone();
+            let fields = empty.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+            let slot = fields.iter_mut().find(|field| **field == content).unwrap();
+            *slot = parse_row(wire.as_bytes()).unwrap();
+            let direct = decode_subsystem_row(&empty, profile, &names).unwrap();
+            assert_eq!(
+                direct.get(subsystem::F_CONTENT),
+                Some(&IrValue::RefList(vec![]))
+            );
+            let stored = decode_subsystem_row(&empty, profile, &ibcmd_ir::list_storage::StoredIds)
+                .unwrap_or_else(|error| panic!("{profile:?} {wire}: {error:#}"));
+            assert_eq!(
+                encode_subsystem_row(&stored, profile, &MapResolver::default()).unwrap(),
+                empty
+            );
+            assert_eq!(
+                encode_metadata_xml_with_resolver(&stored, profile, &names).unwrap(),
+                encode_metadata_xml_with_resolver(&direct, profile, &names).unwrap()
+            );
+        }
+        for (cat, doc, leaf) in [
+            ("Catalog.Alpha", "Document.Beta", "OpsLeaf"),
+            ("Catalog.Parts", "Document.Sale", "Details"),
+        ] {
+            let mut index = MapResolver::default();
+            index.insert(branch, branch_id);
+            index.insert(cat, cat_id);
+            index.insert(doc, doc_id);
+            assert!(encode_metadata_xml_with_resolver(&pending, profile, &index).is_err());
+            assert_eq!(pending.child_uuids, [leaf_id]);
+            assert!(subsystem_child_names(&pending, &index).is_err());
+            index.insert(format!("Subsystem.Other.Subsystem.{leaf}"), leaf_id);
+            assert!(subsystem_child_names(&pending, &index).is_err());
+            index.insert(format!("{branch}.Subsystem.{leaf}"), leaf_id);
+            assert_eq!(subsystem_child_names(&pending, &index).unwrap(), [leaf]);
+
+            let xml = encode_metadata_xml_with_resolver(&pending, profile, &index).unwrap();
+            let mut unrelated = MapResolver::default();
+            unrelated.insert(branch, branch_id);
+            unrelated.insert(cat, cat_id);
+            unrelated.insert(doc, doc_id);
+            unrelated.insert(format!("Subsystem.{leaf}"), leaf_id);
+            let from_xml = decode_metadata_xml_with_resolver(
+                xml.as_bytes(),
+                ObjectKind::Subsystem,
+                profile,
+                true,
+                &unrelated,
+            )
+            .unwrap();
+            assert_eq!(from_xml.child_names, [leaf]);
+            assert!(from_xml.child_uuids.is_empty());
+            let error = encode_subsystem_row(&from_xml, profile, &unrelated).unwrap_err();
+            assert!(error.to_string().contains("unresolved child subsystem"));
+            let item =
+                |name: &str| format!(r#"<xr:Item xsi:type="xr:MDObjectRef">{name}</xr:Item>"#);
+            assert!(xml.find(&item(cat)).unwrap() < xml.find(&item(doc)).unwrap());
+            let (decoded, rebuilt, mdo) = round_trip_xml_brace_edt(
+                ObjectKind::Subsystem,
+                profile,
+                &xml,
+                &index,
+                decode_subsystem_row,
+                encode_subsystem_row,
+            );
+            assert_eq!(
+                encode_edt_mdo_with_resolver(&pending, profile, &index).unwrap(),
+                mdo
+            );
+            assert_eq!(decoded.child_names, [leaf]);
+            assert_eq!(decoded.child_uuids, [leaf_id]);
+            assert_eq!(rebuilt, row);
+            assert!(mdo.contains(&format!("<subsystems>{leaf}</subsystems>")));
+            assert!(
+                mdo.find(&format!("<content>{cat}</content>")).unwrap()
+                    < mdo.find(&format!("<content>{doc}</content>")).unwrap()
+            );
+            let si = project_subsystem_si(&decoded, profile, &index).unwrap();
+            assert_eq!(si.content_uuids_reversed, [doc_id, cat_id]);
+        }
+    }
 }

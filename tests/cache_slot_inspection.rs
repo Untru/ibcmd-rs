@@ -324,13 +324,22 @@ fn actual_report_19_and_20_expose_declared_reference_gate() {
         let (record, _) = owner_record(&f.row).unwrap();
         let i = RecordMap::inspect("Report", record).unwrap();
         for branch in i.observations() {
-            let tail = branch.slots().last().unwrap();
-            assert_eq!(
-                tail.role(),
-                OwnerSlotRole::MetadataReference("AuxiliaryVariantForm")
-            );
-            assert_eq!(tail.gates(), &[SlotGate::Since8_5_1]);
-            assert_eq!(tail.presence(), presence);
+            for (name, gate, expected) in [
+                ("AuxiliaryVariantForm", SlotGate::Since8_5_1, presence),
+                (
+                    "MainAnalyticsSystemSchema",
+                    SlotGate::Since8_5_4,
+                    SlotPresence::NotStoredByBranch,
+                ),
+            ] {
+                let slot = branch
+                    .slots()
+                    .iter()
+                    .find(|s| s.role() == OwnerSlotRole::MetadataReference(name))
+                    .unwrap_or_else(|| panic!("missing Report.{name} in revision {tag}"));
+                assert_eq!(slot.gates(), &[gate], "{name}");
+                assert_eq!(slot.presence(), expected, "{name}");
+            }
         }
     }
 }

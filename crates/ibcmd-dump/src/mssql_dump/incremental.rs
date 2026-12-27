@@ -196,6 +196,9 @@ pub(crate) struct RowSelection {
     pub(crate) changed: BTreeSet<String>,
     /// Entries of the base the configuration does not list.
     pub(crate) removed: BTreeSet<String>,
+    /// A sync can invalidate references in retained rows even when only a
+    /// nested attribute disappeared. Parts are not versioned entries.
+    pub(crate) check_retained_references: bool,
     /// Why every row is converted, when it is.
     pub(crate) full_reason: Option<String>,
 }
@@ -365,6 +368,9 @@ impl IncrementalExport {
             .filter(|entry| !current.contains_key(&entry.id))
             .map(|entry| entry.id.clone())
             .collect();
+        selection.check_retained_references = self.sync
+            && (!selection.removed.is_empty()
+                || base.parts.keys().any(|key| !names.parts.contains_key(key)));
         selection
     }
 
@@ -1010,8 +1016,17 @@ mod tests {
             ("a".to_owned(), "p".to_owned()),
             "Catalog.Товары.Attribute.Цена".to_owned(),
         );
+        let sync = with_base(base.clone(), true).select(
+            &current,
+            Some(&refs),
+            InfobaseConfigSourceVersion::V2_20,
+        );
+        assert!(sync.check_retained_references);
+        assert!(sync.removed.is_empty());
         let export = with_base(base, false);
         let kept = export.select(&current, Some(&refs), InfobaseConfigSourceVersion::V2_20);
+        assert!(!kept.check_retained_references);
+        assert_eq!(sync.unchanged, kept.unchanged);
         assert_eq!(kept.full_reason, None);
         assert_eq!(kept.unchanged, BTreeSet::from(["c".to_owned()]));
         refs.parts.insert(

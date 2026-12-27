@@ -18,7 +18,7 @@ use ibcmd_format_schema::style_item::{
 use ibcmd_restructure::brace::Brace;
 use ibcmd_restructure::brace_list;
 
-use crate::ir::{BorderIr, ColorIr, FontIr, FontKindIr, RefResolver, StyleValueIr};
+use crate::ir::{BorderIr, ColorIr, FontIr, FontKindIr, FontReference, RefResolver, StyleValueIr};
 use crate::wire::{as_atom, as_i64, as_list, as_str, item};
 use crate::xml_codec::{XmlNode, escape_xml, standard_namespace};
 
@@ -44,11 +44,19 @@ fn parse_bool_text(text: &str, label: &str) -> Result<bool> {
     }
 }
 
+fn stored_uuid(uuid: &str, label: &str) -> Result<String> {
+    if !crate::wire::is_uuid(uuid) {
+        bail!("{label}: invalid StyleItem UUID");
+    }
+    Ok(uuid.to_owned())
+}
+
 fn style_item_name(uuid: &str, resolver: &dyn RefResolver, label: &str) -> Result<String> {
     let full = resolver
         .name_of(&uuid.to_ascii_lowercase())
         .ok_or_else(|| anyhow!("{label}: unresolved StyleItem uuid `{uuid}`"))?;
     full.strip_prefix("StyleItem.")
+        .filter(|name| !name.is_empty() && !name.contains('.'))
         .map(str::to_owned)
         .ok_or_else(|| anyhow!("{label}: `{full}` is not a StyleItem"))
 }
@@ -68,7 +76,7 @@ fn resolve_style_item_uuid(name: &str, resolver: &dyn RefResolver, label: &str) 
 /// Decodes a 1C color tuple (`{3,<space>,{...}}` or 8.5 `{4,<space>,{...},<kind>}`).
 pub fn decode_color_brace(
     node: &Brace,
-    resolver: &dyn RefResolver,
+    _resolver: &dyn RefResolver,
     label: &str,
 ) -> Result<ColorIr> {
     let fields = as_list(node, label)?;
@@ -77,60 +85,60 @@ pub fn decode_color_brace(
     let payload = as_list(item(fields, 2, label)?, label)?;
     let kind = fields.get(3).map(|n| as_atom(n, label)).transpose()?;
 
+    if !matches!((version, fields.len()), ("3", 3) | ("4", 4)) {
+        bail!("{label}: invalid color tuple");
+    }
     if version == "4" && kind == Some("5") {
+        if space != "4" || payload.len() != 1 {
+            bail!("{label}: invalid palette tuple");
+        }
         let index = u8::try_from(as_i64(item(payload, 0, label)?, label)?)
             .map_err(|_| anyhow!("{label}: invalid palette color index"))?;
-        let name = palette::by_index(index)
+        palette::by_index(index)
             .ok_or_else(|| anyhow!("{label}: unknown palette color index {index}"))?;
-        return Ok(ColorIr::Palette(name.to_owned()));
+        return Ok(ColorIr::PaletteIndex(index));
     }
     if !(version == "3" || (version == "4" && kind == Some(space))) {
         bail!("{label}: unsupported color tuple revision `{version}`");
     }
 
-    match (space, payload) {
-        ("4", [code]) if as_atom(code, label)? == "-1" => Ok(ColorIr::Auto),
+    let color = match (space, payload) {
+        ("4", [code]) if as_atom(code, label)? == "-1" => ColorIr::Auto,
         ("0", [code]) => {
             let bgr = as_i64(code, label)?;
             if !(0..=0xFF_FFFF).contains(&bgr) {
                 bail!("{label}: RGB color value {bgr} out of range");
             }
-            Ok(ColorIr::Rgb {
+            ColorIr::Rgb {
                 r: (bgr & 0xff) as u8,
                 g: ((bgr >> 8) & 0xff) as u8,
                 b: ((bgr >> 16) & 0xff) as u8,
-            })
+            }
         }
-        ("1", [code]) => {
-            let spelled = spellings::win(as_i32(code, label)?)
-                .ok_or_else(|| anyhow!("{label}: unknown Windows color code"))?;
-            Ok(ColorIr::Windows(
-                spelled.strip_prefix("win:").unwrap_or(&spelled).to_owned(),
-            ))
+        ("1", [code]) => ColorIr::WindowsCode(as_i32(code, label)?),
+        ("2", [code]) => ColorIr::WebCode(as_i32(code, label)?),
+        ("3", [code]) => ColorIr::StyleCode(as_i32(code, label)?),
+        ("3", [zero, uuid]) if as_atom(zero, label)? == "0" => {
+            ColorIr::StyleUuid(stored_uuid(as_atom(uuid, label)?, label)?)
         }
-        ("2", [code]) => {
-            let spelled = spellings::web(as_i32(code, label)?)
-                .ok_or_else(|| anyhow!("{label}: unknown web color code"))?;
-            Ok(ColorIr::Web(
-                spelled.strip_prefix("web:").unwrap_or(&spelled).to_owned(),
-            ))
-        }
-        ("3", [code]) => {
-            let spelled = spellings::style_color(as_i32(code, label)?)
-                .ok_or_else(|| anyhow!("{label}: unknown style color code"))?;
-            Ok(ColorIr::Style(
-                spelled
-                    .strip_prefix("style:")
-                    .unwrap_or(&spelled)
-                    .to_owned(),
-            ))
-        }
-        ("3", [zero, uuid]) if as_atom(zero, label)? == "0" => Ok(ColorIr::Style(style_item_name(
-            as_atom(uuid, label)?,
-            resolver,
-            label,
-        )?)),
         _ => bail!("{label}: unsupported color space `{space}`"),
+    };
+    validate_color_code(&color)?;
+    Ok(color)
+}
+
+fn validate_color_code(color: &ColorIr) -> Result<()> {
+    match color {
+        ColorIr::StyleCode(code) if style_vocab::color_by_code(*code).is_none() => {
+            bail!("unknown style color code {code}")
+        }
+        ColorIr::WindowsCode(code) if windows_color::by_code(*code).is_none() => {
+            bail!("unknown Windows color code {code}")
+        }
+        ColorIr::WebCode(code) if web_color::by_code(*code).is_none() => {
+            bail!("unknown web color code {code}")
+        }
+        _ => Ok(()),
     }
 }
 
@@ -142,6 +150,7 @@ pub fn encode_color_brace(
     resolver: &dyn RefResolver,
     label: &str,
 ) -> Result<Brace> {
+    validate_color_code(color)?;
     let wrap = |space: i64, payload: Brace| -> Brace {
         match profile {
             ProfileId::V8_3_27 => brace_list![Brace::num(3), Brace::num(space), payload],
@@ -151,6 +160,24 @@ pub fn encode_color_brace(
         }
     };
     match color {
+        ColorIr::StyleUuid(uuid) => Ok(wrap(
+            3,
+            brace_list![Brace::num(0), Brace::Atom(stored_uuid(uuid, label)?)],
+        )),
+        ColorIr::StyleCode(code) => Ok(wrap(3, brace_list![Brace::num(i64::from(*code))])),
+        ColorIr::WindowsCode(code) => Ok(wrap(1, brace_list![Brace::num(i64::from(*code))])),
+        ColorIr::WebCode(code) => Ok(wrap(2, brace_list![Brace::num(i64::from(*code))])),
+        ColorIr::PaletteIndex(index) => {
+            if profile < ProfileId::V8_5_1 || palette::by_index(*index).is_none() {
+                bail!("{label}: invalid palette color index {index} for {profile:?}");
+            }
+            Ok(brace_list![
+                Brace::num(4),
+                Brace::num(4),
+                brace_list![Brace::num(i64::from(*index))],
+                Brace::num(5)
+            ])
+        }
         ColorIr::Auto => Ok(wrap(4, brace_list![Brace::num(-1)])),
         ColorIr::Rgb { r, g, b } => {
             let bgr = (i64::from(*b) << 16) | (i64::from(*g) << 8) | i64::from(*r);
@@ -237,15 +264,57 @@ pub fn decode_color_designer(text: &str, label: &str) -> Result<ColorIr> {
     bail!("{label}: unsupported color `{spelled}`")
 }
 
-pub fn encode_color_designer(color: &ColorIr) -> String {
+pub fn encode_color_designer(color: &ColorIr, resolver: &dyn RefResolver) -> Result<String> {
     match color {
-        ColorIr::Auto => "auto".to_owned(),
-        ColorIr::Rgb { r, g, b } => format!("#{r:02X}{g:02X}{b:02X}"),
-        ColorIr::Web(name) => format!("web:{name}"),
-        ColorIr::Windows(name) => format!("win:{name}"),
-        ColorIr::Style(name) => format!("style:{name}"),
-        ColorIr::Palette(name) => format!("pal:{name}"),
+        ColorIr::Rgb { r, g, b } => Ok(format!("#{r:02X}{g:02X}{b:02X}")),
+        _ => color_reference(color, resolver, false),
     }
+}
+
+fn color_reference(color: &ColorIr, resolver: &dyn RefResolver, edt: bool) -> Result<String> {
+    let (xml_prefix, edt_prefix, name) = match color {
+        ColorIr::Auto => return Ok(if edt { "Auto" } else { "auto" }.to_owned()),
+        ColorIr::Rgb { .. } => bail!("RGB is not a color reference"),
+        ColorIr::StyleUuid(uuid) => ("style", "Style", style_item_name(uuid, resolver, "color")?),
+        ColorIr::StyleCode(code) => (
+            "style",
+            "Style",
+            style_vocab::color_by_code(*code)
+                .ok_or_else(|| anyhow!("unknown style color code {code}"))?
+                .name
+                .to_owned(),
+        ),
+        ColorIr::WebCode(code) => (
+            "web",
+            "Web",
+            web_color::by_code(*code)
+                .ok_or_else(|| anyhow!("unknown web color code {code}"))?
+                .to_owned(),
+        ),
+        ColorIr::WindowsCode(code) => (
+            "win",
+            "Windows",
+            windows_color::by_code(*code)
+                .ok_or_else(|| anyhow!("unknown Windows color code {code}"))?
+                .to_owned(),
+        ),
+        ColorIr::PaletteIndex(index) => (
+            "pal",
+            "Palette",
+            palette::by_index(*index)
+                .ok_or_else(|| anyhow!("unknown palette color index {index}"))?
+                .to_owned(),
+        ),
+        ColorIr::Web(name) => ("web", "Web", name.clone()),
+        ColorIr::Windows(name) => ("win", "Windows", name.clone()),
+        ColorIr::Style(name) => ("style", "Style", name.clone()),
+        ColorIr::Palette(name) => ("pal", "Palette", name.clone()),
+    };
+    Ok(if edt {
+        format!("{edt_prefix}.{name}")
+    } else {
+        format!("{xml_prefix}:{name}")
+    })
 }
 
 fn parse_rgb_component(node: &XmlNode, label: &str) -> Result<u8> {
@@ -309,7 +378,13 @@ pub fn decode_color_edt(node: &XmlNode, label: &str) -> Result<ColorIr> {
     }
 }
 
-pub fn encode_color_edt(color: &ColorIr, tag: &str, indent: &str, eol: &str) -> String {
+pub fn encode_color_edt(
+    color: &ColorIr,
+    tag: &str,
+    indent: &str,
+    eol: &str,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
     let mut out = String::new();
     match color {
         ColorIr::Rgb { r, g, b } => {
@@ -329,19 +404,8 @@ pub fn encode_color_edt(color: &ColorIr, tag: &str, indent: &str, eol: &str) -> 
                 out.push_str(&format!("{indent}</{tag}>{eol}"));
             }
         }
-        ColorIr::Auto
-        | ColorIr::Web(_)
-        | ColorIr::Windows(_)
-        | ColorIr::Style(_)
-        | ColorIr::Palette(_) => {
-            let ref_name = match color {
-                ColorIr::Auto => "Auto".to_owned(),
-                ColorIr::Web(name) => format!("Web.{name}"),
-                ColorIr::Windows(name) => format!("Windows.{name}"),
-                ColorIr::Style(name) => format!("Style.{name}"),
-                ColorIr::Palette(name) => format!("Palette.{name}"),
-                ColorIr::Rgb { .. } => unreachable!(),
-            };
+        _ => {
+            let ref_name = color_reference(color, resolver, true)?;
             out.push_str(&format!("{indent}<{tag} xsi:type=\"core:ColorRef\">{eol}"));
             out.push_str(&format!(
                 "{indent}  <color>{}</color>{eol}",
@@ -350,7 +414,7 @@ pub fn encode_color_edt(color: &ColorIr, tag: &str, indent: &str, eol: &str) -> 
             out.push_str(&format!("{indent}</{tag}>{eol}"));
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -373,7 +437,7 @@ fn decode_font_bold(node: &Brace, label: &str) -> Result<bool> {
     }
 }
 
-pub fn decode_font_brace(node: &Brace, resolver: &dyn RefResolver, label: &str) -> Result<FontIr> {
+pub fn decode_font_brace(node: &Brace, _resolver: &dyn RefResolver, label: &str) -> Result<FontIr> {
     let fields = as_list(node, label)?;
     let rev = as_atom(item(fields, 0, label)?, label)?;
     if !matches!(rev, "7" | "8") {
@@ -406,31 +470,18 @@ pub fn decode_font_brace(node: &Brace, resolver: &dyn RefResolver, label: &str) 
             let [code] = slot else {
                 bail!("{label}: invalid WindowsFont reference slot");
             };
-            let code_str = as_atom(code, label)?;
-            let name = FORM_WINDOWS_FONTS
-                .iter()
-                .find_map(|(id, name)| (*id == code_str).then_some(*name))
-                .ok_or_else(|| anyhow!("{label}: unknown Windows font code `{code_str}`"))?;
-            (FontKindIr::WindowsFont, Some(name.to_owned()))
+            (
+                FontKindIr::WindowsFont,
+                Some(FontReference::WindowsCode(as_i32(code, label)?)),
+            )
         }
         "2" => {
             let slot = as_list(item(fields, pos, label)?, label)?;
             pos += 1;
             let reference = match slot {
-                [code] => {
-                    let raw = as_i32(code, label)?;
-                    if raw == 0 {
-                        "0".to_owned()
-                    } else {
-                        spellings::style_font(raw)
-                            .ok_or_else(|| anyhow!("{label}: unknown style font code {raw}"))?
-                    }
-                }
+                [code] => FontReference::StyleCode(as_i32(code, label)?),
                 [zero, uuid] if as_atom(zero, label)? == "0" => {
-                    format!(
-                        "style:{}",
-                        style_item_name(as_atom(uuid, label)?, resolver, label)?
-                    )
+                    FontReference::StyleUuid(stored_uuid(as_atom(uuid, label)?, label)?)
                 }
                 _ => bail!("{label}: unsupported StyleItem font reference"),
             };
@@ -440,6 +491,9 @@ pub fn decode_font_brace(node: &Brace, resolver: &dyn RefResolver, label: &str) 
         other => bail!("{label}: unknown font kind `{other}`"),
     };
 
+    if let Some(reference) = &reference {
+        validate_font_code(reference)?;
+    }
     let mut take = |bit: u32| -> Result<Option<&Brace>> {
         if mask & (1i64 << bit) == 0 {
             return Ok(None);
@@ -480,12 +534,33 @@ pub fn decode_font_brace(node: &Brace, resolver: &dyn RefResolver, label: &str) 
     })
 }
 
+fn validate_font_code(reference: &FontReference) -> Result<()> {
+    match reference {
+        FontReference::StyleCode(code)
+            if *code != 0 && style_vocab::font_by_code(*code).is_none() =>
+        {
+            bail!("unknown style font code {code}")
+        }
+        FontReference::WindowsCode(code)
+            if !FORM_WINDOWS_FONTS
+                .iter()
+                .any(|(id, _)| id.parse() == Ok(*code)) =>
+        {
+            bail!("unknown Windows font code {code}")
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn encode_font_brace(
     font: &FontIr,
     profile: ProfileId,
     resolver: &dyn RefResolver,
     label: &str,
 ) -> Result<Brace> {
+    if let Some(reference) = &font.reference {
+        validate_font_code(reference)?;
+    }
     let rev = match profile {
         ProfileId::V8_3_27 => 7i64,
         ProfileId::V8_5_1 | ProfileId::V8_5_4 => 8i64,
@@ -543,33 +618,36 @@ pub fn encode_font_brace(
 
     let (kind_code, slot) = match font.kind {
         FontKindIr::WindowsFont => {
-            let reference = font
-                .reference
-                .as_deref()
-                .ok_or_else(|| anyhow!("{label}: WindowsFont missing ref"))?;
-            let id = FORM_WINDOWS_FONTS
-                .iter()
-                .find_map(|(id, name)| (*name == reference).then_some(*id))
-                .ok_or_else(|| anyhow!("{label}: unknown Windows font `{reference}`"))?;
-            (1i64, Some(brace_list![Brace::atom(id)]))
+            let code = match &font.reference {
+                Some(FontReference::WindowsCode(code)) => *code,
+                Some(FontReference::Name(name)) => FORM_WINDOWS_FONTS
+                    .iter()
+                    .find_map(|(id, n)| (*n == name).then_some(*id))
+                    .ok_or_else(|| anyhow!("{label}: unknown Windows font {name}"))?
+                    .parse()?,
+                _ => bail!("{label}: invalid WindowsFont reference"),
+            };
+            (1i64, Some(brace_list![Brace::num(i64::from(code))]))
         }
         FontKindIr::StyleItem => {
-            let reference = font
-                .reference
-                .as_deref()
-                .ok_or_else(|| anyhow!("{label}: StyleItem font missing ref"))?;
-            let slot = if reference == "0" {
-                brace_list![Brace::num(0)]
-            } else {
-                let name = reference
-                    .strip_prefix("style:")
-                    .ok_or_else(|| anyhow!("{label}: invalid StyleItem font ref `{reference}`"))?;
-                if let Some(item) = style_vocab::font_by_name(name) {
-                    brace_list![Brace::num(i64::from(item.code))]
-                } else {
-                    let uuid = resolve_style_item_uuid(name, resolver, label)?;
-                    brace_list![Brace::num(0), Brace::uuid(&uuid)]
+            let slot = match &font.reference {
+                Some(FontReference::StyleCode(code)) => brace_list![Brace::num(i64::from(*code))],
+                Some(FontReference::StyleUuid(uuid)) => {
+                    brace_list![Brace::num(0), Brace::Atom(stored_uuid(uuid, label)?)]
                 }
+                Some(FontReference::Name(name)) if name == "0" => brace_list![Brace::num(0)],
+                Some(FontReference::Name(reference)) => {
+                    let name = reference.strip_prefix("style:").ok_or_else(|| {
+                        anyhow!("{label}: invalid StyleItem font ref {reference}")
+                    })?;
+                    if let Some(item) = style_vocab::font_by_name(name) {
+                        brace_list![Brace::num(i64::from(item.code))]
+                    } else {
+                        let uuid = resolve_style_item_uuid(name, resolver, label)?;
+                        brace_list![Brace::num(0), Brace::uuid(&uuid)]
+                    }
+                }
+                _ => bail!("{label}: invalid StyleItem font reference"),
             };
             (2i64, Some(slot))
         }
@@ -657,7 +735,7 @@ fn decode_font_designer(
                     other => bail!("{label}: unsupported font kind `{other}`"),
                 });
             }
-            "ref" => reference = Some(value.clone()),
+            "ref" => reference = Some(FontReference::Name(value.clone())),
             "faceName" => face_name = Some(value.clone()),
             "height" => {
                 height = Some(
@@ -727,10 +805,30 @@ fn decode_font_designer(
     })
 }
 
-fn encode_font_designer(font: &FontIr, tag: &str) -> XmlNode {
+fn font_name(reference: &FontReference, resolver: &dyn RefResolver) -> Result<String> {
+    Ok(match reference {
+        FontReference::Name(name) => name.clone(),
+        FontReference::StyleUuid(uuid) => {
+            format!("style:{}", style_item_name(uuid, resolver, "font")?)
+        }
+        FontReference::StyleCode(0) => "0".to_owned(),
+        FontReference::StyleCode(code) => {
+            spellings::style_font(*code).ok_or_else(|| anyhow!("unknown style font code {code}"))?
+        }
+        FontReference::WindowsCode(code) => {
+            let id = code.to_string();
+            FORM_WINDOWS_FONTS
+                .iter()
+                .find_map(|(n, name)| (*n == id).then(|| (*name).to_owned()))
+                .ok_or_else(|| anyhow!("unknown Windows font code {code}"))?
+        }
+    })
+}
+
+fn encode_font_designer(font: &FontIr, tag: &str, resolver: &dyn RefResolver) -> Result<XmlNode> {
     let mut attrs = vec![("xsi:type".to_owned(), "v8ui:Font".to_owned())];
     if let Some(ref_val) = &font.reference {
-        attrs.push(("ref".to_owned(), ref_val.clone()));
+        attrs.push(("ref".to_owned(), font_name(ref_val, resolver)?));
     }
     if let Some(face) = &font.face_name {
         attrs.push(("faceName".to_owned(), face.clone()));
@@ -760,11 +858,11 @@ fn encode_font_designer(font: &FontIr, tag: &str) -> XmlNode {
     if let Some(s) = font.scale {
         attrs.push(("scale".to_owned(), s.to_string()));
     }
-    XmlNode {
+    Ok(XmlNode {
         local: tag.to_owned(),
         attrs,
         ..Default::default()
-    }
+    })
 }
 
 fn parse_edt_font_height(raw: &str, label: &str) -> Result<i64> {
@@ -866,7 +964,7 @@ fn decode_font_edt(inner: &XmlNode, label: &str) -> Result<FontIr> {
             };
             Ok(FontIr {
                 kind,
-                reference,
+                reference: reference.map(FontReference::Name),
                 face_name,
                 height,
                 bold,
@@ -880,7 +978,12 @@ fn decode_font_edt(inner: &XmlNode, label: &str) -> Result<FontIr> {
     }
 }
 
-fn encode_font_edt(font: &FontIr, indent: &str, eol: &str) -> String {
+fn encode_font_edt(
+    font: &FontIr,
+    indent: &str,
+    eol: &str,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
     let mut out = String::new();
     match font.kind {
         FontKindIr::Absolute => {
@@ -914,6 +1017,7 @@ fn encode_font_edt(font: &FontIr, indent: &str, eol: &str) -> String {
         FontKindIr::WindowsFont | FontKindIr::StyleItem | FontKindIr::AutoFont => {
             let mut body = String::new();
             if let Some(reference) = &font.reference {
+                let reference = font_name(reference, resolver)?;
                 let edt_ref = if let Some(name) = reference.strip_prefix("style:") {
                     format!("Style.{name}")
                 } else if let Some(name) = reference.strip_prefix("sys:") {
@@ -960,7 +1064,7 @@ fn encode_font_edt(font: &FontIr, indent: &str, eol: &str) -> String {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1203,17 +1307,21 @@ pub fn decode_style_value_designer(
 }
 
 /// Encodes [`StyleValueIr`] into a Designer XML `<Value ...>` node.
-pub fn encode_style_value_designer(value: &StyleValueIr, tag: &str) -> XmlNode {
-    match value {
+pub fn encode_style_value_designer(
+    value: &StyleValueIr,
+    tag: &str,
+    resolver: &dyn RefResolver,
+) -> Result<XmlNode> {
+    Ok(match value {
         StyleValueIr::Color(color) => XmlNode {
             local: tag.to_owned(),
             attrs: vec![("xsi:type".to_owned(), "v8ui:Color".to_owned())],
-            text: encode_color_designer(color),
+            text: encode_color_designer(color, resolver)?,
             ..Default::default()
         },
-        StyleValueIr::Font(font) => encode_font_designer(font, tag),
+        StyleValueIr::Font(font) => encode_font_designer(font, tag, resolver)?,
         StyleValueIr::Border(border_ir) => encode_border_designer(border_ir, tag),
-    }
+    })
 }
 
 /// Decodes EDT `<value xsi:type="core:ColorValue|FontValue|BorderValue">` into [`StyleValueIr`].
@@ -1234,18 +1342,29 @@ pub fn decode_style_value_edt(node: &XmlNode, label: &str) -> Result<StyleValueI
 }
 
 /// Encodes [`StyleValueIr`] into EDT `<value xsi:type="core:...">...</value>`.
-pub fn encode_style_value_edt(value: &StyleValueIr, tag: &str, indent: &str, eol: &str) -> String {
+pub fn encode_style_value_edt(
+    value: &StyleValueIr,
+    tag: &str,
+    indent: &str,
+    eol: &str,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
     let inner_indent = format!("{indent}  ");
     let (outer_xsi, inner) = match value {
         StyleValueIr::Color(color) => (
             "core:ColorValue",
-            encode_color_edt(color, "value", &inner_indent, eol),
+            encode_color_edt(color, "value", &inner_indent, eol, resolver)?,
         ),
-        StyleValueIr::Font(font) => ("core:FontValue", encode_font_edt(font, &inner_indent, eol)),
+        StyleValueIr::Font(font) => (
+            "core:FontValue",
+            encode_font_edt(font, &inner_indent, eol, resolver)?,
+        ),
         StyleValueIr::Border(border_ir) => (
             "core:BorderValue",
             encode_border_edt(border_ir, &inner_indent, eol),
         ),
     };
-    format!("{indent}<{tag} xsi:type=\"{outer_xsi}\">{eol}{inner}{indent}</{tag}>{eol}")
+    Ok(format!(
+        "{indent}<{tag} xsi:type=\"{outer_xsi}\">{eol}{inner}{indent}</{tag}>{eol}"
+    ))
 }

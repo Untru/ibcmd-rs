@@ -6,6 +6,9 @@ license = "MIT"
 publish = false
 description = "The base-free metadata descriptor model: a metadata object's XML compiled into the native text of its Config row and a stored row exported back to XML, for every family of kinds, with the source-tree index and the descriptor and export audits"
 
+[features]
+test-fixtures = []
+
 [dependencies]
 anyhow = "1.0"
 # Line breaks of a stored string; base64 of a flowchart picture.

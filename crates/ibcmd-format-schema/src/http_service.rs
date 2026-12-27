@@ -234,19 +234,41 @@ const REV_2_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_SESSION_MAX_AGE),
 ];
 
+const REV_2_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: RECORD_REVISION_TAG,
+    arity: 5,
+    slots: REV_2_SLOTS,
+};
+
+/// Historical revision `1` (3 slots): omits `ReuseSessions` and
+/// `SessionMaxAge`, which project to their declarative defaults.
+const REV_1_SLOTS: &[SlotAccounting] = REV_2_SLOTS.split_at(3).0;
+
+const REV_1_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "1",
+    arity: 3,
+    slots: REV_1_SLOTS,
+};
+
+/// Declarative owner revisions: current 2 (5 slots) and historical 1
+/// (3 slots, the layout prefix without the session properties).
+pub const OWNER_REVISIONS: &[RevisionSpec] = &[REV_2_SPEC, REV_1_SPEC];
+
 pub const BASE: BaseObjectSchema = BaseObjectSchema {
     kind: ObjectKind::HTTPService,
     base_profile: ProfileId::V8_3_27,
-    revision: RevisionSpec {
-        revision_tag: RECORD_REVISION_TAG,
-        arity: 5,
-        slots: REV_2_SLOTS,
-    },
+    revision: REV_2_SPEC,
     fields: &[],
     child_collection_class: None,
     child_xml_tag: None,
     child_edt_tag: None,
 };
+
+pub fn record_revision(tag: &str, arity: usize) -> Option<&'static RevisionSpec> {
+    OWNER_REVISIONS
+        .iter()
+        .find(|spec| spec.revision_tag == tag && spec.arity == arity)
+}
 
 pub const DELTAS: &[ProfileDelta] = &[];
 
