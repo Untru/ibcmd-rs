@@ -42,6 +42,42 @@ class AcceptanceReport(unittest.TestCase):
         self.assertNotIn("private", text)
         self.assertIn("--build 8.3.27.2214 --engine File --case 12", text)
 
+    def test_postgres_tree_patch_only_reports_complete_public_reasons(self):
+        group = profile("8.3.27.2214", "PostgreSQL", [15])
+        self.data["profiles"] = [group]
+        group["counts"] = {"unchecked": 1}
+        row = group["rows"][0]
+        row.update(result="unchecked", exports=dict(initial=dict(
+            missing=0, changed=0, extra=0, first=None, config_dump_info=[None, "a" * 64])))
+        step = "SQL import: tree patch"
+        mismatch = step + ": round-trip mismatch in Catalogs/CovTemplate.xml"
+        for reason in (step, mismatch):
+            for suffix in ("", " private", "\n", "\nprivate"):
+                with self.subTest(reason=reason, suffix=suffix):
+                    row["reason"] = reason + suffix
+                    text = report.render(self.data)
+                    self.assertIn("--build 8.3.27.2214 --engine PostgreSQL --case 15", text)
+                    self.assertNotIn("private", text)
+                    if suffix:
+                        self.assertNotIn(step, text)
+                    else:
+                        self.assertIn(reason, text)
+                        self.assertEqual(text.count(step), 1)
+                        self.assertEqual(mismatch in text, reason == mismatch)
+
+    def test_export_difference_precedes_postgres_tree_patch(self):
+        group = profile("8.3.27.2214", "PostgreSQL", [15, 16])
+        self.data["profiles"] = [group]
+        group["counts"] = dict(unchecked=1, failed=1)
+        group["rows"][0].update(result="unchecked", reason="SQL import: tree patch")
+        group["rows"][1].update(result="failed", exports=dict(initial=dict(
+            missing=0, changed=1, extra=0, first=report.pilot.CATALOG,
+            expected="a" * 64, actual="b" * 64, config_dump_info=[None, None])))
+        text = report.render(self.data)
+        self.assertIn(report.pilot.CATALOG, text)
+        self.assertIn("--build 8.3.27.2214 --engine PostgreSQL --case 16", text)
+        self.assertNotIn("SQL import: tree patch", text)
+
     def test_matching_exports_count_only_the_stages_actually_compared(self):
         group = profile("8.3.27.2214", "File", [11, 12])
         matched = dict(missing=0, changed=0, extra=0, first=None, config_dump_info=[None, None])

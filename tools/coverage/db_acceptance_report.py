@@ -14,6 +14,10 @@ import property_pilot as pilot
 CASES = [asdict(case) for case in driver.cases()] + [driver.EXTENSION]
 GROUPS = [(build, engine) for build in pilot.BUILDS for engine in driver.ENGINES]
 RESULTS = ("exact", "refused", "unchecked", "failed")
+PUBLIC_TREE_PATCH_REASONS = (
+    "SQL import: tree patch",
+    "SQL import: tree patch: round-trip mismatch in Catalogs/CovTemplate.xml",
+)
 DELTAS = ("missing", "changed", "extra")
 STAGES = ("initial", "staged", "active", "repeat", "after_refusal", "extension", "base-result")
 P0 = ("catalog_update", "module_update", "comment_update", "cf_create", "file_create", "native_xml")
@@ -59,6 +63,10 @@ def summarize(group):
         counts[result] += 1
         if not issue and result in ("failed", "unchecked"):
             issue = f"{result} · `{replay}`"
+            if result == "unchecked" and group["engine"] == "PostgreSQL":
+                for label in PUBLIC_TREE_PATCH_REASONS:
+                    if row.get("reason") == label:
+                        issue += f" · `{label}`"
         for stage, delta in row["exports"].items():
             driver.require(stage in STAGES, "unknown export")
             exports[stage] += 1

@@ -170,7 +170,11 @@ confirms a diagnosed refusal and an unchanged database.
 
 The first source difference per group
 takes precedence over an unsuccessful case and then a dump information
-difference. Only recognized public fixture names are shown. Use the
+difference. For an unchecked PostgreSQL import, the summary recognizes
+two exact reasons, `SQL import: tree patch` and
+`SQL import: tree patch: round-trip mismatch in Catalogs/CovTemplate.xml`.
+It never infers a mismatch from the generic reason or prints raw diagnostics.
+Only recognized public fixture names are shown. Use the
 validated `--build`, `--engine` and `--case` filters in the verified lab.
 A case number is meaningful only with its matching case definition.
 
