@@ -17,9 +17,13 @@ from uuid import UUID, uuid4
 from xml.etree import ElementTree
 
 
+class SqlOperationError(ValueError):
+    """Only fixed diagnostics may reach the report. Never include output, arguments or SQL."""
+
+
 def require(condition, message):
     if not condition:
-        raise RuntimeError(message)
+        raise SqlOperationError(message)
 
 
 def digest(values):
@@ -104,7 +108,7 @@ class SqlAdapter:
                                 "-h", "-1", "-s", "|", "-w", "2048", "-S", "tcp:" + server]
             self.env["IBCMD_RS_DB_TRUST_CERT"] = "true"
 
-    def sql(self, query, admin=False):
+    def sql(self, query, admin=False, *, failure="SQL client command failed"):
         database = self.admin if admin else self.name
         args = [self.client, *self.client_args, "-d", database]
         if self.pg:
@@ -113,8 +117,11 @@ class SqlAdapter:
             args += ["-Q", "SET NOCOUNT ON; " + query]
         result = subprocess.run(args, cwd=self.work, env=self.env, capture_output=True,
                                 stdin=subprocess.DEVNULL, timeout=60)
-        require(not result.returncode, "SQL command failed for " + self.name)
-        return result.stdout.decode("ascii").strip()
+        require(not result.returncode, failure)
+        try:
+            return result.stdout.decode("ascii").strip()
+        except UnicodeDecodeError:
+            raise SqlOperationError("non-ASCII SQL client result") from None
 
     def mssql_files(self, *, present):
         # The enclosing workspace is unique to this case. Never inherit the
@@ -150,7 +157,7 @@ class SqlAdapter:
                      "JOIN sys.database_recovery_status r ON d.database_id=r.database_id "
                      "JOIN sys.master_files f ON f.database_id=d.database_id "
                      f"WHERE d.name=N'{self.name}' AND d.owner_sid=SUSER_SID() ORDER BY f.type")
-        value = self.sql(query, admin=True)
+        value = self.sql(query, admin=True, failure="SQL ownership query failed")
         if not self.pg:
             guid = value.partition("|")[0]
             expected = [f"{guid}|{kind}|{str(path).encode('utf-16le').hex().upper()}"
@@ -158,11 +165,11 @@ class SqlAdapter:
             require(value.splitlines() == expected, "unexpected SQL file binding or owner")
             value = guid
         require(value and (value.isdecimal() and int(value) > 0 if self.pg else UUID(value).int),
-                "missing SQL ownership for " + self.name)
+                "missing SQL ownership")
         return self.name, value
 
     def guard(self):
-        require(self.identity and self.owner() == self.identity, "SQL identity changed: " + self.name)
+        require(self.identity and self.owner() == self.identity, "SQL identity changed")
 
     def allocate(self):
         require(self.identity is None and self.removed is None, "already allocated")
@@ -177,12 +184,12 @@ class SqlAdapter:
                      f"(NAME=N'{self.name}_log', FILENAME=N'{log}') COLLATE Cyrillic_General_CI_AS")
         try:
             self.sql("SELECT 1", admin=True)
-        except (RuntimeError, OSError) as exc:
+        except (SqlOperationError, OSError) as exc:
             raise NotImplementedError("disposable SQL server unavailable") from exc
         # A timeout can follow a committed CREATE. Block further cases on
         # any uncertain outcome, but authorize DROP only after both checks.
         self.removed = False
-        self.sql(query, admin=True)
+        self.sql(query, admin=True, failure="SQL database allocation failed")
         self.identity = self.owner()
 
     def remove(self):
@@ -201,10 +208,10 @@ class SqlAdapter:
             self.size_bytes = int(self.sql(size, admin=True))
         except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired):
             self.size_bytes = None
-        require(self.sql(busy, admin=True) == "0", "active sessions in " + self.name)
+        require(self.sql(busy, admin=True, failure="SQL session query failed") == "0", "active SQL sessions")
         self.guard()
-        self.sql("DROP DATABASE " + self.name, admin=True)
-        require(self.sql(exists, admin=True) == "0", "database retained: " + self.name)
+        self.sql("DROP DATABASE " + self.name, admin=True, failure="SQL drop failed")
+        require(self.sql(exists, admin=True, failure="SQL absence check failed") == "0", "SQL database retained")
         if not self.pg:
             self.mssql_files(present=False)
         self.identity = None
@@ -235,7 +242,13 @@ class SqlAdapter:
                         "metadata descriptor changes require a typed service transition",
                         "existing File structural route requires a declared retained Catalog"))):
                 raise NotImplementedError("SQL apply does not support this transition")
-            raise RuntimeError("SQL operation failed: " + " ".join(args[:2]))
+            if args[:2] == ("infobase", "create"):
+                if "create" in data and "apply" in data:
+                    raise SqlOperationError("initial SQL apply failed after creation")
+                raise SqlOperationError("SQL infobase creation or initial import failed")
+            failures = {"import": "SQL import failed", "apply": "SQL apply failed",
+                        "save": "active SQL save failed", "export": "staged SQL export failed"}
+            raise SqlOperationError(failures.get(args[2], "SQL operation failed"))
         if "backend" in data:
             require(data["db_name"] == self.name and data["backend"].startswith(self.backend + "-"),
                     "wrong SQL target")
@@ -244,7 +257,7 @@ class SqlAdapter:
     def tables(self):
         query = ("SELECT tablename FROM pg_tables WHERE schemaname='public'" if self.pg else
                  "SELECT name FROM sys.tables WHERE schema_id=SCHEMA_ID(N'dbo')")
-        names = self.sql(query).splitlines()
+        names = self.sql(query, failure="SQL table inventory failed").splitlines()
         require(all(re.fullmatch("[a-zA-Z_][a-zA-Z_0-9]*", t) for t in names), "unexpected SQL name")
         return names
 
@@ -274,7 +287,8 @@ class SqlAdapter:
         table = self.qualified(self.catalog)
         schema = "public" if self.pg else "dbo"
         columns = self.sql("SELECT lower(column_name) FROM information_schema.columns "
-                           f"WHERE table_schema='{schema}' AND table_name='{self.catalog}'")
+                           f"WHERE table_schema='{schema}' AND table_name='{self.catalog}'",
+                           failure="catalog column inventory failed")
         fields = set(columns.splitlines())
         required = {"_idrref", "_version", "_marked", "_predefinedid", "_description"}
         if fields not in (required, required | {"_code"}):
@@ -289,9 +303,11 @@ class SqlAdapter:
         if "_code" in fields:
             columns += ",_Code"
             values += ",'1'"
-        require(self.sql(f"SELECT count(*) FROM {table}") == "0", "catalog not empty")
+        require(self.sql(f"SELECT count(*) FROM {table}", failure="catalog count failed") == "0",
+                "catalog not empty")
         self.sql(f"INSERT INTO {table} ({columns},_Description) "
-                 f"SELECT {values},'P0-{key[:12]}' WHERE NOT EXISTS (SELECT 1 FROM {table})")
+                 f"SELECT {values},'P0-{key[:12]}' WHERE NOT EXISTS (SELECT 1 FROM {table})",
+                 failure="control record insert failed")
         self.baseline_row = self.snapshot()["catalog_row"]
 
     def qualified(self, table):
@@ -302,14 +318,15 @@ class SqlAdapter:
         # comparisons and preserves trailing spaces even with sqlcmd -W.
         table = self.qualified(self.catalog)
         if self.pg:
-            query = ("SELECT encode(_idrref,'hex'),encode(convert_to(_description,'UTF8'),'hex') "
+            query = ("SELECT encode(_idrref,'hex'),encode(convert_to(_description::text,'UTF8'),'hex') "
                      f"FROM {table}")
         else:
             query = ("SELECT CONVERT(varchar(max),_IDRRef,2),"
                      f"CONVERT(varchar(max),CONVERT(varbinary(max),_Description),2) FROM {table}")
         description = "P0-" + self.marker[:12]
         encoded = description.encode("utf-8" if self.pg else "utf-16le").hex()
-        require(self.sql(query).lower() == f"{self.marker}|{encoded}", "missing or altered control record")
+        actual = self.sql(query, failure="control record read failed")
+        require(actual.lower() == f"{self.marker}|{encoded}", "missing or altered control record")
         return digest([self.marker, description])
 
     def snapshot(self):
@@ -328,7 +345,7 @@ class SqlAdapter:
             batch = " UNION ALL ".join(
                 f"SELECT '{name.lower()}',{value} FROM {self.qualified(name)} t"
                 for name in names[offset:offset + 48])
-            for line in self.sql(batch).splitlines():
+            for line in self.sql(batch, failure="SQL row fingerprint query failed").splitlines():
                 name, _, row = line.partition("|")
                 require(name in rows and re.fullmatch("[a-fA-F0-9]{64}", row), "bad row fingerprint")
                 rows[name].append(row)
@@ -364,7 +381,8 @@ class SqlAdapter:
                 expected = str(UUID(descriptor.attrib["uuid"]))
                 self.guard()
                 pending = self.sql("SELECT lower(filename::text) FROM public.configsave" if self.pg
-                                   else "SELECT lower(FileName) FROM dbo.ConfigSave")
+                                   else "SELECT lower(FileName) FROM dbo.ConfigSave",
+                                   failure="pending UUID query failed")
                 require(expected in pending.splitlines(), "missing staged object UUID")
 
     @contextmanager

@@ -344,15 +344,17 @@ foreach ($p in Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId
 if (!$seen) { exit 2 }
 Write-Output 'idle'
 """
-    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    system = Path(os.environ["SystemRoot"])
+    shell = system / "System32/WindowsPowerShell/v1.0/powershell.exe"
     result = subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-Command", script],
-        env=dict(os.environ, IBCMD_CHECK_PID=str(os.getpid()), IBCMD_CHECK_DIRECTORY=work.name),
+        env=dict(SystemRoot=str(system), WINDIR=str(system), PATH=str(system / "System32"),
+                 IBCMD_CHECK_PID=str(os.getpid()), IBCMD_CHECK_DIRECTORY=work.name),
         stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
     require(result.returncode == 0 and result.stdout.strip() == b"idle",
-            "cannot establish idle Windows workspace")
+            f"cannot establish idle Windows workspace (CIM exit {result.returncode})")
 
 
 def check_idle(work, psutil):
@@ -445,7 +447,7 @@ def workspace(parent, token, ledger, peak):
 
     work = parent / f"db-acceptance-{token}"
     before, limits = free_space(parent)
-    ledger.update(path=str(work), before=before, status="not_created")
+    ledger.update(path=str(work), before=before, status="not_created", bytes=None)
     require(all(before[d] >= (n + peak) * 2**30 for d, n in limits.items()),
             "insufficient disk reserve")
     work.mkdir(mode=0o700)
@@ -459,7 +461,8 @@ def workspace(parent, token, ledger, peak):
             remove_work(work, identity, ledger, psutil)
             ledger["status"] = "removed"
         except Exception as exc:
-            ledger["error"] = type(exc).__name__
+            # Validation errors here contain only our own invariant names.
+            ledger["error"] = str(exc) if type(exc) is ValueError else type(exc).__name__
         finally:
             try:
                 ledger["after"] = free_space(parent)[0]

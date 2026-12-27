@@ -74,24 +74,24 @@ class SqlAcceptance(unittest.TestCase):
         with patch.object(PureWindowsPath, "lstat", info, create=True), \
                 patch.object(PureWindowsPath, "resolve", lambda p, **kw: p, create=True):
             db.work = PureWindowsPath("D:/") / paths[0].parent.name
-            with self.assertRaisesRegex(RuntimeError, "F:"):
+            with self.assertRaisesRegex(sql.SqlOperationError, "F:"):
                 db.allocate()
             db.work = paths[0].parent
             self.assertEqual(db.mssql_files(present=False), paths)
             for path in paths:
                 live[path] = normal
-                with self.assertRaisesRegex(RuntimeError, "unexpected SQL file"):
+                with self.assertRaisesRegex(sql.SqlOperationError, "unexpected SQL file"):
                     db.allocate()
                 live.clear()
             db.sql.assert_not_called()
             live[paths[0]] = normal
-            with self.assertRaisesRegex(RuntimeError, "missing SQL file"):
+            with self.assertRaisesRegex(sql.SqlOperationError, "missing SQL file"):
                 db.mssql_files(present=True)
             live[paths[1]] = normal
             self.assertEqual(db.mssql_files(present=True), paths)
             for attrs, links in ((stat.FILE_ATTRIBUTE_REPARSE_POINT, 1), (0, 2)):
                 live[paths[1]] = Mock(st_mode=stat.S_IFREG, st_nlink=links, st_file_attributes=attrs)
-                with self.assertRaisesRegex(RuntimeError, "unsafe SQL file"):
+                with self.assertRaisesRegex(sql.SqlOperationError, "unsafe SQL file"):
                     db.mssql_files(present=True)
 
     def test_mssql_create_binds_both_paths_and_owner_before_drop(self):
@@ -119,14 +119,14 @@ class SqlAcceptance(unittest.TestCase):
         self.assertEqual(db.identity, (db.name, guid))
         for invalid in ("", wrong, manifest(data), manifest(log, data), manifest(data, log, data)):
             db.sql.side_effect = [correct, "4096", "0", invalid]
-            with self.assertRaisesRegex(RuntimeError, "SQL file binding"):
+            with self.assertRaisesRegex(sql.SqlOperationError, "SQL file binding"):
                 db.remove()
             self.assertFalse(db.removed)
             self.assertFalse(any(c.args[0].startswith("DROP") for c in db.sql.call_args_list))
 
         db.identity = db.removed = None
         db.sql.side_effect = ["1", "", wrong]
-        with self.assertRaisesRegex(RuntimeError, "SQL file binding"):
+        with self.assertRaisesRegex(sql.SqlOperationError, "SQL file binding"):
             db.allocate()
         self.assertIsNone(db.identity)
         self.assertIs(db.removed, False)
@@ -134,8 +134,8 @@ class SqlAcceptance(unittest.TestCase):
     def test_mssql_drop_requires_physical_absence_even_when_database_is_gone(self):
         db = self.adapter()
         db.sql.side_effect = ["4096", "0", "", "0"]
-        db.mssql_files.side_effect = RuntimeError("unexpected SQL file")
-        with self.assertRaisesRegex(RuntimeError, "unexpected SQL file"):
+        db.mssql_files.side_effect = sql.SqlOperationError("unexpected SQL file")
+        with self.assertRaisesRegex(sql.SqlOperationError, "unexpected SQL file"):
             db.remove()
         db.mssql_files.assert_called_once_with(present=False)
         self.assertIs(db.removed, False)
@@ -143,7 +143,7 @@ class SqlAcceptance(unittest.TestCase):
     def test_target_requires_explicit_lab_and_unique_workspace(self):
         binary = Path(sql.__file__).resolve()
         work = binary.parent
-        with self.assertRaisesRegex(RuntimeError, "unsafe workspace"):
+        with self.assertRaisesRegex(sql.SqlOperationError, "unsafe workspace"):
             sql.SqlAdapter("MSSQL", binary, "8.3.27.2214", work, uuid4().hex)
         marker = uuid4().hex
         scratch = Mock()
@@ -158,14 +158,14 @@ class SqlAcceptance(unittest.TestCase):
         for pg in (False, True):
             db = self.adapter(pg)
             db.owner.return_value = (db.name, "changed")
-            with self.assertRaisesRegex(RuntimeError, "identity"):
+            with self.assertRaisesRegex(sql.SqlOperationError, "identity"):
                 db.remove()
             db.sql.assert_not_called()
             for busy, exists in (("1", "0"), ("0", "1"), ("0", "0")):
                 db = self.adapter(pg)
                 db.sql.side_effect = ["4096", busy, "", exists]
                 if "1" in (busy, exists):
-                    with self.assertRaises(RuntimeError):
+                    with self.assertRaises(sql.SqlOperationError):
                         db.remove()
                 else:
                     db.remove()
@@ -203,9 +203,41 @@ class SqlAcceptance(unittest.TestCase):
             db.owner.assert_not_called()
             self.assertEqual(db.sql.call_count, 2)
             self.assertTrue(db.sql.call_args.args[0].startswith("CREATE DATABASE "))
-            with self.assertRaisesRegex(RuntimeError, "identity"):
+            with self.assertRaisesRegex(sql.SqlOperationError, "identity"):
                 db.remove()
             self.assertEqual(db.sql.call_count, 2)
+
+    def test_sql_failures_report_only_the_fixed_phase(self):
+        for pg in (False, True):
+            db = self.adapter(pg)
+            del db.sql
+            db.client, db.client_args, db.env = "client", ["private"], {}
+            self.run_process.side_effect = None
+            self.run_process.return_value = subprocess.CompletedProcess([], 1, b"private", b"private")
+            for action, phase in ((db.tables, "SQL table inventory failed"),
+                                  (db.read_marker, "control record read failed")):
+                with self.assertRaises(sql.SqlOperationError) as error:
+                    action()
+                self.assertIsInstance(error.exception, ValueError)
+                self.assertEqual(str(error.exception), phase)
+            db.tables = Mock(return_value=[db.catalog, "config", "configsave"])
+            db.read_marker = Mock(return_value="control")
+            with self.assertRaisesRegex(sql.SqlOperationError, "^SQL row fingerprint query failed$"):
+                db.snapshot()
+
+    def test_sql_create_failure_distinguishes_first_apply_without_copying_diagnostics(self):
+        db = self.adapter(pg=True)
+        db.binary, db.target, db.env = Path("verified"), ["private"], {}
+        self.run_process.side_effect = None
+        self.run_process.return_value = subprocess.CompletedProcess([], 1, b"private", b"private")
+        for parts, phase in (({}, "SQL infobase creation or initial import failed"),
+                             ({"create": {}, "apply": {}}, "initial SQL apply failed after creation")):
+            receipt = dict(operation="infobase create", ok=False, error="private", **parts)
+            with patch.object(Path, "is_file", return_value=True), \
+                    patch.object(Path, "read_text", return_value=sql.json.dumps(receipt)):
+                with self.assertRaises(sql.SqlOperationError) as error:
+                    db.run("infobase", "create", "--import=private")
+                self.assertEqual(str(error.exception), phase)
 
     def test_marker_is_exact_and_unique_even_under_case_insensitive_collation(self):
         for pg in (False, True):
@@ -221,11 +253,13 @@ class SqlAcceptance(unittest.TestCase):
             query = db.sql.call_args.args[0].lower()
             self.assertIn("_idrref", query)
             self.assertIn("_description", query)
+            if pg:
+                self.assertIn("convert_to(_description::text,'utf8')", query)
             self.assertNotIn("where", query)
             for bad in ("", valid + "\n" + valid, record("0"*32, description),
                         record(db.marker, description.lower()), record(db.marker, description + " ")):
                 db.sql.return_value = bad
-                with self.assertRaisesRegex(RuntimeError, "control record"):
+                with self.assertRaisesRegex(sql.SqlOperationError, "control record"):
                     db.read_marker()
 
     def test_all_rows_are_checked_including_pending_and_marker(self):
@@ -254,9 +288,9 @@ class SqlAcceptance(unittest.TestCase):
             self.assertNotEqual(initial["staged"], staged["staged"])
             self.assertNotEqual(initial["tables"], state(rows + [rows[2]])["tables"])
             self.assertNotEqual(initial["active"], state(rows[1:])["active"])
-            with self.assertRaisesRegex(RuntimeError, "unexpected catalog rows"):
+            with self.assertRaisesRegex(sql.SqlOperationError, "unexpected catalog rows"):
                 state(rows + [rows[-1]])
-            with self.assertRaisesRegex(RuntimeError, "full control record changed"):
+            with self.assertRaisesRegex(sql.SqlOperationError, "full control record changed"):
                 state(modified)
 
     def test_selected_module_requires_the_exact_missing_property_diagnostic(self):
@@ -354,7 +388,7 @@ class SqlAcceptance(unittest.TestCase):
                 db.sql.return_value = "root\nversion\nversions\n" + identity
                 self.assertIsNone(db.stage(db.work, path))
                 db.sql.return_value = "root\nversion\nversions\n" + str(uuid4())
-                with self.assertRaisesRegex(RuntimeError, "UUID"):
+                with self.assertRaisesRegex(sql.SqlOperationError, "UUID"):
                     db.stage(db.work, path)
 
     def test_refusal_cannot_mask_a_modified_active_or_pending_state(self):
@@ -367,7 +401,7 @@ class SqlAcceptance(unittest.TestCase):
                 db.apply()
             for key in initial:
                 db.snapshot.side_effect = [initial, {**initial, key: "unexpected"}]
-                with self.assertRaisesRegex(RuntimeError, "changed the database"):
+                with self.assertRaisesRegex(sql.SqlOperationError, "changed the database"):
                     db.apply()
 
     def test_active_and_staged_reads_and_mutation_detection(self):
@@ -387,7 +421,7 @@ class SqlAcceptance(unittest.TestCase):
             self.assertEqual(calls[1][:3], ("cf", "export", calls[0][4]))
             self.assertEqual(calls[2], ("infobase", "config", "export", destination))
             db.snapshot.side_effect = [{"marker": "m"}, {"marker": "lost"}]
-            with self.assertRaisesRegex(RuntimeError, "read changed"):
+            with self.assertRaisesRegex(sql.SqlOperationError, "read changed"):
                 db.export(destination, staged=True)
 
     def test_cf_command_keeps_telemetry_and_database_guard(self):
@@ -399,7 +433,7 @@ class SqlAcceptance(unittest.TestCase):
         db.run("cf", "export", "a", "b")
         self.assertEqual(self.run_process.call_args.args[0], ["verified", "--telemetry", "cf", "export", "a", "b"])
         db.owner.return_value = ("different", "123")
-        with self.assertRaisesRegex(RuntimeError, "identity"):
+        with self.assertRaisesRegex(sql.SqlOperationError, "identity"):
             db.run("cf", "export", "a", "b")
         self.run_process.assert_called_once()
 
