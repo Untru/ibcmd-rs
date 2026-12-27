@@ -1578,6 +1578,66 @@ fn convert_adoption_both_routes(project: &Project, opts: &ConversionOptions) -> 
 }
 
 #[test]
+fn adopted_module_distinguishes_missing_and_explicit_client_flags() {
+    const PATH: &str = "src/CommonModules/ImplicitModule/ImplicitModule.mdo";
+    for opts in [
+        ConversionOptions {
+            edt_version: "2025.2".into(),
+            ..chart_options()
+        },
+        options(),
+    ] {
+        let input = adoption_project_for(&opts);
+        let descriptor =
+            std::fs::read_to_string(extension_adoption_fixture().join("edt").join(PATH)).unwrap();
+        let checked = descriptor.replace(
+            "</extension>",
+            "<clientOrdinaryApplication>Checked</clientOrdinaryApplication></extension>",
+        );
+        for (explicit, expected) in [
+            (None, None),
+            (None, Some("false")),
+            (Some("false"), Some("false")),
+            (Some("true"), Some("true")),
+        ] {
+            let text = match explicit {
+                None if expected.is_none() => descriptor.clone(),
+                None => checked.clone(),
+                Some(flag) => checked.replace(
+                    "</mdclass:CommonModule>",
+                    &format!("<clientOrdinaryApplication>{flag}</clientOrdinaryApplication></mdclass:CommonModule>"),
+                ),
+            };
+            let project = replace_fixture_source(input.tree(), PATH, text.as_bytes());
+            let xml = convert_adoption_both_routes(&project, &opts);
+            let module = |path: &str| {
+                let entry = xml
+                    .entries()
+                    .iter()
+                    .find(|e| e.path().as_str() == path)
+                    .unwrap();
+                std::str::from_utf8(entry.bytes()).unwrap()
+            };
+            let adopted = module("CommonModules/ImplicitModule.xml");
+            assert!(adopted.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+            assert!(adopted.contains("<ExtendedConfigurationObject>66666666-6666-4666-8666-666666666666</ExtendedConfigurationObject>"));
+            assert_eq!(
+                adopted.matches("<ClientOrdinaryApplication").count(),
+                usize::from(expected.is_some())
+            );
+            if let Some(flag) = expected {
+                assert!(adopted.contains(&format!(
+                    "<ClientOrdinaryApplication>{flag}</ClientOrdinaryApplication>"
+                )));
+            }
+            let own = module("CommonModules/SparseModule.xml");
+            assert!(own.contains("<ClientOrdinaryApplication>false</ClientOrdinaryApplication>"));
+            assert!(!own.contains("<ExtendedConfigurationObject"));
+        }
+    }
+}
+
+#[test]
 fn adopted_picture_keeps_the_extension_state_and_the_exact_image() {
     let opts = chart_options();
     let input = adoption_project_for(&opts);
