@@ -1,4 +1,4 @@
-//! Read only the scalar owner fields selected by the public coverage measurement.
+//! Read only the owner fields selected by the public coverage measurement.
 //! The caller supplies the descriptor UUIDs and the immutable CF checked by the pilot.
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
@@ -63,6 +63,9 @@ fn observe(class: &str, profile: ProfileId, names: &[String], root: &Brace) -> R
                 .and_then(|entry| entry.xml)
                 .with_context(|| format!("unknown {name} enum"))?
                 .to_owned(),
+            ValueKind::DesignTimeRef {
+                expected_kind: Some("Task"),
+            } if field.id == ibcmd_format_schema::business_process::F_TASK => code.to_owned(),
             _ => bail!("unsupported {name} scalar"),
         };
         fields.insert(name, json!({"id":field.id.0, "value":value}));
