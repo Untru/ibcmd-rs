@@ -27,6 +27,8 @@ python -B tools/coverage/descriptor_consumers.py --revision $sha
 
 До начала приёмки зафиксируйте полный SHA принятого коммита и SHA gitlink в журнале. В дереве уже должны присутствовать принятые изменения #1476, #1483, #1486 и оба инструмента проверки. До объединения веток результаты предварительные. Передайте согласованную пару как `B6_SHA` и `B6_FIXTURES` в каждый сеанс. Сверяйте с ней каждый checkout. Значение HEAD, считанное на месте, само по себе не доказывает выбор согласованного коммита.
 
+До замера подтвердите успешный `cargo xtask ci` для этих же SHA и gitlink. В шаге `test (workspace crates)` проверьте итог всей библиотеки `ibcmd_dump` без фильтра. До очистки сохраните из `target/xtask/test-workspace-crates.log` строку запуска и итог с числами прошедших, упавших, пропущенных и отфильтрованных тестов. При отсутствии результата или сбое оставьте приёмку открытой. Целевые проверки ниже охватывают лишь часть библиотеки.
+
 1. В чистом дереве выполните проверки форматов, корпуса и расширений ниже и сохраните вывод C1 с указанием ревизии. Для отдельного рабочего дерева SQL повторите начальную проверку идентичности. У каждого дерева собственный инициализированный подмодуль. Пути к скриптам берите из проверяемого дерева. Драйвер БД определяет корень по расположению файла. Для исторического D1 применяется [отдельный порядок](descriptor-measurements.md).
 2. В свободное от CI и БД окно снимите D1 и кандидата. Сохраните оба JSON до окончания сверки. Уберите временные сборки и сообщите об освобождении окна.
 3. В отдельное окно запустите P0 и матрицу БД. Для них нужен один проверенный CLI и тот же корпус. Сохраните журнал происхождения CLI с полным SHA исходников, профилем и SHA-256 бинарника. Для File также сохраните SHA-256 утилиты снимков. Тестовый файл D1, CLI и утилита снимков собираются раздельно. Версия CLI или совпадение пути не связывает его с коммитом. Если связь не доказана, приёмка остаётся открытой.
@@ -53,6 +55,7 @@ cargo test --locked -p ibcmd-restructure-engine --test bootstrap -- --exact seed
 cargo test --locked -p ibcmd-metadata-model --test command_group_clean --test common_command_revisions --test style_references --test subsystems_integrations_clean
 cargo test --locked -p ibcmd-metadata-model --lib -- command_references::tests:: ir_codec::tests:: design_time_enum_ adopted_constant_
 $dumpChecks = @(
+    'combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml'
     'conflicting_descriptor_paths_preserve_previous_export_on_overwrite'
     'adopted_form_validation_does_not_leave_a_module'
     'selected_service_references_fail_in_source_order_before_publication'
@@ -67,7 +70,7 @@ $dumpChecks = @(
 )
 foreach ($workers in 1, 4) {
     $env:IBCMD_RS_WORKERS = "$workers"
-    cargo test --locked -p ibcmd-dump --lib -- @dumpChecks --test-threads=1
+    cargo test --locked -p ibcmd-dump --lib -- @dumpChecks --test-threads=1 --nocapture
     cargo test --locked -p ibcmd-rs --lib --no-default-features -- stored_objects::descriptor_read_tests:: --test-threads=1
     cargo test --locked -p ibcmd-dump --test v010_scheme_and_mssql_scope -- --exact selected_subsystem_reads_its_later_owner_without_publishing_dependencies --test-threads=1
 }
@@ -77,7 +80,8 @@ Remove-Item Env:IBCMD_RS_WORKERS
 - **Команды.** На 8.3.27 и 8.5.1 тест `command_identity_survives_rename_and_failed_projection` проверяет имена в XML и EDT после переименования и совпадение физической записи после повторного чтения. Сверьте ревизию, UUID, картинку и группу. В `command_group_clean` полный цикл XML, EDT и физической записи группы проверяется на 8.5.1.
 - **Проекция подсистемы.** На обоих профилях `stored_subsystem_projects_late_children_and_renamed_content` проверяет обратный порядок UUID в проекции `.si` и повторное кодирование исходной записи без разрешения имён.
 - **Побайтовая эквивалентность.** Тест `bootstrap` сверяет SHA-256 распакованных тел выбранных `.si`. Равенство полей проекции само по себе такой проверки не даёт.
-- **Ошибки.** Проверьте, что при каждой ширине пула прошли все одиннадцать тестов из `$dumpChecks`. При конфликте путей `Probe` и `probe` предыдущий файл должен остаться единственным и сохранить исходные байты. При ошибке одной заимствованной формы не должен остаться её модуль, а исправный соседний документ должен выгрузиться. В `errors_follow_source_order_and_preserve_storage` сравниваются диагностики при одном и четырёх потоках. Для выбранных сервисов ожидайте `MissingTarget` перед `WrongKind` в порядке исходных строк. При отказе с перезаписью предыдущая выгрузка должна сохраниться.
+- **Ошибки.** Проверьте, что при каждой ширине пула прошли все двенадцать тестов из `$dumpChecks`. При конфликте путей `Probe` и `probe` предыдущий файл должен остаться единственным и сохранить исходные байты. При ошибке одной заимствованной формы не должен остаться её модуль, а исправный соседний документ должен выгрузиться. В `errors_follow_source_order_and_preserve_storage` сравниваются диагностики при одном и четырёх потоках. Для выбранных сервисов ожидайте `MissingTarget` перед `WrongKind` в порядке исходных строк. При отказе с перезаписью предыдущая выгрузка должна сохраниться.
+- **Память при отборе объектов.** Из вывода `combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml` сохраните строки `incremental kind=total` для 8.3.27.2214 и 8.5.1.1529 при каждом числе потоков. Сопоставьте число входов, `payload_bytes` и `cached_trees` с теми же данными до изменения отбора. Снимок сделан до построения плана. Сумма длин `stored` и `raw` не включает память деревьев и накладные расходы аллокатора. Пиковая память полного экспорта измеряется отдельно.
 - **Выборочная выгрузка.** Для каждого числа потоков проверьте `changed_handler_during_read_file_refuses_then_retries` и `changed_versions_during_descriptor_conversion_refuse_then_retry_fresh` в корневой библиотеке. После отказа и повторного чтения задания публикуется только запрошенный файл. В отдельной программе `v010_scheme_and_mssql_scope` должен пройти ровно один выбранный тест. Для дочерней подсистемы он читает объявленного позже владельца без публикации зависимостей.
 - **Контекст основы.** В группе `design_time_enum_` на итоговом SHA подтвердите, что при смене основы принадлежность значения проверяется заново. В группе `adopted_constant_` отдельно проверьте `adopted_constant_choice_parameter_checks_base_owner_after_decode`. Пропущенная проверка остаётся открытой даже при успешном завершении других тестов.
 
