@@ -55,36 +55,66 @@ cargo test --locked -p ibcmd-restructure-engine --test bootstrap -- --exact seed
 cargo test --locked -p ibcmd-metadata-model --test command_group_clean --test common_command_revisions --test style_references --test subsystems_integrations_clean
 cargo test --locked -p ibcmd-metadata-model --lib -- command_references::tests:: ir_codec::tests:: design_time_enum_ adopted_constant_
 $dumpChecks = @(
-    'combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml'
-    'conflicting_descriptor_paths_preserve_previous_export_on_overwrite'
-    'adopted_form_validation_does_not_leave_a_module'
-    'selected_service_references_fail_in_source_order_before_publication'
-    'invalid_service_reference_preserves_previous_export_on_overwrite'
-    'missing_sequence_document_preserves_previous_full_export'
-    'wrong_kind_sequence_document_preserves_previous_full_export'
-    'selected_projection_and_reference_errors_keep_source_positions_across_eds'
-    'dump_rejects_catalog_command_picture_pointing_to_its_owner_before_overwrite'
-    'dump_rejects_foreign_input_field_before_writing_catalog'
-    'constant_choice_parameter_publication_rejects_foreign_enum_uuid'
-    'prepared_attribute_resolves_nested_choice_value_like_direct_export'
-    'functional_option_publication_rejects_missing_content_uuid'
-    'selected_palette_refuses_a_missing_style_before_publication'
+    'mssql_dump::model_export::tests::combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml'
+    'mssql_dump::model_export::tests::conflicting_descriptor_paths_preserve_previous_export_on_overwrite'
+    'mssql_dump::tests::adopted_form_validation_does_not_leave_a_module'
+    'mssql_dump::model_export::tests::selected_service_references_fail_in_source_order_before_publication'
+    'mssql_dump::model_export::tests::invalid_service_reference_preserves_previous_export_on_overwrite'
+    'mssql_dump::model_export::tests::missing_sequence_document_preserves_previous_full_export'
+    'mssql_dump::model_export::tests::wrong_kind_sequence_document_preserves_previous_full_export'
+    'mssql_dump::model_export::tests::selected_projection_and_reference_errors_keep_source_positions_across_eds'
+    'mssql_dump::tests::dump_rejects_catalog_command_picture_pointing_to_its_owner_before_overwrite'
+    'mssql_dump::tests::dump_rejects_foreign_input_field_before_writing_catalog'
+    'mssql_dump::model_export::tests::constant_choice_parameter_publication_rejects_foreign_enum_uuid'
+    'mssql_dump::model_export::tests::prepared_attribute_resolves_nested_choice_value_like_direct_export'
+    'mssql_dump::model_export::tests::functional_option_publication_rejects_missing_content_uuid'
+    'mssql_dump::model_export::tests::selected_palette_refuses_a_missing_style_before_publication'
 )
-foreach ($workers in 1, 4) {
-    $env:IBCMD_RS_WORKERS = "$workers"
-    cargo test --locked -p ibcmd-dump --lib -- @dumpChecks --test-threads=1 --nocapture
-    cargo test --locked -p ibcmd-rs --lib --no-default-features -- stored_objects::descriptor_read_tests:: --test-threads=1
-    cargo test --locked -p ibcmd-dump --test v010_scheme_and_mssql_scope -- --exact selected_subsystem_reads_its_later_owner_without_publishing_dependencies incremental_subsystem_keeps_the_unselected_owner_name --test-threads=1
+$readChecks = @(
+    'stored_objects::descriptor_read_tests::changed_handler_during_read_file_refuses_then_retries'
+    'stored_objects::descriptor_read_tests::changed_versions_during_descriptor_conversion_refuse_then_retry_fresh'
+)
+$scopeChecks = @(
+    'selected_subsystem_reads_its_later_owner_without_publishing_dependencies'
+    'incremental_subsystem_keeps_the_unselected_owner_name'
+)
+function Assert-DescriptorChecks([string[]]$Lines, [string[]]$Names) {
+    foreach ($name in $Names) {
+        if (@($Lines -ceq "test $name ... ok").Count -ne 1) {
+            throw "Ожидался один успешный результат $name при $env:IBCMD_RS_WORKERS потоках"
+        }
+    }
 }
-Remove-Item Env:IBCMD_RS_WORKERS
+$priorWorkers = $env:IBCMD_RS_WORKERS
+try {
+    foreach ($workers in 1, 4) {
+        $env:IBCMD_RS_WORKERS = "$workers"
+        cargo test --locked -p ibcmd-dump --lib -- --exact @dumpChecks --test-threads=1 --color never --show-output |
+            Tee-Object -Variable dumpLog
+        Assert-DescriptorChecks $dumpLog $dumpChecks
+        foreach ($platform in '8.3.27.2214', '8.5.1.1150', '8.5.1.1529') {
+            if (@($dumpLog -clike "$platform incremental kind=total inputs=*").Count -ne 1) {
+                throw "Ожидался один итог incremental для $platform при $workers потоках"
+            }
+        }
+        cargo test --locked -p ibcmd-rs --lib --no-default-features -- --exact @readChecks --test-threads=1 --color never |
+            Tee-Object -Variable readLog
+        Assert-DescriptorChecks $readLog $readChecks
+        cargo test --locked -p ibcmd-dump --test v010_scheme_and_mssql_scope -- --exact @scopeChecks --test-threads=1 --color never |
+            Tee-Object -Variable scopeLog
+        Assert-DescriptorChecks $scopeLog $scopeChecks
+    }
+} finally {
+    $env:IBCMD_RS_WORKERS = $priorWorkers
+}
 ```
 
 - **Команды.** На 8.3.27 и 8.5.1 тест `command_identity_survives_rename_and_failed_projection` проверяет имена в XML и EDT после переименования и совпадение физической записи после повторного чтения. Сверьте ревизию, UUID, картинку и группу. В `command_group_clean` полный цикл XML, EDT и физической записи группы проверяется на 8.5.1.
 - **Проекция подсистемы.** На обоих профилях `stored_subsystem_projects_late_children_and_renamed_content` проверяет обратный порядок UUID в проекции `.si` и повторное кодирование исходной записи без разрешения имён.
 - **Побайтовая эквивалентность.** Тест `bootstrap` сверяет SHA-256 распакованных тел выбранных `.si`. Равенство полей проекции само по себе такой проверки не даёт.
-- **Ошибки.** Проверьте, что при каждой ширине пула прошли все четырнадцать тестов из `$dumpChecks`. При конфликте путей `Probe` и `probe` предыдущий файл должен остаться единственным и сохранить исходные байты. При ошибке одной заимствованной формы не должен остаться её модуль, а исправный соседний документ должен выгрузиться. В `errors_follow_source_order_and_preserve_storage` сравниваются диагностики при одном и четырёх потоках. Для выбранных сервисов ожидайте `MissingTarget` перед `WrongKind` в порядке исходных строк. При отказе с перезаписью предыдущая выгрузка должна сохраниться.
+- **Ошибки.** При каждой ширине пула блок требует 14 результатов экспорта, два результата чтения и два результата выбора подсистемы по полным именам. Параметр `--show-output` выводит диагностику после строк статуса. При конфликте путей `Probe` и `probe` предыдущий файл должен остаться единственным и сохранить исходные байты. При ошибке одной заимствованной формы не должен остаться её модуль, а исправный соседний документ должен выгрузиться. В `errors_follow_source_order_and_preserve_storage` сравниваются диагностики при одном и четырёх потоках. Для выбранных сервисов ожидайте `MissingTarget` перед `WrongKind` в порядке исходных строк. При отказе с перезаписью предыдущая выгрузка должна сохраниться.
 - **Ссылки `Sequence.Documents`.** При 1 и 4 потоках подтвердите по имени оба теста с суффиксом `_sequence_document_preserves_previous_full_export`. На 8.3.27.2214 и 8.5.1.1529 при отсутствии документа ожидается `MissingTarget`, при ссылке на справочник вместо документа — `WrongKind`. В каждом случае ожидается одна ошибка `InvalidReferences` с UUID последовательности, полем `Sequence.Documents` и подставленным UUID цели. После отказа с перезаписью единственный файл `previous.xml` должен сохранить байты `<previous/>`.
-- **Память при отборе объектов.** Из вывода `combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml` сохраните строки `incremental kind=total` для 8.3.27.2214, 8.5.1.1150 и 8.5.1.1529 при каждом числе потоков. Для 1150 проверьте состав описаний и байты XML по эталону этой сборки. У неё нет исходного замера D1. Для двух остальных профилей сопоставьте число входов, `payload_bytes` и `cached_trees` с теми же данными до изменения отбора. Снимок сделан до построения плана. Сумма длин `stored` и `raw` не включает память деревьев и накладные расходы аллокатора. Пиковая память полного экспорта измеряется отдельно.
+- **Память при отборе объектов.** Из вывода `combined_descriptors_reuse_the_indexed_rows_and_match_reference_xml` сохраните строки `incremental kind=total` для 8.3.27.2214, 8.5.1.1150 и 8.5.1.1529 при каждом числе потоков. Для 1150 проверьте состав описаний и байты XML по эталону этой сборки. У неё нет исходного замера D1. Для двух остальных профилей сопоставьте число входов, `payload_bytes` и `cached_trees` с теми же данными до изменения отбора. Снимок сделан до построения плана. Сумма длин `stored` и `raw` не включает память деревьев и накладные расходы аллокатора. Снимок не показывает число повторных распаковок. Пиковая память полного экспорта измеряется отдельно.
 - **Выборочная выгрузка.** Для каждого числа потоков проверьте `changed_handler_during_read_file_refuses_then_retries` и `changed_versions_during_descriptor_conversion_refuse_then_retry_fresh` в корневой библиотеке. После отказа и повторного чтения задания публикуется только запрошенный файл. В `v010_scheme_and_mssql_scope` должны пройти оба выбранных теста. Первый читает объявленного позже владельца дочерней подсистемы без публикации зависимостей. Второй проверяет путь и байты дочернего XML при неверном `IncludeHelpInContents` владельца. При выборе самого владельца ожидается отказ с его UUID и текстом `expected 0/1, got 99`. В обоих случаях XML владельца не записывается.
 - **Контекст основы.** В группе `design_time_enum_` на итоговом SHA подтвердите, что при смене основы принадлежность значения проверяется заново. В группе `adopted_constant_` отдельно проверьте `adopted_constant_choice_parameter_checks_base_owner_after_decode`. Пропущенная проверка остаётся открытой даже при успешном завершении других тестов.
 
