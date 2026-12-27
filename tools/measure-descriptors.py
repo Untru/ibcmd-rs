@@ -11,7 +11,8 @@ import subprocess
 import sys
 
 from descriptor_comparison import (BASELINE, CASES, D1_HARNESS, D1_MODEL, INCREMENTAL,
-                                   PHASE_CPU, PHASE_PEAK, TIMES, WORKERS, check, compare, medians)
+                                   PHASE_CPU, PHASE_PEAK, TIMES, WORKERS, check, compare,
+                                   link_database, medians)
 from descriptor_process import phase_peaks, run
 
 TEST = "mssql_dump::model_export::measurements::benchmark_descriptors"
@@ -39,10 +40,24 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def provenance():
+def checkout(expected):
     revision = output("git", "rev-parse", "HEAD")
-    fixtures = output("git", "-C", FIXTURES, "rev-parse", "HEAD")
-    check(output("git", "rev-parse", f"HEAD:{FIXTURES}") == fixtures, "fixture checkout differs from pin")
+    check(expected is None or revision == expected, "different candidate revision")
+    # Only historical D1 needs a runner from outside the checkout.
+    check(revision == BASELINE or Path.cwd().resolve() == Path(__file__).resolve().parents[1],
+          "candidate runner and checkout differ")
+    entry = output("git", "ls-tree", "HEAD", "--", FIXTURES).split()
+    check(len(entry) == 4 and entry[:2] == ["160000", "commit"] and entry[3] == FIXTURES,
+          "missing fixture gitlink")
+    pin = entry[2]
+    check(output("git", "ls-files", "--stage", "--", FIXTURES).split() == ["160000", pin, "0", FIXTURES],
+          "staged fixture gitlink differs from HEAD")
+    return revision, pin
+
+
+def provenance(expected=None):
+    revision, fixtures = checkout(expected)
+    check(output("git", "-C", FIXTURES, "rev-parse", "HEAD") == fixtures, "fixture checkout differs from pin")
     check(not output("git", "-C", FIXTURES, "status", "--porcelain"), "dirty fixtures")
     # A historical checkout may need the test-only observation patch.
     changes = output("git", "diff", "--name-only", "HEAD", "--").splitlines()
@@ -95,9 +110,17 @@ def incremental(binary, workers):
     return passed
 
 
-def measure(detailed):
-    report = provenance()
+def binary_digest(binary):
+    with open(binary, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def measure(detailed, expected):
+    inputs = provenance(expected)
+    report = inputs.copy()
     command = build()
+    if detailed:
+        report["binary_sha256"] = binary_digest(command[0])
     report["cases"] = []
     if not detailed:
         print(".", report["revision"])
@@ -123,8 +146,9 @@ def measure(detailed):
                 print("median", target, copies, workers, *(round(summary[k], 2) for k in TIMES), flush=True)
     if detailed and report["revision"] != BASELINE:
         report["incremental"] = {str(w): incremental(command[0], w) for w in WORKERS}
-    check(provenance() == {k: v for k, v in report.items() if k not in ("cases", "incremental")},
-          "inputs changed during the benchmark")
+    check(provenance(expected) == inputs, "inputs changed during the benchmark")
+    if detailed:
+        check(binary_digest(command[0]) == report["binary_sha256"], "test binary changed during the benchmark")
     return report
 
 
@@ -133,12 +157,26 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--json", action="store_true", help="collect raw samples and descriptor observations")
     mode.add_argument("--compare", nargs=2, type=Path, metavar=("D1", "CANDIDATE"))
+    parser.add_argument("--revision", help="expected full checkout commit (required for --json)")
+    parser.add_argument("--database-report", type=Path, help="link a completed database report to --compare")
     args = parser.parse_args()
+    if args.json and not args.revision:
+        parser.error("--json requires --revision")
+    if args.database_report and not (args.compare and args.revision):
+        parser.error("--database-report requires --compare and --revision")
     try:
         if args.compare:
-            report = compare(*(json.loads(path.read_text(encoding="utf-8-sig")) for path in args.compare))
+            before, after = (json.loads(path.read_text(encoding="utf-8-sig")) for path in args.compare)
+            report = compare(before, after)
+            if args.revision:
+                check(checkout(args.revision) == (report["candidate"], report["fixtures"]),
+                      "candidate revision or fixtures differ from checkout")
+            if args.database_report:
+                raw = args.database_report.read_bytes()
+                report["binaries"] = link_database(after, json.loads(raw))
+                report["database_report_sha256"] = digest(raw)
         else:
-            report = measure(args.json)
+            report = measure(args.json, args.revision)
         if args.compare or args.json:
             print(json.dumps(report, indent=2, allow_nan=False))
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:

@@ -5,9 +5,16 @@
 ```powershell
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+# B6_SHA и B6_FIXTURES берём из журнала приёмки до входа в рабочее дерево.
+$sha = $env:B6_SHA
+$pin = $env:B6_FIXTURES
+$module = 'tests/fixtures/1c-fixtures'
+if ((git rev-parse HEAD) -cne $sha -or (git rev-parse "HEAD:$module") -cne $pin) { throw 'Другая ревизия' }
+if ((git ls-files --stage -- $module) -cne "160000 $pin 0`t$module") { throw 'Изменён gitlink в индексе' }
+git ls-files --error-unmatch -- tools/coverage/db_acceptance.py tools/measure-descriptors.py
 git submodule update --init --recursive
+if ((git -C $module rev-parse HEAD) -cne $pin) { throw 'Другой корпус' }
 if (git status --porcelain) { throw 'Нужна чистая копия' }
-$sha = git rev-parse HEAD
 $sha
 git submodule status
 rustc -Vv
@@ -15,6 +22,27 @@ python -B tools/coverage/descriptor_consumers.py --revision $sha
 ```
 
 [Статический анализ](../tools/coverage/descriptor_consumers.py) сопоставляет потребителей IR и места разрешения ссылок с [контрактом C1](../openspec/changes/add-command-reference-storage/design.md). Сверьте изменения списка вручную. Наличие вызова в исходнике не подтверждает исполнение.
+
+## Общая ревизия для #1487 и #1488
+
+До начала приёмки зафиксируйте полный SHA принятого коммита и SHA gitlink в журнале. В дереве уже должны присутствовать принятые изменения #1476, #1483, #1486 и оба инструмента проверки. До объединения веток результаты предварительные. Передайте согласованную пару как `B6_SHA` и `B6_FIXTURES` в каждый сеанс. Сверяйте с ней каждый checkout. Значение HEAD, считанное на месте, само по себе не доказывает выбор согласованного коммита.
+
+1. В чистом дереве выполните проверки форматов, корпуса и расширений ниже и сохраните вывод C1 с указанием ревизии. Для отдельного рабочего дерева SQL повторите начальную проверку идентичности. У каждого дерева собственный инициализированный подмодуль. Пути к скриптам берите из проверяемого дерева. Драйвер БД определяет корень по расположению файла. Для исторического D1 применяется [отдельный порядок](descriptor-measurements.md).
+2. В свободное от CI и БД окно снимите D1 и кандидата. Сохраните оба JSON до окончания сверки. Уберите временные сборки и сообщите об освобождении окна.
+3. В отдельное окно запустите P0 и матрицу БД. Для них нужен один проверенный CLI и тот же корпус. Сохраните журнал происхождения CLI с полным SHA исходников, профилем и SHA-256 бинарника. Для File также сохраните SHA-256 утилиты снимков. Тестовый файл D1, CLI и утилита снимков собираются раздельно. Версия CLI или совпадение пути не связывает его с коммитом. Если связь не доказана, приёмка остаётся открытой.
+4. После успешной матрицы свяжите её исходный отчёт с замерами без повторной сборки. Ниже `$bin`, `$sha256`, `$pilot`, `$dbReport`, `$scratch`, `$peakGiB`, `$d1Report`, `$candidateReport` и `$linkedReport` задаёт оператор по журналу. Используйте абсолютные пути и новые имена выходных файлов вне репозитория. Подготовьте существующий приватный `$scratch`, а файлы отчётов разместите вне него. Задайте `IBCMD_FILE_SNAPSHOT`, настройки выделенных экземпляров SQL и резерв под параллельные работы по инструкции `docs/db-acceptance.md` из общего коммита.
+
+```powershell
+if (Test-Path -LiteralPath $linkedReport) { throw 'Итоговый отчёт уже существует' }
+if ((Get-FileHash -LiteralPath $bin -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha256) { throw 'CLI изменён' }
+python -B tools/coverage/property_pilot.py $bin $pilot --sha256 $sha256 --require-p0
+python -B tools/coverage/db_acceptance.py $bin $dbReport --sha256 $sha256 --revision $sha --p0 $pilot --scratch $scratch --peak-gib $peakGiB
+python -B tools/measure-descriptors.py --compare $d1Report $candidateReport --revision $sha --database-report $dbReport > $linkedReport
+```
+
+При отказе драйвера сохраните предварительный D1 и отдельный отчёт БД в лаборатории. Например, если адаптер не реализует проверку расширения, этот случай остаётся `unchecked` и совместного зачёта нет. Не публикуйте исходный JSON с локальными путями.
+
+Сохраните итоговый JSON с хешем файла отчёта БД и хешами обоих исполняемых файлов только при успешном завершении. Инструмент сверяет идентичность входов и проверяет `source` с ревизией, обоими gitlink и HEAD корпуса. От драйвера БД требуются `passed: true` и `end_verified: true`. Результаты отдельных операций, сохранность данных, пропуски, использованные сборки и причины замедлений проверьте по исходным отчётам. Смена SHA или gitlink требует новой согласованной пары и повторной приёмки.
 
 ## Команды, форматы и диагностика
 

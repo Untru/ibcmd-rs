@@ -51,10 +51,10 @@ cargo test --locked -p ibcmd-dump upgraded_retry_keeps_stored_parse_count
 
 После профильного теста, проверки политики физических адаптеров и локального
 CI остановить конкурирующие сборки и нагрузку. На Windows, macOS или Linux с Python
-3.9+ и как минимум четырьмя доступными ядрами из корня запустить
+3.12+ и как минимум четырьмя доступными ядрами из корня запустить
 
 ```sh
-python3 tools/measure-descriptors.py
+python -B tools/measure-descriptors.py
 ```
 
 Сценарий собирает тестовый бинарник профиля iter. Каждый образец запускается
@@ -85,6 +85,11 @@ Indexed. Вывод включает выбор строк и формирова
 Подготовьте два отдельных рабочих дерева с инициализированными закреплёнными
 фикстурами. В Git Bash задайте абсолютные пути `D1`, `CANDIDATE` и `OUT`.
 Для отчётов используйте отдельный пустой каталог вне обоих деревьев.
+Заранее укажите полный SHA кандидата `B6_SHA` и gitlink `B6_FIXTURES`
+из [журнала приёмки](descriptor-acceptance.md). Для каждой сборки задайте
+собственный новый абсолютный путь `D1_TARGET` или `CANDIDATE_TARGET` на F.
+Удаляйте только свои временные каталоги после соответствующего прогона.
+Тест использует каталог исходников, записанный в бинарник при компиляции.
 Запускайте из корня чистого кандидата. Ниже на исторический коммит переносится
 только тестовый код измерения. Он сохраняет прежнюю проверку повторного
 разбора PaletteColor. Строку Base64 освобождаем после декодирования архива,
@@ -92,7 +97,16 @@ Indexed. Вывод включает выбор строк и формирова
 
 ```bash
 set -euo pipefail
-test "$(git -C "$D1" rev-parse HEAD)" = 345961e33b2f00bce59aa24e93823a5b18fdca43
+D1_SHA=345961e33b2f00bce59aa24e93823a5b18fdca43
+cd "$CANDIDATE"
+test "$(git rev-parse HEAD)" = "$B6_SHA"
+test "$(git -C "$D1" rev-parse HEAD)" = "$D1_SHA"
+for root in "$D1" "$CANDIDATE"; do
+    test "$(git -C "$root" rev-parse HEAD:tests/fixtures/1c-fixtures)" = "$B6_FIXTURES"
+done
+test "$D1_TARGET" != "$CANDIDATE_TARGET"
+test ! -e "$D1_TARGET"
+test ! -e "$CANDIDATE_TARGET"
 test -z "$(git -C "$D1" status --porcelain)"
 p=crates/ibcmd-dump/src/mssql_dump/model_export
 observer=cb8f87ae285883b143e35dd190909c0975fd58ce
@@ -108,9 +122,9 @@ assert data.count(anchor) == 1
 path.write_bytes(data.replace(anchor, anchor.replace(b"        let rows", b"        drop(encoded);\n        let rows")))
 PY
 runner="$CANDIDATE/tools/measure-descriptors.py"
-(cd "$D1" && python -B "$runner" --json > "$OUT/d1.json")
-(cd "$CANDIDATE" && python -B "$runner" --json > "$OUT/candidate.json")
-python -B "$runner" --compare "$OUT/d1.json" "$OUT/candidate.json" > "$OUT/comparison.json"
+(cd "$D1" && CARGO_TARGET_DIR="$D1_TARGET" python -B "$runner" --json --revision "$D1_SHA" > "$OUT/d1.json")
+CARGO_TARGET_DIR="$CANDIDATE_TARGET" python -B "$runner" --json --revision "$B6_SHA" > "$OUT/candidate.json"
+python -B "$runner" --compare "$OUT/d1.json" "$OUT/candidate.json" --revision "$B6_SHA" > "$OUT/comparison.json"
 ```
 
 Сценарий проверяет SHA-256 обоих файлов D1 по LF до и после прогона.
@@ -122,9 +136,11 @@ python -B "$runner" --compare "$OUT/d1.json" "$OUT/candidate.json" > "$OUT/compa
   относительные пути, байты каждого XML и счётчики разборов. Подсчёт
   `fields` у `Ir` относится к типизированным полям перед выводом. Кандидат
   с `Deferred`, `Indexed`, `Tree` или дополнительным разбором проверку не проходит.
-- В кандидате вне замера `incremental` сохраняет имена трёх пройденных
+- В кандидате вне замера `incremental` сохраняет имена четырёх пройденных
   тестов для одного и четырёх потоков. Они проверяют повторное использование
-  XML интерфейса, отказ при неверно объявленном дочернем объекте и смену
+  XML интерфейса, отказ при неверно объявленном дочернем объекте,
+  однократный разбор обоих узлов подсистемы при поступлении дочернего
+  объекта раньше родителя и смену
   байтов задания после индексации. Для изменившейся записи проверяются
   одно дополнительное декодирование и один отказ `MissingTarget`.
   Последний тест подставляет второй набор байтов в памяти. Он не проверяет

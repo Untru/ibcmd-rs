@@ -37,6 +37,12 @@ def report(revision):
     return data
 
 
+def database_report(candidate):
+    head, pin = candidate["revision"], candidate["fixtures"]
+    return dict(revision=head, fixtures=pin, passed=True, end_verified=True, binary_sha256="a" * 64,
+                source=dict(revision=head, gitlink_head=pin, gitlink_index=pin, corpus_head=pin, clean=True))
+
+
 class ComparisonTests(TestCase):
     def setUp(self):
         self.before = report(d1.BASELINE)
@@ -104,11 +110,87 @@ class ComparisonTests(TestCase):
             with self.assertRaises(ValueError, msg=str(bad)):
                 d1.compare(self.before, after)
 
+    def test_shared_candidate_keeps_test_and_cli_digests_separate(self):
+        self.after["binary_sha256"] = "b" * 64
+        db = database_report(self.after)
+        evidence = d1.link_database(self.after, db)
+        self.assertEqual(evidence, dict(test_sha256="b" * 64, cli_sha256="a" * 64))
+        for change in (dict(passed=False), dict(passed="false"), dict(end_verified=False), dict(binary_sha256=""),
+                       dict(revision="d" * 40), dict(fixtures="a" * 40)):
+            with self.assertRaises(ValueError, msg=change):
+                d1.link_database(self.after, {**db, **change})
+        for key in ("revision", "gitlink_head", "gitlink_index", "corpus_head", "clean"):
+            with self.assertRaises(ValueError, msg=key):
+                d1.link_database(self.after, {**db, "source": {**db["source"], key: None}})
+        del self.after["binary_sha256"]
+        with self.assertRaises(ValueError):
+            d1.link_database(self.after, db)
+
 
 class RunnerTests(TestCase):
+    def test_pinned_comparison_checks_both_reports_against_the_frozen_tree(self):
+        runner = load_runner()
+        head, pin = "c" * 40, "e" * 40
+        before, after = report(d1.BASELINE), report(head)
+        after["binary_sha256"] = "b" * 64
+        database = json.dumps(database_report(after)).encode()
+        args = ["measure-descriptors.py", "--compare", "old", "new", "--revision", head, "--database-report", "db"]
+        with mock.patch.object(runner.sys, "argv", args), \
+                mock.patch.object(Path, "read_text", side_effect=[json.dumps(before), json.dumps(after)] * 3), \
+                mock.patch.object(Path, "read_bytes", return_value=database), \
+                mock.patch.object(runner, "checkout", side_effect=[(head, pin), (head, "f" * 40), ("d" * 40, pin)]) as tree, \
+                mock.patch("builtins.print") as emit, mock.patch.object(runner.sys, "stderr"):
+            runner.main()
+            tree.assert_called_once_with(head)
+            result = json.loads(emit.call_args.args[0])
+            self.assertEqual(result["database_report_sha256"], runner.digest(database))
+            self.assertEqual(result["binaries"]["cli_sha256"], "a" * 64)
+            for _ in range(2):
+                with self.assertRaises(SystemExit) as failure:
+                    runner.main()
+                self.assertEqual(failure.exception.code, 1)
+            emit.assert_called_once()
+
+    def test_wrong_revision_stops_before_build(self):
+        runner = load_runner()
+        with mock.patch.object(runner, "output", return_value="a" * 40), \
+                mock.patch.object(runner, "build") as build, \
+                self.assertRaisesRegex(ValueError, "revision"):
+            runner.measure(True, "b" * 40)
+        build.assert_not_called()
+
+    def test_candidate_runner_must_belong_to_checkout_except_on_d1(self):
+        runner = load_runner()
+        head, pin = "a" * 40, "e" * 40
+        def git(*args):
+            if "ls-tree" in args:
+                return f"160000 commit {pin}\t{runner.FIXTURES}"
+            if "--stage" in args:
+                return f"160000 {staged} 0\t{runner.FIXTURES}"
+            return head
+
+        root = Path(runner.__file__).resolve().parents[1]
+        staged = pin
+        with mock.patch.object(runner, "output", side_effect=git), \
+                mock.patch.object(Path, "cwd", return_value=root.parent) as cwd:
+            with self.assertRaisesRegex(ValueError, "runner"):
+                runner.checkout(head)
+            head = d1.BASELINE
+            self.assertEqual(runner.checkout(head), (head, pin))
+            head = "a" * 40
+            cwd.return_value = root
+            self.assertEqual(runner.checkout(head), (head, pin))
+            staged = "f" * 40
+            with self.assertRaisesRegex(ValueError, "staged"):
+                runner.checkout(head)
+
     def test_candidate_may_not_change_its_timer_without_changing_revision(self):
         runner = load_runner()
         def git(*args):
+            if "ls-tree" in args:
+                return f"160000 commit {'c' * 40}\t{runner.FIXTURES}"
+            if "--stage" in args:
+                return f"160000 {'c' * 40} 0\t{runner.FIXTURES}"
             if "diff" in args:
                 return runner.HARNESS
             if "status" in args or "ls-files" in args:
@@ -116,6 +198,7 @@ class RunnerTests(TestCase):
             return "c" * 40
 
         with mock.patch.object(runner, "output", side_effect=git), \
+                mock.patch.object(Path, "cwd", return_value=Path(runner.__file__).resolve().parents[1]), \
                 mock.patch.object(Path, "read_bytes", return_value=b"edited timer"), \
                 self.assertRaisesRegex(ValueError, "uncommitted"):
             runner.provenance()
@@ -134,7 +217,9 @@ class RunnerTests(TestCase):
         runner = load_runner()
         lines = [f"test {name} ... ok\n" for name in d1.INCREMENTAL]
         with mock.patch.object(runner, "run") as run:
-            run.return_value = ("".join(lines[1:]) + "test result: ok. 2 passed; 0 failed",)
+            partial = [line for line in lines if "incremental_subsystems_" not in line]
+            self.assertEqual(len(partial), len(lines) - 1)
+            run.return_value = ("".join(partial) + f"test result: ok. {len(partial)} passed; 0 failed",)
             with self.assertRaisesRegex(ValueError, "incomplete incremental"):
                 runner.incremental("test.exe", 4)
             run.return_value = ("".join(reversed(lines)),)

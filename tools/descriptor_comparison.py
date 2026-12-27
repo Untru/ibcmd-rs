@@ -13,6 +13,7 @@ WORKERS = (1, 4)
 INCREMENTAL = tuple("mssql_dump::model_export::tests::" + name for name in (
     "incremental_interface_reuses_preflight_xml_before_selection",
     "incremental_publication_rejects_a_sibling_claimed_as_a_nested_child",
+    "incremental_subsystems_reuse_ownership_trees_before_selection",
     "scheduled_job_resolves_a_module_stored_after_it",
 ))
 STAGES = ("prepare", "index", "output")
@@ -82,6 +83,23 @@ def index(report, final):
                   f"worker-dependent counts {key}")
     check(len(metrics) == len(CASES) * len(WORKERS), "missing measurement")
     return seen, metrics
+
+
+def link_database(candidate, database):
+    """Link the database tool's own verdict, without reinterpreting its rows."""
+    for key in ("revision", "fixtures"):
+        check(candidate[key] == database[key], f"different database {key}")
+    check(database["passed"] is True and database.get("end_verified") is True,
+          "database acceptance incomplete")
+    source = database["source"]
+    check(source["clean"] is True and source["revision"] == candidate["revision"],
+          "unverified database checkout")
+    for key in ("gitlink_head", "gitlink_index", "corpus_head"):
+        check(source[key] == candidate["fixtures"], f"different database {key}")
+    binaries = dict(test_sha256=candidate.get("binary_sha256"), cli_sha256=database.get("binary_sha256"))
+    for key, value in binaries.items():
+        check(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value), f"invalid {key}")
+    return binaries
 
 
 def compare(before, after):
