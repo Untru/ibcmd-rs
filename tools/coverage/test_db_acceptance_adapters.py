@@ -128,6 +128,46 @@ class FileAcceptance(unittest.TestCase):
                 with self.subTest(index=index, change=change), self.assertRaises(adapters.FileCommandError):
                     stage(**change)
 
+    def test_partial_catalog_refusal_checks_selected_path_owner_scalar_and_summary(self):
+        from db_acceptance import cases
+        import property_pilot as pilot
+
+        matrix = list(cases())
+        summary = "[ERROR] Импорт файлов конфигурации из XML завершен с ошибкой"
+        for number in (41, 44, 47, 50, 53, 56, 59, 62):
+            case = matrix[number]
+            self.assertEqual((case.operation, case.path, case.new), ("partial_file", pilot.CATALOG, None))
+            field = case.field
+            missing = f'[ERROR] Catalog missing property FieldId("Catalog.{field}")'
+            empty = f"[ERROR] expected one scalar {field}"
+            xml = ('<MetaDataObject xmlns="test"><Catalog><Properties><Name>CovTemplate</Name>'
+                   '{}</Properties></Catalog></MetaDataObject>')
+            tag = f"<{field}/>"
+
+            def stage(message=missing, path=case.path, template=xml, scalar="", trailer=summary):
+                self.run_process.return_value = reply(4294967295, stderr=f"{message}\n{trailer}\n[REPORT] sent\n")
+                with patch.object(Path, "read_bytes", autospec=True,
+                                  return_value=template.format(scalar).encode()) as read:
+                    result = self.db.stage(self.source, partial=path, expected_field=field)
+                    read.assert_called_once_with(self.source / case.path)
+                    return result
+
+            with self.subTest(number=number):
+                self.assertEqual(stage(), "invalid_input")
+                self.assertEqual(stage(message=empty, scalar=tag), "invalid_input")
+            for change in (dict(path=pilot.MODULE), dict(path="Catalogs/Other.xml"),
+                           dict(template=xml.replace("CovTemplate", "Other")),
+                           dict(template=xml.replace("Catalog", "Document")),
+                           dict(message=missing.replace("Catalog", "CommonModule")),
+                           dict(message=missing.replace(field, "Other")),
+                           dict(message=missing + ": other"), dict(trailer=""),
+                           dict(trailer=summary + "\n[ERROR] disk full"),
+                           dict(scalar=tag), dict(scalar=f"<{field}>{case.old}</{field}>"),
+                           dict(message=empty), dict(message=empty, scalar=tag * 2),
+                           dict(message=empty, scalar=f'<{field} nil="true"/>')):
+                with self.subTest(number=number, change=change), self.assertRaises(adapters.FileCommandError):
+                    stage(**change)
+
     def test_other_failures_are_not_expected_refusals(self):
         for error in ("Catalog: missing required property <CheckUnique>",
                       "Catalog: missing required property <CodeLength>\n[ERROR] disk full"):

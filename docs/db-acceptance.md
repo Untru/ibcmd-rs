@@ -313,6 +313,13 @@ of an empty catalog scalar, the compiler must identify that exact field
 with `expected one scalar`. The driver checks that the requested element
 occurs once and is empty, with no attributes or child elements.
 
+For a selected File Catalog, the error must identify the requested
+field and be followed by the file-import failure summary alone. The
+adapter checks the selected path, Catalog name and actual XML. A missing
+property requires an absent tag. An empty scalar requires one empty
+element with no attributes or children. An unsupported descriptor still
+yields `unchecked`.
+
 The driver requires an unchanged snapshot, including
 pending data, and an unchanged active export. An unexpected command error or unsupported
 operation cannot count as a verified refusal. These controls follow the

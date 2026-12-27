@@ -34,6 +34,10 @@ def catalog_refusal(source, field, error, *, file_import=False):
         f"the compiler does not write these faithfully yet, so nothing was written: {pilot.CATALOG}")
     if field not in CATALOG_SCALARS or not (empty or omission):
         return False
+    return catalog_input_matches(source, field, omission)
+
+
+def catalog_input_matches(source, field, omission):
     catalog, = ElementTree.fromstring((source / pilot.CATALOG).read_bytes())
     properties, = catalog.findall("{*}Properties")
     if (catalog.tag.rsplit("}", 1)[-1] != "Catalog"
@@ -43,6 +47,18 @@ def catalog_refusal(source, field, error, *, file_import=False):
     if omission:
         return not tags
     return len(tags) == 1 and not tags[0].attrib and not len(tags[0]) and tags[0].text is None
+
+
+def selected_refusal(source, path, field, errors):
+    if errors[1:] != ["[ERROR] Импорт файлов конфигурации из XML завершен с ошибкой"]:
+        return False
+    if path == pilot.MODULE and field == pilot.CLIENT:
+        return errors[0] == f'[ERROR] CommonModule missing property FieldId("CommonModule.{field}")'
+    if path != pilot.CATALOG or field not in CATALOG_SCALARS:
+        return False
+    missing = f'[ERROR] Catalog missing property FieldId("Catalog.{field}")'
+    empty = f"[ERROR] expected one scalar {field}"
+    return errors[0] in (missing, empty) and catalog_input_matches(source, field, errors[0] == missing)
 
 
 class FileCommandError(RuntimeError):
@@ -61,7 +77,7 @@ class FileAdapter:
         self.target = ("--db-path=" + str(self.db), self.platform)
         self.generation = None
 
-    def _command(self, *args, report=False, measure=False, expected_field=None):
+    def _command(self, *args, report=False, stage_source=None, expected_field=None):
         cmd = [self.binary, "--telemetry", *args]
         if report:
             receipt = self.work / (uuid4().hex + ".json")
@@ -71,18 +87,21 @@ class FileAdapter:
         if result.returncode:
             diagnostic = result.stderr.decode("utf-8", "replace")
             errors = [line for line in diagnostic.splitlines() if line.startswith("[ERROR]")]
-            if measure and errors:
+            if stage_source is not None and errors:
                 error = errors[0]
                 if "selected Catalog descriptor compilation is not yet supported" in error:
                     raise NotImplementedError("File selected Catalog import")
                 # The CLI appends a localized summary after the specific diagnostic.
-                if (expected_field in CATALOG_SCALARS
-                        and args[:3] == ("infobase", "config", "import") and args[3] != "files"
+                if args[:4] == ("infobase", "config", "import", "files"):
+                    if args[-2] == "--partial" and selected_refusal(stage_source, args[-1], expected_field, errors):
+                        return "invalid_input"
+                elif (expected_field in CATALOG_SCALARS
+                        and args[:3] == ("infobase", "config", "import")
                         and errors[1:] == ["[ERROR] Импорт конфигурации из XML завершен с ошибкой"]
-                        and catalog_refusal(args[-1], expected_field, error.removeprefix("[ERROR] "),
+                        and catalog_refusal(stage_source, expected_field, error.removeprefix("[ERROR] "),
                                             file_import=True)):
                     return "invalid_input"
-                if expected_field and expected_field != "CheckUnique" and re.search(
+                elif expected_field and expected_field != "CheckUnique" and re.search(
                         rf'missing property FieldId\("(?:CommonModule|Catalog)\.{re.escape(expected_field)}"\)',
                         error):
                     return "invalid_input"
@@ -128,7 +147,7 @@ class FileAdapter:
         if partial is not None:
             args = ("files", *self.target, "--base-dir=" + str(source), "--partial", partial)
         return self._command("infobase", "config", "import", *args,
-                             measure=True, expected_field=expected_field)
+                             stage_source=source, expected_field=expected_field)
 
     def apply(self):
         response = self._command("infobase", "config", "apply", *self.target,
