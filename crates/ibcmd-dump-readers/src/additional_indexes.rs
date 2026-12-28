@@ -142,6 +142,10 @@ fn resolve_field(
                     "additional-index standard-field code {} is not in the evidenced table",
                     code.trim()
                 ),
+                other => anyhow!(
+                    "additional-index {other:?} standard-field code {} is not known",
+                    code.trim()
+                ),
             }),
         _ => Err(anyhow!("additional-index field slot has an unknown shape")),
     }
@@ -380,13 +384,22 @@ mod tests {
     }
 
     /// A standard-field code outside the evidenced table refuses instead of
-    /// inventing a field name.
+    /// inventing a field name, while measured `RecordType` (`-9`) decodes cleanly.
     #[test]
     fn refuses_an_unevidenced_standard_field_code() {
-        let body = REGISTER_BODY.replace("{-2}", "{-9}");
+        let record_type_body = REGISTER_BODY.replace("{-2}", "{-9}");
+        let parsed = parse_additional_indexes(
+            record_type_body.as_bytes(),
+            &register_owner(),
+            &register_refs(),
+        )
+        .expect("-9 is the measured AccumulationRegister.RecordType code");
+        assert!(parsed[0].indexed_fields.iter().any(|f| f == "RecordType"));
+
+        let body = REGISTER_BODY.replace("{-2}", "{-99}");
         let error = parse_additional_indexes(body.as_bytes(), &register_owner(), &register_refs())
             .expect_err("an unlisted code refuses");
-        assert!(error.to_string().contains("-9"), "{error}",);
+        assert!(error.to_string().contains("-99"), "{error}",);
     }
 
     /// A table uuid that is neither the owner nor one of its tabular sections
@@ -499,5 +512,33 @@ mod tests {
             error.to_string().contains("field Period is not a field"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn measured_owner_standard_field_families_roundtrip() {
+        for (kind, field, expected_code) in [
+            ("Document", "Date", -3),
+            ("Document", "Posted", -7),
+            ("ChartOfAccounts", "Code", -7),
+            ("ChartOfAccounts", "PredefinedDataName", -28),
+            ("ChartOfCharacteristicTypes", "Code", -8),
+            ("CalculationRegister", "RegistrationPeriod", -13),
+            ("AccountingRegister", "Account", -10),
+            ("Task", "Executed", -10),
+            ("DocumentJournal", "Date", -100),
+            ("Sequence", "Period", -3),
+        ] {
+            let family = AdditionalIndexStandardFieldFamily::for_owner(kind);
+            assert_eq!(
+                family.field_code(field),
+                Some(expected_code),
+                "{kind}.{field}"
+            );
+            assert_eq!(
+                family.field_name(&expected_code.to_string()),
+                Some(field),
+                "{kind} code {expected_code}"
+            );
+        }
     }
 }

@@ -2291,6 +2291,17 @@ fn metadata_body_bootstrap_rows(
             false,
             "raw deflated body packer builds the Config blob directly from source bytes without reading the active Config row",
         )),
+        "Interface" => rows.extend(optional_body_bootstrap_row(
+            source_root,
+            properties,
+            object_path,
+            infer_interface_body_path(xml_path),
+            "0",
+            "raw_deflated_body",
+            BootstrapGeneration::CanGenerateWithoutBaseBlob,
+            false,
+            "Interface Ext/Interface.bin body is stored as raw deflated bytes directly from source without reading the active Config row",
+        )),
         "WSReference" => rows.extend(optional_body_bootstrap_row(
             source_root,
             properties,
@@ -5880,6 +5891,14 @@ fn prepare_metadata_kind_body_rows(
             infer_xdto_package_body_path(xml_path),
             properties,
             "XDTOPackage body",
+            axes,
+        ),
+        "Interface" => prepare_raw_deflated_body_row(
+            sql,
+            database,
+            infer_interface_body_path(xml_path),
+            properties,
+            "Interface body",
             axes,
         ),
         "WSReference" => prepare_ws_reference_body_row(xml_path, properties),
@@ -11214,6 +11233,12 @@ fn infer_xdto_package_body_path(xml: &Path) -> PathBuf {
     SourceAssetRegistry
         .source_path(xml, "XDTOPackage", SourceAssetRole::Package)
         .expect("XDTO-package route is registered")
+}
+
+fn infer_interface_body_path(xml: &Path) -> PathBuf {
+    SourceAssetRegistry
+        .source_path(xml, "Interface", SourceAssetRole::InterfaceBody)
+        .expect("Interface body route is registered")
 }
 
 fn infer_ws_reference_definition_path(xml: &Path) -> PathBuf {

@@ -14144,6 +14144,7 @@ struct HttpServiceChildCandidate {
     header: MetadataHeader,
     strings: Vec<String>,
     is_method: bool,
+    schema_verified_template: bool,
 }
 
 fn parse_http_service_url_templates_from_text(
@@ -14165,6 +14166,7 @@ fn parse_http_service_url_templates_from_text(
                 header: candidate.header.clone(),
                 strings: vec![http_method.clone(), handler.clone()],
                 is_method: true,
+                schema_verified_template: false,
             })
         })
         .collect::<Vec<_>>();
@@ -14175,7 +14177,8 @@ fn parse_http_service_url_templates_from_text(
         .filter_map(|candidate| {
             let template = candidate.strings.first()?.clone();
             if candidate.is_method
-                || !is_http_service_url_template_text(&template)
+                || (!candidate.schema_verified_template
+                    && !is_http_service_url_template_text(&template))
                 || !seen.insert(candidate.header.uuid.clone())
             {
                 return None;
@@ -14268,7 +14271,11 @@ fn http_service_child_candidates_from_text(
         // service while indexing a potentially partial descriptor.
         let template = &http_service::URL_TEMPLATE_BASE.revision;
         let method = &http_service::METHOD_BASE.revision;
-        let (strings, is_method) = if template.slots.get(header_index) == Some(&Header) {
+        let (strings, is_method, schema_verified_template) = if template.slots.get(header_index)
+            == Some(&Header)
+            && fields.first().map(|tag| tag.trim()) == Some(template.revision_tag)
+            && fields.len() == template.arity
+        {
             let owner = OwnerFields {
                 revision: template,
                 owner: fields,
@@ -14279,7 +14286,7 @@ fn http_service_child_candidates_from_text(
             else {
                 continue;
             };
-            (vec![template], false)
+            (vec![template], false, true)
         } else if method.slots.get(header_index) == Some(&Header)
             && fields.first().map(|tag| tag.trim()) == Some(method.revision_tag)
         {
@@ -14300,7 +14307,7 @@ fn http_service_child_candidates_from_text(
             else {
                 continue;
             };
-            (vec![method.to_owned(), handler], true)
+            (vec![method.to_owned(), handler], true, false)
         } else {
             // Standalone reference discovery also accepts header-first rows
             // with the method and handler already spelled as strings.
@@ -14315,8 +14322,10 @@ fn http_service_child_candidates_from_text(
                     .and_then(|method| canonical_http_service_method_name(method)),
                 strings.get(1),
             ) {
-                (Some(method), Some(handler)) => (vec![method.to_string(), handler.clone()], true),
-                _ => (strings, false),
+                (Some(method), Some(handler)) => {
+                    (vec![method.to_string(), handler.clone()], true, false)
+                }
+                _ => (strings, false, false),
             }
         };
         if strings.is_empty() {
@@ -14328,6 +14337,7 @@ fn http_service_child_candidates_from_text(
             header,
             strings,
             is_method,
+            schema_verified_template,
         });
     }
     candidates

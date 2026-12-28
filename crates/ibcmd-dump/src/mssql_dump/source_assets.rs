@@ -1812,6 +1812,17 @@ pub(super) fn source_assets_from_metadata_text_inner(
             }),
             _ => None,
         };
+        let asset = asset.or_else(|| {
+            ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                .route(
+                    kind,
+                    ibcmd_compiler_families::compiler::families::assets::SourceAssetRole::InterfaceBody,
+                )
+                .map(|route| SourceAsset {
+                    primary_path: object_path.join(route.relative_path()),
+                    kind: SourceAssetKind::InflatedBinary,
+                })
+        });
         if let Some(asset) = asset {
             assets.push((body_id, asset));
         }
@@ -3829,75 +3840,28 @@ pub(super) fn parse_accumulation_register_aggregates_blob(
     Some(aggregates)
 }
 
-fn aggregate_use_token(code: i64) -> Option<&'static str> {
-    match code {
-        0 => Some("Auto"),
-        1 => Some("Always"),
-        _ => None,
-    }
-}
-
-fn aggregate_periodicity_token(code: i64) -> Option<&'static str> {
-    match code {
-        0 => Some("Nonperiodical"),
-        1 => Some("Auto"),
-        2 => Some("Day"),
-        3 => Some("Month"),
-        4 => Some("Quarter"),
-        5 => Some("HalfYear"),
-        6 => Some("Year"),
-        _ => None,
-    }
-}
-
 pub(super) fn format_accumulation_register_aggregates_xml(
     aggregates: &[AccumulationRegisterAggregate],
     register_name: &str,
     field_refs: &BTreeMap<String, String>,
 ) -> Result<String> {
-    let mut xml = String::from(
-        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
-<AccumulationRegisterAggregates xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n",
-    );
-    for aggregate in aggregates {
-        let use_token = aggregate_use_token(aggregate.use_code).with_context(|| {
-            format!(
-                "unsupported accumulation register aggregate Use code {}",
-                aggregate.use_code
-            )
-        })?;
-        let periodicity_token = aggregate_periodicity_token(aggregate.periodicity_code)
-            .with_context(|| {
-                format!(
-                    "unsupported accumulation register aggregate Periodicity code {}",
-                    aggregate.periodicity_code
-                )
-            })?;
-        xml.push_str(&format!(
-            "\t<Aggregate id=\"{}\">\r\n\
-\t\t<Use>{}</Use>\r\n\
-\t\t<Periodicity>{}</Periodicity>\r\n\
-\t\t<Dimensions>\r\n",
-            aggregate.id, use_token, periodicity_token
-        ));
-        for (dimension_uuid, included) in &aggregate.dimensions {
-            let dimension_name = field_refs.get(dimension_uuid).with_context(|| {
-                format!("unknown accumulation register aggregate dimension {dimension_uuid}")
-            })?;
-            xml.push_str(&format!(
-                "\t\t\t<Dimension ref=\"AccumulationRegister.{}.Dimension.{}\">{}</Dimension>\r\n",
-                escape_xml_text(register_name),
-                escape_xml_text(dimension_name),
-                included
-            ));
-        }
-        xml.push_str(
-            "\t\t</Dimensions>\r\n\
-\t</Aggregate>\r\n",
-        );
-    }
-    xml.push_str("</AccumulationRegisterAggregates>");
-    Ok(xml)
+    let specs: Vec<_> = aggregates
+        .iter()
+        .map(
+            |aggregate| ibcmd_xml::aggregates::AccumulationRegisterAggregateSpec {
+                id: &aggregate.id,
+                use_code: aggregate.use_code,
+                periodicity_code: aggregate.periodicity_code,
+                dimensions: &aggregate.dimensions,
+            },
+        )
+        .collect();
+    ibcmd_xml::aggregates::format_accumulation_register_aggregates_xml(
+        &specs,
+        register_name,
+        field_refs,
+    )
+    .map_err(anyhow::Error::msg)
 }
 
 pub(super) fn parse_help_blob_pages(bytes: &[u8]) -> Option<Vec<HelpPage>> {

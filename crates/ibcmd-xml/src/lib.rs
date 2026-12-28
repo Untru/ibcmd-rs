@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aggregates;
 mod comparison;
 pub mod config_dump_info;
 pub mod dcs;
