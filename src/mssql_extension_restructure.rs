@@ -4929,6 +4929,21 @@ for path, content in trials.register_base().items():
             .children
             .swap(1, 2);
         assert!(validate_object_update(&old, &new).is_err());
+        let mut retyped = scores_register(BONUS)?;
+        let score = &mut retyped.element.child_mut("ChildObjects").unwrap().children[1];
+        score
+            .child_mut("Properties")
+            .unwrap()
+            .child_mut("Type")
+            .unwrap()
+            .children[0]
+            .text = "xs:string".into();
+        let refusal = validate_object_update(&old, &retyped).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("changes or removes an existing Resource")
+        );
         Ok(())
     }
 
