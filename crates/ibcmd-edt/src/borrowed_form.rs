@@ -27,7 +27,7 @@ pub(crate) fn normalize_edt_form(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtErr
     let auto_fill = contains(b"autoCommandBar") && contains(b"<autoFill>false</autoFill>");
     let comments = contains(b"<!--");
     let attributes = contains(b"<attributes") || contains(b"<columns>");
-    let dynamic_table = contains(b"DynamicListTableExtInfo");
+    let dynamic_table = contains(b"DynamicListTableExtInfo") || contains(b"DynamicListExtInfo");
     if !explicit_visibility
         && !catalog_handler
         && !start_choice
@@ -281,6 +281,19 @@ fn normalize_form_item<'a>(
             &["StartChoice"],
             changed,
         )?;
+    }
+    // The EDT codec represents false by absence. Designer always writes
+    // DynamicDataRead, including false, in a dynamic list attribute.
+    if scope.len() == 3
+        && scope[1].name().raw() == "attributes"
+        && element.name().raw() == "extInfo"
+        && has_edt_form_type(scope, element, "DynamicListExtInfo")
+        && let Some(flag) = child(element, "dynamicDataRead")?
+        && flag.attributes().is_empty()
+        && matches!(flag.children(), [XmlNode::Text(t)] if t.value() == "false")
+    {
+        result = remove_child(&result, "dynamicDataRead");
+        *changed = true;
     }
     scope.pop();
     if let Some(ext_info) = refresh_period {
@@ -596,6 +609,41 @@ fn legacy_calls(current_root: &XmlElement, base_root: &XmlElement) -> Result<Xml
 #[cfg(test)]
 mod normalization_tests {
     use super::*;
+
+    #[test]
+    fn explicit_false_dynamic_read_matches_the_native_default() {
+        let form = r#"<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <attributes><name>List</name><id>1</id><valueType><types>DynamicList</types></valueType>
+    <view><common>true</common></view><edit><common>true</common></edit>
+    <extInfo xsi:type="form:DynamicListExtInfo"><mainTable>Catalog.Books</mainTable><dynamicDataRead>false</dynamicDataRead></extInfo>
+  </attributes>
+</form:Form>"#;
+        for (flag, expected) in [("false", false), ("true", true)] {
+            let source = form.replace("false", flag);
+            let output = normalize_edt_form(source.as_bytes()).unwrap();
+            let body = read_form(
+                FormDialect::Edt,
+                output.as_deref().unwrap_or(source.as_bytes()),
+            )
+            .unwrap();
+            assert_eq!(
+                body.data_attributes[0]
+                    .dynamic_list
+                    .as_ref()
+                    .unwrap()
+                    .dynamic_data_read,
+                expected
+            );
+        }
+        for invalid in [
+            form.replace("false", "other"),
+            form.replace("DynamicListExtInfo", "OtherExtInfo"),
+            form.replace("dynamicDataRead>", "unknown>"),
+        ] {
+            assert!(normalize_edt_form(invalid.as_bytes()).unwrap().is_none());
+        }
+    }
 
     #[test]
     fn an_empty_dynamic_table_extension_stores_a_zero_refresh_period() {
