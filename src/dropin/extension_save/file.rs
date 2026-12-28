@@ -54,7 +54,7 @@ pub(super) fn capture_bundle(
 }
 
 pub(in crate::dropin) fn settled_inventory(db: &mut FileDb) -> Result<Vec<NativeRegistryEntry>> {
-    require_settled(db)?;
+    require_settled_with_stage(db, false, true)?;
     let mut entries = Vec::new();
     for row in db.extension_registry_inventory_source()? {
         crate::cancel::check()?;
@@ -111,18 +111,19 @@ held_file_read!(FileDb);
 held_file_read!(WriteSession);
 
 pub(in crate::dropin) fn require_settled(db: &mut impl HeldFileRead) -> Result<()> {
-    require_settled_with_stage(db, false)
+    require_settled_with_stage(db, false, false)
 }
 
 pub(in crate::dropin) fn require_settled_for_extension_delete(
     db: &mut impl HeldFileRead,
 ) -> Result<()> {
-    require_settled_with_stage(db, true)
+    require_settled_with_stage(db, true, false)
 }
 
 fn require_settled_with_stage(
     db: &mut impl HeldFileRead,
     allow_extension_stage: bool,
+    allow_extension_schema: bool,
 ) -> Result<()> {
     for table in ["CONFIGSAVE", "CONFIGCASSAVE"] {
         if allow_extension_stage && table == "CONFIGCASSAVE" {
@@ -144,6 +145,13 @@ fn require_settled_with_stage(
             require_no_dynamic(&row.file_name)?;
         }
     }
+    require_schemas(db, allow_extension_schema)
+}
+
+pub(in crate::dropin) fn require_schemas(
+    db: &mut impl HeldFileRead,
+    allow_extension: bool,
+) -> Result<()> {
     let schema = db
         .table("SCHEMASTORAGE")
         .context("missing active SchemaStorage")?;
@@ -158,19 +166,6 @@ fn require_settled_with_stage(
         "unclassified File schema layout"
     );
     let state = db.rows("SCHEMASTORAGE")?;
-    let [row] = state.as_slice() else {
-        bail!("unclassified File schema generation count");
-    };
-    let [
-        Cell::Number(id),
-        Cell::Number(status),
-        Cell::Binary(current),
-        Cell::Binary(created),
-        Cell::Binary(dropped),
-    ] = row.as_slice()
-    else {
-        bail!("unclassified File schema generation");
-    };
     let published = db.rows("DBSCHEMA")?;
     let [published] = published.as_slice() else {
         bail!("missing published File schema");
@@ -178,14 +173,39 @@ fn require_settled_with_stage(
     let [Cell::Binary(published)] = published.as_slice() else {
         bail!("unclassified published File schema");
     };
-    require_settled_schema(
-        id.parse()?,
-        status.parse()?,
-        current,
-        created,
-        dropped,
-        published,
-    )?;
+    let mut main = false;
+    let mut extension = false;
+    for row in &state {
+        let [
+            Cell::Number(id),
+            Cell::Number(status),
+            Cell::Binary(current),
+            Cell::Binary(created),
+            Cell::Binary(dropped),
+        ] = row.as_slice()
+        else {
+            bail!("unclassified File schema generation")
+        };
+        match id.as_str() {
+            "0" if !main => {
+                require_settled_schema(0, status.parse()?, current, created, dropped, published)?;
+                main = true;
+            }
+            "1" if allow_extension && !extension => {
+                super::require_settled_extension_schema(
+                    1,
+                    status.parse()?,
+                    current,
+                    created,
+                    dropped,
+                )?;
+                ibcmd_restructure::schema::DbSchema::parse_strict(current)?;
+                extension = true;
+            }
+            _ => bail!("unclassified File schema generation count"),
+        }
+    }
+    ensure!(main, "missing main File schema");
     Ok(())
 }
 

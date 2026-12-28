@@ -1,12 +1,10 @@
 //! One private File publication, holding the actual writer descriptor across
 //! the complete registry/graph/source plan and prepublication receipt.
 use super::*;
-use crate::dropin::extension_save::{
-    CasPart, read_archive, require_no_dynamic, require_settled_schema,
-};
+use crate::dropin::extension_save::{CasPart, read_archive, require_no_dynamic};
 use crate::mssql_dump::cas::CasHash;
 use crate::mssql_extensions::inventory::{NativeRegistryEntry, local_stage_members};
-use ibcmd_filedb::{Cell, ConfigRow, Mutation, Timestamp, WriteSession};
+use ibcmd_filedb::{ConfigRow, Mutation, Timestamp, WriteSession};
 
 fn file_check() -> ibcmd_filedb::Result<()> {
     crate::cancel::check().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
@@ -22,11 +20,11 @@ fn prepared_row(row: &ConfigRow) -> activation::PreparedRow<'_> {
     }
 }
 
-fn settled(db: &mut WriteSession) -> Result<()> {
-    settled_state(db, false)
-}
-
-fn settled_state(db: &mut WriteSession, allow_prepared_extension: bool) -> Result<()> {
+fn settled_state(
+    db: &mut WriteSession,
+    allow_prepared_extension: bool,
+    allow_extension_schema: bool,
+) -> Result<()> {
     for table in ["CONFIGSAVE", "CONFIGCASSAVE"] {
         if allow_prepared_extension && table == "CONFIGCASSAVE" {
             continue;
@@ -59,48 +57,7 @@ fn settled_state(db: &mut WriteSession, allow_prepared_extension: bool) -> Resul
         }
         census.finish()?;
     }
-    let schema = db
-        .table("SCHEMASTORAGE")
-        .context("missing active SchemaStorage")?;
-    ensure!(
-        schema.fields.iter().map(|f| f.name.as_str()).eq([
-            "SCHEMAID",
-            "STATUS",
-            "CURRENTSCHEMA",
-            "NEWGENCREATED",
-            "NEWGENDROPPED"
-        ]),
-        "unclassified File schema layout"
-    );
-    let state = db.rows("SCHEMASTORAGE")?;
-    let [row] = state.as_slice() else {
-        anyhow::bail!("unclassified File schema generation count")
-    };
-    let [
-        Cell::Number(id),
-        Cell::Number(status),
-        Cell::Binary(current),
-        Cell::Binary(created),
-        Cell::Binary(dropped),
-    ] = row.as_slice()
-    else {
-        anyhow::bail!("unclassified File schema generation")
-    };
-    let published = db.rows("DBSCHEMA")?;
-    let [row] = published.as_slice() else {
-        anyhow::bail!("missing published File schema")
-    };
-    let [Cell::Binary(published)] = row.as_slice() else {
-        anyhow::bail!("unclassified published File schema")
-    };
-    require_settled_schema(
-        id.parse()?,
-        status.parse()?,
-        current,
-        created,
-        dropped,
-        published,
-    )
+    crate::dropin::extension_save::file::require_schemas(db, allow_extension_schema)
 }
 
 pub(super) fn apply_existing(
@@ -128,7 +85,7 @@ pub(super) fn apply_existing(
         "SCHEMASTORAGE",
         "DBSCHEMA",
     ])?;
-    settled_state(&mut db, true)?;
+    settled_state(&mut db, true, version == Version::V2_20)?;
     let registry = db.extension_registry_write_snapshot()?;
     let native = registry
         .entries
@@ -277,26 +234,33 @@ pub(super) fn apply_existing(
         .context("File registry epoch exhausted")?;
     let registry_count = registry.entries.len();
     let rows = registry.replace_selected_content(selected.id, after, now, epoch.new_row_version)?;
-    let reports = db.mutate_existing_extension_at_snapshot_guarded(
-        &snapshot,
-        (missing_count != 0).then_some(cas.as_slice()),
-        &remaining,
-        &rows,
-        counter,
-        |_| file_check(),
-    )?;
-    let expected = if missing_count == 0 {
-        vec![
-            (prepared.len(), remaining.len()),
-            (registry_count, registry_count),
-        ]
-    } else {
-        vec![
-            (cas_before, cas.len()),
-            (prepared.len(), remaining.len()),
-            (registry_count, registry_count),
-        ]
-    };
+    let migration = selected
+        .register
+        .as_deref()
+        .map(|update| update.plan(&mut db, selected.id, now))
+        .transpose()?;
+    let mut mutations = Vec::new();
+    let mut expected = Vec::new();
+    if missing_count != 0 {
+        mutations.push(Mutation::Config {
+            table: "CONFIGCAS",
+            rows: &cas,
+        });
+        expected.push((cas_before, cas.len()));
+    }
+    mutations.push(Mutation::Config {
+        table: "CONFIGCASSAVE",
+        rows: &remaining,
+    });
+    expected.push((prepared.len(), remaining.len()));
+    if let Some(migration) = &migration {
+        migration.append(&mut mutations, &mut expected);
+    }
+    expected.push((registry_count, registry_count));
+    let reports =
+        db.publish_extension_at_snapshot_guarded(&snapshot, mutations, &rows, counter, |_| {
+            file_check()
+        })?;
     ensure!(
         reports
             .iter()
@@ -370,7 +334,9 @@ pub(super) fn stage(
 ) -> Result<(StagePlan, Option<PathBuf>)> {
     let mut db = ibcmd_filedb::open_for_write_source(path, file_check)?;
     let snapshot = db.snapshot()?;
-    settled(&mut db)?;
+    let allow_extension_schema = matches!(input,
+        Input::Bundle(source) if source.selected.is_some() && source.version == Some(Version::V2_20));
+    settled_state(&mut db, false, allow_extension_schema)?;
     let rows = db.extension_registry_stage_inventory()?;
     let mut registry = Vec::new();
     registry.try_reserve_exact(rows.len())?;
@@ -421,6 +387,12 @@ pub(super) fn stage(
         for member in members {
             let candidate =
                 input.plan_member(&member, base.clone(), "storage:file-configcas", temporary)?;
+            if let Some(update) = candidate
+                .as_ref()
+                .and_then(|archive| archive.register.as_deref())
+            {
+                update.plan(&mut db, member.physical_id, Timestamp::now_local()?)?;
+            }
             plan.add(member, candidate)?;
         }
     }
