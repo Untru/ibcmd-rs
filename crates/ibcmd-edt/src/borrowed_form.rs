@@ -26,14 +26,14 @@ pub(crate) fn normalize_edt_form(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtErr
     let start_choice = contains(b"StartChoice") && contains(b"InputFieldExtInfo");
     let auto_fill = contains(b"autoCommandBar") && contains(b"<autoFill>false</autoFill>");
     let comments = contains(b"<!--");
-    let columns = contains(b"<columns>");
+    let attributes = contains(b"<attributes") || contains(b"<columns>");
     let dynamic_table = contains(b"DynamicListTableExtInfo");
     if !explicit_visibility
         && !catalog_handler
         && !start_choice
         && !auto_fill
         && !comments
-        && !columns
+        && !attributes
         && !dynamic_table
     {
         return Ok(None);
@@ -44,7 +44,7 @@ pub(crate) fn normalize_edt_form(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtErr
         return Ok(None);
     }
     let mut changed = false;
-    let root = if explicit_visibility || columns || dynamic_table || start_choice {
+    let root = if explicit_visibility || attributes || dynamic_table || start_choice {
         normalize_form_item(root, &mut Vec::new(), &mut changed)?
     } else {
         root.clone()
@@ -258,13 +258,19 @@ fn normalize_form_item<'a>(
             other => other.clone(),
         });
     }
-    if missing_column_access {
+    // Native Designer omits both unrestricted flags for ordinary EDT
+    // attributes without access nodes. An explicit empty flag means denial.
+    let attribute = scope.len() == 2 && element.name().raw() == "attributes";
+    if attribute || missing_column_access {
         for flag in ["view", "edit"] {
+            if child(element, flag)?.is_some() {
+                continue;
+            }
             let access = XmlElement::new(QName::new(flag).map_err(EdtError::source)?)
                 .with_children(vec![XmlNode::Element(value("common", "true")?)]);
             nodes.push(XmlNode::Element(access));
+            *changed = true;
         }
-        *changed = true;
     }
     let mut result = element.with_children(nodes);
     if is_field {
@@ -723,6 +729,28 @@ mod normalization_tests {
             ["OnReadAtServer", "OnCreateAtServer", "OnWriteAtServer"]
         );
         assert!(normalize_edt_form(&output).unwrap().is_none());
+    }
+
+    #[test]
+    fn missing_attribute_access_defaults_independently() {
+        for (access, view, edit) in [
+            ("", true, true),
+            ("<view/>", false, true),
+            ("<edit/>", true, false),
+            ("<view><common>true</common></view>", true, true),
+        ] {
+            let form = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <attributes><name>Note</name><id>1</id><valueType><types>Boolean</types></valueType>{access}</attributes>
+</form:Form>"#
+            );
+            let normalized = normalize_edt_form(form.as_bytes()).unwrap().unwrap();
+            let body = read_form(FormDialect::Edt, &normalized).unwrap();
+            let attr = &body.data_attributes[0];
+            assert_eq!((attr.view_common, attr.edit_common), (view, edit));
+            assert!(normalize_edt_form(&normalized).unwrap().is_none());
+        }
     }
 
     #[test]
