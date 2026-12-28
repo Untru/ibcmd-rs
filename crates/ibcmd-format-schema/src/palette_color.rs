@@ -18,6 +18,10 @@ pub const SOURCE_FOLDER: &str = "PaletteColors";
 /// Revision tag of the `PaletteColor` descriptor record body.
 pub const RECORD_REVISION_TAG: &str = "0";
 
+/// Uncontrolled property defaults the adopted-object encoder writes when the
+/// source XML omitted them (measured in 8.5.4.2072: `{4,0,{0},0}` = `#000000`).
+pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[("Color", "#000000")];
+
 pub const F_COLOR: FieldId = FieldId("PaletteColor.Color");
 pub const F_APPEARANCE_ITEM: FieldId = FieldId("PaletteColor.appearanceItem");
 pub const F_SUPPRESS_OBJECT: FieldId = FieldId("PaletteColor.suppressObject");

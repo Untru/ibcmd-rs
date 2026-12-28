@@ -18,6 +18,10 @@ pub const SOURCE_FOLDER: &str = "WSReferences";
 
 pub const RECORD_REVISION_TAG: &str = "2";
 
+/// Uncontrolled property defaults the adopted-object encoder writes when the
+/// source XML omitted them (measured in 8.3.27.2214).
+pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[("LocationURL", "")];
+
 pub const F_LOCATION_URL: FieldId = FieldId("WSReference.LocationURL");
 
 const OWN_FIELDS: &[FieldSpec] = &[FieldSpec {

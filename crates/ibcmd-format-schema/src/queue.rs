@@ -26,6 +26,14 @@ pub const KIND: &str = "Queue";
 pub const SOURCE_FOLDER: &str = "Queues";
 pub const CLASS_UUID: &str = crate::configuration_root::QUEUE_CLASS_ID;
 
+/// Uncontrolled property defaults the adopted-object encoder writes when the
+/// source XML omitted them (measured in 8.5.4.2072: `1, 1000, 1`).
+pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[
+    ("Transactioned", "true"),
+    ("ProcessingPortionSize", "1000"),
+    ("AutoProcessing", "true"),
+];
+
 pub const ATTRIBUTES_COLLECTION_CLASS: &str = "a6920727-2081-4d6f-a541-898249e20e25";
 pub const DIMENSIONS_COLLECTION_CLASS: &str = "ea726175-fe9a-463c-a451-c28de8399970";
 

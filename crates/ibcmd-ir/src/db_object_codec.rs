@@ -1304,6 +1304,14 @@ fn encode_db_field_value(
         (None, ValueKind::Bool) if adopted => Ok(Brace::num(0)),
         (Some(IrValue::Int(n)), ValueKind::Int) => Ok(Brace::num(*n)),
         (Some(IrValue::UInt(n)), ValueKind::UInt) => Ok(Brace::atom(*n)),
+        (None, ValueKind::UInt) if adopted => {
+            let default = spec
+                .xml
+                .default_xml
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            Ok(Brace::atom(default))
+        }
         (Some(IrValue::TypedValue(v)), ValueKind::TypedValue) => {
             encode_typed_value_brace(v, resolver)
         }
