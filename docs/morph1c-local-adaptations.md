@@ -1,5 +1,7 @@
 # Maintained morph1c adaptations
 
+For new local fixes, follow [the current morph1c policy in AGENTS.md](../AGENTS.md#traps). The approvals below describe the changes reviewed at the time.
+
 ## Reversible linkByType payloads (#1162)
 
 The user explicitly requested completing #1162 on 2026-12-16. The adaptation
@@ -19,9 +21,9 @@ metadata projections, writes without source extensions, valid link items
 0 and 2, required Designer link items, and whole-tree conversion refusal.
 This scope adds no permission for other vendor changes.
 
-This document records the exact local patch scope approved by the maintainer for [PR #522](https://github.com/Untru/ibcmd-rs/pull/522). It is a historical approval record, not permission for future vendor changes.
+## Retained local adaptations ([PR #522](https://github.com/Untru/ibcmd-rs/pull/522))
 
-## Approved scope
+### Approved scope
 
 - Source baseline: `1688c73b9bef00df31aa87aa0f259a1133fc3624`.
 - Reviewed source snapshot: `e2ef236ade9b5e2a7d291ab39b241c036904a4be`.
@@ -29,9 +31,9 @@ This document records the exact local patch scope approved by the maintainer for
 - The other 659 manifest records are unchanged. Inherited manifest mismatches and unlisted files are outside this approval; no blanket refresh or cleanup is authorized. Five of the changed source paths already had inconsistent manifest hashes in the baseline; these are part of the same 19 paths, not additional approved changes.
 - No production source or manifest content changes are made by this policy record. Upstream provenance remains in the pinned vendor metadata.
 
-The source snapshot and hashes define the approved behavior. Any new path or semantic change requires fresh explicit maintainer approval, semantic review, positive and rejection tests, and updates confined to the corresponding manifest records and adaptation notes. Passing tests or an existing adaptation alone do not grant approval.
+The source snapshot and hashes define the behavior approved in #522. At the time, each new path or semantic change required fresh maintainer approval.
 
-## Source files
+### Source files
 
 Paths are relative to `crates/ibcmd-edt/vendor/morph1c`.
 
@@ -57,7 +59,7 @@ Paths are relative to `crates/ibcmd-edt/vendor/morph1c`.
 | crates/pipeline/src/module_read.rs | 5731a29355a9a4ef6e707112cc8e81c50ee3a77e20472be580c99acd390b7abf | #504 |
 | crates/pipeline/src/sdk_body_projection.rs | 0ac643feea8c1ee9cfff2008519508e32fad4d24a89815580b2d5e4c7a1b4fa9 | #504, #507 |
 
-## Existing adaptation notes
+### Existing adaptation notes
 
 - EDT 2026.1 Configuration.distr reads as the root ParentConfigurations.bin in the .distr item order and is written back as .distr; only the witnessed supplier shapes, canonical UUID identifiers and item modes are accepted
 - Witnessed client-interface direct panel versus group shape and ordered declared panel subsets are typed; exact installed EDT LF framing is retained separately from semantic data, with full byte guards and legacy CRLF behavior preserved
@@ -67,9 +69,9 @@ Paths are relative to `crates/ibcmd-edt/vendor/morph1c`.
 - Source-bound pure-LF empty Russian form-module region scaffolds use native CRLF framing only after complete current syntax revalidation; generic BSL text, current raw semantic identity, same-format bytes, provenance and unknown/executable text remain unchanged
 - Witnessed current EDT DCS element-only structural LF becomes canonical CRLF with a source-only owner facet restoring same-EDT output; mixed content, CDATA, xml:space scopes and leaf values remain exact and mixed eligible source separators fail closed
 
-## Verification and limits
+### Verification and limits
 
-The retained source changes and corresponding manifest hashes were reviewed independently. Their positive/rejection cases are covered by the existing workspace suites and the integration gates. This records permission for the code location and exact patch scope; it does not establish new native acceptance or authorize data-bearing fixtures. The general no-edit rule remains in force outside this scope.
+The retained source changes and corresponding manifest hashes were reviewed independently. Their positive/rejection cases are covered by the existing workspace suites and the integration gates. This records permission for the code location and exact patch scope; it does not establish new native acceptance or authorize data-bearing fixtures.
 
 ## Additional approved scope: PR #766 (2026-12-02)
 
@@ -122,7 +124,7 @@ The repository owner explicitly requested finishing a real ЗУП (ЗУП КОР
 runtime 8.3.27) EDT-project conversion; the pinned 2025.2.3+30 model refused the
 project's current-writer shapes. This scope is approved for the local PoC and is
 **not** an upstream merge approval: an upstream contribution needs the maintainer's
-explicit approval of this exact path/behavior/commit scope, as required above.
+explicit approval of this exact path/behavior/commit scope.
 The upstream vendor baseline and all other manifest records remain unchanged.
 
 Changed source paths are listed together with their approved SHA-256 in

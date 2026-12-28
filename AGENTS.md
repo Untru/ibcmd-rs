@@ -101,14 +101,16 @@ cargo build --locked --profile iter                                      # binar
   rather than growing `src/`.
 - `crates/ibcmd-schema/data/*.json` comes from EDT through
   `tools/import-edt-*.ps1`; re-run the importer, do not hand-edit.
-  `crates/ibcmd-edt/vendor/morph1c` is a pinned snapshot. Do not edit it
-  without explicit maintainer approval of the exact adaptation/path/commit
-  scope. Approved changes must preserve upstream provenance, add positive and
-  rejection tests, and update only corresponding `LOCAL-FILES.json` entries
-  and adaptation notes after semantic review. Existing adaptations or passing
-  tests are not approval. Any new path or behavior outside the approved scope
-  requires fresh owner approval; no blanket refresh or inherited mismatch cleanup.
-  Approved scopes are recorded in `docs/morph1c-local-adaptations.md`.
+- If you are assigned an issue, you may fix bugs in the pinned copy at
+  `crates/ibcmd-edt/vendor/morph1c` within that issue's scope without
+  separate maintainer approval for each file or change. Get explicit
+  maintainer approval **before** updating the upstream dependency or
+  making a major architectural change.
+  Preserve upstream provenance. Add positive and rejection tests and
+  obtain an independent review of the behavior. Update only the affected
+  `LOCAL-FILES.json` entries and document the adaptation in
+  [the adaptation log](docs/morph1c-local-adaptations.md). Do not refresh
+  the entire manifest or clean up unrelated mismatches.
 - Never commit private `.cf`/`.1CD` files, native export trees, raw blobs,
   application XML/BSL, credentials, or reports with application paths.
   Fixtures are clean-room or minimized sanitized fragments. A typical
