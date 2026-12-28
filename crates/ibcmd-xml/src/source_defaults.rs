@@ -436,6 +436,13 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
         Some(services)
     }
 
+    fn follows_table_services(element: &XmlElement) -> bool {
+        matches!(
+            element.name().raw(),
+            "SearchStringAddition" | "ViewStatusAddition" | "SearchControlAddition" | "ChildItems"
+        )
+    }
+
     fn complete_services(
         node: &XmlElement,
         parent: &str,
@@ -450,15 +457,22 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
         ) {
             return Some(node.clone());
         }
-        // Table services are numbered before its own column services, even
-        // though the table's packed column slots precede some service slots.
-        let table_services = implicit_table_services(node, dynamic_lists, next_id)?;
+        // The automatic command bar owns its button tooltips. Native IDs
+        // follow those buttons, then the table services, then the columns.
+        let mut table_services = None;
         let own_name = attr(node, "name");
         let mut children = node
             .children()
             .iter()
             .map(|child| {
                 if let XmlNode::Element(element) = child {
+                    if node.name().raw() == "Table"
+                        && follows_table_services(element)
+                        && table_services.is_none()
+                    {
+                        table_services =
+                            Some(implicit_table_services(node, dynamic_lists, next_id)?);
+                    }
                     complete_services(
                         element,
                         node.name().raw(),
@@ -516,21 +530,28 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
         }
         let service_position = children
             .iter()
-            .position(|child| {
-                matches!(
-                    child,
-                    XmlNode::Element(element)
-                        if matches!(
-                            element.name().raw(),
-                            "SearchStringAddition"
-                                | "ViewStatusAddition"
-                                | "SearchControlAddition"
-                                | "ChildItems"
-                        )
-                )
-            })
+            .position(|child| matches!(child, XmlNode::Element(e) if follows_table_services(e)))
             .unwrap_or(children.len());
+        let table_services = match table_services {
+            Some(services) => services,
+            None => implicit_table_services(node, dynamic_lists, next_id)?,
+        };
         children.splice(service_position..service_position, table_services);
+        if grandparent == "AutoCommandBar"
+            && parent == "ChildItems"
+            && node.name().raw() == "Button"
+            && scalar(node, "Type") == Some("CommandBarButton")
+            && !elements(node).any(|child| child.name().raw() == "ExtendedTooltip")
+        {
+            let name = own_name.filter(|name| !name.is_empty())?;
+            attr(node, "id")?;
+            children.push(service(
+                "ExtendedTooltip",
+                &format!("{name}ExtendedTooltip"),
+                next_id,
+                Vec::new(),
+            )?);
+        }
         if parent == "ChildItems"
             && ibcmd_schema::form_source_defaults::is_implicit_label_column(
                 grandparent,
@@ -896,6 +917,28 @@ mod tests {
                 wrap(one).as_bytes()
             ));
         }
+    }
+
+    #[test]
+    fn command_bar_button_tooltip_precedes_its_table_services() {
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Table name="Rows" id="1"><ContextMenu name="Menu" id="2"/><AutoCommandBar name="Bar" id="3"><ChildItems><Button name="Print" id="4"><Type>CommandBarButton</Type><CommandName>Form.Command.Print</CommandName></Button></ChildItems></AutoCommandBar></Table></ChildItems></Form>"#;
+        let returned = source
+            .replace(
+                "</Button>",
+                r#"<ExtendedTooltip name="PrintExtendedTooltip" id="5"/></Button>"#,
+            )
+            .replace(
+                "</Table>",
+                r#"<ExtendedTooltip name="RowsExtendedTooltip" id="6"/></Table>"#,
+            );
+        assert!(super::implicit_form_control_services_input_equal(
+            source.as_bytes(),
+            returned.as_bytes()
+        ));
+        assert!(!super::implicit_form_control_services_input_equal(
+            source.as_bytes(),
+            returned.replace("PrintExtendedTooltip", "Other").as_bytes()
+        ));
     }
 
     #[test]
