@@ -151,7 +151,7 @@ fn id(e: &Element) -> Result<String> {
     uuid::Uuid::parse_str(s).context("metadata uuid is invalid")?;
     Ok(s.to_ascii_lowercase())
 }
-fn equal(a: &Element, b: &Element) -> bool {
+pub(crate) fn equal(a: &Element, b: &Element) -> bool {
     a.name == b.name
         && a.prefix == b.prefix
         && a.attrs == b.attrs
@@ -1065,6 +1065,49 @@ pub(crate) fn register_schema(
         &RefTables::default(),
         context,
     )
+}
+
+/// The source can supply just Name and Type. The register codec requires
+/// these enums even for a new field. Use XML defaults, not EDT defaults.
+pub(crate) fn resource_defaults(register: &mut Element, resource: &str) -> Result<()> {
+    use ibcmd_format_schema::{
+        basic_db_object::DATA_HISTORY_FIELD,
+        basic_feature::{FULL_TEXT_SEARCH_FIELD, INDEXING_FIELD},
+    };
+    let properties = register
+        .child_mut("ChildObjects")
+        .and_then(|c| {
+            c.children
+                .iter_mut()
+                .find(|r| r.name == "Resource" && r.attr("uuid") == Some(resource))
+        })
+        .filter(|r| r.children.len() == 1 && r.attrs.len() == 1 && r.text.trim().is_empty())
+        .and_then(|r| r.child_mut("Properties"))
+        .filter(|p| p.attrs.is_empty() && p.text.trim().is_empty())
+        .context("new resource missing")?;
+    for field in [INDEXING_FIELD, FULL_TEXT_SEARCH_FIELD, DATA_HISTORY_FIELD] {
+        if properties.child(field.xml.tag).is_none() {
+            properties.children.push(Element {
+                name: field.xml.tag.to_owned(),
+                text: field
+                    .xml
+                    .default_xml
+                    .context("missing register XML default")?
+                    .to_owned(),
+                ..Element::default()
+            });
+        }
+    }
+    // An omitted FillValue would otherwise encode the string sentinel
+    // instead of the undefined value emitted by register XML on replay.
+    if properties.child("FillValue").is_none() {
+        properties.children.push(Element {
+            name: "FillValue".into(),
+            attrs: vec![("nil".into(), "true".into())],
+            ..Element::default()
+        });
+    }
+    Ok(())
 }
 
 /// Return the sole new storage identity. Native export groups resources
