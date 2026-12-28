@@ -153,7 +153,61 @@ fn complete(children: &mut Vec<XmlNode>, actual: Option<&XmlElement>, name: &str
         )),
     );
 }
+// Native 2.20 serializes two sets in lexical order. Preserve each
+// original node (including its attributes), multiplicity and all siblings.
+fn order_set(children: &mut [XmlNode], tag: &str) {
+    let mut entries = Vec::new();
+    for node in children.iter() {
+        match node {
+            XmlNode::Text(t) if t.value().trim().is_empty() => {}
+            XmlNode::Element(field) if field.name().raw() == tag => {
+                let [XmlNode::Text(t)] = field.children() else {
+                    return;
+                };
+                entries.push((t.value().to_owned(), field.clone()));
+            }
+            _ => return,
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (node, (_, field)) in children
+        .iter_mut()
+        .filter(|n| matches!(n, XmlNode::Element(_)))
+        .zip(entries)
+    {
+        *node = XmlNode::Element(field);
+    }
+}
+
+fn command_order(children: &mut [XmlNode]) {
+    let positions: Vec<_> = children
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| match n {
+            XmlNode::Element(e) => Some((i, e.name().raw().to_owned())),
+            _ => None,
+        })
+        .collect();
+    let order = [
+        "ParameterUseMode",
+        "ModifiesData",
+        "Representation",
+        "ToolTip",
+        "Picture",
+        "Shortcut",
+    ];
+    if let Some(group) = positions
+        .windows(order.len())
+        .find(|group| group.iter().map(|(_, name)| name.as_str()).eq(order))
+    {
+        for offset in 0..4 {
+            children.swap(group[offset].0, group[offset + 2].0);
+        }
+    }
+}
+
 fn normalized(
+    root: &XmlElement,
     expected: &XmlElement,
     actual: Option<&XmlElement>,
     edition: &str,
@@ -166,6 +220,7 @@ fn normalized(
         .iter()
         .map(|n| match n {
             XmlNode::Element(e) => XmlNode::Element(normalized(
+                root,
                 e,
                 counterpart(e, actual),
                 edition,
@@ -176,6 +231,50 @@ fn normalized(
             _ => n.clone(),
         })
         .collect::<Vec<_>>();
+    if edition == "2.20" && !adopted_form {
+        match (body, parent, expected.name().raw()) {
+            (true, "Table", "CommandSet") => order_set(&mut children, "ExcludedCommand"),
+            (true, "Attribute", "UseAlways") => order_set(&mut children, "Field"),
+            (false, "Command", "Properties")
+                if depth == 4 && elements(root).any(|n| n.name().raw() == "DataProcessor") =>
+            {
+                command_order(&mut children)
+            }
+            (true, "ChildItems", "Table")
+                if scalar(expected, "DataPath").is_some_and(|path| {
+                    elements(root)
+                        .filter(|n| n.name().raw() == "Attributes")
+                        .flat_map(elements)
+                        .any(|a| {
+                            a.name().raw() == "Attribute"
+                                && attr(a, "name") == Some(path)
+                                && elements(a).any(|ty| {
+                                    ty.name().raw() == "Type"
+                                        && scalar(ty, "v8:Type") == Some("cfg:DynamicList")
+                                })
+                        })
+                }) =>
+            {
+                // Insert backwards so each following property already exists.
+                // Values are the native list bag defaults, never copied from output.
+                for (name, value) in [
+                    ("AllowGettingCurrentRowURL", "true"),
+                    ("UpdateOnDataChange", "Auto"),
+                    ("AllowRootChoice", "false"),
+                    ("ShowRoot", "true"),
+                    ("RestoreCurrentRow", "false"),
+                    ("ChoiceFoldersAndItems", "Items"),
+                    ("AutoRefreshPeriod", "60"),
+                    ("AutoRefresh", "false"),
+                ] {
+                    if actual.and_then(|a| scalar(a, name)).is_some() {
+                        complete(&mut children, actual, name, value);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if body && parent == "ChildItems" && expected.name().raw() == "Button" {
         complete(
             &mut children,
@@ -257,6 +356,7 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
             .is_some_and(|e| e.name().raw() == "Form");
     let completed = normalized(
         root,
+        root,
         Some(actual.root()),
         edition,
         body,
@@ -273,6 +373,53 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
 /// Designer values. Explicit non-defaults and every unknown property remain.
 pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, true)
+}
+
+#[cfg(test)]
+#[test]
+fn measured_list_defaults_and_set_order_retain_all_values() {
+    let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><ChildItems><Table name="Rows" id="1"><DataPath>Rows</DataPath><CommandSet><ExcludedCommand>Create</ExcludedCommand><ExcludedCommand>Copy</ExcludedCommand></CommandSet><ContextMenu name="Menu" id="2"/></Table></ChildItems><Attributes><Attribute name="Rows" id="1"><Type><v8:Type>cfg:DynamicList</v8:Type></Type><UseAlways><Field>Rows.Name</Field><Field>Rows.Code</Field></UseAlways></Attribute></Attributes></Form>"#;
+    let returned = source
+        .replace(
+            "Create</ExcludedCommand><ExcludedCommand>Copy",
+            "Copy</ExcludedCommand><ExcludedCommand>Create",
+        )
+        .replace(
+            "Rows.Name</Field><Field>Rows.Code",
+            "Rows.Code</Field><Field>Rows.Name",
+        )
+        .replace(
+            "<ContextMenu",
+            "<AutoRefresh>false</AutoRefresh><AutoRefreshPeriod>60</AutoRefreshPeriod><ContextMenu",
+        );
+    let equal = |out: &str| form_source_input_equal(source.as_bytes(), out.as_bytes());
+    assert!(equal(&returned));
+    assert!(!equal(&returned.replace("60", "61")));
+    assert!(!equal(&returned.replace("Rows.Code", "Rows.Name")));
+    assert!(!equal(&returned.replace("Copy", "Delete")));
+    assert!(!form_source_input_equal(
+        source.replace("DynamicList", "ValueTable").as_bytes(),
+        returned.replace("DynamicList", "ValueTable").as_bytes()
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn measured_processor_command_order_keeps_parameters() {
+    let xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><DataProcessor><ChildObjects><Command><Properties><Name>Run</Name><ParameterUseMode>Single</ParameterUseMode><ModifiesData>false</ModifiesData><Representation>Auto</Representation><ToolTip/><Picture/><Shortcut/></Properties></Command></ChildObjects></DataProcessor></MetaDataObject>"#;
+    let parameters =
+        "<ParameterUseMode>Single</ParameterUseMode><ModifiesData>false</ModifiesData>";
+    let native = xml
+        .replace(parameters, "")
+        .replace("<Shortcut/>", &format!("<Shortcut/>{parameters}"));
+    assert!(metadata_source_input_equal(
+        xml.as_bytes(),
+        native.as_bytes()
+    ));
+    assert!(!metadata_source_input_equal(
+        xml.as_bytes(),
+        native.replace("false", "true").as_bytes()
+    ));
 }
 
 #[cfg(test)]
@@ -525,6 +672,7 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
                             "SearchStringAddition"
                                 | "ViewStatusAddition"
                                 | "SearchControlAddition"
+                                | "Events"
                                 | "ChildItems"
                         )
                 )

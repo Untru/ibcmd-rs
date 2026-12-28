@@ -374,7 +374,7 @@ fn compare_form(a: &[u8], b: &[u8], doc: bool, active: Option<&[u8]>) -> Option<
             && local_core
             && bound_uses,
     };
-    let completed = normalized(x, Some(y), edition, true, false, ("", 0, adopted));
+    let completed = normalized(x, x, Some(y), edition, true, false, ("", 0, adopted));
     let projected = rule.project(&completed, Some(y), None, true, 0)?;
     let actual = rule.project(y, Some(&completed), None, false, 0)?;
     // The form writer fills the table services first. Extension export

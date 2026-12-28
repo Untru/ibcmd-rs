@@ -215,7 +215,14 @@ fn default_table_refresh_period(
     scope: &[&XmlElement],
     element: &XmlElement,
 ) -> Result<Option<XmlElement>, EdtError> {
-    if scope.len() != 2
+    let supported_parent = match scope {
+        [_, _] => true,
+        [_, group, _] => {
+            group.name().raw() == "items" && has_edt_form_type(&scope[..2], group, "FormGroup")
+        }
+        _ => false,
+    };
+    if !supported_parent
         || element.name().raw() != "items"
         || !has_edt_form_type(scope, element, "Table")
     {
@@ -224,7 +231,8 @@ fn default_table_refresh_period(
     let Some(info) = child(element, "extInfo")? else {
         return Ok(None);
     };
-    let ext_scope = [scope[0], element, info];
+    let mut ext_scope = scope.to_vec();
+    ext_scope.push(info);
     if info.attributes().len() != 1
         || !has_edt_form_type(&ext_scope, info, "DynamicListTableExtInfo")
         || !info
@@ -513,6 +521,24 @@ fn legacy_calls(current_root: &XmlElement, base_root: &XmlElement) -> Result<Xml
 #[cfg(test)]
 mod normalization_tests {
     use super::*;
+
+    #[test]
+    fn nested_dynamic_table_distinguishes_empty_and_missing_extensions() {
+        let xml = format!(
+            r#"<form:Form xmlns:form="{EDT_FORM}" xmlns:xsi="{XSI}"><items xsi:type="form:FormGroup">
+            <items xsi:type="form:Table"><name>A</name><id>2</id><extInfo xsi:type="form:DynamicListTableExtInfo"/></items>
+            <items xsi:type="form:Table"><name>B</name><id>3</id></items>
+        </items></form:Form>"#
+        );
+        let output = normalize_edt_form(xml.as_bytes()).unwrap().unwrap();
+        assert_eq!(
+            String::from_utf8(output)
+                .unwrap()
+                .matches("<autoRefreshPeriod>0</autoRefreshPeriod>")
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn an_empty_dynamic_table_extension_stores_a_zero_refresh_period() {
