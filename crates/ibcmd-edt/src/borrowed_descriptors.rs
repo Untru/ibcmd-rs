@@ -1112,9 +1112,17 @@ impl Descriptor {
         if Some(own) == base {
             return Err(EdtError::new("self-referential adopted descriptor UUID"));
         }
-        let controls = controls
-            .ok_or_else(|| EdtError::new("adopted descriptor is missing extension controls"))?;
-        let states = Self::validate_controls(shape, root, controls, base.is_some())?;
+        let states = match controls {
+            Some(controls) => Self::validate_controls(shape, root, controls, base.is_some())?,
+            // EDT can borrow the base picture by UUID alone. The sidecar
+            // check below still rejects an image without a Picture state.
+            None if shape.kind == "CommonPicture" && base.is_some() => Controls::default(),
+            None => {
+                return Err(EdtError::new(
+                    "adopted descriptor is missing extension controls",
+                ));
+            }
+        };
         let extended_content = states.extended_content;
         let extended_synonym = states.extended_synonym;
         let extended_default_form = states.extended_default_form;
@@ -1133,6 +1141,7 @@ impl Descriptor {
             ));
         }
         let checked_type = if has_type_extension(shape.kind) {
+            let controls = controls.ok_or_else(|| EdtError::new("missing type controls"))?;
             let extension = child(controls, "typeExtension")?
                 .ok_or_else(|| EdtError::new("adopted descriptor lacks typeExtension"))?;
             Some(borrowed_type::checked_type(root, controls, extension)?)
