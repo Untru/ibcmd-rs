@@ -246,6 +246,20 @@ fn normalized(
     }
     if edition == "2.20" && !adopted_form {
         match (body, parent, expected.name().raw()) {
+            // 2.20 omits visibility only for this disabled, empty form bar.
+            (true, "Form", "AutoCommandBar")
+                if depth == 1
+                    && attr(expected, "id") == Some("-1")
+                    && elements(expected)
+                        .map(|e| e.name().raw())
+                        .eq(["Visible", "Autofill"])
+                    && scalar(expected, "Visible") == Some("false")
+                    && scalar(expected, "Autofill") == Some("false")
+                    && actual
+                        .is_some_and(|a| elements(a).map(|e| e.name().raw()).eq(["Autofill"])) =>
+            {
+                children.retain(|n| !matches!(n, XmlNode::Element(e) if e.name().raw()=="Visible"));
+            }
             (true, "Table", "CommandSet") => order_set(&mut children, "ExcludedCommand"),
             (true, "Attribute", "UseAlways") => order_set(&mut children, "Field"),
             (false, "Command", "Properties")
@@ -413,6 +427,29 @@ fn form_command_representation_auto_is_omitted_only_at_the_measured_path() {
         ),
     ] {
         assert!(!form_source_input_equal(left.as_bytes(), right.as_bytes()));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_empty_form_command_bar_is_read_back_without_visibility() {
+    let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"><Visible>false</Visible><Autofill>false</Autofill></AutoCommandBar></Form>"#;
+    let exported = form.replace("<Visible>false</Visible>", "");
+    assert!(form_source_input_equal(
+        form.as_bytes(),
+        exported.as_bytes()
+    ));
+    for source in [
+        form.replace("Visible>false", "Visible>true"),
+        form.replace("Autofill>false", "Autofill>true"),
+        form.replace("<Visible>", "<Visible>false</Visible><Visible>"),
+        form.replace("</Autofill>", "</Autofill><ChildItems/>"),
+        form.replace("-1", "8"),
+    ] {
+        let out = source
+            .replace("<Visible>false</Visible>", "")
+            .replace("<Visible>true</Visible>", "");
+        assert!(!form_source_input_equal(source.as_bytes(), out.as_bytes()));
     }
 }
 
