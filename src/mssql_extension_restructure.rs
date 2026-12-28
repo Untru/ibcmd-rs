@@ -45,6 +45,7 @@ use crate::sql::SqlExec;
 
 mod adopted_fields;
 mod adopted_register;
+pub(crate) mod first;
 mod owned_types;
 
 const DATA: &[&str] = &[
@@ -1430,10 +1431,7 @@ fn state(
         .client()
         .context("extension restructuring requires the built-in SQL client")?;
     let db = quote_ident(database)?;
-    let mut params = Vec::new();
-    client.read_rows(&format!("USE {db}; SELECT FileName,DataSize,PartNo,BinaryData FROM dbo.Params WHERE FileName LIKE N'DBNames%' OR FileName=N'a07b62f0-1f01-484a-93d9-d42764cedac0.si' ORDER BY FileName,PartNo"),&[],&mut|mut r|{params.push(Param{name:r.take_text(0)?,size:r.i64(1)?,part:r.i64(2)?.try_into()?,data:r.take_binary(3)?});Ok(())})?;
-    let mut schemas = Vec::new();
-    client.read_rows(&format!("USE {db}; SELECT SchemaID,Status,CurrentSchema,NewGenCreated,NewGenDropped FROM dbo.SchemaStorage ORDER BY SchemaID"),&[],&mut|mut r|{schemas.push(Schema{id:r.i64(0)?,status:r.i64(1)?,current:r.take_binary(2)?,created:r.take_binary(3)?,dropped:r.take_binary(4)?});Ok(())})?;
+    let (params, schemas) = names_and_schemas(client, &db)?;
     let scope = ServiceScope::from_schemas(&schemas, extension_id)?;
     let mut registry_count = 0;
     client.read_rows(
@@ -1452,7 +1450,7 @@ fn state(
     }
     let mut services = Vec::new();
     client.read_rows(&format!("USE {db}; SELECT _ExtDataID,_RestructData,_RestructDataInt,_RestructDataType FROM dbo._ExtensionsRestruct r WHERE {} ORDER BY _ExtDataID",scope.predicate("r")),&[],&mut|mut r|{services.push((r.take_binary(0)?,r.take_binary(1)?,r.i64(2)?,r.i64(3)?));Ok(())})?;
-    if params.len() > 4096 || schemas.len() > 16 || services.len() > 4096 {
+    if services.len() > 4096 {
         bail!("extension schema state exceeds bounded row counts");
     }
     Ok(ExtensionRestructureState {
@@ -1460,6 +1458,20 @@ fn state(
         schemas,
         services,
     })
+}
+
+fn names_and_schemas(
+    client: &dyn crate::sql::SqlClient,
+    db: &str,
+) -> Result<(Vec<Param>, Vec<Schema>)> {
+    let mut params = Vec::new();
+    client.read_rows(&format!("USE {db}; SELECT FileName,DataSize,PartNo,BinaryData FROM dbo.Params WHERE FileName LIKE N'DBNames%' OR FileName=N'a07b62f0-1f01-484a-93d9-d42764cedac0.si' ORDER BY FileName,PartNo"),&[],&mut|mut r|{params.push(Param{name:r.take_text(0)?,size:r.i64(1)?,part:r.i64(2)?.try_into()?,data:r.take_binary(3)?});Ok(())})?;
+    let mut schemas = Vec::new();
+    client.read_rows(&format!("USE {db}; SELECT SchemaID,Status,CurrentSchema,NewGenCreated,NewGenDropped FROM dbo.SchemaStorage ORDER BY SchemaID"),&[],&mut|mut r|{schemas.push(Schema{id:r.i64(0)?,status:r.i64(1)?,current:r.take_binary(2)?,created:r.take_binary(3)?,dropped:r.take_binary(4)?});Ok(())})?;
+    if params.len() > 4096 || schemas.len() > 16 {
+        bail!("extension schema state exceeds bounded row counts");
+    }
+    Ok((params, schemas))
 }
 
 struct MainTypeContext {

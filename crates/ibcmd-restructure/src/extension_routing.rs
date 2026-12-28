@@ -179,6 +179,24 @@ impl IdentityMap {
         Ok(())
     }
 
+    /// Canonicalize each direction independently for reproducible first installs.
+    /// Owning reference tables also expands the pre-existing base type sets.
+    pub fn initialize_type_sets(&mut self, types: BTreeSet<Uuid>) -> Result<()> {
+        if self.adopted_to_base.is_empty()
+            || !self.expanded_types.is_empty()
+            || !self.retained_metadata.is_empty()
+        {
+            bail!("expected an initial extension identity map");
+        }
+        for id in &types {
+            checked_id(*id)?;
+        }
+        self.adopted_to_base.sort_unstable();
+        self.base_to_adopted.sort_unstable();
+        self.expanded_types.extend(types);
+        Ok(())
+    }
+
     pub fn add_expansion(&mut self, adopted: Uuid, base: Uuid, generated_type: Uuid) -> Result<()> {
         checked_id(generated_type)?;
         if self.expanded_types.contains(&generated_type) {
