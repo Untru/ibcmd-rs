@@ -1109,7 +1109,15 @@ impl Descriptor {
             Some(controls) => Self::validate_controls(shape, root, controls, base.is_some())?,
             // EDT can borrow the base picture by UUID alone. The sidecar
             // check below still rejects an image without a Picture state.
-            None if shape.kind == "CommonPicture" && base.is_some() => Controls::default(),
+            None if shape.kind == "CommonPicture"
+                && base.is_some()
+                && !root.children().iter().any(|node| {
+                    matches!(node, XmlNode::Element(prop)
+                    if !matches!(prop.name().raw(), "name" | "objectBelonging"))
+                }) =>
+            {
+                Controls::default()
+            }
             None => {
                 return Err(EdtError::new(
                     "adopted descriptor is missing extension controls",
