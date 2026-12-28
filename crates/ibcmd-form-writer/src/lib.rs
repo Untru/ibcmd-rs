@@ -1359,6 +1359,9 @@ pub const NATIVE_EMPTY_SETTINGS: &str = "{#base64:77u/PD94bWwgdmVyc2lvbj0iMS4wIi
 /// The `{22,…}` kind uuid a child of this tag is filed under.
 fn native_child_kind_uuid(tag: &str) -> Option<&'static str> {
     use ibcmd_form_native::child_kind_uuid;
+    if ibcmd_form_schema::FormNestedAutoCommandBarSchema::is_item_tag(tag) {
+        return child_kind_uuid(22);
+    }
     Some(match tag {
         "UsualGroup" | "Pages" | "Page" | "ButtonGroup" | "CommandBar" | "ContextMenu"
         | "Popup" | "ColumnGroup" => child_kind_uuid(22)?,

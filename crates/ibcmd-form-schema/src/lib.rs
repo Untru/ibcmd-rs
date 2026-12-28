@@ -818,7 +818,9 @@ impl FormNestedAutoCommandBarSchema {
         let marker = parse_nested_auto_command_bar_marker(fields.get(Self::MARKER_SLOT)?)?;
         let enabled = (fields.get(10).map(|value| value.trim()) == Some("0")).then_some(false);
         let group_vertical_align = fields
-            .get(27)
+            .len()
+            .checked_sub(2)
+            .and_then(|slot| fields.get(slot))
             .and_then(|value| form_group_vertical_align_xml(value));
         let empty_shape = fields.len() == Self::MIN_FIELD_COUNT
             && marker.horizontal_align == FormAutoCommandBarHorizontalAlign::Default
@@ -1058,8 +1060,8 @@ mod nested_auto_command_bar_tests {
         if field_count > 10 {
             fields[10] = "1";
         }
-        if field_count > 27 {
-            fields[27] = "3";
+        if field_count >= 2 {
+            fields[field_count - 2] = "3";
         }
         fields[FormNestedAutoCommandBarSchema::MARKER_SLOT] = marker;
         fields
@@ -1089,6 +1091,12 @@ mod nested_auto_command_bar_tests {
         assert_eq!(configured.horizontal_align(), Some("Right"));
         assert!(!configured.autofill());
         assert!(!configured.is_empty_shape());
+        assert_eq!(configured.group_vertical_align(), None);
+
+        let mut with_child_align = fixture("{0,0,1}", 31);
+        with_child_align[29] = "1";
+        let aligned = parse(&with_child_align, Some("9")).unwrap();
+        assert_eq!(aligned.group_vertical_align(), Some("Center"));
     }
 
     #[test]
@@ -4391,9 +4399,16 @@ impl FormGeographicalSchemaFieldSchema {
         tag == Self::XML_TAG
     }
 
-    /// Revision-2 geographical schema option bag has 13 members.
+    /// Revision-2 geographical schema option bag has 13 members with valid numeric geometry.
     pub fn options_are_known(options: &[&str]) -> bool {
-        options.len() == 13 && options.first().map(|s| s.trim()) == Some("2")
+        options.len() == 13
+            && options.first().map(|s| s.trim()) == Some("2")
+            && [1usize, 2, 9, 12]
+                .iter()
+                .all(|slot| options[*slot].trim().parse::<u32>().is_ok())
+            && [3usize, 4, 8, 11]
+                .iter()
+                .all(|slot| matches!(options[*slot].trim(), "0" | "1"))
     }
 }
 
@@ -4618,7 +4633,8 @@ impl FormPeriodFieldSchema {
             && compact(options[Self::FONT]).starts_with('{')
             && compact(options[Self::BORDER_COLOR]).starts_with('{')
             && compact(options[Self::EVENTS]) == "{0,1,0}"
-            && compact(options[Self::BORDER]).starts_with('{')
+            && (compact(options[Self::BORDER]).starts_with("{3,0,")
+                || compact(options[Self::BORDER]).starts_with("{4,0,"))
             && options[11] == "0"
     }
 }

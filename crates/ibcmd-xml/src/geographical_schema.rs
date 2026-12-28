@@ -576,8 +576,8 @@ fn parse_localized_items(
         let mut content = String::new();
         for field in child_elements(item) {
             match field.name().local() {
-                "lang" => lang = Some(element_text(field)),
-                "content" => content = element_text(field),
+                "lang" => lang = Some(element_text(field, "lang")?),
+                "content" => content = element_text(field, "content")?,
                 other => {
                     return Err(GeographicalSchemaCodecError::new(format!(
                         "unsupported child `<{other}>` inside `<txt>/<item>`"
@@ -593,31 +593,36 @@ fn parse_localized_items(
     Ok(items)
 }
 
-fn element_text(element: &XmlElement) -> String {
+fn element_text(element: &XmlElement, label: &str) -> Result<String, GeographicalSchemaCodecError> {
     let mut out = String::new();
     for node in element.children() {
         match node {
             XmlNode::Text(t) => out.push_str(t.value()),
             XmlNode::CData(c) => out.push_str(c.value()),
+            XmlNode::Element(child) => {
+                return Err(GeographicalSchemaCodecError::new(format!(
+                    "unsupported nested element `<{}>` inside `<{label}>`",
+                    child.name().local()
+                )));
+            }
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 fn strip_redundant_default_lang(items: Vec<(String, String)>) -> Vec<(String, String)> {
-    let has_specific = items.iter().any(|(lang, _)| lang != "#");
-    if !has_specific {
+    let Some(first_specific_content) = items
+        .iter()
+        .find(|(lang, _)| lang != "#")
+        .map(|(_, content)| content.clone())
+    else {
         return items;
-    }
+    };
     items
         .into_iter()
-        .filter(|(lang, content)| !(lang == "#" && items_contains_content_hint(lang, content)))
+        .filter(|(lang, content)| !(lang == "#" && content == &first_specific_content))
         .collect()
-}
-
-fn items_contains_content_hint(lang: &str, _content: &str) -> bool {
-    lang == "#"
 }
 
 fn with_default_lang_fallback(items: &[(String, String)]) -> Vec<(String, String)> {
