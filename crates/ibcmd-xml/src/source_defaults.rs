@@ -432,6 +432,18 @@ fn measured_list_defaults_and_set_order_retain_all_values() {
     let equal = |out: &str| form_source_input_equal(source.as_bytes(), out.as_bytes());
     assert!(equal(&returned));
     assert!(!equal(&returned.replace("60", "61")));
+    let explicit = source.replace(
+        "<ContextMenu",
+        "<AutoRefreshPeriod>30</AutoRefreshPeriod><ContextMenu",
+    );
+    assert!(form_source_input_equal(
+        explicit.as_bytes(),
+        returned.replace("60", "30").as_bytes(),
+    ));
+    assert!(!form_source_input_equal(
+        explicit.as_bytes(),
+        returned.as_bytes()
+    ));
     assert!(!equal(&returned.replace("Rows.Code", "Rows.Name")));
     assert!(!equal(&returned.replace("Copy", "Delete")));
     assert!(!form_source_input_equal(
@@ -878,7 +890,7 @@ mod tests {
     fn omitted_table_services_require_the_whole_empty_quartet_and_exact_source() {
         let wrap = |services: &str, field_services: &str| {
             format!(
-                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'><ChildItems><Table name='Rows' id='1'><DataPath>Rows</DataPath><ContextMenu name='RowsMenu' id='2'/><AutoCommandBar name='RowsBar' id='3'/>{services}<ChildItems><LabelField name='Probe' id='4'>{field_services}</LabelField></ChildItems></Table></ChildItems><Attributes><Attribute name='Rows' id='1'><Type><v8:Type>cfg:DynamicList</v8:Type></Type></Attribute></Attributes></Form>"
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'><ChildItems><Table name='Rows' id='1'><DataPath>Rows</DataPath><ContextMenu name='RowsMenu' id='2'/><AutoCommandBar name='RowsBar' id='3'/>{services}<Events><Event name='Selection'>RowsSelection</Event></Events><ChildItems><LabelField name='Probe' id='4'>{field_services}</LabelField></ChildItems></Table></ChildItems><Attributes><Attribute name='Rows' id='1'><Type><v8:Type>cfg:DynamicList</v8:Type></Type></Attribute></Attributes></Form>"
             )
         };
         let tooltip = "<ExtendedTooltip name='RowsExtendedTooltip' id='5'/>";
@@ -899,6 +911,7 @@ mod tests {
             wrap(tooltip, field_services).as_bytes()
         ));
         for changed in [
+            actual.replace("RowsSelection", "OtherHandler"),
             actual.replace("<Item>Rows</Item>", "<Item>OtherRows</Item>"),
             actual.replace(
                 "<Type>ViewStatusRepresentation</Type>",
