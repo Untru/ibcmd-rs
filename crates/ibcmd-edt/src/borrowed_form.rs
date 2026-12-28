@@ -22,13 +22,15 @@ const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 pub(crate) fn normalize_edt_form(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtError> {
     let contains = |token: &[u8]| bytes.windows(token.len()).any(|word| word == token);
     let explicit_visibility = contains(b"userVisible") && contains(b">false<");
-    let catalog_handler = contains(b"CatalogFormExtInfo") && contains(b"OnCreateAtServer");
+    let catalog_handler = contains(b"CatalogFormExtInfo");
+    let start_choice = contains(b"StartChoice") && contains(b"InputFieldExtInfo");
     let auto_fill = contains(b"autoCommandBar") && contains(b"<autoFill>false</autoFill>");
     let comments = contains(b"<!--");
     let columns = contains(b"<columns>");
     let dynamic_table = contains(b"DynamicListTableExtInfo");
     if !explicit_visibility
         && !catalog_handler
+        && !start_choice
         && !auto_fill
         && !comments
         && !columns
@@ -42,13 +44,24 @@ pub(crate) fn normalize_edt_form(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtErr
         return Ok(None);
     }
     let mut changed = false;
-    let root = if explicit_visibility || columns || dynamic_table {
+    let root = if explicit_visibility || columns || dynamic_table || start_choice {
         normalize_form_item(root, &mut Vec::new(), &mut changed)?
     } else {
         root.clone()
     };
     let root = if catalog_handler {
-        move_create_handler(&root, &mut changed)?
+        let form = move_create_handler(&root, &mut changed)?;
+        move_extension_handlers(
+            &form,
+            &[&form],
+            "CatalogFormExtInfo",
+            &[
+                "BeforeWriteAtServer",
+                "AfterWriteAtServer",
+                "OnReadAtServer",
+            ],
+            &mut changed,
+        )?
     } else {
         root
     };
@@ -162,6 +175,61 @@ fn move_create_handler(form: &XmlElement, changed: &mut bool) -> Result<XmlEleme
     Ok(form.with_children(nodes))
 }
 
+// Designer has one event list. Normalize the alternate EDT placement
+// only for handlers whose extension owner is known from the SDK.
+fn move_extension_handlers(
+    owner: &XmlElement,
+    scope: &[&XmlElement],
+    kind: &str,
+    names: &[&str],
+    changed: &mut bool,
+) -> Result<XmlElement, EdtError> {
+    let Some(info) = child(owner, "extInfo")? else {
+        return Ok(owner.clone());
+    };
+    let mut frames = scope.to_vec();
+    frames.push(info);
+    if !has_edt_form_type(&frames, info, kind) {
+        return Ok(owner.clone());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut moved = Vec::new();
+    let mut retained = Vec::new();
+    for (container, local) in [(info, false), (owner, true)] {
+        for node in container.children() {
+            if let XmlNode::Element(handler) = node
+                && handler.name().raw() == "handlers"
+                && handler.attributes().is_empty()
+                && let Some(name) = child(handler, "event")?.map(leaf_text).transpose()?
+                && names.contains(&name.as_str())
+            {
+                if !seen.insert(name.clone()) {
+                    return Err(EdtError::new(format!(
+                        "duplicate {name} in {kind}/handlers"
+                    )));
+                }
+                if local {
+                    moved.push(node.clone());
+                    continue;
+                }
+            }
+            if local {
+                retained.push(node.clone());
+            }
+        }
+    }
+    if moved.is_empty() {
+        return Ok(owner.clone());
+    }
+    let mut nodes = info.children().to_vec();
+    nodes.extend(moved);
+    *changed = true;
+    Ok(replace_child(
+        &owner.with_children(retained),
+        info.with_children(nodes),
+    ))
+}
+
 /// Some EDT versions explicitly write false in the same roleless FormField
 /// visibility that the ordinary codec represents as an empty collection.
 fn normalize_form_item<'a>(
@@ -198,8 +266,17 @@ fn normalize_form_item<'a>(
         }
         *changed = true;
     }
-    scope.pop();
     let mut result = element.with_children(nodes);
+    if is_field {
+        result = move_extension_handlers(
+            &result,
+            scope,
+            "InputFieldExtInfo",
+            &["StartChoice"],
+            changed,
+        )?;
+    }
+    scope.pop();
     if let Some(ext_info) = refresh_period {
         *changed = true;
         result = replace_child(&result, ext_info);
@@ -562,6 +639,65 @@ mod normalization_tests {
         assert_eq!(output.matches("<common>false</common>").count(), 1);
         assert!(output.contains("<role>Role.ProbeRole</role>"));
         assert!(normalize_edt_form(output.as_bytes()).unwrap().is_none());
+    }
+
+    #[test]
+    fn catalog_and_input_handlers_keep_one_owner() {
+        let source = r#"<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <items xsi:type="form:FormField">
+    <name>Product</name><id>1</id><userVisible><common>true</common></userVisible>
+    <handlers><event>OnChange</event><name>Changed</name></handlers>
+    <handlers><event>StartChoice</event><name>Choose</name></handlers>
+    <type>InputField</type><extInfo xsi:type="form:InputFieldExtInfo"/>
+  </items>
+  <handlers><event>OnOpen</event><name>Opened</name></handlers>
+  <handlers><event>BeforeWriteAtServer</event><name>Validate</name></handlers>
+  <handlers><event>AfterWriteAtServer</event><name>Refresh</name></handlers>
+  <handlers><event>OnReadAtServer</event><name>Read</name></handlers>
+  <extInfo xsi:type="form:CatalogFormExtInfo"/>
+</form:Form>"#.replace('\n',"\r\n");
+        let output = normalize_edt_form(source.as_bytes()).unwrap().unwrap();
+        let doc = XmlReader::from_slice(&output).unwrap();
+        let root = doc.root();
+        let item = child(root, "items").unwrap().unwrap();
+        let events = |node: &XmlElement| {
+            node.children()
+                .iter()
+                .filter_map(|n| match n {
+                    XmlNode::Element(e) if e.name().raw() == "handlers" => Some((
+                        leaf_text(child(e, "event").unwrap().unwrap()).unwrap(),
+                        leaf_text(child(e, "name").unwrap().unwrap()).unwrap(),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(events(root), [("OnOpen".into(), "Opened".into())]);
+        assert_eq!(events(item), [("OnChange".into(), "Changed".into())]);
+        assert_eq!(
+            events(child(item, "extInfo").unwrap().unwrap()),
+            [("StartChoice".into(), "Choose".into())]
+        );
+        assert_eq!(
+            events(child(root, "extInfo").unwrap().unwrap()),
+            [
+                ("BeforeWriteAtServer".into(), "Validate".into()),
+                ("AfterWriteAtServer".into(), "Refresh".into()),
+                ("OnReadAtServer".into(), "Read".into())
+            ]
+        );
+        read_form(FormDialect::Edt, &output).unwrap();
+        assert!(normalize_edt_form(&output).unwrap().is_none());
+        for (owner, event) in [
+            ("CatalogFormExtInfo", "AfterWriteAtServer"),
+            ("InputFieldExtInfo", "StartChoice"),
+        ] {
+            let token = format!(r#"{owner}"/>"#);
+            let bad=source.replace(&token,&format!(r#"{owner}"><handlers><event>{event}</event><name>Other</name></handlers></extInfo>"#));
+            let error = normalize_edt_form(bad.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains(event) && error.contains(owner), "{error}");
+        }
     }
 
     #[test]
