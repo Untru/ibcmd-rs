@@ -2390,7 +2390,7 @@ fn allocation_steps(
     for o in created.iter().filter(|o| o.kind == "Enum") {
         steps.push(alloc(o, "Enum"));
     }
-    for kind in ["Catalog", "ScheduledJob", "Document"] {
+    for kind in ["Catalog", "ScheduledJob", "Document", "InformationRegister"] {
         for o in new
             .iter()
             .filter(|o| o.kind == kind && changed.contains(&o.uuid))
@@ -2399,6 +2399,7 @@ fn allocation_steps(
                 match kind {
                     "Catalog" => steps.push(NameStep::ReserveCatalog),
                     "ScheduledJob" => steps.push(alloc(o, JobsLayout::TABLE_KIND)),
+                    "InformationRegister" => {} // Allocated with its dimensions above.
                     _ => bail!("new documents are not a measured extension transition"),
                 }
                 continue;
@@ -2904,6 +2905,7 @@ fn plan_with_main_context(
     let mut job_changes = Vec::new();
     let mut enums = Vec::new();
     let mut new_constants = BTreeSet::new();
+    let mut updates_register = false;
     let mut labels = Vec::new();
     for n in new.iter().filter(|n| changed.contains(&n.uuid)) {
         labels.push(n.label());
@@ -2947,6 +2949,13 @@ fn plan_with_main_context(
         if let Some(o) = o {
             if o.field_ids()? == n.field_ids()? {
                 continue;
+            }
+            if n.kind == "InformationRegister" {
+                anyhow::ensure!(
+                    context.measured_8_3_27_storage,
+                    "register resource updates are measured only on platform 8.3.27.2214"
+                );
+                updates_register = true;
             }
             let before = table_entry(o, &names, &refs, &old_context, &common)?;
             let name = TableView::new(&before)?.name().to_owned();
@@ -3013,6 +3022,10 @@ fn plan_with_main_context(
     anyhow::ensure!(
         new_constants.is_empty() || scope.use_columns.is_empty(),
         "new constant storage with data separation is not measured"
+    );
+    anyhow::ensure!(
+        !updates_register || scope.use_columns.is_empty(),
+        "register resource updates with data separation are not measured"
     );
     let mut phase = guard_state(&s, &scope);
     if let Some(publication) = &adoptions {
@@ -3367,6 +3380,7 @@ fn plan_with_main_context(
     Ok(Some(ExtensionRestructurePlan {
         sql: phase,
         admission_sql: (target.is_none()
+            || updates_register
             || adoptions.is_some()
             || owned_preflight.is_some()
             || !tables_to_relocate.is_empty()
@@ -4777,6 +4791,83 @@ for path, content in trials.register_base().items():
         validate_object_update(&old, &old)?;
         validate_object_update(&old, &new)?;
         assert!(validate_object_update(&new, &old).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn retained_register_refuses_unmeasured_field_changes() -> Result<()> {
+        let old = scores_register("")?;
+        for bonus in [
+            BONUS.replace("xs:boolean", "xs:string"),
+            BONUS.replace("xs:boolean", "xs:boolean</v8:Type><v8:Type>xs:string"),
+            BONUS.replace("Bonus", "sCoRe"),
+            BONUS.replace("000000000004", "000000000003"),
+            BONUS.replace("Resource", "Dimension"),
+            BONUS.replace("Resource", "Attribute"),
+            format!(
+                "{BONUS}{}",
+                BONUS
+                    .replace("Bonus", "Extra")
+                    .replace("000000000004", "000000000005")
+            ),
+        ] {
+            assert!(
+                validate_object_update(&old, &scores_register(&bonus)?).is_err(),
+                "{bonus}"
+            );
+        }
+        let mut new = scores_register(BONUS)?;
+        new.element
+            .child_mut("ChildObjects")
+            .unwrap()
+            .children
+            .swap(1, 2);
+        assert!(validate_object_update(&old, &new).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn retained_register_reserves_one_field_and_copies_existing_values() -> Result<()> {
+        let old = scores_register("")?;
+        let new = scores_register(BONUS)?;
+        let changed = BTreeSet::from([old.uuid.clone()]);
+        let steps = allocation_steps(
+            std::slice::from_ref(&old),
+            std::slice::from_ref(&new),
+            &changed,
+        )?;
+        let fields = old.field_ids()?;
+        let mut names = DbNames {
+            max: 0,
+            entries: vec![],
+        };
+        names.append(&old.uuid, "InfoRg", 10)?;
+        names.append(&fields[0], "Fld", 11)?;
+        names.append(&fields[1], "Fld", 12)?;
+        let (after, _) = allocate_extension_names(&names, &names, &[30], &steps)?;
+        assert_eq!(after.entries.len(), names.entries.len() + 1);
+        let bonus = boolean_register_update(&old.element, &new.element)?;
+        assert_eq!(after.number_of(&bonus, "Fld"), Some(31));
+        let context = DescriptorContext::standalone("2.20");
+        let before = register_schema(&old.element, &names, &context)?;
+        let next = register_schema(&new.element, &after, &context)?;
+        let schema = DbSchema::from_tables(vec![before.clone()]).to_text();
+        let plan = SchemaPlan::build(
+            &schema,
+            &[TableChange {
+                before: Some(before),
+                after: next,
+            }],
+        )?;
+        let sql = plan.ddl()?;
+        assert!(sql.contains("INSERT dbo._InfoRg10X1NG ([_Fld11],[_Fld12],[_Fld31]) SELECT [_Fld11],[_Fld12],CONVERT(binary(1),0x) FROM dbo._InfoRg10X1 WITH(TABLOCKX,HOLDLOCK)"));
+        assert!(sql.contains(
+            "FROM dbo._InfoRg10X1NG EXCEPT SELECT [_Fld11],[_Fld12] FROM dbo._InfoRg10X1"
+        ));
+        let after = DbSchema::parse(&plan.after)?;
+        let table = after.named("InfoRg10")?;
+        assert_eq!(table.indexes()?[0].fields, ["Fld11"]);
+        assert_eq!(table.fields()?[2].types[0].tag, "L");
         Ok(())
     }
 
