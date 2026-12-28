@@ -1021,6 +1021,98 @@ fn validate_new_enumeration(object: &Object) -> Result<()> {
     Ok(())
 }
 
+// Information registers use XML for all their fields, unlike the catalog
+// and document adapters which also read a native descriptor row.
+fn owned_register(element: &Element) -> Result<Object> {
+    anyhow::ensure!(
+        element.name == "InformationRegister",
+        "expected an information register"
+    );
+    let register = Object {
+        family: "InformationRegisters".into(),
+        kind: element.name.clone(),
+        uuid: id(element)?,
+        name: element
+            .path(&["Properties", "Name"])
+            .context("missing register name")?
+            .text
+            .clone(),
+        element: element.clone(),
+        row: Brace::List(Vec::new()),
+    };
+    anyhow::ensure!(
+        !register.adopted()?,
+        "expected an owned information register"
+    );
+    validate_new(&register)?;
+    anyhow::ensure!(
+        indexed_dimension(&register)?.is_none(),
+        "indexed register updates are not measured"
+    );
+    Ok(register)
+}
+
+/// File and SQL use the same typed register model. Without base references,
+/// fail closed on unsupported field types rather than guessing table numbers.
+pub(crate) fn register_schema(
+    element: &Element,
+    names: &DbNames,
+    context: &DescriptorContext,
+) -> Result<Brace> {
+    information_register_entry(
+        &owned_register(element)?,
+        names,
+        &RefTables::default(),
+        context,
+    )
+}
+
+/// Return the sole new storage identity. Native export groups resources
+/// before dimensions even when the input appends a resource at the end.
+pub(crate) fn boolean_register_update(old: &Element, new: &Element) -> Result<String> {
+    let register = owned_register(new)?;
+    let index = register
+        .children()
+        .iter()
+        .rposition(|c| c.name == "Resource")
+        .context("missing register resource")?;
+    let bonus = &register.children()[index];
+    let properties = bonus
+        .child("Properties")
+        .context("missing resource properties")?;
+    let name = properties
+        .explicit_scalar("Name")?
+        .context("missing resource name")?;
+    let uuid = id(bonus)?;
+    let types = properties.child("Type").context("missing resource type")?;
+    anyhow::ensure!(
+        matches!(types.children.as_slice(), [ty] if ty.name == "Type" && ty.text.trim() == "xs:boolean")
+            && properties.child_text("ObjectBelonging") != Some("Adopted")
+            && !Uuid::parse_str(&uuid)?.is_nil()
+            && uuid != register.uuid,
+        "{} requires one new owned Boolean resource",
+        register.label()
+    );
+    let mut retained = new.clone();
+    let children = &mut retained
+        .child_mut("ChildObjects")
+        .context("missing register members")?
+        .children;
+    children.remove(index);
+    let duplicate_name = children.iter().any(|field| {
+        matches!(field.name.as_str(), "Dimension" | "Resource" | "Attribute")
+            && field
+                .path(&["Properties", "Name"])
+                .is_some_and(|old| old.text.to_lowercase() == name.to_lowercase())
+    });
+    anyhow::ensure!(
+        equal(&retained, old) && !duplicate_name,
+        "{} may only append one Boolean resource without changing existing members",
+        register.label()
+    );
+    Ok(uuid)
+}
+
 fn validate_object_update(o: &Object, n: &Object) -> Result<()> {
     if equal(&o.element, &n.element) {
         return Ok(());
@@ -1047,6 +1139,9 @@ fn validate_object_update(o: &Object, n: &Object) -> Result<()> {
             continue;
         }
         match (n.kind.as_str(), c.name.as_str()) {
+            ("InformationRegister", "Resource") => {
+                boolean_register_update(&o.element, &n.element)?;
+            }
             ("Catalog" | "Document", "Attribute")
             | ("Enum", "EnumValue")
             | (_, "Form" | "Template" | "Command") => {}
@@ -4633,6 +4728,56 @@ for path, content in trials.register_base().items():
 
         let duplicate = [enumeration(&["A", "A"])];
         assert!(classify(&active.0, &proposed.0, &[], &duplicate).is_err());
+    }
+
+    fn scores_register(bonus: &str) -> Result<Object> {
+        let xml = format!(
+            r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core">
+          <InformationRegister uuid="aaaaaaaa-0000-4000-8000-000000000001">
+            <Properties>
+              <Name>Scores</Name>
+              <InformationRegisterPeriodicity>Nonperiodical</InformationRegisterPeriodicity>
+              <WriteMode>Independent</WriteMode>
+              <EnableTotalsSliceFirst>false</EnableTotalsSliceFirst>
+              <EnableTotalsSliceLast>false</EnableTotalsSliceLast>
+            </Properties>
+            <ChildObjects>
+              <Dimension uuid="aaaaaaaa-0000-4000-8000-000000000002">
+                <Properties><Name>Code</Name><Type><v8:Type>xs:string</v8:Type>
+                <v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Properties>
+              </Dimension>
+              <Resource uuid="aaaaaaaa-0000-4000-8000-000000000003">
+                <Properties><Name>Score</Name><Type><v8:Type>xs:decimal</v8:Type>
+                <v8:NumberQualifiers><v8:Digits>5</v8:Digits><v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Any</v8:AllowedSign></v8:NumberQualifiers></Type></Properties>
+              </Resource>
+              {bonus}
+            </ChildObjects>
+          </InformationRegister>
+        </MetaDataObject>"#
+        );
+        let element = MetadataXml::parse(xml.as_bytes())?.object()?.clone();
+        Ok(Object {
+            family: "InformationRegisters".into(),
+            kind: element.name.clone(),
+            uuid: id(&element)?,
+            name: "Scores".into(),
+            element,
+            row: Brace::num(0),
+        })
+    }
+
+    const BONUS: &str = r#"<Resource uuid="aaaaaaaa-0000-4000-8000-000000000004"><Properties>
+        <Name>Bonus</Name><Type><v8:Type>xs:boolean</v8:Type></Type>
+    </Properties></Resource>"#;
+
+    #[test]
+    fn retained_register_accepts_one_boolean_resource() -> Result<()> {
+        let old = scores_register("")?;
+        let new = scores_register(BONUS)?;
+        validate_object_update(&old, &old)?;
+        validate_object_update(&old, &new)?;
+        assert!(validate_object_update(&new, &old).is_err());
+        Ok(())
     }
 
     fn enumeration_source(values: &[&str]) -> String {
