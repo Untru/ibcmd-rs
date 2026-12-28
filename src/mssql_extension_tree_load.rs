@@ -284,6 +284,15 @@ fn compile_tree_edit_from_export(
                 update.old.attr("uuid") == Some(key),
                 "register identity differs from its active row"
             );
+            let stored = active
+                .entries()
+                .iter()
+                .find(|e| e.logical_key().as_str() == key)
+                .context("missing active register row")?;
+            // XML omits dormant settings on a nonperiodical register.
+            // Refuse a rebuild that would silently replace their values.
+            let old = encode_register(&base_export.join(path), &update.old, &descriptors)?;
+            verify_register_preimage(stored.packed_payload(), &old)?;
             let row = encode_register(&input_dir.join(path), &update.new, &descriptors)?;
             edit.rows
                 .insert(key.clone(), crate::module_blob::deflate_raw(&row)?);
@@ -788,6 +797,19 @@ struct RegisterUpdate {
     resource: String,
 }
 
+fn verify_register_preimage(packed: &[u8], expected: &[u8]) -> Result<()> {
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{limits::ResourceLimits, source_policy::SourceOperationPolicy};
+    PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source)
+        .verify_exact_with_check(
+            PayloadEncoding::RawDeflate,
+            packed,
+            expected,
+            &mut || Ok(()),
+        )
+        .context("active register storage differs from its complete XML projection")
+}
+
 impl RegisterUpdate {
     fn read(base: &Path, edited: &Path, path: &str) -> Result<Option<Self>> {
         if !path
@@ -806,15 +828,7 @@ impl RegisterUpdate {
         let Ok(resource) = boolean_register_update(old, &new) else {
             return Ok(None);
         };
-        ensure!(
-            after.root.name == before.root.name
-                && after.root.prefix == before.root.prefix
-                && after.root.attrs == before.root.attrs
-                && after.root.children.len() == 1
-                && after.root.namespaces == before.root.namespaces
-                && after.root.text.trim().is_empty(),
-            "unexpected register XML envelope in {path}"
-        );
+        crate::mssql_extension_restructure::verify_register_envelope(&before, &after, path)?;
         resource_defaults(&mut new, &resource)?;
         Ok(Some(Self {
             old: old.clone(),
@@ -2316,6 +2330,14 @@ mod tests {
         assert!(refused.is_empty(), "{refused:?}");
         assert!(!structural_refusals(&diff(&["Catalogs/Data.xml"], &[], &[]), true).is_empty());
     }
+    #[test]
+    fn register_edit_rejects_unprojected_native_state() -> Result<()> {
+        let packed = crate::module_blob::deflate_raw(b"{1,1,0}")?;
+        super::verify_register_preimage(&packed, b"{1,1,0}")?;
+        assert!(super::verify_register_preimage(&packed, b"{1,0,0}").is_err());
+        Ok(())
+    }
+
     #[test]
     fn sparse_register_resource_round_trips_in_a_sql_tree_edit() -> Result<()> {
         const CHILD: &str = "IBCMD_RS_SPARSE_RESOURCE_TEST";

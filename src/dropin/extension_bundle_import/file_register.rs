@@ -15,7 +15,7 @@ pub(super) struct Update {
     resource: String,
 }
 
-fn descriptor(xml: &[u8]) -> Result<Element> {
+fn descriptor(xml: &[u8]) -> Result<MetadataXml> {
     let doc = MetadataXml::parse(xml)?;
     ensure!(
         doc.root.name == "MetaDataObject"
@@ -23,7 +23,7 @@ fn descriptor(xml: &[u8]) -> Result<Element> {
             && doc.root.children.len() == 1,
         "expected one File XML 2.20 register descriptor"
     );
-    Ok(doc.object()?.clone())
+    Ok(doc)
 }
 
 fn encode(path: &Path, element: &Element) -> Result<Vec<u8>> {
@@ -43,8 +43,11 @@ pub(super) fn compile(
 ) -> Result<(Update, Vec<u8>)> {
     let before = fs::read(old.join(path))?;
     let after = fs::read(edited.join(path))?;
-    let prior = descriptor(&before)?;
-    let mut new = descriptor(&after)?;
+    let before = descriptor(&before)?;
+    let after = descriptor(&after)?;
+    crate::mssql_extension_restructure::verify_register_envelope(&before, &after, path)?;
+    let prior = before.object()?.clone();
+    let mut new = after.object()?.clone();
     ensure!(
         prior.attr("uuid") == Some(key),
         "register preimage differs from the CAS identity"
@@ -84,7 +87,7 @@ impl Update {
             &self.old,
             &self.new,
             &self.resource,
-            &exported,
+            exported.object()?,
         )
     }
 }
@@ -333,12 +336,24 @@ mod tests {
         fs::write(old.join(PATH), &before)?;
         let after = before.replace("</ChildObjects>", &format!("{BONUS}</ChildObjects>"));
         fs::write(new.join(PATH), &after)?;
-        let current = encode(&old.join(PATH), &descriptor(before.as_bytes())?)?;
+        let current = encode(&old.join(PATH), descriptor(before.as_bytes())?.object()?)?;
         let active = crate::module_blob::deflate_raw(&current)?;
         let (update, packed) = compile(&old, &new, PATH, ID, &active)?;
         assert_ne!(active, packed);
         assert_eq!(update.resource, "b2f72c5b-3b42-477b-a373-70b46edaef29");
         assert!(compile(&old, &new, PATH, ID, &packed).is_err());
+        let changed_root = after.replacen(
+            "<MetaDataObject ",
+            r#"<MetaDataObject extra="unsupported" "#,
+            1,
+        );
+        assert_ne!(changed_root, after);
+        fs::write(new.join(PATH), changed_root)?;
+        let refusal = compile(&old, &new, PATH, ID, &active).unwrap_err();
+        assert!(
+            refusal.to_string().contains("register XML envelope"),
+            "{refusal}"
+        );
         fs::write(
             new.join(PATH),
             after.replace(">5</v8:Digits>", ">6</v8:Digits>"),
@@ -353,12 +368,14 @@ mod tests {
         use crate::restructure::storage::{EMPTY_GENERATION, STATUS_IDLE};
         use ibcmd_filedb::{FileDb, open_for_write};
         use ibcmd_restructure::schema::physical_tables;
-        let old = descriptor(source().as_bytes())?;
+        let old = descriptor(source().as_bytes())?.object()?.clone();
         let mut new = descriptor(
             source()
                 .replace("</ChildObjects>", &format!("{BONUS}</ChildObjects>"))
                 .as_bytes(),
-        )?;
+        )?
+        .object()?
+        .clone();
         let resource = boolean_register_update(&old, &new)?;
         resource_defaults(&mut new, &resource)?;
         let update = Update {

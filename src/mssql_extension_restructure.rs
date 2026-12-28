@@ -1110,6 +1110,23 @@ pub(crate) fn resource_defaults(register: &mut Element, resource: &str) -> Resul
     Ok(())
 }
 
+pub(crate) fn verify_register_envelope(
+    before: &MetadataXml,
+    after: &MetadataXml,
+    path: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        after.root.name == before.root.name
+            && after.root.prefix == before.root.prefix
+            && after.root.attrs == before.root.attrs
+            && after.root.children.len() == 1
+            && after.root.namespaces == before.root.namespaces
+            && after.root.text.trim().is_empty(),
+        "unexpected register XML envelope in {path}"
+    );
+    Ok(())
+}
+
 pub(crate) fn encode_register(
     path: &Path,
     element: &Element,
