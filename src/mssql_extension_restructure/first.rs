@@ -7,6 +7,53 @@ use anyhow::ensure;
 use ibcmd_restructure::schema::TypeEntry;
 use ibcmd_schema::extension_schema::first_install as layout;
 
+pub(crate) struct Plan {
+    pub(crate) sql: String,
+    pub(crate) tables: Vec<String>,
+    pub(crate) objects: Vec<String>,
+}
+
+impl Plan {
+    fn from_schema(sql: String, schema: &SchemaPlan, objects: Vec<String>) -> Self {
+        let mut tables: Vec<String> = [
+            "ConfigCAS",
+            "ConfigCASSave",
+            "_ExtensionsInfo",
+            "_ExtensionsRestruct",
+            "SchemaStorage",
+            "Params",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        tables.extend(
+            schema
+                .tables
+                .iter()
+                .flat_map(ibcmd_restructure::extension::TablePlan::touched_table_names),
+        );
+        tables.sort();
+        tables.dedup();
+        Self {
+            sql,
+            tables,
+            objects,
+        }
+    }
+}
+
+/// New or controlled predefined items live outside the owner descriptor.
+/// Their records need a separate data migration, even for an adopted catalog.
+pub(crate) fn require_supported_assets(root: &Path) -> Result<()> {
+    for path in crate::load::relative_files(root)? {
+        ensure!(
+            !path.contains("/Ext/Predefined"),
+            "predefined-data edits require a separate data migration: {path}"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare(
     sql: &SqlExec,
     database: &str,
@@ -14,7 +61,8 @@ pub(crate) fn prepare(
     extension: &Path,
     proposed: &StorageImage,
     extension_id: [u8; 16],
-) -> Result<String> {
+) -> Result<Plan> {
+    require_supported_assets(extension)?;
     let client = sql
         .client()
         .context("first extension requires the built-in SQL client")?;
@@ -288,7 +336,7 @@ fn build(
     extension: &Path,
     image: &StorageImage,
     id: [u8; 16],
-) -> Result<String> {
+) -> Result<Plan> {
     let [schema] = s.schemas.as_slice() else {
         bail!("initial extension needs the main schema alone")
     };
@@ -321,6 +369,7 @@ fn build(
     let refs = reference_tables(s, &objs, &names, id, Some(&identities), &[])?;
     let common = common(extension, image)?;
     let mut changes = Vec::new();
+    let mut labels = Vec::new();
     for kind in [
         "Catalog",
         "Document",
@@ -338,6 +387,7 @@ fn build(
             }
         }
         for o in owned(&objs, kind) {
+            labels.push(o.label());
             let after = if kind == "Enum" {
                 ibcmd_restructure::schema::enumeration_entry(
                     names
@@ -406,7 +456,7 @@ IF EXISTS(SELECT 1 FROM sys.triggers WHERE is_disabled=0 AND (parent_class=0 OR 
         &plan.after,
         &format!(" AND NewGenCreated=0x{empty} AND NewGenDropped=0x{empty}"),
     );
-    Ok(sql)
+    Ok(Plan::from_schema(sql, &plan, labels))
 }
 
 fn publish_services(
@@ -490,7 +540,24 @@ mod tests {
         }
         assert!(ddl.contains("_Node_TYPE"));
         assert_eq!(plan.tables.len(), 4);
+        let report = Plan::from_schema(ddl, &plan, vec!["Document.Invoice".into()]);
+        assert_eq!(report.tables.len(), 10);
+        assert!(
+            report
+                .tables
+                .contains(&"_DataHistoryVersionsExtX1".to_owned())
+        );
+        assert!(report.tables.contains(&"_ExtensionsRestruct".to_owned()));
+        assert_eq!(report.objects, ["Document.Invoice"]);
         Ok(())
+    }
+
+    #[test]
+    fn first_sql_adopted_predefined_data_requires_migration() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/external/adopted/predefined");
+        let err = require_supported_assets(&fixture).unwrap_err();
+        assert!(err.to_string().contains("Ext/Predefined.xml"));
     }
 
     #[test]
@@ -499,8 +566,10 @@ mod tests {
         use ibcmd_core::{
             artifact::StorageProfileId, limits::ResourceLimits, storage::StorageProvenance,
         };
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/1c-fixtures/coverage/8.3.27.2214/extensions/combined-real-world");
+        let corpus = std::env::var_os("IBCMD_RS_EXTENSION_TEST_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("tests/fixtures/1c-fixtures"));
+        let fixture = corpus.join("coverage/8.3.27.2214/extensions/combined-real-world");
         let extension = fixture.join("native/CovCombined");
         let main = fixture.join("input/base");
         let packed = crate::module_blob::decode_base64_mime(&std::fs::read_to_string(

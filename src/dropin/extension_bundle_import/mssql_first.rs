@@ -30,7 +30,7 @@ use ibcmd_core::{
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::mssql_extension_restructure::first::prepare;
+use crate::mssql_extension_restructure::first::{Plan, prepare, require_supported_assets};
 
 fn render(image: &StorageImage, source: &Path, base: BaseIndexProvider) -> Result<()> {
     fs::create_dir(source)?;
@@ -143,7 +143,7 @@ struct Installation {
     id: [u8; 16],
     candidate: FirstSqlCandidate,
     root: [u8; 20],
-    schema: String,
+    schema: Plan,
 }
 
 fn validate(
@@ -171,7 +171,7 @@ fn validate(
         id,
     )?;
     ensure!(
-        !schema.trim().is_empty(),
+        !schema.sql.trim().is_empty(),
         "missing first SQL installation plan"
     );
     Ok(Installation {
@@ -207,6 +207,7 @@ pub(in crate::dropin::extension_bundle_import::mssql) fn plan_stage(
             (Some(tree), None) => {
                 let path = scratch.join("input");
                 tree.copy(&path)?;
+                require_supported_assets(&path)?;
                 compile_tree(&path, Some(&main), Version::V2_20, scratch)?
             }
             (None, Some(archive)) => Archive::admit(copy_rows(&archive.rows)?)?,
@@ -470,7 +471,9 @@ fn publish(
         expected.insert((hash.clone(), 0), content);
     }
     ensure!(
-        session.query_rows(&capture.install.schema, &[])?.is_empty(),
+        session
+            .query_rows(&capture.install.schema.sql, &[])?
+            .is_empty(),
         "unexpected SQL extension schema receipt"
     );
     let mut read = SessionReader(session);
@@ -546,19 +549,12 @@ pub(crate) fn apply_first(
             staged_rows: captured.staged.len(),
             staged_bytes: captured.staged.values().map(|r| r.total).sum(),
             immutable_cas_rows: captured.cas.len(),
-            touched_tables: vec![
-                "ConfigCASSave".into(),
-                "ConfigCAS".into(),
-                "_ExtensionsInfo".into(),
-                "_ExtensionsRestruct".into(),
-                "SchemaStorage".into(),
-                "Params".into(),
-            ],
+            touched_tables: captured.install.schema.tables,
             no_op: false,
             live_cache_invalidation_verified: false,
             existing_sessions_retain_generation: false,
             recovery_token: String::new(),
-            restructured_objects: Vec::new(),
+            restructured_objects: captured.install.schema.objects,
         },
         script: None,
         recovery: None,
@@ -619,7 +615,11 @@ mod tests {
                 purpose: 2,
                 version: "1.0.0.1".into(),
             },
-            schema: String::new(),
+            schema: Plan {
+                sql: String::new(),
+                tables: vec![],
+                objects: vec![],
+            },
         };
         let run = |a: u64, b: u64| {
             register(
