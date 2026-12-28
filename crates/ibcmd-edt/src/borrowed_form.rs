@@ -204,9 +204,13 @@ fn move_extension_handlers(
                 && names.contains(&name.as_str())
             {
                 if !seen.insert(name.clone()) {
-                    return Err(EdtError::new(format!(
-                        "duplicate {name} in {kind}/handlers"
-                    )));
+                    let mut message = format!("duplicate {name} in {kind}/handlers");
+                    if kind == "InputFieldExtInfo"
+                        && let Some(field) = child(owner, "name")?
+                    {
+                        message.push_str(&format!(" for field {}", leaf_text(field)?));
+                    }
+                    return Err(EdtError::new(message));
                 }
                 if local {
                     moved.push(node.clone());
@@ -777,6 +781,9 @@ mod normalization_tests {
             let bad=source.replace(&token,&format!(r#"{owner}"><handlers><event>{event}</event><name>Other</name></handlers></extInfo>"#));
             let error = normalize_edt_form(bad.as_bytes()).unwrap_err().to_string();
             assert!(error.contains(event) && error.contains(owner), "{error}");
+            if owner == "InputFieldExtInfo" {
+                assert!(error.contains("Product"), "{error}");
+            }
         }
     }
 
