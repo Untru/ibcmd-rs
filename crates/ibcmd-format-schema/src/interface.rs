@@ -17,6 +17,31 @@ pub const SOURCE_FOLDER: &str = "Interfaces";
 /// Revision tag of the `Interface` descriptor record body.
 pub const RECORD_REVISION_TAG: &str = "7";
 
+/// Uncontrolled property defaults the adopted-object encoder writes when the
+/// source XML omitted them (measured in 8.3.27.2214: wire flag `0` = `true`).
+pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[("Synonym", ""), ("Switchable", "true")];
+
+pub fn is_adopted_belonging(value: Option<&str>) -> bool {
+    value == Some("Adopted")
+}
+
+pub fn is_adopted_child_element(name: &str, empty_attrs_and_text: bool) -> bool {
+    name == "Properties" || (name == "InternalInfo" && empty_attrs_and_text)
+}
+
+pub fn is_adopted_property_element(name: &str) -> bool {
+    matches!(
+        name,
+        "ObjectBelonging"
+            | "Name"
+            | "Synonym"
+            | "Comment"
+            | "ExtendedConfigurationObject"
+            | "ActionOnConfigurationObjectMissing"
+            | "Switchable"
+    )
+}
+
 pub const F_SWITCHABLE: FieldId = FieldId("Interface.Switchable");
 pub const F_INTERFACE: FieldId = FieldId("Interface.interface");
 

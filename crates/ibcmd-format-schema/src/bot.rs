@@ -15,6 +15,10 @@ pub const SOURCE_FOLDER: &str = "Bots";
 
 pub const RECORD_REVISION_TAG: &str = "1";
 
+/// Uncontrolled property defaults the adopted-object encoder writes when the
+/// source XML omitted them (measured in 8.3.27.2214).
+pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[("Predefined", "true"), ("Picture", "")];
+
 pub const F_PREDEFINED: FieldId = FieldId("Bot.Predefined");
 pub const F_PICTURE: FieldId = FieldId("Bot.Picture");
 

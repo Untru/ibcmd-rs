@@ -16,6 +16,20 @@ pub const SOURCE_FOLDER: &str = "WebSocketClients";
 
 pub const RECORD_REVISION_TAG: &str = "0";
 
+/// Uncontrolled property defaults the adopted-object encoder writes when the
+/// source XML omitted them (measured in 8.3.27.2214).
+pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[
+    ("Predefined", "false"),
+    ("AutoConnect", "false"),
+    ("ServerURL", ""),
+    ("User", ""),
+    ("Password", ""),
+    ("Headers", ""),
+    ("UseOSProxy", "false"),
+    ("UseOSAuthentication", "false"),
+    ("Timeout", "30"),
+];
+
 pub const F_PREDEFINED: FieldId = FieldId("WebSocketClient.Predefined");
 pub const F_AUTO_CONNECT: FieldId = FieldId("WebSocketClient.AutoConnect");
 pub const F_SERVER_URL: FieldId = FieldId("WebSocketClient.ServerURL");

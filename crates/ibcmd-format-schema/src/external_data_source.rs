@@ -63,6 +63,11 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 pub const EXTERNAL_DATA_SOURCE_CLASS: &str = "5274d9fc-9c3a-4a71-8f5e-a0db8ab23de5";
+
+/// Uncontrolled property defaults the adopted-object encoder writes when the
+/// source XML omitted them (measured in 8.3.27.2214).
+pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] =
+    &[("Synonym", ""), ("DataLockControlMode", "Automatic")];
 pub const TABLE_CLASS: &str = "e3403acd-1c95-421b-87e4-4dfa29d38b52";
 pub const FIELD_CLASS: &str = "c7075688-01c1-41ba-bd1c-1023c8189079";
 pub const CUBE_CLASS: &str = "2bb208ca-e441-4023-9ab9-32a7807a85d0";

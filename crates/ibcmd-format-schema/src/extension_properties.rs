@@ -268,12 +268,12 @@ const ELEMENT_RULES: &[PropertyRule] = {
         rule(&["AccumulationRegister"], Property("RegisterType")),
         rule(
             &["Catalog", "ChartOfAccounts", "ChartOfCharacteristicTypes"],
-            Property("CodeLength"),
+            PropertyWithState("CodeLength"),
         ),
         rule(&["Catalog"], Property("CodeType")),
         rule(
             &["Catalog", "ChartOfAccounts", "ChartOfCharacteristicTypes"],
-            Property("DescriptionLength"),
+            PropertyWithState("DescriptionLength"),
         ),
         rule(
             &["Catalog", "ExchangePlan", "ChartOfCharacteristicTypes"],
@@ -292,8 +292,8 @@ const ELEMENT_RULES: &[PropertyRule] = {
             Block("Predefined"),
         ),
         rule(&["ExchangePlan"], Block("Content")),
-        rule(&["ExchangePlan"], Property("CodeLength")),
-        rule(&["ExchangePlan"], Property("DescriptionLength")),
+        rule(&["ExchangePlan"], PropertyWithState("CodeLength")),
+        rule(&["ExchangePlan"], PropertyWithState("DescriptionLength")),
         rule(
             &[
                 "Catalog",
@@ -373,7 +373,7 @@ const ELEMENT_RULES: &[PropertyRule] = {
         rule(&["Document"], Property("NumberType")),
         rule(
             &["Document", "Task", "BusinessProcess", "DocumentNumerator"],
-            Property("NumberLength"),
+            PropertyWithState("NumberLength"),
         ),
         rule(&["Document"], Property("NumberAllowedLength")),
         rule(&["Form", "CommonForm"], Block("Form")),
@@ -642,13 +642,83 @@ pub fn adopted_omitted_properties(element: &str) -> &'static [&'static str] {
 /// when the source XML omitted them.
 pub fn adopted_default_properties(element: &str) -> &'static [(&'static str, &'static str)] {
     match element {
+        "Bot" => crate::bot::ADOPTED_DEFAULT_PROPERTIES,
         "CommonModule" => crate::common_module::ADOPTED_DEFAULT_PROPERTIES,
         // Owned commands get their defaults in encode_owned_command_item.
         // Only a CommonCommand has its own IncludeHelpInContents property.
         "CommonCommand" => crate::common_command::ADOPTED_DEFAULT_PROPERTIES,
         "CommandGroup" => crate::command_group::ADOPTED_DEFAULT_PROPERTIES,
+        "ExternalDataSource" => crate::external_data_source::ADOPTED_DEFAULT_PROPERTIES,
+        "Interface" => crate::interface::ADOPTED_DEFAULT_PROPERTIES,
+        "PaletteColor" => crate::palette_color::ADOPTED_DEFAULT_PROPERTIES,
+        "Queue" => crate::queue::ADOPTED_DEFAULT_PROPERTIES,
+        "Subsystem" => crate::subsystem::ADOPTED_DEFAULT_PROPERTIES,
+        "WSReference" => crate::ws_reference::ADOPTED_DEFAULT_PROPERTIES,
+        "WebSocketClient" => crate::websocket_client::ADOPTED_DEFAULT_PROPERTIES,
         _ => &[],
     }
+}
+
+/// Canonical XML order of `<xr:PropertyState>` entries carrying `Extended`
+/// state under `<InternalInfo>`, independent of header property list order.
+pub const EXTENDED_STATE_ORDER: &[&str] = &[
+    "Synonym",
+    "CodeLength",
+    "DescriptionLength",
+    "NumberLength",
+    "Predefined",
+    "Module",
+    "ObjectModule",
+    "RecordSetModule",
+    "DefaultForm",
+    "ValueManagerModule",
+    "ManagerModule",
+    "DefaultObjectForm",
+    "DefaultFolderForm",
+    "DefaultRecordForm",
+    "DefaultListForm",
+    "DefaultChoiceForm",
+    "DefaultFolderChoiceForm",
+    "Form",
+    "Template",
+    "Picture",
+    "Package",
+    "CommandInterface",
+    "CommandModule",
+    "Content",
+    "Rights",
+    "MainSectionCommandInterface",
+];
+
+/// Position of `name` in [`EXTENDED_STATE_ORDER`], or `usize::MAX` if unlisted.
+pub fn extended_state_rank(name: &str) -> usize {
+    EXTENDED_STATE_ORDER
+        .iter()
+        .position(|known| *known == name)
+        .unwrap_or(usize::MAX)
+}
+
+/// Whether `guid` is evidenced to carry adoption state `4` (`Notify`) in an
+/// `MdObjectHeader` without knowing the owning element kind.
+pub fn guid_allows_notify(guid: &str) -> bool {
+    if guid.eq_ignore_ascii_case(EXTENDED_OBJECT_PROPERTY)
+        || guid.eq_ignore_ascii_case(SYNONYM_PROPERTY)
+    {
+        return true;
+    }
+    if guid_for("EventSubscription", "Source")
+        .is_some_and(|source| source.eq_ignore_ascii_case(guid))
+    {
+        return true;
+    }
+    ELEMENT_RULES.iter().any(|entry| {
+        matches!(entry.meaning, Meaning::PropertyWithState(_))
+            && entry.elements.iter().any(|element| {
+                entry
+                    .guid(element, ProfileId::V8_3_27)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(guid))
+            })
+    })
 }
 
 /// Inverse of [`meaning`]: resolves `(element, property_or_block_name)` back to its GUID.
@@ -693,8 +763,12 @@ mod tests {
             let field = catalog.field_by_property_id(guid).unwrap();
             assert_eq!(
                 meaning_for_state("Catalog", guid, 2),
-                Some(Meaning::Property("CodeLength"))
+                Some(Meaning::PropertyWithState("CodeLength"))
             );
+            assert!(guid_allows_notify(guid));
+            assert!(!guid_allows_notify(
+                guid_for("CommonModule", "Server").unwrap()
+            ));
             assert_eq!(guid_for("Catalog", "CodeLength"), field.property_id);
             assert_eq!(meaning_for_state("Language", guid, 2), None);
 

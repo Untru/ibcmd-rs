@@ -24,7 +24,8 @@ pub const RECORD_REVISION_TAG: &str = "3";
 
 /// Uncontrolled property defaults the adopted-object encoder writes when the
 /// source XML omitted them.
-pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[("Representation", "Auto")];
+pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] =
+    &[("Representation", "Auto"), ("Category", "NavigationPanel")];
 
 /// `ButtonRepresentation`, shared with `BasicCommand`.
 pub use crate::common_command::REPRESENTATION_VALUES;
