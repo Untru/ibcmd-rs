@@ -190,6 +190,7 @@ pub fn suppresses_empty_extended_state(element: &str, name: &str) -> bool {
 enum PropertyStates {
     Standard,
     RecordedOnly,
+    RecordedOrExtended,
     UncontrolledOrExtended,
 }
 
@@ -198,13 +199,14 @@ impl PropertyStates {
         match self {
             Self::Standard => true,
             Self::RecordedOnly => state == 2,
+            Self::RecordedOrExtended => matches!(state, 2 | 3),
             Self::UncontrolledOrExtended => matches!(state, 0 | 3),
         }
     }
 
     fn implicit_state(self) -> u8 {
         match self {
-            Self::Standard | Self::RecordedOnly => 2,
+            Self::Standard | Self::RecordedOnly | Self::RecordedOrExtended => 2,
             Self::UncontrolledOrExtended => 3,
         }
     }
@@ -369,6 +371,11 @@ const ELEMENT_RULES: &[PropertyRule] = {
         rule(&["Constant"], Block("ValueManagerModule")),
         rule(&["FunctionalOption"], Property("Location")),
         rule(&["FunctionalOption"], PropertyWithState("Content")),
+        PropertyRule {
+            elements: &["CommonAttribute"],
+            meaning: PropertyWithState("Content"),
+            states: PropertyStates::RecordedOrExtended,
+        },
         rule(&["CommandGroup"], Property("Category")),
         rule(&["Document"], Property("NumberType")),
         rule(
@@ -713,6 +720,7 @@ pub fn guid_allows_notify(guid: &str) -> bool {
     }
     ELEMENT_RULES.iter().any(|entry| {
         matches!(entry.meaning, Meaning::PropertyWithState(_))
+            && entry.states.allows(4)
             && entry.elements.iter().any(|element| {
                 entry
                     .guid(element, ProfileId::V8_3_27)
@@ -792,6 +800,19 @@ mod tests {
             "Catalog",
             &EXTENDED_OBJECT_PROPERTY.to_ascii_uppercase()
         ));
+    }
+
+    #[test]
+    fn common_attribute_content_is_a_controlled_composition() {
+        let guid = "964e62d0-81d1-45c8-a45c-41c7923e0ef5";
+        assert_eq!(guid_for("CommonAttribute", "Content"), Some(guid));
+        assert_eq!(
+            meaning_for_state("CommonAttribute", guid, 3),
+            Some(Meaning::PropertyWithState("Content"))
+        );
+        assert_eq!(meaning_for_state("FunctionalOption", guid, 3), None);
+        assert!(!guid_allows_notify(guid));
+        assert_eq!(meaning_for_state("CommonAttribute", guid, 0), None);
     }
 
     #[test]

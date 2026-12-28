@@ -176,6 +176,19 @@ fn normalized(
             _ => n.clone(),
         })
         .collect::<Vec<_>>();
+    // The 2.20 form command codec stores Auto as zero and omits the
+    // element on export. Never hide another representation or a duplicate.
+    if body
+        && edition == "2.20"
+        && depth == 2
+        && parent == "Commands"
+        && expected.name().raw() == "Command"
+        && scalar(expected, "Representation") == Some("Auto")
+        && actual.is_some_and(|a| !elements(a).any(|e| e.name().raw() == "Representation"))
+    {
+        children
+            .retain(|n| !matches!(n, XmlNode::Element(e) if e.name().raw() == "Representation"));
+    }
     if body && parent == "ChildItems" && expected.name().raw() == "Button" {
         complete(
             &mut children,
@@ -273,6 +286,34 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
 /// Designer values. Explicit non-defaults and every unknown property remain.
 pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, true)
+}
+
+#[cfg(test)]
+#[test]
+fn form_command_representation_auto_is_omitted_only_at_the_measured_path() {
+    let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Commands><Command name="Run" id="1"><Representation>Auto</Representation><Action>Run</Action></Command></Commands></Form>"#;
+    let exported = source.replace("<Representation>Auto</Representation>", "");
+    let text = source.replace("Auto", "Text");
+    assert!(form_source_input_equal(
+        source.as_bytes(),
+        exported.as_bytes()
+    ));
+    assert!(form_source_input_equal(text.as_bytes(), text.as_bytes()));
+    for (left, right) in [
+        (text.clone(), exported.clone()),
+        (text, source.replace("Auto", "Picture")),
+        (source.to_owned(), source.replace("Auto", "Text")),
+        (
+            source.replace("Commands", "Buttons"),
+            exported.replace("Commands", "Buttons"),
+        ),
+        (
+            source.replace("Auto", "Auto</Representation><Representation>Auto"),
+            exported,
+        ),
+    ] {
+        assert!(!form_source_input_equal(left.as_bytes(), right.as_bytes()));
+    }
 }
 
 #[cfg(test)]
