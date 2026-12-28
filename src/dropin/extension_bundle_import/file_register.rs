@@ -233,7 +233,7 @@ impl Update {
         let [table] = plan.tables.as_slice() else {
             anyhow::bail!("expected one existing File register table")
         };
-        let prior = table_definition(
+        let mut prior = table_definition(
             &DbSchema::parse_strict(schema)?,
             table
                 .before
@@ -241,11 +241,24 @@ impl Update {
                 .context("missing active File register table")?,
         )?;
         let mut next = table_definition(&DbSchema::parse_strict(&plan.after)?, &table.after)?;
-        next.name = format!("{}X1", prior.name.to_ascii_uppercase());
+        // File 2214 preserves the register's spelling and puts the schema
+        // suffix after the ordinal on the physical dimension key as well.
+        for definition in [&mut prior, &mut next] {
+            let [key] = definition.indexes.as_mut_slice() else {
+                anyhow::bail!("expected one File register dimension key")
+            };
+            ensure!(
+                key.name == format!("{}_1", definition.name.to_ascii_uppercase()),
+                "unexpected File register dimension index"
+            );
+            key.name = format!("{}_1X1", definition.name);
+            definition.name.push_str("X1");
+        }
         db.validate_table_layouts(&[&next.name])?;
         let held = db.table(&next.name).context("missing physical register")?;
         ensure!(
-            held.fields == prior.fields
+            held.name == prior.name
+                && held.fields == prior.fields
                 && held.indexes == prior.indexes
                 && prior.indexes == next.indexes,
             "physical File register differs from the active schema"
@@ -426,7 +439,8 @@ mod tests {
         )?]);
         let mut table =
             table_definition(&schema, &physical_tables(&schema.named("InfoRg501")?)?[0])?;
-        table.name = "_INFORG501X1".to_owned();
+        table.name = "_InfoRg501X1".to_owned();
+        table.indexes[0].name = "_InfoRg501_1X1".to_owned();
         schemas.push(vec![
             Cell::Number("1".into()),
             Cell::Number(STATUS_IDLE.to_string()),

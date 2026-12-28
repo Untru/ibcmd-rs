@@ -34,12 +34,6 @@ fn settled_state(
             "prepared configuration/extension stage must be resolved first"
         );
     }
-    for table in ["_EXTENSIONSRESTRUCT", "_EXTENSIONSRESTRUCTNGS"] {
-        ensure!(
-            db.rows(table)?.is_empty(),
-            "unclassified extension restructuring state"
-        );
-    }
     for table in ["CONFIG", "PARAMS"] {
         let mut census = super::physical_census::Census::default();
         for row in db.config_headers(table)? {

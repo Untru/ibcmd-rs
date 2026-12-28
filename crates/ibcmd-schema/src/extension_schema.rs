@@ -7,6 +7,19 @@
 /// whether the extension controls that property.
 pub struct ExtensionControlledFormPropertyIds;
 
+/// Local service rows retained by an independent register on File 8.3.27.2214.
+/// Service keys are stored as little-endian GUIDs in _ExtensionsRestruct.
+pub struct FileRegisterServiceLayout;
+
+impl FileRegisterServiceLayout {
+    pub const COUNTER: &str = "8f49d367-8b1e-4bc4-bae4-7043102f3bcf";
+    pub const REGISTRY: &str = "a5199518-a78e-46dd-a4ab-49f2d4fd4bcd";
+    pub const REGISTRY_CLASS: &str = "20c78819-4009-4150-9803-579a91764fcc";
+    pub const EMPTY_DATA: &str = "f1a84553-7b24-40f6-8241-af73ba6b9760";
+    pub const EMPTY_BODY: &str =
+        "\u{feff}b634f04e-f3c7-4931-b7b9-f93913b1f595,\r\n{1,\r\n{#base64:}\r\n}";
+}
+
 impl ExtensionControlledFormPropertyIds {
     pub const CONSTANT_DEFAULT_FORM: &str = "3e8c558e-64b4-405d-8ad3-7faf63b866ba";
     pub const INFORMATION_REGISTER_DEFAULT_LIST_FORM: &str = "b69601f5-4cf6-11d4-9415-008048da11f9";
