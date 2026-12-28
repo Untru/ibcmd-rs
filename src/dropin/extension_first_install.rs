@@ -646,7 +646,7 @@ pub fn check(args: &ExtensionFirstInstallCheckArgs) -> Result<FirstInstallReport
             .context("packed extension size overflow")
     })?;
     let blocker = if archive.manifest.identity().descriptor.is_empty() {
-        "initial registry and ordinary service lifecycle is not independently established"
+        "read-only preflight does not verify the build or hold an exclusive publication transaction"
     } else {
         "opaque initial manifest identity descriptor has no admitted persistent installation lifecycle"
     };
@@ -667,6 +667,49 @@ pub fn check(args: &ExtensionFirstInstallCheckArgs) -> Result<FirstInstallReport
         name: authored.as_ref().map(|identity| identity.name.clone()),
         version: authored.map(|identity| identity.version),
         registry,
+    })
+}
+
+pub(super) struct FirstSqlCandidate {
+    pub version: String,
+    pub purpose: i64,
+}
+
+/// Read registration properties from the verified projection, never from
+/// a user-selected directory name or a staged physical prefix.
+pub(super) fn first_sql_candidate(
+    archive: &Archive,
+    source: &Path,
+    name: &str,
+    registry_id: Uuid,
+) -> Result<FirstSqlCandidate> {
+    let manifest = archive.manifest.identity();
+    ensure!(
+        archive.version == Version::V2_20
+            && manifest.storage_format
+                == ibcmd_schema::extension_registry::SqlExtensionStorageLayout::SOURCE_8327_FORMAT
+            && manifest.descriptor.is_empty(),
+        "first SQL installation requires an unsigned 8.3.27 extension"
+    );
+    let identity = source_identity(source, archive)?;
+    check_candidate_id(Some(registry_id), identity.configuration_id)?;
+    ensure!(
+        identity.name == name && identity.version.len() <= u8::MAX as usize,
+        "first SQL installation requires the requested extension name and a counted Version"
+    );
+    let config = MetadataXml::parse(&std::fs::read(source.join("Configuration.xml"))?)?;
+    let purpose = match config
+        .object()?
+        .path(&["Properties", "ConfigurationExtensionPurpose"])
+        .map(|element| element.text.trim())
+    {
+        Some("Customization") => 1,
+        Some("AddOn") => 2,
+        _ => anyhow::bail!("unmeasured extension purpose for first installation"),
+    };
+    Ok(FirstSqlCandidate {
+        version: identity.version,
+        purpose,
     })
 }
 
@@ -742,49 +785,6 @@ mod tests {
             script_output: None,
         })
         .unwrap();
-    }
-
-    struct FirstSqlCandidate {
-        version: String,
-        purpose: i64,
-    }
-
-    /// Read registration properties from the verified projection, never from
-    /// a user-selected directory name or a staged physical prefix.
-    fn first_sql_candidate(
-        archive: &Archive,
-        source: &Path,
-        name: &str,
-        registry_id: Uuid,
-    ) -> Result<FirstSqlCandidate> {
-        let manifest = archive.manifest.identity();
-        ensure!(
-            archive.version == Version::V2_20
-                && manifest.storage_format
-                    == ibcmd_schema::extension_registry::SqlExtensionStorageLayout::SOURCE_8327_FORMAT
-                && manifest.descriptor.is_empty(),
-            "first SQL installation requires an unsigned 8.3.27 extension"
-        );
-        let identity = source_identity(source, archive)?;
-        check_candidate_id(Some(registry_id), identity.configuration_id)?;
-        ensure!(
-            identity.name == name && identity.version.len() <= u8::MAX as usize,
-            "first SQL installation requires the requested extension name and a counted Version"
-        );
-        let config = MetadataXml::parse(&std::fs::read(source.join("Configuration.xml"))?)?;
-        let purpose = match config
-            .object()?
-            .path(&["Properties", "ConfigurationExtensionPurpose"])
-            .map(|element| element.text.trim())
-        {
-            Some("Customization") => 1,
-            Some("AddOn") => 2,
-            _ => anyhow::bail!("unmeasured extension purpose for first installation"),
-        };
-        Ok(FirstSqlCandidate {
-            version: identity.version,
-            purpose,
-        })
     }
 
     #[test]

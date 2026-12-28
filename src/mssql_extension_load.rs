@@ -199,6 +199,18 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
         database: args.database.clone(),
         format: MssqlExtensionListFormat::Json,
     })?;
+    if registry.extensions.is_empty()
+        && !args.all_extensions
+        && !args.dry_run
+        && args.path_prefix.is_empty()
+        && args.platform_profile == MssqlNativePlatformProfile::Platform8_3_27_2214
+    {
+        return crate::dropin::extension_bundle_import::stage_xml_first(
+            args,
+            &sql,
+            profile_verification,
+        );
+    }
     let selected = select_extensions(
         &registry.extensions,
         args.extension.as_deref(),
@@ -520,6 +532,17 @@ pub(crate) fn activate_staged_extension_verified(
         database: args.database.clone(),
         format: MssqlExtensionListFormat::Json,
     })?;
+    if registry.extensions.is_empty()
+        && !args.dry_run
+        && mode == ExtensionActivationMode::Exclusive
+        && args.platform_profile == MssqlNativePlatformProfile::Platform8_3_27_2214
+    {
+        return crate::dropin::extension_bundle_import::apply_first(
+            args,
+            &sql,
+            profile_verification,
+        );
+    }
     let extension = registry
         .extensions
         .iter()

@@ -291,6 +291,30 @@ pub fn file_registry_update_epoch(
     })
 }
 
+/// SQL Server's empty localized annotation is a typed value, not a
+/// per-installation identifier. The SQL rowversion is supplied by the caller.
+pub(crate) fn first_sql_envelope(
+    version: &str,
+    root: [u8; L::DIGEST_BYTES],
+    prior: [u8; 8],
+) -> anyhow::Result<Vec<u8>> {
+    use ibcmd_format_schema::basic_db_object::LOCALIZED_STRING_CLASS_ID;
+    anyhow::ensure!(
+        root != [0; L::DIGEST_BYTES] && prior != [0; 8],
+        "missing SQL extension generation"
+    );
+    let metadata = format!("{{\"#\",{LOCALIZED_STRING_CLASS_ID},\n{{0}}\n}}");
+    let mut blob = L::MAGIC.to_vec();
+    blob.extend(root);
+    blob.extend(L::UNSAFE_ENABLED_HEADER);
+    blob.extend(prior);
+    blob.extend([L::BOOL_TRUE, L::EMPTY_STRING_MARKER]);
+    blob.extend([L::UTF8_MARKER, u8::try_from(metadata.len())?]);
+    blob.extend_from_slice(metadata.as_bytes());
+    blob.extend([L::EMPTY_STRING_MARKER, L::BOOL_TRUE, L::BOOL_TRUE, 0x20]);
+    crate::mssql_extensions::replace_extension_registry_version(&blob, version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,30 +325,6 @@ mod tests {
             .chunks_exact(2)
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()
-    }
-
-    /// SQL Server's empty localized annotation is a typed value, not a
-    /// per-installation identifier. The SQL rowversion is supplied by the caller.
-    fn first_sql_envelope(
-        version: &str,
-        root: [u8; L::DIGEST_BYTES],
-        prior: [u8; 8],
-    ) -> anyhow::Result<Vec<u8>> {
-        use ibcmd_format_schema::basic_db_object::LOCALIZED_STRING_CLASS_ID;
-        anyhow::ensure!(
-            root != [0; L::DIGEST_BYTES] && prior != [0; 8],
-            "missing SQL extension generation"
-        );
-        let metadata = format!("{{\"#\",{LOCALIZED_STRING_CLASS_ID},\n{{0}}\n}}");
-        let mut blob = L::MAGIC.to_vec();
-        blob.extend(root);
-        blob.extend(L::UNSAFE_ENABLED_HEADER);
-        blob.extend(prior);
-        blob.extend([L::BOOL_TRUE, L::EMPTY_STRING_MARKER]);
-        blob.extend([L::UTF8_MARKER, u8::try_from(metadata.len())?]);
-        blob.extend_from_slice(metadata.as_bytes());
-        blob.extend([L::EMPTY_STRING_MARKER, L::BOOL_TRUE, L::BOOL_TRUE, 0x20]);
-        crate::mssql_extensions::replace_extension_registry_version(&blob, version)
     }
 
     #[test]

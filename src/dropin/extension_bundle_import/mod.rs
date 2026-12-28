@@ -1,8 +1,9 @@
-//! Existing local extension staging, never registration or activation.
+//! Local extension archives and backend-specific publication adapters.
 pub(crate) mod activation;
 mod file;
 mod file_register;
 mod mssql;
+pub(crate) use mssql::{apply_first, stage_xml_first};
 mod physical_census;
 mod postgres;
 pub(super) mod source;
@@ -211,7 +212,11 @@ impl StagePlan {
             member.active.rows.keys().eq(candidate.rows.keys()),
             "unmodeled extension logical census change"
         );
-        let prefix = extension_namespace_prefix(member.physical_id);
+        self.stage_archive(member.name, member.physical_id, candidate)
+    }
+
+    fn stage_archive(&mut self, name: String, id: [u8; 16], candidate: Archive) -> Result<()> {
+        let prefix = extension_namespace_prefix(id);
         for (name, data) in candidate.rows {
             crate::cancel::check()?;
             let physical = format!("{prefix}__{name}");
@@ -222,7 +227,7 @@ impl StagePlan {
             );
             self.rows.insert(physical, data);
         }
-        self.changed.push(member.name);
+        self.changed.push(name);
         Ok(())
     }
 }
