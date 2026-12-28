@@ -1005,6 +1005,130 @@ fn edt_extension_adoption_rejects_invalid_chart_manager_module() {
 }
 
 #[test]
+fn edt_extension_adoption_accepts_binding_only_picture_and_catalog() {
+    let fixture = extension_adoption_fixture();
+    let project = fixture.join("edt");
+    let source = read_xml_source(&project, ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(project.join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            concat!(
+                "<commonPictures>CommonPicture.ProbeIcon</commonPictures>",
+                "<catalogs>Catalog.ProbeCatalog</catalogs></mdclass:Configuration>"
+            ),
+        );
+    let updated = replace_fixture_source(&source, config_path, config.as_bytes());
+    let picture = r#"<mdclass:CommonPicture xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+        uuid="e2000000-0000-4000-8000-000000000019" extendedConfigurationObject="b2000000-0000-4000-8000-000000000019">
+        <name>ProbeIcon</name><objectBelonging>Adopted</objectBelonging>
+    </mdclass:CommonPicture>"#;
+    let catalog = include_str!(
+        "fixtures/extension-adoption/adopted-compound/Catalogs/ProbeCatalog/ProbeCatalog.mdo"
+    )
+    .split_once("<extension ")
+    .unwrap()
+    .0
+    .to_owned()
+        + "<useStandardCommands>true</useStandardCommands></mdclass:Catalog>";
+    let icon_path = "src/CommonPictures/ProbeIcon/ProbeIcon.mdo";
+    let catalog_path = "src/Catalogs/ProbeCatalog/ProbeCatalog.mdo";
+    let mut entries = updated.tree().entries().to_vec();
+    for (path, text) in [(icon_path, picture), (catalog_path, catalog.as_str())] {
+        entries.push(
+            SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.as_bytes().to_vec())
+                .unwrap(),
+        );
+    }
+    let input = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+    let memory = edt_to_xml(&input, &options()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let installed = temp.path().join("edt");
+    publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+    let disk = read_directory_source(&installed)
+        .unwrap()
+        .edt_to_xml(&options())
+        .unwrap();
+    let tree = read_xml_source(disk.stage_root(), ReaderLimits::default()).unwrap();
+    assert_adoption_fixture(&tree, &memory.tree);
+    for (path, own, base) in [
+        (
+            "CommonPictures/ProbeIcon.xml",
+            "e2000000-0000-4000-8000-000000000019",
+            "b2000000-0000-4000-8000-000000000019",
+        ),
+        (
+            "Catalogs/ProbeCatalog.xml",
+            "d1000000-0000-4000-8000-0000000000dc",
+            "b1000000-0000-4000-8000-0000000000dc",
+        ),
+    ] {
+        let entry = tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == path)
+            .unwrap();
+        let xml = std::str::from_utf8(entry.bytes()).unwrap();
+        assert!(xml.contains(&format!(r#"uuid="{own}""#)));
+        assert!(xml.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+        assert!(xml.contains(&format!(
+            "<ExtendedConfigurationObject>{base}</ExtendedConfigurationObject>"
+        )));
+        assert!(!xml.contains("<xr:PropertyState>"));
+        if path.starts_with("Catalogs/") {
+            assert!(xml.contains("a1000000-0000-4000-8000-000000001b82"));
+        }
+    }
+    assert!(
+        !tree
+            .entries()
+            .iter()
+            .any(|e| e.path().as_str().starts_with("CommonPictures/ProbeIcon/"))
+    );
+    for path in [
+        "src/CommonPictures/ProbeIcon/Picture.png",
+        "src/Catalogs/ProbeCatalog/ManagerModule.bsl",
+    ] {
+        let mut entries = input.tree().entries().to_vec();
+        entries.push(SourceEntry::from_bytes(SourcePath::new(path).unwrap(), vec![]).unwrap());
+        let invalid = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+        assert!(edt_to_xml(&invalid, &options()).is_err(), "{path}");
+    }
+    for (path, bad) in [
+        (
+            icon_path,
+            picture.replace("extendedConfigurationObject=", "ignored="),
+        ),
+        (
+            icon_path,
+            picture.replace(
+                "</mdclass:CommonPicture>",
+                "<synonym/></mdclass:CommonPicture>",
+            ),
+        ),
+        (
+            catalog_path,
+            catalog.replace("extendedConfigurationObject=", "ignored="),
+        ),
+        (
+            catalog_path,
+            catalog.replace("true</useStandardCommands>", "false</useStandardCommands>"),
+        ),
+        (
+            catalog_path,
+            catalog.replace(
+                "</mdclass:Catalog>",
+                "<codeLength>4</codeLength></mdclass:Catalog>",
+            ),
+        ),
+    ] {
+        let invalid = replace_fixture_source(input.tree(), path, bad.as_bytes());
+        assert!(edt_to_xml(&invalid, &options()).is_err(), "{path}");
+    }
+}
+
+#[test]
 fn edt_extension_adoption_retains_descriptor_assets() {
     let fixture = extension_adoption_fixture();
     let project = fixture.join("edt");

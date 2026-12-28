@@ -390,19 +390,27 @@ pub(crate) fn parse_optional_binding<'a>(
     }
     require_unqualified_element(&ns, controls)?;
     check_binding_class(&ns, controls, expected_class)?;
+    let (own, base) = binding_uuids(definition, binding.is_some())?;
+    Ok((own, base, controls))
+}
+
+pub(super) fn binding_uuids(
+    definition: &XmlElement,
+    has_base: bool,
+) -> Result<(ObjectUuid, Option<ObjectUuid>), EdtError> {
     let uuid = |name| {
         let text = attribute(definition, name)
             .ok_or_else(|| EdtError::new(format!("adopted object is missing {name}")))?;
         ObjectUuid::parse(text).map_err(EdtError::source)
     };
     let own = uuid("uuid")?;
-    let base = binding
-        .map(|_| uuid("extendedConfigurationObject"))
+    let base = has_base
+        .then(|| uuid("extendedConfigurationObject"))
         .transpose()?;
     if Some(own) == base {
         return Err(EdtError::new("self-referential adopted object binding"));
     }
-    Ok((own, base, controls))
+    Ok((own, base))
 }
 
 pub(super) fn parse_owner_binding<'a>(
