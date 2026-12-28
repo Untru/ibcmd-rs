@@ -2336,6 +2336,7 @@ fn native_context_menu(
     for child in &menu.child_items {
         children.push(format_native_child_item(
             child,
+            false,
             data_paths,
             command_ids,
             items,
@@ -2359,6 +2360,7 @@ fn native_context_menu(
 #[allow(clippy::too_many_arguments)]
 fn format_native_child_item(
     item: &FormXmlChildItem,
+    in_auto_command_bar: bool,
     data_paths: &NativeDataPaths<'_>,
     command_ids: &BTreeMap<String, String>,
     items: &BTreeMap<String, NativeItemTarget>,
@@ -2407,6 +2409,7 @@ fn format_native_child_item(
         for child in item.child_items.iter() {
             records.push(format_native_child_item(
                 child,
+                false,
                 data_paths,
                 command_ids,
                 items,
@@ -2702,7 +2705,7 @@ fn format_native_child_item(
     if item.tag == "Button" {
         let tooltip = extended_tooltip
             .or_else(|| {
-                (item.item_type.as_deref() == Some("CommandBarButton"))
+                (in_auto_command_bar && item.item_type.as_deref() == Some("CommandBarButton"))
                     .then(|| native::format_implicit_extended_tooltip(&item.name))
             })
             .ok_or_else(|| anyhow!("a button with no extended tooltip is not measured"))?;
@@ -3042,6 +3045,7 @@ fn format_native_table_record(
             for child in &bar.child_items {
                 bar_children.push(format_native_child_item(
                     child,
+                    true,
                     data_paths,
                     command_ids,
                     items,
@@ -3066,6 +3070,7 @@ fn format_native_table_record(
     for column in columns {
         column_records.push(format_native_child_item(
             column,
+            false,
             data_paths,
             command_ids,
             items,
@@ -3973,6 +3978,7 @@ fn native_table_addition(
             "ContextMenu" if context_menu.is_none() => context_menu = Some(child),
             _ => child_records.push(format_native_child_item(
                 child,
+                false,
                 data_paths,
                 command_ids,
                 items,
@@ -7395,6 +7401,7 @@ fn format_native_form_body_with_bindings(
         for item in &bar.child_items {
             let (uuid, record) = format_native_child_item(
                 item,
+                true,
                 &data_paths,
                 &command_ids,
                 &items,
@@ -7489,6 +7496,7 @@ fn format_native_form_body_with_bindings(
     for item in properties.child_items.iter().filter(|item| item.depth == 0) {
         children.push(format_native_child_item(
             item,
+            false,
             &data_paths,
             &command_ids,
             &items,
@@ -28274,6 +28282,18 @@ mod tests {
             |xml: &str| super::compile_native_form_body_through(xml.as_bytes(), None, None, None);
         let body = compile(xml)?;
         assert!(body.contains("PrintExtendedTooltip"));
+        let outside = xml
+            .replace(
+                r#"<AutoCommandBar name="Bar" id="-1">"#,
+                r#"<AutoCommandBar name="Bar" id="-1"/>"#,
+            )
+            .replace("</AutoCommandBar>", "");
+        assert!(
+            compile(&outside)
+                .unwrap_err()
+                .to_string()
+                .contains("a button with no extended tooltip")
+        );
         let explicit = compile(&xml.replace(
             "</Button>",
             r#"<ExtendedTooltip name="Custom" id="4"/></Button>"#,
