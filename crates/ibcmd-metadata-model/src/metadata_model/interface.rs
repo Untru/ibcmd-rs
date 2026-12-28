@@ -116,11 +116,30 @@ fn validate_element(element: &super::xml::Element) -> Result<()> {
         element.name == Layout::KIND,
         "Interface object kind differs"
     );
+    let is_adopted = ibcmd_format_schema::interface::is_adopted_belonging(
+        element.child("Properties").and_then(|props| {
+            props.child_text(
+                ibcmd_format_schema::md_object::OBJECT_BELONGING_FIELD
+                    .xml
+                    .tag,
+            )
+        }),
+    );
+    let valid_children = if is_adopted {
+        element.children.iter().all(|child| {
+            ibcmd_format_schema::interface::is_adopted_child_element(
+                &child.name,
+                child.attrs.is_empty() && child.text.trim().is_empty(),
+            )
+        })
+    } else {
+        element.children.len() == 1
+    };
     ensure!(
         element.attrs.len() == 1
             && element.attr("uuid").is_some()
             && element.text.trim().is_empty()
-            && element.children.len() == 1,
+            && valid_children,
         "Interface unsupported object attributes, text or children"
     );
     let p = element
@@ -130,10 +149,19 @@ fn validate_element(element: &super::xml::Element) -> Result<()> {
         p.attrs.is_empty() && p.text.trim().is_empty(),
         "Interface invalid Properties"
     );
-    ensure!(
-        p.children.len() == 4,
-        "Interface requires Name, Synonym, Comment and Switchable"
-    );
+    if is_adopted {
+        ensure!(
+            p.children.iter().all(|child| {
+                ibcmd_format_schema::interface::is_adopted_property_element(&child.name)
+            }),
+            "Interface requires Name, Synonym, Comment and Switchable"
+        );
+    } else {
+        ensure!(
+            p.children.len() == 4,
+            "Interface requires Name, Synonym, Comment and Switchable"
+        );
+    }
     for name in ["Name", "Synonym", "Comment", "Switchable"] {
         ensure!(
             p.children_named(name).count() == 1,

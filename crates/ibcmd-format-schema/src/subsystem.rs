@@ -25,6 +25,14 @@ pub const SOURCE_FOLDER: &str = "Subsystems";
 /// Current revision tag of the `Subsystem` owner record.
 pub const RECORD_REVISION_TAG: &str = "22";
 
+/// Uncontrolled property defaults the adopted-object encoder writes when the
+/// source XML omitted them (measured in 8.3.27.2214).
+pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[
+    ("IncludeHelpInContents", "true"),
+    ("IncludeInCommandInterface", "true"),
+    ("Picture", ""),
+];
+
 /// Header fields inherited from `MdObject`, re-exported for callers.
 pub use crate::md_object::{F_COMMENT, F_NAME, F_SYNONYM};
 

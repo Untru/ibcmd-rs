@@ -206,13 +206,15 @@ fn admit_root(row: &Brace, object: &IrObject) -> Result<()> {
         .context("ExternalDataSource invalid identity wrapper")?;
     let decoded = ibcmd_ir::md_header::MdObjectHeader::decode(&Brace::List(header.to_vec()))?;
     ensure!(
-        decoded.belonging == ibcmd_ir::md_header::ObjectBelonging::Native
-            && decoded.extended_configuration_object.is_none()
-            && decoded.property_states.is_empty()
-            && decoded.added_values.is_empty()
-            && decoded.manual_check_properties.is_empty()
-            && decoded.action_on_configuration_object_missing
-                == ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::Auto,
+        (decoded.belonging == ibcmd_ir::md_header::ObjectBelonging::Adopted
+            && decoded.extended_configuration_object.is_some())
+            || (decoded.belonging == ibcmd_ir::md_header::ObjectBelonging::Native
+                && decoded.extended_configuration_object.is_none()
+                && decoded.property_states.is_empty()
+                && decoded.added_values.is_empty()
+                && decoded.manual_check_properties.is_empty()
+                && decoded.action_on_configuration_object_missing
+                    == ibcmd_format_schema::md_object::ActionOnConfigurationObjectMissing::Auto),
         "ExternalDataSource invalid header identity/tail"
     );
     let head = object.header.as_ref().context("missing EDS header")?;

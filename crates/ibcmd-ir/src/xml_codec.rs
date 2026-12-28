@@ -547,7 +547,7 @@ fn decode_xml_object_node_with_types(
         {
             bail!("WebSocketClient duplicate property {}", child.local);
         }
-        if is_strict_ws_client {
+        if is_strict_ws_client && !object.is_adopted() {
             validate_websocket_client_property(child, spec.value_kind)?;
         }
         let value = decode_xml_field(
@@ -579,7 +579,7 @@ fn decode_xml_object_node_with_types(
         );
     }
 
-    if is_strict_ws_client {
+    if is_strict_ws_client && !object.is_adopted() {
         for spec in schema.xml_fields_iter() {
             if matches!(
                 spec.brace,
@@ -792,6 +792,16 @@ fn validate_websocket_client_node_shape(obj_node: &XmlNode, uuid: &str) -> Resul
     }
     for child in &obj_node.children {
         if child.local == "Properties" {
+            continue;
+        }
+        if child.local == "InternalInfo"
+            && child.attrs.is_empty()
+            && child.text.trim().is_empty()
+            && child
+                .children
+                .iter()
+                .all(|entry| entry.local == "PropertyState")
+        {
             continue;
         }
         if child.local == "ChildObjects"
