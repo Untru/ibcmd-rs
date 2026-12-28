@@ -414,7 +414,7 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
 
     fn implicit_table_services(
         node: &XmlElement,
-        dynamic_lists: &std::collections::BTreeSet<&str>,
+        attributes: &[(&str, &str, bool)],
         next_id: &mut u64,
     ) -> Option<Vec<XmlNode>> {
         use ibcmd_schema::form_source_defaults::IMPLICIT_TABLE_ADDITIONS;
@@ -435,13 +435,18 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
             next_id,
             Vec::new(),
         )?];
-        let wants_additions = scalar(node, "DataPath")
-            .is_some_and(|path| dynamic_lists.contains(path))
-            && !elements(node).any(|child| {
-                IMPLICIT_TABLE_ADDITIONS
-                    .iter()
-                    .any(|(tag, _, _)| child.name().raw() == *tag)
-            });
+        let wants_additions = scalar(node, "DataPath").is_some_and(|path| {
+            attributes.iter().any(|&(name, ty, main)| {
+                (path == name && ty == "cfg:DynamicList")
+                    || ibcmd_schema::form_source_defaults::is_catalog_section_path(
+                        path, name, ty, main,
+                    )
+            })
+        }) && !elements(node).any(|child| {
+            IMPLICIT_TABLE_ADDITIONS
+                .iter()
+                .any(|(tag, _, _)| child.name().raw() == *tag)
+        });
         if wants_additions {
             for (tag, suffix, source_type) in IMPLICIT_TABLE_ADDITIONS {
                 let name = format!("{table}{suffix}");
@@ -489,7 +494,7 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
         parent: &str,
         parent_name: Option<&str>,
         grandparent: &str,
-        dynamic_lists: &std::collections::BTreeSet<&str>,
+        attributes: &[(&str, &str, bool)],
         next_id: &mut u64,
     ) -> Option<XmlElement> {
         if matches!(
@@ -511,15 +516,14 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
                         && follows_table_services(element)
                         && table_services.is_none()
                     {
-                        table_services =
-                            Some(implicit_table_services(node, dynamic_lists, next_id)?);
+                        table_services = Some(implicit_table_services(node, attributes, next_id)?);
                     }
                     complete_services(
                         element,
                         node.name().raw(),
                         own_name,
                         parent,
-                        dynamic_lists,
+                        attributes,
                         next_id,
                     )
                     .map(XmlNode::Element)
@@ -575,7 +579,7 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
             .unwrap_or(children.len());
         let table_services = match table_services {
             Some(services) => services,
-            None => implicit_table_services(node, dynamic_lists, next_id)?,
+            None => implicit_table_services(node, attributes, next_id)?,
         };
         children.splice(service_position..service_position, table_services);
         if grandparent == "AutoCommandBar"
@@ -624,20 +628,21 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
         return None;
     }
     let initial_id = max_item_id(root)?;
-    let dynamic_lists = elements(root)
+    let attributes: Vec<_> = elements(root)
         .filter(|node| node.name().raw() == "Attributes")
         .flat_map(elements)
-        .filter(|attribute| {
-            attribute.name().raw() == "Attribute"
-                && elements(attribute).any(|node| {
-                    node.name().raw() == "Type"
-                        && scalar(node, "v8:Type") == Some("cfg:DynamicList")
-                })
+        .filter(|attribute| attribute.name().raw() == "Attribute")
+        .filter_map(|attribute| {
+            let ty = elements(attribute).find(|node| node.name().raw() == "Type")?;
+            Some((
+                attr(attribute, "name")?,
+                scalar(ty, "v8:Type")?,
+                scalar(attribute, "MainAttribute") == Some("true"),
+            ))
         })
-        .filter_map(|attribute| attr(attribute, "name"))
         .collect();
     let mut next_id = initial_id;
-    let completed = complete_services(root, "", None, "", &dynamic_lists, &mut next_id)?;
+    let completed = complete_services(root, "", None, "", &attributes, &mut next_id)?;
     if next_id == initial_id {
         return None;
     }
@@ -770,6 +775,26 @@ mod tests {
         let actual = wrap(services, field_services);
         let eq = super::implicit_form_control_services_input_equal;
         assert!(eq(source.as_bytes(), actual.as_bytes()));
+        let object_table = |xml: &str| {
+            xml.replace(
+                "<DataPath>Rows</DataPath>",
+                "<DataPath>Book.Rows</DataPath>",
+            )
+            .replace("<Attribute name='Rows'", "<Attribute name='Book'")
+            .replace(
+                "cfg:DynamicList</v8:Type></Type>",
+                "cfg:CatalogObject.Books</v8:Type></Type><MainAttribute>true</MainAttribute>",
+            )
+        };
+        let before = object_table(&source);
+        let after = object_table(&actual);
+        assert!(eq(before.as_bytes(), after.as_bytes()));
+        for negative in ["Other.Rows", "Book.Rows.Other"] {
+            assert!(!eq(
+                before.replace("Book.Rows", negative).as_bytes(),
+                after.replace("Book.Rows", negative).as_bytes()
+            ));
+        }
         assert!(!eq(wrap(tooltip, "").as_bytes(), actual.as_bytes()));
         assert!(!eq(
             source.as_bytes(),

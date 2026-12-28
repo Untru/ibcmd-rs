@@ -3098,11 +3098,17 @@ fn format_native_table_record(
         && item.id.parse::<u64>().is_ok_and(|id| id > 0)
         && item.data_path.is_some()
         && additions.iter().all(Option::is_none)
-        && items
+        && (items
             .get(&item.name)
             .is_some_and(|target| target.dynamic_list)
-    {
-        native_implicit_dynamic_table_services(&item.name, &item.id)
+            || item.data_path.as_deref().is_some_and(|path| {
+                data_paths.attributes.iter().any(|attribute| {
+                    matches!(attribute.types.as_slice(), [ty] if
+                        ibcmd_schema::form_source_defaults::is_catalog_section_path(
+                            path, &attribute.name, ty, attribute.main_attribute == Some(true)))
+                })
+            })) {
+        native_implicit_table_services(&item.name, &item.id)
     } else {
         None
     };
@@ -3915,10 +3921,7 @@ fn native_root_property_bag(
     Ok(bag)
 }
 
-fn native_implicit_dynamic_table_services(
-    table: &str,
-    table_id: &str,
-) -> Option<(String, Vec<String>)> {
+fn native_implicit_table_services(table: &str, table_id: &str) -> Option<(String, Vec<String>)> {
     use ibcmd_form_native as native;
 
     let tooltip = native::format_implicit_extended_tooltip(table);
@@ -25666,8 +25669,7 @@ mod tests {
 
     #[test]
     fn dynamic_table_implicit_services_use_anonymous_ids_and_the_existing_table() {
-        let (tooltip, additions) =
-            super::native_implicit_dynamic_table_services("Rows", "42").unwrap();
+        let (tooltip, additions) = super::native_implicit_table_services("Rows", "42").unwrap();
         assert!(tooltip.starts_with("{12,{0},"));
         assert!(tooltip.contains("\"RowsExtendedTooltip\""));
         assert_eq!(additions.len(), 3);
