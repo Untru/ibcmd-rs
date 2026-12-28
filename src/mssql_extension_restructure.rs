@@ -151,7 +151,7 @@ fn id(e: &Element) -> Result<String> {
     uuid::Uuid::parse_str(s).context("metadata uuid is invalid")?;
     Ok(s.to_ascii_lowercase())
 }
-pub(crate) fn equal(a: &Element, b: &Element) -> bool {
+fn equal(a: &Element, b: &Element) -> bool {
     a.name == b.name
         && a.prefix == b.prefix
         && a.attrs == b.attrs
@@ -1106,6 +1106,69 @@ pub(crate) fn resource_defaults(register: &mut Element, resource: &str) -> Resul
             attrs: vec![("nil".into(), "true".into())],
             ..Element::default()
         });
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_register(
+    path: &Path,
+    element: &Element,
+    context: &DescriptorContext,
+) -> Result<Vec<u8>> {
+    use crate::metadata_model::{
+        ObjectXml, brace::serialize_row, compile_object, descriptor_for_dialect,
+    };
+    let object = ObjectXml {
+        kind: "InformationRegister",
+        path,
+        element,
+        uuid: element
+            .attr("uuid")
+            .context("register identity missing")?
+            .to_owned(),
+        name: element
+            .path(&["Properties", "Name"])
+            .context("register name missing")?
+            .text
+            .clone(),
+    };
+    let row = compile_object(&object, context)?;
+    Ok(serialize_row(&descriptor_for_dialect(row, "2.20")))
+}
+
+pub(crate) fn verify_register_export(
+    old: &Element,
+    new: &Element,
+    resource: &str,
+    exported: &Element,
+) -> Result<()> {
+    anyhow::ensure!(
+        boolean_register_update(old, exported)? == resource,
+        "compiled register changed its new resource identity"
+    );
+    let properties = |register: &Element| -> Result<Element> {
+        Ok(register
+            .child("ChildObjects")
+            .and_then(|c| {
+                c.children_named("Resource")
+                    .find(|r| r.attr("uuid") == Some(resource))
+            })
+            .and_then(|r| r.child("Properties"))
+            .context("missing Boolean resource")?
+            .clone())
+    };
+    let requested = properties(new)?;
+    let observed = properties(exported)?;
+    let mut names = BTreeSet::new();
+    for property in &requested.children {
+        anyhow::ensure!(
+            names.insert(&property.name)
+                && observed
+                    .child(&property.name)
+                    .is_some_and(|other| { equal(property, other) }),
+            "register resource did not retain {}",
+            property.name
+        );
     }
     Ok(())
 }
