@@ -312,6 +312,13 @@ impl BorrowedDescriptors {
                 None
             };
             let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
+            if shape.kind == "Subsystem"
+                && let Some(input) = owned_subsystem_input(&bytes)
+                    .map_err(|error| EdtError::new(format!("{path}: {error}")))?
+            {
+                result.staged_inputs.insert(path.to_owned(), input);
+                continue;
+            }
             if let Some(mut descriptor) = Descriptor::read(
                 shape,
                 folder,
@@ -1670,6 +1677,45 @@ impl Descriptor {
         let object = attach_states(root, object, &states)?;
         serialize(&document.with_root(replace_child(root, object)))
     }
+}
+
+// EDT also writes SubsystemExtension on a subsystem owned by the
+// extension. Its interface is carried by the regular optional CMI body.
+// Designer does not mark this subsystem as adopted or emit property states.
+fn owned_subsystem_input(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtError> {
+    let doc = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
+    let root = doc.root();
+    if attribute(root, "extendedConfigurationObject").is_some()
+        || child(root, "objectBelonging")?.is_some()
+        || root.name().local() != "Subsystem"
+        || namespace(&[root], root.name().prefix()) != Some(MDCLASS)
+    {
+        return Ok(None);
+    }
+    let controls = child(root, "extension")?;
+    if let Some(ext) = controls {
+        require_unqualified_element(&[root], ext)?;
+        crate::borrowed_children::check_binding_class(&[root, ext], ext, "SubsystemExtension")?;
+        for node in ext.children() {
+            if let Some(field) = crate::borrowed_children::field(node)? {
+                require_unqualified_element(&[root, ext], field)?;
+                if field.name().raw() != "commandInterface" {
+                    return Err(EdtError::new("unsupported owned subsystem control"));
+                }
+            }
+        }
+        if required_text(ext, "commandInterface")? != "Extended" {
+            return Err(EdtError::new(
+                "invalid owned subsystem commandInterface state",
+            ));
+        }
+    } else if namespace(&[root], Some("mdclassExtension")) != Some(EXTENSION) {
+        return Ok(None);
+    }
+    let staged = remove_child(root, "extension");
+    let attrs=staged.attributes().iter().filter(|attr| !matches!(attr.kind(), AttributeKind::Namespace(Some(prefix)) if prefix=="mdclassExtension" && attr.value()==EXTENSION)).cloned().collect();
+    let staged = XmlElement::with_parts(staged.name().clone(), attrs, staged.children().to_vec());
+    serialize(&doc.with_root(staged)).map(Some)
 }
 
 fn subsystem_parent(path: &str) -> Result<Option<String>, EdtError> {

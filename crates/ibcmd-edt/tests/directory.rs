@@ -881,6 +881,110 @@ fn chart_options() -> ConversionOptions {
 }
 
 #[test]
+fn owned_subsystem_command_interface_preserves_native_identity() {
+    let project = extension_adoption_fixture().join("edt");
+    let source = read_xml_source(&project, ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(project.join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            "<subsystems>Subsystem.Tools</subsystems></mdclass:Configuration>",
+        );
+    let config = replace_fixture_source(&source, config_path, config.as_bytes());
+    let ns = r#" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension""#;
+    let control = r#"<extension xsi:type="mdclassExtension:SubsystemExtension"><commandInterface>Extended</commandInterface></extension>"#;
+    let parent = "src/Subsystems/Tools/Tools.mdo";
+    let nested = "src/Subsystems/Tools/Subsystems/Items/Items.mdo";
+    let body = r#"<cmi:CommandInterface xmlns:cmi="http://g5.1c.ru/v8/dt/cmi">
+    <commandsVisibility><visibilityFragments>
+      <command>Catalog.Goods.StandardCommand.OpenList</command><visible><common>true</common></visible>
+    </visibilityFragments></commandsVisibility></cmi:CommandInterface>"#;
+    let build = |namespace: &str, state: &str| {
+        let mut entries = config.tree().entries().to_vec();
+        for (path, name, uuid, relation) in [
+            (
+                parent,
+                "Tools",
+                "24010000-0000-4000-8000-000000000001",
+                "<subsystems>Items</subsystems>",
+            ),
+            (
+                nested,
+                "Items",
+                "24010000-0000-4000-8000-000000000002",
+                "<parentSubsystem>Subsystem.Tools</parentSubsystem>",
+            ),
+        ] {
+            let text = format!(
+                r#"<mdclass:Subsystem xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"{namespace} uuid="{uuid}">
+                <name>{name}</name>{state}<includeInCommandInterface>true</includeInCommandInterface>{relation}
+            </mdclass:Subsystem>"#
+            );
+            entries.push(
+                SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.into_bytes()).unwrap(),
+            );
+        }
+        entries.push(
+            SourceEntry::from_bytes(
+                SourcePath::new("src/Subsystems/Tools/Subsystems/Items/CommandInterface.cmi")
+                    .unwrap(),
+                body.as_bytes().to_vec(),
+            )
+            .unwrap(),
+        );
+        let p = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+        let manifest = "DT-INF/PROJECT.PMF";
+        let pmf = std::fs::read_to_string(project.join(manifest))
+            .unwrap()
+            .replace("8.5.1", "8.3.27");
+        replace_fixture_source(p.tree(), manifest, pmf.as_bytes())
+    };
+    let opts = ConversionOptions {
+        edt_version: "2026.1".into(),
+        ..chart_options()
+    };
+    let input = build(ns, control);
+    let memory = edt_to_xml(&input, &opts).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let installed = temp.path().join("edt");
+    publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+    let disk = read_directory_source(&installed)
+        .unwrap()
+        .edt_to_xml(&opts)
+        .unwrap();
+    let tree = read_xml_source(disk.stage_root(), ReaderLimits::default()).unwrap();
+    assert_adoption_fixture(&tree, &memory.tree);
+    for path in [
+        "Subsystems/Tools.xml",
+        "Subsystems/Tools/Subsystems/Items.xml",
+        "Subsystems/Tools/Subsystems/Items/Ext/CommandInterface.xml",
+    ] {
+        let entry = tree
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str() == path)
+            .unwrap_or_else(|| panic!("{path}"));
+        let xml = std::str::from_utf8(entry.bytes()).unwrap();
+        assert!(!xml.contains("Adopted"));
+        if path.ends_with("CommandInterface.xml") {
+            assert!(xml.contains("Catalog.Goods.StandardCommand.OpenList"));
+        }
+    }
+    for decl in [ns, ""] {
+        let plain = edt_to_xml(&build(decl, ""), &opts).unwrap();
+        assert_adoption_fixture(&plain.tree, &tree);
+    }
+    for bad in [
+        control.replace("Extended", "Checked"),
+        control.replace("SubsystemExtension", "CatalogExtension"),
+        control.replace("</extension>", "<content>Extended</content></extension>"),
+    ] {
+        assert!(edt_to_xml(&build(ns, &bad), &opts).is_err());
+    }
+}
+
+#[test]
 fn edt_extension_adoption_retains_chart_manager_module() {
     use ibcmd_core::{artifact::ProfileId, diagnostic::ObjectPath};
     use ibcmd_xml::{MetadataRegistry, XmlReader, decode_source_metadata_envelope};
