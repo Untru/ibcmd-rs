@@ -159,6 +159,7 @@ fn run(request: &super::super::parse::ApplyRequest, config: &ConnectionConfig) -
 }
 
 pub(super) struct Selected {
+    pub register: Option<Box<file_register::Update>>,
     pub id: [u8; 16],
     pub old_digest: [u8; 20],
     pub new_digest: [u8; 20],
@@ -211,13 +212,19 @@ fn verify_overlay(
     base: BaseIndexProvider,
     backend: &'static str,
     temporary: Option<&Path>,
-) -> Result<bool> {
+) -> Result<(bool, Option<Box<file_register::Update>>)> {
     with_private_payload(temporary, |scratch| {
         let old = scratch.join("active");
         let edited = scratch.join("edited");
         let report = active.render(&old, base.clone(), backend)?;
         staged.render(&edited, base, backend)?;
-        let expected = overlay(active, &old, &edited, &report)?;
+        let expected = overlay(
+            active,
+            &old,
+            &edited,
+            &report,
+            backend == "storage:file-configcas" && active.version == Version::V2_20,
+        )?;
         let reference = expected.as_ref().unwrap_or(active);
         let mut decoder =
             PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source);
@@ -243,7 +250,10 @@ fn verify_overlay(
                     })?;
             }
         }
-        Ok(expected.is_some())
+        Ok((
+            expected.is_some(),
+            expected.and_then(|archive| archive.register),
+        ))
     })
 }
 
@@ -344,7 +354,7 @@ pub(super) fn prepare_member(
     }
     let old_digest: [u8; 20] = sha1::Sha1::digest(&member.active.rows["configinfo"]).into();
     let new_digest: [u8; 20] = sha1::Sha1::digest(&staged.rows["configinfo"]).into();
-    let changed = verify_overlay(&member.active, &staged, base, backend, temporary)?;
+    let (changed, register) = verify_overlay(&member.active, &staged, base, backend, temporary)?;
     ensure!(
         changed == (old_digest != new_digest),
         "prepared manifest digest differs from independently allowed edit"
@@ -365,6 +375,7 @@ pub(super) fn prepare_member(
         }
     }
     Ok(Some(Selected {
+        register,
         id: member.physical_id,
         old_digest,
         new_digest,

@@ -1,7 +1,9 @@
-//! Existing local extension staging, never registration or activation.
+//! Local extension archives and backend-specific publication adapters.
 pub(crate) mod activation;
 mod file;
+mod file_register;
 mod mssql;
+pub(crate) use mssql::{apply_first, stage_xml_first};
 mod physical_census;
 mod postgres;
 pub(super) mod source;
@@ -59,6 +61,7 @@ fn copy_rows(rows: &BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<String, Vec<u8
 
 #[derive(Debug)]
 pub(super) struct Archive {
+    register: Option<Box<file_register::Update>>,
     pub(super) rows: BTreeMap<String, Vec<u8>>,
     pub(super) manifest: CasManifest,
     pub(super) version: Version,
@@ -144,6 +147,7 @@ impl Archive {
             decoder.verify_with_check(PayloadEncoding::RawDeflate, bytes, &mut check)?;
         }
         Ok(Self {
+            register: None,
             rows,
             manifest,
             version,
@@ -208,7 +212,11 @@ impl StagePlan {
             member.active.rows.keys().eq(candidate.rows.keys()),
             "unmodeled extension logical census change"
         );
-        let prefix = extension_namespace_prefix(member.physical_id);
+        self.stage_archive(member.name, member.physical_id, candidate)
+    }
+
+    fn stage_archive(&mut self, name: String, id: [u8; 16], candidate: Archive) -> Result<()> {
+        let prefix = extension_namespace_prefix(id);
         for (name, data) in candidate.rows {
             crate::cancel::check()?;
             let physical = format!("{prefix}__{name}");
@@ -219,18 +227,19 @@ impl StagePlan {
             );
             self.rows.insert(physical, data);
         }
-        self.changed.push(member.name);
+        self.changed.push(name);
         Ok(())
     }
 }
 
-/// Only existing ordinary module text and the measured scalar root Version.
-/// All other rows, including protected/opaque module storage, are retained.
+/// Only the named File route may prepare a register migration. SQL and
+/// ordinary bundle overlays must never authorize structural publication.
 fn overlay(
     active: &Archive,
     old: &Path,
     edited: &Path,
     report: &StorageImageSourceExportReport,
+    file_register: bool,
 ) -> Result<Option<Archive>> {
     let diff = crate::load::diff_trees(old, edited)?;
     let normalized = crate::mssql_extension_tree_load::diff_trees_normalized(old, edited)?;
@@ -241,10 +250,33 @@ fn overlay(
     let keys = crate::load::keys_by_output(report);
     let mut rows = copy_rows(&active.rows)?;
     let mut touched = BTreeSet::new();
+    let mut register = None;
     for path in diff.changed {
         crate::cancel::check()?;
         match path.as_str() {
             "ConfigDumpInfo.xml" => continue, // derived from the complete validated graph
+            _ if file_register
+                && path.starts_with("InformationRegisters/")
+                && path.ends_with(".xml")
+                && path.matches('/').count() == 1 =>
+            {
+                let key = keys
+                    .get(&path)
+                    .context("register storage identity missing")?;
+                ensure!(
+                    register.is_none() && touched.insert(key.clone()),
+                    "only one File register can be updated"
+                );
+                let (update, packed) = file_register::compile(
+                    old,
+                    edited,
+                    &path,
+                    key,
+                    rows.get(key).context("missing active register")?,
+                )?;
+                rows.insert(key.clone(), packed);
+                register = Some(Box::new(update));
+            }
             "Configuration.xml" => {
                 let before = fs::read(old.join(&path))?;
                 let after = fs::read(edited.join(&path))?;
@@ -325,6 +357,12 @@ fn overlay(
     if touched.is_empty() || rows == active.rows {
         return Ok(None);
     }
+    let mut candidate = rebuild_manifest(active, rows)?;
+    candidate.register = register;
+    Ok(Some(candidate))
+}
+
+fn rebuild_manifest(active: &Archive, mut rows: BTreeMap<String, Vec<u8>>) -> Result<Archive> {
     rows.remove("configinfo");
     let mut content = Vec::new();
     content.try_reserve_exact(rows.len())?;
@@ -338,13 +376,12 @@ fn overlay(
         &mut || crate::cancel::check().map_err(|error| error.to_string()),
     )?;
     let packed = crate::module_blob::deflate_raw(&manifest)?;
-    let candidate = Archive::admit(
+    Archive::admit(
         content
             .into_iter()
             .map(|row| (row.logical_name, row.binary_data))
             .chain(std::iter::once(("configinfo".to_owned(), packed))),
-    )?;
-    Ok(Some(candidate))
+    )
 }
 
 fn prove_tree(expected: &Path, actual: &Path) -> Result<()> {
@@ -390,6 +427,10 @@ impl Input {
             );
         }
         match self {
+            Self::Bundle(source) if source.selected.is_some() => ensure!(
+                source.names.is_subset(&exact),
+                "named extension is not in the existing registry"
+            ),
             Self::Bundle(source) => ensure!(
                 exact == source.names,
                 "extension bundle must name the complete existing registry"
@@ -419,6 +460,14 @@ impl Input {
         if matches!(self, Self::Named{name,..} if *name != member.name) {
             return Ok(None);
         }
+        if let Self::Bundle(source) = self
+            && source
+                .selected
+                .as_ref()
+                .is_some_and(|name| name != &member.name)
+        {
+            return Ok(None);
+        }
         with_private_payload(temporary, |scratch| {
             let old = scratch.join("active");
             let next = scratch.join("edited");
@@ -427,10 +476,20 @@ impl Input {
             match self {
                 Self::Bundle(source) => {
                     source.copy_child(&member.name, &next)?;
-                    let candidate = overlay(&member.active, &old, &next, &report)?;
+                    let candidate = overlay(
+                        &member.active,
+                        &old,
+                        &next,
+                        &report,
+                        source.selected.is_some() && version == Version::V2_20,
+                    )?;
                     if let Some(candidate) = &candidate {
                         candidate.render(&output, base, backend)?;
-                        prove_tree(&next, &output)?;
+                        if let Some(update) = &candidate.register {
+                            update.verify_export(&next, &output)?;
+                        } else {
+                            prove_tree(&next, &output)?;
+                        }
                     } else {
                         prove_tree(&next, &old)?;
                     }
@@ -443,7 +502,7 @@ impl Input {
                         "CFE identity or complete logical census differs from selected extension"
                     );
                     archive.render(&next, base.clone(), backend)?;
-                    let expected = overlay(&member.active, &old, &next, &report)?;
+                    let expected = overlay(&member.active, &old, &next, &report, false)?;
                     let reference = expected.as_ref().unwrap_or(&member.active);
                     // Every imported logical body must equal the independently
                     // built allowed overlay, including unseen stored headers.
@@ -590,6 +649,35 @@ pub(crate) fn import(request: &ImportAllExtensionsRequest) -> Result<Report> {
     let _engine = ibcmd_cancel::engine();
     let input = Input::Bundle(SourceBundle::open(&request.path)?);
     run(&request.common, input)
+}
+
+pub(super) fn import_file(request: &super::parse::ImportRequest) -> Result<Report> {
+    let _engine = ibcmd_cancel::engine();
+    let common = &request.common;
+    ensure!(
+        !request.base_free
+            && !request.no_verify
+            && request.source_format == super::parse::ImportSourceFormat::Xml,
+        "named File extension import requires a verified XML overlay"
+    );
+    ensure!(
+        common.cluster_id.is_none() && common.infobase_id.is_none(),
+        "named File extension import requires a direct database path"
+    );
+    let config = resolve(common)?;
+    ensure!(
+        config.file_infobase.is_some()
+            && super::first_profile::existing_platform(common, &config)?
+                .is_some_and(|p| p.display() == "8.3.27.2214"),
+        "named File extension import requires 8.3.27.2214"
+    );
+    let name = common
+        .extension
+        .as_deref()
+        .context("missing extension name")?;
+    validate_name(name)?;
+    let source = SourceBundle::open_xml(Path::new(&request.path), Some(name.to_owned()))?;
+    run(common, Input::Bundle(source))
 }
 
 pub(super) fn run_all(mut request: ImportAllExtensionsRequest) -> i32 {

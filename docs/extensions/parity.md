@@ -670,7 +670,7 @@ bash F:/ibcmd/lab/05/ext/tools/main_regress.sh bsp8327 <run>
 
 Issue #578 adds standard `infobase config import/apply --extension` on exact
 8.5.1.1150 and 8.3.27.2214, using the existing verified overlay and SQL CAS
-publisher. The extension must already exist and be active. Maintain its Version.
+publisher. For an update the extension must already exist and be active. Maintain its Version.
 Body, form, template and dotted Version edits retain the existing route.
 Issue #582 additionally supports measured additive extension schema updates:
 new own catalogs and independent nonperiodical information registers, an added
@@ -697,7 +697,23 @@ requires a separate measurement.
 
 Release-only selectors such as 8.5.1 cannot select a SQL extension writer. See the [8.5.1.1529 native twin measurement](../../openspec/changes/enable-extension-apply-851150/evidence/native-publication-851529.md).
 
-Both commands require explicit cluster/infobase IDs. Direct SQL commands use
+For a **first installation** (#1555), the measured SQL Server profile is
+8.3.27.2214. Start with an applied main configuration, empty extension storage
+and no data separation. Supply a complete named XML tree to
+`infobase config import --extension=NAME` or an unsigned 80327 CFE to
+`infobase config load --extension=NAME`. The latter can stage without RAS.
+Use `infobase config apply --extension=NAME --force --dynamic=disable`
+with the matching cluster and infobase IDs. Both paths prepare the same
+schema before writing any stage. The registry, content, X1 tables and
+extension services are published together on exclusive apply. The
+[2214 control and lifecycle](../../openspec/changes/add-mssql-first-extension/evidence/2214.md)
+cover owned catalogs, documents, an enum, constants, independent nonperiodic
+registers and non-predefined jobs. Predefined data, tableless-only first
+installs and unsupported schema shapes are refused. Use the XML import and
+apply route above for a subsequent structural update. A repeated standalone
+CFE load has separate settled-storage requirements.
+
+XML import and apply require explicit cluster/infobase IDs. Direct SQL commands use
 `rac infobase summary info`, which requires no infobase application account.
 The agent's exact build and the selected SQL database's storage fingerprint
 remain independently checked. Summary confirms the registration UUID exists

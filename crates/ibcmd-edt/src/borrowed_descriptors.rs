@@ -229,6 +229,49 @@ fn simple_reference(reference: &str, prefix: &str) -> bool {
     })
 }
 
+// Unlike the flat references of subsystems and functional options, each
+// CommonAttribute item carries its own use mode. The ordinary codec writes
+// these pairs in source order and checks their exact structure.
+fn validate_attribute_content(root: &XmlElement) -> Result<(), EdtError> {
+    let mut seen = BTreeSet::new();
+    for node in root.children() {
+        let XmlNode::Element(item) = node else {
+            continue;
+        };
+        if item.name().raw() != "content" {
+            continue;
+        }
+        for child in item.children() {
+            if let XmlNode::Element(field) = child {
+                require_unqualified_element(&[root, item], field)?;
+            }
+        }
+        let reference = required_text(item, "metadata")?;
+        let mode = required_text(item, "use")?;
+        if !reference
+            .split_once('.')
+            .is_some_and(|(kind, name)| simple_reference(kind, "") && simple_reference(name, ""))
+            || !seen.insert(reference)
+        {
+            return Err(EdtError::new(
+                "invalid adopted common attribute content reference",
+            ));
+        }
+        if ibcmd_format_schema::common_attribute::CONTENT_USE_VALUES
+            .from_edt(Some(&mode))
+            .is_none()
+        {
+            return Err(EdtError::new(
+                "invalid adopted common attribute content use",
+            ));
+        }
+    }
+    if seen.is_empty() {
+        return Err(EdtError::new("extended common attribute has no content"));
+    }
+    Ok(())
+}
+
 pub(crate) fn is_valid_command_group(group: &str) -> bool {
     (group.trim() == group
         && ibcmd_format_schema::form_commands::common_command_group_uuid(group).is_some())
@@ -312,6 +355,13 @@ impl BorrowedDescriptors {
                 None
             };
             let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
+            if shape.kind == "Subsystem"
+                && let Some(input) = owned_subsystem_input(&bytes)
+                    .map_err(|error| EdtError::new(format!("{path}: {error}")))?
+            {
+                result.staged_inputs.insert(path.to_owned(), input);
+                continue;
+            }
             if let Some(mut descriptor) = Descriptor::read(
                 shape,
                 folder,
@@ -1105,9 +1155,25 @@ impl Descriptor {
         if Some(own) == base {
             return Err(EdtError::new("self-referential adopted descriptor UUID"));
         }
-        let controls = controls
-            .ok_or_else(|| EdtError::new("adopted descriptor is missing extension controls"))?;
-        let states = Self::validate_controls(shape, root, controls, base.is_some())?;
+        let states = match controls {
+            Some(controls) => Self::validate_controls(shape, root, controls, base.is_some())?,
+            // EDT can borrow the base picture by UUID alone. The sidecar
+            // check below still rejects an image without a Picture state.
+            None if shape.kind == "CommonPicture"
+                && base.is_some()
+                && !root.children().iter().any(|node| {
+                    matches!(node, XmlNode::Element(prop)
+                    if !matches!(prop.name().raw(), "name" | "objectBelonging"))
+                }) =>
+            {
+                Controls::default()
+            }
+            None => {
+                return Err(EdtError::new(
+                    "adopted descriptor is missing extension controls",
+                ));
+            }
+        };
         let extended_content = states.extended_content;
         let extended_synonym = states.extended_synonym;
         let extended_default_form = states.extended_default_form;
@@ -1126,6 +1192,7 @@ impl Descriptor {
             ));
         }
         let checked_type = if has_type_extension(shape.kind) {
+            let controls = controls.ok_or_else(|| EdtError::new("missing type controls"))?;
             let extension = child(controls, "typeExtension")?
                 .ok_or_else(|| EdtError::new("adopted descriptor lacks typeExtension"))?;
             Some(borrowed_type::checked_type(root, controls, extension)?)
@@ -1314,7 +1381,9 @@ impl Descriptor {
         if let Some(checked_type) = checked_type {
             nodes.push(XmlNode::Element(checked_type));
         }
-        if extended_content {
+        if extended_content && shape.kind == "CommonAttribute" {
+            validate_attribute_content(&sparse)?;
+        } else if extended_content {
             let mut content = BTreeSet::new();
             for node in sparse.children() {
                 if let XmlNode::Element(field) = node
@@ -1518,11 +1587,13 @@ impl Descriptor {
                 states.extended_command_interface = true;
                 continue;
             }
-            if matches!(shape.kind, "FunctionalOption" | "Subsystem") && name == "content" {
+            if matches!(
+                shape.kind,
+                "CommonAttribute" | "FunctionalOption" | "Subsystem"
+            ) && name == "content"
+            {
                 if states.extended_content || leaf_text(field)? != "Extended" {
-                    return Err(EdtError::new(
-                        "invalid adopted functional option content state",
-                    ));
+                    return Err(EdtError::new("invalid adopted descriptor content state"));
                 }
                 states.extended_content = true;
                 continue;
@@ -1604,10 +1675,10 @@ impl Descriptor {
             ));
         }
         let mut sparse = properties.clone();
-        let retained = if self.controls.extended_content || self.shape.kind == "Subsystem" {
-            Some("Content")
-        } else if has_type_extension(self.shape.kind) {
+        let retained = if has_type_extension(self.shape.kind) {
             Some("Type")
+        } else if self.controls.extended_content || self.shape.kind == "Subsystem" {
+            Some("Content")
         } else if self.shape.kind == "CommonForm" {
             Some("FormType")
         } else {
@@ -1618,6 +1689,7 @@ impl Descriptor {
                 let name = field.name().raw();
                 let preserve = matches!(name, "Name" | "Comment")
                     || Some(name) == retained
+                    || self.controls.extended_content && name == "Content"
                     || self.controls.checked_properties.contains(name)
                     || self.controls.extended_synonym && name == "Synonym"
                     || self.controls.extended_default_form && name == "DefaultForm"
@@ -1670,6 +1742,45 @@ impl Descriptor {
         let object = attach_states(root, object, &states)?;
         serialize(&document.with_root(replace_child(root, object)))
     }
+}
+
+// EDT also writes SubsystemExtension on a subsystem owned by the
+// extension. Its interface is carried by the regular optional CMI body.
+// Designer does not mark this subsystem as adopted or emit property states.
+fn owned_subsystem_input(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtError> {
+    let doc = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
+    let root = doc.root();
+    if attribute(root, "extendedConfigurationObject").is_some()
+        || child(root, "objectBelonging")?.is_some()
+        || root.name().local() != "Subsystem"
+        || namespace(&[root], root.name().prefix()) != Some(MDCLASS)
+    {
+        return Ok(None);
+    }
+    let controls = child(root, "extension")?;
+    if let Some(ext) = controls {
+        require_unqualified_element(&[root], ext)?;
+        crate::borrowed_children::check_binding_class(&[root, ext], ext, "SubsystemExtension")?;
+        for node in ext.children() {
+            if let Some(field) = crate::borrowed_children::field(node)? {
+                require_unqualified_element(&[root, ext], field)?;
+                if field.name().raw() != "commandInterface" {
+                    return Err(EdtError::new("unsupported owned subsystem control"));
+                }
+            }
+        }
+        if required_text(ext, "commandInterface")? != "Extended" {
+            return Err(EdtError::new(
+                "invalid owned subsystem commandInterface state",
+            ));
+        }
+    } else if namespace(&[root], Some("mdclassExtension")) != Some(EXTENSION) {
+        return Ok(None);
+    }
+    let staged = remove_child(root, "extension");
+    let attrs=staged.attributes().iter().filter(|attr| !matches!(attr.kind(), AttributeKind::Namespace(Some(prefix)) if prefix=="mdclassExtension" && attr.value()==EXTENSION)).cloned().collect();
+    let staged = XmlElement::with_parts(staged.name().clone(), attrs, staged.children().to_vec());
+    serialize(&doc.with_root(staged)).map(Some)
 }
 
 fn subsystem_parent(path: &str) -> Result<Option<String>, EdtError> {

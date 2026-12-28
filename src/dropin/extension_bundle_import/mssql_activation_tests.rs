@@ -169,6 +169,7 @@ fn fixture(version: Version, marker: bool) -> ExistingCapture {
         stage,
         registry,
         selected: Some(activation::Selected {
+            register: None,
             id: [1; 16],
             old_digest,
             new_digest,

@@ -29,6 +29,18 @@ class InstallationChecks(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     lab.retained_state(changed, changed)
 
+    def test_2214_requires_confirmed_services_only_after_activation(self):
+        active = dict.fromkeys(lab.TABLES, 0)
+        active.update(Config=11, ConfigCAS=52, _ExtensionsInfo=1, _ExtensionsRestruct=5)
+        lab.require_active_counts(active, "8.3.27.2214")
+        for table, bad_count in (("_ExtensionsRestruct", 0), ("_ExtensionsRestruct", 6),
+                                 ("_ExtensionsRestructNGS", 1), ("_ExtensionsInfoNGS", 1),
+                                 ("ConfigCASSave", 1), ("_ExtensionsInfo", 2)):
+            with self.subTest(table=table, count=bad_count), self.assertRaises(ValueError):
+                lab.require_active_counts({**active, table: bad_count}, "8.3.27.2214")
+        with self.assertRaises(ValueError):
+            lab.require_active_counts(active, "8.5.1.1150")
+
     def test_never_drop_an_existing_or_replaced_database(self):
         for responses in ([ValueError("collision")], ["", "a"*64, "b"*64]):
             with patch.object(lab, "sql", side_effect=responses) as sql:

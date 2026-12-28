@@ -22,16 +22,18 @@ const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 pub(crate) fn normalize_edt_form(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtError> {
     let contains = |token: &[u8]| bytes.windows(token.len()).any(|word| word == token);
     let explicit_visibility = contains(b"userVisible") && contains(b">false<");
-    let catalog_handler = contains(b"CatalogFormExtInfo") && contains(b"OnCreateAtServer");
+    let catalog_handler = contains(b"CatalogFormExtInfo");
+    let start_choice = contains(b"StartChoice") && contains(b"InputFieldExtInfo");
     let auto_fill = contains(b"autoCommandBar") && contains(b"<autoFill>false</autoFill>");
     let comments = contains(b"<!--");
-    let columns = contains(b"<columns>");
-    let dynamic_table = contains(b"DynamicListTableExtInfo");
+    let attributes = contains(b"<attributes") || contains(b"<columns>");
+    let dynamic_table = contains(b"DynamicListTableExtInfo") || contains(b"DynamicListExtInfo");
     if !explicit_visibility
         && !catalog_handler
+        && !start_choice
         && !auto_fill
         && !comments
-        && !columns
+        && !attributes
         && !dynamic_table
     {
         return Ok(None);
@@ -42,13 +44,24 @@ pub(crate) fn normalize_edt_form(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtErr
         return Ok(None);
     }
     let mut changed = false;
-    let root = if explicit_visibility || columns || dynamic_table {
+    let root = if explicit_visibility || attributes || dynamic_table || start_choice {
         normalize_form_item(root, &mut Vec::new(), &mut changed)?
     } else {
         root.clone()
     };
     let root = if catalog_handler {
-        move_create_handler(&root, &mut changed)?
+        let form = move_create_handler(&root, &mut changed)?;
+        move_extension_handlers(
+            &form,
+            &[&form],
+            "CatalogFormExtInfo",
+            &[
+                "BeforeWriteAtServer",
+                "AfterWriteAtServer",
+                "OnReadAtServer",
+            ],
+            &mut changed,
+        )?
     } else {
         root
     };
@@ -162,6 +175,65 @@ fn move_create_handler(form: &XmlElement, changed: &mut bool) -> Result<XmlEleme
     Ok(form.with_children(nodes))
 }
 
+// Designer has one event list. Normalize the alternate EDT placement
+// only for handlers whose extension owner is known from the SDK.
+fn move_extension_handlers(
+    owner: &XmlElement,
+    scope: &[&XmlElement],
+    kind: &str,
+    names: &[&str],
+    changed: &mut bool,
+) -> Result<XmlElement, EdtError> {
+    let Some(info) = child(owner, "extInfo")? else {
+        return Ok(owner.clone());
+    };
+    let mut frames = scope.to_vec();
+    frames.push(info);
+    if !has_edt_form_type(&frames, info, kind) {
+        return Ok(owner.clone());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut moved = Vec::new();
+    let mut retained = Vec::new();
+    for (container, local) in [(info, false), (owner, true)] {
+        for node in container.children() {
+            if let XmlNode::Element(handler) = node
+                && handler.name().raw() == "handlers"
+                && handler.attributes().is_empty()
+                && let Some(name) = child(handler, "event")?.map(leaf_text).transpose()?
+                && names.contains(&name.as_str())
+            {
+                if !seen.insert(name.clone()) {
+                    let mut message = format!("duplicate {name} in {kind}/handlers");
+                    if kind == "InputFieldExtInfo"
+                        && let Some(field) = child(owner, "name")?
+                    {
+                        message.push_str(&format!(" for field {}", leaf_text(field)?));
+                    }
+                    return Err(EdtError::new(message));
+                }
+                if local {
+                    moved.push(node.clone());
+                    continue;
+                }
+            }
+            if local {
+                retained.push(node.clone());
+            }
+        }
+    }
+    if moved.is_empty() {
+        return Ok(owner.clone());
+    }
+    let mut nodes = info.children().to_vec();
+    nodes.extend(moved);
+    *changed = true;
+    Ok(replace_child(
+        &owner.with_children(retained),
+        info.with_children(nodes),
+    ))
+}
+
 /// Some EDT versions explicitly write false in the same roleless FormField
 /// visibility that the ordinary codec represents as an empty collection.
 fn normalize_form_item<'a>(
@@ -190,16 +262,44 @@ fn normalize_form_item<'a>(
             other => other.clone(),
         });
     }
-    if missing_column_access {
+    // Native Designer omits both unrestricted flags for ordinary EDT
+    // attributes without access nodes. An explicit empty flag means denial.
+    let attribute = scope.len() == 2 && element.name().raw() == "attributes";
+    if attribute || missing_column_access {
         for flag in ["view", "edit"] {
+            if child(element, flag)?.is_some() {
+                continue;
+            }
             let access = XmlElement::new(QName::new(flag).map_err(EdtError::source)?)
                 .with_children(vec![XmlNode::Element(value("common", "true")?)]);
             nodes.push(XmlNode::Element(access));
+            *changed = true;
         }
+    }
+    let mut result = element.with_children(nodes);
+    if is_field {
+        result = move_extension_handlers(
+            &result,
+            scope,
+            "InputFieldExtInfo",
+            &["StartChoice"],
+            changed,
+        )?;
+    }
+    // The EDT codec represents false by absence. Designer always writes
+    // DynamicDataRead, including false, in a dynamic list attribute.
+    if scope.len() == 3
+        && scope[1].name().raw() == "attributes"
+        && element.name().raw() == "extInfo"
+        && has_edt_form_type(scope, element, "DynamicListExtInfo")
+        && let Some(flag) = child(element, "dynamicDataRead")?
+        && flag.attributes().is_empty()
+        && matches!(flag.children(), [XmlNode::Text(t)] if t.value() == "false")
+    {
+        result = remove_child(&result, "dynamicDataRead");
         *changed = true;
     }
     scope.pop();
-    let mut result = element.with_children(nodes);
     if let Some(ext_info) = refresh_period {
         *changed = true;
         result = replace_child(&result, ext_info);
@@ -215,7 +315,14 @@ fn default_table_refresh_period(
     scope: &[&XmlElement],
     element: &XmlElement,
 ) -> Result<Option<XmlElement>, EdtError> {
-    if scope.len() != 2
+    let supported_parent = match scope {
+        [_, _] => true,
+        [_, group, _] => {
+            group.name().raw() == "items" && has_edt_form_type(&scope[..2], group, "FormGroup")
+        }
+        _ => false,
+    };
+    if !supported_parent
         || element.name().raw() != "items"
         || !has_edt_form_type(scope, element, "Table")
     {
@@ -224,7 +331,8 @@ fn default_table_refresh_period(
     let Some(info) = child(element, "extInfo")? else {
         return Ok(None);
     };
-    let ext_scope = [scope[0], element, info];
+    let mut ext_scope = scope.to_vec();
+    ext_scope.push(info);
     if info.attributes().len() != 1
         || !has_edt_form_type(&ext_scope, info, "DynamicListTableExtInfo")
         || !info
@@ -515,6 +623,59 @@ mod normalization_tests {
     use super::*;
 
     #[test]
+    fn explicit_false_dynamic_read_matches_the_native_default() {
+        let form = r#"<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <attributes><name>List</name><id>1</id><valueType><types>DynamicList</types></valueType>
+    <view><common>true</common></view><edit><common>true</common></edit>
+    <extInfo xsi:type="form:DynamicListExtInfo"><mainTable>Catalog.Books</mainTable><dynamicDataRead>false</dynamicDataRead></extInfo>
+  </attributes>
+</form:Form>"#;
+        for (flag, expected) in [("false", false), ("true", true)] {
+            let source = form.replace("false", flag);
+            let output = normalize_edt_form(source.as_bytes()).unwrap();
+            let body = read_form(
+                FormDialect::Edt,
+                output.as_deref().unwrap_or(source.as_bytes()),
+            )
+            .unwrap();
+            assert_eq!(
+                body.data_attributes[0]
+                    .dynamic_list
+                    .as_ref()
+                    .unwrap()
+                    .dynamic_data_read,
+                expected
+            );
+        }
+        for invalid in [
+            form.replace("false", "other"),
+            form.replace("DynamicListExtInfo", "OtherExtInfo"),
+            form.replace("dynamicDataRead>", "unknown>"),
+        ] {
+            assert!(normalize_edt_form(invalid.as_bytes()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn nested_dynamic_table_distinguishes_empty_and_missing_extensions() {
+        let xml = format!(
+            r#"<form:Form xmlns:form="{EDT_FORM}" xmlns:xsi="{XSI}"><items xsi:type="form:FormGroup">
+            <items xsi:type="form:Table"><name>A</name><id>2</id><extInfo xsi:type="form:DynamicListTableExtInfo"/></items>
+            <items xsi:type="form:Table"><name>B</name><id>3</id></items>
+        </items></form:Form>"#
+        );
+        let output = normalize_edt_form(xml.as_bytes()).unwrap().unwrap();
+        assert_eq!(
+            String::from_utf8(output)
+                .unwrap()
+                .matches("<autoRefreshPeriod>0</autoRefreshPeriod>")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn an_empty_dynamic_table_extension_stores_a_zero_refresh_period() {
         let source = format!(
             r#"<form:Form xmlns:form="{EDT_FORM}" xmlns:xsi="{XSI}">
@@ -565,6 +726,68 @@ mod normalization_tests {
     }
 
     #[test]
+    fn catalog_and_input_handlers_keep_one_owner() {
+        let source = r#"<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <items xsi:type="form:FormField">
+    <name>Product</name><id>1</id><userVisible><common>true</common></userVisible>
+    <handlers><event>OnChange</event><name>Changed</name></handlers>
+    <handlers><event>StartChoice</event><name>Choose</name></handlers>
+    <type>InputField</type><extInfo xsi:type="form:InputFieldExtInfo"/>
+  </items>
+  <handlers><event>OnOpen</event><name>Opened</name></handlers>
+  <handlers><event>BeforeWriteAtServer</event><name>Validate</name></handlers>
+  <handlers><event>AfterWriteAtServer</event><name>Refresh</name></handlers>
+  <handlers><event>OnReadAtServer</event><name>Read</name></handlers>
+  <extInfo xsi:type="form:CatalogFormExtInfo"/>
+</form:Form>"#.replace('\n',"\r\n");
+        let output = normalize_edt_form(source.as_bytes()).unwrap().unwrap();
+        let doc = XmlReader::from_slice(&output).unwrap();
+        let root = doc.root();
+        let item = child(root, "items").unwrap().unwrap();
+        let events = |node: &XmlElement| {
+            node.children()
+                .iter()
+                .filter_map(|n| match n {
+                    XmlNode::Element(e) if e.name().raw() == "handlers" => Some((
+                        leaf_text(child(e, "event").unwrap().unwrap()).unwrap(),
+                        leaf_text(child(e, "name").unwrap().unwrap()).unwrap(),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(events(root), [("OnOpen".into(), "Opened".into())]);
+        assert_eq!(events(item), [("OnChange".into(), "Changed".into())]);
+        assert_eq!(
+            events(child(item, "extInfo").unwrap().unwrap()),
+            [("StartChoice".into(), "Choose".into())]
+        );
+        assert_eq!(
+            events(child(root, "extInfo").unwrap().unwrap()),
+            [
+                ("BeforeWriteAtServer".into(), "Validate".into()),
+                ("AfterWriteAtServer".into(), "Refresh".into()),
+                ("OnReadAtServer".into(), "Read".into())
+            ]
+        );
+        read_form(FormDialect::Edt, &output).unwrap();
+        assert!(normalize_edt_form(&output).unwrap().is_none());
+        for (owner, event) in [
+            ("CatalogFormExtInfo", "AfterWriteAtServer"),
+            ("InputFieldExtInfo", "StartChoice"),
+        ] {
+            let token = format!(r#"{owner}"/>"#);
+            let bad=source.replace(&token,&format!(r#"{owner}"><handlers><event>{event}</event><name>Other</name></handlers></extInfo>"#));
+            let error = normalize_edt_form(bad.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains(event) && error.contains(owner), "{error}");
+            if owner == "InputFieldExtInfo" {
+                assert!(error.contains("Product"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn catalog_creation_event_uses_the_common_form_owner() {
         let source =
             include_bytes!("../tests/fixtures/extension-adoption/catalog-event-owner.form");
@@ -587,6 +810,28 @@ mod normalization_tests {
             ["OnReadAtServer", "OnCreateAtServer", "OnWriteAtServer"]
         );
         assert!(normalize_edt_form(&output).unwrap().is_none());
+    }
+
+    #[test]
+    fn missing_attribute_access_defaults_independently() {
+        for (access, view, edit) in [
+            ("", true, true),
+            ("<view/>", false, true),
+            ("<edit/>", true, false),
+            ("<view><common>true</common></view>", true, true),
+        ] {
+            let form = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <attributes><name>Note</name><id>1</id><valueType><types>Boolean</types></valueType>{access}</attributes>
+</form:Form>"#
+            );
+            let normalized = normalize_edt_form(form.as_bytes()).unwrap().unwrap();
+            let body = read_form(FormDialect::Edt, &normalized).unwrap();
+            let attr = &body.data_attributes[0];
+            assert_eq!((attr.view_common, attr.edit_common), (view, edit));
+            assert!(normalize_edt_form(&normalized).unwrap().is_none());
+        }
     }
 
     #[test]

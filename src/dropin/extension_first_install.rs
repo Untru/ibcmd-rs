@@ -646,7 +646,7 @@ pub fn check(args: &ExtensionFirstInstallCheckArgs) -> Result<FirstInstallReport
             .context("packed extension size overflow")
     })?;
     let blocker = if archive.manifest.identity().descriptor.is_empty() {
-        "initial registry and ordinary service lifecycle is not independently established"
+        "read-only preflight does not verify the build or hold an exclusive publication transaction"
     } else {
         "opaque initial manifest identity descriptor has no admitted persistent installation lifecycle"
     };
@@ -667,6 +667,49 @@ pub fn check(args: &ExtensionFirstInstallCheckArgs) -> Result<FirstInstallReport
         name: authored.as_ref().map(|identity| identity.name.clone()),
         version: authored.map(|identity| identity.version),
         registry,
+    })
+}
+
+pub(super) struct FirstSqlCandidate {
+    pub version: String,
+    pub purpose: i64,
+}
+
+/// Read registration properties from the verified projection, never from
+/// a user-selected directory name or a staged physical prefix.
+pub(super) fn first_sql_candidate(
+    archive: &Archive,
+    source: &Path,
+    name: &str,
+    registry_id: Uuid,
+) -> Result<FirstSqlCandidate> {
+    let manifest = archive.manifest.identity();
+    ensure!(
+        archive.version == Version::V2_20
+            && manifest.storage_format
+                == ibcmd_schema::extension_registry::SqlExtensionStorageLayout::SOURCE_8327_FORMAT
+            && manifest.descriptor.is_empty(),
+        "first SQL installation requires an unsigned 8.3.27 extension"
+    );
+    let identity = source_identity(source, archive)?;
+    check_candidate_id(Some(registry_id), identity.configuration_id)?;
+    ensure!(
+        identity.name == name && identity.version.len() <= u8::MAX as usize,
+        "first SQL installation requires the requested extension name and a counted Version"
+    );
+    let config = MetadataXml::parse(&std::fs::read(source.join("Configuration.xml"))?)?;
+    let purpose = match config
+        .object()?
+        .path(&["Properties", "ConfigurationExtensionPurpose"])
+        .map(|element| element.text.trim())
+    {
+        Some("Customization") => 1,
+        Some("AddOn") => 2,
+        _ => anyhow::bail!("unmeasured extension purpose for first installation"),
+    };
+    Ok(FirstSqlCandidate {
+        version: identity.version,
+        purpose,
     })
 }
 
@@ -742,6 +785,53 @@ mod tests {
             script_output: None,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn first_sql_install_checks_name_and_purpose_from_the_admitted_graph() {
+        let _export = crate::test_scratch::extension_export_lock();
+        let scratch = TestScratch::new("sql-first-extension");
+        let tree = scratch.join("source");
+        let temp = scratch.join("temp");
+        fs::create_dir(&temp).unwrap();
+        fixture(&tree, false);
+        let configuration = tree.join("Configuration.xml");
+        let source = fs::read_to_string(&configuration).unwrap();
+        fs::write(
+            &configuration,
+            source.replace("Version8_3_21", "Version8_3_27"),
+        )
+        .unwrap();
+        let archive = compile_tree(&tree, None, Version::V2_20, &temp).unwrap();
+        let identity = source_identity(&tree, &archive).unwrap();
+        let id = Uuid::new_v4();
+        let candidate = first_sql_candidate(&archive, &tree, &identity.name, id).unwrap();
+        assert_eq!(candidate.version, identity.version);
+        assert_eq!(candidate.purpose, 1);
+        assert!(first_sql_candidate(&archive, &tree, "Another", id).is_err());
+        assert!(
+            first_sql_candidate(&archive, &tree, &identity.name, identity.configuration_id)
+                .is_err()
+        );
+        let path = scratch.join("extension.cfe");
+        super::super::extension_save::write_test_cfe(archive.rows, &path).unwrap();
+        let mut source = SourceCfe::open(&path).unwrap();
+        let decoded = source.decode_requested(Some(Version::V2_20)).unwrap();
+        verify_cfe_source(&decoded, &tree, None, &temp).unwrap();
+        let from_cfe = first_sql_candidate(&decoded, &tree, &identity.name, id).unwrap();
+        assert_eq!(from_cfe.version, candidate.version);
+        assert_eq!(from_cfe.purpose, candidate.purpose);
+        drop(source);
+        fs::write(&path, &fs::read(&path).unwrap()[..8]).unwrap();
+        assert!(
+            SourceCfe::open(&path)
+                .and_then(|mut f| f.decode_requested(Some(Version::V2_20)))
+                .is_err()
+        );
+        let modern = scratch.join("modern");
+        fixture(&modern, true);
+        let other = compile_tree(&modern, None, Version::V2_21, &temp).unwrap();
+        assert!(first_sql_candidate(&other, &modern, &identity.name, id).is_err());
     }
 
     #[test]

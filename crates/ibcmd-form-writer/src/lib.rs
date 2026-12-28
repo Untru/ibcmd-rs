@@ -2339,6 +2339,7 @@ fn native_context_menu(
     for child in &menu.child_items {
         children.push(format_native_child_item(
             child,
+            false,
             data_paths,
             command_ids,
             items,
@@ -2362,6 +2363,7 @@ fn native_context_menu(
 #[allow(clippy::too_many_arguments)]
 fn format_native_child_item(
     item: &FormXmlChildItem,
+    in_auto_command_bar: bool,
     data_paths: &NativeDataPaths<'_>,
     command_ids: &BTreeMap<String, String>,
     items: &BTreeMap<String, NativeItemTarget>,
@@ -2410,6 +2412,7 @@ fn format_native_child_item(
         for child in item.child_items.iter() {
             records.push(format_native_child_item(
                 child,
+                false,
                 data_paths,
                 command_ids,
                 items,
@@ -2708,6 +2711,10 @@ fn format_native_child_item(
 
     if item.tag == "Button" {
         let tooltip = extended_tooltip
+            .or_else(|| {
+                (in_auto_command_bar && item.item_type.as_deref() == Some("CommandBarButton"))
+                    .then(|| native::format_implicit_extended_tooltip(&item.name))
+            })
             .ok_or_else(|| anyhow!("a button with no extended tooltip is not measured"))?;
         let command =
             native_button_command(item, command_ids, items, main_attribute_class, source)?;
@@ -3045,6 +3052,7 @@ fn format_native_table_record(
             for child in &bar.child_items {
                 bar_children.push(format_native_child_item(
                     child,
+                    true,
                     data_paths,
                     command_ids,
                     items,
@@ -3069,6 +3077,7 @@ fn format_native_table_record(
     for column in columns {
         column_records.push(format_native_child_item(
             column,
+            false,
             data_paths,
             command_ids,
             items,
@@ -3096,11 +3105,17 @@ fn format_native_table_record(
         && item.id.parse::<u64>().is_ok_and(|id| id > 0)
         && item.data_path.is_some()
         && additions.iter().all(Option::is_none)
-        && items
+        && (items
             .get(&item.name)
             .is_some_and(|target| target.dynamic_list)
-    {
-        native_implicit_dynamic_table_services(&item.name, &item.id)
+            || item.data_path.as_deref().is_some_and(|path| {
+                data_paths.attributes.iter().any(|attribute| {
+                    matches!(attribute.types.as_slice(), [ty] if
+                        ibcmd_schema::form_source_defaults::is_catalog_section_path(
+                            path, &attribute.name, ty, attribute.main_attribute == Some(true)))
+                })
+            })) {
+        native_implicit_table_services(&item.name, &item.id)
     } else {
         None
     };
@@ -3913,10 +3928,7 @@ fn native_root_property_bag(
     Ok(bag)
 }
 
-fn native_implicit_dynamic_table_services(
-    table: &str,
-    table_id: &str,
-) -> Option<(String, Vec<String>)> {
+fn native_implicit_table_services(table: &str, table_id: &str) -> Option<(String, Vec<String>)> {
     use ibcmd_form_native as native;
 
     let tooltip = native::format_implicit_extended_tooltip(table);
@@ -3976,6 +3988,7 @@ fn native_table_addition(
             "ContextMenu" if context_menu.is_none() => context_menu = Some(child),
             _ => child_records.push(format_native_child_item(
                 child,
+                false,
                 data_paths,
                 command_ids,
                 items,
@@ -7391,6 +7404,7 @@ fn format_native_form_body_with_bindings(
         for item in &bar.child_items {
             let (uuid, record) = format_native_child_item(
                 item,
+                true,
                 &data_paths,
                 &command_ids,
                 &items,
@@ -7485,6 +7499,7 @@ fn format_native_form_body_with_bindings(
     for item in properties.child_items.iter().filter(|item| item.depth == 0) {
         children.push(format_native_child_item(
             item,
+            false,
             &data_paths,
             &command_ids,
             &items,
@@ -25654,8 +25669,7 @@ mod tests {
 
     #[test]
     fn dynamic_table_implicit_services_use_anonymous_ids_and_the_existing_table() {
-        let (tooltip, additions) =
-            super::native_implicit_dynamic_table_services("Rows", "42").unwrap();
+        let (tooltip, additions) = super::native_implicit_table_services("Rows", "42").unwrap();
         assert!(tooltip.starts_with("{12,{0},"));
         assert!(tooltip.contains("\"RowsExtendedTooltip\""));
         assert_eq!(additions.len(), 3);
@@ -28255,6 +28269,38 @@ mod tests {
             body.contains(r#",12,{"B",1},"#),
             "expected AllowRootChoice=true (key 12 = true) in {body}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn command_bar_button_gets_only_the_missing_tooltip() -> anyhow::Result<()> {
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+        <AutoCommandBar name="Bar" id="-1"><ChildItems>
+        <Button name="Print" id="3"><Type>CommandBarButton</Type><CommandName>Form.Command.Print</CommandName></Button>
+        </ChildItems></AutoCommandBar><Attributes/>
+        <Commands><Command name="Print" id="1"><Action>Print</Action></Command></Commands>
+        </Form>"#;
+        let compile =
+            |xml: &str| super::compile_native_form_body_through(xml.as_bytes(), None, None, None);
+        let body = compile(xml)?;
+        assert!(body.contains("PrintExtendedTooltip"));
+        let outside = xml
+            .replace(
+                r#"<AutoCommandBar name="Bar" id="-1">"#,
+                r#"<AutoCommandBar name="Bar" id="-1"/>"#,
+            )
+            .replace("</AutoCommandBar>", "");
+        assert!(
+            compile(&outside)
+                .unwrap_err()
+                .to_string()
+                .contains("a button with no extended tooltip")
+        );
+        let explicit = compile(&xml.replace(
+            "</Button>",
+            r#"<ExtendedTooltip name="Custom" id="4"/></Button>"#,
+        ))?;
+        assert!(explicit.contains("Custom") && !explicit.contains("PrintExtendedTooltip"));
         Ok(())
     }
 

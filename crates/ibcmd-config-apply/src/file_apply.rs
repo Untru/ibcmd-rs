@@ -5,6 +5,7 @@ mod initial;
 mod repair;
 mod structural;
 mod tables;
+pub use tables::definition as table_definition;
 
 use std::path::{Path, PathBuf};
 

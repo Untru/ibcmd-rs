@@ -1348,6 +1348,11 @@ pub(crate) fn verify_source(
                         ))
                     || (n.ends_with("/Ext/Template.xml")
                         && ibcmd_xml::dcs_template_source_equivalent(expected, actual))
+                    || (n.starts_with("DataProcessors/")
+                        && !n["DataProcessors/".len()..].contains('/')
+                        && ibcmd_xml::source_defaults::metadata_source_input_equal(
+                            expected, actual,
+                        ))
                     || (n.ends_with("/Ext/Form.xml")
                         && form_source_roundtrip_matches(root, n, expected, actual, descriptors)
                             .unwrap_or(false))
