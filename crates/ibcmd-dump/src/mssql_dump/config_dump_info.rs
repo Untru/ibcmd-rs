@@ -1058,6 +1058,7 @@ fn build_config_dump_children(
             .ok()
         })
         .flatten();
+        let local_service_children = owner_service_child_refs(row);
         for (header, offset) in
             nested_headers_with_offsets_from_text(&row.text, &row.file_name, |_| true)
         {
@@ -1087,6 +1088,11 @@ fn build_config_dump_children(
                 eds_export.and_then(|eds| eds.reference_name(&header.uuid))
             {
                 name.to_owned()
+            } else if let Some(name) = local_service_children
+                .as_ref()
+                .and_then(|map| map.get(&header.uuid))
+            {
+                name.clone()
             } else if let Some(indexed) = object_refs.get(&header.uuid) {
                 if indexed
                     .strip_prefix(owner_name)

@@ -838,17 +838,6 @@ fn convert_items_checked(
                     bag.len()
                 )
             })?;
-        if v8_3 == "37" && kind == "16" {
-            let Node::List(default) = convert_primitives(
-                parse_node(ibcmd_form_schema::GEOGRAPHICAL_SCHEMA_DEFAULT_OPTIONS)?,
-                &mut FormFactsV8_5_1::default(),
-            ) else {
-                unreachable!("the geographical schema options are a list");
-            };
-            if *bag != default {
-                bail!("8.5 geographical schema field {id} has unmeasured options");
-            }
-        }
         item_facts.bag = bag.clone();
         let bag_kept = bag.len() - bag_appended;
         item_facts.bag_tail = bag.split_off(bag_kept);

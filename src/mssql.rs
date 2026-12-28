@@ -2291,6 +2291,17 @@ fn metadata_body_bootstrap_rows(
             false,
             "raw deflated body packer builds the Config blob directly from source bytes without reading the active Config row",
         )),
+        "Interface" => rows.extend(optional_body_bootstrap_row(
+            source_root,
+            properties,
+            object_path,
+            infer_interface_body_path(xml_path),
+            "0",
+            "raw_deflated_body",
+            BootstrapGeneration::CanGenerateWithoutBaseBlob,
+            false,
+            "Interface Ext/Interface.bin body is stored as raw deflated bytes directly from source without reading the active Config row",
+        )),
         "WSReference" => rows.extend(optional_body_bootstrap_row(
             source_root,
             properties,
@@ -2667,6 +2678,7 @@ fn template_bootstrap_rows(
     match kind {
         TemplateKind::DataCompositionAppearanceTemplate
         | TemplateKind::DataCompositionSchema
+        | TemplateKind::GeographicalSchema
         | TemplateKind::GraphicalSchema
         | TemplateKind::TextDocument => {
             if let Some(body_path) = infer_raw_deflated_template_body_path(xml_path, kind.as_str()) {
@@ -5882,6 +5894,14 @@ fn prepare_metadata_kind_body_rows(
             "XDTOPackage body",
             axes,
         ),
+        "Interface" => prepare_raw_deflated_body_row(
+            sql,
+            database,
+            infer_interface_body_path(xml_path),
+            properties,
+            "Interface body",
+            axes,
+        ),
         "WSReference" => prepare_ws_reference_body_row(xml_path, properties),
         "CommonTemplate" | "Template" => {
             prepare_template_body_row(sql, database, xml_path, xml, properties, source, axes)
@@ -6184,6 +6204,7 @@ fn prepare_template_body_row(
         }
         TemplateKind::DataCompositionAppearanceTemplate
         | TemplateKind::DataCompositionSchema
+        | TemplateKind::GeographicalSchema
         | TemplateKind::TextDocument => {
             let Some(body_path) = infer_raw_deflated_template_body_path(xml_path, kind.as_str())
             else {
@@ -11216,6 +11237,12 @@ fn infer_xdto_package_body_path(xml: &Path) -> PathBuf {
         .expect("XDTO-package route is registered")
 }
 
+fn infer_interface_body_path(xml: &Path) -> PathBuf {
+    SourceAssetRegistry
+        .source_path(xml, "Interface", SourceAssetRole::InterfaceBody)
+        .expect("Interface body route is registered")
+}
+
 fn infer_ws_reference_definition_path(xml: &Path) -> PathBuf {
     let reference_name = xml.file_stem().unwrap_or_default();
     xml.parent()
@@ -11226,6 +11253,9 @@ fn infer_ws_reference_definition_path(xml: &Path) -> PathBuf {
 }
 
 fn infer_raw_deflated_template_body_path(xml: &Path, template_type: &str) -> Option<PathBuf> {
+    if ibcmd_schema::external_named::is_geographical_schema_template_type(template_type) {
+        return Some(xml.with_extension("").join("Ext").join("Template.xml"));
+    }
     let file_name = match template_type {
         "DataCompositionAppearanceTemplate" => "Template.xml",
         "DataCompositionSchema" => "Template.xml",

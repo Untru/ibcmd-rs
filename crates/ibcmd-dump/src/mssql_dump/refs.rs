@@ -1080,6 +1080,12 @@ pub(super) trait ReferenceSink {
     fn insert(&mut self, uuid: String, reference: String);
 }
 
+impl ReferenceSink for BTreeMap<String, String> {
+    fn insert(&mut self, uuid: String, reference: String) {
+        BTreeMap::insert(self, uuid, reference);
+    }
+}
+
 impl ReferenceSink for MetadataObjectReferenceIndexes {
     fn insert(&mut self, uuid: String, reference: String) {
         MetadataObjectReferenceIndexes::insert(self, uuid, reference);
@@ -1599,6 +1605,47 @@ pub(super) fn insert_http_service_child_role_refs(
                 format!("{template_ref}.Method.{}", method.header.name),
             );
         }
+    }
+}
+
+/// Owner-scoped child reference map for `HTTPService` (`URLTemplate`, `Method`)
+/// and `WebService` (`Operation`, `Parameter`). Two services may reuse identical
+/// child UUIDs under different parents, so `ConfigDumpInfo` resolves children of
+/// the current owner row before consulting the global `object_refs` map.
+pub(super) fn owner_service_child_refs(row: &MetadataTextRow) -> Option<BTreeMap<String, String>> {
+    let header = row.header.as_ref()?;
+    match row.kind.as_deref()? {
+        kind if kind == ibcmd_format_schema::http_service::KIND => {
+            let mut map = BTreeMap::new();
+            insert_http_service_child_role_refs(&mut map, &row.text, &header.uuid, &header.name);
+            Some(map)
+        }
+        kind if kind == ibcmd_format_schema::web_service::KIND => {
+            let mut map = BTreeMap::new();
+            let operations =
+                nested_web_service_operation_headers_from_text(&row.text, &row.file_name);
+            for operation in &operations {
+                map.insert(
+                    operation.uuid.clone(),
+                    format!(
+                        "{}.{}.{}.{}",
+                        ibcmd_format_schema::web_service::KIND,
+                        header.name,
+                        ibcmd_format_schema::web_service::OPERATION_KIND,
+                        operation.name
+                    ),
+                );
+            }
+            insert_web_service_parameter_refs(
+                &mut map,
+                &row.text,
+                &row.file_name,
+                &header.name,
+                &operations,
+            );
+            Some(map)
+        }
+        _ => None,
     }
 }
 
@@ -3466,6 +3513,8 @@ pub(super) fn infer_template_type_from_body(bytes: &[u8]) -> Option<&'static str
         || text.starts_with("<?xml") && text.contains("<html")
     {
         Some("HTMLDocument")
+    } else if ibcmd_xml::looks_like_geographical_schema_blob_text(text) {
+        Some(ibcmd_schema::external_named::GEOGRAPHICAL_SCHEMA_TEMPLATE_TYPE)
     } else if looks_like_graphical_scheme_blob_text(text) {
         // Real ERP UH bytes: a `GraphicalSchema` Template body is not
         // always pre-serialized XML (the three markers above cover that
