@@ -65,7 +65,7 @@ fn form(field: &str, property: &str) -> String {
 }
 
 #[test]
-fn text_document_border_color_is_readable_but_has_no_measured_storage_mapping() {
+fn text_document_border_color_round_trips_through_option_slot_8() {
     let border = "<BorderColor>style:FormBackColor</BorderColor>";
     let xml = form("TextDocumentField", border).replace(
         "<Form ",
@@ -73,12 +73,8 @@ fn text_document_border_color_is_readable_but_has_no_measured_storage_mapping() 
     );
     parse_form_xml_body_properties(xml.as_bytes()).unwrap();
     let compile = |xml: &str| compile_native_form_body_through(xml.as_bytes(), None, None, None);
-    let Err(error) = compile(&xml) else {
-        panic!("TextDocumentField.BorderColor was accepted without a measured storage mapping")
-    };
-    let message = format!("{error:#}");
-    let expected = "TextDocumentField property <BorderColor> has no measured storage mapping";
-    assert!(message.contains(expected), "{message}");
+    let compiled = compile(&xml).unwrap();
+    assert!(export_form(&compiled).contains(border));
 
     let control = compile(&xml.replace(border, "")).unwrap();
     assert!(!export_form(&control).contains("<BorderColor>"));

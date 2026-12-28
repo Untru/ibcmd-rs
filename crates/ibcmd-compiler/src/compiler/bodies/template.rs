@@ -304,6 +304,11 @@ pub fn compile_evidenced_template_with_source_policy(
             )
             .map_err(|error| TemplateCodecError::Dcs(error.to_string()))?
         }
+        (TemplateKind::GeographicalSchema, TemplateSource::Bytes(xml)) => {
+            let plain = ibcmd_xml::compile_geographical_schema_xml(xml)
+                .map_err(|error| TemplateCodecError::InvalidSource(error.to_string()))?;
+            deflate_bytes(&plain)?
+        }
         (TemplateKind::GraphicalSchema, TemplateSource::Bytes(xml)) => {
             validate_raw_xml_root(xml, "GraphicalSchema", Some(GRAPHICAL_SCHEMA_NS))
                 .map_err(|error| TemplateCodecError::InvalidSource(error.to_string()))?;
@@ -393,6 +398,17 @@ fn decode_evidenced_template(
             decode_compatible_dcs(DcsTemplateKind::Appearance, blob)
                 .map(TemplateBody::DataComposition)
                 .map_err(|error| TemplateCodecError::Dcs(error.to_string()))
+        }
+        TemplateKind::GeographicalSchema => {
+            let plain = inflate(blob)?;
+            let text = std::str::from_utf8(&plain)
+                .map_err(|error| TemplateCodecError::InvalidShape(error.to_string()))?;
+            let xml = ibcmd_xml::decode_geographical_schema_blob_text(text)
+                .map_err(|error| TemplateCodecError::InvalidShape(error.to_string()))?;
+            Ok(TemplateBody::Raw {
+                kind,
+                bytes: xml.into_bytes(),
+            })
         }
         TemplateKind::GraphicalSchema => {
             let bytes = inflate(blob)?;

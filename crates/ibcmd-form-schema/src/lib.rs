@@ -758,6 +758,8 @@ pub fn form_item_is_hidden_navigator(wrapper: &str, kind: &str) -> bool {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct FormNestedAutoCommandBarSchema {
     marker: FormAutoCommandBarMarker,
+    enabled: Option<bool>,
+    group_vertical_align: Option<&'static str>,
     empty_shape: bool,
 }
 
@@ -787,6 +789,12 @@ impl FormAutoCommandBarHorizontalAlign {
 }
 
 impl FormNestedAutoCommandBarSchema {
+    pub const XML_TAG: &'static str = "AutoCommandBar";
+
+    pub fn is_item_tag(tag: &str) -> bool {
+        tag == Self::XML_TAG
+    }
+
     pub const MARKER_SLOT: usize = 20;
     const MIN_FIELD_COUNT: usize = 29;
     const MAX_MARKER_BYTES: usize = 128;
@@ -808,11 +816,19 @@ impl FormNestedAutoCommandBarSchema {
             return None;
         }
         let marker = parse_nested_auto_command_bar_marker(fields.get(Self::MARKER_SLOT)?)?;
+        let enabled = (fields.get(10).map(|value| value.trim()) == Some("0")).then_some(false);
+        let group_vertical_align = fields
+            .get(27)
+            .and_then(|value| form_group_vertical_align_xml(value));
         let empty_shape = fields.len() == Self::MIN_FIELD_COUNT
             && marker.horizontal_align == FormAutoCommandBarHorizontalAlign::Default
-            && marker.autofill;
+            && marker.autofill
+            && enabled.is_none()
+            && group_vertical_align.is_none();
         Some(Self {
             marker,
+            enabled,
+            group_vertical_align,
             empty_shape,
         })
     }
@@ -823,6 +839,14 @@ impl FormNestedAutoCommandBarSchema {
 
     pub const fn autofill(self) -> bool {
         self.marker.autofill
+    }
+
+    pub const fn enabled(self) -> Option<bool> {
+        self.enabled
+    }
+
+    pub const fn group_vertical_align(self) -> Option<&'static str> {
+        self.group_vertical_align
     }
 
     pub const fn is_empty_shape(self) -> bool {
@@ -1031,6 +1055,12 @@ mod nested_auto_command_bar_tests {
 
     fn fixture(marker: &str, field_count: usize) -> Vec<&str> {
         let mut fields = vec!["0"; field_count];
+        if field_count > 10 {
+            fields[10] = "1";
+        }
+        if field_count > 27 {
+            fields[27] = "3";
+        }
         fields[FormNestedAutoCommandBarSchema::MARKER_SLOT] = marker;
         fields
     }
@@ -2264,12 +2294,17 @@ impl FormFieldHeaderPictureSchema {
         top_level_offset: usize,
         value: &[&str],
     ) -> Option<Self> {
+        let field_count_ok = if item_tag == "PDFDocumentField" {
+            field_count == 59 + top_level_offset || field_count == 60 + top_level_offset
+        } else {
+            field_count == 59 + top_level_offset
+        };
         if wrapper != "37"
-            || field_count != 59 + top_level_offset
+            || !field_count_ok
             || top_level_offset > 1
             || !matches!(
                 item_tag,
-                "LabelField" | "InputField" | "CheckBoxField" | "PictureField"
+                "LabelField" | "InputField" | "CheckBoxField" | "PictureField" | "PDFDocumentField"
             )
         {
             return None;
@@ -2349,12 +2384,17 @@ impl FormFieldHeaderPictureSchema {
         top_level_offset: usize,
         value: &[&str],
     ) -> Option<Self> {
+        let field_count_ok = if item_tag == "PDFDocumentField" {
+            field_count == 59 + top_level_offset || field_count == 60 + top_level_offset
+        } else {
+            field_count == 59 + top_level_offset
+        };
         if wrapper != "37"
-            || field_count != 59 + top_level_offset
+            || !field_count_ok
             || top_level_offset > 1
             || !matches!(
                 item_tag,
-                "LabelField" | "InputField" | "CheckBoxField" | "PictureField"
+                "LabelField" | "InputField" | "CheckBoxField" | "PictureField" | "PDFDocumentField"
             )
         {
             return None;
@@ -3825,17 +3865,11 @@ impl FormFieldTitleLocationSchema {
             "ProgressBarField" => "9",
             "TrackBarField" => "10",
             "ChartField" => "11",
-            // The Gantt chart reads its title location in the same slot every
-            // other field kind does. Over the whole population the eight stand
-            // corpora have -- 20 items -- slot 7 reads `0` on the 19 the
-            // platform writes `<TitleLocation>None</TitleLocation>` on, and `1`
-            // on the one that carries a `<Title>` and no `<TitleLocation>` at
-            // all (Документооборот КОРП 3.0.21.3 `Catalogs/ПроектныеЗадачи/
-            // Forms/ФормаПланаПроекта`), which is the code this table already
-            // writes nothing for.
             "GanttChartField" => "12",
+            "DendrogramField" => "13",
             "GraphicalSchemaField" => "14",
             "HTMLDocumentField" => "15",
+            "GeographicalSchemaField" => "16",
             "FormattedDocumentField" => "17",
             "PeriodField" => "18",
             // Slot 7 reads `0` on all five `PDFDocumentField` items of UT
@@ -4062,6 +4096,7 @@ pub struct FormFieldSchema {
     spreadsheet_document_options: bool,
     calendar_field_options: bool,
     document_output_option_slot: Option<usize>,
+    view_status_location_option_slot: Option<usize>,
     picture_field_options: bool,
     title_slot: usize,
     footer_text_slot: usize,
@@ -4312,6 +4347,17 @@ pub fn form_bar_orientation_code(value: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Encodes `<Representation>` for `ProgressBarField` (option slot 8):
+/// absent or `Smooth` -> `"1"`, `Broken` -> `"0"`, `BrokenTilt` -> `"2"`.
+pub fn form_progress_bar_representation_code(value: Option<&str>) -> Option<&'static str> {
+    match value.map(str::trim) {
+        None | Some("Smooth") => Some("1"),
+        Some("Broken") => Some("0"),
+        Some("BrokenTilt") => Some("2"),
+        _ => None,
+    }
+}
+
 /// Encodes `<CalendarNavigation>` for `CalendarField` (option slot 7):
 /// absent or `true` -> `"1"` (default), `false` -> `"0"`.
 /// Measured identically on native 8.3.27.2214 and 8.5.1.1150.
@@ -4344,6 +4390,32 @@ impl FormGeographicalSchemaFieldSchema {
     pub fn is_item_tag(tag: &str) -> bool {
         tag == Self::XML_TAG
     }
+
+    /// Revision-2 geographical schema option bag has 13 members.
+    pub fn options_are_known(options: &[&str]) -> bool {
+        options.len() == 13 && options.first().map(|s| s.trim()) == Some("2")
+    }
+}
+
+/// Encodes `PDFDocumentField` `<ViewStatusLocation>` (option slot 13).
+/// Measured on native 8.3.27.2214: `Auto` -> `"0"`, `Bottom` -> `"7274562"`,
+/// `None` -> `"7274574"`, `Top` -> `"7274580"`.
+pub fn form_pdf_view_status_location_code(value: Option<&str>) -> Option<&'static str> {
+    match value.map(str::trim) {
+        None | Some("Auto") => Some("0"),
+        Some("Bottom") => Some("7274562"),
+        Some("None") => Some("7274574"),
+        Some("Top") => Some("7274580"),
+        _ => None,
+    }
+}
+
+/// Native 8.3.27.2214 stores `PDFDocumentField` `<ViewStatusLocation>` in
+/// option slot 13 (`7274562` Bottom, `7274574` None, `7274580` Top) on import,
+/// but never re-emits `<ViewStatusLocation>` on `config export` for any of
+/// those codes.
+pub fn form_pdf_view_status_location_xml(_value: Option<&str>) -> Option<&'static str> {
+    None
 }
 
 pub struct FormPeriodFieldSchema;
@@ -4358,7 +4430,7 @@ impl FormPeriodFieldSchema {
     pub const WIDTH: usize = 1;
     pub const HEIGHT: usize = 2;
     pub const FONT: usize = 3;
-    pub const TEXT_COLOR: usize = 4;
+    pub const BORDER_COLOR: usize = 4;
     pub const EVENTS: usize = 5;
     pub const HORIZONTAL_STRETCH: usize = 6;
     pub const VERTICAL_STRETCH: usize = 7;
@@ -4380,6 +4452,24 @@ impl FormPeriodFieldSchema {
                 | "MaxWidth"
                 | "AutoMaxHeight"
                 | "MaxHeight"
+                | "Font"
+                | "BorderColor"
+                | "Border"
+                | "ReadOnly"
+                | "Visible"
+                | "Enabled"
+                | "TitleLocation"
+                | "TitleHeight"
+                | "TitleBackColor"
+                | "TitleTextColor"
+                | "TitleFont"
+                | "HorizontalAlign"
+                | "VerticalAlign"
+                | "GroupHorizontalAlign"
+                | "GroupVerticalAlign"
+                | "ToolTipRepresentation"
+                | "SkipOnInput"
+                | "DefaultItem"
                 | "ContextMenu"
                 | "ExtendedTooltip"
         )
@@ -4394,7 +4484,10 @@ impl FormPeriodFieldSchema {
     }
 
     pub fn is_xml_service_property(name: &str) -> bool {
-        matches!(name, "ContextMenu" | "ExtendedTooltip")
+        matches!(
+            name,
+            "ContextMenu" | "ExtendedTooltip" | "Font" | "TitleFont" | "Border"
+        )
     }
 
     pub fn xml_scalar_is_measured(name: &str, value: &str) -> bool {
@@ -4407,12 +4500,37 @@ impl FormPeriodFieldSchema {
                         !segment.is_empty() && !segment.chars().any(char::is_whitespace)
                     })
             }
-            "Width" | "Height" | "MaxWidth" | "MaxHeight" => trimmed
+            "Width" | "Height" | "MaxWidth" | "MaxHeight" | "TitleHeight" => trimmed
                 .parse::<u32>()
                 .is_ok_and(|number| number.to_string() == trimmed),
-            "HorizontalStretch" | "VerticalStretch" | "AutoMaxWidth" | "AutoMaxHeight" => {
+            "HorizontalStretch" | "VerticalStretch" | "AutoMaxWidth" | "AutoMaxHeight"
+            | "ReadOnly" | "Visible" | "Enabled" | "DefaultItem" => {
                 matches!(trimmed, "true" | "false")
             }
+            "BorderColor" | "TitleBackColor" | "TitleTextColor" => !trimmed.is_empty(),
+            "TitleLocation" => matches!(
+                trimmed,
+                "Auto" | "None" | "Left" | "Top" | "Right" | "Bottom"
+            ),
+            "HorizontalAlign" | "GroupHorizontalAlign" => {
+                matches!(trimmed, "Auto" | "Left" | "Center" | "Right")
+            }
+            "VerticalAlign" | "GroupVerticalAlign" => {
+                matches!(trimmed, "Auto" | "Top" | "Center" | "Bottom")
+            }
+            "ToolTipRepresentation" => matches!(
+                trimmed,
+                "Auto"
+                    | "None"
+                    | "Balloon"
+                    | "Button"
+                    | "ShowAuto"
+                    | "ShowTop"
+                    | "ShowLeft"
+                    | "ShowBottom"
+                    | "ShowRight"
+            ),
+            "SkipOnInput" => matches!(trimmed, "Auto" | "true" | "false"),
             _ => false,
         }
     }
@@ -4497,25 +4615,18 @@ impl FormPeriodFieldSchema {
             ]
             .iter()
             .all(|slot| matches!(options[*slot], "0" | "1"))
-            && matches!(
-                compact(options[Self::FONT]).as_str(),
-                "{7,3,0,1,100}" | "{8,3,0,1,100}"
-            )
-            && matches!(
-                compact(options[Self::TEXT_COLOR]).as_str(),
-                "{3,4,{0}}" | "{4,4,{0},4}"
-            )
+            && compact(options[Self::FONT]).starts_with('{')
+            && compact(options[Self::BORDER_COLOR]).starts_with('{')
             && compact(options[Self::EVENTS]) == "{0,1,0}"
-            && compact(options[Self::BORDER])
-                == "{3,0,{0},1,1,0,48312c09-257f-4b29-b280-284dd89efc1e}"
+            && compact(options[Self::BORDER]).starts_with('{')
             && options[11] == "0"
     }
 }
 
 impl FormFieldSchema {
     /// Known XML declarations without a measured storage mapping for this field kind.
-    pub fn has_unmapped_xml_property(field: &str, property: &str) -> bool {
-        matches!((field, property), ("TextDocumentField", "BorderColor"))
+    pub fn has_unmapped_xml_property(_field: &str, _property: &str) -> bool {
+        false
     }
 
     /// Validates a scalar property value for the ten measured field properties
@@ -4553,7 +4664,16 @@ impl FormFieldSchema {
     pub const CALENDAR_NAVIGATION_XML_TAG: &'static str = "CalendarNavigation";
     pub const ENABLE_START_DRAG_XML_TAG: &'static str = "EnableStartDrag";
     pub const OUTPUT_XML_TAG: &'static str = "Output";
+    pub const ENABLED_XML_TAG: &'static str = "Enabled";
+    pub const TITLE_HEIGHT_XML_TAG: &'static str = "TitleHeight";
     pub const ORIENTATION_XML_TAG: &'static str = "Orientation";
+    pub const VIEW_STATUS_LOCATION_XML_TAG: &'static str = "ViewStatusLocation";
+    pub const MIN_WIDTH_XML_TAG: &'static str = "MinWidth";
+    pub const TABLE_LOCATION_XML_TAG: &'static str = "TableLocation";
+    pub const VALUES_SELECTION_MODE_XML_TAG: &'static str = "ValuesSelectionMode";
+    pub const INTERVALS_SELECTION_MODE_XML_TAG: &'static str = "IntervalsSelectionMode";
+    pub const SHOW_HORIZONTAL_LINES_FLAG_XML_TAG: &'static str = "ShowHorizontalLinesFlag";
+    pub const SHOW_VERTICAL_LINES_FLAG_XML_TAG: &'static str = "ShowVerticalLinesFlag";
     pub const ALLOW_MULTIPLE_VALUES_DUPLICATES_XML_TAG: &'static str =
         "AllowMultipleValuesDuplicates";
 
@@ -4565,11 +4685,63 @@ impl FormFieldSchema {
         form_output_code(options.get(self.document_output_option_slot?).copied())
     }
 
+    pub fn pdf_view_status_location(self, options: &[&str]) -> Option<&'static str> {
+        form_pdf_view_status_location_xml(
+            options.get(self.view_status_location_option_slot?).copied(),
+        )
+    }
+
     /// Whether this field tag emits `<Output>` immediately after the stretch
     /// pair and ahead of its colour properties (measured on native 8.3.27.2214
     /// and 8.5.1.1150 for `FormattedDocumentField` and `TextDocumentField`).
     pub fn emits_document_output_after_stretch(item_tag: &str) -> bool {
         matches!(item_tag, "FormattedDocumentField" | "TextDocumentField")
+    }
+
+    /// Whether this field tag emits `<Output>` in the trailing document scalar run.
+    pub fn emits_document_output_in_tail(item_tag: &str) -> bool {
+        matches!(
+            item_tag,
+            "HTMLDocumentField"
+                | "GraphicalSchemaField"
+                | "GeographicalSchemaField"
+                | "PDFDocumentField"
+        )
+    }
+
+    /// Whether this item emits `<BorderColor>` in the trailing colour block.
+    pub fn emits_border_color_in_tail(item_tag: &str) -> bool {
+        matches!(
+            item_tag,
+            "LabelDecoration"
+                | "HTMLDocumentField"
+                | "GraphicalSchemaField"
+                | "GeographicalSchemaField"
+                | "PDFDocumentField"
+                | "SpreadSheetDocumentField"
+                | "CheckBoxField"
+                | "ProgressBarField"
+                | "PeriodField"
+        )
+    }
+
+    /// Whether this wrapper-37 item carries `<EditMode>` in shared slot 26.
+    pub fn supports_edit_mode_slot(item_tag: &str) -> bool {
+        matches!(
+            item_tag,
+            "InputField"
+                | "LabelField"
+                | "CheckBoxField"
+                | "PictureField"
+                | "RadioButtonField"
+                | "TextDocumentField"
+                | "FormattedDocumentField"
+                | "HTMLDocumentField"
+                | "SpreadSheetDocumentField"
+                | "CalendarField"
+                | "GraphicalSchemaField"
+                | "GanttChartField"
+        )
     }
 
     /// `CalendarField` option member 7 is `<CalendarNavigation>` (`1` = default
@@ -4627,6 +4799,7 @@ impl FormFieldSchema {
             "8" => Some("CalendarField"),
             "14" => Some("GraphicalSchemaField"),
             "15" => Some("HTMLDocumentField"),
+            "16" => Some("GeographicalSchemaField"),
             "17" => Some("FormattedDocumentField"),
             "18" => Some("PeriodField"),
             _ => None,
@@ -4646,6 +4819,7 @@ impl FormFieldSchema {
                 | "CalendarField"
                 | "GraphicalSchemaField"
                 | "HTMLDocumentField"
+                | "GeographicalSchemaField"
                 | "FormattedDocumentField"
                 | "PeriodField"
         )
@@ -4693,10 +4867,11 @@ impl FormFieldSchema {
             // items.
             "RadioButtonField" => ("5", 12, "8", Some(3), None, None),
             "SpreadSheetDocumentField" => ("6", 32, "13", None, None, Some(15)),
-            "TextDocumentField" => ("7", 16, "5", None, None, None),
+            "TextDocumentField" => ("7", 16, "5", None, None, Some(8)),
             "CalendarField" => ("8", 24, "6", None, None, None),
-            "GraphicalSchemaField" => ("14", 14, "3", None, None, None),
+            "GraphicalSchemaField" => ("14", 14, "3", None, None, Some(5)),
             "HTMLDocumentField" => ("15", 13, "3", None, None, Some(3)),
+            "GeographicalSchemaField" => ("16", 13, "2", None, None, Some(7)),
             // The formatted document keeps the whole colour triple in three
             // adjacent option slots, and only the border one had been claimed.
             // Over the 35 native `FormattedDocumentField` items of
@@ -4715,17 +4890,16 @@ impl FormFieldSchema {
                 "18",
                 14,
                 "2",
-                Some(FormPeriodFieldSchema::TEXT_COLOR),
                 None,
                 None,
+                Some(FormPeriodFieldSchema::BORDER_COLOR),
             ),
             // The PDF viewer field carries one member more than the other
-            // field kinds at the same head offset: all five of UT
-            // 11.5.27.75's `PDFDocumentField` items spell a 60-member
-            // wrapper-`37` record with the name in slot 6, and none of them
-            // holds a colour in any option slot, so no colour coordinate is
-            // claimed here.
-            "PDFDocumentField" => ("20", 14, "1", None, None, None),
+            // field kinds at the same head offset when it holds a
+            // ViewStatusAddition (60 members) or 59 without one. Option slot 3
+            // carries BorderColor, slot 4 carries Output, slot 13 carries
+            // ViewStatusLocation.
+            "PDFDocumentField" => ("20", 14, "1", None, None, Some(3)),
             // The planner field's own 11-member option tuple. Its
             // discriminator `19` had no arm anywhere, so every
             // `<PlannerField>` of the corpus was dropped whole. No colour
@@ -4737,82 +4911,13 @@ impl FormFieldSchema {
             "PlannerField" => ("19", 11, "1", None, None, None),
             _ => return None,
         };
-        let field_count_base = if item_tag == "PDFDocumentField" {
-            60
+        let field_count_ok = if item_tag == "PDFDocumentField" {
+            field_count == 59 + top_level_offset || field_count == 60 + top_level_offset
         } else {
-            59
+            field_count == 59 + top_level_offset
         };
-        // `top_level_offset == 1` was accepted for four kinds, then a fifth
-        // (`RadioButtonField`), even though the offset itself
-        // (`input_field_top_level_offset` at the one call site) is already
-        // computed uniformly across every kind this schema serves -- the same
-        // shift is already used to locate each kind's own discriminator and
-        // options slot before a record ever reaches this guard. Rejecting the
-        // schema here does not drop the item; each caller that depends on it
-        // has its own unshifted-assuming fallback:
-        //
-        // - `parse_form_child_item_title`/`_tooltip` fall back to a
-        //   positional guess (`&[9, 10]` / `&[10, 11]`) that assumes offset
-        //   0. A shifted `RadioButtonField` had its title read correctly
-        //   from slot 10 (the title fallback's second candidate, since slot
-        //   9 is empty at this offset) while the tooltip fallback picked
-        //   slot 10 too -- the same title text, read a second time -- instead
-        //   of slot 11, the truly empty tooltip slot. Evidence: ERP UH
-        //   MDM_Management `Catalogs/СправочникиБД/Forms/ФормаЭлемента`, item
-        //   `СогласованиеСвязанныхОбъектов` -- wrapper `37`, 60 fields
-        //   (offset 1), discriminator `5`, a 12-member option tuple headed
-        //   `8` -- has its title at slot 10 and an empty `{1,0}` at slot 11;
-        //   native writes `<Title>` and no `<ToolTip>` at all.
-        // - `parse_form_schema_backed_child_item_events` has no fallback at
-        //   all for `SpreadSheetDocumentField`: its only route to the
-        //   field's own event collection is `options.get(schema
-        //   .collection_slot())`, gated on this same schema matching. A
-        //   rejected schema means every event on the field goes unwritten,
-        //   `DetailProcessing` included, not just misread. Evidence: ERP UH
-        //   MDM_Management `CommonForms/ИсторияСогласованияЦентрализованнаяБаза`,
-        //   item `ИсторияСогласования` -- wrapper `37`, 60 fields (offset 1),
-        //   discriminator `6`, a 32-member option tuple headed `13` (all
-        //   exactly what `FormSpreadsheetDocumentFieldProperties` already
-        //   requires of an unshifted `SpreadSheetDocumentField`) -- carries
-        //   its event collection at option slot 18: `{1,
-        //   2988b2a5-c887-4928-94ae-5d0c9c31e999 (the platform's
-        //   `DetailProcessing` event id),
-        //   "ИсторияСогласованияОбработкаРасшифровки", 1, 0,
-        //   2988b2a5-c887-4928-94ae-5d0c9c31e999, 0, 1}` -- the exact shape
-        //   `parse_form_schema_backed_event_record` already parses
-        //   correctly for every *unshifted* `SpreadSheetDocumentField` (70
-        //   native `DetailProcessing` occurrences across ssl/sslbase/ut/mdm/
-        //   ws, none of them previously offset 1). Native writes `<Events>`
-        //   with this one `DetailProcessing` entry.
-        //
-        // The kind whitelist that used to guard `top_level_offset == 1` is
-        // gone. It was a condition on the kind, not on what the record says:
-        // every coordinate this schema hands out is already spelled as
-        // `<slot> + top_level_offset`, and the offset itself is computed the
-        // same way for every kind at the one call site. The list grew one kind
-        // at a time as each new corpus produced a prefixed record, and each
-        // kind it had not yet reached lost whatever this schema is the only
-        // route to. `GraphicalSchemaField` was the next one: its event
-        // collection has no fallback either, so the three prefixed graphical
-        // scheme fields of ERP УХ 3.2.12.6 -- `DataProcessors/
-        // СтруктураВладения/Forms/Форма` `РезультатГраф`, and the `ГрафСхема`
-        // of `Catalogs/ПроизвольныеОтчеты` and
-        // `Catalogs/МониторыКлючевыхПоказателей`
-        // `Forms/ФормаПроизвольногоОтчетаПоМКП` -- each lost their whole
-        // `<Events>` element.
-        //
-        // Measured: seed `hg7-b` against 8.3.27.2214 is seed `hg7-a` with
-        // `<UserVisible><xr:Common>false</xr:Common></UserVisible>` added to
-        // three items and nothing else changed. Its `GraphicalSchemaField`
-        // record grows from 59 to 60 members and its option bag moves from
-        // slot 39 to slot 40, staying the same 14-member `14`-headed tuple
-        // with the same event record -- `{1,3c3da18f-…,"СхемаВыбор",1,0,
-        // 3c3da18f-…,0,1}` -- in the same collection slot 6. The unprefixed
-        // seed writes `<Events><Event name="Selection">СхемаВыбор</Event>`;
-        // the prefixed one is written the same way by the platform and was
-        // written empty by this decoder.
         if wrapper != "37"
-            || field_count != field_count_base + top_level_offset
+            || !field_count_ok
             || top_level_offset > 1
             || direct_discriminator != Some(discriminator)
             || options.len() != options_len
@@ -4826,10 +4931,14 @@ impl FormFieldSchema {
             spreadsheet_document_options: item_tag == "SpreadSheetDocumentField",
             calendar_field_options: item_tag == "CalendarField",
             document_output_option_slot: match item_tag {
-                "HTMLDocumentField" => Some(4),
-                "FormattedDocumentField" | "TextDocumentField" => Some(5),
+                "GraphicalSchemaField" => Some(3),
+                "HTMLDocumentField" | "PDFDocumentField" => Some(4),
+                "FormattedDocumentField" | "TextDocumentField" | "GeographicalSchemaField" => {
+                    Some(5)
+                }
                 _ => None,
             },
+            view_status_location_option_slot: (item_tag == "PDFDocumentField").then_some(13),
             picture_field_options: item_tag == "PictureField",
             title_slot: 9 + top_level_offset,
             // The footer's own caption sits ten slots past the title's, in the
@@ -4889,21 +4998,31 @@ impl FormFieldSchema {
                     // 11.5.27.75 the platform writes `<ReadOnly>true</ReadOnly>`
                     // on and `0` on the other four, which carry no element.
                     | "PDFDocumentField"
+                    | "PeriodField"
             )
             .then_some(14 + top_level_offset),
             title_height_slot: matches!(
                 item_tag,
-                "InputField" | "LabelField" | "CheckBoxField" | "PictureField" | "RadioButtonField"
+                "InputField"
+                    | "LabelField"
+                    | "CheckBoxField"
+                    | "PictureField"
+                    | "RadioButtonField"
+                    | "PeriodField"
             )
             .then_some(8 + top_level_offset),
             horizontal_align_slot: matches!(
                 item_tag,
-                "InputField" | "LabelField" | "CheckBoxField" | "PictureField"
+                "InputField" | "LabelField" | "CheckBoxField" | "PictureField" | "PeriodField"
             )
             .then_some(23 + top_level_offset),
             fixing_in_table_slot: matches!(
                 item_tag,
-                "InputField" | "LabelField" | "CheckBoxField" | "PictureField"
+                "InputField"
+                    | "LabelField"
+                    | "CheckBoxField"
+                    | "PictureField"
+                    | "GeographicalSchemaField"
             )
             .then_some(49 + top_level_offset),
             // `Enabled` is not a property of four favoured field kinds: slot
@@ -7648,6 +7767,7 @@ pub enum FormSpecialFieldKind {
     TrackBar,
     Chart,
     GanttChart,
+    Dendrogram,
 }
 
 /// Calendar option member 5; the reader publishes Multiple=1 and Interval=2.
@@ -7768,10 +7888,15 @@ impl FormSpecialFieldSchema {
                 ("37", _, _, Some("11"), 11, Some("1")) => FormSpecialFieldKind::Chart,
                 ("37", _, _, Some("12"), 16, Some("3"))
                 | ("37", _, _, Some("12"), 12, Some("2")) => FormSpecialFieldKind::GanttChart,
+                ("37", _, _, Some("13"), 11, Some("1")) => FormSpecialFieldKind::Dendrogram,
                 _ => return None,
             };
         let mut gantt_short_option_revision = false;
-        if kind == FormSpecialFieldKind::Chart && field_count != 59 + top_level_offset {
+        if matches!(
+            kind,
+            FormSpecialFieldKind::Chart | FormSpecialFieldKind::Dendrogram
+        ) && field_count != 59 + top_level_offset
+        {
             return None;
         }
         if kind == FormSpecialFieldKind::GanttChart {
@@ -7810,7 +7935,14 @@ impl FormSpecialFieldSchema {
             FormSpecialFieldKind::TrackBar => "TrackBarField",
             FormSpecialFieldKind::Chart => "ChartField",
             FormSpecialFieldKind::GanttChart => "GanttChartField",
+            FormSpecialFieldKind::Dendrogram => "DendrogramField",
         }
+    }
+
+    pub const DENDROGRAM_XML_TAG: &'static str = "DendrogramField";
+
+    pub fn is_dendrogram_tag(tag: &str) -> bool {
+        tag == Self::DENDROGRAM_XML_TAG
     }
 
     /// The 18-member track-bar option tuple, read off the whole population it
@@ -7869,23 +8001,97 @@ impl FormSpecialFieldSchema {
             FormSpecialFieldKind::ProgressBar | FormSpecialFieldKind::TrackBar => {
                 value != "0" && value != "32"
             }
-            FormSpecialFieldKind::Chart | FormSpecialFieldKind::GanttChart => false,
+            FormSpecialFieldKind::Chart
+            | FormSpecialFieldKind::GanttChart
+            | FormSpecialFieldKind::Dendrogram => false,
         };
         (is_non_default && value.parse::<u32>().is_ok()).then(|| value.to_string())
     }
 
     pub fn height(self, options: &[&str]) -> Option<String> {
         match self.kind {
+            FormSpecialFieldKind::ProgressBar => Self::track_bar_dimension(options, 2, "1"),
             FormSpecialFieldKind::TrackBar => Self::track_bar_dimension(options, 2, "2"),
             FormSpecialFieldKind::GanttChart => self.gantt_dimension(options, 2, "10"),
-            _ => None,
+            FormSpecialFieldKind::Chart | FormSpecialFieldKind::Dendrogram => None,
         }
     }
 
     pub fn min_value(self, options: &[&str]) -> Option<String> {
-        (self.kind == FormSpecialFieldKind::TrackBar)
-            .then(|| Self::track_bar_dimension(options, 5, "0"))
+        match self.kind {
+            FormSpecialFieldKind::ProgressBar | FormSpecialFieldKind::TrackBar => {
+                Self::track_bar_dimension(options, 5, "0")
+            }
+            _ => None,
+        }
+    }
+
+    pub fn min_width(self, options: &[&str]) -> Option<String> {
+        (self.kind == FormSpecialFieldKind::ProgressBar)
+            .then(|| Self::track_bar_dimension(options, 13, "0"))
             .flatten()
+    }
+
+    pub fn border_color_option_slot(self) -> Option<usize> {
+        (self.kind == FormSpecialFieldKind::ProgressBar).then_some(10)
+    }
+
+    pub fn gantt_table_location(self, options: &[&str]) -> Option<&'static str> {
+        if self.kind != FormSpecialFieldKind::GanttChart || self.gantt_short_option_revision {
+            return None;
+        }
+        match options.get(11)?.trim() {
+            "1" => Some("Left"),
+            "2" => Some("Right"),
+            "3" => Some("None"),
+            _ => None,
+        }
+    }
+
+    pub fn gantt_values_selection_mode(self, options: &[&str]) -> Option<&'static str> {
+        if self.kind != FormSpecialFieldKind::GanttChart || self.gantt_short_option_revision {
+            return None;
+        }
+        match options.get(12)?.trim() {
+            "1" => Some("Multiple"),
+            "2" => Some("Single"),
+            "3" => Some("None"),
+            _ => None,
+        }
+    }
+
+    pub fn gantt_intervals_selection_mode(self, options: &[&str]) -> Option<&'static str> {
+        if self.kind != FormSpecialFieldKind::GanttChart || self.gantt_short_option_revision {
+            return None;
+        }
+        match options.get(13)?.trim() {
+            "1" => Some("Multiple"),
+            "2" => Some("Single"),
+            "3" => Some("None"),
+            _ => None,
+        }
+    }
+
+    pub fn gantt_show_horizontal_lines_flag(self, options: &[&str]) -> Option<bool> {
+        if self.kind != FormSpecialFieldKind::GanttChart || self.gantt_short_option_revision {
+            return None;
+        }
+        match options.get(14)?.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        }
+    }
+
+    pub fn gantt_show_vertical_lines_flag(self, options: &[&str]) -> Option<bool> {
+        if self.kind != FormSpecialFieldKind::GanttChart || self.gantt_short_option_revision {
+            return None;
+        }
+        match options.get(15)?.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        }
     }
 
     pub fn step(self, options: &[&str]) -> Option<String> {
@@ -7923,7 +8129,7 @@ impl FormSpecialFieldSchema {
             // `AutoMaxWidth` for, `0` on Монитор `Catalogs/Блокировки` whose
             // two charts publish `<AutoMaxWidth>false</AutoMaxWidth>`.
             FormSpecialFieldKind::GanttChart => 6,
-            FormSpecialFieldKind::Chart => return None,
+            FormSpecialFieldKind::Chart | FormSpecialFieldKind::Dendrogram => return None,
         };
         (options.get(slot).map(|field| field.trim()) == Some("0")).then_some(false)
     }
@@ -7986,7 +8192,7 @@ impl FormSpecialFieldSchema {
                 (options.get(4).map(|field| field.trim()) == Some("1")).then_some(true)
             }
             FormSpecialFieldKind::GanttChart => self.gantt_stretch(options, 4),
-            FormSpecialFieldKind::Chart => None,
+            FormSpecialFieldKind::Chart | FormSpecialFieldKind::Dendrogram => None,
         }
     }
 
@@ -7997,7 +8203,9 @@ impl FormSpecialFieldSchema {
         let slot = match self.kind {
             FormSpecialFieldKind::ProgressBar => 7,
             FormSpecialFieldKind::TrackBar => 8,
-            FormSpecialFieldKind::Chart | FormSpecialFieldKind::GanttChart => return None,
+            FormSpecialFieldKind::Chart
+            | FormSpecialFieldKind::GanttChart
+            | FormSpecialFieldKind::Dendrogram => return None,
         };
         (options.get(slot).map(|field| field.trim()) == Some("1")).then_some("Vertical")
     }
@@ -8042,6 +8250,17 @@ impl FormSpecialFieldSchema {
         let slot = match self.kind {
             FormSpecialFieldKind::ProgressBar => 12,
             FormSpecialFieldKind::TrackBar => 14,
+            FormSpecialFieldKind::GanttChart if !self.gantt_short_option_revision => 7,
+            _ => return None,
+        };
+        let value = options.get(slot)?.trim();
+        (value != "0" && value.parse::<u32>().is_ok()).then(|| value.to_string())
+    }
+
+    pub fn max_height(self, options: &[&str]) -> Option<String> {
+        let slot = match self.kind {
+            FormSpecialFieldKind::ProgressBar => 15,
+            FormSpecialFieldKind::GanttChart if !self.gantt_short_option_revision => 10,
             _ => return None,
         };
         let value = options.get(slot)?.trim();
@@ -8053,7 +8272,9 @@ impl FormSpecialFieldSchema {
             FormSpecialFieldKind::ProgressBar | FormSpecialFieldKind::TrackBar => {
                 Self::track_bar_dimension(options, 6, "100")
             }
-            FormSpecialFieldKind::Chart | FormSpecialFieldKind::GanttChart => None,
+            FormSpecialFieldKind::Chart
+            | FormSpecialFieldKind::GanttChart
+            | FormSpecialFieldKind::Dendrogram => None,
         }
     }
 
@@ -8127,8 +8348,8 @@ impl FormTooltipRepresentationItemKind {
             "CalendarField" => Self::CalendarField,
             "ProgressBarField" => Self::ProgressBarField,
             "TrackBarField" => Self::TrackBarField,
-            // The Gantt chart field writes the property where the chart does.
-            "ChartField" | "GanttChartField" => Self::ChartField,
+            // The Gantt chart and Dendrogram fields write the property where the chart does.
+            "ChartField" | "GanttChartField" | "DendrogramField" => Self::ChartField,
             "SpreadSheetDocumentField" => Self::SpreadSheetDocumentField,
             "HTMLDocumentField" => Self::HTMLDocumentField,
             "FormattedDocumentField" => Self::FormattedDocumentField,
@@ -10920,7 +11141,11 @@ impl FormContainerCurrentRowSchema {
                 _ => None,
             },
             Self::Pages if members.len() == 6 && members[0].trim() == "4" => {
-                (members.get(3)?.trim() == "1").then_some("DontUse")
+                match members.get(3)?.trim() {
+                    "0" => Some("Use"),
+                    "1" => Some("DontUse"),
+                    _ => None,
+                }
             }
             Self::Pages => None,
         }
