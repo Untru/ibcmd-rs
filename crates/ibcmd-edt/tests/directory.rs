@@ -975,6 +975,11 @@ fn owned_subsystem_command_interface_preserves_native_identity() {
         let plain = edt_to_xml(&build(decl, ""), &opts).unwrap();
         assert_adoption_fixture(&plain.tree, &tree);
     }
+    let unknown = format!(r#"{ns} unsupportedProbe="true""#);
+    let error = edt_to_xml(&build(&unknown, ""), &opts)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unsupportedProbe"), "{error}");
     for bad in [
         control.replace("Extended", "Checked"),
         control.replace("SubsystemExtension", "CatalogExtension"),
