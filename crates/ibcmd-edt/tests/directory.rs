@@ -1146,50 +1146,64 @@ fn edt_extension_adoption_accepts_binding_only_picture_and_catalog() {
         );
     }
     let input = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
-    let memory = edt_to_xml(&input, &options()).unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let installed = temp.path().join("edt");
-    publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
-    let disk = read_directory_source(&installed)
-        .unwrap()
-        .edt_to_xml(&options())
-        .unwrap();
-    let tree = read_xml_source(disk.stage_root(), ReaderLimits::default()).unwrap();
-    assert_adoption_fixture(&tree, &memory.tree);
-    for (path, own, base) in [
-        (
-            "CommonPictures/ProbeIcon.xml",
-            "e2000000-0000-4000-8000-000000000019",
-            "b2000000-0000-4000-8000-000000000019",
-        ),
-        (
-            "Catalogs/ProbeCatalog.xml",
-            "d1000000-0000-4000-8000-0000000000dc",
-            "b1000000-0000-4000-8000-0000000000dc",
-        ),
-    ] {
-        let entry = tree
-            .entries()
-            .iter()
-            .find(|entry| entry.path().as_str() == path)
+    let edt_2026 = ConversionOptions {
+        edt_version: "2026.1".into(),
+        xml_dialect: "2.20".into(),
+        runtime_version: Some("8.3.27".into()),
+    };
+    let manifest = "DT-INF/PROJECT.PMF";
+    let pmf = std::fs::read_to_string(project.join(manifest)).unwrap();
+    for profile in [edt_2026, options()] {
+        let pmf = pmf.replace("8.5.1", profile.runtime_version.as_deref().unwrap());
+        let input = replace_fixture_source(input.tree(), manifest, pmf.as_bytes());
+        let memory = edt_to_xml(&input, &profile).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("edt");
+        publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+        let disk = read_directory_source(&installed)
+            .unwrap()
+            .edt_to_xml(&profile)
             .unwrap();
-        let xml = std::str::from_utf8(entry.bytes()).unwrap();
-        assert!(xml.contains(&format!(r#"uuid="{own}""#)));
-        assert!(xml.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
-        assert!(xml.contains(&format!(
-            "<ExtendedConfigurationObject>{base}</ExtendedConfigurationObject>"
-        )));
-        assert!(!xml.contains("<xr:PropertyState>"));
-        if path.starts_with("Catalogs/") {
-            assert!(xml.contains("a1000000-0000-4000-8000-000000001b82"));
+        let tree = read_xml_source(disk.stage_root(), ReaderLimits::default()).unwrap();
+        assert_adoption_fixture(&tree, &memory.tree);
+        for (path, own, base) in [
+            (
+                "CommonPictures/ProbeIcon.xml",
+                "e2000000-0000-4000-8000-000000000019",
+                "b2000000-0000-4000-8000-000000000019",
+            ),
+            (
+                "Catalogs/ProbeCatalog.xml",
+                "d1000000-0000-4000-8000-0000000000dc",
+                "b1000000-0000-4000-8000-0000000000dc",
+            ),
+        ] {
+            let entry = tree
+                .entries()
+                .iter()
+                .find(|entry| entry.path().as_str() == path)
+                .unwrap();
+            let xml = std::str::from_utf8(entry.bytes()).unwrap();
+            assert!(xml.contains(&format!(r#"uuid="{own}""#)));
+            assert!(xml.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+            assert!(xml.contains(&format!(
+                "<ExtendedConfigurationObject>{base}</ExtendedConfigurationObject>"
+            )));
+            assert!(!xml.contains("<xr:PropertyState>"));
+            if path.starts_with("Catalogs/") {
+                for suffix in 0..10 {
+                    let id = format!("a1000000-0000-4000-8000-000000001b8{suffix}");
+                    assert_eq!(xml.matches(&id).count(), 1, "{id}");
+                }
+            }
         }
+        assert!(
+            !tree
+                .entries()
+                .iter()
+                .any(|e| e.path().as_str().starts_with("CommonPictures/ProbeIcon/"))
+        );
     }
-    assert!(
-        !tree
-            .entries()
-            .iter()
-            .any(|e| e.path().as_str().starts_with("CommonPictures/ProbeIcon/"))
-    );
     for path in [
         "src/CommonPictures/ProbeIcon/Picture.png",
         "src/Catalogs/ProbeCatalog/ManagerModule.bsl",
@@ -1200,6 +1214,13 @@ fn edt_extension_adoption_accepts_binding_only_picture_and_catalog() {
         assert!(edt_to_xml(&invalid, &options()).is_err(), "{path}");
     }
     for (path, bad) in [
+        (
+            icon_path,
+            picture.replace(
+                "</mdclass:CommonPicture>",
+                "<comment>Local label</comment></mdclass:CommonPicture>",
+            ),
+        ),
         (
             icon_path,
             picture.replace("extendedConfigurationObject=", "ignored="),
