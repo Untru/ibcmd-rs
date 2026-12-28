@@ -3513,6 +3513,8 @@ pub(super) fn infer_template_type_from_body(bytes: &[u8]) -> Option<&'static str
         || text.starts_with("<?xml") && text.contains("<html")
     {
         Some("HTMLDocument")
+    } else if ibcmd_xml::looks_like_geographical_schema_blob_text(text) {
+        Some(ibcmd_schema::external_named::GEOGRAPHICAL_SCHEMA_TEMPLATE_TYPE)
     } else if looks_like_graphical_scheme_blob_text(text) {
         // Real ERP UH bytes: a `GraphicalSchema` Template body is not
         // always pre-serialized XML (the three markers above cover that

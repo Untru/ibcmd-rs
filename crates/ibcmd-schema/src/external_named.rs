@@ -1,5 +1,11 @@
 //! Existing metadata enumeration domains and source-only external named owners.
 //! These facts select source properties, never a native Form record version.
+pub const GEOGRAPHICAL_SCHEMA_TEMPLATE_TYPE: &str = "GeographicalSchema";
+
+pub fn is_geographical_schema_template_type(value: &str) -> bool {
+    value == GEOGRAPHICAL_SCHEMA_TEMPLATE_TYPE
+}
+
 pub const TEMPLATE_TYPES: &[(&str, i64)] = &[
     ("SpreadsheetDocument", 0),
     ("BinaryData", 1),
@@ -80,6 +86,7 @@ pub fn body_xml_envelope(kind: &str) -> Option<(&'static str, &'static str)> {
             "AppearanceTemplate",
             "http://v8.1c.ru/8.1/data-composition-system/appearance-template",
         )),
+        "GeographicalSchema" => Some(("GeographicalScheme", "http://v8.1c.ru/8.3/xcf/extrnprops")),
         "GraphicalSchema" => Some(("GraphicalSchema", "http://v8.1c.ru/8.3/xcf/scheme")),
         "SpreadsheetDocument" => Some(("document", "http://v8.1c.ru/8.2/data/spreadsheet")),
         _ => None,

@@ -21,7 +21,7 @@ control_kinds! {
     UsualGroup,Popup,ColumnGroup,Pages,Page,ButtonGroup,ContextMenu,AutoCommandBar,
     Table,LabelDecoration,PictureDecoration,ExtendedTooltip,LabelField,InputField,
     CheckBoxField,PictureField,RadioButtonField,CalendarField,ProgressBarField,
-    TrackBarField,ChartField,GanttChartField,SpreadSheetDocumentField,
+    TrackBarField,ChartField,GanttChartField,DendrogramField,SpreadSheetDocumentField,
     HTMLDocumentField,GraphicalSchemaField,GeographicalSchemaField,FormattedDocumentField,
     TextDocumentField,PeriodField,PlannerField,PDFDocumentField,CommandBar,Button,
     SearchStringAddition,ViewStatusAddition,SearchControlAddition,
@@ -53,7 +53,11 @@ impl FormControlKind {
     pub fn is_special_field(self) -> bool {
         matches!(
             self,
-            Self::ProgressBarField | Self::TrackBarField | Self::ChartField | Self::GanttChartField
+            Self::ProgressBarField
+                | Self::TrackBarField
+                | Self::ChartField
+                | Self::GanttChartField
+                | Self::DendrogramField
         )
     }
     pub fn matches_embedded(self, role: FormEmbeddedControlKind) -> bool {

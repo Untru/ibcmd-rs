@@ -1359,6 +1359,9 @@ pub const NATIVE_EMPTY_SETTINGS: &str = "{#base64:77u/PD94bWwgdmVyc2lvbj0iMS4wIi
 /// The `{22,…}` kind uuid a child of this tag is filed under.
 fn native_child_kind_uuid(tag: &str) -> Option<&'static str> {
     use ibcmd_form_native::child_kind_uuid;
+    if ibcmd_form_schema::FormNestedAutoCommandBarSchema::is_item_tag(tag) {
+        return child_kind_uuid(22);
+    }
     Some(match tag {
         "UsualGroup" | "Pages" | "Page" | "ButtonGroup" | "CommandBar" | "ContextMenu"
         | "Popup" | "ColumnGroup" => child_kind_uuid(22)?,
@@ -2501,12 +2504,16 @@ fn format_native_child_item(
                     None,
                 )?);
             }
-            if records.len() != 1 {
+            if records.len() > 1 {
                 return Err(anyhow!(
-                    "a <PDFDocumentField> without one <ViewStatusAddition> is not measured"
+                    "PDFDocumentField with multiple ViewStatusAddition children is not measured"
                 ));
             }
-            format!("1,{}", records[0])
+            if let Some(first) = records.first() {
+                format!("1,{first}")
+            } else {
+                "0".to_string()
+            }
         } else {
             "0".to_string()
         };
@@ -4429,6 +4436,9 @@ fn native_container_payload(
             .ok_or_else(|| anyhow!("<Page> names a spelling the writer cannot place"))
         }
         "ContextMenu" => Ok("{1,1}".to_string()),
+        _ if ibcmd_form_schema::FormNestedAutoCommandBarSchema::is_item_tag(&item.tag) => {
+            native_command_bar_payload(item.horizontal_align, item.autofill)
+        }
         _ => Err(anyhow!("<{}> has no payload writer yet", item.tag)),
     }
 }
@@ -5263,27 +5273,20 @@ fn native_field_payload(
             .ok_or_else(|| anyhow!("<CheckBoxField> names a spelling the writer cannot place"))
         }
         Some(14) => {
-            // This tuple includes the extent, output, editability, automatic
-            // width limit and border colour. The other geometry flags are unmeasured.
-            if item.max_width.is_some()
-                || item.max_height.is_some()
-                || item.auto_max_height.is_some()
-                || item.horizontal_stretch.is_some()
-                || item.vertical_stretch.is_some()
-            {
-                return Err(anyhow!(
-                    "a <GraphicalSchemaField> names a property whose slot is not measured"
-                ));
-            }
-            native::format_graphical_schema_payload(
-                item.width.as_deref().unwrap_or("50"),
-                item.height.as_deref().unwrap_or("10"),
-                item.scalars.get("Output").map(|value| value.trim()),
-                native_scalar_flag(item, "Edit", true),
-                item.auto_max_width.unwrap_or(true),
-                &events,
-                &native_scalar_color(item, "BorderColor", source)?,
-            )
+            native::format_graphical_schema_payload(&native::NativeGraphicalSchemaPayload {
+                width: item.width.as_deref().unwrap_or("50"),
+                height: item.height.as_deref().unwrap_or("10"),
+                output: item.scalars.get("Output").map(|value| value.trim()),
+                edit: native_scalar_flag(item, "Edit", true),
+                border_color: &native_scalar_color(item, "BorderColor", source)?,
+                events: &events,
+                auto_max_width: item.auto_max_width.unwrap_or(true),
+                max_width: item.max_width.as_deref().unwrap_or("0"),
+                auto_max_height: item.auto_max_height.unwrap_or(true),
+                max_height: item.max_height.as_deref().unwrap_or("0"),
+                horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
+                vertical_stretch: item.vertical_stretch.unwrap_or(true),
+            })
             .ok_or_else(|| {
                 anyhow!("<GraphicalSchemaField> names a spelling the writer cannot place")
             })
@@ -5308,12 +5311,12 @@ fn native_field_payload(
                 &events,
             ))
         }
-        Some(11) => {
+        Some(11 | 13) => {
             let horizontal = item.horizontal_stretch.unwrap_or(true);
             let vertical = item.vertical_stretch.unwrap_or(true);
             // Native ServiceDesk dashboard charts carry independent flags:
-            // width32/height5, horizontal1, vertical0. The payload already has
-            // separate members, so equality is not a validity condition.
+            // width32/height5, horizontal1, vertical0. DendrogramField (kind 13)
+            // shares the exact 11-member revision-1 option bag with ChartField (kind 11).
             Ok(native::format_chart_payload_with_limits(
                 item.width.as_deref().unwrap_or("50"),
                 item.height.as_deref().unwrap_or("10"),
@@ -5328,78 +5331,79 @@ fn native_field_payload(
                 },
             ))
         }
-        // A Gantt chart's `{3,…}` payload. The exporter publishes the extent
-        // and the stretch pair only where they are not the default, so a
-        // default the source spells out would not come back and refuses, as
-        // does every extent the bag has no member for.
         Some(12) => {
             let count = |value: Option<&str>| {
                 value.is_none_or(|value| {
                     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
                 })
             };
-            // Option member 6 is `AutoMaxWidth` (Монитор `Catalogs/Блокировки`).
-            if item.max_width.is_some()
-                || item.max_height.is_some()
-                || item.auto_max_width == Some(true)
-                || item.auto_max_height == Some(true)
-                || !count(item.width.as_deref())
+            if !count(item.width.as_deref())
                 || !count(item.height.as_deref())
-                || item.width.as_deref() == Some("50")
-                || item.height.as_deref() == Some("10")
-                || item.horizontal_stretch == Some(true)
-                || item.vertical_stretch == Some(true)
+                || !count(item.max_width.as_deref())
+                || !count(item.max_height.as_deref())
             {
-                return Err(anyhow!(
-                    "a <GanttChartField> names a property whose slot is not measured"
-                ));
+                return Err(anyhow!("GanttChartField names a non-numeric extent"));
             }
-            Ok(native::format_gantt_chart_payload(
-                item.width.as_deref().unwrap_or("50"),
-                item.height.as_deref().unwrap_or("10"),
-                item.horizontal_stretch.unwrap_or(true),
-                item.vertical_stretch.unwrap_or(true),
-                item.auto_max_width.unwrap_or(true),
-                item.auto_max_height.unwrap_or(true),
-                &events,
-            ))
+            native::format_gantt_chart_payload(&native::NativeGanttChartPayload {
+                width: item.width.as_deref().unwrap_or("50"),
+                height: item.height.as_deref().unwrap_or("10"),
+                horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
+                vertical_stretch: item.vertical_stretch.unwrap_or(true),
+                events: &events,
+                auto_max_width: item.auto_max_width.unwrap_or(true),
+                max_width: item.max_width.as_deref().unwrap_or("0"),
+                auto_max_height: item.auto_max_height.unwrap_or(true),
+                max_height: item.max_height.as_deref().unwrap_or("0"),
+                table_location: item.scalars.get("TableLocation").map(String::as_str),
+                values_selection_mode: item.scalars.get("ValuesSelectionMode").map(String::as_str),
+                intervals_selection_mode: item
+                    .scalars
+                    .get("IntervalsSelectionMode")
+                    .map(String::as_str),
+                show_horizontal_lines_flag: item
+                    .scalars
+                    .get("ShowHorizontalLinesFlag")
+                    .map(String::as_str),
+                show_vertical_lines_flag: item
+                    .scalars
+                    .get("ShowVerticalLinesFlag")
+                    .map(String::as_str),
+            })
+            .ok_or_else(|| anyhow!("GanttChartField names a spelling the writer cannot place"))
         }
         Some(16) => {
-            if events != "{0,1,0}"
-                || item.width.is_some()
-                || item.height.is_some()
-                || item.max_width.is_some()
-                || item.max_height.is_some()
-                || item.auto_max_width.is_some()
-                || item.auto_max_height.is_some()
-                || item.horizontal_stretch.is_some()
-                || item.vertical_stretch.is_some()
-                || !item.scalars.is_empty()
-            {
-                return Err(anyhow!(
-                    "a <GeographicalSchemaField> names a property whose slot is not measured"
-                ));
-            }
-            Ok(ibcmd_form_schema::GEOGRAPHICAL_SCHEMA_DEFAULT_OPTIONS.to_owned())
+            native::format_geographical_schema_payload(&native::NativeGeographicalSchemaPayload {
+                width: item.width.as_deref().unwrap_or("50"),
+                height: item.height.as_deref().unwrap_or("10"),
+                horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
+                vertical_stretch: item.vertical_stretch.unwrap_or(true),
+                output: item.scalars.get("Output").map(|value| value.trim()),
+                events: &events,
+                border_color: &native_scalar_color(item, "BorderColor", source)?,
+                auto_max_width: item.auto_max_width.unwrap_or(true),
+                max_width: item.max_width.as_deref().unwrap_or("0"),
+                auto_max_height: item.auto_max_height.unwrap_or(true),
+                max_height: item.max_height.as_deref().unwrap_or("0"),
+            })
+            .ok_or_else(|| {
+                anyhow!("GeographicalSchemaField names a spelling the writer cannot place")
+            })
         }
-        Some(20) => {
-            if events != "{0,1,0}"
-                || item.max_width.is_some()
-                || item.max_height.is_some()
-                || item.auto_max_width.is_some()
-                || item.auto_max_height.is_some()
-                || item.horizontal_stretch.is_some()
-                || item.vertical_stretch.is_some()
-            {
-                return Err(anyhow!(
-                    "a <PDFDocumentField> names a property whose slot is not measured"
-                ));
-            }
-            Ok(native::format_pdf_document_payload(
-                item.width.as_deref().unwrap_or("50"),
-                item.height.as_deref().unwrap_or("10"),
-            ))
-        }
+        Some(20) => native::format_pdf_document_payload(&native::NativePdfDocumentPayload {
+            width: item.width.as_deref().unwrap_or("50"),
+            height: item.height.as_deref().unwrap_or("10"),
+            border_color: &native_scalar_color(item, "BorderColor", source)?,
+            output: item.scalars.get("Output").map(|value| value.trim()),
+            events: &events,
+            auto_max_width: item.auto_max_width.unwrap_or(true),
+            max_width: item.max_width.as_deref().unwrap_or("0"),
+            auto_max_height: item.auto_max_height.unwrap_or(true),
+            max_height: item.max_height.as_deref().unwrap_or("0"),
+            horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
+            vertical_stretch: item.vertical_stretch.unwrap_or(true),
+            view_status_location: item.scalars.get("ViewStatusLocation").map(String::as_str),
+        })
+        .ok_or_else(|| anyhow!("PDFDocumentField names a spelling the writer cannot place")),
         Some(15) => {
             native::format_html_document_payload(&native::NativeHtmlDocumentPayload {
                 // A document field's size defaults are not a field's: absent
@@ -5460,6 +5464,7 @@ fn native_field_payload(
                 .get(FormFieldSchema::OUTPUT_XML_TAG)
                 .map(String::as_str),
             back_color: &native_scalar_color(item, "BackColor", source)?,
+            border_color: &native_scalar_color(item, "BorderColor", source)?,
             font: &native_item_font(item, source)?,
             auto_max_width: item.auto_max_width.unwrap_or(true),
             max_width: item.max_width.as_deref().unwrap_or("0"),
@@ -5488,7 +5493,7 @@ fn native_field_payload(
                     width: item.width.as_deref().unwrap_or("0"),
                     height: item.height.as_deref().unwrap_or("0"),
                     font: &native_item_font(item, source)?,
-                    text_color: &native_scalar_color(item, "TextColor", source)?,
+                    border_color: &native_scalar_color(item, "BorderColor", source)?,
                     border: &border,
                     horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
                     vertical_stretch: item.vertical_stretch.unwrap_or(true),
@@ -5568,24 +5573,10 @@ fn native_field_payload(
         // maximum (100), the representation (`Broken` 0, absent 1), the
         // percentage and the maximum-width switch; the rest never varies.
         Some(9) => {
-            if item.height.is_some() {
-                return Err(anyhow!(
-                    "a progress bar names a height, which is not measured"
-                ));
-            }
-            let representation = match item.scalars.get("Representation").map(String::as_str) {
-                None => "1",
-                Some("Broken") => "0",
-                Some("BrokenTilt") => "2",
-                Some(other) => {
-                    return Err(anyhow!(
-                        "a progress bar's <Representation>{other} is not measured"
-                    ));
-                }
-            };
-            // Member 4 is `<VerticalStretch>` (default 0 = false), member 7 is
-            // `<Orientation>` (default 0 = Horizontal, 1 = Vertical), and
-            // member 12 is `<MaxWidth>` beside `AutoMaxWidth`.
+            let representation = ibcmd_form_schema::form_progress_bar_representation_code(
+                item.scalars.get("Representation").map(String::as_str),
+            )
+            .ok_or_else(|| anyhow!("a progress bar Representation is not measured"))?;
             let orientation = ibcmd_form_schema::form_bar_orientation_code(
                 item.scalars
                     .get(FormFieldSchema::ORIENTATION_XML_TAG)
@@ -5598,16 +5589,25 @@ fn native_field_payload(
                     FormFieldSchema::ORIENTATION_XML_TAG
                 )
             })?;
-            Ok(format!(
-                "{{4,{width},1,{stretch},{vertical_stretch},0,{max},{orientation},{representation},{percent},{{3,4,{{0}}}},{auto_max_width},{max_width},0,{auto_max_height},0}}",
-                width = item.width.as_deref().unwrap_or("32"),
-                max_width = item.max_width.as_deref().unwrap_or("0"),
-                stretch = u8::from(item.horizontal_stretch.unwrap_or(true)),
-                vertical_stretch = u8::from(item.vertical_stretch.unwrap_or(false)),
-                max = item.scalars.get("MaxValue").map_or("100", String::as_str),
-                percent = u8::from(native_scalar_flag(item, "ShowPercent", false)),
-                auto_max_width = u8::from(item.auto_max_width.unwrap_or(true)),
-                auto_max_height = u8::from(item.auto_max_height.unwrap_or(true)),
+            let border_color = native_scalar_color(item, "BorderColor", source)?;
+            Ok(native::format_progress_bar_payload(
+                &native::NativeProgressBarPayload {
+                    width: item.width.as_deref().unwrap_or("32"),
+                    height: item.height.as_deref().unwrap_or("1"),
+                    horizontal_stretch: item.horizontal_stretch.unwrap_or(true),
+                    vertical_stretch: item.vertical_stretch.unwrap_or(false),
+                    min_value: item.scalars.get("MinValue").map_or("0", String::as_str),
+                    max_value: item.scalars.get("MaxValue").map_or("100", String::as_str),
+                    orientation,
+                    representation,
+                    show_percent: native_scalar_flag(item, "ShowPercent", false),
+                    border_color: &border_color,
+                    auto_max_width: item.auto_max_width.unwrap_or(true),
+                    max_width: item.max_width.as_deref().unwrap_or("0"),
+                    min_width: item.scalars.get("MinWidth").map_or("0", String::as_str),
+                    auto_max_height: item.auto_max_height.unwrap_or(true),
+                    max_height: item.max_height.as_deref().unwrap_or("0"),
+                },
             ))
         }
         // A calendar's `{6,…}` payload, 24 members over the 13 calendars of

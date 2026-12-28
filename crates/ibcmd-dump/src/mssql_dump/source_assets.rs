@@ -791,6 +791,7 @@ pub(crate) enum SourceAssetKind {
     Schedule,
     StandaloneContent,
     StyleBody,
+    TemplateGeographicalSchema,
     TemplateGraphicalScheme,
     // A form body whose owning record declared no form type this reader can
     // name. Refused rather than guessed.
@@ -1399,6 +1400,9 @@ pub(super) fn template_body_asset_paths(
 pub(super) fn template_body_source_asset(
     template_type: &str,
 ) -> Option<(&'static str, SourceAssetKind)> {
+    if ibcmd_schema::external_named::is_geographical_schema_template_type(template_type) {
+        return Some(("Template.xml", SourceAssetKind::TemplateGeographicalSchema));
+    }
     match template_type {
         "AddIn" => Some(("Template.bin", SourceAssetKind::InflatedBase64OrBinary)),
         "BinaryData" => Some(("Template.bin", SourceAssetKind::InflatedBase64OrBinary)),
@@ -3440,6 +3444,37 @@ fn write_source_asset_inner(
                 context.source_version,
             )?;
             write_graphical_scheme_pictures(context.output, &path, &flowchart)?;
+        }
+        SourceAssetKind::TemplateGeographicalSchema => {
+            let inflated = inflate_raw_deflate(bytes).with_context(|| {
+                format!(
+                    "failed to inflate source asset {}",
+                    asset.primary_path.display()
+                )
+            })?;
+            let path = output_dir.join(&asset.primary_path);
+            if let Some(parent) = path.parent() {
+                context
+                    .output
+                    .create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            let raw_text = std::str::from_utf8(&inflated).with_context(|| {
+                format!(
+                    "GeographicalSchema template {} is not valid UTF-8",
+                    asset.primary_path.display()
+                )
+            })?;
+            let xml =
+                ibcmd_xml::decode_geographical_schema_blob_text(raw_text).with_context(|| {
+                    format!(
+                        "failed to decode GeographicalSchema template {}",
+                        asset.primary_path.display()
+                    )
+                })?;
+            context
+                .output
+                .write_xml(&path, xml, context.source_version)?;
         }
         SourceAssetKind::TemplateGraphicalScheme => {
             // A standalone `GraphicalSchema` Template body comes in one of

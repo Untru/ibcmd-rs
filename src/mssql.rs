@@ -2678,6 +2678,7 @@ fn template_bootstrap_rows(
     match kind {
         TemplateKind::DataCompositionAppearanceTemplate
         | TemplateKind::DataCompositionSchema
+        | TemplateKind::GeographicalSchema
         | TemplateKind::GraphicalSchema
         | TemplateKind::TextDocument => {
             if let Some(body_path) = infer_raw_deflated_template_body_path(xml_path, kind.as_str()) {
@@ -6203,6 +6204,7 @@ fn prepare_template_body_row(
         }
         TemplateKind::DataCompositionAppearanceTemplate
         | TemplateKind::DataCompositionSchema
+        | TemplateKind::GeographicalSchema
         | TemplateKind::TextDocument => {
             let Some(body_path) = infer_raw_deflated_template_body_path(xml_path, kind.as_str())
             else {
@@ -11251,6 +11253,9 @@ fn infer_ws_reference_definition_path(xml: &Path) -> PathBuf {
 }
 
 fn infer_raw_deflated_template_body_path(xml: &Path, template_type: &str) -> Option<PathBuf> {
+    if ibcmd_schema::external_named::is_geographical_schema_template_type(template_type) {
+        return Some(xml.with_extension("").join("Ext").join("Template.xml"));
+    }
     let file_name = match template_type {
         "DataCompositionAppearanceTemplate" => "Template.xml",
         "DataCompositionSchema" => "Template.xml",
