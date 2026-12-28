@@ -1557,6 +1557,126 @@ fn edt_extension_adoption_retains_descriptor_assets() {
 }
 
 #[test]
+fn edt_extension_adoption_retains_common_attribute_content() {
+    let project = extension_adoption_fixture().join("edt");
+    let source = read_xml_source(&project, ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(project.join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            "<commonAttributes>CommonAttribute.Region</commonAttributes></mdclass:Configuration>",
+        );
+    let updated = replace_fixture_source(&source, config_path, config.as_bytes());
+    let path = "src/CommonAttributes/Region/Region.mdo";
+    let descriptor = r#"<mdclass:CommonAttribute xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-000000000011"
+  extendedConfigurationObject="bb000000-0000-4000-8000-000000000011">
+  <name>Region</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:CommonAttributeExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension>
+      <types><state>Checked</state><type>Number</type></types>
+      <numberQualifiers><precision>7</precision><nonNegative>true</nonNegative></numberQualifiers>
+    </typeExtension>
+    <content>Extended</content>
+  </extension>
+  <content><metadata>InformationRegister.Prices</metadata><use>Use</use></content>
+  <content><metadata>Catalog.Goods</metadata><use>DontUse</use></content>
+</mdclass:CommonAttribute>"#;
+    let mut entries = updated.tree().entries().to_vec();
+    entries.push(
+        SourceEntry::from_bytes(
+            SourcePath::new(path).unwrap(),
+            descriptor.as_bytes().to_vec(),
+        )
+        .unwrap(),
+    );
+    let input = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+    let edt_2026 = ConversionOptions {
+        edt_version: "2026.1".into(),
+        xml_dialect: "2.20".into(),
+        runtime_version: Some("8.3.27".into()),
+    };
+    for profile in [edt_2026, options()] {
+        let manifest = "DT-INF/PROJECT.PMF";
+        let pmf = std::fs::read_to_string(project.join(manifest))
+            .unwrap()
+            .replace("8.5.1", profile.runtime_version.as_deref().unwrap());
+        let input = replace_fixture_source(input.tree(), manifest, pmf.as_bytes());
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("edt");
+        publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+
+        let memory = edt_to_xml(&input, &profile).unwrap();
+        let directory = read_directory_source(&installed)
+            .unwrap()
+            .edt_to_xml(&profile)
+            .unwrap();
+        let disk = read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap();
+        assert_adoption_fixture(&disk, &memory.tree);
+        let entry = memory
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == "CommonAttributes/Region.xml")
+            .unwrap();
+        let xml = std::str::from_utf8(entry.bytes()).unwrap();
+        assert!(
+            xml.contains(r#"<CommonAttribute uuid="ee000000-0000-4000-8000-000000000011">"#),
+            "{xml}"
+        );
+        assert!(xml.contains("<xr:Property>Content</xr:Property>"), "{xml}");
+        assert!(xml.contains("<xr:State>Extended</xr:State>"));
+        assert!(xml.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000011</ExtendedConfigurationObject>"));
+        assert!(xml.contains("<v8:Type>xs:decimal</v8:Type>"));
+        assert!(xml.contains("<v8:Digits>7</v8:Digits>"), "{xml}");
+        assert!(
+            xml.contains("<v8:AllowedSign>Nonnegative</v8:AllowedSign>"),
+            "{xml}"
+        );
+        let content = xml
+            .split_once("<Content>")
+            .unwrap()
+            .1
+            .split_once("</Content>")
+            .unwrap()
+            .0;
+        assert_eq!(
+            content.split_whitespace().collect::<String>(),
+            concat!(
+                "<xr:Item><xr:Metadata>InformationRegister.Prices</xr:Metadata><xr:Use>Use</xr:Use><xr:ConditionalSeparation/></xr:Item>",
+                "<xr:Item><xr:Metadata>Catalog.Goods</xr:Metadata><xr:Use>DontUse</xr:Use><xr:ConditionalSeparation/></xr:Item>"
+            )
+        );
+    }
+    for invalid in [
+        descriptor.replace("InformationRegister.Prices", "Catalog.Goods"),
+        descriptor.replace("InformationRegister.Prices", ""),
+        descriptor.replace("<metadata>", r#"<metadata xmlns="urn:other">"#),
+        descriptor.replace("<use>Use</use>", "<use>Use</use><extra/>"),
+        descriptor.replace(
+            "<content>Extended</content>",
+            "<content>Extended</content><content>Extended</content>",
+        ),
+        format!(
+            "{}</mdclass:CommonAttribute>",
+            descriptor.split_once("<content><metadata>").unwrap().0
+        ),
+        descriptor.replace("<use>Use</use>", ""),
+        descriptor.replace("<use>Use</use>", "<use>Unknown</use>"),
+        descriptor.replace("<content>Extended</content>", ""),
+        descriptor.replace("<content>Extended</content>", "<content>Checked</content>"),
+    ] {
+        let invalid = replace_fixture_source(input.tree(), path, invalid.as_bytes());
+        assert!(edt_to_xml(&invalid, &options()).is_err());
+    }
+}
+
+#[test]
 fn edt_extension_adoption_retains_functional_option_controls() {
     let fixture = extension_adoption_fixture();
     let project = fixture.join("edt");

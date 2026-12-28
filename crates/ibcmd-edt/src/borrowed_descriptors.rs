@@ -229,6 +229,49 @@ fn simple_reference(reference: &str, prefix: &str) -> bool {
     })
 }
 
+// Unlike the flat references of subsystems and functional options, each
+// CommonAttribute item carries its own use mode. The ordinary codec writes
+// these pairs in source order and checks their exact structure.
+fn validate_attribute_content(root: &XmlElement) -> Result<(), EdtError> {
+    let mut seen = BTreeSet::new();
+    for node in root.children() {
+        let XmlNode::Element(item) = node else {
+            continue;
+        };
+        if item.name().raw() != "content" {
+            continue;
+        }
+        for child in item.children() {
+            if let XmlNode::Element(field) = child {
+                require_unqualified_element(&[root, item], field)?;
+            }
+        }
+        let reference = required_text(item, "metadata")?;
+        let mode = required_text(item, "use")?;
+        if !reference
+            .split_once('.')
+            .is_some_and(|(kind, name)| simple_reference(kind, "") && simple_reference(name, ""))
+            || !seen.insert(reference)
+        {
+            return Err(EdtError::new(
+                "invalid adopted common attribute content reference",
+            ));
+        }
+        if ibcmd_format_schema::common_attribute::CONTENT_USE_VALUES
+            .from_edt(Some(&mode))
+            .is_none()
+        {
+            return Err(EdtError::new(
+                "invalid adopted common attribute content use",
+            ));
+        }
+    }
+    if seen.is_empty() {
+        return Err(EdtError::new("extended common attribute has no content"));
+    }
+    Ok(())
+}
+
 pub(crate) fn is_valid_command_group(group: &str) -> bool {
     (group.trim() == group
         && ibcmd_format_schema::form_commands::common_command_group_uuid(group).is_some())
@@ -1338,7 +1381,9 @@ impl Descriptor {
         if let Some(checked_type) = checked_type {
             nodes.push(XmlNode::Element(checked_type));
         }
-        if extended_content {
+        if extended_content && shape.kind == "CommonAttribute" {
+            validate_attribute_content(&sparse)?;
+        } else if extended_content {
             let mut content = BTreeSet::new();
             for node in sparse.children() {
                 if let XmlNode::Element(field) = node
@@ -1542,11 +1587,13 @@ impl Descriptor {
                 states.extended_command_interface = true;
                 continue;
             }
-            if matches!(shape.kind, "FunctionalOption" | "Subsystem") && name == "content" {
+            if matches!(
+                shape.kind,
+                "CommonAttribute" | "FunctionalOption" | "Subsystem"
+            ) && name == "content"
+            {
                 if states.extended_content || leaf_text(field)? != "Extended" {
-                    return Err(EdtError::new(
-                        "invalid adopted functional option content state",
-                    ));
+                    return Err(EdtError::new("invalid adopted descriptor content state"));
                 }
                 states.extended_content = true;
                 continue;
@@ -1628,10 +1675,10 @@ impl Descriptor {
             ));
         }
         let mut sparse = properties.clone();
-        let retained = if self.controls.extended_content || self.shape.kind == "Subsystem" {
-            Some("Content")
-        } else if has_type_extension(self.shape.kind) {
+        let retained = if has_type_extension(self.shape.kind) {
             Some("Type")
+        } else if self.controls.extended_content || self.shape.kind == "Subsystem" {
+            Some("Content")
         } else if self.shape.kind == "CommonForm" {
             Some("FormType")
         } else {
@@ -1642,6 +1689,7 @@ impl Descriptor {
                 let name = field.name().raw();
                 let preserve = matches!(name, "Name" | "Comment")
                     || Some(name) == retained
+                    || self.controls.extended_content && name == "Content"
                     || self.controls.checked_properties.contains(name)
                     || self.controls.extended_synonym && name == "Synonym"
                     || self.controls.extended_default_form && name == "DefaultForm"
