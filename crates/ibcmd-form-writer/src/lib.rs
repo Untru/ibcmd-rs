@@ -2701,6 +2701,10 @@ fn format_native_child_item(
 
     if item.tag == "Button" {
         let tooltip = extended_tooltip
+            .or_else(|| {
+                (item.item_type.as_deref() == Some("CommandBarButton"))
+                    .then(|| native::format_implicit_extended_tooltip(&item.name))
+            })
             .ok_or_else(|| anyhow!("a button with no extended tooltip is not measured"))?;
         let command =
             native_button_command(item, command_ids, items, main_attribute_class, source)?;
@@ -28255,6 +28259,26 @@ mod tests {
             body.contains(r#",12,{"B",1},"#),
             "expected AllowRootChoice=true (key 12 = true) in {body}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn command_bar_button_gets_only_the_missing_tooltip() -> anyhow::Result<()> {
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+        <AutoCommandBar name="Bar" id="-1"><ChildItems>
+        <Button name="Print" id="3"><Type>CommandBarButton</Type><CommandName>Form.Command.Print</CommandName></Button>
+        </ChildItems></AutoCommandBar><Attributes/>
+        <Commands><Command name="Print" id="1"><Action>Print</Action></Command></Commands>
+        </Form>"#;
+        let compile =
+            |xml: &str| super::compile_native_form_body_through(xml.as_bytes(), None, None, None);
+        let body = compile(xml)?;
+        assert!(body.contains("PrintExtendedTooltip"));
+        let explicit = compile(&xml.replace(
+            "</Button>",
+            r#"<ExtendedTooltip name="Custom" id="4"/></Button>"#,
+        ))?;
+        assert!(explicit.contains("Custom") && !explicit.contains("PrintExtendedTooltip"));
         Ok(())
     }
 
