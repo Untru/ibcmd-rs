@@ -434,6 +434,59 @@ pub(crate) fn compile_descriptor_with_reference(
                 synthesized.push("FormType".to_owned());
             }
         }
+        if kind == "Constant"
+            && is_adopted(&element)
+            && element.path(&["Properties", "Type"]).is_none()
+        {
+            let has_inherited = element
+                .path(&["Properties", "ExtendedConfigurationObject"])
+                .map(|node| node.text.trim().to_ascii_lowercase())
+                .is_some_and(|base_id| {
+                    context
+                        .index
+                        .external_constant_patterns
+                        .contains_key(&base_id)
+                });
+            if !has_inherited {
+                // Native 8.3.27/8.5.4 XML import without a matching base constant
+                // stores the default String(10, Variable) pattern while keeping
+                // Type out of the adoption header.
+                element
+                    .children
+                    .iter_mut()
+                    .find(|e| e.name == "Properties")
+                    .context("Constant Properties")?
+                    .children
+                    .push(Element {
+                        name: "Type".into(),
+                        children: vec![
+                            Element {
+                                name: "Type".into(),
+                                text: "xs:string".into(),
+                                ..Default::default()
+                            },
+                            Element {
+                                name: "StringQualifiers".into(),
+                                children: vec![
+                                    Element {
+                                        name: "Length".into(),
+                                        text: "10".into(),
+                                        ..Default::default()
+                                    },
+                                    Element {
+                                        name: "AllowedLength".into(),
+                                        text: "Variable".into(),
+                                        ..Default::default()
+                                    },
+                                ],
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    });
+                synthesized.push("Type".to_owned());
+            }
+        }
         if kind == "Language" && element.path(&["Properties", "LanguageCode"]).is_none() {
             element
                 .children
@@ -661,7 +714,17 @@ fn collect_headers(
                     let (id, _) = property_control(&e.name, name)?;
                     let code = match state {
                         "Extended" => 3,
-                        "Notify" if e.name == "EventSubscription" && name == "Source" => 4,
+                        "Notify"
+                            if (e.name == "EventSubscription" && name == "Source")
+                                || (e.name == "Attribute"
+                                    && name == "ExtendedConfigurationObject")
+                                || matches!(
+                                    meaning_for_state(&e.name, id, 4),
+                                    Some(ibcmd_format_schema::extension_properties::Meaning::PropertyWithState(_))
+                                ) =>
+                        {
+                            4
+                        }
                         "MultiState" => {
                             if p.child(name).and_then(|p| p.child("CheckValue")).is_some() {
                                 2
@@ -701,11 +764,6 @@ fn collect_headers(
                             } else {
                                 2
                             }
-                        }
-                        "Notify"
-                            if e.name == "Attribute" && name == "ExtendedConfigurationObject" =>
-                        {
-                            4
                         }
                         other => bail!("unsupported extension property state {other}"),
                     };
@@ -2034,6 +2092,27 @@ mod tests {
         let auto_payload = auto_tree.at(&[1]).and_then(|n| n.as_list()).unwrap();
         assert_eq!(auto_payload[0].as_atom(), Some("5"));
         assert_eq!(auto_payload[3].as_atom(), Some("3"));
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_notify_length_properties_compile_to_state_four() -> Result<()> {
+        const ID: &str = "ec474baa-f0cd-5632-89fa-f3f111593568";
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let ctx = DescriptorContext::standalone("2.20");
+        let xml = format!(
+            r#"<MetaDataObject version="2.20"><Catalog uuid="{ID}"><InternalInfo><xr:PropertyState><xr:Property>CodeLength</xr:Property><xr:State>Notify</xr:State></xr:PropertyState><xr:PropertyState><xr:Property>DescriptionLength</xr:Property><xr:State>Notify</xr:State></xr:PropertyState></InternalInfo><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/><ExtendedConfigurationObject>68f0d800-b117-545d-8cda-078d9ad274f6</ExtendedConfigurationObject><CodeLength>15</CodeLength><DescriptionLength>50</DescriptionLength></Properties></Catalog></MetaDataObject>"#
+        );
+        let doc = MetadataXml::parse(xml.as_bytes())?;
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+        let header = headers.get(ID).context("catalog header")?;
+        let text = crate::metadata_model::brace::serialize(&Brace::List(header.1.clone()))
+            .replace("\r\n", "");
+        let code = guid_for("Catalog", "CodeLength").unwrap();
+        let desc = guid_for("Catalog", "DescriptionLength").unwrap();
+        assert!(text.contains(&format!("{code},4")), "{text}");
+        assert!(text.contains(&format!("{desc},4")), "{text}");
         Ok(())
     }
 

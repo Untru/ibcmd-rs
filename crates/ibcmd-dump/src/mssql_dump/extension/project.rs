@@ -272,6 +272,10 @@ impl Projector<'_> {
                     Meaning::Property("Source") if element == "EventSubscription" => {
                         states.push(("Source", "Notify"));
                     }
+                    Meaning::PropertyWithState(name) => {
+                        printed.insert(name);
+                        states.push((name, "Notify"));
+                    }
                     Meaning::ExtendedObject
                         if ibcmd_schema::extension_extended_object_notify_supported(&element) =>
                     {
@@ -383,10 +387,7 @@ impl Projector<'_> {
             .into_iter()
             .partition(|(_, state)| *state == "Extended");
         blocks.sort_by_key(|(name, _)| {
-            BLOCK_STATE_ORDER
-                .iter()
-                .position(|known| known == name)
-                .unwrap_or(usize::MAX)
+            ibcmd_format_schema::extension_properties::extended_state_rank(name)
         });
         let mut states = blocks;
         states.extend(multi_states);
@@ -636,36 +637,6 @@ impl Projector<'_> {
 fn always_printed(element: &str) -> &'static [&'static str] {
     ibcmd_format_schema::extension_properties::always_printed_properties(element)
 }
-
-/// The order the platform writes the states of an adopted object's modules
-/// and forms in, whatever the order of the header list (upstream PR 387,
-/// `src/extension/adopted.rs`; `RecordSetModule` sits before the manager module
-/// as it does in the two registers of the БСП 8.3.27 extension).
-const BLOCK_STATE_ORDER: [&str; 23] = [
-    "Synonym",
-    "Predefined",
-    "Module",
-    "ObjectModule",
-    "RecordSetModule",
-    "DefaultForm",
-    "ValueManagerModule",
-    "ManagerModule",
-    "DefaultObjectForm",
-    "DefaultFolderForm",
-    "DefaultRecordForm",
-    "DefaultListForm",
-    "DefaultChoiceForm",
-    "DefaultFolderChoiceForm",
-    "Form",
-    "Template",
-    "Picture",
-    "Package",
-    "CommandInterface",
-    "CommandModule",
-    "Content",
-    "Rights",
-    "MainSectionCommandInterface",
-];
 
 /// Whether an adopted object of this kind prints `<ChildObjects/>` when it
 /// has no children: the registers do (`external/adopted/props_*`).
@@ -1494,7 +1465,7 @@ mod tests {
             (
                 "ChartOfAccounts",
                 "37f2fa9d-b276-11d4-9435-004095e12fc7",
-                Meaning::Property("CodeLength"),
+                Meaning::PropertyWithState("CodeLength"),
             ),
             (
                 "ChartOfAccounts",
@@ -1504,7 +1475,7 @@ mod tests {
             (
                 "ChartOfCharacteristicTypes",
                 "37f2fa9f-b276-11d4-9435-004095e12fc7",
-                Meaning::Property("DescriptionLength"),
+                Meaning::PropertyWithState("DescriptionLength"),
             ),
             (
                 "Dimension",
@@ -1711,5 +1682,76 @@ mod tests {
         assert!(sub_out.contains(
             "<xr:Property>CommandInterface</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>"
         ));
+    }
+
+    #[test]
+    fn length_properties_project_extended_and_notify_states_in_platform_order() {
+        const ID: &str = "ec474baa-f0cd-5632-89fa-f3f111593568";
+        let cat_xml = format!(
+            "<MetaDataObject>\r\n\t<Catalog uuid=\"{ID}\">\r\n\t\t<InternalInfo/>\r\n\t\t<Properties>\r\n\t\t\t<Name>C</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<CodeLength>15</CodeLength>\r\n\t\t\t<DescriptionLength>50</DescriptionLength>\r\n\t\t</Properties>\r\n\t</Catalog>\r\n</MetaDataObject>"
+        );
+        let code_guid =
+            ibcmd_format_schema::extension_properties::guid_for("Catalog", "CodeLength")
+                .expect("Catalog.CodeLength");
+        let desc_guid =
+            ibcmd_format_schema::extension_properties::guid_for("Catalog", "DescriptionLength")
+                .expect("Catalog.DescriptionLength");
+        let predef_guid =
+            ibcmd_format_schema::extension_properties::guid_for("Catalog", "Predefined")
+                .expect("Catalog.Predefined");
+
+        let extended = project_object_xml(
+            &cat_xml,
+            &context(header(
+                ID,
+                &[
+                    EXTENDED_OBJECT,
+                    (predef_guid, STATE_EXTENDED),
+                    (desc_guid, STATE_EXTENDED),
+                    (code_guid, STATE_EXTENDED),
+                ],
+            )),
+        )
+        .unwrap();
+        let code_pos = extended
+            .find("<xr:Property>CodeLength</xr:Property>")
+            .unwrap();
+        let desc_pos = extended
+            .find("<xr:Property>DescriptionLength</xr:Property>")
+            .unwrap();
+        let predef_pos = extended
+            .find("<xr:Property>Predefined</xr:Property>")
+            .unwrap();
+        assert!(code_pos < desc_pos && desc_pos < predef_pos, "{extended}");
+
+        let notify = project_object_xml(
+            &cat_xml,
+            &context(header(
+                ID,
+                &[
+                    EXTENDED_OBJECT,
+                    (code_guid, STATE_NOTIFY),
+                    (desc_guid, STATE_NOTIFY),
+                ],
+            )),
+        )
+        .unwrap();
+        assert!(notify.contains("<CodeLength>15</CodeLength>"), "{notify}");
+        assert!(
+            notify.contains("<DescriptionLength>50</DescriptionLength>"),
+            "{notify}"
+        );
+        assert!(
+            notify.contains(
+                "<xr:Property>CodeLength</xr:Property>\r\n\t\t\t\t<xr:State>Notify</xr:State>"
+            ),
+            "{notify}"
+        );
+        assert!(
+            notify.contains(
+                "<xr:Property>DescriptionLength</xr:Property>\r\n\t\t\t\t<xr:State>Notify</xr:State>"
+            ),
+            "{notify}"
+        );
     }
 }

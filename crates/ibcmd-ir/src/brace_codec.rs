@@ -2505,10 +2505,14 @@ fn default_missing_field_value(
         return default_ir_value(spec.value_kind, default_xml, label);
     }
     match spec.value_kind {
-        ValueKind::Str | ValueKind::EventName | ValueKind::Shortcut | ValueKind::Handler => {
-            Ok(IrValue::Str(String::new()))
-        }
+        ValueKind::Str
+        | ValueKind::WrappedStr { .. }
+        | ValueKind::EventName
+        | ValueKind::Shortcut
+        | ValueKind::Handler => Ok(IrValue::Str(String::new())),
         ValueKind::Localized => Ok(IrValue::Localized(Vec::new())),
+        ValueKind::Picture => Ok(IrValue::Picture(crate::ir::PictureIr::Empty)),
+        ValueKind::KeyValueStringList => Ok(IrValue::KeyValueStrings(Vec::new())),
         ValueKind::EnumList(_) => Ok(IrValue::EnumList(Vec::new())),
         ValueKind::DesignTimeRef { .. } | ValueKind::WrappedDesignTimeRef { .. } => {
             Ok(IrValue::Ref(String::new()))

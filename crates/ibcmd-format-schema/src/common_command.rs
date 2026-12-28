@@ -38,6 +38,7 @@ pub const SOURCE_FOLDER: &str = "CommonCommands";
 pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[
     ("Group", "0:00000000-0000-0000-0000-000000000000"),
     ("Representation", "Auto"),
+    ("Picture", ""),
     ("ParameterUseMode", "Single"),
     ("OnMainServerUnavalableBehavior", "Auto"),
     ("ModifiesData", "false"),
