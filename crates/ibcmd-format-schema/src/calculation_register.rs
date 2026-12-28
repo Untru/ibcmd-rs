@@ -125,7 +125,7 @@ const CALCULATION_REGISTER_OWN_FIELDS: &[FieldSpec] = &[
     ref_field(
         F_SCHEDULE,
         "d35dfaf3-843a-4745-b0fe-d47d325573a8",
-        Some("InformationRegister"),
+        None,
         "Schedule",
         "schedule",
     ),
