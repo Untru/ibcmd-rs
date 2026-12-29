@@ -310,37 +310,36 @@ def diff_ast(ctrl: Any, probe: Any, prefix: str = "") -> list[dict[str, Any]]:
 
     if isinstance(ctrl, list):
         if len(ctrl) != len(probe):
-            # Also inspect common prefix if lengths differ (e.g., extra_props map grew or nullable child expanded)
             diffs.append({
                 "path": f"{prefix}.len" if prefix else "len",
                 "control": str(len(ctrl)),
                 "probe": str(len(probe)),
             })
-            # Show first differing index or appended tail
             min_len = min(len(ctrl), len(probe))
-            first_diff = None
             for i in range(min_len):
                 if ctrl[i] != probe[i]:
-                    first_diff = i
-                    break
-            if first_diff is not None:
-                diffs.append({
-                    "path": f"{prefix}[{first_diff}]",
-                    "control": compact_ast(ctrl[first_diff]),
-                    "probe": compact_ast(probe[first_diff]),
-                })
+                    if (
+                        isinstance(ctrl[i], str)
+                        and isinstance(probe[i], str)
+                        and UUID_RE.match(ctrl[i])
+                        and UUID_RE.match(probe[i])
+                    ):
+                        continue
+                    diffs.extend(diff_ast(ctrl[i], probe[i], f"{prefix}[{i}]"))
             if len(probe) > len(ctrl):
-                diffs.append({
-                    "path": f"{prefix}[{min_len}..{len(probe)}]",
-                    "control": "<absent>",
-                    "probe": compact_ast(probe[min_len:min_len + 4]),
-                })
+                for i in range(min_len, len(probe)):
+                    diffs.append({
+                        "path": f"{prefix}[{i}]",
+                        "control": "<absent>",
+                        "probe": compact_ast(probe[i]),
+                    })
             elif len(ctrl) > len(probe):
-                diffs.append({
-                    "path": f"{prefix}[{min_len}..{len(ctrl)}]",
-                    "control": compact_ast(ctrl[min_len:min_len + 4]),
-                    "probe": "<absent>",
-                })
+                for i in range(min_len, len(ctrl)):
+                    diffs.append({
+                        "path": f"{prefix}[{i}]",
+                        "control": compact_ast(ctrl[i]),
+                        "probe": "<absent>",
+                    })
             return diffs
 
         for i, (c_item, p_item) in enumerate(zip(ctrl, probe)):
@@ -603,6 +602,26 @@ class IbcmdBatchSession:
                 continue
             # Fallback: if error didn't name a specific form and >1 forms remain, bisect!
             if len(active) == 1:
+                # Guard against environment/license/disk failures masquerading as platform rejections
+                looks_like_xml_rejection = any(
+                    tok in err_text
+                    for tok in (
+                        "XML",
+                        "xml",
+                        "импорт",
+                        "Импорт",
+                        "Формат",
+                        "формат",
+                        "свойств",
+                        "элемент",
+                        "Invalid",
+                        "unknown",
+                        "Unexpected",
+                        "CommonForms",
+                    )
+                )
+                if not looks_like_xml_rejection:
+                    raise RuntimeError(f"ibcmd environment failure (not XML rejection): {sanitize_error(err_text)}")
                 only = next(iter(active))
                 rejected[only] = sanitize_error(err_text)
                 del active[only]
@@ -1140,6 +1159,42 @@ def inspect_exported_xml_prop(exported_xml: str, host_kind: str, xml_tag: str) -
     return {"status": "present", "value": val, "tag_order": tags}
 
 
+def merge_tag_orders(observed_orders: list[list[str]]) -> list[str]:
+    """Merge multiple exported XML child-tag sequences via Kahn topological sort."""
+    nodes: list[str] = []
+    edges: dict[str, set[str]] = {}
+    indeg: dict[str, int] = {}
+    for seq in observed_orders:
+        seen_in_seq: list[str] = []
+        for t in seq:
+            if t not in seen_in_seq:
+                seen_in_seq.append(t)
+            if t not in edges:
+                nodes.append(t)
+                edges[t] = set()
+                indeg[t] = 0
+        for a, b in zip(seen_in_seq, seen_in_seq[1:]):
+            if b not in edges[a]:
+                edges[a].add(b)
+                indeg[b] += 1
+    rank = {t: i for i, t in enumerate(nodes)}
+    ready = sorted([t for t in nodes if indeg[t] == 0], key=lambda x: rank[x])
+    result: list[str] = []
+    while ready:
+        cur = ready.pop(0)
+        result.append(cur)
+        for nxt in edges[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+                ready.sort(key=lambda x: rank[x])
+    # Append any remaining nodes in case of an anomalous cycle
+    for t in nodes:
+        if t not in result:
+            result.append(t)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # 6. Full Measurement Runner for One Platform
 # ---------------------------------------------------------------------------
@@ -1224,7 +1279,7 @@ def measure_platform(
 
         # ---- Stage 2: Measure Form.xcore scalar & enum properties ----
         properties_out: dict[str, Any] = OrderedDict()
-        canonical_tag_orders: dict[str, list[str]] = {}
+        observed_tag_orders: dict[str, list[list[str]]] = {}
         stats = {
             "xcore_classes_mapped": 0,
             "features_total_in_mapped_classes": 0,
@@ -1330,20 +1385,17 @@ def measure_platform(
                         continue
                     diffs = diff_ast(control_asts[s["host_kind"]], target_node)
                     xml_obs = inspect_exported_xml_prop(item["exported_xml"], s["host_kind"], s["xml_tag"])
-                    # Track canonical tag order observations
-                    if xml_obs["status"] == "present":
-                        order_list = canonical_tag_orders.setdefault(s["host_kind"], [])
-                        for t in xml_obs["tag_order"]:
-                            if t not in order_list:
-                                order_list.append(t)
+                    # Track canonical tag order observations for topological merge
+                    if xml_obs["status"] == "present" and xml_obs["tag_order"]:
+                        observed_tag_orders.setdefault(s["host_kind"], []).append(xml_obs["tag_order"])
                     feat_rec["probes"][s["probe_label"]] = {
                         "status": "measured" if diffs else "unchanged",
                         "xmlExport": xml_obs["status"],
                         "xmlValue": xml_obs.get("value"),
-                        "diffs": diffs[:8],
+                        "diffs": diffs[:24],
                     }
 
-            # Classify each probed feature summary & derive compact schema entry
+            # Classify each probed feature summary & derive compact per-path schema entry
             for cls_name, feats in properties_out.items():
                 for fname, frec in feats.items():
                     if "probes" not in frec:
@@ -1353,22 +1405,24 @@ def measure_platform(
                     if any(st == "measured" for st in statuses):
                         frec["summary"] = "measured_slot"
                         stats["features_measured_slot"] += 1
-                        # Derive primary slot path, wire mapping, and observed default
                         slot_paths: list[str] = []
-                        wire_map: dict[str, str] = OrderedDict()
+                        wire_by_path: dict[str, dict[str, str]] = OrderedDict()
+                        control_by_path: dict[str, str] = OrderedDict()
                         default_probes: list[str] = []
                         for plab, pval in probes.items():
                             if pval.get("status") == "measured" and pval.get("diffs"):
-                                d0 = pval["diffs"][0]
-                                if d0["path"] not in slot_paths:
-                                    slot_paths.append(d0["path"])
-                                wire_map[plab] = d0["probe"]
-                                if "control" not in frec:
-                                    frec["controlWire"] = d0["control"]
+                                for d_entry in pval["diffs"]:
+                                    dp = d_entry["path"]
+                                    if dp not in slot_paths:
+                                        slot_paths.append(dp)
+                                    wire_by_path.setdefault(dp, OrderedDict())[plab] = d_entry["probe"]
+                                    if dp not in control_by_path:
+                                        control_by_path[dp] = d_entry["control"]
                             elif pval.get("status") == "unchanged" and pval.get("xmlExport") == "omitted":
                                 default_probes.append(plab)
                         frec["slotPaths"] = slot_paths
-                        frec["wireValues"] = wire_map
+                        frec["controlWireByPath"] = control_by_path
+                        frec["wireValuesByPath"] = wire_by_path
                         if default_probes:
                             frec["observedDefaults"] = default_probes
                     elif all(st == "rejected_by_platform" for st in statuses):
@@ -1377,6 +1431,10 @@ def measure_platform(
                     else:
                         frec["summary"] = "unchanged_or_default"
                         stats["features_unchanged_or_default_only"] += 1
+
+        canonical_tag_orders = {
+            hk: merge_tag_orders(seqs) for hk, seqs in sorted(observed_tag_orders.items())
+        }
 
         elapsed = round(time.monotonic() - t_start, 2)
         return {

@@ -40,6 +40,26 @@ class TestFormOracle(unittest.TestCase):
         sub = fo.find_subbag_info(elem)
         self.assertEqual(sub, {"slot": 4, "preceded_by_flag": True, "rev": 36, "len": 4})
 
+    def test_diff_ast_expanded_list_preserves_all_entries_and_filters_uuids(self) -> None:
+        ctrl = fo.parse_brace_ast("{0}")
+        probe_a = fo.parse_brace_ast("{1,11111111-1111-1111-1111-111111111111,0,0,0,0,2}")
+        probe_b = fo.parse_brace_ast("{1,22222222-2222-2222-2222-222222222222,0,0,0,0,3}")
+        diffs_a = {d["path"]: d["probe"] for d in fo.diff_ast(ctrl, probe_a)}
+        diffs_b = {d["path"]: d["probe"] for d in fo.diff_ast(ctrl, probe_b)}
+        self.assertEqual(diffs_a["[6]"], "2")
+        self.assertEqual(diffs_b["[6]"], "3")
+
+    def test_merge_tag_orders_topological(self) -> None:
+        merged = fo.merge_tag_orders([
+            ["AutoMaxHeight", "ContextMenu", "ExtendedTooltip"],
+            ["AutoMaxWidth", "ContextMenu", "ExtendedTooltip"],
+            ["AutoMaxHeight", "AutoMaxWidth", "BorderColor", "ContextMenu"],
+        ])
+        self.assertLess(merged.index("AutoMaxHeight"), merged.index("AutoMaxWidth"))
+        self.assertLess(merged.index("AutoMaxWidth"), merged.index("BorderColor"))
+        self.assertLess(merged.index("BorderColor"), merged.index("ContextMenu"))
+        self.assertLess(merged.index("ContextMenu"), merged.index("ExtendedTooltip"))
+
     def test_sanitize_error_strips_paths(self) -> None:
         san = fo.sanitize_error(
             r"Error in C:\Users\Test\Temp\Probe.xml and file://C:/foo/bar.xml and /tmp/a/b.xml"
