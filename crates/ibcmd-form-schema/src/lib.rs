@@ -14,6 +14,7 @@ pub use historical::HistoricalForm;
 mod control_kind;
 pub use control_kind::FormControlKind;
 mod control_frame;
+pub mod oracle_schema;
 pub use control_frame::{
     FormControlFramingSchema, FormControlMemberKind, FormEmbeddedControlKind,
     FormGroupLocalizedTextRole,
