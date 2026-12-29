@@ -1182,6 +1182,10 @@ fn prepare_external_enum_value(set: &Path, base: &Path, input: &Path) {
          \t\t\t\t</Properties>\r\n\t\t\t</EnumValue>\r\n\t\t</ChildObjects>"
     );
     fs::write(value, source.replace("<ChildObjects/>", &children)).unwrap();
+    reference_external_enum_value(input);
+}
+
+fn reference_external_enum_value(input: &Path) {
     let catalog = input.join("Catalogs/Cov_ExternalRefs.xml");
     let source = fs::read_to_string(&catalog).unwrap();
     assert_eq!(source.matches("Enum.CovExternalEnum.EmptyRef").count(), 1);
@@ -1193,6 +1197,60 @@ fn prepare_external_enum_value(set: &Path, base: &Path, input: &Path) {
         ),
     )
     .unwrap();
+}
+
+// Include service files such as ConfigDumpInfo.xml, which the native
+// source comparison deliberately skips.
+fn extension_snapshot(root: &Path) -> BTreeMap<PathBuf, String> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            let path = entry.path().strip_prefix(root).unwrap().to_owned();
+            (path, sha256_hex(&fs::read(entry.path()).unwrap()))
+        })
+        .collect()
+}
+
+#[test]
+fn unavailable_named_enum_value_refuses_extension_bootstrap() {
+    for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        let set = coverage_root()
+            .join(build)
+            .join("extensions/combined-real-world");
+        let temp = TempDirectory::new();
+        let input = temp.0.join("input");
+        copy_tree(&set.join("input/base"), &temp.0.join("base"));
+        copy_tree(&set.join("native/CovCombined"), &input);
+        // Keep the actual enum type, but do not add ExternalValue to the base.
+        reference_external_enum_value(&input);
+        fs::write(temp.0.join("keep.txt"), "retain me").unwrap();
+        let before = extension_snapshot(&temp.0);
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .current_dir(&temp.0)
+            .args(["--telemetry", "cf", "bootstrap", "input", "out.cfe"])
+            .args(["--platform", build, "--base-source", "base"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{build}: {result:?}");
+        assert_eq!(extension_snapshot(&temp.0), before, "{build}");
+        let failure: Value = serde_json::from_slice(&result.stderr).unwrap();
+        let errors = failure["errors"].as_array().unwrap();
+        assert_eq!(errors[0]["code"], "extension_compile_failed");
+        assert!(
+            errors.iter().any(|error| {
+                error["code"] == "extension_row_compile_failed"
+                    && error["element"] == "Catalogs/Cov_ExternalRefs.xml"
+                    && error["message"].as_str().is_some_and(|s| {
+                        s.contains(
+                            "unknown enum value Enum.CovExternalEnum.EnumValue.ExternalValue",
+                        )
+                    })
+            }),
+            "{build}: {failure}"
+        );
+    }
 }
 
 #[test]
@@ -1241,19 +1299,7 @@ fn foreign_base_enum_preserves_previous_extension_export() {
     fs::create_dir(output.join(".user")).unwrap();
     fs::write(output.join(".user/notes.txt"), "retain me").unwrap();
     fs::write(output.join("keep.txt"), "retain this too").unwrap();
-    // Include service files such as ConfigDumpInfo.xml, which the native
-    // source comparison deliberately skips.
-    let snapshot = || {
-        walkdir::WalkDir::new(&temp.0)
-            .into_iter()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_type().is_file())
-            .map(|entry| {
-                let path = entry.path().strip_prefix(&temp.0).unwrap().to_owned();
-                (path, sha256_hex(&fs::read(entry.path()).unwrap()))
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
+    let snapshot = || extension_snapshot(&temp.0);
     let before = snapshot();
 
     let reason = format!(

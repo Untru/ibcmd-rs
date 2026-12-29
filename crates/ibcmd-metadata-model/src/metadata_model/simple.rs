@@ -249,6 +249,21 @@ mod tests {
                 format!("unknown design-time type {ENUM_TYPE} for value {ENUM_VALUE}")
             );
 
+            // The base still owns the enum type, but no longer lists this value.
+            let mut unavailable = index.clone();
+            unavailable.insert_base_design_time_owner(ENUM_TYPE, "Enum.Виды");
+            unavailable.insert_base_enum_owner(ENUM_TYPE, "Enum.Виды");
+            assert_eq!(
+                project(&unavailable).unwrap_err().root_cause().to_string(),
+                format!(
+                    "design-time value {ENUM_VALUE} does not belong to Enum.Виды (type {ENUM_TYPE})"
+                )
+            );
+            unavailable.set_raw_unresolved_refs(true);
+            assert!(
+                project(&unavailable)?.contains(&format!(">{ENUM_TYPE}.{ENUM_VALUE}</app:value>"))
+            );
+
             // A known enum value cannot belong to a catalog, even in a permissive export.
             index.set_raw_unresolved_refs(true);
             index.insert_base_known_id(ENUM_VALUE);
