@@ -55,6 +55,12 @@ def checkout(expected):
     return revision, pin
 
 
+def build_flags(environment):
+    keys = {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_INCREMENTAL"}
+    flags = {k: v for k, v in environment.items() if k.startswith("CARGO_PROFILE_") or k in keys}
+    return digest(json.dumps(flags, sort_keys=True).encode())
+
+
 def provenance(expected=None):
     revision, fixtures = checkout(expected)
     check(output("git", "-C", FIXTURES, "rev-parse", "HEAD") == fixtures, "fixture checkout differs from pin")
@@ -68,13 +74,10 @@ def provenance(expected=None):
           f"uncommitted benchmark inputs: {changes}")
     if revision == BASELINE:
         check((harness, model) == (D1_HARNESS, D1_MODEL), "apply the documented test-only D1 harness")
-    flags = {k: v for k, v in os.environ.items()
-             if k.startswith("CARGO_PROFILE_") or k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
-                                                        "CARGO_BUILD_TARGET")}
     machine = [platform.node(), platform.machine(), platform.processor(), os.cpu_count()]
     environment = dict(os=sys.platform, machine=digest(json.dumps(machine).encode()),
                        rustc=output("rustc", "-Vv"), profile="iter",
-                       build_flags=digest(json.dumps(flags, sort_keys=True).encode()))
+                       build_flags=build_flags(os.environ))
     return dict(revision=revision, fixtures=fixtures, environment=environment,
                 harness_sha256=harness, model_sha256=model)
 

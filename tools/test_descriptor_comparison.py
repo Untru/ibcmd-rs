@@ -171,6 +171,12 @@ class RunnerTests(TestCase):
                 self.assertEqual(failure.exception.code, 1)
             emit.assert_called_once()
 
+    def test_incremental_override_changes_build_identity_but_target_dir_does_not(self):
+        flags = load_runner().build_flags
+        default = flags({"CARGO_TARGET_DIR": "d1"})
+        self.assertEqual(default, flags({"CARGO_TARGET_DIR": "candidate"}))
+        self.assertNotEqual(default, flags({"CARGO_INCREMENTAL": "0"}))
+
     def test_wrong_revision_stops_before_build(self):
         runner = load_runner()
         with mock.patch.object(runner, "output", return_value="a" * 40), \
