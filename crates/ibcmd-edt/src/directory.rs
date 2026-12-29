@@ -356,7 +356,8 @@ fn accounting(
                         Ok(Some(Disposition::Retained))
                     }
                     None if format == Format::Edt
-                        && orphan_common_module_source(source, &entry.path) =>
+                        && (entry.path == ".transignore"
+                            || orphan_common_module_source(source, &entry.path)) =>
                     {
                         Ok(Some(Disposition::Retained))
                     }

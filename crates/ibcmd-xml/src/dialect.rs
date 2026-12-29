@@ -32,6 +32,7 @@ const BASELINE_ROOTS: &[(&str, &str)] = &[
     ("Form", "http://v8.1c.ru/8.3/xcf/logform"),
     ("Help", EXTERNAL_PROPERTIES),
     ("GraphicalSchema", EXTERNAL_PROPERTIES),
+    ("GeographicalScheme", EXTERNAL_PROPERTIES),
     ("Form", EXTERNAL_PROPERTIES),
     ("CommandInterface", EXTERNAL_PROPERTIES),
     ("ExchangePlanContent", EXTERNAL_PROPERTIES),

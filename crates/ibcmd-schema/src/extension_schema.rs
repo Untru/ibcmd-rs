@@ -7,6 +7,19 @@
 /// whether the extension controls that property.
 pub struct ExtensionControlledFormPropertyIds;
 
+/// Local service rows retained by an independent register on File 8.3.27.2214.
+/// Service keys are stored as little-endian GUIDs in _ExtensionsRestruct.
+pub struct FileRegisterServiceLayout;
+
+impl FileRegisterServiceLayout {
+    pub const COUNTER: &str = "8f49d367-8b1e-4bc4-bae4-7043102f3bcf";
+    pub const REGISTRY: &str = "a5199518-a78e-46dd-a4ab-49f2d4fd4bcd";
+    pub const REGISTRY_CLASS: &str = "20c78819-4009-4150-9803-579a91764fcc";
+    pub const EMPTY_DATA: &str = "f1a84553-7b24-40f6-8241-af73ba6b9760";
+    pub const EMPTY_BODY: &str =
+        "\u{feff}b634f04e-f3c7-4931-b7b9-f93913b1f595,\r\n{1,\r\n{#base64:}\r\n}";
+}
+
 impl ExtensionControlledFormPropertyIds {
     pub const CONSTANT_DEFAULT_FORM: &str = "3e8c558e-64b4-405d-8ad3-7faf63b866ba";
     pub const INFORMATION_REGISTER_DEFAULT_LIST_FORM: &str = "b69601f5-4cf6-11d4-9415-008048da11f9";
@@ -117,4 +130,95 @@ impl ExtensionServiceScopeLayout {
             })
         })
     }
+}
+
+/// Initial infobase-wide extension services on SQL Server 8.3.27.2214.
+/// See #1555, first-install controls in the add-mssql-first-extension change.
+pub mod first_install {
+    use crate::service_relations::Relation;
+    pub const EXTENSIONS: &str = "a5199518-a78e-46dd-a4ab-49f2d4fd4bcd";
+    pub const EXTENSIONS_CLASS: &str = "20c78819-4009-4150-9803-579a91764fcc";
+    pub const GENERATION: &str = "8f49d367-8b1e-4bc4-bae4-7043102f3bcf";
+    pub const EMPTY_DATA: &str = "f1a84553-7b24-40f6-8241-af73ba6b9760";
+    pub const EMPTY_DATA_CLASS: &str = "b634f04e-f3c7-4931-b7b9-f93913b1f595";
+
+    const BLOB: u64 = 0x8000_0000;
+    pub const HISTORY: [Relation; 4] = [
+        Relation {
+            kind: "DataHistoryVersionsExt",
+            fields: &[
+                ("HistoryDataId", "B", 16, 0, false),
+                ("VersionNumber", "N", 9, 0, false),
+                ("MetadataVersionNumber", "N", 9, 0, false),
+                ("Date", "T", 0, 0, false),
+                ("ChangeType", "N", 1, 0, false),
+                ("UserId", "B", 16, 0, false),
+                ("UserName", "S", BLOB + 256, 0, false),
+                ("UserFullName", "S", BLOB + 256, 0, false),
+                ("Comment", "S", BLOB + 1024, 0, false),
+                ("Transaction", "B", 16, 0, false),
+                ("Node", "E", 0, 0, false),
+                ("Content", "B", BLOB, 0, false),
+            ],
+            indexes: &[(
+                "HistoryDataIdVersionNumber",
+                true,
+                true,
+                &["HistoryDataId", "VersionNumber"],
+            )],
+        },
+        Relation {
+            kind: "DataHistoryLatestVerExt",
+            fields: &[
+                ("MetadataId", "B", 16, 0, false),
+                ("DataId", "B", 20, 0, false),
+                ("HistoryDataId", "B", 16, 0, false),
+                ("VersionNumber", "N", 9, 0, false),
+                ("Content", "B", BLOB, 0, false),
+            ],
+            indexes: &[(
+                "SeparatorsMetadataIdDataId",
+                false,
+                true,
+                &["MetadataId", "DataId"],
+            )],
+        },
+        Relation {
+            kind: "DataHistoryMetadataExt",
+            fields: &[
+                ("MetadataId", "B", 16, 0, false),
+                ("IsSettings", "L", 0, 0, false),
+                ("IsActual", "L", 0, 0, false),
+                ("MetadataVersionNumber", "N", 9, 0, false),
+                ("Content", "B", BLOB, 0, false),
+            ],
+            indexes: &[
+                (
+                    "SeparatorsIdIsSetIsActNumber",
+                    true,
+                    true,
+                    &[
+                        "MetadataId",
+                        "IsSettings",
+                        "IsActual",
+                        "MetadataVersionNumber",
+                    ],
+                ),
+                (
+                    "MetadataIdMetadataVersion",
+                    true,
+                    false,
+                    &["MetadataId", "MetadataVersionNumber"],
+                ),
+            ],
+        },
+        Relation {
+            kind: "DataHistorySettingsExt",
+            fields: &[
+                ("MetadataId", "B", 16, 0, false),
+                ("Content", "B", BLOB, 0, false),
+            ],
+            indexes: &[("SeparatorsMetadataId", true, true, &["MetadataId"])],
+        },
+    ];
 }

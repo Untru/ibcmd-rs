@@ -219,7 +219,11 @@ fn decode_extension_envelope(
     let body = &bytes[ENVELOPE_PREFIX_BYTES..];
     let valid_header = match profile {
         RegistryEnvelope::Sql => L::accepts_sql_header(&body[..L::CURRENT_HEADER.len()]),
-        RegistryEnvelope::File => body[..L::CURRENT_HEADER.len()] == L::CURRENT_HEADER,
+        // File 2214 also uses the disabled protection marker on
+        // application-installed extensions. Unknown headers still refuse.
+        RegistryEnvelope::File => {
+            L::unsafe_action_protection(&body[..L::CURRENT_HEADER.len()]).is_some()
+        }
     };
     if !valid_header {
         return Err(ExtensionRegistryDecodeError::UnsupportedEnvelopeHeader);
@@ -1024,6 +1028,19 @@ mod tests {
         let decoded = decode_extension_zipped_info(&bytes).unwrap();
         assert!(decoded.safe_mode);
         assert!(decoded.unsafe_action_protection);
+    }
+
+    #[test]
+    fn file_registry_accepts_the_measured_disabled_protection_header_only() {
+        let mut bytes = decode_hex(SERVICE_DESK_HEX).unwrap();
+        let header = ENVELOPE_PREFIX_BYTES..ENVELOPE_PREFIX_BYTES + L::CURRENT_HEADER.len();
+        bytes[header].copy_from_slice(&L::UNSAFE_DISABLED_HEADER);
+        decode_file_extension_zipped_info(&bytes).unwrap();
+        bytes[ENVELOPE_PREFIX_BYTES] = 0xff;
+        assert!(matches!(
+            decode_file_extension_zipped_info(&bytes),
+            Err(ExtensionRegistryDecodeError::UnsupportedEnvelopeHeader)
+        ));
     }
 
     #[test]

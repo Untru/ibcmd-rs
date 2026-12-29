@@ -480,7 +480,7 @@ fn create_file_infobase(
     })?;
 
     let now = Timestamp::now_utc();
-    let params_rows = initial
+    let mut params_rows = initial
         .params
         .iter()
         .map(|(name, bytes)| ConfigRow {
@@ -508,8 +508,23 @@ fn create_file_infobase(
         .collect::<Vec<_>>();
 
     let patch_result = (|| -> Result<()> {
-        let session = ibcmd_filedb::open_for_write(&data_file)
+        let mut session = ibcmd_filedb::open_for_write(&data_file)
             .map_err(|err| anyhow!("не удалось открыть новую 1Cv8.1CD для инициализации: {err}"))?;
+        if !wants_file_854(args) {
+            // System relation numbers belong to the embedded File schema.
+            // The SQL seed can assign another table to the very same number.
+            let names = session
+                .config_rows("PARAMS")?
+                .into_iter()
+                .find(|row| row.file_name == "DBNames")
+                .context("missing File template DBNames")?;
+            let target = params_rows
+                .iter_mut()
+                .find(|row| row.file_name == "DBNames")
+                .context("missing initial DBNames")?;
+            target.binary = names.binary;
+            target.data_size = names.data_size;
+        }
         session
             .replace("PARAMS", &params_rows)
             .map_err(|err| anyhow!("не удалось записать PARAMS в новую 1Cv8.1CD: {err}"))?;
@@ -1055,6 +1070,50 @@ mod tests {
                 assert!(db.rows(table).unwrap().is_empty(), "{locale} {table}");
             }
         }
+    }
+
+    #[test]
+    fn file_registry_references_resolve_to_the_seed_schema() -> Result<()> {
+        use crate::restructure::{names::DbNames, schema::DbSchema};
+        let dir = crate::test_scratch::TestScratch::new("file-register-seed");
+        for locale in ["ru_RU", "en_US"] {
+            let path = dir.join(locale);
+            let mut args = file_args(&path, locale);
+            args.source_version = Some(InfobaseConfigSourceVersion::V2_20);
+            create_infobase(&args)?;
+            let mut db = ibcmd_filedb::FileDb::open(&path)?;
+            let params = db.config_rows("PARAMS")?;
+            let names = DbNames::parse_row(
+                &params
+                    .iter()
+                    .find(|r| r.file_name == "DBNames")
+                    .unwrap()
+                    .binary,
+            )?;
+            let rows = db.rows("DBSCHEMA")?;
+            let ibcmd_filedb::Cell::Binary(schema) = &rows[0][0] else {
+                panic!("expected DBSchema bytes")
+            };
+            let schema = DbSchema::parse_strict(schema)?;
+            for table in [
+                "ExtensionsInfo",
+                "ExtensionsInfoNGS",
+                "ExtensionsRestruct",
+                "ExtensionsRestructNGS",
+            ] {
+                assert_eq!(
+                    names
+                        .entries
+                        .iter()
+                        .find(|e| e.kind == table)
+                        .unwrap()
+                        .number,
+                    schema.named(table)?.number()?,
+                    "{locale} {table}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

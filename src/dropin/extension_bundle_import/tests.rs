@@ -65,7 +65,7 @@ pub(super) fn synthetic_plan(version: Version) -> StagePlan {
     plan
 }
 
-fn fixture(version: Version) -> Option<Vec<u8>> {
+pub(super) fn fixture(version: Version) -> Option<Vec<u8>> {
     if version == Version::V2_20 {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/file-infobase/extensions-8327/applied.1CD.gz");
@@ -82,7 +82,7 @@ fn fixture(version: Version) -> Option<Vec<u8>> {
     }
 }
 
-fn setup(bytes: &[u8], tag: &str) -> (TestScratch, PathBuf) {
+pub(super) fn setup(bytes: &[u8], tag: &str) -> (TestScratch, PathBuf) {
     let scratch = TestScratch::new(tag);
     let db = scratch.join("1Cv8.1CD");
     fs::write(&db, bytes).unwrap();
@@ -268,7 +268,7 @@ fn file_named_cycle(version: Version, original: &[u8]) {
     assert_eq!(fs::read(&db).unwrap(), original);
     let changed_source = bundle.join(&name);
     edit(&changed_source, version);
-    let candidate = overlay(&active, &base_path, &changed_source, &report)
+    let candidate = overlay(&active, &base_path, &changed_source, &report, false)
         .unwrap()
         .unwrap();
     let changed_cfe = scratch.join("changed.cfe");
@@ -614,4 +614,54 @@ fn complete_source_census_and_bound_copy_reject_changed_or_unowned_paths() {
     assert!(captured.copy_child("One", &scratch.join("copy")).is_err());
     fs::create_dir(source.join("Empty")).unwrap();
     assert!(SourceBundle::open(&source).is_err());
+}
+
+#[test]
+fn named_file_xml_stage_keeps_the_other_extension() {
+    let _lock = crate::test_scratch::extension_export_lock();
+    let original = fixture(Version::V2_20).unwrap();
+    let (scratch, db) = setup(&original, "extension-named-file-xml");
+    let bundle = scratch.join("bundle");
+    crate::file_extension_export::export_all(&db, &bundle, Some(Version::V2_20)).unwrap();
+    let path = fs::read_dir(bundle)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    edit(&path, Version::V2_20);
+    let prior = unchanged(&db);
+    assert_eq!(named_file_command(&db, name, Some(&path)), 0);
+    let mut actual = FileDb::open(&db).unwrap();
+    prior(&mut actual);
+    let selected = actual
+        .extension_registry_inventory()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.name == name)
+        .unwrap();
+    let prefix = format!("{}__", extension_namespace_prefix(selected.physical_id));
+    let rows = actual.config_rows("CONFIGCASSAVE").unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|r| r.file_name.starts_with(&prefix)));
+}
+
+pub(super) fn named_file_command(db: &Path, name: &str, source: Option<&Path>) -> i32 {
+    use crate::dropin::parse::{Invocation, parse_infobase};
+    let mut args = vec![
+        "config".into(),
+        if source.is_some() { "import" } else { "apply" }.into(),
+        format!("--extension={name}").into(),
+        "--platform=8.3.27.2214".into(),
+        format!("--db-path={}", db.display()).into(),
+    ];
+    if let Some(source) = source {
+        args.push(source.as_os_str().to_owned());
+    }
+    match parse_infobase(&args).unwrap() {
+        Invocation::Import(request) => crate::dropin::run_import(request),
+        Invocation::Apply(request) => crate::dropin::extension::run_apply(&request),
+        _ => panic!("expected import or apply"),
+    }
 }

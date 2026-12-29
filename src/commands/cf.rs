@@ -1156,9 +1156,25 @@ fn bootstrap_external(
     target_unspecified: bool,
 ) -> Result<CfCommandReport, CfCommandError> {
     use crate::legacy_version::InfobaseConfigSourceVersion;
-    let modern = args.source_version == InfobaseConfigSourceVersion::V2_21;
+    let modern = matches!(
+        args.source_version,
+        InfobaseConfigSourceVersion::V2_21 | InfobaseConfigSourceVersion::V2_22
+    );
     let target = if modern {
-        EXTERNAL_85_TARGET_PROFILE
+        let requested_modern = args
+            .platform
+            .and_then(|spec| spec.platform().profile())
+            .map(|profile| profile.id.as_str())
+            .filter(|id| {
+                matches!(
+                    *id,
+                    "platform-8.5.1.1150" | "platform-8.5.1.1529" | "platform-8.5.4.2072"
+                )
+            });
+        match requested_modern {
+            Some(id) if target_unspecified || args.target_profile == id => id,
+            _ => EXTERNAL_85_TARGET_PROFILE,
+        }
     } else {
         EXTERNAL_TARGET_PROFILE
     };

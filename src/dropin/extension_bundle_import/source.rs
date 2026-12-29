@@ -24,6 +24,7 @@ use std::{
 };
 
 pub(super) struct SourceBundle {
+    pub(super) selected: Option<String>,
     pub(super) root: PathBuf,
     pub(super) names: BTreeSet<String>,
     pub(super) version: Option<Version>,
@@ -86,6 +87,10 @@ fn tree_version(path: &Path) -> Result<Version> {
 
 impl SourceBundle {
     pub(super) fn open(path: &Path) -> Result<Self> {
+        Self::open_xml(path, None)
+    }
+
+    pub(super) fn open_xml(path: &Path, selected: Option<String>) -> Result<Self> {
         let root = std::path::absolute(path)?;
         validate_unlinked_path(&root)?;
         let guard = open_parent_guard(&root)?;
@@ -93,14 +98,22 @@ impl SourceBundle {
             guard.metadata()?.is_dir(),
             "extension bundle is not a directory"
         );
-        let names = names(&root)?;
+        let names = match &selected {
+            Some(name) => BTreeSet::from([name.clone()]),
+            None => names(&root)?,
+        };
         let witness = seal_tree(&root, None, true)?;
         // Preflight every path, including otherwise ignored editor/dot entries.
         // No symlink, hidden path, alias or unclassified empty subtree is admitted.
         witness.require_complete_source_paths()?;
         let mut version = None;
         for name in &names {
-            let child = tree_version(&root.join(name).join("Configuration.xml"))?;
+            let dir = if selected.is_some() {
+                &root
+            } else {
+                &root.join(name)
+            };
+            let child = tree_version(&dir.join("Configuration.xml"))?;
             ensure!(
                 version.is_none_or(|prior| prior == child),
                 "mixed extension XML dialects"
@@ -108,6 +121,7 @@ impl SourceBundle {
             version = Some(child);
         }
         let source = Self {
+            selected,
             root,
             names,
             version,
@@ -120,7 +134,7 @@ impl SourceBundle {
 
     pub(super) fn verify(&self) -> Result<()> {
         ensure!(
-            names(&self.root)? == self.names,
+            self.selected.is_some() || names(&self.root)? == self.names,
             "extension bundle child census changed"
         );
         verify_tree(&self.root, &self.witness, true)
@@ -131,8 +145,9 @@ impl SourceBundle {
             self.names.contains(name),
             "extension source child is not admitted"
         );
+        let child = if self.selected.is_some() { "" } else { name };
         self.witness
-            .copy_source_child(&self.root, Path::new(name), destination)?;
+            .copy_source_child(&self.root, Path::new(child), destination)?;
         ensure!(
             Some(tree_version(&destination.join("Configuration.xml"))?) == self.version,
             "copied extension source dialect differs from preflight"

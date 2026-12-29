@@ -177,7 +177,7 @@ fn interface_languages(
     for target in options.target_languages {
         if !languages.contains_key(&target.to_ascii_lowercase()) {
             return Err(format!(
-                "target language {target:?} has no registered Language object in the configuration or its supplied base"
+                "target language {target:?} has no registered Language object in the configuration or its supplied base; when using --dictionary-project, check src/Languages/<Name>/<Name>.tlx and its languageCode"
             ));
         }
     }
