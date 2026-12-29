@@ -12,6 +12,7 @@ remain on `RefResolver`.
 | `predefined_item_id` | Validation, owner kind, name and item | Resolve a named source item under its owner. Propagate lookup errors. An unavailable item cannot be encoded by guessing a UUID. |
 | `external_constant_pattern` | Validation, extended object UUID | At attribute body encoding, only an adopted Constant without a Type can inherit the pattern. Missing evidence fails the write. An explicit Type wins. |
 | `base_design_time_owner` | Projection, generated type ID | Consult the base only when the local generated type does not identify a reference family. A nil value with a known owner renders as EmptyRef. |
+| `predefined_item_name` | Projection, stored value UUID | Return a short name only if all indexed entries for the UUID agree. For an owner-qualified reference, the export resolver uses `predefined_item_in`. |
 | `predefined_item_in` | Projection, owner and stored value UUID | After checking the local enum value, use the item name only under its indexed owner. |
 | `resolve_base_enum_value` | Projection, type ID, owner and value UUID | Require the indexed owner to agree. A known base identifier under another owner or kind fails. Only an export that allows unresolved database references can emit an unknown UUID pair. |
 | `type_excludes_string` | Projection, declared type pattern | Only a two-member empty string FillValue with proven exclusion of string projects to undefined. An unknown type preserves the string. An existing undefined value requires no type lookup. |
