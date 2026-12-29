@@ -1471,12 +1471,17 @@ fn requires_registration_and_blocks_conflicts_before_returning_any_edits() {
     for format in [Edt, DesignerXml] {
         let extension = source(format, false);
         let missing = apply_xml_translations(&extension, None, &dictionaries, &options(format));
-        assert!(
-            missing
-                .err()
-                .unwrap()
-                .contains("no registered Language object")
-        );
+        let error = missing.err().unwrap();
+        for detail in [
+            "no registered Language object",
+            "RO",
+            "--dictionary-project",
+            "src/Languages/",
+            ".tlx",
+            "languageCode",
+        ] {
+            assert!(error.contains(detail), "{error}");
+        }
         let base = source(format, true);
         let inherited =
             apply_xml_translations(&extension, Some(&base), &dictionaries, &options(format))

@@ -8,7 +8,7 @@
 mod indexed;
 
 use anyhow::{Result, anyhow, bail};
-use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PROPERTY;
+use ibcmd_format_schema::extension_properties::guid_allows_notify;
 pub use ibcmd_format_schema::md_object::{
     ActionOnConfigurationExtensionChangeError, ActionOnConfigurationObjectMissing,
 };
@@ -71,8 +71,6 @@ impl PropertyState {
         }
     }
 }
-
-const EVENT_SUBSCRIPTION_SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
 
 /// One canonical metadata header (`MdObject` in EDT xcore).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,10 +372,7 @@ impl MdObjectHeader {
 }
 
 fn validate_state_allowed(guid: &str, state: PropertyState) -> Result<()> {
-    if state == PropertyState::Notify
-        && !guid.eq_ignore_ascii_case(EVENT_SUBSCRIPTION_SOURCE)
-        && !guid.eq_ignore_ascii_case(EXTENDED_OBJECT_PROPERTY)
-    {
+    if state == PropertyState::Notify && !guid_allows_notify(guid) {
         bail!("property {guid} cannot carry state 4 (Notify)");
     }
     Ok(())

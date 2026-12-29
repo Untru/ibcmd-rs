@@ -10,7 +10,18 @@ pub fn is_implicit_label_column(table: &str, field: &str) -> bool {
     table == "Table" && field == "LabelField"
 }
 
-/// The implicit search services of a bound dynamic-list table, in storage
+/// A table bound directly to a section of the main catalog object gets
+/// the same three implicit additions as a dynamic list. A column does not.
+pub fn is_catalog_section_path(path: &str, attribute: &str, ty: &str, main: bool) -> bool {
+    main && ty
+        .strip_prefix("cfg:CatalogObject.")
+        .is_some_and(|name| !name.is_empty())
+        && path.split_once('.').is_some_and(|(owner, section)| {
+            owner == attribute && !section.is_empty() && !section.contains('.')
+        })
+}
+
+/// The implicit search services of a bound table, in storage
 /// order: XML tag, Designer's name suffix, and AdditionSource.Type.
 pub const IMPLICIT_TABLE_ADDITIONS: [(&str, &str, &str); 3] = [
     (
@@ -26,10 +37,10 @@ pub const IMPLICIT_TABLE_ADDITIONS: [(&str, &str, &str); 3] = [
     ("SearchControlAddition", "SearchControl", "SearchControl"),
 ];
 
-/// The 2.21 form projection derives ShowCommandBar from CommandBarLocation.
+/// The 2.21/2.22 form projection derives ShowCommandBar from CommandBarLocation.
 /// The 2.20 projection does not emit ShowCommandBar.
 pub fn derived_show_command_bar(edition: &str, location: &str) -> Option<&'static str> {
-    if edition != "2.21" {
+    if !matches!(edition, "2.21" | "2.22") {
         return None;
     }
     match location {

@@ -683,6 +683,21 @@ impl ibcmd_ir::RefResolver for ContextResolver<'_> {
         self.0.index.generated_type_id(full_name)
     }
 
+    fn local_reference_names(&self, type_id: &str, value_id: &str) -> Option<(&str, &str)> {
+        let index = &self.0.index;
+        let ty = index
+            .generated_types
+            .values()
+            .find(|ty| ty.type_id == type_id)?;
+        let value = self.name_of(value_id).or_else(|| {
+            index
+                .children
+                .iter()
+                .find_map(|(name, id)| (id == value_id).then_some(name.as_str()))
+        })?;
+        Some((&ty.name, value))
+    }
+
     fn predefined_item_id(&self, kind: &str, name: &str, item: &str) -> Result<Option<String>> {
         types::predefined_item_id(kind, name, item, self.0).map(Some)
     }
@@ -733,6 +748,10 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
 
     fn predefined_item_name(&self, uuid: &str) -> Option<&str> {
         self.0.predefined(uuid)
+    }
+
+    fn predefined_item_in(&self, owner: &str, uuid: &str) -> Option<&str> {
+        self.0.predefined_in(owner, uuid)
     }
 
     fn base_design_time_owner(&self, type_id: &str) -> Option<&str> {

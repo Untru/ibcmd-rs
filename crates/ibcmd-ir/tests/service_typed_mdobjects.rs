@@ -1497,3 +1497,302 @@ fn common_attribute_rename_preserves_content_order_and_wrapped_ids() -> anyhow::
     }
     Ok(())
 }
+
+const STATE_TYPE_ID: &str = "33333333-3333-4333-8333-000000000001";
+const OPEN_VALUE_ID: &str = "33333333-3333-4333-8333-000000000002";
+const OPEN_VALUE_NAME: &str = "Enum.State.EnumValue.Open";
+
+fn constant_with_state_filter(reference: &str) -> (IrObject, MapResolver) {
+    let mut index = synthetic_resolver();
+    index.insert_type("EnumRef.State", STATE_TYPE_ID);
+    index.insert(OPEN_VALUE_NAME, OPEN_VALUE_ID);
+    let mut object = IrObject::new(ObjectKind::Constant, U_CONST);
+    object.generated_types = [
+        ("Manager", U_CONST_MGR_T, U_CONST_MGR_V),
+        ("ValueManager", U_CONST_VM_T, U_CONST_VM_V),
+        ("ValueKey", U_CONST_VK_T, U_CONST_VK_V),
+    ]
+    .map(|(category, type_id, value_id)| GeneratedTypeIr {
+        category: category.into(),
+        type_id: type_id.into(),
+        value_id: value_id.into(),
+    })
+    .into();
+    object.set(F_NAME, IrValue::Str("TenantFlag".into()));
+    object.set(
+        basic_feature::F_TYPE,
+        IrValue::TypePattern(parse(&format!(r##"{{"Pattern",{{"#",{U_CAT_REF_T}}}}}"##))),
+    );
+    object.set(
+        basic_feature::F_CHOICE_PARAMETERS,
+        IrValue::ChoiceParameters(vec![ChoiceParameterIr {
+            name: "Filter.State".into(),
+            value: TypedValueIr::DesignTimeRef(reference.into()),
+        }]),
+    );
+    (object, index)
+}
+
+#[test]
+fn constant_choice_parameter_round_trips_enum_and_empty_references() -> anyhow::Result<()> {
+    use ibcmd_ir::typed_value::DESIGN_TIME_REF_TYPE;
+    use ibcmd_restructure::brace::{NIL_UUID, serialize_row};
+
+    for (name, ty, value) in [
+        (OPEN_VALUE_NAME, STATE_TYPE_ID, OPEN_VALUE_ID),
+        ("Enum.State.EmptyRef", STATE_TYPE_ID, NIL_UUID),
+        ("", NIL_UUID, NIL_UUID),
+    ] {
+        let (object, index) = constant_with_state_filter(name);
+        let empty = MapResolver::default();
+        for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+            let row = encode_constant_row(&object, profile, &index)?;
+            let stored = String::from_utf8(serialize_row(&row))?.replace("\r\n", "");
+            let expected = format!(
+                r##"{{0,1,"Filter.State",{{"#",{DESIGN_TIME_REF_TYPE},{{0,{ty},{value}}}}}}}"##
+            );
+            assert!(stored.contains(&expected), "missing {expected} in {stored}");
+            let unbound = decode_constant_row(&row, profile, &empty)?;
+            assert_eq!(encode_constant_row(&unbound, profile, &empty)?, row);
+
+            let bound = decode_constant_row(&row, profile, &index)?;
+            let xml = encode_metadata_xml_with_resolver(&bound, profile, &index)?;
+            let edt = encode_edt_mdo_with_resolver(&bound, profile, &index)?;
+            let kind = ObjectKind::Constant;
+            for restored in [
+                decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &index)?,
+                decode_edt_mdo_with_resolver(edt.as_bytes(), kind, profile, &index)?,
+            ] {
+                assert_eq!(encode_constant_row(&restored, profile, &empty)?, row);
+            }
+            assert!(edt.contains(r#"<value xsi:type="core:ReferenceValue">"#));
+            if name.is_empty() {
+                assert!(xml.contains(r#"<app:value xsi:type="xr:DesignTimeRef"/>"#));
+            } else {
+                assert!(xml.contains(&format!(
+                    r#"<app:value xsi:type="xr:DesignTimeRef">{name}</app:value>"#
+                )));
+                assert!(edt.contains(&format!("<value>{name}</value>")));
+            }
+        }
+        assert_full_round_trip(&object, &index, encode_constant_row, decode_constant_row);
+    }
+    Ok(())
+}
+
+#[test]
+fn constant_choice_parameter_keeps_metadata_identity_until_projection() -> anyhow::Result<()> {
+    let (mut object, mut index) = constant_with_state_filter(OPEN_VALUE_NAME);
+    let field = basic_feature::F_CHOICE_PARAMETERS;
+    object.set(
+        field,
+        IrValue::ChoiceParameters(vec![ChoiceParameterIr {
+            name: "Filter.Owner".into(),
+            value: TypedValueIr::MdObjectRef("Catalog.SyntheticItems".into()),
+        }]),
+    );
+    let profile = ProfileId::V8_5_1;
+    let row = encode_constant_row(&object, profile, &index)?;
+    let decoded = decode_constant_row(&row, profile, &index)?;
+    let xml = encode_metadata_xml_with_resolver(&decoded, profile, &index)?;
+    let edt = encode_edt_mdo_with_resolver(&decoded, profile, &index)?;
+    let kind = ObjectKind::Constant;
+    let from_xml = decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &index)?;
+    let from_edt = decode_edt_mdo_with_resolver(edt.as_bytes(), kind, profile, &index)?;
+    assert_eq!(from_xml.get(field), decoded.get(field));
+    assert_eq!(from_edt.get(field), decoded.get(field));
+    index.insert("Catalog.Products", U_CAT);
+    assert!(
+        encode_metadata_xml_with_resolver(&decoded, profile, &index)?
+            .contains(">Catalog.Products<")
+    );
+    assert!(
+        encode_edt_mdo_with_resolver(&decoded, profile, &index)?.contains(">Catalog.Products<")
+    );
+    assert_eq!(
+        encode_constant_row(&decoded, profile, &MapResolver::default())?,
+        row
+    );
+    Ok(())
+}
+
+#[test]
+fn constant_choice_parameter_rejects_foreign_enum_value() -> anyhow::Result<()> {
+    let (object, mut index) = constant_with_state_filter(OPEN_VALUE_NAME);
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        let row = encode_constant_row(&object, profile, &index)?;
+        let decoded = decode_constant_row(&row, profile, &MapResolver::default())?;
+        let pair = format!("{STATE_TYPE_ID}.{OPEN_VALUE_ID}");
+        let xml = encode_metadata_xml_with_resolver(&decoded, profile, &index)?
+            .replace(OPEN_VALUE_NAME, &pair);
+        let edt = encode_edt_mdo_with_resolver(&decoded, profile, &index)?
+            .replace(OPEN_VALUE_NAME, &pair);
+        let wrong_kind = xml.replace(&pair, &format!("{U_CAT_REF_T}.{OPEN_VALUE_ID}"));
+        let error = decode_metadata_xml_with_resolver(
+            wrong_kind.as_bytes(),
+            ObjectKind::Constant,
+            profile,
+            true,
+            &index,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("does not belong to Catalog.SyntheticItems"));
+        index.insert_type("EnumRef.Other", "33333333-3333-4333-8333-000000000003");
+        index.insert("Enum.Other.EnumValue.Open", OPEN_VALUE_ID);
+        let kind = ObjectKind::Constant;
+        for error in [
+            decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &index)
+                .unwrap_err(),
+            decode_edt_mdo_with_resolver(edt.as_bytes(), kind, profile, &index).unwrap_err(),
+            encode_metadata_xml_with_resolver(&decoded, profile, &index).unwrap_err(),
+            encode_edt_mdo_with_resolver(&decoded, profile, &index).unwrap_err(),
+        ] {
+            assert!(format!("{error:#}").contains("does not belong to Enum.State"));
+        }
+        assert_eq!(encode_constant_row(&decoded, profile, &index)?, row);
+        index.insert(OPEN_VALUE_NAME, OPEN_VALUE_ID);
+    }
+    Ok(())
+}
+
+#[test]
+fn constant_choice_parameter_missing_value_is_undefined_not_empty_string() -> anyhow::Result<()> {
+    use ibcmd_restructure::brace::serialize_row;
+
+    let (mut object, index) = constant_with_state_filter(OPEN_VALUE_NAME);
+    let field = basic_feature::F_CHOICE_PARAMETERS;
+    for (value, wire, xml_tag, edt_tag) in [
+        (
+            TypedValueIr::Undefined,
+            r#"{0,1,"Filter.State",{"U"}}"#,
+            r#"<app:value xsi:nil="true"/>"#,
+            r#"<value xsi:type="core:UndefinedValue"/>"#,
+        ),
+        (
+            TypedValueIr::String(String::new()),
+            r#"{0,1,"Filter.State",{"S",""}}"#,
+            r#"<app:value xsi:type="xs:string"/>"#,
+            r#"<value xsi:type="core:StringValue"/>"#,
+        ),
+    ] {
+        object.set(
+            field,
+            IrValue::ChoiceParameters(vec![ChoiceParameterIr {
+                name: "Filter.State".into(),
+                value: value.clone(),
+            }]),
+        );
+        for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+            let row = encode_constant_row(&object, profile, &index)?;
+            let stored = String::from_utf8(serialize_row(&row))?.replace("\r\n", "");
+            assert!(stored.contains(wire), "expected {wire}");
+            let empty = MapResolver::default();
+            let decoded = decode_constant_row(&row, profile, &empty)?;
+            assert_eq!(decoded.get(field), object.get(field));
+            assert_eq!(encode_constant_row(&decoded, profile, &empty)?, row);
+            let xml = encode_metadata_xml_with_resolver(&decoded, profile, &index)?;
+            let edt = encode_edt_mdo_with_resolver(&decoded, profile, &index)?;
+            assert_eq!(xml.matches(xml_tag).count(), 1);
+            assert_eq!(edt.matches(edt_tag).count(), 1);
+            if value == TypedValueIr::Undefined {
+                // Retain the named parameter and remove only its value node.
+                let kind = ObjectKind::Constant;
+                let without_xml = xml.replace(xml_tag, "");
+                let without_edt = edt.replace(edt_tag, "");
+                let from_xml = decode_metadata_xml_with_resolver(
+                    without_xml.as_bytes(),
+                    kind,
+                    profile,
+                    true,
+                    &index,
+                )?;
+                let from_edt =
+                    decode_edt_mdo_with_resolver(without_edt.as_bytes(), kind, profile, &index)?;
+                for restored in [from_xml, from_edt] {
+                    assert_eq!(restored.get(field), object.get(field));
+                    assert_eq!(encode_constant_row(&restored, profile, &index)?, row);
+                }
+            }
+        }
+        assert_full_round_trip(&object, &index, encode_constant_row, decode_constant_row);
+    }
+    Ok(())
+}
+
+#[test]
+fn constant_choice_parameter_rejects_unknown_type_until_registered() -> anyhow::Result<()> {
+    let pair = format!("{STATE_TYPE_ID}.{OPEN_VALUE_ID}");
+    let (object, _) = constant_with_state_filter(&pair);
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        let mut index = synthetic_resolver();
+        index.insert(OPEN_VALUE_NAME, OPEN_VALUE_ID);
+        let row = encode_constant_row(&object, profile, &index)?;
+        let decoded = decode_constant_row(&row, profile, &index)?;
+        for error in [
+            encode_metadata_xml_with_resolver(&decoded, profile, &index).unwrap_err(),
+            encode_edt_mdo_with_resolver(&decoded, profile, &index).unwrap_err(),
+        ] {
+            assert!(format!("{error:#}").contains("unknown design-time type"));
+        }
+        index.insert_type("EnumRef.State", STATE_TYPE_ID);
+        assert!(
+            encode_metadata_xml_with_resolver(&decoded, profile, &index)?.contains(OPEN_VALUE_NAME)
+        );
+        assert!(encode_edt_mdo_with_resolver(&decoded, profile, &index)?.contains(OPEN_VALUE_NAME));
+        assert_eq!(encode_constant_row(&decoded, profile, &index)?, row);
+    }
+    Ok(())
+}
+
+#[test]
+fn defined_type_projects_late_member_from_the_same_compound_pattern() -> anyhow::Result<()> {
+    let kind = ObjectKind::DefinedType;
+    let mut object = IrObject::new(kind, U_DEFTYPE);
+    object.generated_types.push(GeneratedTypeIr {
+        category: "DefinedType".into(),
+        type_id: U_DEFTYPE_T.into(),
+        value_id: U_DEFTYPE_V.into(),
+    });
+    object.set(F_NAME, IrValue::Str("SyntheticValue".into()));
+    object.set(
+        defined_type::F_TYPE,
+        IrValue::TypePattern(parse(&format!(
+            r##"{{"Pattern",{{"#",{U_CAT_REF_T}}},{{"S",40,1}},{{"N",12,2,1}}}}"##
+        ))),
+    );
+
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        let mut index = MapResolver::default();
+        let row = encode_defined_type_row(&object, profile, &index)?;
+        let decoded = decode_defined_type_row(&row, profile, &index)?;
+        assert_eq!(encode_defined_type_row(&decoded, profile, &index)?, row);
+
+        // Characterize the current standalone codecs, outside publication validation.
+        for named in [false, true] {
+            if named {
+                index.insert_type("CatalogRef.SyntheticItems", U_CAT_REF_T);
+            }
+            let xml = encode_metadata_xml_with_resolver(&decoded, profile, &index)?;
+            let edt = encode_edt_mdo_with_resolver(&decoded, profile, &index)?;
+            let xml_id = format!("<v8:TypeId>{U_CAT_REF_T}</v8:TypeId>");
+            let edt_id = format!("<types>{U_CAT_REF_T}</types>");
+            assert_eq!(xml.contains(&xml_id), !named);
+            assert_eq!(edt.contains(&edt_id), !named);
+            assert_eq!(
+                xml.contains("<v8:Type>cfg:CatalogRef.SyntheticItems</v8:Type>"),
+                named
+            );
+            assert_eq!(
+                edt.contains("<types>CatalogRef.SyntheticItems</types>"),
+                named
+            );
+            let from_xml =
+                decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &index)?;
+            let from_edt = decode_edt_mdo_with_resolver(edt.as_bytes(), kind, profile, &index)?;
+            for restored in [from_xml, from_edt] {
+                assert_eq!(encode_defined_type_row(&restored, profile, &index)?, row);
+            }
+        }
+    }
+    Ok(())
+}

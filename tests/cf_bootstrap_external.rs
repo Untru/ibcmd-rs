@@ -495,4 +495,21 @@ fn xml_221_processor_uses_the_native_85_container() {
         entry_text(&output, "version", &scratch.0),
         "\u{feff}{\r\n{216,0,\r\n{80501,0}\r\n}\r\n}"
     );
+    let output_1529 = scratch.0.join("built-1529.epf");
+    let built_1529 = ibcmd(&[
+        Path::new("cf"),
+        Path::new("bootstrap"),
+        Path::new("--base-free"),
+        Path::new("--platform"),
+        Path::new("8.5.1.1529"),
+        &tree,
+        &output_1529,
+    ]);
+    assert!(
+        built_1529.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built_1529.stderr)
+    );
+    let report_1529: serde_json::Value = serde_json::from_slice(&built_1529.stdout).unwrap();
+    assert_eq!(report_1529["target_profile"], "platform-8.5.1.1529");
 }

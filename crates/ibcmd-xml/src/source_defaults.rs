@@ -153,7 +153,61 @@ fn complete(children: &mut Vec<XmlNode>, actual: Option<&XmlElement>, name: &str
         )),
     );
 }
+// Native 2.20 serializes two sets in lexical order. Preserve each
+// original node (including its attributes), multiplicity and all siblings.
+fn order_set(children: &mut [XmlNode], tag: &str) {
+    let mut entries = Vec::new();
+    for node in children.iter() {
+        match node {
+            XmlNode::Text(t) if t.value().trim().is_empty() => {}
+            XmlNode::Element(field) if field.name().raw() == tag => {
+                let [XmlNode::Text(t)] = field.children() else {
+                    return;
+                };
+                entries.push((t.value().to_owned(), field.clone()));
+            }
+            _ => return,
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (node, (_, field)) in children
+        .iter_mut()
+        .filter(|n| matches!(n, XmlNode::Element(_)))
+        .zip(entries)
+    {
+        *node = XmlNode::Element(field);
+    }
+}
+
+fn command_order(children: &mut [XmlNode]) {
+    let positions: Vec<_> = children
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| match n {
+            XmlNode::Element(e) => Some((i, e.name().raw().to_owned())),
+            _ => None,
+        })
+        .collect();
+    let order = [
+        "ParameterUseMode",
+        "ModifiesData",
+        "Representation",
+        "ToolTip",
+        "Picture",
+        "Shortcut",
+    ];
+    if let Some(group) = positions
+        .windows(order.len())
+        .find(|group| group.iter().map(|(_, name)| name.as_str()).eq(order))
+    {
+        for offset in 0..4 {
+            children.swap(group[offset].0, group[offset + 2].0);
+        }
+    }
+}
+
 fn normalized(
+    root: &XmlElement,
     expected: &XmlElement,
     actual: Option<&XmlElement>,
     edition: &str,
@@ -166,6 +220,7 @@ fn normalized(
         .iter()
         .map(|n| match n {
             XmlNode::Element(e) => XmlNode::Element(normalized(
+                root,
                 e,
                 counterpart(e, actual),
                 edition,
@@ -176,6 +231,77 @@ fn normalized(
             _ => n.clone(),
         })
         .collect::<Vec<_>>();
+    // The 2.20 form command codec stores Auto as zero and omits the
+    // element on export. Never hide another representation or a duplicate.
+    if body
+        && edition == "2.20"
+        && depth == 2
+        && parent == "Commands"
+        && expected.name().raw() == "Command"
+        && scalar(expected, "Representation") == Some("Auto")
+        && actual.is_some_and(|a| !elements(a).any(|e| e.name().raw() == "Representation"))
+    {
+        children
+            .retain(|n| !matches!(n, XmlNode::Element(e) if e.name().raw() == "Representation"));
+    }
+    if edition == "2.20" && !adopted_form {
+        match (body, parent, expected.name().raw()) {
+            // 2.20 omits visibility only for this disabled, empty form bar.
+            (true, "Form", "AutoCommandBar")
+                if depth == 1
+                    && attr(expected, "id") == Some("-1")
+                    && elements(expected)
+                        .map(|e| e.name().raw())
+                        .eq(["Visible", "Autofill"])
+                    && scalar(expected, "Visible") == Some("false")
+                    && scalar(expected, "Autofill") == Some("false")
+                    && actual
+                        .is_some_and(|a| elements(a).map(|e| e.name().raw()).eq(["Autofill"])) =>
+            {
+                children.retain(|n| !matches!(n, XmlNode::Element(e) if e.name().raw()=="Visible"));
+            }
+            (true, "Table", "CommandSet") => order_set(&mut children, "ExcludedCommand"),
+            (true, "Attribute", "UseAlways") => order_set(&mut children, "Field"),
+            (false, "Command", "Properties")
+                if depth == 4 && elements(root).any(|n| n.name().raw() == "DataProcessor") =>
+            {
+                command_order(&mut children)
+            }
+            (true, "ChildItems", "Table")
+                if scalar(expected, "DataPath").is_some_and(|path| {
+                    elements(root)
+                        .filter(|n| n.name().raw() == "Attributes")
+                        .flat_map(elements)
+                        .any(|a| {
+                            a.name().raw() == "Attribute"
+                                && attr(a, "name") == Some(path)
+                                && elements(a).any(|ty| {
+                                    ty.name().raw() == "Type"
+                                        && scalar(ty, "v8:Type") == Some("cfg:DynamicList")
+                                })
+                        })
+                }) =>
+            {
+                // Insert backwards so each following property already exists.
+                // Values are the native list bag defaults, never copied from output.
+                for (name, value) in [
+                    ("AllowGettingCurrentRowURL", "true"),
+                    ("UpdateOnDataChange", "Auto"),
+                    ("AllowRootChoice", "false"),
+                    ("ShowRoot", "true"),
+                    ("RestoreCurrentRow", "false"),
+                    ("ChoiceFoldersAndItems", "Items"),
+                    ("AutoRefreshPeriod", "60"),
+                    ("AutoRefresh", "false"),
+                ] {
+                    if actual.and_then(|a| scalar(a, name)).is_some() {
+                        complete(&mut children, actual, name, value);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if body && parent == "ChildItems" && expected.name().raw() == "Button" {
         complete(
             &mut children,
@@ -208,7 +334,7 @@ fn normalized(
     // In an adopted 2.21 form with a snapshot, the ordinary handler block
     // reads back with code 0 spelled as Before. The handler and event order
     // still participate in the complete comparison.
-    if edition == "2.21"
+    if matches!(edition, "2.21" | "2.22")
         && adopted_form
         && matches!(
             (parent, expected.name().raw()),
@@ -247,7 +373,7 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
         root.name().raw() == "MetaDataObject"
             && namespace(root) == Some("http://v8.1c.ru/8.3/MDClasses")
     };
-    if !valid || !matches!(edition, "2.20" | "2.21") {
+    if !valid || !matches!(edition, "2.20" | "2.21" | "2.22") {
         return false;
     }
     let descriptor_form = !body
@@ -256,6 +382,7 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
             .next()
             .is_some_and(|e| e.name().raw() == "Form");
     let completed = normalized(
+        root,
         root,
         Some(actual.root()),
         edition,
@@ -273,6 +400,116 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
 /// Designer values. Explicit non-defaults and every unknown property remain.
 pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, true)
+}
+
+#[cfg(test)]
+#[test]
+fn form_command_representation_auto_is_omitted_only_at_the_measured_path() {
+    let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Commands><Command name="Run" id="1"><Representation>Auto</Representation><Action>Run</Action></Command></Commands></Form>"#;
+    let exported = source.replace("<Representation>Auto</Representation>", "");
+    let text = source.replace("Auto", "Text");
+    assert!(form_source_input_equal(
+        source.as_bytes(),
+        exported.as_bytes()
+    ));
+    assert!(form_source_input_equal(text.as_bytes(), text.as_bytes()));
+    for (left, right) in [
+        (text.clone(), exported.clone()),
+        (text, source.replace("Auto", "Picture")),
+        (source.to_owned(), source.replace("Auto", "Text")),
+        (
+            source.replace("Commands", "Buttons"),
+            exported.replace("Commands", "Buttons"),
+        ),
+        (
+            source.replace("Auto", "Auto</Representation><Representation>Auto"),
+            exported,
+        ),
+    ] {
+        assert!(!form_source_input_equal(left.as_bytes(), right.as_bytes()));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_empty_form_command_bar_is_read_back_without_visibility() {
+    let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"><Visible>false</Visible><Autofill>false</Autofill></AutoCommandBar></Form>"#;
+    let exported = form.replace("<Visible>false</Visible>", "");
+    assert!(form_source_input_equal(
+        form.as_bytes(),
+        exported.as_bytes()
+    ));
+    for source in [
+        form.replace("Visible>false", "Visible>true"),
+        form.replace("Autofill>false", "Autofill>true"),
+        form.replace("<Visible>", "<Visible>false</Visible><Visible>"),
+        form.replace("</Autofill>", "</Autofill><ChildItems/>"),
+        form.replace("-1", "8"),
+    ] {
+        let out = source
+            .replace("<Visible>false</Visible>", "")
+            .replace("<Visible>true</Visible>", "");
+        assert!(!form_source_input_equal(source.as_bytes(), out.as_bytes()));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn measured_list_defaults_and_set_order_retain_all_values() {
+    let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><ChildItems><Table name="Rows" id="1"><DataPath>Rows</DataPath><CommandSet><ExcludedCommand>Create</ExcludedCommand><ExcludedCommand>Copy</ExcludedCommand></CommandSet><ContextMenu name="Menu" id="2"/></Table></ChildItems><Attributes><Attribute name="Rows" id="1"><Type><v8:Type>cfg:DynamicList</v8:Type></Type><UseAlways><Field>Rows.Name</Field><Field>Rows.Code</Field></UseAlways></Attribute></Attributes></Form>"#;
+    let returned = source
+        .replace(
+            "Create</ExcludedCommand><ExcludedCommand>Copy",
+            "Copy</ExcludedCommand><ExcludedCommand>Create",
+        )
+        .replace(
+            "Rows.Name</Field><Field>Rows.Code",
+            "Rows.Code</Field><Field>Rows.Name",
+        )
+        .replace(
+            "<ContextMenu",
+            "<AutoRefresh>false</AutoRefresh><AutoRefreshPeriod>60</AutoRefreshPeriod><ContextMenu",
+        );
+    let equal = |out: &str| form_source_input_equal(source.as_bytes(), out.as_bytes());
+    assert!(equal(&returned));
+    assert!(!equal(&returned.replace("60", "61")));
+    let explicit = source.replace(
+        "<ContextMenu",
+        "<AutoRefreshPeriod>30</AutoRefreshPeriod><ContextMenu",
+    );
+    assert!(form_source_input_equal(
+        explicit.as_bytes(),
+        returned.replace("60", "30").as_bytes(),
+    ));
+    assert!(!form_source_input_equal(
+        explicit.as_bytes(),
+        returned.as_bytes()
+    ));
+    assert!(!equal(&returned.replace("Rows.Code", "Rows.Name")));
+    assert!(!equal(&returned.replace("Copy", "Delete")));
+    assert!(!form_source_input_equal(
+        source.replace("DynamicList", "ValueTable").as_bytes(),
+        returned.replace("DynamicList", "ValueTable").as_bytes()
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn measured_processor_command_order_keeps_parameters() {
+    let xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><DataProcessor><ChildObjects><Command><Properties><Name>Run</Name><ParameterUseMode>Single</ParameterUseMode><ModifiesData>false</ModifiesData><Representation>Auto</Representation><ToolTip/><Picture/><Shortcut/></Properties></Command></ChildObjects></DataProcessor></MetaDataObject>"#;
+    let parameters =
+        "<ParameterUseMode>Single</ParameterUseMode><ModifiesData>false</ModifiesData>";
+    let native = xml
+        .replace(parameters, "")
+        .replace("<Shortcut/>", &format!("<Shortcut/>{parameters}"));
+    assert!(metadata_source_input_equal(
+        xml.as_bytes(),
+        native.as_bytes()
+    ));
+    assert!(!metadata_source_input_equal(
+        xml.as_bytes(),
+        native.replace("false", "true").as_bytes()
+    ));
 }
 
 #[cfg(test)]
@@ -373,7 +610,7 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
 
     fn implicit_table_services(
         node: &XmlElement,
-        dynamic_lists: &std::collections::BTreeSet<&str>,
+        attributes: &[(&str, &str, bool)],
         next_id: &mut u64,
     ) -> Option<Vec<XmlNode>> {
         use ibcmd_schema::form_source_defaults::IMPLICIT_TABLE_ADDITIONS;
@@ -394,13 +631,18 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
             next_id,
             Vec::new(),
         )?];
-        let wants_additions = scalar(node, "DataPath")
-            .is_some_and(|path| dynamic_lists.contains(path))
-            && !elements(node).any(|child| {
-                IMPLICIT_TABLE_ADDITIONS
-                    .iter()
-                    .any(|(tag, _, _)| child.name().raw() == *tag)
-            });
+        let wants_additions = scalar(node, "DataPath").is_some_and(|path| {
+            attributes.iter().any(|&(name, ty, main)| {
+                (path == name && ty == "cfg:DynamicList")
+                    || ibcmd_schema::form_source_defaults::is_catalog_section_path(
+                        path, name, ty, main,
+                    )
+            })
+        }) && !elements(node).any(|child| {
+            IMPLICIT_TABLE_ADDITIONS
+                .iter()
+                .any(|(tag, _, _)| child.name().raw() == *tag)
+        });
         if wants_additions {
             for (tag, suffix, source_type) in IMPLICIT_TABLE_ADDITIONS {
                 let name = format!("{table}{suffix}");
@@ -436,12 +678,23 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
         Some(services)
     }
 
+    fn follows_table_services(element: &XmlElement) -> bool {
+        matches!(
+            element.name().raw(),
+            "SearchStringAddition"
+                | "ViewStatusAddition"
+                | "SearchControlAddition"
+                | "Events"
+                | "ChildItems"
+        )
+    }
+
     fn complete_services(
         node: &XmlElement,
         parent: &str,
         parent_name: Option<&str>,
         grandparent: &str,
-        dynamic_lists: &std::collections::BTreeSet<&str>,
+        attributes: &[(&str, &str, bool)],
         next_id: &mut u64,
     ) -> Option<XmlElement> {
         if matches!(
@@ -450,21 +703,27 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
         ) {
             return Some(node.clone());
         }
-        // Table services are numbered before its own column services, even
-        // though the table's packed column slots precede some service slots.
-        let table_services = implicit_table_services(node, dynamic_lists, next_id)?;
+        // The automatic command bar owns its button tooltips. Native IDs
+        // follow those buttons, then the table services, then the columns.
+        let mut table_services = None;
         let own_name = attr(node, "name");
         let mut children = node
             .children()
             .iter()
             .map(|child| {
                 if let XmlNode::Element(element) = child {
+                    if node.name().raw() == "Table"
+                        && follows_table_services(element)
+                        && table_services.is_none()
+                    {
+                        table_services = Some(implicit_table_services(node, attributes, next_id)?);
+                    }
                     complete_services(
                         element,
                         node.name().raw(),
                         own_name,
                         parent,
-                        dynamic_lists,
+                        attributes,
                         next_id,
                     )
                     .map(XmlNode::Element)
@@ -516,21 +775,28 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
         }
         let service_position = children
             .iter()
-            .position(|child| {
-                matches!(
-                    child,
-                    XmlNode::Element(element)
-                        if matches!(
-                            element.name().raw(),
-                            "SearchStringAddition"
-                                | "ViewStatusAddition"
-                                | "SearchControlAddition"
-                                | "ChildItems"
-                        )
-                )
-            })
+            .position(|child| matches!(child, XmlNode::Element(e) if follows_table_services(e)))
             .unwrap_or(children.len());
+        let table_services = match table_services {
+            Some(services) => services,
+            None => implicit_table_services(node, attributes, next_id)?,
+        };
         children.splice(service_position..service_position, table_services);
+        if grandparent == "AutoCommandBar"
+            && parent == "ChildItems"
+            && node.name().raw() == "Button"
+            && scalar(node, "Type") == Some("CommandBarButton")
+            && !elements(node).any(|child| child.name().raw() == "ExtendedTooltip")
+        {
+            let name = own_name.filter(|name| !name.is_empty())?;
+            attr(node, "id")?;
+            children.push(service(
+                "ExtendedTooltip",
+                &format!("{name}ExtendedTooltip"),
+                next_id,
+                Vec::new(),
+            )?);
+        }
         if parent == "ChildItems"
             && ibcmd_schema::form_source_defaults::is_implicit_label_column(
                 grandparent,
@@ -557,25 +823,26 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
     let root = expected.root();
     if root.name().raw() != "Form"
         || namespace(root) != Some("http://v8.1c.ru/8.3/xcf/logform")
-        || !matches!(attr(root, "version"), Some("2.20" | "2.21"))
+        || !matches!(attr(root, "version"), Some("2.20" | "2.21" | "2.22"))
     {
         return None;
     }
     let initial_id = max_item_id(root)?;
-    let dynamic_lists = elements(root)
+    let attributes: Vec<_> = elements(root)
         .filter(|node| node.name().raw() == "Attributes")
         .flat_map(elements)
-        .filter(|attribute| {
-            attribute.name().raw() == "Attribute"
-                && elements(attribute).any(|node| {
-                    node.name().raw() == "Type"
-                        && scalar(node, "v8:Type") == Some("cfg:DynamicList")
-                })
+        .filter(|attribute| attribute.name().raw() == "Attribute")
+        .filter_map(|attribute| {
+            let ty = elements(attribute).find(|node| node.name().raw() == "Type")?;
+            Some((
+                attr(attribute, "name")?,
+                scalar(ty, "v8:Type")?,
+                scalar(attribute, "MainAttribute") == Some("true"),
+            ))
         })
-        .filter_map(|attribute| attr(attribute, "name"))
         .collect();
     let mut next_id = initial_id;
-    let completed = complete_services(root, "", None, "", &dynamic_lists, &mut next_id)?;
+    let completed = complete_services(root, "", None, "", &attributes, &mut next_id)?;
     if next_id == initial_id {
         return None;
     }
@@ -693,7 +960,7 @@ mod tests {
     fn omitted_table_services_require_the_whole_empty_quartet_and_exact_source() {
         let wrap = |services: &str, field_services: &str| {
             format!(
-                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'><ChildItems><Table name='Rows' id='1'><DataPath>Rows</DataPath><ContextMenu name='RowsMenu' id='2'/><AutoCommandBar name='RowsBar' id='3'/>{services}<ChildItems><LabelField name='Probe' id='4'>{field_services}</LabelField></ChildItems></Table></ChildItems><Attributes><Attribute name='Rows' id='1'><Type><v8:Type>cfg:DynamicList</v8:Type></Type></Attribute></Attributes></Form>"
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'><ChildItems><Table name='Rows' id='1'><DataPath>Rows</DataPath><ContextMenu name='RowsMenu' id='2'/><AutoCommandBar name='RowsBar' id='3'/>{services}<Events><Event name='Selection'>RowsSelection</Event></Events><ChildItems><LabelField name='Probe' id='4'>{field_services}</LabelField></ChildItems></Table></ChildItems><Attributes><Attribute name='Rows' id='1'><Type><v8:Type>cfg:DynamicList</v8:Type></Type></Attribute></Attributes></Form>"
             )
         };
         let tooltip = "<ExtendedTooltip name='RowsExtendedTooltip' id='5'/>";
@@ -708,12 +975,33 @@ mod tests {
         let actual = wrap(services, field_services);
         let eq = super::implicit_form_control_services_input_equal;
         assert!(eq(source.as_bytes(), actual.as_bytes()));
+        let object_table = |xml: &str| {
+            xml.replace(
+                "<DataPath>Rows</DataPath>",
+                "<DataPath>Book.Rows</DataPath>",
+            )
+            .replace("<Attribute name='Rows'", "<Attribute name='Book'")
+            .replace(
+                "cfg:DynamicList</v8:Type></Type>",
+                "cfg:CatalogObject.Books</v8:Type></Type><MainAttribute>true</MainAttribute>",
+            )
+        };
+        let before = object_table(&source);
+        let after = object_table(&actual);
+        assert!(eq(before.as_bytes(), after.as_bytes()));
+        for negative in ["Other.Rows", "Book.Rows.Other"] {
+            assert!(!eq(
+                before.replace("Book.Rows", negative).as_bytes(),
+                after.replace("Book.Rows", negative).as_bytes()
+            ));
+        }
         assert!(!eq(wrap(tooltip, "").as_bytes(), actual.as_bytes()));
         assert!(!eq(
             source.as_bytes(),
             wrap(tooltip, field_services).as_bytes()
         ));
         for changed in [
+            actual.replace("RowsSelection", "OtherHandler"),
             actual.replace("<Item>Rows</Item>", "<Item>OtherRows</Item>"),
             actual.replace(
                 "<Type>ViewStatusRepresentation</Type>",
@@ -896,6 +1184,28 @@ mod tests {
                 wrap(one).as_bytes()
             ));
         }
+    }
+
+    #[test]
+    fn command_bar_button_tooltip_precedes_its_table_services() {
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Table name="Rows" id="1"><ContextMenu name="Menu" id="2"/><AutoCommandBar name="Bar" id="3"><ChildItems><Button name="Print" id="4"><Type>CommandBarButton</Type><CommandName>Form.Command.Print</CommandName></Button></ChildItems></AutoCommandBar></Table></ChildItems></Form>"#;
+        let returned = source
+            .replace(
+                "</Button>",
+                r#"<ExtendedTooltip name="PrintExtendedTooltip" id="5"/></Button>"#,
+            )
+            .replace(
+                "</Table>",
+                r#"<ExtendedTooltip name="RowsExtendedTooltip" id="6"/></Table>"#,
+            );
+        assert!(super::implicit_form_control_services_input_equal(
+            source.as_bytes(),
+            returned.as_bytes()
+        ));
+        assert!(!super::implicit_form_control_services_input_equal(
+            source.as_bytes(),
+            returned.replace("PrintExtendedTooltip", "Other").as_bytes()
+        ));
     }
 
     #[test]

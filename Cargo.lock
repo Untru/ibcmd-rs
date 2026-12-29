@@ -901,6 +901,7 @@ name = "ibcmd-filedb"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "ibcmd-restructure",
  "libc",
  "sha2",
 ]
@@ -1166,6 +1167,7 @@ dependencies = [
  "anyhow",
  "flate2",
  "ibcmd-1c-text",
+ "ibcmd-format-schema",
  "ibcmd-schema",
  "serde",
  "uuid",
@@ -1197,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "ibcmd-rs"
-version = "0.0.14-alpha"
+version = "0.0.15-alpha"
 dependencies = [
  "anyhow",
  "clap",

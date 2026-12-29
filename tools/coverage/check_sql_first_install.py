@@ -257,10 +257,10 @@ def offline(exe, root, build, work):
         archive = root/"before.cfe"
         if case == "after-input":
             archive = work/"updated.cfe"
-            built = command([exe, "cf", "bootstrap", root/case, archive, *opts])
+            built = command([exe, "--telemetry", "cf", "bootstrap", root/case, archive, *opts])
             require(built.returncode == 0, "offline update compilation failed")
         output = work/case
-        export = command([exe, "cf", "export", archive, output, *opts, "--fail-on-opaque"])
+        export = command([exe, "--telemetry", "cf", "export", archive, output, *opts, "--fail-on-opaque"])
         require(export.returncode == 0, "offline CFE export failed")
         actual = inventory(output)
         require(actual == inventory(root/case), "offline CFE payload mismatch")
@@ -303,13 +303,21 @@ def session(phase, port, db, build):
     return ids
 
 
+def require_active_counts(counts, build):
+    # CovCombined on 2214 creates the identity map, registry list, generation,
+    # empty binary service and scheduled-job mapping. NGS must stay empty.
+    services = 5 if build == "8.3.27.2214" else 0
+    active = {"Config", "ConfigCAS", "_ExtensionsInfo", "_ExtensionsRestruct"}
+    require(counts["Config"] > 0 and counts["_ExtensionsInfo"] == 1 and counts["ConfigCAS"] > 0 and
+            counts["_ExtensionsRestruct"] == services and
+            not any(counts[t] for t in TABLES if t not in active), "unsettled extension state")
+
+
 def active_state(run, work, db, row, phase, expected):
     info = run(phase+"_info", "config", "extension", "info", "--name=CovCombined")
     require(b"CovCombined" in info.stdout, "extension not active")
     counts = snapshot(db)
-    require(counts["_ExtensionsInfo"] == 1 and counts["ConfigCAS"] > 0 and
-            not any(counts[t] for t in TABLES if t not in ("Config", "ConfigCAS", "_ExtensionsInfo")),
-            "unsettled extension state")
+    require_active_counts(counts, row["build"])
     registry = sql("SELECT CONVERT(varchar(32),_IDRRef,2),"
                    "CONVERT(varchar(64),HASHBYTES('SHA2_256',_ExtensionZippedInfo),2) "
                    "FROM dbo._ExtensionsInfo WHERE _ExtName=N'CovCombined'", db)
@@ -356,7 +364,7 @@ def attempt(exe, build, root, route, work, bin_dir, row):
 
         def run(step, *args, allow_failure=False):
             row["step"] = step
-            result = command([exe, "infobase", *args, *common], env=env, timeout=300)
+            result = command([exe, "--telemetry", "infobase", *args, *common], env=env, timeout=300)
             info = {"step": step, "exit": result.returncode}
             row["commands"].append(info)
             if result.returncode:

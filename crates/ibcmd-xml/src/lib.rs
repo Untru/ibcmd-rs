@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aggregates;
 mod comparison;
 pub mod config_dump_info;
 pub mod dcs;
@@ -13,6 +14,7 @@ mod dialect;
 pub mod edits;
 pub mod extension_root;
 mod form_choice_parameters;
+pub mod geographical_schema;
 mod help_html_entities;
 pub mod help_search_text;
 pub mod import_forms;
@@ -92,6 +94,11 @@ pub use dialect::{
 pub use edits::{XmlEditElement, XmlEditError, XmlEdits};
 pub use form_choice_parameters::{
     FormChoiceParametersEmitError, emit_form_choice_parameter_links, emit_form_choice_parameters,
+};
+pub use geographical_schema::{
+    GEOGRAPHICAL_SCHEMA_PROJECTIONS, GEOGRAPHICAL_SCHEME_XML_NS, GEOGRAPHICAL_SCHEME_XML_ROOT,
+    GeographicalSchemaCodecError, compile_geographical_schema_xml,
+    decode_geographical_schema_blob_text, looks_like_geographical_schema_blob_text,
 };
 pub use metadata::{
     CctTemplateChildrenError, CharacteristicsXmlError, MetadataDecodeError, MetadataEncodeError,

@@ -206,16 +206,21 @@ fn descriptor_profiles(
     // Report and Enum use the configuration compatibility mode for their
     // writer, even when the XML dialect exposes a newer optional field.
     Ok(if matches!(kind, ObjectKind::Enum | ObjectKind::Report) {
-        (
-            profile.max(ProfileId::V8_5_1),
-            if writer_layout && kind == ObjectKind::Report {
-                profile
-            } else if compatibility(context).since_8_5_1() {
-                profile.max(ProfileId::V8_5_1)
+        let compat = compatibility(context);
+        let write_profile = if writer_layout && kind == ObjectKind::Report {
+            profile
+        } else if kind == ObjectKind::Report && compat.since_8_5_4() {
+            profile.max(ProfileId::V8_5_4)
+        } else if compat.since_8_5_1() {
+            if kind == ObjectKind::Report {
+                ProfileId::V8_5_1
             } else {
-                ProfileId::V8_3_27
-            },
-        )
+                profile.max(ProfileId::V8_5_1)
+            }
+        } else {
+            ProfileId::V8_3_27
+        };
+        (profile.max(ProfileId::V8_5_1), write_profile)
     } else {
         (profile, profile)
     })
@@ -912,6 +917,7 @@ impl DeferredDescriptor {
                     | IrCodec::CommonAttribute
                     | IrCodec::FunctionalOption
                     | IrCodec::FunctionalOptionsParameter
+                    | IrCodec::Constant
             )
         )
     }
@@ -1047,11 +1053,50 @@ mod tests {
             let stored = crate::metadata_model::brace::serialize(&header.encode_to(revision)?);
             parse_row(format!("{{1,{{{tag},{stored},0{suffix}}},0}}").as_bytes())
         };
-        for (tag, suffix) in [(4, ""), (5, ",0"), (5, ",1"), (5, ",2")] {
+        for (tag, suffix) in [(4, ""), (5, ",0"), (5, ",1"), (5, ",2"), (5, ",3")] {
             let names = export::object_names("CommonTemplate", &row(tag, suffix)?)?;
             assert_eq!(names.full_name, "CommonTemplate.Sample");
         }
-        assert!(export::object_names("CommonTemplate", &row(5, ",3")?).is_err());
+        assert!(export::object_names("CommonTemplate", &row(5, ",4")?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_input_by_string_accepts_its_explicit_attribute_uuid() -> Result<()> {
+        use crate::metadata_model::compile_descriptor;
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+        let path = root.join("Catalogs/CovOwnedProducts.xml");
+        let source = std::fs::read_to_string(&path)?;
+        let context = DescriptorContext::new(&root, "2.21")?;
+        let field = "Catalog.CovOwnedProducts.Attribute.UnitOfMeasure";
+        let uuid = context.index.uuid_of(field).unwrap();
+        assert!(!context.index.objects_by_uuid.contains_key(uuid));
+        let compile = |target: &str| {
+            let xml = source.replace(
+                "Catalog.CovOwnedProducts.StandardAttribute.Description",
+                target,
+            );
+            assert_ne!(xml, source);
+            compile_descriptor("Catalog", &path, xml.as_bytes(), &context)
+        };
+        let expected = compile(field)?;
+        assert_eq!(compile(uuid)?, expected);
+        assert_eq!(compile(&format!("0:{uuid}"))?, expected);
+        let other = context
+            .index
+            .uuid_of("Catalog.CovOwnedProductsAlt.Attribute.UnitOfMeasure")
+            .unwrap();
+        assert!(compile(&format!("0:{other}")).is_err());
+        assert!(compile("0:30000000-0000-4000-8000-000000000999").is_err());
+        assert!(
+            compile(
+                "Catalog.CovOwnedProducts.TabularSection.Missing.StandardAttribute.Description"
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -1216,6 +1261,51 @@ mod tests {
         names.insert_name(target, "Catalog.Items");
         let xml = stored.render(&names)?;
         assert!(xml.contains("Catalog.Items") && !xml.contains(target));
+        Ok(())
+    }
+
+    #[test]
+    fn typed_value_reference_checks_predefined_and_base_owners() -> Result<()> {
+        use crate::metadata_model::ExportResolver;
+        use ibcmd_ir::typed_value::decode_design_time_ref;
+
+        let ty = "11111111-0000-4000-8000-000000000001";
+        let value = "22222222-0000-4000-8000-000000000002";
+        let mut names = export::NameIndex::default();
+        names.insert_type(ty, "CatalogRef.A");
+        names.insert_predefined("Catalog.B", value, "Other");
+        assert!(decode_design_time_ref(ty, value, &ExportResolver(&names)).is_err());
+        names.insert_predefined("Catalog.A", value, "Local");
+        assert_eq!(
+            decode_design_time_ref(ty, value, &ExportResolver(&names))?,
+            "Catalog.A.Local"
+        );
+
+        // An extension may lack an inherited value, but a known local
+        // value from a different enum is not an unresolved reference.
+        let mut extension = export::NameIndex::default();
+        extension.set_raw_unresolved_refs(true);
+        extension.insert_type(ty, "EnumRef.State");
+        assert_eq!(
+            decode_design_time_ref(ty, value, &ExportResolver(&extension))?,
+            format!("{ty}.{value}")
+        );
+        extension.insert_name(value, "Enum.Other.EnumValue.Open");
+        let error = decode_design_time_ref(ty, value, &ExportResolver(&extension)).unwrap_err();
+        assert!(error.to_string().contains("does not belong to Enum.State"));
+
+        let mut base = export::NameIndex::default();
+        base.set_raw_unresolved_refs(true);
+        base.insert_base_design_time_owner(ty, "Enum.State");
+        base.insert_base_enum_owner(ty, "Enum.State");
+        base.insert_base_known_id(value);
+        base.insert_base_enum_value(value, "Enum.State", "Enum.State.EnumValue.Open");
+        assert_eq!(
+            decode_design_time_ref(ty, value, &ExportResolver(&base))?,
+            "Enum.State.EnumValue.Open"
+        );
+        base.insert_base_enum_value(value, "Enum.Other", "Enum.Other.EnumValue.Open");
+        assert!(decode_design_time_ref(ty, value, &ExportResolver(&base)).is_err());
         Ok(())
     }
 

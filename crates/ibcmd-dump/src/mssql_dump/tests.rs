@@ -19,6 +19,125 @@ use ibcmd_metadata_blob::parse_simple_metadata_xml_properties;
 use ibcmd_module_blob::pack_module_blob_bytes;
 
 #[test]
+fn dimension_v1_keeps_the_master_flag() {
+    let uuid = "11111111-2222-4222-8222-111111111111";
+    let row = r#"{10,{27,{2,{1,{0,0,UUID},"Product",{0},"",0,0},{"Pattern",{"S",100,1}}},0,{0},{0},0,"",0,{"U"},{"U"},0,00000000-0000-0000-0000-000000000000,2,0,{5006,0},{3,0,0},{0,0},0,{0},{"S",""},0,0,0},1,0,0,1,1,1,0}"#.replace("UUID",uuid);
+    let master = |text: &str| {
+        let child = parse_metadata_header_from_text(text, uuid).unwrap();
+        let marker = text.find("{0,0,").unwrap();
+        parse_information_register_dimension_payload(
+            text,
+            marker,
+            &child,
+            "Costs",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+        )
+    };
+    assert_eq!(master(&row), Some(true));
+    assert_eq!(
+        master(&row.replace("},1,0,0,1,1,1,0}", "},0,0,0,1,1,1,0}")),
+        Some(false)
+    );
+    assert_eq!(master(&row.replace("0,0},{", "0,0,0},{")), None);
+}
+
+#[test]
+fn dump_rejects_foreign_input_field_before_writing_catalog() -> Result<()> {
+    use crate::test_scratch::TestScratch;
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor, index::ConfigIndex,
+    };
+
+    let version = InfobaseConfigSourceVersion::V2_21;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/1c-fixtures/coverage/8.5.1.1529/combined/native");
+    let mut context = DescriptorContext::standalone(version.as_str());
+    context.index = ConfigIndex::build(&root)?;
+    let owner = "CovOwnedProducts";
+    let other = "CovOwnedProductsAlt";
+    let field = |name| format!("Catalog.{name}.Attribute.UnitOfMeasure");
+    let id = |name| context.index.uuid_of(&field(name)).unwrap();
+    let relative = format!("Catalogs/{owner}.xml");
+    for target in [owner, other] {
+        let mut rows = Vec::new();
+        for name in [owner, other] {
+            let path = root.join(format!("Catalogs/{name}.xml"));
+            let xml = std::fs::read_to_string(&path)?
+                .replace("cfg:CatalogRef.CovOwnedUnits", "xs:string")
+                .replace(
+                    "Catalog.CovOwnedProducts.StandardAttribute.Description",
+                    &field(owner),
+                );
+            let bytes = compile_descriptor("Catalog", &path, xml.as_bytes(), &context)?;
+            let mut stored = String::from_utf8(bytes)?;
+            if name == owner {
+                // Replace only the input field reference. Both declarations and
+                // the two identically named fields remain in the name index.
+                let segment = format!("{{0,{}}}", id(owner));
+                assert_eq!(stored.matches(&segment).count(), 1);
+                stored = stored.replace(&segment, &format!("{{0,{}}}", id(target)));
+            }
+            let binary = ibcmd_module_blob::deflate_raw(stored.as_bytes())?;
+            rows.push(config_row_from_binary(BinaryConfigRow {
+                file_name: context
+                    .index
+                    .uuid_of(&format!("Catalog.{name}"))
+                    .unwrap()
+                    .into(),
+                part_no: 0,
+                data_size: binary.len() as i64,
+                binary,
+            }));
+        }
+        let out = TestScratch::new("input-field-owner");
+        let previous = out.join("Configuration.xml");
+        std::fs::write(&previous, b"<Previous/>")?;
+        let result = dump_table_rows_with_options_mode(
+            &out,
+            true,
+            "Config",
+            rows,
+            false,
+            false,
+            false,
+            true,
+            version,
+            RootMetadataInventoryScope::Scoped,
+            SourceAssetCompletenessScope::Scoped,
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        let path = out.join(&relative);
+        if target == owner {
+            assert_eq!(result?.metadata_xml_rows, 2);
+            assert!(!previous.exists());
+            assert!(
+                std::fs::read_to_string(path)?
+                    .contains(&format!("<xr:Field>{}</xr:Field>", field(owner)))
+            );
+        } else {
+            let error = result.err().expect("foreign input field must stop export");
+            assert!(
+                matches!(
+                    error.downcast_ref::<ibcmd_ir::InvalidWireValue>(),
+                    Some(ibcmd_ir::InvalidWireValue::FieldReference { .. })
+                ),
+                "{error:#}"
+            );
+            assert_eq!(std::fs::read(&previous)?, b"<Previous/>");
+            assert_eq!(std::fs::read_dir(&out)?.count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn information_register_master_dimension_scan_keeps_only_a_proven_prefix() {
     let complete = vec![
         Some(("First".to_string(), true)),
@@ -3467,7 +3586,7 @@ fn writes_constant_module_text_to_source_layout_when_metadata_is_present() {
     let uuid = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
     let metadata = deflate_for_test(
             format!(
-                "{{1,\r\n{{16,\r\n{{27,\r\n{{2,\r\n{{3,\r\n{{1,0,{uuid}}},\"UseFeature\",{{1,\"en\",\"Use feature\"}},\"Feature flag\",0,0,00000000-0000-0000-0000-000000000000,0}},{{\"Pattern\",{{\"B\"}}}}\r\n}},0,\r\n{{0}},\r\n{{1,\"en\",\"Use feature tip\"}},0,\"\",0,\r\n{{\"U\"}},\r\n{{\"U\"}},0,00000000-0000-0000-0000-000000000000,2,0,\r\n{{5006,0}},\r\n{{3,0,0}},\r\n{{0,0}},0,\r\n{{0}},\r\n{{\"S\",\"\"}},0,0,0}},00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,1,1,\r\n{{0}},\r\n{{0}},00000000-0000-0000-0000-000000000000,0,0,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,0,0}}\r\n}}\r\n}}"
+                "{{1,\r\n{{16,\r\n{{27,\r\n{{2,\r\n{{3,\r\n{{1,0,{uuid}}},\"UseFeature\",{{1,\"en\",\"Use feature\"}},\"Feature flag\",0,0,00000000-0000-0000-0000-000000000000,0}},{{\"Pattern\",{{\"B\"}}}}\r\n}},0,\r\n{{0}},\r\n{{1,\"en\",\"Use feature tip\"}},0,\"\",0,\r\n{{\"U\"}},\r\n{{\"U\"}},0,00000000-0000-0000-0000-000000000000,2,0,\r\n{{5006,0}},\r\n{{3,0,0}},\r\n{{0,0}},0,\r\n{{0}},\r\n{{\"S\",\"\"}},0,0,0}},00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,1,1,\r\n{{0}},\r\n{{0}},00000000-0000-0000-0000-000000000000,0,0,00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000000,0,0}},0\r\n}}"
             )
             .as_bytes(),
         );
@@ -3725,7 +3844,7 @@ fn form_routing_distinguishes_direct_records_from_other_kinds() {
     for invalid in [
         form(14, ""),
         form(14, ",3"),
-        form(15, ",0,3"),
+        form(15, ",0,4"),
         form(12, "").replace(USE_PURPOSE_CLASS, id),
         form(12, "").replace(&purposes, "{1}"),
         form(12, "").replace(&purposes, &purposes.replace(",1}", ",3}")),
@@ -19788,6 +19907,37 @@ fn resolves_register_code8_reference_as_dimension() {
 }
 
 #[test]
+fn catalog_attribute_v3_keeps_the_qualified_reference() {
+    let uuid = "11111111-2222-4222-8222-111111111111";
+    let row = r#"{GROUP,1,{{3,{27,{2,{3,{1,0,UUID},"Memo",{0},"",0,0,00000000-0000-0000-0000-000000000000,0},{"Pattern",{"S",100,1}}},0,{0},{0},0,"",0,{"U"},{"U"},0,00000000-0000-0000-0000-000000000000,2,0,{5006,0},{3,0,0},{0,0},0,{0},{"S",""},0,0,0},0,0,1},0}}"#.replace("UUID",uuid).replace("GROUP",CATALOG_ATTRIBUTE_GROUP_UUID);
+    let resolve = |text: &str| {
+        let marker = text.find("{1,0,").unwrap();
+        let child = parse_metadata_header_from_text(text, uuid).unwrap();
+        standalone_child_reference(
+            "Catalog",
+            "Entries",
+            text,
+            marker,
+            &child,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+    };
+    assert_eq!(
+        resolve(&row).as_deref(),
+        Some("Catalog.Entries.Attribute.Memo")
+    );
+    assert_eq!(resolve(&row.replace(",0,0,1},0}}", ",0,0,1,0},0}}")), None);
+    assert_eq!(
+        resolve(&row.replace(
+            CATALOG_ATTRIBUTE_GROUP_UUID,
+            CATALOG_COMMAND_COLLECTION_UUID
+        )),
+        None
+    );
+}
+
+#[test]
 fn resolves_dataprocessor_code27_attribute_reference() {
     let attribute_uuid = "11111111-2222-4222-8222-111111111111";
     let text = format!(
@@ -20328,7 +20478,7 @@ fn template_index_rejects_wrong_identity_layout_and_common_template_flag() {
         (uuid, format!("{{2,\"4\",{header}}}")),
         (uuid, format!("{{4,4,{header}}}")),
         (uuid, format!("{{4,{header},4,1}}")),
-        (uuid, format!("{{5,{header},4,3}}")),
+        (uuid, format!("{{5,{header},4,4}}")),
         (uuid, format!("{{5,{header},4}}")),
     ] {
         let row = metadata_text_row_from_text(id, format!("{{1,{payload},0}}")).unwrap();

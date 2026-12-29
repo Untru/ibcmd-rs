@@ -3,102 +3,20 @@ use clap::ValueEnum;
 use super::*;
 
 #[test]
-fn every_known_build_and_release_declares_its_xml_layout_and_features() {
-    let palette = "2dd2d9e1-40c8-430b-a433-a81ec6856ab0";
-    for (name, xml, layout, exact, features) in [
-        (
-            "8.3.27",
-            InfobaseConfigSourceVersion::V2_20,
-            FormLayout::V8_3,
-            false,
-            &[][..],
-        ),
-        (
-            "8.3.27.1989",
-            InfobaseConfigSourceVersion::V2_20,
-            FormLayout::V8_3,
-            true,
-            &[][..],
-        ),
-        (
-            "8.3.27.2214",
-            InfobaseConfigSourceVersion::V2_20,
-            FormLayout::V8_3,
-            true,
-            &[][..],
-        ),
-        (
-            "8.3.27.2342",
-            InfobaseConfigSourceVersion::V2_20,
-            FormLayout::V8_3,
-            true,
-            &[][..],
-        ),
-        (
-            "8.5.1",
-            InfobaseConfigSourceVersion::V2_21,
-            FormLayout::V8_5_1,
-            false,
-            &[("palette-colors", palette)][..],
-        ),
-        (
-            "8.5.1.1150",
-            InfobaseConfigSourceVersion::V2_21,
-            FormLayout::V8_5_1,
-            true,
-            &[("palette-colors", palette)][..],
-        ),
-        (
-            "8.5.1.1529",
-            InfobaseConfigSourceVersion::V2_21,
-            FormLayout::V8_5_1,
-            true,
-            &[("palette-colors", palette)][..],
-        ),
-        (
-            "8.5.4",
-            InfobaseConfigSourceVersion::V2_22,
-            FormLayout::V8_5_1,
-            false,
-            &[("palette-colors", palette)][..],
-        ),
-        (
-            "8.5.4.2072",
-            InfobaseConfigSourceVersion::V2_22,
-            FormLayout::V8_5_1,
-            true,
-            &[("palette-colors", palette)][..],
-        ),
-    ] {
+fn specs_delegate_to_each_known_build_and_release() {
+    for platform in ibcmd_platform::known().unwrap() {
+        let name = platform.display();
         let spec = parse(name).unwrap();
-        assert_eq!(spec.display(), name);
+        assert_eq!(spec.platform(), platform, "{name}");
         assert_eq!(spec.to_string(), name);
-        assert_eq!(spec.xml_version(), xml, "{name}");
-        assert_eq!(spec.form_layout(), layout, "{name}");
-        assert_eq!(spec.is_exact_build(), exact, "{name}");
-        let declared = spec
-            .features()
-            .iter()
-            .map(|feature| (feature.name(), feature.uuid()))
-            .collect::<Vec<_>>();
-        assert_eq!(declared, features, "{name}");
+        assert_eq!(spec.form_layout(), platform.form_layout(), "{name}");
+        assert_eq!(spec.is_exact_build(), platform.is_exact_build(), "{name}");
+        assert_eq!(spec.features(), platform.features(), "{name}");
+        for feature in platform.features() {
+            assert_eq!(spec.feature(feature.name()), Some(feature), "{name}");
+        }
+        assert!(spec.feature("no-such-feature").is_none(), "{name}");
     }
-    assert_eq!(
-        parse("8.5.1")
-            .unwrap()
-            .feature(FEATURE_PALETTE_COLORS)
-            .unwrap()
-            .uuid(),
-        palette
-    );
-    assert!(
-        parse("8.3.27")
-            .unwrap()
-            .feature(FEATURE_PALETTE_COLORS)
-            .is_none()
-    );
-    assert_eq!(feature_uuid(FEATURE_PALETTE_COLORS).unwrap(), palette);
-    assert!(feature_uuid("no-such-feature").is_err());
 }
 
 /// The builds agree on the XML format, the layout and the features, so
@@ -123,25 +41,15 @@ fn only_the_1529_build_writes_the_importance_of_a_default_button() {
 
 #[test]
 fn a_platform_maps_to_its_xml_format_and_back() {
-    // The explicit mapping: 8.3.x -> 2.20, 8.5.x -> 2.21, for the known
-    // releases only.
-    assert_eq!(
-        for_xml_version(InfobaseConfigSourceVersion::V2_20)
-            .unwrap()
-            .display(),
-        "8.3.27"
-    );
-    assert_eq!(
-        for_xml_version(InfobaseConfigSourceVersion::V2_21)
-            .unwrap()
-            .display(),
-        "8.5.1"
-    );
-    // The platform-shaped aliases `--source-version` has always accepted
-    // agree with the registry.
-    for alias in ["8.3.27", "8.5.1"] {
-        let selector = InfobaseConfigSourceVersion::from_str(alias, false).unwrap();
-        assert_eq!(parse(alias).unwrap().xml_version(), selector, "{alias}");
+    for (xml, release) in [
+        (InfobaseConfigSourceVersion::V2_20, "8.3.27"),
+        (InfobaseConfigSourceVersion::V2_21, "8.5.1"),
+        (InfobaseConfigSourceVersion::V2_22, "8.5.4"),
+    ] {
+        assert_eq!(for_xml_version(xml).unwrap().display(), release);
+        assert_eq!(parse(release).unwrap().xml_version(), xml);
+        let selector = InfobaseConfigSourceVersion::from_str(release, false).unwrap();
+        assert_eq!(selector, xml, "{release}");
     }
     for spec in known().unwrap() {
         assert_eq!(

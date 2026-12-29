@@ -1123,6 +1123,13 @@ pub const CATALOG_ATTRIBUTE_REVISIONS: &[RevisionSpec] = &[
     },
 ];
 
+/// The short catalog attribute predates the DataHistory member. A revision
+/// tag alone cannot distinguish this wrapper from an object header.
+pub fn is_short_catalog_attribute(tag: &str, arity: usize) -> bool {
+    attribute_wrapper_revision(ObjectKind::CatalogAttribute, tag, arity)
+        .is_some_and(|revision| revision.slots == CATALOG_ATTR_REV_3_SLOTS)
+}
+
 /// `DocumentAttribute` wrapper `{6, body, indexing, fts, data_history, 0, {1,<nil>}}`
 /// (8.3.27+) and historical `{5,...}` / `{4,...}` (5 slots) and `{3,...}` (4 slots,
 /// omitted `DataHistory` defaults to `Use`).

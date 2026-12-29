@@ -659,6 +659,7 @@ fn classify_object_fields(
             Some(("Language", "Languages"))
         }
         0 if palette => Some(("PaletteColor", "PaletteColors")),
+        0 if header_index == Some(5) && fields.len() == 9 => Some(("Queue", "Queues")),
         0 if header_index == Some(1) => Some(("IntegrationService", "IntegrationServices")),
         1 if header_index == Some(1) && field_starts_with(fields.get(2), r#"{"Pattern""#) => {
             Some(("EventSubscription", "EventSubscriptions"))

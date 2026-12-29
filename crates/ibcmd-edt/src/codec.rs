@@ -1092,7 +1092,11 @@ fn inventory_accounting_with_profile(
                 path: e.path().clone(),
                 disposition: Disposition::Converted,
             });
-        } else if format == Format::Designer && path == "ConfigDumpInfo.xml" {
+        } else if (format == Format::Designer && path == "ConfigDumpInfo.xml")
+            || (format == Format::Edt && path == ".transignore")
+        {
+            // The root Language Tool exclusions belong to the EDT project,
+            // not to any metadata object in the Designer XML tree.
             accounting.push(FileAccounting {
                 path: e.path().clone(),
                 disposition: Disposition::Retained,

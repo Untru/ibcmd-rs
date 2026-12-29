@@ -729,6 +729,51 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn catalog_section_table_writes_the_complete_implicit_addition_set() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("ibcmd-section-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        std::fs::create_dir_all(root.join("Catalogs"))?;
+        std::fs::write(
+            root.join("Catalogs/Books.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+        <Catalog uuid="ab123456-1111-4111-8111-111111111110">
+        <InternalInfo><xr:GeneratedType name="CatalogObject.Books" category="Object"><xr:TypeId>ab123456-1111-4111-8111-111111111111</xr:TypeId><xr:ValueId>ab123456-1111-4111-8111-111111111112</xr:ValueId></xr:GeneratedType></InternalInfo>
+        <Properties><Name>Books</Name></Properties>
+        <ChildObjects><TabularSection uuid="ab123456-1111-4111-8111-111111111113"><Properties><Name>Rows</Name></Properties><ChildObjects/></TabularSection></ChildObjects>
+        </Catalog></MetaDataObject>"#,
+        )?;
+        let source = super::MetadataSourceContext::new(root);
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" version="2.20">
+        <AutoCommandBar name="Bar" id="-1"/>
+        <ChildItems><Table name="Lines" id="1"><DataPath>Book.Rows</DataPath>
+        <ContextMenu name="Menu" id="2"/><AutoCommandBar name="LinesBar" id="3"/></Table></ChildItems>
+        <Attributes><Attribute name="Book" id="1"><Type><v8:Type>cfg:CatalogObject.Books</v8:Type></Type><MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#;
+        let compile = |form: &str| {
+            super::compile_native_form_body(form.as_bytes(), None, Some(&source), None)
+        };
+        let body = compile(xml)?;
+        for name in [
+            "LinesExtendedTooltip",
+            "LinesSearchString",
+            "LinesViewStatus",
+            "LinesSearchControl",
+        ] {
+            assert!(body.contains(&format!(r#""{name}""#)), "{name}");
+        }
+        let partial = xml.replace(
+            "</Table>",
+            r#"<SearchControlAddition name="Single" id="4"/></Table>"#,
+        );
+        assert!(
+            compile(&partial)
+                .unwrap_err()
+                .to_string()
+                .contains("without all three additions")
+        );
+        Ok(())
+    }
+
     /// A `<ChoiceList>` item whose value is a design-time reference stores
     /// `{"U"}` with the owner's Ref `<xr:TypeId>` and the referenced value's
     /// own id beside it.

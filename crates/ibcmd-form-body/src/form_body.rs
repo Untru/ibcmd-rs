@@ -2329,6 +2329,13 @@ pub struct FormChildItem {
     pub(super) table_footer_height: Option<String>,
     pub(super) table_output: Option<&'static str>,
     pub(super) document_field_output: Option<&'static str>,
+    pub(super) pdf_view_status_location: Option<&'static str>,
+    pub(super) min_width: Option<String>,
+    pub(super) gantt_table_location: Option<&'static str>,
+    pub(super) gantt_values_selection_mode: Option<&'static str>,
+    pub(super) gantt_intervals_selection_mode: Option<&'static str>,
+    pub(super) gantt_show_horizontal_lines_flag: Option<bool>,
+    pub(super) gantt_show_vertical_lines_flag: Option<bool>,
     /// A graphical scheme field's own `<Edit>` flag, read off its option
     /// tuple rather than derived from `<ReadOnly>`.
     pub(super) graphical_scheme_edit: Option<bool>,
@@ -4547,12 +4554,10 @@ pub(super) fn form_item_picture_property_at(
     match (wrapper, tag) {
         ("12", "PictureDecoration") => {
             let options = fields
-                .get(18)
+                .get(FormPictureDecorationSchema::OPTIONS_SLOT)
                 .and_then(|field| split_1c_braced_fields(field.trim(), 0))?;
-            if options.first().map(|field| field.trim()) != Some("4") {
-                return None;
-            }
-            form_item_picture_value_matches_marker(text, marker_start, options.get(1)?)
+            let slot = FormPictureDecorationSchema::inline_picture_slot(&options)?;
+            form_item_picture_value_matches_marker(text, marker_start, options.get(slot)?)
                 .then_some("Picture")
         }
         ("31" | "34", "Button") if form_button_layout_is_extended(fields) => {
@@ -14048,6 +14053,11 @@ fn parse_form_child_item_with_metadata_owners(
     )
     .then(|| parse_form_special_field_layout(wrapper, fields))
     .flatten();
+    let special_field_layout = special_field_layout.or_else(|| {
+        ibcmd_form_schema::FormSpecialFieldSchema::is_dendrogram_tag(tag)
+            .then(|| parse_form_special_field_layout(wrapper, fields))
+            .flatten()
+    });
     let input_field_top_level_offset = matches!(
         tag,
         "InputField"
@@ -14094,7 +14104,9 @@ fn parse_form_child_item_with_metadata_owners(
     .flatten()
     .unwrap_or(0);
     let input_field_top_level_offset =
-        if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag) {
+        if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag)
+            || ibcmd_form_schema::FormSpecialFieldSchema::is_dendrogram_tag(tag)
+        {
             if form_input_field_layout_is_extended(fields) {
                 form_input_field_top_level_offset(fields)
             } else {
@@ -15640,6 +15652,7 @@ fn parse_form_child_item_with_metadata_owners(
             .and_then(|(schema, _)| schema.enabled(fields))
             .or_else(|| button_common_schema.and_then(|schema| schema.enabled(fields)))
             .or_else(|| command_bar_schema.and_then(|schema| schema.enabled(fields)))
+            .or_else(|| nested_auto_command_bar_schema.and_then(|schema| schema.enabled()))
             .or_else(|| table_schema.and_then(|schema| schema.enabled(fields)))
             .or_else(|| parse_form_container_enabled(tag, fields)),
         read_only: if let Some(schema) = container_read_only_schema {
@@ -15740,20 +15753,8 @@ fn parse_form_child_item_with_metadata_owners(
         // `GraphicalSchemaField` items of the native tree slot 26 is `1` on the
         // 513 without an `<EditMode>` and `2` on all 5 that say `EnterOnInput`,
         // with no third code.
-        edit_mode: if matches!(
-            tag,
-            "InputField"
-                | "LabelField"
-                | "CheckBoxField"
-                | "PictureField"
-                | "RadioButtonField"
-                | "TextDocumentField"
-                | "FormattedDocumentField"
-                | "HTMLDocumentField"
-                | "SpreadSheetDocumentField"
-                | "CalendarField"
-                | "GraphicalSchemaField"
-        ) && form_input_field_layout_is_extended(fields)
+        edit_mode: if FormFieldSchema::supports_edit_mode_slot(tag)
+            && form_input_field_layout_is_extended(fields)
         {
             fields
                 .get(26 + input_field_top_level_offset)
@@ -15816,6 +15817,10 @@ fn parse_form_child_item_with_metadata_owners(
                 .map(FormFieldVerticalAlign::xml_value)
         } else if let Some(schema) = command_bar_schema {
             schema.group_vertical_align(fields)
+        } else if let Some(value) = nested_auto_command_bar_schema
+            .and_then(FormNestedAutoCommandBarSchema::group_vertical_align)
+        {
+            Some(value)
         } else if let Some((schema, _)) = check_box_field_layout.as_ref() {
             schema.group_vertical_align(fields)
         } else if let Some(schema) = button_common_schema {
@@ -16055,6 +16060,12 @@ fn parse_form_child_item_with_metadata_owners(
                     .get(FormPopupColorSchema::BORDER_COLOR_OPTION_SLOT)
                     .and_then(|field| parse_form_control_color(field, object_refs))
             })
+        {
+            Some(value)
+        } else if let Some(value) = special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| options.get(schema.border_color_option_slot()?))
+            .and_then(|field| parse_form_control_color(field, object_refs))
         {
             Some(value)
         } else {
@@ -16552,6 +16563,11 @@ fn parse_form_child_item_with_metadata_owners(
             picture_decoration_properties
                 .as_ref()
                 .and_then(|properties| properties.max_height().map(str::to_owned))
+        } else if let Some(value) = special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.max_height(options))
+        {
+            Some(value)
         } else if let Some(value) =
             parse_form_table_max_extent(tag, fields, FORM_TABLE_MAX_HEIGHT_FROM_END)
         {
@@ -16660,6 +16676,27 @@ fn parse_form_child_item_with_metadata_owners(
         min_value: special_field_layout
             .as_ref()
             .and_then(|(schema, options)| schema.min_value(options)),
+        pdf_view_status_location: field_schema_and_options
+            .as_ref()
+            .and_then(|(schema, options)| schema.pdf_view_status_location(options)),
+        min_width: special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.min_width(options)),
+        gantt_table_location: special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.gantt_table_location(options)),
+        gantt_values_selection_mode: special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.gantt_values_selection_mode(options)),
+        gantt_intervals_selection_mode: special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.gantt_intervals_selection_mode(options)),
+        gantt_show_horizontal_lines_flag: special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.gantt_show_horizontal_lines_flag(options)),
+        gantt_show_vertical_lines_flag: special_field_layout
+            .as_ref()
+            .and_then(|(schema, options)| schema.gantt_show_vertical_lines_flag(options)),
         step: special_field_layout
             .as_ref()
             .and_then(|(schema, options)| schema.step(options)),
@@ -18469,12 +18506,30 @@ const FORM_DOCUMENT_FIELD_GEOMETRY: &[(&str, FormDocumentFieldGeometry)] = &[
             len: 14,
             width: Some((1, "50")),
             height: Some((2, "10")),
-            max_width: None,
-            max_height: None,
-            auto_max_width: None,
-            auto_max_height: None,
-            horizontal_stretch: None,
-            vertical_stretch: None,
+            max_width: Some(7),
+            max_height: Some(10),
+            auto_max_width: Some(6),
+            auto_max_height: Some(9),
+            horizontal_stretch: Some(11),
+            vertical_stretch: Some(12),
+            edit: None,
+            enable_start_drag: None,
+            font: None,
+        },
+    ),
+    (
+        ibcmd_form_schema::FormGeographicalSchemaFieldSchema::XML_TAG,
+        FormDocumentFieldGeometry {
+            discriminator: "2",
+            len: 13,
+            width: Some((1, "50")),
+            height: Some((2, "10")),
+            max_width: Some(9),
+            max_height: Some(12),
+            auto_max_width: Some(8),
+            auto_max_height: Some(11),
+            horizontal_stretch: Some(3),
+            vertical_stretch: Some(4),
             edit: None,
             enable_start_drag: None,
             font: None,
@@ -18525,12 +18580,12 @@ const FORM_DOCUMENT_FIELD_GEOMETRY: &[(&str, FormDocumentFieldGeometry)] = &[
             len: 14,
             width: Some((1, "50")),
             height: Some((2, "10")),
-            max_width: None,
-            max_height: None,
+            max_width: Some(8),
+            max_height: Some(11),
             auto_max_width: Some(7),
-            auto_max_height: None,
-            horizontal_stretch: None,
-            vertical_stretch: None,
+            auto_max_height: Some(10),
+            horizontal_stretch: Some(12),
+            vertical_stretch: Some(13),
             edit: Some(4),
             enable_start_drag: None,
             font: None,
@@ -18599,6 +18654,24 @@ const FORM_DOCUMENT_FIELD_GEOMETRY: &[(&str, FormDocumentFieldGeometry)] = &[
         //
         // corpus-form-facets varies the two automatic limits and maximum width independently.
         "ChartField",
+        FormDocumentFieldGeometry {
+            discriminator: "1",
+            len: 11,
+            width: Some((1, "50")),
+            height: Some((2, "10")),
+            max_width: Some(7),
+            max_height: Some(10),
+            auto_max_width: Some(6),
+            auto_max_height: Some(9),
+            horizontal_stretch: Some(3),
+            vertical_stretch: Some(4),
+            edit: None,
+            enable_start_drag: None,
+            font: None,
+        },
+    ),
+    (
+        ibcmd_form_schema::FormSpecialFieldSchema::DENDROGRAM_XML_TAG,
         FormDocumentFieldGeometry {
             discriminator: "1",
             len: 11,
@@ -25100,7 +25173,8 @@ pub(super) fn parse_form_child_item_data_path(
     );
     let field_layout_tag = field_layout_tag
         || ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag)
-        || ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(tag);
+        || ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(tag)
+        || ibcmd_form_schema::FormSpecialFieldSchema::is_dendrogram_tag(tag);
     let input_field_offset = field_layout_tag
         .then(|| {
             form_input_field_layout_is_extended(fields)
@@ -25255,7 +25329,8 @@ pub(super) fn parse_form_child_item_data_path(
         // falls back to a parent path.
         | "GanttChartField" => resolve_slots(primary_slots, &parse_bound),
         _ if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag)
-            || ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(tag) =>
+            || ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(tag)
+            || ibcmd_form_schema::FormSpecialFieldSchema::is_dendrogram_tag(tag) =>
         {
             resolve_slots(primary_slots, &parse_bound)
         }
@@ -34183,6 +34258,15 @@ pub(super) fn format_form_child_item_xml(
     {
         xml.push_str(&format!("{tab}\t<Enabled>false</Enabled>\r\n"));
     }
+    if ibcmd_form_schema::FormNestedAutoCommandBarSchema::is_item_tag(item.tag)
+        && item.enabled == Some(false)
+    {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::ENABLED_XML_TAG,
+            "false",
+        ));
+    }
     let read_only_before_title = item.tag != "Table"
         && item.read_only == Some(true)
         && matches!(
@@ -34382,6 +34466,15 @@ pub(super) fn format_form_child_item_xml(
         xml.push_str(&format!(
             "{tab}\t<TitleHeight>{}</TitleHeight>\r\n",
             escape_xml_text(title_height)
+        ));
+    }
+    if ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(item.tag)
+        && let Some(title_height) = &item.title_height
+    {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::TITLE_HEIGHT_XML_TAG,
+            &escape_xml_text(title_height),
         ));
     }
     xml.push_str(&format_form_tooltip_representation_xml(
@@ -35174,6 +35267,13 @@ pub(super) fn format_form_child_item_xml(
     // pin `Height` < `MarkingAppearance`; no pair is observed both ways, and
     // `MarkingAppearance` shares no item with `Step` or `MarkingStep`, so it
     // closes the run at the nearest position that satisfies every pair.
+    if let Some(min_width) = &item.min_width {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::MIN_WIDTH_XML_TAG,
+            &escape_xml_text(min_width),
+        ));
+    }
     if let Some(min_value) = &item.min_value {
         xml.push_str(&format!(
             "{tab}\t<MinValue>{}</MinValue>\r\n",
@@ -35231,6 +35331,41 @@ pub(super) fn format_form_child_item_xml(
     }
     if item.show_percent == Some(true) {
         xml.push_str(&format!("{tab}\t<ShowPercent>true</ShowPercent>\r\n"));
+    }
+    if let Some(table_location) = item.gantt_table_location {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::TABLE_LOCATION_XML_TAG,
+            table_location,
+        ));
+    }
+    if let Some(values_selection_mode) = item.gantt_values_selection_mode {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::VALUES_SELECTION_MODE_XML_TAG,
+            values_selection_mode,
+        ));
+    }
+    if let Some(intervals_selection_mode) = item.gantt_intervals_selection_mode {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::INTERVALS_SELECTION_MODE_XML_TAG,
+            intervals_selection_mode,
+        ));
+    }
+    if let Some(show_h) = item.gantt_show_horizontal_lines_flag {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::SHOW_HORIZONTAL_LINES_FLAG_XML_TAG,
+            xml_bool(show_h),
+        ));
+    }
+    if let Some(show_v) = item.gantt_show_vertical_lines_flag {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::SHOW_VERTICAL_LINES_FLAG_XML_TAG,
+            xml_bool(show_v),
+        ));
     }
     if item.tag == "PictureField"
         && let Some(picture_size) = item
@@ -35950,7 +36085,7 @@ pub(super) fn format_form_child_item_xml(
             escape_xml_text(back_color)
         ));
     }
-    if item.tag == "FormattedDocumentField"
+    if FormFieldSchema::emits_document_output_after_stretch(item.tag)
         && let Some(border_color) = &item.border_color
     {
         xml.push_str(&format!(
@@ -36502,7 +36637,7 @@ pub(super) fn format_form_child_item_xml(
     // counted both ways. The one `GraphicalSchemaField` of the stand that
     // carries the element writes it in the same place -- behind `DataPath` and
     // `TitleLocation`, ahead of `ContextMenu`, `ExtendedTooltip` and `Events`.
-    if matches!(item.tag, "HTMLDocumentField" | "GraphicalSchemaField")
+    if FormFieldSchema::emits_document_output_in_tail(item.tag)
         && let Some(output) = item.document_field_output
     {
         xml.push_str(&format!(
@@ -36510,20 +36645,14 @@ pub(super) fn format_form_child_item_xml(
             escape_xml_text(output)
         ));
     }
-    // A `CheckBoxField` closes with `BackColor` at this same site: all 6 native
-    // check boxes of the whole stand that carry the element write it behind
-    // `DataPath` (6), `CheckBoxType` (6), `DefaultItem` (4), `TitleBackColor`
-    // (4), `TitleLocation` (2), `ToolTip` (1), `ToolTipRepresentation` (1) and
-    // `Visible` (1) and immediately ahead of `ContextMenu` (6) and
-    // `ExtendedTooltip` (6); nothing else shares a check box with it.
-    if matches!(
-        item.tag,
-        "LabelDecoration"
-            | "HTMLDocumentField"
-            | "GraphicalSchemaField"
-            | "SpreadSheetDocumentField"
-            | "CheckBoxField"
-    ) {
+    if let Some(view_status_location) = item.pdf_view_status_location {
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            FormFieldSchema::VIEW_STATUS_LOCATION_XML_TAG,
+            view_status_location,
+        ));
+    }
+    if FormFieldSchema::emits_border_color_in_tail(item.tag) {
         if let Some(back_color) = &item.back_color {
             xml.push_str(&format!(
                 "{tab}\t<BackColor>{}</BackColor>\r\n",

@@ -16,6 +16,7 @@ pub enum TemplateKind {
     BinaryData,
     DataCompositionAppearanceTemplate,
     DataCompositionSchema,
+    GeographicalSchema,
     GraphicalSchema,
     HtmlDocument,
     SpreadsheetDocument,
@@ -32,6 +33,9 @@ impl TemplateKind {
     }
 
     pub fn parse(value: &str) -> Result<Self, TemplateCodecError> {
+        if ibcmd_schema::external_named::is_geographical_schema_template_type(value) {
+            return Ok(Self::GeographicalSchema);
+        }
         match value {
             "AddIn" => Ok(Self::AddIn),
             "BinaryData" => Ok(Self::BinaryData),
@@ -51,6 +55,9 @@ impl TemplateKind {
             Self::BinaryData => "BinaryData",
             Self::DataCompositionAppearanceTemplate => "DataCompositionAppearanceTemplate",
             Self::DataCompositionSchema => "DataCompositionSchema",
+            Self::GeographicalSchema => {
+                ibcmd_schema::external_named::GEOGRAPHICAL_SCHEMA_TEMPLATE_TYPE
+            }
             Self::GraphicalSchema => "GraphicalSchema",
             Self::HtmlDocument => "HTMLDocument",
             Self::SpreadsheetDocument => "SpreadsheetDocument",
@@ -64,6 +71,7 @@ impl TemplateKind {
             Self::TextDocument => "Template.txt",
             Self::DataCompositionAppearanceTemplate
             | Self::DataCompositionSchema
+            | Self::GeographicalSchema
             | Self::GraphicalSchema
             | Self::HtmlDocument
             | Self::SpreadsheetDocument => "Template.xml",

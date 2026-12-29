@@ -25,6 +25,10 @@ use crate::load::compiled::{
     compile_edit_with_base_references, is_dropped, new_entry, with_payload,
 };
 use crate::load::{TreeDiff, keys_by_output, relative_files};
+use crate::metadata_model::xml::{Element, MetadataXml};
+use crate::mssql_extension_restructure::{
+    boolean_register_update, encode_register, resource_defaults, verify_register_export,
+};
 use crate::mssql_extension_stage::ExtensionStageRow;
 use crate::sql::SqlExec;
 
@@ -199,8 +203,14 @@ fn compile_tree_edit_from_export(
         active_export: base_export,
         prefixes: &prefixes,
         preserved_common_forms: BTreeMap::new(),
+        register_updates: BTreeMap::new(),
     };
     expected.preserved_common_forms = expected.common_form_states_to_preserve(&diff);
+    for path in &diff.changed {
+        if let Some(update) = RegisterUpdate::read(base_export, input_dir, path)? {
+            expected.register_updates.insert(path.clone(), update);
+        }
+    }
 
     let base_rows = active
         .entries()
@@ -222,6 +232,7 @@ fn compile_tree_edit_from_export(
             .filter(|path| {
                 (!root_patched || path.as_str() != "Configuration.xml")
                     && !expected.preserved_common_forms.contains_key(*path)
+                    && !expected.register_updates.contains_key(*path)
             })
             .cloned()
             .collect(),
@@ -262,6 +273,33 @@ fn compile_tree_edit_from_export(
         }
     })
     .context("failed to compile the changed objects")?;
+    if !expected.register_updates.is_empty() {
+        let mut descriptors = crate::metadata_model::DescriptorContext::new(input_dir, "2.20")?;
+        if let Some((main, _)) = context {
+            crate::extension::base_context::install_descriptor(&mut descriptors, main)?;
+        }
+        for (path, update) in &expected.register_updates {
+            let key = keys.get(path).context("register has no active row")?;
+            ensure!(
+                update.old.attr("uuid") == Some(key),
+                "register identity differs from its active row"
+            );
+            let stored = active
+                .entries()
+                .iter()
+                .find(|e| e.logical_key().as_str() == key)
+                .context("missing active register row")?;
+            // XML omits dormant settings on a nonperiodical register.
+            // Refuse a rebuild that would silently replace their values.
+            let old = encode_register(&base_export.join(path), &update.old, &descriptors)?;
+            verify_register_preimage(stored.packed_payload(), &old)?;
+            let row = encode_register(&input_dir.join(path), &update.new, &descriptors)?;
+            edit.rows
+                .insert(key.clone(), crate::module_blob::deflate_raw(&row)?);
+            edit.prefixes
+                .insert(path.trim_end_matches(".xml").to_owned());
+        }
+    }
     if let Some((key, base)) = root_base {
         let mut packed = edit.rows.get(&key).cloned().unwrap_or(base);
         if let Some((old, new)) = &version_edit {
@@ -748,6 +786,56 @@ struct Expected<'a> {
     active_export: &'a Path,
     prefixes: &'a [String],
     preserved_common_forms: BTreeMap<String, String>,
+    register_updates: BTreeMap<String, RegisterUpdate>,
+}
+
+// Only a proven single addition may use omitted field defaults. Native
+// readback groups resources before dimensions and emits the full properties.
+struct RegisterUpdate {
+    old: Element,
+    new: Element,
+    resource: String,
+}
+
+fn verify_register_preimage(packed: &[u8], expected: &[u8]) -> Result<()> {
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{limits::ResourceLimits, source_policy::SourceOperationPolicy};
+    PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source)
+        .verify_exact_with_check(
+            PayloadEncoding::RawDeflate,
+            packed,
+            expected,
+            &mut || Ok(()),
+        )
+        .context("active register storage differs from its complete XML projection")
+}
+
+impl RegisterUpdate {
+    fn read(base: &Path, edited: &Path, path: &str) -> Result<Option<Self>> {
+        if !path
+            .strip_prefix("InformationRegisters/")
+            .is_some_and(|file| !file.contains('/') && file.ends_with(".xml"))
+        {
+            return Ok(None);
+        }
+        let before = MetadataXml::parse(&std::fs::read(base.join(path))?)?;
+        let after = MetadataXml::parse(&std::fs::read(edited.join(path))?)?;
+        if before.version() != Some("2.20") || after.version() != before.version() {
+            return Ok(None);
+        }
+        let old = before.object()?;
+        let mut new = after.object()?.clone();
+        let Ok(resource) = boolean_register_update(old, &new) else {
+            return Ok(None);
+        };
+        crate::mssql_extension_restructure::verify_register_envelope(&before, &after, path)?;
+        resource_defaults(&mut new, &resource)?;
+        Ok(Some(Self {
+            old: old.clone(),
+            new,
+            resource,
+        }))
+    }
 }
 
 impl Expected<'_> {
@@ -972,7 +1060,16 @@ fn verify_export(
             (true, true) => {
                 let left = std::fs::read(&want).context("expected file")?;
                 let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
-                let accepted = if same_content(path, &left, &right)
+                let accepted = if let Some(update) = expected.register_updates.get(path) {
+                    let exported = MetadataXml::parse(&right)?;
+                    verify_register_export(
+                        &update.old,
+                        &update.new,
+                        &update.resource,
+                        exported.object()?,
+                    )?;
+                    true
+                } else if same_content(path, &left, &right)
                     || crate::extension::adopted_type_witness::matches_sparse_register(
                         path,
                         &left,
@@ -2233,6 +2330,108 @@ mod tests {
         assert!(refused.is_empty(), "{refused:?}");
         assert!(!structural_refusals(&diff(&["Catalogs/Data.xml"], &[], &[]), true).is_empty());
     }
+    #[test]
+    fn register_edit_rejects_unprojected_native_state() -> Result<()> {
+        let packed = crate::module_blob::deflate_raw(b"{1,1,0}")?;
+        super::verify_register_preimage(&packed, b"{1,1,0}")?;
+        assert!(super::verify_register_preimage(&packed, b"{1,0,0}").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_register_resource_round_trips_in_a_sql_tree_edit() -> Result<()> {
+        const CHILD: &str = "IBCMD_RS_SPARSE_RESOURCE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "mssql_extension_tree_load::tests::sparse_register_resource_round_trips_in_a_sql_tree_edit", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            ensure!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        let fixture = std::env::var_os("IBCMD_RS_EXTENSION_TEST_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/1c-fixtures")
+            })
+            .join("coverage/8.3.27.2214/extensions/restructuring");
+        let packed = crate::module_blob::decode_base64_mime(&std::fs::read_to_string(
+            fixture.join("variants/CovRestructureBaseline.cfe.b64"),
+        )?)
+        .context("invalid generated baseline")?;
+        let limits = ResourceLimits::for_input_bytes(packed.len() as u64);
+        let archive = ibcmd_cf::archive::decode_archive_uniform(
+            std::io::Cursor::new(&packed),
+            limits,
+            ibcmd_core::artifact::StorageProfileId::parse("mssql-extension-8.3.27")?,
+            ibcmd_core::storage::StorageProvenance::new("generated native register baseline")?,
+            ibcmd_cf::payload::PayloadEncoding::RawDeflate,
+        )?;
+        let active = StorageImage::with_retained_byte_limit(
+            archive
+                .image()
+                .entries()
+                .iter()
+                .filter(|e| e.logical_key().as_str() != "configinfo")
+                .cloned()
+                .collect(),
+            ResourceLimits::for_input_bytes(packed.len() as u64).max_retained_bytes_usize(),
+        )?;
+        let version = InfobaseConfigSourceVersion::V2_20;
+        let base = Scratch::new("retained-register");
+        let report = crate::mssql_dump::extension::export_extension_image_to_source(
+            &active, &base.0, version, None,
+        )?;
+        let input = Scratch::new("added-resource");
+        let register = "InformationRegisters/Cov_Existing.xml";
+        for path in relative_files(&base.0)? {
+            let dest = input.0.join(&path);
+            std::fs::create_dir_all(dest.parent().unwrap())?;
+            let source = base.0.join(&path);
+            std::fs::copy(source, dest)?;
+        }
+        let root = input.0.join("Configuration.xml");
+        std::fs::write(
+            &root,
+            std::fs::read_to_string(&root)?.replace("1.2.0.0", "1.2.0.1"),
+        )?;
+        let file = input.0.join(register);
+        let requested = std::fs::read_to_string(&file)?.replace("</ChildObjects>", r#"<Resource uuid="aaaaaaaa-0000-4000-8000-000000000004">
+                    <Properties><Name>Bonus</Name><Type><v8:Type>xs:boolean</v8:Type></Type></Properties>
+                </Resource></ChildObjects>"#);
+        for invalid in [
+            requested.replace("xs:boolean", "xs:string"),
+            requested.replace("<Name>Value</Name>", "<Name>Replaced</Name>"),
+        ] {
+            assert_ne!(requested, invalid);
+            std::fs::write(&file, invalid)?;
+            assert!(RegisterUpdate::read(&base.0, &input.0, register)?.is_none());
+        }
+        std::fs::write(&file, requested)?;
+        let main = crate::mssql_dump::extension::ResolvedIndexes::default();
+        let edit = compile_tree_edit_from_export(
+            &input.0,
+            &active,
+            &[],
+            &base.0,
+            keys_by_output(&report),
+            Some((&main, version)),
+            |image, expected| {
+                let update = &expected.register_updates[register];
+                assert_eq!(update.resource, "aaaaaaaa-0000-4000-8000-000000000004");
+                verify_export(image, expected, version, None, Some(&main))
+            },
+        )?
+        .context("missing register edit")?;
+        assert_eq!(edit.changed_files, ["Configuration.xml", register]);
+        assert_eq!(edit.replaced_rows, 2);
+        Ok(())
+    }
+
     #[test]
     fn native_dialog_tree_compiles_and_verifies_in_an_isolated_process() {
         const CHILD: &str = "IBCMD_RS_DIALOG_TEST_PLATFORM";

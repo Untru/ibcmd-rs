@@ -45,6 +45,7 @@ use crate::sql::SqlExec;
 
 mod adopted_fields;
 mod adopted_register;
+pub(crate) mod first;
 mod owned_types;
 
 const DATA: &[&str] = &[
@@ -1021,6 +1022,221 @@ fn validate_new_enumeration(object: &Object) -> Result<()> {
     Ok(())
 }
 
+// Information registers use XML for all their fields, unlike the catalog
+// and document adapters which also read a native descriptor row.
+fn owned_register(element: &Element) -> Result<Object> {
+    anyhow::ensure!(
+        element.name == "InformationRegister",
+        "expected an information register"
+    );
+    let register = Object {
+        family: "InformationRegisters".into(),
+        kind: element.name.clone(),
+        uuid: id(element)?,
+        name: element
+            .path(&["Properties", "Name"])
+            .context("missing register name")?
+            .text
+            .clone(),
+        element: element.clone(),
+        row: Brace::List(Vec::new()),
+    };
+    anyhow::ensure!(
+        !register.adopted()?,
+        "expected an owned information register"
+    );
+    validate_new(&register)?;
+    anyhow::ensure!(
+        indexed_dimension(&register)?.is_none(),
+        "indexed register updates are not measured"
+    );
+    Ok(register)
+}
+
+/// File and SQL use the same typed register model. Without base references,
+/// fail closed on unsupported field types rather than guessing table numbers.
+pub(crate) fn register_schema(
+    element: &Element,
+    names: &DbNames,
+    context: &DescriptorContext,
+) -> Result<Brace> {
+    information_register_entry(
+        &owned_register(element)?,
+        names,
+        &RefTables::default(),
+        context,
+    )
+}
+
+/// The source can supply just Name and Type. The register codec requires
+/// these enums even for a new field. Use XML defaults, not EDT defaults.
+pub(crate) fn resource_defaults(register: &mut Element, resource: &str) -> Result<()> {
+    use ibcmd_format_schema::{
+        basic_db_object::DATA_HISTORY_FIELD,
+        basic_feature::{FULL_TEXT_SEARCH_FIELD, INDEXING_FIELD},
+    };
+    let properties = register
+        .child_mut("ChildObjects")
+        .and_then(|c| {
+            c.children
+                .iter_mut()
+                .find(|r| r.name == "Resource" && r.attr("uuid") == Some(resource))
+        })
+        .filter(|r| r.children.len() == 1 && r.attrs.len() == 1 && r.text.trim().is_empty())
+        .and_then(|r| r.child_mut("Properties"))
+        .filter(|p| p.attrs.is_empty() && p.text.trim().is_empty())
+        .context("new resource missing")?;
+    for field in [INDEXING_FIELD, FULL_TEXT_SEARCH_FIELD, DATA_HISTORY_FIELD] {
+        if properties.child(field.xml.tag).is_none() {
+            properties.children.push(Element {
+                name: field.xml.tag.to_owned(),
+                text: field
+                    .xml
+                    .default_xml
+                    .context("missing register XML default")?
+                    .to_owned(),
+                ..Element::default()
+            });
+        }
+    }
+    // An omitted FillValue would otherwise encode the string sentinel
+    // instead of the undefined value emitted by register XML on replay.
+    if properties.child("FillValue").is_none() {
+        properties.children.push(Element {
+            name: "FillValue".into(),
+            attrs: vec![("nil".into(), "true".into())],
+            ..Element::default()
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_register_envelope(
+    before: &MetadataXml,
+    after: &MetadataXml,
+    path: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        after.root.name == before.root.name
+            && after.root.prefix == before.root.prefix
+            && after.root.attrs == before.root.attrs
+            && after.root.children.len() == 1
+            && after.root.namespaces == before.root.namespaces
+            && after.root.text.trim().is_empty(),
+        "unexpected register XML envelope in {path}"
+    );
+    Ok(())
+}
+
+pub(crate) fn encode_register(
+    path: &Path,
+    element: &Element,
+    context: &DescriptorContext,
+) -> Result<Vec<u8>> {
+    use crate::metadata_model::{
+        ObjectXml, brace::serialize_row, compile_object, descriptor_for_dialect,
+    };
+    let object = ObjectXml {
+        kind: "InformationRegister",
+        path,
+        element,
+        uuid: element
+            .attr("uuid")
+            .context("register identity missing")?
+            .to_owned(),
+        name: element
+            .path(&["Properties", "Name"])
+            .context("register name missing")?
+            .text
+            .clone(),
+    };
+    let row = compile_object(&object, context)?;
+    Ok(serialize_row(&descriptor_for_dialect(row, "2.20")))
+}
+
+pub(crate) fn verify_register_export(
+    old: &Element,
+    new: &Element,
+    resource: &str,
+    exported: &Element,
+) -> Result<()> {
+    anyhow::ensure!(
+        boolean_register_update(old, exported)? == resource,
+        "compiled register changed its new resource identity"
+    );
+    let properties = |register: &Element| -> Result<Element> {
+        Ok(register
+            .child("ChildObjects")
+            .and_then(|c| {
+                c.children_named("Resource")
+                    .find(|r| r.attr("uuid") == Some(resource))
+            })
+            .and_then(|r| r.child("Properties"))
+            .context("missing Boolean resource")?
+            .clone())
+    };
+    let requested = properties(new)?;
+    let observed = properties(exported)?;
+    let mut names = BTreeSet::new();
+    for property in &requested.children {
+        anyhow::ensure!(
+            names.insert(&property.name)
+                && observed
+                    .child(&property.name)
+                    .is_some_and(|other| { equal(property, other) }),
+            "register resource did not retain {}",
+            property.name
+        );
+    }
+    Ok(())
+}
+
+/// Return the sole new storage identity. Native export groups resources
+/// before dimensions even when the input appends a resource at the end.
+pub(crate) fn boolean_register_update(old: &Element, new: &Element) -> Result<String> {
+    let register = owned_register(new)?;
+    let index = register
+        .children()
+        .iter()
+        .rposition(|c| c.name == "Resource")
+        .context("missing register resource")?;
+    let bonus = &register.children()[index];
+    let properties = bonus
+        .child("Properties")
+        .context("missing resource properties")?;
+    let name = properties
+        .explicit_scalar("Name")?
+        .context("missing resource name")?;
+    let uuid = id(bonus)?;
+    let types = properties.child("Type").context("missing resource type")?;
+    anyhow::ensure!(
+        matches!(types.children.as_slice(), [ty] if ty.name == "Type" && ty.text.trim() == "xs:boolean")
+            && properties.child_text("ObjectBelonging") != Some("Adopted")
+            && !Uuid::parse_str(&uuid)?.is_nil()
+            && uuid != register.uuid,
+        "{} requires one new owned Boolean resource",
+        register.label()
+    );
+    let mut retained = new.clone();
+    let children = &mut retained
+        .child_mut("ChildObjects")
+        .context("missing register members")?
+        .children;
+    children.remove(index);
+    let duplicate_name = children.iter().any(|field| {
+        matches!(field.name.as_str(), "Dimension" | "Resource" | "Attribute")
+            && field
+                .path(&["Properties", "Name"])
+                .is_some_and(|old| old.text.to_lowercase() == name.to_lowercase())
+    });
+    anyhow::ensure!(
+        equal(&retained, old) && !duplicate_name,
+        "{} may only append one Boolean resource without changing existing members",
+        register.label()
+    );
+    Ok(uuid)
+}
+
 fn validate_object_update(o: &Object, n: &Object) -> Result<()> {
     if equal(&o.element, &n.element) {
         return Ok(());
@@ -1047,6 +1263,9 @@ fn validate_object_update(o: &Object, n: &Object) -> Result<()> {
             continue;
         }
         match (n.kind.as_str(), c.name.as_str()) {
+            ("InformationRegister", "Resource") => {
+                boolean_register_update(&o.element, &n.element)?;
+            }
             ("Catalog" | "Document", "Attribute")
             | ("Enum", "EnumValue")
             | (_, "Form" | "Template" | "Command") => {}
@@ -1212,10 +1431,7 @@ fn state(
         .client()
         .context("extension restructuring requires the built-in SQL client")?;
     let db = quote_ident(database)?;
-    let mut params = Vec::new();
-    client.read_rows(&format!("USE {db}; SELECT FileName,DataSize,PartNo,BinaryData FROM dbo.Params WHERE FileName LIKE N'DBNames%' OR FileName=N'a07b62f0-1f01-484a-93d9-d42764cedac0.si' ORDER BY FileName,PartNo"),&[],&mut|mut r|{params.push(Param{name:r.take_text(0)?,size:r.i64(1)?,part:r.i64(2)?.try_into()?,data:r.take_binary(3)?});Ok(())})?;
-    let mut schemas = Vec::new();
-    client.read_rows(&format!("USE {db}; SELECT SchemaID,Status,CurrentSchema,NewGenCreated,NewGenDropped FROM dbo.SchemaStorage ORDER BY SchemaID"),&[],&mut|mut r|{schemas.push(Schema{id:r.i64(0)?,status:r.i64(1)?,current:r.take_binary(2)?,created:r.take_binary(3)?,dropped:r.take_binary(4)?});Ok(())})?;
+    let (params, schemas) = names_and_schemas(client, &db)?;
     let scope = ServiceScope::from_schemas(&schemas, extension_id)?;
     let mut registry_count = 0;
     client.read_rows(
@@ -1234,7 +1450,7 @@ fn state(
     }
     let mut services = Vec::new();
     client.read_rows(&format!("USE {db}; SELECT _ExtDataID,_RestructData,_RestructDataInt,_RestructDataType FROM dbo._ExtensionsRestruct r WHERE {} ORDER BY _ExtDataID",scope.predicate("r")),&[],&mut|mut r|{services.push((r.take_binary(0)?,r.take_binary(1)?,r.i64(2)?,r.i64(3)?));Ok(())})?;
-    if params.len() > 4096 || schemas.len() > 16 || services.len() > 4096 {
+    if services.len() > 4096 {
         bail!("extension schema state exceeds bounded row counts");
     }
     Ok(ExtensionRestructureState {
@@ -1242,6 +1458,20 @@ fn state(
         schemas,
         services,
     })
+}
+
+fn names_and_schemas(
+    client: &dyn crate::sql::SqlClient,
+    db: &str,
+) -> Result<(Vec<Param>, Vec<Schema>)> {
+    let mut params = Vec::new();
+    client.read_rows(&format!("USE {db}; SELECT FileName,DataSize,PartNo,BinaryData FROM dbo.Params WHERE FileName LIKE N'DBNames%' OR FileName=N'a07b62f0-1f01-484a-93d9-d42764cedac0.si' ORDER BY FileName,PartNo"),&[],&mut|mut r|{params.push(Param{name:r.take_text(0)?,size:r.i64(1)?,part:r.i64(2)?.try_into()?,data:r.take_binary(3)?});Ok(())})?;
+    let mut schemas = Vec::new();
+    client.read_rows(&format!("USE {db}; SELECT SchemaID,Status,CurrentSchema,NewGenCreated,NewGenDropped FROM dbo.SchemaStorage ORDER BY SchemaID"),&[],&mut|mut r|{schemas.push(Schema{id:r.i64(0)?,status:r.i64(1)?,current:r.take_binary(2)?,created:r.take_binary(3)?,dropped:r.take_binary(4)?});Ok(())})?;
+    if params.len() > 4096 || schemas.len() > 16 {
+        bail!("extension schema state exceeds bounded row counts");
+    }
+    Ok((params, schemas))
 }
 
 struct MainTypeContext {
@@ -2295,7 +2525,7 @@ fn allocation_steps(
     for o in created.iter().filter(|o| o.kind == "Enum") {
         steps.push(alloc(o, "Enum"));
     }
-    for kind in ["Catalog", "ScheduledJob", "Document"] {
+    for kind in ["Catalog", "ScheduledJob", "Document", "InformationRegister"] {
         for o in new
             .iter()
             .filter(|o| o.kind == kind && changed.contains(&o.uuid))
@@ -2304,6 +2534,7 @@ fn allocation_steps(
                 match kind {
                     "Catalog" => steps.push(NameStep::ReserveCatalog),
                     "ScheduledJob" => steps.push(alloc(o, JobsLayout::TABLE_KIND)),
+                    "InformationRegister" => {} // Allocated with its dimensions above.
                     _ => bail!("new documents are not a measured extension transition"),
                 }
                 continue;
@@ -2809,6 +3040,7 @@ fn plan_with_main_context(
     let mut job_changes = Vec::new();
     let mut enums = Vec::new();
     let mut new_constants = BTreeSet::new();
+    let mut updates_register = false;
     let mut labels = Vec::new();
     for n in new.iter().filter(|n| changed.contains(&n.uuid)) {
         labels.push(n.label());
@@ -2852,6 +3084,13 @@ fn plan_with_main_context(
         if let Some(o) = o {
             if o.field_ids()? == n.field_ids()? {
                 continue;
+            }
+            if n.kind == "InformationRegister" {
+                anyhow::ensure!(
+                    context.measured_8_3_27_storage,
+                    "register resource updates are measured only on platform 8.3.27.2214"
+                );
+                updates_register = true;
             }
             let before = table_entry(o, &names, &refs, &old_context, &common)?;
             let name = TableView::new(&before)?.name().to_owned();
@@ -2918,6 +3157,10 @@ fn plan_with_main_context(
     anyhow::ensure!(
         new_constants.is_empty() || scope.use_columns.is_empty(),
         "new constant storage with data separation is not measured"
+    );
+    anyhow::ensure!(
+        !updates_register || scope.use_columns.is_empty(),
+        "register resource updates with data separation are not measured"
     );
     let mut phase = guard_state(&s, &scope);
     if let Some(publication) = &adoptions {
@@ -3272,6 +3515,7 @@ fn plan_with_main_context(
     Ok(Some(ExtensionRestructurePlan {
         sql: phase,
         admission_sql: (target.is_none()
+            || updates_register
             || adoptions.is_some()
             || owned_preflight.is_some()
             || !tables_to_relocate.is_empty()
@@ -4633,6 +4877,148 @@ for path, content in trials.register_base().items():
 
         let duplicate = [enumeration(&["A", "A"])];
         assert!(classify(&active.0, &proposed.0, &[], &duplicate).is_err());
+    }
+
+    fn scores_register(bonus: &str) -> Result<Object> {
+        let xml = format!(
+            r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core">
+          <InformationRegister uuid="aaaaaaaa-0000-4000-8000-000000000001">
+            <Properties>
+              <Name>Scores</Name>
+              <InformationRegisterPeriodicity>Nonperiodical</InformationRegisterPeriodicity>
+              <WriteMode>Independent</WriteMode>
+              <EnableTotalsSliceFirst>false</EnableTotalsSliceFirst>
+              <EnableTotalsSliceLast>false</EnableTotalsSliceLast>
+            </Properties>
+            <ChildObjects>
+              <Dimension uuid="aaaaaaaa-0000-4000-8000-000000000002">
+                <Properties><Name>Code</Name><Type><v8:Type>xs:string</v8:Type>
+                <v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Properties>
+              </Dimension>
+              <Resource uuid="aaaaaaaa-0000-4000-8000-000000000003">
+                <Properties><Name>Score</Name><Type><v8:Type>xs:decimal</v8:Type>
+                <v8:NumberQualifiers><v8:Digits>5</v8:Digits><v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Any</v8:AllowedSign></v8:NumberQualifiers></Type></Properties>
+              </Resource>
+              {bonus}
+            </ChildObjects>
+          </InformationRegister>
+        </MetaDataObject>"#
+        );
+        let element = MetadataXml::parse(xml.as_bytes())?.object()?.clone();
+        Ok(Object {
+            family: "InformationRegisters".into(),
+            kind: element.name.clone(),
+            uuid: id(&element)?,
+            name: "Scores".into(),
+            element,
+            row: Brace::num(0),
+        })
+    }
+
+    const BONUS: &str = r#"<Resource uuid="aaaaaaaa-0000-4000-8000-000000000004"><Properties>
+        <Name>Bonus</Name><Type><v8:Type>xs:boolean</v8:Type></Type>
+    </Properties></Resource>"#;
+
+    #[test]
+    fn retained_register_accepts_one_boolean_resource() -> Result<()> {
+        let old = scores_register("")?;
+        let new = scores_register(BONUS)?;
+        validate_object_update(&old, &old)?;
+        validate_object_update(&old, &new)?;
+        assert!(validate_object_update(&new, &old).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn retained_register_refuses_unmeasured_field_changes() -> Result<()> {
+        let old = scores_register("")?;
+        for bonus in [
+            BONUS.replace("xs:boolean", "xs:string"),
+            BONUS.replace("xs:boolean", "xs:boolean</v8:Type><v8:Type>xs:string"),
+            BONUS.replace("Bonus", "sCoRe"),
+            BONUS.replace("000000000004", "000000000003"),
+            BONUS.replace("Resource", "Dimension"),
+            BONUS.replace("Resource", "Attribute"),
+            format!(
+                "{BONUS}{}",
+                BONUS
+                    .replace("Bonus", "Extra")
+                    .replace("000000000004", "000000000005")
+            ),
+        ] {
+            assert!(
+                validate_object_update(&old, &scores_register(&bonus)?).is_err(),
+                "{bonus}"
+            );
+        }
+        let mut new = scores_register(BONUS)?;
+        new.element
+            .child_mut("ChildObjects")
+            .unwrap()
+            .children
+            .swap(1, 2);
+        assert!(validate_object_update(&old, &new).is_err());
+        let mut retyped = scores_register(BONUS)?;
+        let score = &mut retyped.element.child_mut("ChildObjects").unwrap().children[1];
+        score
+            .child_mut("Properties")
+            .unwrap()
+            .child_mut("Type")
+            .unwrap()
+            .children[0]
+            .text = "xs:string".into();
+        let refusal = validate_object_update(&old, &retyped).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("changes or removes an existing Resource")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retained_register_reserves_one_field_and_copies_existing_values() -> Result<()> {
+        let old = scores_register("")?;
+        let new = scores_register(BONUS)?;
+        let changed = BTreeSet::from([old.uuid.clone()]);
+        let steps = allocation_steps(
+            std::slice::from_ref(&old),
+            std::slice::from_ref(&new),
+            &changed,
+        )?;
+        let fields = old.field_ids()?;
+        let mut names = DbNames {
+            max: 0,
+            entries: vec![],
+        };
+        names.append(&old.uuid, "InfoRg", 10)?;
+        names.append(&fields[0], "Fld", 11)?;
+        names.append(&fields[1], "Fld", 12)?;
+        let (after, _) = allocate_extension_names(&names, &names, &[30], &steps)?;
+        assert_eq!(after.entries.len(), names.entries.len() + 1);
+        let bonus = boolean_register_update(&old.element, &new.element)?;
+        assert_eq!(after.number_of(&bonus, "Fld"), Some(31));
+        let context = DescriptorContext::standalone("2.20");
+        let before = register_schema(&old.element, &names, &context)?;
+        let next = register_schema(&new.element, &after, &context)?;
+        let schema = DbSchema::from_tables(vec![before.clone()]).to_text();
+        let plan = SchemaPlan::build(
+            &schema,
+            &[TableChange {
+                before: Some(before),
+                after: next,
+            }],
+        )?;
+        let sql = plan.ddl()?;
+        assert!(sql.contains("INSERT dbo._InfoRg10X1NG ([_Fld11],[_Fld12],[_Fld31]) SELECT [_Fld11],[_Fld12],CONVERT(binary(1),0x) FROM dbo._InfoRg10X1 WITH(TABLOCKX,HOLDLOCK)"));
+        assert!(sql.contains(
+            "FROM dbo._InfoRg10X1NG EXCEPT SELECT [_Fld11],[_Fld12] FROM dbo._InfoRg10X1"
+        ));
+        let after = DbSchema::parse(&plan.after)?;
+        let table = after.named("InfoRg10")?;
+        assert_eq!(table.indexes()?[0].fields, ["Fld11"]);
+        assert_eq!(table.fields()?[2].types[0].tag, "L");
+        Ok(())
     }
 
     fn enumeration_source(values: &[&str]) -> String {

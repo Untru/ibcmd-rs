@@ -2,8 +2,8 @@
 use crate::{
     EdtError,
     borrowed_children::{
-        Children, adopted_properties, collection_kind, ensure_declared_child_objects, field,
-        parse_owner_binding,
+        Children, adopted_properties, binding_uuids, collection_kind,
+        ensure_declared_child_objects, field, parse_owner_binding,
     },
     borrowed_descriptors::{append_staged_properties, attach_states},
     borrowed_languages::{
@@ -226,7 +226,27 @@ impl Compound {
                 "adopted owner name differs from its source path",
             ));
         }
-        let (own, base, controls) = parse_owner_binding(&[], root, &format!("{kind}Extension"))?;
+        let (own, base, controls) = if kind == "Catalog" && child(root, "extension")?.is_none() {
+            // The compact representation carries the base UUID directly
+            // and has no controls for local changes.
+            let prefix = format!("{owner}/");
+            let descriptor = format!("{prefix}{name}.mdo");
+            if required_text(root, "objectBelonging")? != "Adopted"
+                || child(root, "producedTypes")?.is_none()
+                || paths
+                    .range(prefix.as_str()..)
+                    .take_while(|path| path.starts_with(&prefix))
+                    .any(|path| *path != descriptor)
+            {
+                return Err(EdtError::new("invalid binding-only adopted catalog"));
+            }
+            let (own, base) = binding_uuids(root, true)?;
+            (own, base, None)
+        } else {
+            let (own, base, controls) =
+                parse_owner_binding(&[], root, &format!("{kind}Extension"))?;
+            (own, base, Some(controls))
+        };
         let this_node = match (kind, attribute(root, "thisNode")) {
             ("ExchangePlan", Some(id)) => Some(ObjectUuid::parse(id).map_err(EdtError::source)?),
             ("ExchangePlan", None) => {
@@ -237,34 +257,36 @@ impl Compound {
         };
         let mut flags = BTreeSet::new();
         let mut checked_predefined = false;
-        for node in controls.children() {
-            let Some(control) = field(node)? else {
-                continue;
-            };
-            require_unqualified_element(&[root, controls], control)?;
-            let field_name = control.name().raw();
-            if field_name == "extendedConfigurationObject" {
-                continue;
-            }
-            let rule = rules(kind)
-                .iter()
-                .find(|rule| rule.edt == field_name)
-                .ok_or_else(|| {
-                    EdtError::new(format!("unsupported adopted {kind} control {field_name}"))
-                })?;
-            let expected = if rule.extended { "Extended" } else { "Checked" };
-            let state = leaf_text(control)?;
-            if kind == "Catalog" && field_name == "predefined" && state == "Checked" {
-                checked_predefined = true;
-            } else if state != expected {
-                return Err(EdtError::new(format!(
-                    "invalid adopted {kind} control {field_name}"
-                )));
-            }
-            if !flags.insert(rule.designer) {
-                return Err(EdtError::new(format!(
-                    "invalid adopted {kind} control {field_name}"
-                )));
+        if let Some(controls) = controls {
+            for node in controls.children() {
+                let Some(control) = field(node)? else {
+                    continue;
+                };
+                require_unqualified_element(&[root, controls], control)?;
+                let field_name = control.name().raw();
+                if field_name == "extendedConfigurationObject" {
+                    continue;
+                }
+                let rule = rules(kind)
+                    .iter()
+                    .find(|rule| rule.edt == field_name)
+                    .ok_or_else(|| {
+                        EdtError::new(format!("unsupported adopted {kind} control {field_name}"))
+                    })?;
+                let expected = if rule.extended { "Extended" } else { "Checked" };
+                let state = leaf_text(control)?;
+                if kind == "Catalog" && field_name == "predefined" && state == "Checked" {
+                    checked_predefined = true;
+                } else if state != expected {
+                    return Err(EdtError::new(format!(
+                        "invalid adopted {kind} control {field_name}"
+                    )));
+                }
+                if !flags.insert(rule.designer) {
+                    return Err(EdtError::new(format!(
+                        "invalid adopted {kind} control {field_name}"
+                    )));
+                }
             }
         }
         if kind == "AccumulationRegister" && !flags.contains("RegisterType")
@@ -299,6 +321,16 @@ impl Compound {
             };
             require_unqualified_element(&[root], property)?;
             let prop = property.name().raw();
+            if controls.is_none()
+                && !matches!(
+                    prop,
+                    "name" | "objectBelonging" | "producedTypes" | "useStandardCommands"
+                )
+            {
+                return Err(EdtError::new(format!(
+                    "unexpected {prop} on binding-only catalog"
+                )));
+            }
             validate_checked_enum(prop, property)?;
             if matches!(
                 prop,

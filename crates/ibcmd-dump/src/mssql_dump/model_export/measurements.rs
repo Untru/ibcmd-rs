@@ -343,7 +343,7 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, mode
                     matches!(prepared.descriptor, PreparedDescriptor::Xml(_)),
                     "{platform}/{kind}/{id}"
                 );
-            } else if matches!(kind, "DefinedType" | "SessionParameter" | "Constant") {
+            } else if matches!(kind, "DefinedType" | "SessionParameter") {
                 assert!(
                     matches!(prepared.descriptor, PreparedDescriptor::Deferred(_)),
                     "{platform}/{kind}/{id}"
