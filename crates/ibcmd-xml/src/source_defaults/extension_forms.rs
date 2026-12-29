@@ -309,12 +309,12 @@ fn compare_form(a: &[u8], b: &[u8], doc: bool, active: Option<&[u8]>) -> Option<
     if x.name().raw() != "Form"
         || namespace(x) != Some(FORM)
         || namespace(y) != Some(FORM)
-        || !matches!(edition, "2.20" | "2.21")
+        || !matches!(edition, "2.20" | "2.21" | "2.22")
     {
         return None;
     }
     let adopted = elements(x).any(|c| c.name().raw() == "BaseForm");
-    let document = doc && adopted && edition == "2.21";
+    let document = doc && adopted && matches!(edition, "2.21" | "2.22");
     let mut max_id = 0;
     let mut names = BTreeSet::new();
     let mut pending = vec![(x, 0, true, false)];
@@ -358,7 +358,7 @@ fn compare_form(a: &[u8], b: &[u8], doc: bool, active: Option<&[u8]>) -> Option<
     }
     let mut rule = FormReadback {
         prior_tables: active
-            .filter(|_| edition == "2.21")
+            .filter(|_| matches!(edition, "2.21" | "2.22"))
             .and_then(|bytes| prior_table_ids(bytes, max_id))
             .unwrap_or_default(),
         anchors: Default::default(),
@@ -374,7 +374,7 @@ fn compare_form(a: &[u8], b: &[u8], doc: bool, active: Option<&[u8]>) -> Option<
             && local_core
             && bound_uses,
     };
-    let completed = normalized(x, Some(y), edition, true, false, ("", 0, adopted));
+    let completed = normalized(x, x, Some(y), edition, true, false, ("", 0, adopted));
     let projected = rule.project(&completed, Some(y), None, true, 0)?;
     let actual = rule.project(y, Some(&completed), None, false, 0)?;
     // The form writer fills the table services first. Extension export

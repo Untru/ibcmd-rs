@@ -278,7 +278,7 @@ fn decode_external_data_source(
         AttributeKind::Ordinary(name) if name.raw() == "version" => Some(attr.value()),
         _ => None,
     });
-    if !matches!(version, Some("2.20" | "2.21")) {
+    if !matches!(version, Some("2.20" | "2.21" | "2.22")) {
         return Err(invalid("unsupported ExternalDataSource XML dialect"));
     }
     if profile.as_str() != format!("xml-{}", version.expect("checked dialect")) {
@@ -327,7 +327,27 @@ fn decode_external_data_source(
     }
     functions(&inline, &uris)?;
     let values = elements(props)?;
-    if values.len() != 4 {
+    let is_adopted = values.iter().any(|child| {
+        typed(child, "ObjectBelonging", Some(MD_NAMESPACE), &uris)
+            && scalar(child).is_ok_and(|value| value == "Adopted")
+    });
+    if is_adopted {
+        let allowed_adopted = [
+            "ObjectBelonging",
+            "Name",
+            "Synonym",
+            "Comment",
+            "ExtendedConfigurationObject",
+            "ActionOnConfigurationObjectMissing",
+            "DataLockControlMode",
+        ];
+        if !values.iter().all(|child| {
+            allowed_adopted.contains(&child.name().local())
+                && typed(child, child.name().local(), Some(MD_NAMESPACE), &uris)
+        }) {
+            return Err(invalid("unsupported ExternalDataSource properties"));
+        }
+    } else if values.len() != 4 {
         return Err(invalid("unsupported ExternalDataSource properties"));
     }
     let name = scalar(one(&values, "Name", MD_NAMESPACE, &uris)?)?;
@@ -340,7 +360,11 @@ fn decode_external_data_source(
         return Err(invalid("unknown ExternalDataSource DataLockControlMode"));
     }
     synonym(one(&values, "Synonym", MD_NAMESPACE, &uris)?, &uris)?;
-    let generated = elements(info)?;
+    let info_children = elements(info)?;
+    let generated: Vec<_> = info_children
+        .into_iter()
+        .filter(|child| !(is_adopted && typed(child, "PropertyState", Some(XR_NAMESPACE), &uris)))
+        .collect();
     if generated.len() != schema::GENERATED_CATEGORIES.len() {
         return Err(invalid("ExternalDataSource needs three generated types"));
     }

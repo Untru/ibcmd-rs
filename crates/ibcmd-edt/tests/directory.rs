@@ -881,6 +881,115 @@ fn chart_options() -> ConversionOptions {
 }
 
 #[test]
+fn owned_subsystem_command_interface_preserves_native_identity() {
+    let project = extension_adoption_fixture().join("edt");
+    let source = read_xml_source(&project, ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(project.join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            "<subsystems>Subsystem.Tools</subsystems></mdclass:Configuration>",
+        );
+    let config = replace_fixture_source(&source, config_path, config.as_bytes());
+    let ns = r#" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension""#;
+    let control = r#"<extension xsi:type="mdclassExtension:SubsystemExtension"><commandInterface>Extended</commandInterface></extension>"#;
+    let parent = "src/Subsystems/Tools/Tools.mdo";
+    let nested = "src/Subsystems/Tools/Subsystems/Items/Items.mdo";
+    let body = r#"<cmi:CommandInterface xmlns:cmi="http://g5.1c.ru/v8/dt/cmi">
+    <commandsVisibility><visibilityFragments>
+      <command>Catalog.Goods.StandardCommand.OpenList</command><visible><common>true</common></visible>
+    </visibilityFragments></commandsVisibility></cmi:CommandInterface>"#;
+    let build = |namespace: &str, state: &str| {
+        let mut entries = config.tree().entries().to_vec();
+        for (path, name, uuid, relation) in [
+            (
+                parent,
+                "Tools",
+                "24010000-0000-4000-8000-000000000001",
+                "<subsystems>Items</subsystems>",
+            ),
+            (
+                nested,
+                "Items",
+                "24010000-0000-4000-8000-000000000002",
+                "<parentSubsystem>Subsystem.Tools</parentSubsystem>",
+            ),
+        ] {
+            let text = format!(
+                r#"<mdclass:Subsystem xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"{namespace} uuid="{uuid}">
+                <name>{name}</name>{state}<includeInCommandInterface>true</includeInCommandInterface>{relation}
+            </mdclass:Subsystem>"#
+            );
+            entries.push(
+                SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.into_bytes()).unwrap(),
+            );
+        }
+        entries.push(
+            SourceEntry::from_bytes(
+                SourcePath::new("src/Subsystems/Tools/Subsystems/Items/CommandInterface.cmi")
+                    .unwrap(),
+                body.as_bytes().to_vec(),
+            )
+            .unwrap(),
+        );
+        let p = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+        let manifest = "DT-INF/PROJECT.PMF";
+        let pmf = std::fs::read_to_string(project.join(manifest))
+            .unwrap()
+            .replace("8.5.1", "8.3.27");
+        replace_fixture_source(p.tree(), manifest, pmf.as_bytes())
+    };
+    let opts = ConversionOptions {
+        edt_version: "2026.1".into(),
+        ..chart_options()
+    };
+    let input = build(ns, control);
+    let memory = edt_to_xml(&input, &opts).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let installed = temp.path().join("edt");
+    publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+    let disk = read_directory_source(&installed)
+        .unwrap()
+        .edt_to_xml(&opts)
+        .unwrap();
+    let tree = read_xml_source(disk.stage_root(), ReaderLimits::default()).unwrap();
+    assert_adoption_fixture(&tree, &memory.tree);
+    for path in [
+        "Subsystems/Tools.xml",
+        "Subsystems/Tools/Subsystems/Items.xml",
+        "Subsystems/Tools/Subsystems/Items/Ext/CommandInterface.xml",
+    ] {
+        let entry = tree
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str() == path)
+            .unwrap_or_else(|| panic!("{path}"));
+        let xml = std::str::from_utf8(entry.bytes()).unwrap();
+        assert!(!xml.contains("Adopted"));
+        if path.ends_with("CommandInterface.xml") {
+            assert!(xml.contains("Catalog.Goods.StandardCommand.OpenList"));
+        }
+    }
+    for decl in [ns, ""] {
+        let plain = edt_to_xml(&build(decl, ""), &opts).unwrap();
+        assert_adoption_fixture(&plain.tree, &tree);
+    }
+    let unknown = format!(r#"{ns} unsupportedProbe="true""#);
+    let error = edt_to_xml(&build(&unknown, ""), &opts)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unsupportedProbe"), "{error}");
+    for bad in [
+        control.replace("Extended", "Checked"),
+        control.replace("SubsystemExtension", "CatalogExtension"),
+        control.replace("</extension>", "<content>Extended</content></extension>"),
+    ] {
+        assert!(edt_to_xml(&build(ns, &bad), &opts).is_err());
+    }
+}
+
+#[test]
 fn edt_extension_adoption_retains_chart_manager_module() {
     use ibcmd_core::{artifact::ProfileId, diagnostic::ObjectPath};
     use ibcmd_xml::{MetadataRegistry, XmlReader, decode_source_metadata_envelope};
@@ -1001,6 +1110,151 @@ fn edt_extension_adoption_rejects_invalid_chart_manager_module() {
             );
         }
         assert!(!output.exists());
+    }
+}
+
+#[test]
+fn edt_extension_adoption_accepts_binding_only_picture_and_catalog() {
+    let fixture = extension_adoption_fixture();
+    let project = fixture.join("edt");
+    let source = read_xml_source(&project, ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(project.join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            concat!(
+                "<commonPictures>CommonPicture.ProbeIcon</commonPictures>",
+                "<catalogs>Catalog.ProbeCatalog</catalogs></mdclass:Configuration>"
+            ),
+        );
+    let updated = replace_fixture_source(&source, config_path, config.as_bytes());
+    let picture = r#"<mdclass:CommonPicture xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+        uuid="e2000000-0000-4000-8000-000000000019" extendedConfigurationObject="b2000000-0000-4000-8000-000000000019">
+        <name>ProbeIcon</name><objectBelonging>Adopted</objectBelonging>
+    </mdclass:CommonPicture>"#;
+    let catalog = include_str!(
+        "fixtures/extension-adoption/adopted-compound/Catalogs/ProbeCatalog/ProbeCatalog.mdo"
+    )
+    .split_once("<extension ")
+    .unwrap()
+    .0
+    .to_owned()
+        + "<useStandardCommands>true</useStandardCommands></mdclass:Catalog>";
+    let icon_path = "src/CommonPictures/ProbeIcon/ProbeIcon.mdo";
+    let catalog_path = "src/Catalogs/ProbeCatalog/ProbeCatalog.mdo";
+    let mut entries = updated.tree().entries().to_vec();
+    for (path, text) in [(icon_path, picture), (catalog_path, catalog.as_str())] {
+        entries.push(
+            SourceEntry::from_bytes(SourcePath::new(path).unwrap(), text.as_bytes().to_vec())
+                .unwrap(),
+        );
+    }
+    let input = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+    let edt_2026 = ConversionOptions {
+        edt_version: "2026.1".into(),
+        xml_dialect: "2.20".into(),
+        runtime_version: Some("8.3.27".into()),
+    };
+    let manifest = "DT-INF/PROJECT.PMF";
+    let pmf = std::fs::read_to_string(project.join(manifest)).unwrap();
+    for profile in [edt_2026, options()] {
+        let pmf = pmf.replace("8.5.1", profile.runtime_version.as_deref().unwrap());
+        let input = replace_fixture_source(input.tree(), manifest, pmf.as_bytes());
+        let memory = edt_to_xml(&input, &profile).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("edt");
+        publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+        let disk = read_directory_source(&installed)
+            .unwrap()
+            .edt_to_xml(&profile)
+            .unwrap();
+        let tree = read_xml_source(disk.stage_root(), ReaderLimits::default()).unwrap();
+        assert_adoption_fixture(&tree, &memory.tree);
+        for (path, own, base) in [
+            (
+                "CommonPictures/ProbeIcon.xml",
+                "e2000000-0000-4000-8000-000000000019",
+                "b2000000-0000-4000-8000-000000000019",
+            ),
+            (
+                "Catalogs/ProbeCatalog.xml",
+                "d1000000-0000-4000-8000-0000000000dc",
+                "b1000000-0000-4000-8000-0000000000dc",
+            ),
+        ] {
+            let entry = tree
+                .entries()
+                .iter()
+                .find(|entry| entry.path().as_str() == path)
+                .unwrap();
+            let xml = std::str::from_utf8(entry.bytes()).unwrap();
+            assert!(xml.contains(&format!(r#"uuid="{own}""#)));
+            assert!(xml.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+            assert!(xml.contains(&format!(
+                "<ExtendedConfigurationObject>{base}</ExtendedConfigurationObject>"
+            )));
+            assert!(!xml.contains("<xr:PropertyState>"));
+            if path.starts_with("Catalogs/") {
+                for suffix in 0..10 {
+                    let id = format!("a1000000-0000-4000-8000-000000001b8{suffix}");
+                    assert_eq!(xml.matches(&id).count(), 1, "{id}");
+                }
+            }
+        }
+        assert!(
+            !tree
+                .entries()
+                .iter()
+                .any(|e| e.path().as_str().starts_with("CommonPictures/ProbeIcon/"))
+        );
+    }
+    for path in [
+        "src/CommonPictures/ProbeIcon/Picture.png",
+        "src/Catalogs/ProbeCatalog/ManagerModule.bsl",
+    ] {
+        let mut entries = input.tree().entries().to_vec();
+        entries.push(SourceEntry::from_bytes(SourcePath::new(path).unwrap(), vec![]).unwrap());
+        let invalid = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+        assert!(edt_to_xml(&invalid, &options()).is_err(), "{path}");
+    }
+    for (path, bad) in [
+        (
+            icon_path,
+            picture.replace(
+                "</mdclass:CommonPicture>",
+                "<comment>Local label</comment></mdclass:CommonPicture>",
+            ),
+        ),
+        (
+            icon_path,
+            picture.replace("extendedConfigurationObject=", "ignored="),
+        ),
+        (
+            icon_path,
+            picture.replace(
+                "</mdclass:CommonPicture>",
+                "<synonym/></mdclass:CommonPicture>",
+            ),
+        ),
+        (
+            catalog_path,
+            catalog.replace("extendedConfigurationObject=", "ignored="),
+        ),
+        (
+            catalog_path,
+            catalog.replace("true</useStandardCommands>", "false</useStandardCommands>"),
+        ),
+        (
+            catalog_path,
+            catalog.replace(
+                "</mdclass:Catalog>",
+                "<codeLength>4</codeLength></mdclass:Catalog>",
+            ),
+        ),
+    ] {
+        let invalid = replace_fixture_source(input.tree(), path, bad.as_bytes());
+        assert!(edt_to_xml(&invalid, &options()).is_err(), "{path}");
     }
 }
 
@@ -1308,6 +1562,126 @@ fn edt_extension_adoption_retains_descriptor_assets() {
 }
 
 #[test]
+fn edt_extension_adoption_retains_common_attribute_content() {
+    let project = extension_adoption_fixture().join("edt");
+    let source = read_xml_source(&project, ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(project.join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            "<commonAttributes>CommonAttribute.Region</commonAttributes></mdclass:Configuration>",
+        );
+    let updated = replace_fixture_source(&source, config_path, config.as_bytes());
+    let path = "src/CommonAttributes/Region/Region.mdo";
+    let descriptor = r#"<mdclass:CommonAttribute xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-000000000011"
+  extendedConfigurationObject="bb000000-0000-4000-8000-000000000011">
+  <name>Region</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:CommonAttributeExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension>
+      <types><state>Checked</state><type>Number</type></types>
+      <numberQualifiers><precision>7</precision><nonNegative>true</nonNegative></numberQualifiers>
+    </typeExtension>
+    <content>Extended</content>
+  </extension>
+  <content><metadata>InformationRegister.Prices</metadata><use>Use</use></content>
+  <content><metadata>Catalog.Goods</metadata><use>DontUse</use></content>
+</mdclass:CommonAttribute>"#;
+    let mut entries = updated.tree().entries().to_vec();
+    entries.push(
+        SourceEntry::from_bytes(
+            SourcePath::new(path).unwrap(),
+            descriptor.as_bytes().to_vec(),
+        )
+        .unwrap(),
+    );
+    let input = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+    let edt_2026 = ConversionOptions {
+        edt_version: "2026.1".into(),
+        xml_dialect: "2.20".into(),
+        runtime_version: Some("8.3.27".into()),
+    };
+    for profile in [edt_2026, options()] {
+        let manifest = "DT-INF/PROJECT.PMF";
+        let pmf = std::fs::read_to_string(project.join(manifest))
+            .unwrap()
+            .replace("8.5.1", profile.runtime_version.as_deref().unwrap());
+        let input = replace_fixture_source(input.tree(), manifest, pmf.as_bytes());
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("edt");
+        publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+
+        let memory = edt_to_xml(&input, &profile).unwrap();
+        let directory = read_directory_source(&installed)
+            .unwrap()
+            .edt_to_xml(&profile)
+            .unwrap();
+        let disk = read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap();
+        assert_adoption_fixture(&disk, &memory.tree);
+        let entry = memory
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == "CommonAttributes/Region.xml")
+            .unwrap();
+        let xml = std::str::from_utf8(entry.bytes()).unwrap();
+        assert!(
+            xml.contains(r#"<CommonAttribute uuid="ee000000-0000-4000-8000-000000000011">"#),
+            "{xml}"
+        );
+        assert!(xml.contains("<xr:Property>Content</xr:Property>"), "{xml}");
+        assert!(xml.contains("<xr:State>Extended</xr:State>"));
+        assert!(xml.contains("<ExtendedConfigurationObject>bb000000-0000-4000-8000-000000000011</ExtendedConfigurationObject>"));
+        assert!(xml.contains("<v8:Type>xs:decimal</v8:Type>"));
+        assert!(xml.contains("<v8:Digits>7</v8:Digits>"), "{xml}");
+        assert!(
+            xml.contains("<v8:AllowedSign>Nonnegative</v8:AllowedSign>"),
+            "{xml}"
+        );
+        let content = xml
+            .split_once("<Content>")
+            .unwrap()
+            .1
+            .split_once("</Content>")
+            .unwrap()
+            .0;
+        assert_eq!(
+            content.split_whitespace().collect::<String>(),
+            concat!(
+                "<xr:Item><xr:Metadata>InformationRegister.Prices</xr:Metadata><xr:Use>Use</xr:Use><xr:ConditionalSeparation/></xr:Item>",
+                "<xr:Item><xr:Metadata>Catalog.Goods</xr:Metadata><xr:Use>DontUse</xr:Use><xr:ConditionalSeparation/></xr:Item>"
+            )
+        );
+    }
+    for invalid in [
+        descriptor.replace("InformationRegister.Prices", "Catalog.Goods"),
+        descriptor.replace("InformationRegister.Prices", ""),
+        descriptor.replace("<metadata>", r#"<metadata xmlns="urn:other">"#),
+        descriptor.replace("<use>Use</use>", "<use>Use</use><extra/>"),
+        descriptor.replace(
+            "<content>Extended</content>",
+            "<content>Extended</content><content>Extended</content>",
+        ),
+        format!(
+            "{}</mdclass:CommonAttribute>",
+            descriptor.split_once("<content><metadata>").unwrap().0
+        ),
+        descriptor.replace("<use>Use</use>", ""),
+        descriptor.replace("<use>Use</use>", "<use>Unknown</use>"),
+        descriptor.replace("<content>Extended</content>", ""),
+        descriptor.replace("<content>Extended</content>", "<content>Checked</content>"),
+    ] {
+        let invalid = replace_fixture_source(input.tree(), path, invalid.as_bytes());
+        assert!(edt_to_xml(&invalid, &options()).is_err());
+    }
+}
+
+#[test]
 fn edt_extension_adoption_retains_functional_option_controls() {
     let fixture = extension_adoption_fixture();
     let project = fixture.join("edt");
@@ -1575,6 +1949,66 @@ fn convert_adoption_both_routes(project: &Project, opts: &ConversionOptions) -> 
         &actual,
     );
     actual
+}
+
+#[test]
+fn adopted_module_distinguishes_missing_and_explicit_client_flags() {
+    const PATH: &str = "src/CommonModules/ImplicitModule/ImplicitModule.mdo";
+    for opts in [
+        ConversionOptions {
+            edt_version: "2025.2".into(),
+            ..chart_options()
+        },
+        options(),
+    ] {
+        let input = adoption_project_for(&opts);
+        let descriptor =
+            std::fs::read_to_string(extension_adoption_fixture().join("edt").join(PATH)).unwrap();
+        let checked = descriptor.replace(
+            "</extension>",
+            "<clientOrdinaryApplication>Checked</clientOrdinaryApplication></extension>",
+        );
+        for (explicit, expected) in [
+            (None, None),
+            (None, Some("false")),
+            (Some("false"), Some("false")),
+            (Some("true"), Some("true")),
+        ] {
+            let text = match explicit {
+                None if expected.is_none() => descriptor.clone(),
+                None => checked.clone(),
+                Some(flag) => checked.replace(
+                    "</mdclass:CommonModule>",
+                    &format!("<clientOrdinaryApplication>{flag}</clientOrdinaryApplication></mdclass:CommonModule>"),
+                ),
+            };
+            let project = replace_fixture_source(input.tree(), PATH, text.as_bytes());
+            let xml = convert_adoption_both_routes(&project, &opts);
+            let module = |path: &str| {
+                let entry = xml
+                    .entries()
+                    .iter()
+                    .find(|e| e.path().as_str() == path)
+                    .unwrap();
+                std::str::from_utf8(entry.bytes()).unwrap()
+            };
+            let adopted = module("CommonModules/ImplicitModule.xml");
+            assert!(adopted.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+            assert!(adopted.contains("<ExtendedConfigurationObject>66666666-6666-4666-8666-666666666666</ExtendedConfigurationObject>"));
+            assert_eq!(
+                adopted.matches("<ClientOrdinaryApplication").count(),
+                usize::from(expected.is_some())
+            );
+            if let Some(flag) = expected {
+                assert!(adopted.contains(&format!(
+                    "<ClientOrdinaryApplication>{flag}</ClientOrdinaryApplication>"
+                )));
+            }
+            let own = module("CommonModules/SparseModule.xml");
+            assert!(own.contains("<ClientOrdinaryApplication>false</ClientOrdinaryApplication>"));
+            assert!(!own.contains("<ExtendedConfigurationObject"));
+        }
+    }
 }
 
 #[test]

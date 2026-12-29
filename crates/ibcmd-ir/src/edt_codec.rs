@@ -244,6 +244,13 @@ fn write_edt_object_body(
         let Some(value) = object.get(spec.id) else {
             continue;
         };
+        let projected;
+        let value = if let IrValue::StoredList(list) = value {
+            projected = list.project(spec.id, resolver)?;
+            &projected
+        } else {
+            value
+        };
         if edt.implicit_default.is_some()
             && value.matches_default(edt.implicit_default)
             && !(extension.is_some() && spec.id == F_LINE_NUMBER_LENGTH)
@@ -251,7 +258,9 @@ fn write_edt_object_body(
             continue;
         }
         match (value, edt.list_mode) {
-            (IrValue::Pending(_), _) => anyhow::bail!("cannot encode unresolved metadata field"),
+            (IrValue::Pending(_) | IrValue::StoredList(_), _) => {
+                anyhow::bail!("cannot encode unresolved metadata field")
+            }
             (IrValue::Bool(b), _) => {
                 out.push_str(&format!(
                     "{field_indent}<{}>{}</{}>{eol}",
@@ -567,7 +576,7 @@ fn write_edt_object_body(
     }
 
     if let Some(child_tag) = schema.child_edt_tag {
-        for child in &object.child_names {
+        for child in crate::list_storage::child_names(object, resolver)?.iter() {
             out.push_str(&format!(
                 "{field_indent}<{child_tag}>{}</{child_tag}>{eol}",
                 escape_xml(child)

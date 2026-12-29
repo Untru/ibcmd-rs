@@ -15,6 +15,8 @@ use crate::{
     },
 };
 use ibcmd_schema::extension_registry::ExtensionRegistryLayout as RegistryLayout;
+#[path = "mssql_first.rs"]
+pub(crate) mod first;
 #[cfg(test)]
 #[path = "mssql_activation_tests.rs"]
 mod tests;

@@ -172,6 +172,12 @@ fn apply_args(request: &ApplyRequest) -> Result<MssqlActivateStagedExtensionArgs
 
 pub(super) fn run_import(request: &ImportRequest, report: &OutputReport) -> i32 {
     IMPORT.start();
+    if request.common.db_path.is_some() {
+        return match super::extension_bundle_import::import_file(request) {
+            Ok(value) => report.succeed(IMPORT, &value),
+            Err(error) => report.fail(IMPORT, &format!("{error:#}")),
+        };
+    }
     match load_args(request).and_then(|args| crate::mssql_extension_load::load_extensions(&args)) {
         Ok(value) => report.succeed(IMPORT, &value),
         Err(error) => report.fail(IMPORT, &format!("{error:#}")),

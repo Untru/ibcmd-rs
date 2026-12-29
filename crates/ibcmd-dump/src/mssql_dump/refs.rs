@@ -179,14 +179,14 @@ fn metadata_command_reference_index_preserves_partial_owner_boundaries() {
         let fields = command_owner_fields(kind, &text, &header);
         metadata_use_standard_commands(kind, &text, fields.as_ref())
     };
-    for tag in ["19", "20"] {
+    for tag in ["19", "20", "21"] {
         assert_eq!(
             commands("Report", &format!("{tag},0,0,0,0,0,0,0")),
             Some(false)
         );
     }
     assert_eq!(commands("Report", "20,0,0,0,0,0,0"), None);
-    assert_eq!(commands("Report", "21,0,0,0,0,0,0,1"), None);
+    assert_eq!(commands("Report", "22,0,0,0,0,0,0,1"), None);
     let form = "22222222-2222-4222-8222-222222222222";
     let nil = "00000000-0000-0000-0000-000000000000";
     assert_eq!(
@@ -1080,6 +1080,12 @@ pub(super) trait ReferenceSink {
     fn insert(&mut self, uuid: String, reference: String);
 }
 
+impl ReferenceSink for BTreeMap<String, String> {
+    fn insert(&mut self, uuid: String, reference: String) {
+        BTreeMap::insert(self, uuid, reference);
+    }
+}
+
 impl ReferenceSink for MetadataObjectReferenceIndexes {
     fn insert(&mut self, uuid: String, reference: String) {
         MetadataObjectReferenceIndexes::insert(self, uuid, reference);
@@ -1602,6 +1608,47 @@ pub(super) fn insert_http_service_child_role_refs(
     }
 }
 
+/// Owner-scoped child reference map for `HTTPService` (`URLTemplate`, `Method`)
+/// and `WebService` (`Operation`, `Parameter`). Two services may reuse identical
+/// child UUIDs under different parents, so `ConfigDumpInfo` resolves children of
+/// the current owner row before consulting the global `object_refs` map.
+pub(super) fn owner_service_child_refs(row: &MetadataTextRow) -> Option<BTreeMap<String, String>> {
+    let header = row.header.as_ref()?;
+    match row.kind.as_deref()? {
+        kind if kind == ibcmd_format_schema::http_service::KIND => {
+            let mut map = BTreeMap::new();
+            insert_http_service_child_role_refs(&mut map, &row.text, &header.uuid, &header.name);
+            Some(map)
+        }
+        kind if kind == ibcmd_format_schema::web_service::KIND => {
+            let mut map = BTreeMap::new();
+            let operations =
+                nested_web_service_operation_headers_from_text(&row.text, &row.file_name);
+            for operation in &operations {
+                map.insert(
+                    operation.uuid.clone(),
+                    format!(
+                        "{}.{}.{}.{}",
+                        ibcmd_format_schema::web_service::KIND,
+                        header.name,
+                        ibcmd_format_schema::web_service::OPERATION_KIND,
+                        operation.name
+                    ),
+                );
+            }
+            insert_web_service_parameter_refs(
+                &mut map,
+                &row.text,
+                &row.file_name,
+                &header.name,
+                &operations,
+            );
+            Some(map)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn build_standalone_content_references(
     rows: &[MetadataTextRow],
     object_refs: &BTreeMap<String, String>,
@@ -1918,6 +1965,45 @@ pub(super) fn nested_headers_with_offsets_matching_uuids(
     super::nested_headers_matching(text, owner_uuid, |uuid, _| uuids.contains(uuid))
 }
 
+/// Revision three also names ordinary metadata headers. Only a declared
+/// catalog attribute whose typed header owns this identity is a field.
+fn catalog_short_attribute(text: &str, marker: usize, child: &MetadataHeader) -> Option<()> {
+    use ibcmd_format_schema::{basic_feature, catalog};
+
+    let start = text[..marker].rfind(&format!("{{{},", catalog::CATALOG_ATTRIBUTE_CLASS))?;
+    let group = split_1c_braced_fields(text, start)?;
+    let [_, count, entries @ ..] = group.as_slice() else {
+        return None;
+    };
+    if count.trim().parse::<usize>().ok()? != entries.len() {
+        return None;
+    }
+    let contains = |field: &str| {
+        field
+            .as_bytes()
+            .as_ptr_range()
+            .contains(&text[marker..].as_ptr())
+    };
+    let entry = entries.iter().find(|entry| contains(entry))?;
+    let parts = split_1c_braced_fields(entry.trim(), 0)?;
+    let [wrapper, _] = parts.as_slice() else {
+        return None;
+    };
+    let fields = split_1c_braced_fields(wrapper.trim(), 0)?;
+    let [tag, body, ..] = fields.as_slice() else {
+        return None;
+    };
+    if !basic_feature::is_short_catalog_attribute(tag.trim(), fields.len()) {
+        return None;
+    }
+    let body = split_1c_braced_fields(body.trim(), 0)?;
+    let (header, _) = super::attribute_header_and_pattern(&body)?;
+    (contains(header)
+        && super::metadata::is_metadata_header_text(header)
+        && super::parse_metadata_header_from_text(header, &child.uuid)? == *child)
+        .then_some(())
+}
+
 pub(super) fn standalone_child_reference(
     owner_kind: &str,
     owner_name: &str,
@@ -2128,6 +2214,14 @@ pub(super) fn standalone_child_reference(
     }
     if is_offset_inside_metadata_object_code(text, marker_start, 5)
         || is_offset_inside_metadata_object_code(text, marker_start, 6)
+    {
+        return Some(format!(
+            "{owner_kind}.{owner_name}.Attribute.{}",
+            child.name
+        ));
+    }
+    if owner_kind == ibcmd_format_schema::ObjectKind::Catalog.xml_name()
+        && catalog_short_attribute(text, marker_start, child).is_some()
     {
         return Some(format!(
             "{owner_kind}.{owner_name}.Attribute.{}",
@@ -3419,6 +3513,8 @@ pub(super) fn infer_template_type_from_body(bytes: &[u8]) -> Option<&'static str
         || text.starts_with("<?xml") && text.contains("<html")
     {
         Some("HTMLDocument")
+    } else if ibcmd_xml::looks_like_geographical_schema_blob_text(text) {
+        Some(ibcmd_schema::external_named::GEOGRAPHICAL_SCHEMA_TEMPLATE_TYPE)
     } else if looks_like_graphical_scheme_blob_text(text) {
         // Real ERP UH bytes: a `GraphicalSchema` Template body is not
         // always pre-serialized XML (the three markers above cover that

@@ -173,6 +173,54 @@ fn added_deleted_or_edited_project_files_do_not_restore_xml() {
     assert!(edt_to_xml(&Project::from_tree(deleted).unwrap(), &options()).is_err());
 }
 #[test]
+fn transignore_is_project_input_only_at_the_source_root() {
+    let generated = xml_to_edt(&fixture(), &options()).unwrap().tree;
+    let plain = SourceTree::new(
+        generated
+            .entries()
+            .iter()
+            .filter(|e| !e.path().as_str().starts_with(".ibcmd-provenance/"))
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    let convert = |tree| edt_to_xml(&Project::from_tree(tree).unwrap(), &options());
+    let baseline = convert(plain.clone()).unwrap().tree;
+    let temp = tempfile::tempdir().unwrap();
+    for path in [
+        "src/.transignore",
+        "src/Catalogs/.transignore",
+        "src/.transignore.old",
+    ] {
+        let rules =
+            b"# Translation rules\nCatalogs/Books/ManagerModule.bsl:Method.Title.String.*\n";
+        let source = mutate(&plain, path, rules.to_vec());
+        let root = temp.path().join(path.replace('/', "_"));
+        for entry in source.entries() {
+            let dest = root.join(entry.path().as_str());
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(dest, entry.bytes()).unwrap();
+        }
+        let disk = ibcmd_edt::read_directory_project(&root)
+            .unwrap()
+            .edt_to_xml(&options());
+        let memory = convert(source);
+        if path == "src/.transignore" {
+            let output = root.join("out");
+            disk.unwrap().publish_new(&output).unwrap();
+            assert_eq!(std::fs::read(root.join(path)).unwrap(), rules);
+            assert_eq!(memory.unwrap().tree, baseline);
+            assert_eq!(
+                read_xml_source(output, ReaderLimits::default()).unwrap(),
+                baseline
+            );
+        } else {
+            assert!(memory.is_err() && disk.is_err());
+        }
+    }
+}
+
+#[test]
 fn unknown_source_files_fail_closed() {
     let source = mutate(&fixture(), "unknown.bin", vec![8]);
     assert!(

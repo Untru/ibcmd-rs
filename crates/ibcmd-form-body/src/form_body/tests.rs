@@ -12823,6 +12823,13 @@ fn formats_table_search_additions_as_direct_sections() {
         footer_picture_transparent_pixel: None,
         picture_transparent_pixel: None,
         document_field_output: None,
+        pdf_view_status_location: None,
+        min_width: None,
+        gantt_table_location: None,
+        gantt_values_selection_mode: None,
+        gantt_intervals_selection_mode: None,
+        gantt_show_horizontal_lines_flag: None,
+        gantt_show_vertical_lines_flag: None,
         graphical_scheme_edit: None,
         excluded_commands: Vec::new(),
         button_check: None,
@@ -13095,6 +13102,13 @@ fn formats_table_search_additions_as_direct_sections() {
                 footer_picture_transparent_pixel: None,
                 picture_transparent_pixel: None,
                 document_field_output: None,
+                pdf_view_status_location: None,
+                min_width: None,
+                gantt_table_location: None,
+                gantt_values_selection_mode: None,
+                gantt_intervals_selection_mode: None,
+                gantt_show_horizontal_lines_flag: None,
+                gantt_show_vertical_lines_flag: None,
                 graphical_scheme_edit: None,
                 excluded_commands: Vec::new(),
                 button_check: None,
@@ -13368,6 +13382,13 @@ fn formats_table_search_additions_as_direct_sections() {
                 footer_picture_transparent_pixel: None,
                 picture_transparent_pixel: None,
                 document_field_output: None,
+                pdf_view_status_location: None,
+                min_width: None,
+                gantt_table_location: None,
+                gantt_values_selection_mode: None,
+                gantt_intervals_selection_mode: None,
+                gantt_show_horizontal_lines_flag: None,
+                gantt_show_vertical_lines_flag: None,
                 graphical_scheme_edit: None,
                 excluded_commands: Vec::new(),
                 button_check: None,
@@ -14689,6 +14710,23 @@ fn rejects_form_item_assets_from_nearby_or_unrecognized_slots() {
     ]);
 
     assert!(extract_form_item_assets(&body).is_empty());
+}
+
+#[test]
+fn picture_decoration_v2_extracts_the_inline_asset() {
+    // A compact synthetic image signature is enough to identify the format.
+    let record = r#"{12,{31,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,1,"Symbol",{1,0},{1,0},1,2,1,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{2,{4,3,{0},"",-1,-1,0,{{#base64:iVBORw0KGgo=}},0,""},0,0,0,{1,0},{3,4,{0}},{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e},0,0,{0,1,0}},0,1,2,{1,{1,0},0},0,0,1,0,0,1,0,3,3,0,0}"#;
+    let assets = extract_form_item_assets_from_text(record);
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0].item_name, "Symbol");
+    assert_eq!(assets[0].file_name, "Picture.png");
+    assert_eq!(assets[0].content, b"\x89PNG\r\n\x1a\n");
+    for invalid in [
+        record.replace("{2,{4,3,", "{99,{4,3,"),
+        record.replace("{0,1,0}},0,1,2", "{0,1,0},0},0,1,2"),
+    ] {
+        assert!(extract_form_item_assets_from_text(&invalid).is_empty());
+    }
 }
 
 #[test]

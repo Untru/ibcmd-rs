@@ -548,6 +548,7 @@ pub fn is_form_field_direct_service_parent(tag: &str) -> bool {
             | "TrackBarField"
             | "ChartField"
             | "GanttChartField"
+            | "DendrogramField"
             | "SearchStringAddition"
             | "ViewStatusAddition"
             | "SearchControlAddition"
@@ -782,6 +783,14 @@ pub const FORM_BAG_REVISIONS: &[FormBagRevisionSpec] = &[
         bag_v8_3_rev: "3",
         bag_v8_3_len: 16,
         bag_v8_5_1_rev: "3",
+        appended_defaults: &[],
+    },
+    FormBagRevisionSpec {
+        owner_v8_3_rev: "37",
+        kind_code: "13",
+        bag_v8_3_rev: "1",
+        bag_v8_3_len: 11,
+        bag_v8_5_1_rev: "1",
         appended_defaults: &[],
     },
     FormBagRevisionSpec {

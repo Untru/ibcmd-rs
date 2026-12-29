@@ -19544,6 +19544,16 @@ pub mod metadata_child_storage_facts {
             "Catalog" => Some("1d"),
             "Document" => Some("3"),
             "AccumulationRegister" => Some("4"),
+            "InformationRegister" => Some("3"),
+            "AccountingRegister" => Some("8"),
+            "CalculationRegister" => Some("3"),
+            "ChartOfAccounts" => Some("16"),
+            "ChartOfCharacteristicTypes" => Some("17"),
+            "BusinessProcess" => Some("9"),
+            "Task" => Some("8"),
+            "ExchangePlan" => Some("4"),
+            "DocumentJournal" => Some("2"),
+            "Sequence" => Some("1"),
             _ => None,
         }
     }
@@ -19584,11 +19594,108 @@ pub mod metadata_child_storage_facts {
         ("Code", -2),
     ];
 
-    /// Index references to a catalog root use catalog standard-attribute markers.
-    /// Register and tabular-section references retain their evidenced shared codes.
+    /// Document root standard attributes (measured on 8.3.27.2214).
+    pub const DOCUMENT_STANDARD_FIELDS: &[(&str, i64)] = &[
+        ("Number", -2),
+        ("Date", -3),
+        ("DeletionMark", -4),
+        ("Ref", -5),
+        ("Posted", -7),
+    ];
+
+    /// BusinessProcess root standard attributes (measured on 8.3.27.2214).
+    pub const BUSINESS_PROCESS_STANDARD_FIELDS: &[(&str, i64)] = &[
+        ("Number", -2),
+        ("Date", -3),
+        ("DeletionMark", -4),
+        ("Ref", -5),
+    ];
+
+    /// Task root standard attributes (measured on 8.3.27.2214).
+    pub const TASK_STANDARD_FIELDS: &[(&str, i64)] = &[
+        ("Number", -2),
+        ("Date", -3),
+        ("DeletionMark", -4),
+        ("Ref", -5),
+        ("Executed", -10),
+    ];
+
+    /// ExchangePlan root standard attributes (measured on 8.3.27.2214).
+    pub const EXCHANGE_PLAN_STANDARD_FIELDS: &[(&str, i64)] = &[("Code", -2)];
+
+    /// ChartOfAccounts root standard attributes (measured on 8.3.27.2214).
+    pub const CHART_OF_ACCOUNTS_STANDARD_FIELDS: &[(&str, i64)] = &[
+        ("Ref", -2),
+        ("DeletionMark", -4),
+        ("Predefined", -5),
+        ("Parent", -6),
+        ("Code", -7),
+        ("Description", -8),
+        ("Type", -10),
+        ("OffBalance", -11),
+        ("PredefinedDataName", -28),
+    ];
+
+    /// ChartOfCharacteristicTypes root standard attributes (measured on 8.3.27.2214).
+    pub const CHART_OF_CHARACTERISTIC_TYPES_STANDARD_FIELDS: &[(&str, i64)] = &[
+        ("Ref", -2),
+        ("DeletionMark", -4),
+        ("Predefined", -5),
+        ("Code", -8),
+        ("Description", -9),
+        ("PredefinedDataName", -14),
+    ];
+
+    /// AccumulationRegister root standard attributes (measured on 8.3.27.2214).
+    pub const ACCUMULATION_REGISTER_STANDARD_FIELDS: &[(&str, i64)] = &[
+        ("Period", -2),
+        ("Recorder", -3),
+        ("LineNumber", -4),
+        ("Active", -5),
+        ("RecordType", -9),
+    ];
+
+    /// AccountingRegister root standard attributes (measured on 8.3.27.2214).
+    pub const ACCOUNTING_REGISTER_STANDARD_FIELDS: &[(&str, i64)] = &[
+        ("Period", -2),
+        ("Recorder", -3),
+        ("LineNumber", -4),
+        ("Active", -5),
+        ("Account", -10),
+    ];
+
+    /// CalculationRegister root standard attributes (measured on 8.3.27.2214).
+    pub const CALCULATION_REGISTER_STANDARD_FIELDS: &[(&str, i64)] = &[
+        ("Recorder", -2),
+        ("LineNumber", -3),
+        ("CalculationType", -4),
+        ("Active", -10),
+        ("ReversingEntry", -11),
+        ("RegistrationPeriod", -13),
+    ];
+
+    /// DocumentJournal root standard attributes (measured on 8.3.27.2214).
+    pub const DOCUMENT_JOURNAL_STANDARD_FIELDS: &[(&str, i64)] = &[("Date", -100)];
+
+    /// Sequence root standard attributes (measured on 8.3.27.2214).
+    pub const SEQUENCE_STANDARD_FIELDS: &[(&str, i64)] = &[("Period", -3)];
+
+    /// Index references to an owner root use that owner's standard-attribute
+    /// markers; tabular sections retain the shared tabular-section code family.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum AdditionalIndexStandardFieldFamily {
         Catalog,
+        Document,
+        BusinessProcess,
+        Task,
+        ExchangePlan,
+        ChartOfAccounts,
+        ChartOfCharacteristicTypes,
+        AccumulationRegister,
+        AccountingRegister,
+        CalculationRegister,
+        DocumentJournal,
+        Sequence,
         RegisterOrTabularSection,
     }
 
@@ -19597,11 +19704,22 @@ pub mod metadata_child_storage_facts {
             Self::for_table(kind, true)
         }
 
-        /// Only the catalog's own table uses catalog standard-attribute codes.
-        /// Its tabular sections retain the shared index field code family.
+        /// Owner tables use their kind's measured standard-attribute codes;
+        /// tabular sections retain the shared index field code family.
         pub fn for_table(owner_kind: &str, is_owner_table: bool) -> Self {
             match (owner_kind, is_owner_table) {
                 ("Catalog", true) => Self::Catalog,
+                ("Document", true) => Self::Document,
+                ("BusinessProcess", true) => Self::BusinessProcess,
+                ("Task", true) => Self::Task,
+                ("ExchangePlan", true) => Self::ExchangePlan,
+                ("ChartOfAccounts", true) => Self::ChartOfAccounts,
+                ("ChartOfCharacteristicTypes", true) => Self::ChartOfCharacteristicTypes,
+                ("AccumulationRegister", true) => Self::AccumulationRegister,
+                ("AccountingRegister", true) => Self::AccountingRegister,
+                ("CalculationRegister", true) => Self::CalculationRegister,
+                ("DocumentJournal", true) => Self::DocumentJournal,
+                ("Sequence", true) => Self::Sequence,
                 _ => Self::RegisterOrTabularSection,
             }
         }
@@ -19609,6 +19727,17 @@ pub mod metadata_child_storage_facts {
         fn fields(self) -> &'static [(&'static str, i64)] {
             match self {
                 Self::Catalog => CATALOG_STANDARD_FIELDS,
+                Self::Document => DOCUMENT_STANDARD_FIELDS,
+                Self::BusinessProcess => BUSINESS_PROCESS_STANDARD_FIELDS,
+                Self::Task => TASK_STANDARD_FIELDS,
+                Self::ExchangePlan => EXCHANGE_PLAN_STANDARD_FIELDS,
+                Self::ChartOfAccounts => CHART_OF_ACCOUNTS_STANDARD_FIELDS,
+                Self::ChartOfCharacteristicTypes => CHART_OF_CHARACTERISTIC_TYPES_STANDARD_FIELDS,
+                Self::AccumulationRegister => ACCUMULATION_REGISTER_STANDARD_FIELDS,
+                Self::AccountingRegister => ACCOUNTING_REGISTER_STANDARD_FIELDS,
+                Self::CalculationRegister => CALCULATION_REGISTER_STANDARD_FIELDS,
+                Self::DocumentJournal => DOCUMENT_JOURNAL_STANDARD_FIELDS,
+                Self::Sequence => SEQUENCE_STANDARD_FIELDS,
                 Self::RegisterOrTabularSection => &[
                     ("Period", -2),
                     ("Recorder", -3),

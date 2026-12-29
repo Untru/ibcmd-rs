@@ -54,7 +54,7 @@ pub(super) fn capture_bundle(
 }
 
 pub(in crate::dropin) fn settled_inventory(db: &mut FileDb) -> Result<Vec<NativeRegistryEntry>> {
-    require_settled(db)?;
+    require_settled_with_stage(db, false, true)?;
     let mut entries = Vec::new();
     for row in db.extension_registry_inventory_source()? {
         crate::cancel::check()?;
@@ -111,18 +111,19 @@ held_file_read!(FileDb);
 held_file_read!(WriteSession);
 
 pub(in crate::dropin) fn require_settled(db: &mut impl HeldFileRead) -> Result<()> {
-    require_settled_with_stage(db, false)
+    require_settled_with_stage(db, false, false)
 }
 
 pub(in crate::dropin) fn require_settled_for_extension_delete(
     db: &mut impl HeldFileRead,
 ) -> Result<()> {
-    require_settled_with_stage(db, true)
+    require_settled_with_stage(db, true, false)
 }
 
 fn require_settled_with_stage(
     db: &mut impl HeldFileRead,
     allow_extension_stage: bool,
+    allow_extension_schema: bool,
 ) -> Result<()> {
     for table in ["CONFIGSAVE", "CONFIGCASSAVE"] {
         if allow_extension_stage && table == "CONFIGCASSAVE" {
@@ -133,17 +134,18 @@ fn require_settled_with_stage(
             "prepared configuration or extension stage must be resolved first"
         );
     }
-    for table in ["_EXTENSIONSRESTRUCT", "_EXTENSIONSRESTRUCTNGS"] {
-        ensure!(
-            db.rows(table)?.is_empty(),
-            "unclassified extension restructuring state"
-        );
-    }
     for table in ["CONFIG", "PARAMS"] {
         for row in db.config_headers(table)? {
             require_no_dynamic(&row.file_name)?;
         }
     }
+    require_schemas(db, allow_extension_schema)
+}
+
+pub(in crate::dropin) fn require_schemas(
+    db: &mut impl HeldFileRead,
+    allow_extension: bool,
+) -> Result<()> {
     let schema = db
         .table("SCHEMASTORAGE")
         .context("missing active SchemaStorage")?;
@@ -158,19 +160,6 @@ fn require_settled_with_stage(
         "unclassified File schema layout"
     );
     let state = db.rows("SCHEMASTORAGE")?;
-    let [row] = state.as_slice() else {
-        bail!("unclassified File schema generation count");
-    };
-    let [
-        Cell::Number(id),
-        Cell::Number(status),
-        Cell::Binary(current),
-        Cell::Binary(created),
-        Cell::Binary(dropped),
-    ] = row.as_slice()
-    else {
-        bail!("unclassified File schema generation");
-    };
     let published = db.rows("DBSCHEMA")?;
     let [published] = published.as_slice() else {
         bail!("missing published File schema");
@@ -178,14 +167,138 @@ fn require_settled_with_stage(
     let [Cell::Binary(published)] = published.as_slice() else {
         bail!("unclassified published File schema");
     };
-    require_settled_schema(
-        id.parse()?,
-        status.parse()?,
-        current,
-        created,
-        dropped,
-        published,
-    )?;
+    let mut main = false;
+    let mut extension = false;
+    for row in &state {
+        let [
+            Cell::Number(id),
+            Cell::Number(status),
+            Cell::Binary(current),
+            Cell::Binary(created),
+            Cell::Binary(dropped),
+        ] = row.as_slice()
+        else {
+            bail!("unclassified File schema generation")
+        };
+        match id.as_str() {
+            "0" if !main => {
+                require_settled_schema(0, status.parse()?, current, created, dropped, published)?;
+                main = true;
+            }
+            "1" if allow_extension && !extension => {
+                super::require_settled_extension_schema(
+                    1,
+                    status.parse()?,
+                    current,
+                    created,
+                    dropped,
+                )?;
+                ibcmd_restructure::schema::DbSchema::parse_strict(current)?;
+                extension = true;
+            }
+            _ => bail!("unclassified File schema generation count"),
+        }
+    }
+    ensure!(main, "missing main File schema");
+    ensure!(
+        db.rows("_EXTENSIONSRESTRUCTNGS")?.is_empty(),
+        "unclassified next extension generation"
+    );
+    let services = db.rows("_EXTENSIONSRESTRUCT")?;
+    if !services.is_empty() {
+        ensure!(extension, "unclassified extension restructuring state");
+        let registry = db.rows("_EXTENSIONSINFO")?;
+        let [selected] = registry.as_slice() else {
+            bail!("expected a single local File schema owner")
+        };
+        let Some(Cell::Binary(id)) = selected.first() else {
+            bail!("missing File schema owner")
+        };
+        require_register_services(&services, id.as_slice().try_into()?)?;
+    }
+    Ok(())
+}
+
+// Unlike a pending generation, these rows remain after the platform has
+// activated an owned register. A resource creates no new adopted identities.
+fn require_register_services(rows: &[Row], id: [u8; 16]) -> Result<()> {
+    use ibcmd_schema::extension_schema::FileRegisterServiceLayout as S;
+    use uuid::Uuid;
+    let owner = Uuid::parse_str(&crate::mssql_extension_stage::extension_namespace_prefix(
+        id,
+    ))?;
+    let mut seen = BTreeSet::new();
+    let registry = format!("\u{feff}{},\r\n{{1,{owner}}}", S::REGISTRY_CLASS);
+    for row in rows {
+        let [
+            Cell::Binary(key),
+            Cell::Binary(body),
+            Cell::Number(value),
+            Cell::Number(kind),
+        ] = row.as_slice()
+        else {
+            bail!("unclassified File extension service row")
+        };
+        let key = Uuid::from_bytes_le(key.as_slice().try_into()?);
+        ensure!(
+            seen.insert(key) && kind == "0",
+            "ambiguous File extension service"
+        );
+        if key == owner && value == "0" {
+            ibcmd_restructure::extension_routing::IdentityMap::parse(body)?;
+        } else {
+            ensure!(
+                match key.to_string().as_str() {
+                    S::COUNTER => value == "1" && body.is_empty(),
+                    S::REGISTRY => value == "0" && body == registry.as_bytes(),
+                    S::EMPTY_DATA => value == "0" && body == S::EMPTY_BODY.as_bytes(),
+                    _ => false,
+                },
+                "unclassified File extension service {key}"
+            );
+        }
+    }
+    ensure!(
+        seen.len() == 4 && seen.contains(&owner),
+        "incomplete File extension services"
+    );
+    Ok(())
+}
+
+#[test]
+fn settled_register_services_require_the_installed_owner_and_complete_shape() -> Result<()> {
+    use ibcmd_restructure::extension_routing::IdentityMap;
+    use ibcmd_schema::extension_schema::FileRegisterServiceLayout as S;
+    use uuid::Uuid;
+    let id = [0x41; 16];
+    let owner = Uuid::from_bytes(id);
+    let row = |key: Uuid, body: Vec<u8>, value: &str| {
+        vec![
+            Cell::Binary(key.to_bytes_le().to_vec()),
+            Cell::Binary(body),
+            Cell::Number(value.into()),
+            Cell::Number("0".into()),
+        ]
+    };
+    let mut rows = vec![
+        row(owner, IdentityMap::empty().to_bytes(), "0"),
+        row(
+            Uuid::parse_str(S::EMPTY_DATA)?,
+            S::EMPTY_BODY.as_bytes().to_vec(),
+            "0",
+        ),
+        row(
+            Uuid::parse_str(S::REGISTRY)?,
+            format!("\u{feff}{},\r\n{{1,{owner}}}", S::REGISTRY_CLASS).into_bytes(),
+            "0",
+        ),
+        row(Uuid::parse_str(S::COUNTER)?, Vec::new(), "1"),
+    ];
+    require_register_services(&rows, id)?;
+    assert!(require_register_services(&rows, [0x42; 16]).is_err());
+    assert!(require_register_services(&rows[..3], id).is_err());
+    rows[3] = rows[2].clone();
+    assert!(require_register_services(&rows, id).is_err());
     Ok(())
 }
 

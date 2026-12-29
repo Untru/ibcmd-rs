@@ -38,6 +38,7 @@ pub const SOURCE_FOLDER: &str = "CommonCommands";
 pub const ADOPTED_DEFAULT_PROPERTIES: &[(&str, &str)] = &[
     ("Group", "0:00000000-0000-0000-0000-000000000000"),
     ("Representation", "Auto"),
+    ("Picture", ""),
     ("ParameterUseMode", "Single"),
     ("OnMainServerUnavalableBehavior", "Auto"),
     ("ModifiesData", "false"),
@@ -719,37 +720,21 @@ pub fn owned_record_revision(details_tag: &str, arity: usize) -> Option<&'static
         .find(|spec| spec.revision_tag == details_tag && spec.arity == arity)
 }
 
-const fn owned_command_subclass(class: MdClass) -> ClassSchema {
-    ClassSchema {
-        class,
-        parents: &[MdClass::BasicCommand],
-        is_abstract: false,
-        header: None,
-        fields: &[],
-        transient: &[],
-        produced_types: &[],
-        inline_children: &[],
-        xml_order: None,
-        edt_order: None,
-    }
-}
-
-pub const EXCHANGE_PLAN_COMMAND: ClassSchema = owned_command_subclass(MdClass::ExchangePlanCommand);
+pub const EXCHANGE_PLAN_COMMAND: ClassSchema = owned_command_class(MdClass::ExchangePlanCommand);
 pub const CHART_OF_CHARACTERISTIC_TYPES_COMMAND: ClassSchema =
-    owned_command_subclass(MdClass::ChartOfCharacteristicTypesCommand);
+    owned_command_class(MdClass::ChartOfCharacteristicTypesCommand);
 pub const CHART_OF_ACCOUNTS_COMMAND: ClassSchema =
-    owned_command_subclass(MdClass::ChartOfAccountsCommand);
+    owned_command_class(MdClass::ChartOfAccountsCommand);
 pub const CHART_OF_CALCULATION_TYPES_COMMAND: ClassSchema =
-    owned_command_subclass(MdClass::ChartOfCalculationTypesCommand);
+    owned_command_class(MdClass::ChartOfCalculationTypesCommand);
 pub const BUSINESS_PROCESS_COMMAND: ClassSchema =
-    owned_command_subclass(MdClass::BusinessProcessCommand);
-pub const TASK_COMMAND: ClassSchema = owned_command_subclass(MdClass::TaskCommand);
-pub const ENUM_COMMAND: ClassSchema = owned_command_subclass(MdClass::EnumCommand);
+    owned_command_class(MdClass::BusinessProcessCommand);
+pub const TASK_COMMAND: ClassSchema = owned_command_class(MdClass::TaskCommand);
+pub const ENUM_COMMAND: ClassSchema = owned_command_class(MdClass::EnumCommand);
 pub const DOCUMENT_JOURNAL_COMMAND: ClassSchema =
-    owned_command_subclass(MdClass::DocumentJournalCommand);
-pub const REPORT_COMMAND: ClassSchema = owned_command_subclass(MdClass::ReportCommand);
-pub const DATA_PROCESSOR_COMMAND: ClassSchema =
-    owned_command_subclass(MdClass::DataProcessorCommand);
+    owned_command_class(MdClass::DocumentJournalCommand);
+pub const REPORT_COMMAND: ClassSchema = owned_command_class(MdClass::ReportCommand);
+pub const DATA_PROCESSOR_COMMAND: ClassSchema = owned_command_class(MdClass::DataProcessorCommand);
 
 const fn owned_command_base(kind: ObjectKind) -> BaseObjectSchema {
     BaseObjectSchema {
@@ -808,3 +793,31 @@ pub const EXTERNAL_DATA_SOURCE_DIMENSION_TABLE_COMMAND_BASE: BaseObjectSchema =
     owned_command_base(ObjectKind::ExternalDataSourceDimensionTableCommand);
 
 pub const DELTAS: &[ProfileDelta] = &[];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_command_subclasses_emit_parameter_fields_before_presentation() {
+        for schema in [
+            &ENUM_COMMAND,
+            &EXCHANGE_PLAN_COMMAND,
+            &CHART_OF_ACCOUNTS_COMMAND,
+            &BUSINESS_PROCESS_COMMAND,
+            &TASK_COMMAND,
+            &DOCUMENT_JOURNAL_COMMAND,
+            &REPORT_COMMAND,
+            &DATA_PROCESSOR_COMMAND,
+        ] {
+            let order = schema.xml_order.expect("owned command declares xml_order");
+            let param_idx = order
+                .iter()
+                .position(|id| *id == F_PARAMETER_USE_MODE)
+                .unwrap();
+            let modifies_idx = order.iter().position(|id| *id == F_MODIFIES_DATA).unwrap();
+            let repr_idx = order.iter().position(|id| *id == F_REPRESENTATION).unwrap();
+            assert!(param_idx < repr_idx && modifies_idx < repr_idx);
+        }
+    }
+}

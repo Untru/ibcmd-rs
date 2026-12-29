@@ -547,7 +547,7 @@ fn decode_xml_object_node_with_types(
         {
             bail!("WebSocketClient duplicate property {}", child.local);
         }
-        if is_strict_ws_client {
+        if is_strict_ws_client && !object.is_adopted() {
             validate_websocket_client_property(child, spec.value_kind)?;
         }
         let value = decode_xml_field(
@@ -579,7 +579,7 @@ fn decode_xml_object_node_with_types(
         );
     }
 
-    if is_strict_ws_client {
+    if is_strict_ws_client && !object.is_adopted() {
         for spec in schema.xml_fields_iter() {
             if matches!(
                 spec.brace,
@@ -775,6 +775,16 @@ fn validate_websocket_client_node_shape(obj_node: &XmlNode, uuid: &str) -> Resul
     }
     for child in &obj_node.children {
         if child.local == "Properties" {
+            continue;
+        }
+        if child.local == "InternalInfo"
+            && child.attrs.is_empty()
+            && child.text.trim().is_empty()
+            && child
+                .children
+                .iter()
+                .all(|entry| entry.local == "PropertyState")
+        {
             continue;
         }
         if child.local == "ChildObjects"
@@ -1508,11 +1518,12 @@ fn encode_xml_object_node(
             out.push_str(&format!("{inner_indent}</ChildObjects>\r\n"));
         }
     } else if let Some(child_tag) = schema.child_xml_tag {
-        if object.child_names.is_empty() {
+        let child_names = crate::list_storage::child_names(object, resolver)?;
+        if child_names.is_empty() {
             out.push_str(&format!("{inner_indent}<ChildObjects/>\r\n"));
         } else {
             out.push_str(&format!("{inner_indent}<ChildObjects>\r\n"));
-            for child_name in &object.child_names {
+            for child_name in child_names.iter() {
                 out.push_str(&format!(
                     "{prop_indent}<{child_tag}>{}</{child_tag}>\r\n",
                     escape_xml(child_name)
@@ -1730,6 +1741,10 @@ fn write_xml_field(
             let value = IrValue::Str(crate::service_storage::handler_name(
                 module, method, resolver,
             )?);
+            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+        }
+        IrValue::StoredList(list) => {
+            let value = list.project(spec.id, resolver)?;
             write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
         }
         IrValue::StoredCommandGroup(group) => {

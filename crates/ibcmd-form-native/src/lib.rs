@@ -741,6 +741,7 @@ pub fn native_field_kind(tag: &str) -> Option<u8> {
         "TrackBarField" => 10,
         "ChartField" => 11,
         "GanttChartField" => 12,
+        "DendrogramField" => 13,
         "GraphicalSchemaField" => 14,
         "HTMLDocumentField" => 15,
         "GeographicalSchemaField" => 16,
@@ -758,7 +759,7 @@ pub struct NativePeriodPayload<'a> {
     pub width: &'a str,
     pub height: &'a str,
     pub font: &'a str,
-    pub text_color: &'a str,
+    pub border_color: &'a str,
     pub border: &'a str,
     pub horizontal_stretch: bool,
     pub vertical_stretch: bool,
@@ -774,7 +775,7 @@ pub fn format_period_payload(payload: &NativePeriodPayload<'_>) -> String {
         payload.width,
         payload.height,
         payload.font,
-        payload.text_color,
+        payload.border_color,
         u8::from(payload.horizontal_stretch),
         u8::from(payload.vertical_stretch),
         payload.border,
@@ -1079,29 +1080,81 @@ pub fn format_input_drop_list_settings(
     )
 }
 
-/// The `{3,…}` payload of a `<GraphicalSchemaField>` (rt-fields2.md §2, 11 of
-/// 11): width and height default 50 and 10, `<Output>` absent 0 and `Enable`
-/// 1, `<Edit>` 1 unless `false`, then the events, `<AutoMaxWidth>` (slot 7 of
-/// the exporter's `FORM_DOCUMENT_FIELD_GEOMETRY` row for the kind: `1`
-/// unless the field says `false`) and the constants.
+/// The `{3,…}` payload of a `<GraphicalSchemaField>` (14 members, measured on 8.3.27.2214).
+pub struct NativeGraphicalSchemaPayload<'a> {
+    pub width: &'a str,
+    pub height: &'a str,
+    pub output: Option<&'a str>,
+    pub edit: bool,
+    pub border_color: &'a str,
+    pub events: &'a str,
+    pub auto_max_width: bool,
+    pub max_width: &'a str,
+    pub auto_max_height: bool,
+    pub max_height: &'a str,
+    pub horizontal_stretch: bool,
+    pub vertical_stretch: bool,
+}
+
 pub fn format_graphical_schema_payload(
-    width: &str,
-    height: &str,
-    output: Option<&str>,
-    edit: bool,
-    auto_max_width: bool,
-    events: &str,
-    border_color: &str,
+    payload: &NativeGraphicalSchemaPayload<'_>,
 ) -> Option<String> {
-    let output = match output {
-        None => "0",
-        Some("Enable") => "1",
-        Some(_) => return None,
-    };
+    let output = root_code(
+        payload.output,
+        &[("Auto", "0"), ("Enable", "1"), ("Disable", "2")],
+        "0",
+    )?;
     Some(format!(
-        "{{3,{width},{height},{output},{edit},{border_color},{events},{auto_max_width},0,0,1,0,1,1}}",
-        edit = u8::from(edit),
-        auto_max_width = u8::from(auto_max_width),
+        "{{3,{width},{height},{output},{edit},{border_color},{events},{auto_max_width},{max_width},0,{auto_max_height},{max_height},{horizontal_stretch},{vertical_stretch}}}",
+        width = payload.width,
+        height = payload.height,
+        edit = u8::from(payload.edit),
+        border_color = payload.border_color,
+        events = payload.events,
+        auto_max_width = u8::from(payload.auto_max_width),
+        max_width = payload.max_width,
+        auto_max_height = u8::from(payload.auto_max_height),
+        max_height = payload.max_height,
+        horizontal_stretch = u8::from(payload.horizontal_stretch),
+        vertical_stretch = u8::from(payload.vertical_stretch),
+    ))
+}
+
+/// The `{2,…}` payload of a `<GeographicalSchemaField>` (13 members, measured on 8.3.27.2214).
+pub struct NativeGeographicalSchemaPayload<'a> {
+    pub width: &'a str,
+    pub height: &'a str,
+    pub horizontal_stretch: bool,
+    pub vertical_stretch: bool,
+    pub output: Option<&'a str>,
+    pub events: &'a str,
+    pub border_color: &'a str,
+    pub auto_max_width: bool,
+    pub max_width: &'a str,
+    pub auto_max_height: bool,
+    pub max_height: &'a str,
+}
+
+pub fn format_geographical_schema_payload(
+    payload: &NativeGeographicalSchemaPayload<'_>,
+) -> Option<String> {
+    let output = root_code(
+        payload.output,
+        &[("Auto", "0"), ("Enable", "1"), ("Disable", "2")],
+        "0",
+    )?;
+    Some(format!(
+        "{{2,{width},{height},{horizontal_stretch},{vertical_stretch},{output},{events},{border_color},{auto_max_width},{max_width},0,{auto_max_height},{max_height}}}",
+        width = payload.width,
+        height = payload.height,
+        horizontal_stretch = u8::from(payload.horizontal_stretch),
+        vertical_stretch = u8::from(payload.vertical_stretch),
+        events = payload.events,
+        border_color = payload.border_color,
+        auto_max_width = u8::from(payload.auto_max_width),
+        max_width = payload.max_width,
+        auto_max_height = u8::from(payload.auto_max_height),
+        max_height = payload.max_height,
     ))
 }
 
@@ -1174,35 +1227,159 @@ pub fn format_chart_payload_with_limits(
     )
 }
 
-/// The `{3,…}` payload of a `<GanttChartField>`: width and height default 50
-/// and 10, the two stretch flags 1 unless the field turns them off, the
-/// events, then ten members that hold one value each over the whole stand
-/// (`form_schema::FormSpecialFieldSchema::gantt_dimension` and
-/// `gantt_stretch` read the first four; 18 of 18 ERP УХ records spell the
-/// bag at revision 3).
-pub fn format_gantt_chart_payload(
-    width: &str,
-    height: &str,
-    horizontal_stretch: bool,
-    vertical_stretch: bool,
-    auto_max_width: bool,
-    auto_max_height: bool,
-    events: &str,
-) -> String {
-    // Member 9 is `<AutoMaxHeight>` (the exporter's Gantt option slot 9).
-    format!(
-        "{{3,{width},{height},{horizontal},{vertical},{events},{auto_max_width},0,0,{auto_max_height},0,0,0,0,2,2}}",
-        horizontal = u8::from(horizontal_stretch),
-        vertical = u8::from(vertical_stretch),
-        auto_max_width = u8::from(auto_max_width),
-        auto_max_height = u8::from(auto_max_height),
-    )
+/// The `{3,…}` payload of a `<GanttChartField>` (16 members, measured on 8.3.27.2214).
+pub struct NativeGanttChartPayload<'a> {
+    pub width: &'a str,
+    pub height: &'a str,
+    pub horizontal_stretch: bool,
+    pub vertical_stretch: bool,
+    pub events: &'a str,
+    pub auto_max_width: bool,
+    pub max_width: &'a str,
+    pub auto_max_height: bool,
+    pub max_height: &'a str,
+    pub table_location: Option<&'a str>,
+    pub values_selection_mode: Option<&'a str>,
+    pub intervals_selection_mode: Option<&'a str>,
+    pub show_horizontal_lines_flag: Option<&'a str>,
+    pub show_vertical_lines_flag: Option<&'a str>,
 }
 
-/// The `{1,…}` payload of a `<PDFDocumentField>` (rt-fields2.md §4, 8 of 8):
-/// only the size varies.
-pub fn format_pdf_document_payload(width: &str, height: &str) -> String {
-    format!("{{1,{width},{height},{{3,4,{{0}}}},0,{{0,1,0}},1,0,0,1,0,1,1,0}}")
+pub fn format_gantt_chart_payload(payload: &NativeGanttChartPayload<'_>) -> Option<String> {
+    let table_location = root_code(
+        payload.table_location,
+        &[("Auto", "0"), ("Left", "1"), ("Right", "2"), ("None", "3")],
+        "0",
+    )?;
+    let values_selection = root_code(
+        payload.values_selection_mode,
+        &[
+            ("Auto", "0"),
+            ("Multiple", "1"),
+            ("Single", "2"),
+            ("None", "3"),
+        ],
+        "0",
+    )?;
+    let intervals_selection = root_code(
+        payload.intervals_selection_mode,
+        &[
+            ("Auto", "0"),
+            ("Multiple", "1"),
+            ("Single", "2"),
+            ("None", "3"),
+        ],
+        "0",
+    )?;
+    let show_h = root_code(
+        payload.show_horizontal_lines_flag,
+        &[("false", "0"), ("true", "1"), ("Auto", "2")],
+        "2",
+    )?;
+    let show_v = root_code(
+        payload.show_vertical_lines_flag,
+        &[("false", "0"), ("true", "1"), ("Auto", "2")],
+        "2",
+    )?;
+    Some(format!(
+        "{{3,{width},{height},{horizontal},{vertical},{events},{auto_max_width},{max_width},0,{auto_max_height},{max_height},{table_location},{values_selection},{intervals_selection},{show_h},{show_v}}}",
+        width = payload.width,
+        height = payload.height,
+        horizontal = u8::from(payload.horizontal_stretch),
+        vertical = u8::from(payload.vertical_stretch),
+        events = payload.events,
+        auto_max_width = u8::from(payload.auto_max_width),
+        max_width = payload.max_width,
+        auto_max_height = u8::from(payload.auto_max_height),
+        max_height = payload.max_height,
+    ))
+}
+
+/// The `{1,…}` payload of a `<PDFDocumentField>` (14 members, measured on 8.3.27.2214).
+pub struct NativePdfDocumentPayload<'a> {
+    pub width: &'a str,
+    pub height: &'a str,
+    pub border_color: &'a str,
+    pub output: Option<&'a str>,
+    pub events: &'a str,
+    pub auto_max_width: bool,
+    pub max_width: &'a str,
+    pub auto_max_height: bool,
+    pub max_height: &'a str,
+    pub horizontal_stretch: bool,
+    pub vertical_stretch: bool,
+    pub view_status_location: Option<&'a str>,
+}
+
+pub fn format_pdf_document_payload(payload: &NativePdfDocumentPayload<'_>) -> Option<String> {
+    let output = root_code(
+        payload.output,
+        &[("Auto", "0"), ("Enable", "1"), ("Disable", "2")],
+        "0",
+    )?;
+    let view_status = root_code(
+        payload.view_status_location,
+        &[
+            ("Auto", "0"),
+            ("Bottom", "7274562"),
+            ("None", "7274574"),
+            ("Top", "7274580"),
+        ],
+        "0",
+    )?;
+    Some(format!(
+        "{{1,{width},{height},{border_color},{output},{events},{auto_max_width},{max_width},0,{auto_max_height},{max_height},{horizontal_stretch},{vertical_stretch},{view_status}}}",
+        width = payload.width,
+        height = payload.height,
+        border_color = payload.border_color,
+        events = payload.events,
+        auto_max_width = u8::from(payload.auto_max_width),
+        max_width = payload.max_width,
+        auto_max_height = u8::from(payload.auto_max_height),
+        max_height = payload.max_height,
+        horizontal_stretch = u8::from(payload.horizontal_stretch),
+        vertical_stretch = u8::from(payload.vertical_stretch),
+    ))
+}
+
+/// The `{4,…}` payload of a `<ProgressBarField>` (16 members, measured on 8.3.27.2214).
+pub struct NativeProgressBarPayload<'a> {
+    pub width: &'a str,
+    pub height: &'a str,
+    pub horizontal_stretch: bool,
+    pub vertical_stretch: bool,
+    pub min_value: &'a str,
+    pub max_value: &'a str,
+    pub orientation: &'a str,
+    pub representation: &'a str,
+    pub show_percent: bool,
+    pub border_color: &'a str,
+    pub auto_max_width: bool,
+    pub max_width: &'a str,
+    pub min_width: &'a str,
+    pub auto_max_height: bool,
+    pub max_height: &'a str,
+}
+
+pub fn format_progress_bar_payload(payload: &NativeProgressBarPayload<'_>) -> String {
+    format!(
+        "{{4,{width},{height},{stretch},{vertical_stretch},{min},{max},{orientation},{representation},{percent},{border_color},{auto_max_width},{max_width},{min_width},{auto_max_height},{max_height}}}",
+        width = payload.width,
+        height = payload.height,
+        stretch = u8::from(payload.horizontal_stretch),
+        vertical_stretch = u8::from(payload.vertical_stretch),
+        min = payload.min_value,
+        max = payload.max_value,
+        orientation = payload.orientation,
+        representation = payload.representation,
+        percent = u8::from(payload.show_percent),
+        border_color = payload.border_color,
+        auto_max_width = u8::from(payload.auto_max_width),
+        max_width = payload.max_width,
+        min_width = payload.min_width,
+        auto_max_height = u8::from(payload.auto_max_height),
+        max_height = payload.max_height,
+    )
 }
 
 /// The `{36,…}` payload of an input field, member by member.
@@ -4256,7 +4433,11 @@ pub fn format_pages_payload(
     // Member 3 is `<CurrentRowUse>`: absent 2, `DontUse` 1 (the exporter's
     // pages reader; ЛИМС КОРП `Catalogs/ПодключаемоеОборудование/Forms/
     // ФормаЭлемента` `Закладки`).
-    let current_row_use = root_code(current_row_use, &[("DontUse", "1")], "2")?;
+    let current_row_use = root_code(
+        current_row_use,
+        &[("Use", "0"), ("DontUse", "1"), ("Auto", "2")],
+        "2",
+    )?;
     const CODES: &[(&str, &str)] = &[
         ("None", "0"),
         ("TabsOnTop", "1"),
@@ -4410,6 +4591,7 @@ pub struct NativeTextDocumentPayload<'a> {
     pub vertical_stretch: bool,
     pub output: Option<&'a str>,
     pub back_color: &'a str,
+    pub border_color: &'a str,
     pub font: &'a str,
     pub auto_max_width: bool,
     pub max_width: &'a str,
@@ -4425,13 +4607,14 @@ pub fn format_text_document_payload(payload: &NativeTextDocumentPayload<'_>) -> 
         "0",
     )?;
     Some(format!(
-        "{{5,{width},{height},{horizontal},{vertical},{output},{{3,4,{{0}}}},{back_color},{{3,4,{{0}}}},{font},\
+        "{{5,{width},{height},{horizontal},{vertical},{output},{{3,4,{{0}}}},{back_color},{border_color},{font},\
          {auto_width},{max_width},0,{auto_height},{max_height},{events}}}",
         width = payload.width,
         height = payload.height,
         horizontal = u8::from(payload.horizontal_stretch),
         vertical = u8::from(payload.vertical_stretch),
         back_color = payload.back_color,
+        border_color = payload.border_color,
         font = payload.font,
         auto_width = u8::from(payload.auto_max_width),
         max_width = payload.max_width,

@@ -108,27 +108,31 @@ fn decode_reference_ids(node: &Brace, label: &str) -> Result<Vec<String>> {
             items.len().saturating_sub(2)
         );
     }
-    let mut out = Vec::with_capacity(count);
-    for entry in &items[2..] {
-        let fields = as_list(entry, label)?;
-        if fields.len() != 3 {
-            bail!(
-                "{label}: ref entry must have 3 fields, got {}",
-                fields.len()
-            );
-        }
-        if as_str(&fields[0], label)? != "#"
-            || as_atom(&fields[1], label)? != DESIGN_TIME_REFERENCE_CLASS_ID
-        {
-            bail!("{label}: invalid design-time reference header");
-        }
-        let target = as_list(&fields[2], label)?;
-        if target.len() != 2 || as_i64(&target[0], label)? != 1 {
-            bail!("{label}: invalid design-time reference target");
-        }
-        out.push(as_atom(&target[1], label)?.to_owned());
+    items[2..]
+        .iter()
+        .map(|entry| decode_reference_id(entry, label))
+        .collect()
+}
+
+fn decode_reference_id(entry: &Brace, label: &str) -> Result<String> {
+    let fields = as_list(entry, label)?;
+    let [marker, class, payload] = fields else {
+        bail!(
+            "{label}: ref entry must have 3 fields, got {}",
+            fields.len()
+        );
+    };
+    if as_str(marker, label)? != "#" || as_atom(class, label)? != DESIGN_TIME_REFERENCE_CLASS_ID {
+        bail!("{label}: invalid design-time reference header");
     }
-    Ok(out)
+    let [version, target] = as_list(payload, label)? else {
+        bail!("{label}: invalid design-time reference target");
+    };
+    let id = as_atom(target, label)?;
+    if as_i64(version, label)? != 1 {
+        bail!("{label}: invalid design-time reference target");
+    }
+    Ok(id.to_owned())
 }
 
 fn encode_design_time_ref_list(
@@ -606,6 +610,17 @@ fn encode_field_value(
     label: &str,
 ) -> Result<Brace> {
     match (value, kind) {
+        (IrValue::StoredList(list), kind) => {
+            let mut node = encode_field_value(
+                list.identities(),
+                kind,
+                profile,
+                &crate::list_storage::StoredIds,
+                label,
+            )?;
+            list.restore_wrapper(&mut node, kind, label)?;
+            Ok(node)
+        }
         (IrValue::Bool(b), ValueKind::Bool) => Ok(Brace::flag(*b)),
         (IrValue::Int(n), ValueKind::Int) => Ok(Brace::num(*n)),
         (IrValue::UInt(n), ValueKind::UInt) => Ok(Brace::atom(*n)),
@@ -909,6 +924,18 @@ pub fn decode_tuple_members(
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
                 let label = format!("{:?}.{}", schema.kind, field_id.0);
                 let val = match (spec.brace, spec.value_kind) {
+                    (_, kind)
+                        if resolver.retain_reference_lists()
+                            && crate::list_storage::supports(schema.kind, kind) =>
+                    {
+                        let value = decode_field_value(
+                            &items[index],
+                            kind,
+                            &crate::list_storage::StoredIds,
+                            &label,
+                        )?;
+                        crate::list_storage::retain(value, &items[index], kind, &label)?
+                    }
                     (_, ValueKind::CommandGroup) if schema.kind == ObjectKind::CommonCommand => {
                         IrValue::StoredCommandGroup(
                             crate::command_storage::StoredCommandGroup::decode(
@@ -1870,7 +1897,9 @@ pub fn decode_subsystem_row(
     resolver: &dyn RefResolver,
 ) -> Result<IrObject> {
     let mut object = decode_subsystem_with_child_ids(row, profile, resolver)?;
-    object.child_names = subsystem_child_names(&object, resolver)?;
+    if !resolver.retain_reference_lists() {
+        object.child_names = subsystem_child_names(&object, resolver)?;
+    }
     Ok(object)
 }
 
@@ -2003,15 +2032,17 @@ pub fn encode_subsystem_row(
         let own_full = resolver.name_of(&object.uuid);
         let mut uuids = Vec::with_capacity(object.child_names.len());
         for child_name in &object.child_names {
-            let uuid = own_full
-                .and_then(|own| resolver.uuid_of(&format!("{own}.Subsystem.{child_name}")))
-                .or_else(|| {
-                    resolver.uuid_of(&format!("Subsystem.{parent_name}.Subsystem.{child_name}"))
-                })
-                .or_else(|| resolver.uuid_of(&format!("Subsystem.{child_name}")))
-                .ok_or_else(|| {
-                    anyhow!("Subsystem.{parent_name}: unresolved child subsystem `{child_name}`")
-                })?;
+            // A known owner fixes the entire path, including its ancestors.
+            // Only a standalone resolver can require a shorter spelling.
+            let uuid = match own_full {
+                Some(own) => resolver.uuid_of(&format!("{own}.Subsystem.{child_name}")),
+                None => resolver
+                    .uuid_of(&format!("Subsystem.{parent_name}.Subsystem.{child_name}"))
+                    .or_else(|| resolver.uuid_of(&format!("Subsystem.{child_name}"))),
+            }
+            .ok_or_else(|| {
+                anyhow!("Subsystem.{parent_name}: unresolved child subsystem `{child_name}`")
+            })?;
             uuids.push(uuid.to_owned());
         }
         uuids
@@ -2474,10 +2505,14 @@ fn default_missing_field_value(
         return default_ir_value(spec.value_kind, default_xml, label);
     }
     match spec.value_kind {
-        ValueKind::Str | ValueKind::EventName | ValueKind::Shortcut | ValueKind::Handler => {
-            Ok(IrValue::Str(String::new()))
-        }
+        ValueKind::Str
+        | ValueKind::WrappedStr { .. }
+        | ValueKind::EventName
+        | ValueKind::Shortcut
+        | ValueKind::Handler => Ok(IrValue::Str(String::new())),
         ValueKind::Localized => Ok(IrValue::Localized(Vec::new())),
+        ValueKind::Picture => Ok(IrValue::Picture(crate::ir::PictureIr::Empty)),
+        ValueKind::KeyValueStringList => Ok(IrValue::KeyValueStrings(Vec::new())),
         ValueKind::EnumList(_) => Ok(IrValue::EnumList(Vec::new())),
         ValueKind::DesignTimeRef { .. } | ValueKind::WrappedDesignTimeRef { .. } => {
             Ok(IrValue::Ref(String::new()))
@@ -2522,12 +2557,11 @@ fn decode_functional_option_content(
         {
             bail!("{label}: invalid functional option content item header");
         }
-        let crate::ir::TypedValueIr::MdObjectRef(name) =
-            crate::typed_value::decode_typed_value_brace(reference, resolver)?
-        else {
-            bail!("{label}: expected a metadata reference");
-        };
-        out.push(name);
+        let uuid = decode_reference_id(reference, label)?;
+        if !is_uuid(&uuid) || uuid == NIL_UUID {
+            bail!("{label}: missing functional option content target");
+        }
+        out.push(crate::typed_value::resolve_name_or_raw(&uuid, resolver)?);
     }
     Ok(out)
 }
@@ -2538,10 +2572,11 @@ fn encode_functional_option_content(refs: &[String], resolver: &dyn RefResolver)
     out.push(Brace::num(0));
     out.push(Brace::num(refs.len() as i64));
     for name in refs {
-        let reference = crate::typed_value::encode_typed_value_brace(
-            &crate::ir::TypedValueIr::MdObjectRef(name.clone()),
-            resolver,
-        )?;
+        let id = crate::typed_value::resolve_uuid_or_explicit(name, resolver)?;
+        if id == NIL_UUID {
+            bail!("FunctionalOption.Content: missing target");
+        }
+        let reference = crate::typed_value::metadata_ref_uuid(&id);
         out.push(brace_list![
             Brace::str("#"),
             Brace::uuid(CONTENT_ITEM_TYPE),

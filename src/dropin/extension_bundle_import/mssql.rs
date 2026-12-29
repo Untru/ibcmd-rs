@@ -20,6 +20,7 @@ use sha2::Sha256;
 #[path = "mssql_activation.rs"]
 mod activation_writer;
 pub(super) use activation_writer::apply_existing;
+pub(crate) use activation_writer::first::{apply_first, stage_xml_first};
 #[cfg(test)]
 #[path = "mssql_tests.rs"]
 mod tests;
@@ -350,10 +351,12 @@ fn year_offset(read: &mut impl ReadRows) -> Result<i32> {
 fn capture(
     sql: &SqlExec,
     counts: &BTreeMap<&'static str, u64>,
-    database: &str,
+    common: &Common,
+    config: &ConnectionConfig,
     input: &mut Input,
     temporary: Option<&Path>,
 ) -> Result<Capture> {
+    let database = &config.db_name;
     let client = sql
         .client()
         .context("extension stage requires held built-in SQL Server reader")?;
@@ -370,6 +373,31 @@ fn capture(
         counts["_ExtensionsInfo"],
         counts["_ExtensionsInfoNGS"],
     )?)?;
+    if inventory.is_empty()
+        && let Input::Named { name, archive, .. } = input
+    {
+        ensure!(
+            crate::dropin::first_profile::existing_platform(common, config)?
+                .is_some_and(|p| p.display() == "8.3.27.2214"),
+            "first SQL installation requires explicit 8.3.27.2214"
+        );
+        let plan = activation_writer::first::plan_stage(
+            sql,
+            config,
+            counts,
+            name,
+            None,
+            Some(archive),
+            temporary,
+        )?;
+        return Ok(Capture {
+            ids,
+            counts: counts.clone(),
+            hash,
+            offset,
+            plan,
+        });
+    }
     input.require_inventory(&inventory)?;
     let mut plan = StagePlan::default();
     if !inventory.is_empty() {
@@ -508,7 +536,7 @@ pub(super) fn stage(
         "invalid local SQL Server target"
     );
     let captured = with_mssql_extension_stage_reader(common, config, |sql, counts| {
-        capture(sql, counts, database, input, temporary)
+        capture(sql, counts, common, config, input, temporary)
     })?;
     input.verify()?;
     if captured.plan.rows.is_empty() {

@@ -908,6 +908,25 @@ impl WriteSession {
             table: "CONFIGCASSAVE",
             rows: prepared,
         });
+        self.publish_extension_at_snapshot_guarded(
+            source_identity,
+            mutations,
+            registry,
+            expected_counter,
+            check,
+        )
+    }
+
+    /// Publish the held extension registry and its complete set of dependent
+    /// changes, including table definitions, in a single verified generation.
+    pub fn publish_extension_at_snapshot_guarded<'a>(
+        self,
+        source_identity: &str,
+        mut mutations: Vec<Mutation<'a>>,
+        registry: &'a [Row],
+        expected_counter: u32,
+        check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<Vec<ReplaceReport>> {
         mutations.push(Mutation::Rows {
             table: "_EXTENSIONSINFO",
             rows: registry,
