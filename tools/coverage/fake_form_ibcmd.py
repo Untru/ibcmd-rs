@@ -308,6 +308,49 @@ def dynamic_list_record(root, instance):
             '{items,' + table_record + '},{parameters},{commands}}')
 
 
+def check_extension(src, db, name, forms):
+    base = json.loads((db / "forms").read_text())
+    config = ET.parse(src / "Configuration.xml").getroot()[0]
+    props = config.find("{*}Properties")
+    assert props.findtext("{*}Name") == name
+    assert props.findtext("{*}ObjectBelonging") == "Adopted"
+    assert props.findtext("{*}ConfigurationExtensionPurpose") == "Customization"
+    assert props.findtext("{*}KeepMappingToExtendedConfigurationObjectsByIDs") == "true"
+    assert {x.text for x in config.findall("{*}ChildObjects/{*}CommonForm")} == forms.keys()
+    language = ET.parse(src / "Languages/English.xml").getroot()[0]
+    assert language.findtext("{*}Properties/{*}ExtendedConfigurationObject") == (db / "language").read_text()
+    for form, (uid, xml) in forms.items():
+        meta = ET.parse(src / "CommonForms" / (form + ".xml")).getroot()
+        assert meta.get("version") == ET.fromstring(xml).get("version")
+        assert meta[0].findtext("{*}InternalInfo/{*}PropertyState/{*}State") == "Extended"
+        props = meta[0].find("{*}Properties")
+        assert props.findtext("{*}ObjectBelonging") == "Adopted"
+        assert props.findtext("{*}ExtendedConfigurationObject") == base[form][0] != uid
+        original = ET.fromstring(base[form][1])
+        assert original.find("{*}BaseForm") is None
+        for path in ("Events/Event", "Commands/Command", "Attributes/Attribute", "ChildItems/InputField"):
+            assert original.find("{*}" + path.replace("/", "/{*}")) is not None
+
+
+def adopted_record(root):
+    def binding(node):
+        mode = node.get("callType")
+        handler = json.dumps(node.text)
+        if mode == "After":
+            return ['""', "2", "0", handler, "1"]
+        return [handler, "1", {"Before": "0", "Override": "2", "ChangeAndValidate": "3"}[mode]]
+
+    event = binding(root.find("{*}Events/{*}Event"))
+    first, *extra = root.findall("{*}Commands/{*}Command/{*}Action")
+    action = binding(first)
+    if extra:
+        action[1] = "2"
+        action.extend([json.dumps(extra[0].text), "1"])
+    width = root.findtext("{*}BaseForm/{*}Width")
+    return record(["4", record([record(event)]), '""', "{0}", "{0}", record([record(action)]),
+                   "{0}", "{0}", "1", record(["4", record([width])]), "0"])
+
+
 def main():
     db = Path(sys.argv[sys.argv.index("--db-path") + 1])
     data = Path(sys.argv[sys.argv.index("--data") + 1])
@@ -320,6 +363,11 @@ def main():
         if not Path(os.environ[key]).samefile(db.parent):
             raise SystemExit(key + " outside scratch directory")
     action = sys.argv[2] if sys.argv[2] == "create" else sys.argv[3]
+    extension = next((x.split("=", 1)[1] for x in sys.argv if x.startswith("--extension=")), None)
+    if extension:
+        assert action in ("import", "save", "export") and sys.argv[-2] == "--extension=" + extension
+        if action == "save":
+            assert destination.suffix == ".cfe"
     with (db.parent / "calls").open("a") as log:
         print(action, file=log)
     if action == "create":
@@ -334,11 +382,24 @@ def main():
             xml = (file.parent / name / "Ext/Form.xml").read_text(encoding="utf-8-sig")
             uid = ET.parse(file).getroot()[0].get("uuid")
             forms[name] = (uid, xml)
-        (db / "forms").write_text(json.dumps(forms))
-    forms = json.loads((db / "forms").read_text())
+        if extension:
+            check_extension(destination, db, extension, forms)
+        elif action == "create" and "--apply" in sys.argv:
+            assert "--import" in sys.argv
+            language = ET.parse(destination / "Languages/English.xml").getroot()[0]
+            (db / "language").write_text(language.get("uuid"))
+        (db / (extension or "forms")).write_text(json.dumps(forms))
+    forms = json.loads((db / (extension or "forms")).read_text())
     members = {}
     for name, (uid, xml) in forms.items():
         root = ET.fromstring(xml)
+        if extension and action == "import" and os.environ.get("FAKE_REJECT_EXTENSION") and (
+                root.find("{*}Events/{*}Event").get("callType") == "ChangeAndValidate"):
+            (db / "broken").touch()
+            print("[ERROR]", destination / "CommonForms" / name / "Ext/Form.xml",
+                  "unknown property\ncontinued detail", file=sys.stderr)
+            print("[INFO] final import context")
+            return 2
         fault = root.findtext("{*}Fault")
         if action in ("create", "import") and fault in ("reject", "crash", "hang", "mystery"):
             (db / "broken").touch()
@@ -358,7 +419,9 @@ def main():
         # body; every other form keeps the event or the plain attribute record.
         dynamic = dynamic_list_parts(root) is not None
         body = None if dynamic else event_record(root)
-        if body:
+        if extension:
+            body = adopted_record(root)
+        elif body:
             xml = ET.tostring(root, encoding="unicode")
         if action == "export":
             out = destination / "CommonForms" / name / "Ext"

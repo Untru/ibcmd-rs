@@ -56,7 +56,9 @@ SPECIAL = {
 # A scene host names the declaration it measures; the element that carries it
 # is shared with another host. Only the locators read this map, so a scene host
 # stays a separate coordinate in the report.
-HOST_TAG = {"DynamicListAttribute": "Attribute", "DynamicListTable": "Table",
+ADOPTED = ("AdoptedForm", "AdoptedEvent", "AdoptedCommand")
+HOST_TAG = {**dict.fromkeys(ADOPTED, "Form"),
+            "DynamicListAttribute": "Attribute", "DynamicListTable": "Table",
             "DynamicListForm": "Form", "CatalogForm": "Form",
             "ChartOfCharacteristicTypesForm": "Form", "DocumentForm": "Form",
             "ReportForm": "Form", "SettingsComposerForm": "Form",
@@ -230,7 +232,7 @@ def record(tree, host, identifier):
                 if isinstance(form, list):
                     # The panels and the attributes' settings are siblings of
                     # the root record (form-writer: format_native_form_body).
-                    if host in ("CommandInterfaceForm", "ConditionalAppearanceForm"):
+                    if host in ("CommandInterfaceForm", "ConditionalAppearanceForm", *ADOPTED):
                         return "", tree
                     return next((p, node) for p, node in walk(tree) if node is form)
         raise Uncertain("unknown form envelope")
@@ -1081,6 +1083,10 @@ def summarize(rows):
     result = {k: first[k] for k in ("hostKind", "modelType", "xmlTag", "feature")}
     result["probes"] = {r["label"]: {k: v for k, v in r.items() if k not in ("containers", "containerNoise")}
                         for r in rows}
+    if first["hostKind"] in ADOPTED:
+        messages = {r["label"]: r["message"] for r in rows if r.get("message")}
+        if messages:
+            result["diagnostics"] = messages
     result["shapeEvidence"] = first.get("shapeEvidence", "repository")
     result["outsideRecord"] = {r["label"]: r["outsideRecord"] for r in rows if r.get("outsideRecord")}
     result["normalized"] = {k: v for r in rows for k, v in r.get("normalized", {}).items()}
@@ -1143,6 +1149,12 @@ def summarize(rows):
     for path, edits in by_path.items():
         if len({d["control"] for d in edits}) == 1 and len({d["probe"] for d in edits}) > 1:
             return dict(result, status="ambiguous", reason="varying probe on calibration noise " + path)
+    # Before is itself a probe against Override. Use its observed output as
+    # the common baseline only when the other controls have that exact XML.
+    call_type = first["hostKind"] in ADOPTED and first["xmlTag"] == "@callType"
+    if call_type and len(accepted) > 1:
+        accepted = [dict(r, controlSha256=r["inputSha256"], diffs=[], containers=r["containers"][-1:])
+                    if r["label"] == "enum_Before" else r for r in accepted]
     shapes = {(r["xmlTag"], r.get("controlSha256")) for r in accepted}
     # Different singleton names require the same handler transition.
     if len(shapes) > 1 and not all(
@@ -1229,6 +1241,11 @@ def summarize(rows):
             for row in accepted if row["status"] == "measured" or row["label"] in defaults
             or row.get("xmlExport") == "present"
         }
+        if call_type and status in ("measured_container", "region"):
+            # After can move a handler into a second binding. A scalar code
+            # from the primary slot alone would incorrectly map it to Before.
+            result["enumMap"] = {label[5:]: {result["containerSlot"]: body}
+                                 for label, body in result.get("containerValues", {}).items()}
         # A pair that moved stores the literal just as a slot does, so the map
         # keeps the whole domain of an enum the platform keeps in a bag.
         for key, mapping in bag_values.items():
@@ -1332,7 +1349,7 @@ def reason_class(text):
     return "other"
 
 
-def diagnostic(text, root=None):
+def diagnostic(text, root=None, *, multiline=False):
     start = r"(?i)(?:file:/{0,3}|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
     end = r"""[^:\r\n"'<>]*?(?:\.(?:xml|bsl|1cd|cf|exe|log)\b|(?=:\s))"""
     text = re.sub(start + end, "<path>", text)
@@ -1342,6 +1359,8 @@ def diagnostic(text, root=None):
     for key in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
         if os.environ.get(key):
             text = re.sub(re.escape(os.environ[key]), "<private>", text, flags=re.I)
+    if multiline:
+        return text
     return " | ".join(line.strip() for line in text.splitlines() if line.strip())
 
 
@@ -1518,6 +1537,7 @@ class Native(fo.IbcmdBatchSession):
         self.archive = None
         self.cleanup_limit = 60
         self.scene = None
+        self.base_names = set()
 
     def remove(self, path):
         if remove_scratch(path, self.cleanup_limit):
@@ -1687,7 +1707,7 @@ class Native(fo.IbcmdBatchSession):
             refs = option_metadata(src_dir, self.profile.xml_version)
             xml = xml.replace("</ChildObjects>", refs + "</ChildObjects>")
         config.write_text(xml, encoding="utf-8-sig")
-        if self.scene:
+        if self.scene and self.scene != "extension":
             scene_module().write_metadata(src_dir, self.profile.xml_version, self.scene)
 
     def attempt(self, directory, forms):
@@ -1701,18 +1721,42 @@ class Native(fo.IbcmdBatchSession):
             attempt = self.archive.directory / f"attempt-{start:08}-{uuid.uuid4().hex}.json"
             entry = dict(inputs={n: self.archive.store(x) for n, x in forms.items()}, outputs={})
             save(attempt, entry)
-        self._write_config_tree(src, named)
+        selector = []
+        if self.scene == "extension" and named:
+            extension = scene_module().extension
+            selector = ["--extension=" + extension.NAME]
+            cf = cf.with_suffix(".cfe")
+            base = directory / "base"
+            extension.write_trees(self, src, base, named)
+            if self.initialized and not named.keys() <= self.base_names:
+                self.reset()
+            if not self.initialized:
+                # Publish the base before adopting its objects. Keep the
+                # extension staged for both save and export.
+                result = self.invoke(["create"], "--apply", "--force", "--import", base)
+                if result.returncode:
+                    raise NativeError("create", (result.stderr + "\n" + result.stdout).strip()
+                                      or f"exit {result.returncode}")
+                self.base_names = set(named)
+                self.initialized = True
+        else:
+            self._write_config_tree(src, named)
         if self.initialized:
-            result = self.invoke(["config", "import"], src)
+            result = self.invoke(["config", "import"], *selector, src)
         else:
             result = self.invoke(["create"], "--import", src)
         if result.returncode:
+            if selector:
+                message = (result.stderr + "\n" + result.stdout).strip()
+                if crashed(result.returncode, message):
+                    raise NativeError("import", message or f"exit {result.returncode}")
+                return {}, message
             message = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
             return {}, import_failure(result.returncode, message)
         self.initialized = True
         export.mkdir()
         def perform(operation, path):
-            result = self.invoke(["config", operation], path)
+            result = self.invoke(["config", operation], *selector, path)
             if result.returncode:
                 detail = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
                 raise NativeError(operation, detail or f"exit {result.returncode}")
@@ -1815,7 +1859,10 @@ class Native(fo.IbcmdBatchSession):
                     self.save_isolation()
             except NativeError as exc:
                 stage, error = exc.stage, str(exc).removeprefix(exc.stage + ": ")
-            entries = error_entries(error) or ["empty diagnostic"]
+            # A single import can emit one form path, then unrelated context
+            # on either stream. Isolate before attributing the entire message.
+            extension_import = self.scene == "extension" and stage in (None, "import", "create")
+            entries = [error] if extension_import else error_entries(error) or ["empty diagnostic"]
             if re.search(r"access (?:is )?denied|permission denied|disk (?:is )?full|no space left|"
                          r"not enough space|licen[sc]e|отказано в доступе|недостаточно места|лицензи",
                          "\n".join(entries), re.I):
@@ -1829,7 +1876,7 @@ class Native(fo.IbcmdBatchSession):
                 self.baseline_checked = True
             bad, group, hints = {}, None, set()
             for entry in entries:
-                hits = suspects(entry, pending, self.form_types)
+                hits = set() if extension_import else suspects(entry, pending, self.form_types)
                 if 1 < len(hits) < len(pending) and (not group or len(hits) < len(group)):
                     group = hits
                 if len(pending) == 1:
@@ -1871,7 +1918,7 @@ class Native(fo.IbcmdBatchSession):
                     refused.update(failed)
                 return accepted, refused
             for name, messages in bad.items():
-                message = diagnostic("\n".join(messages), self.root)
+                message = diagnostic("\n".join(messages), self.root, multiline=extension_import)
                 if stage == "export" and (case := self.form_cases.get(name)):
                     self.export_failures.add(case.key)
                     self.save_isolation()
@@ -1883,7 +1930,8 @@ class Native(fo.IbcmdBatchSession):
 def calibrate(session, cases):
     # Include both the empty host and every context, including fallback shapes.
     hosts = sorted({c.host for c in cases})
-    base = {h: render("", h, session.profile.xml_version, "Baseline", "", "") for h in hosts}
+    base = {h: (next(c.control for c in cases if c.host == h) if h in ADOPTED else
+                render("", h, session.profile.xml_version, "Baseline", "", "")) for h in hosts}
     controls = {fo.sha256_text(xml): xml for xml in base.values()}
     contexts = {h: set() for h in hosts}
     for case in cases:
@@ -2831,6 +2879,8 @@ def sources(scene=None):
     if scene:
         # The later scenes build on the dynamic list module.
         paths += [Path(scene_module().__file__), Path(scene_module().lists.__file__)]
+        if scene == "extension":
+            paths.append(Path(scene_module().extension.__file__))
     return {p.name: fo.sha256_file(p) for p in paths}
 
 
@@ -3605,13 +3655,15 @@ def merge_scenes(folders, out):
         raise ValueError("expected the same nonempty set of builds in every results directory")
     catalogue = inventory()
     plan = scene_module().plan(catalogue, "all")
-    stage2 = {k: plan[k] for k, row in catalogue.items()
-              if row.get("reason") == "stage 2" and plan[k]["account"] != "stage1"}
-    required = set(scene_module().SCENES) - {"all"}
+    original = {k: plan[k] for k, row in catalogue.items()
+                if row.get("reason") == "stage 2" and plan[k]["account"] != "stage1"}
+    allowed = set(scene_module().SCENES) - {"all"}
+    required = allowed - {"extension"}
     stored = ("measured", "measured_bag", "measured_container", "multi_slot")
     fields = ("platform", "xmlVersion", "ibcmdSha256", "compatibilityMode")
     reports = {}
     for filename in sorted(files[0]):
+        stage2 = original.copy()
         version = filename[len("slim-"):-len(".json")]
         inputs = [read(folder / filename) for folder in folders]
         first = inputs[0]
@@ -3627,9 +3679,11 @@ def merge_scenes(folders, out):
                     or report["schemaVersion"] != first["schemaVersion"] or report["source"] != source):
                 raise ValueError(f"inconsistent build facts for {version}")
             names = {row["scene"] for row in report["features"].values() if row["account"] == "scene"}
-            if len(names) != 1 or not names <= required or names & scenes.keys():
+            if len(names) != 1 or not names <= allowed or names & scenes.keys():
                 raise ValueError(f"expected one distinct scene per directory for {version}")
             name, = names
+            if name == "extension":
+                stage2.update(scene_module().with_places(scene_module().extension.declarations(catalogue)))
             scene = {k: platform[k] for k in ("pathBase", "insertionPoints", "bagKeyFeatures", "stats", "records")}
             scenes[name] = dict(scene, provenance=report["provenance"])
             for record in scene["records"]:
@@ -3646,7 +3700,7 @@ def merge_scenes(folders, out):
                                      or ", ".join(f"{n} {s}" for s, n in record.get("attemptCounts", {}).items()))
                     if not row["reason"]:
                         raise ValueError(f"missing reason for feature {key} in {version}")
-        if scenes.keys() != required:
+        if not required <= scenes.keys():
             raise ValueError(f"missing scenes for {version}: {sorted(required - scenes.keys())}")
         for key, row in stage2.items():
             if key not in features:
@@ -4001,7 +4055,7 @@ def main(argv=None):
             cmd.add_argument("--platforms", nargs="+", required=True, metavar="BUILD:XML")
         if action in ("plan", "run"):
             cmd.add_argument("--scene", choices=scene_module().SCENES,
-                             help="collect one scene or all scenes in one work directory")
+                             help="all combines the four configuration scenes. Run extension separately.")
     cmd = commands.add_parser("merge-scenes")
     cmd.add_argument("--in", dest="folders", type=Path, nargs="+", required=True)
     cmd.add_argument("--out", type=Path, required=True)

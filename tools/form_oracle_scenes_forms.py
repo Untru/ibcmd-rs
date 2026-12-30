@@ -8,8 +8,9 @@ The scene inventory describes XML inputs, never a claim of native acceptance.
 import form_oracle as fo
 import form_oracle_rest as rest
 import form_oracle_scenes as lists
+import form_oracle_extension as extension
 
-SCENES = (lists.SCENE, "forms", "commands", "values", "all")
+SCENES = (lists.SCENE, "forms", "commands", "values", "extension", "all")
 GROUPS = (lists.GROUP, lists.OTHER_GROUP)
 FOLDERS = "useForFoldersAndItems"
 EXCLUDED = "FormStandardCommandSource.excludedCommands"
@@ -76,6 +77,9 @@ FEATURES = {"forms": FORMS, "commands": COMMANDS, "values": VALUES}
 
 ROOT_SHIFT = " Root positions are for this control and shift with bag size and child count."
 PLACES = {
+    extension.BASE: dict(place={"AdoptedForm": ["[9]"]},
+                         note="Whole BaseForm after flag [8]. form_extension.rs adopted_base_record_slot "
+                              "returns trailing[6]. Only the snapshot Width varies."),
     "Form.commandInterface": dict(place={"CommandInterfaceForm": ["[6]", "[7]"]},
                                   note="Navigation panel and command bar. This probe fills only the panel."),
     "FormCommandInterface.navigationPanel": dict(place={"CommandInterfaceForm": ["[6]"]},
@@ -135,6 +139,8 @@ SCENE_DOMAINS = {"forms": ("FoldersAndItemsUse", "AutoTimeMode", "PostingModeUse
 
 
 def declare_domains(literals, scene):
+    if scene == "extension":
+        literals.declare("ExtendedMethodCallType", extension.CALL_TYPES, extension.SOURCE)
     if scene in (lists.SCENE, "all"):
         lists.declare_domains(literals)
     for name, domains in SCENE_DOMAINS.items():
@@ -186,6 +192,8 @@ def disposition(key):
 def plan(inventory, scene):
     if scene not in SCENES:
         raise ValueError("unknown scene: " + scene)
+    if scene == "extension":
+        return with_places({**inventory, **extension.declarations(inventory)})
     result = lists.plan(inventory) if scene in (lists.SCENE, "all") else dict(inventory)
     if scene == lists.SCENE:
         return result
@@ -215,6 +223,8 @@ def plan(inventory, scene):
 
 def path_base(scene):
     note = lists.path_base(scene)
+    if scene == "extension":
+        note += " Adopted forms use the full .cfe form envelope."
     if scene in ("commands", "values", "all"):
         note += " CommandInterfaceForm and ConditionalAppearanceForm use the full form envelope."
     return note
@@ -599,6 +609,8 @@ def value_cases(version, row, emit, literals):
 
 
 def cases(plan, version, literals, scene):
+    if scene == "extension":
+        return list(extension.cases(plan, version))
     out = lists.cases(plan, version, literals) if scene in (lists.SCENE, "all") else []
 
     def emit(host, template, label, fragment, *, control="", alternative=None):
