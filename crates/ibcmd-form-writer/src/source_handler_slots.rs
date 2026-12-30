@@ -4,8 +4,7 @@
 //! The projection itself is
 //! [`ibcmd_xml::source_defaults::project_form_handler_slots`], which walks the
 //! document; the rules it applies are this writer's own: whether the source is
-//! an extension's adopted form (it carries a `<BaseForm>`, which
-//! [`crate::adopted_form::split_form_base_xml`] answers) and whether the form
+//! an extension's adopted form (by descriptor or snapshot) and whether the form
 //! keeps a single command slot ([`crate::commands_keep_one_slot`]).
 
 /// The source `Form.xml` with every handler list replaced by the list the
@@ -18,10 +17,19 @@
 /// a command of an 8.5.4 (Designer XML 2.22) ordinary form keeps a single
 /// slot. Only the expected source is ever projected.
 pub fn project_form_handler_slots(expected: &[u8]) -> Option<Vec<u8>> {
+    project_form_handler_slots_with_adoption(expected, false)
+}
+
+/// Extension readback also knows the form descriptor's ObjectBelonging.
+pub fn project_form_handler_slots_with_adoption(
+    expected: &[u8],
+    descriptor_adopted: bool,
+) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(expected).ok()?;
     let adopted = crate::adopted_form::split_form_base_xml(text)
         .ok()?
-        .is_some();
+        .is_some()
+        || descriptor_adopted;
     ibcmd_xml::source_defaults::project_form_handler_slots(
         expected,
         ibcmd_xml::source_defaults::FormHandlerListRules {

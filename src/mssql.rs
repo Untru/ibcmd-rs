@@ -7289,6 +7289,7 @@ fn prepare_form_body_row(
     } else {
         (None, false)
     };
+    let descriptor_adopted = crate::extension::build::form_descriptor_adopted(descriptor)?;
     let pack_from_source = || {
         if let Some(inherited) = inherited_form.as_deref() {
             ibcmd_form_writer::pack_native_adopted_form_with_bindings_options(
@@ -7301,12 +7302,13 @@ fn prepare_form_body_row(
                 adopted_extended,
             )
         } else {
-            ibcmd_form_writer::pack_native_form_body_blob_for_patch(
+            ibcmd_form_writer::pack_native_form_body_blob_options(
                 &form_xml,
                 module_text.as_deref(),
                 source.map(|source| source as &dyn MetadataSource),
                 Some(native_items_root.as_path()),
                 base.as_deref(),
+                descriptor_adopted,
             )
         }
     };
@@ -12287,6 +12289,55 @@ mod tests {
 
         assert!(error.to_string().contains("unsupported Form body"));
         assert!(error.to_string().contains("XML dialect 2.23"));
+    }
+
+    #[test]
+    fn descriptor_controls_ordinary_command_storage_without_a_snapshot() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("ibcmd-form-slots-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        let properties = test_simple_metadata_properties(
+            "CommonForm",
+            "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+            "Item",
+        );
+        let axes = super::mssql_compile_axes(ibcmd_core::version::XmlDialect::parse("2.22")?);
+        for events in [
+            "",
+            r#"<Events><Event name="OnOpen" callType="After">Open</Event></Events>"#,
+        ] {
+            fs::write(
+                &form,
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"><AutoCommandBar name="FormCommandBar" id="-1"/>{events}<Commands><Command name="Run" id="1000001"><Action callType="After">Finish</Action><Action>Start</Action></Command></Commands></Form>"#
+                ),
+            )?;
+            for status in ["Own", "Adopted"] {
+                let descriptor = format!(
+                    "<MetaDataObject><CommonForm><Properties><ObjectBelonging>{status}</ObjectBelonging><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"
+                );
+                fs::write(&metadata, &descriptor)?;
+                let rows = super::prepare_form_body_row(
+                    &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+                    "",
+                    &metadata,
+                    descriptor.as_bytes(),
+                    &properties,
+                    None,
+                    &axes,
+                )?;
+                let plain = String::from_utf8(crate::module_blob::inflate_raw(&rows[0].blob)?)?;
+                assert!(plain.contains(r#""Start",3,0,0,"#));
+                assert_eq!(
+                    plain.contains(r#",2,0,"Finish",1,0,2}"#),
+                    status == "Adopted",
+                    "{plain}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

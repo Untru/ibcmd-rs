@@ -164,7 +164,15 @@ pub fn compile_adopted_form_body_base_free(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<Option<String>> {
-    compile_adopted_form_body_with_inherited(form_xml, module_text, source, items_root, None, false)
+    compile_adopted_form_body_with_inherited(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        None,
+        false,
+        false,
+    )
 }
 
 pub(super) fn compile_adopted_form_body_with_inherited(
@@ -174,6 +182,7 @@ pub(super) fn compile_adopted_form_body_with_inherited(
     items_root: Option<&Path>,
     inherited_form: Option<&crate::FormXmlBodyProperties>,
     anonymous_skeleton_services: bool,
+    descriptor_adopted: bool,
 ) -> Result<Option<String>> {
     let xml = std::str::from_utf8(form_xml).context("Form.xml is not UTF-8")?;
     let split = split_form_base_xml(xml)?;
@@ -185,10 +194,7 @@ pub(super) fn compile_adopted_form_body_with_inherited(
     }
     let (own_xml, call_types) = without_adoption(xml)?;
     let anonymous_skeleton_services = anonymous_skeleton_services && split.is_none();
-    // `split` still holds the base form here, so this is whether the source
-    // carried one: an adopted form keeps the two command action slots, an
-    // ordinary form with event interceptors the single slot 8.5.4 gives it.
-    let adopted = split.is_some();
+    let adopted = split.is_some() || descriptor_adopted;
     let compile = |xml: &str, module| {
         if inherited_form.is_some() && !crate::form::load_8_5_1::is_xml_2_21_form(xml.as_bytes()) {
             crate::compile_native_form_body_8_3_with_bindings(

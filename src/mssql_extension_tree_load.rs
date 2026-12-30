@@ -1029,7 +1029,14 @@ fn descriptor_readback(
 /// handler lists projected onto the shape the platform writes back (the
 /// primary slot and then `After`, each with its own call type). Only the
 /// source side is projected, and only after the plain comparison failed.
-fn exported_form_matches(source: &[u8], output: &[u8], document: bool, active: &Path) -> bool {
+fn exported_form_matches(
+    source: &[u8],
+    output: &[u8],
+    document: bool,
+    active: &Path,
+    root: &Path,
+    relative: &str,
+) -> bool {
     let equal = |expected: &[u8]| {
         ibcmd_xml::source_defaults::extension_form_equal(expected, output, document)
             || std::fs::read(active).is_ok_and(|active| {
@@ -1039,7 +1046,7 @@ fn exported_form_matches(source: &[u8], output: &[u8], document: bool, active: &
             })
     };
     equal(source)
-        || ibcmd_form_writer::project_form_handler_slots(source)
+        || crate::extension::build::project_extension_handler_slots(root, relative, source)
             .is_some_and(|projected| equal(&projected))
 }
 
@@ -1101,6 +1108,8 @@ fn verify_export(
                             &right,
                             path.starts_with("Documents/"),
                             &expected.active_export.join(path),
+                            expected.root_of(path),
+                            path,
                         ))
                     || expected.preserves_common_form_state(path, &left, &right, &back)
                     || (path.ends_with(".xml")
@@ -1689,6 +1698,57 @@ mod versioned;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_form_comparison_checks_projected_handlers_and_service_ids() -> Result<()> {
+        let scratch = Scratch::new("handler-slots");
+        std::fs::create_dir_all(&scratch.0)?;
+        let active = scratch.0.join("active.xml");
+        let path = "Example/Ext/Form.xml";
+        let descriptor = scratch.0.join("Example.xml");
+        let form = |handlers: &str, tip: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><Events>{handlers}</Events><ChildItems><Table name="T" id="1">{tip}</Table></ChildItems></Form>"#
+            )
+        };
+        let before = r#"<Event name="OnOpen" callType="Before">Start</Event>"#;
+        let after = r#"<Event name="OnOpen" callType="After">Finish</Event>"#;
+        let tip = r#"<ExtendedTooltip name="TExtendedTooltip" id="15"/>"#;
+        let source = form(&format!("{after}{before}"), "");
+        let actual = form(&format!("{before}{after}"), tip);
+        std::fs::write(
+            &descriptor,
+            "<MetaDataObject><CommonForm><Properties><ObjectBelonging>Adopted</ObjectBelonging></Properties></CommonForm></MetaDataObject>",
+        )?;
+        let compare = |input: &str, output: &str| {
+            exported_form_matches(
+                input.as_bytes(),
+                output.as_bytes(),
+                false,
+                &active,
+                &scratch.0,
+                path,
+            )
+        };
+        assert!(!compare(&source, &actual));
+        std::fs::write(
+            &active,
+            form(
+                before,
+                &tip.replace("TExtendedTooltip", "TРасширеннаяПодсказка"),
+            ),
+        )?;
+        assert!(compare(&source, &actual));
+        assert!(compare(&form(&format!("{before}{after}"), ""), &actual));
+        for bad in [
+            actual.replace("After", "Override"),
+            actual.replace("Finish", "Other"),
+            actual.replace("15", "16"),
+        ] {
+            assert!(!compare(&source, &bad));
+        }
+        Ok(())
+    }
 
     #[test]
     fn readback_reports_every_rejected_file() {
