@@ -58,13 +58,13 @@ pub(super) fn check_environment(
     } else {
         core
     };
-    for name in REGISTRIES {
+    for (name, role) in REGISTRIES {
         let view = schema.named(name)?;
         for table in physical_tables(&view)? {
             let mut definition = super::tables::definition(&schema, &table)?;
             let native_name = definition.name.to_uppercase();
             // The restored File index carries a trailing @ absent from the logical HPK.
-            if separated && name.starts_with("ExtensionsInfo") {
+            if separated && role == RegistryRole::Info {
                 let hpk = definition
                     .indexes
                     .first_mut()
@@ -101,11 +101,17 @@ pub(super) fn check_environment(
     Ok(())
 }
 
-const REGISTRIES: [&str; 4] = [
-    "ExtensionsInfo",
-    "ExtensionsInfoNGS",
-    "ExtensionsRestruct",
-    "ExtensionsRestructNGS",
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistryRole {
+    Info,
+    Restruct,
+}
+
+const REGISTRIES: [(&str, RegistryRole); 4] = [
+    ("ExtensionsInfo", RegistryRole::Info),
+    ("ExtensionsInfoNGS", RegistryRole::Info),
+    ("ExtensionsRestruct", RegistryRole::Restruct),
+    ("ExtensionsRestructNGS", RegistryRole::Restruct),
 ];
 
 fn separator_number(name: &str, prefix: &str) -> Result<u32> {
@@ -145,35 +151,47 @@ fn separated_schema(
     let published = DbSchema::parse_strict(&source.published_schema)?;
     let mut entries = Vec::new();
     let mut numbers = std::collections::BTreeSet::new();
-    for name in REGISTRIES {
+    for (name, role) in REGISTRIES {
         let mut entry =
             core.tables()[core.position(name).context("missing core registry")?].clone();
-        let table = entry.as_list_mut().context("invalid core registry")?;
-        let fields = table[4].as_list_mut().context("invalid core fields")?;
-        fields.push(
+        let count = core.named(name)?.fields()?.len();
+        let additions = [
             FieldEntry::new(
                 &format!("DataSeparationUse{flag}"),
                 false,
                 vec![TypeEntry::new("L", 0, 0, "", 0)],
-            )
-            .to_brace(),
-        );
-        fields
-            .push(FieldEntry::new(&value, true, vec![TypeEntry::new("N", 7, 0, "", 0)]).to_brace());
-        fields[0] = Brace::atom(fields.len() - 1);
-        if name.starts_with("ExtensionsInfo") {
-            table[9] = Brace::list(vec![
-                Brace::num(1),
-                Brace::list(vec![Brace::list(vec![Brace::num(1), Brace::str(&value)])]),
-            ]);
-        } else {
-            let indexes = table[6].as_list_mut().context("invalid core indexes")?;
-            let first = indexes[1].as_list_mut().context("invalid core index")?;
-            first[2] = Brace::list(vec![
-                Brace::num(2),
-                Brace::str(&value),
-                Brace::str("ExtDataID"),
-            ]);
+            ),
+            FieldEntry::new(&value, true, vec![TypeEntry::new("N", 7, 0, "", 0)]),
+        ];
+        for (offset, field) in additions.iter().enumerate() {
+            ibcmd_restructure::schema::insert_field(&mut entry, count + offset, field)?;
+        }
+        // Only edit the trusted CORE_SCHEMA. The Info separator belongs
+        // to the owner, the Restruct separator leads its first index.
+        let table = entry.as_list_mut().context("invalid core registry")?;
+        let [_, _, _, _, _, _, indexes, _, _, separator, ..] = table.as_mut_slice() else {
+            anyhow::bail!("missing core registry index or separator")
+        };
+        match role {
+            RegistryRole::Info => {
+                *separator = Brace::list(vec![
+                    Brace::num(1),
+                    Brace::list(vec![Brace::list(vec![Brace::num(1), Brace::str(&value)])]),
+                ]);
+            }
+            RegistryRole::Restruct => {
+                let indexes = indexes.as_list_mut().context("invalid core indexes")?;
+                let [_, Brace::List(first), _] = indexes.as_mut_slice() else {
+                    anyhow::bail!("expected two restructure indexes")
+                };
+                let [_, _, Brace::List(columns), ..] = first.as_mut_slice() else {
+                    anyhow::bail!("missing restructure index columns")
+                };
+                let [_, key] = columns.as_mut_slice() else {
+                    anyhow::bail!("expected single core restructure key")
+                };
+                *columns = vec![Brace::num(2), Brace::str(&value), key.clone()];
+            }
         }
         let actual = published.named(name)?;
         let expected = ibcmd_restructure::schema::TableView::new(&entry)?;
@@ -182,7 +200,8 @@ fn separated_schema(
                 .tables()
                 .iter()
                 .filter(|t| t
-                    .at(&[0])
+                    .as_list()
+                    .and_then(|items| items.first())
                     .and_then(Brace::as_str)
                     .is_some_and(|n| n.eq_ignore_ascii_case(name)))
                 .count()
