@@ -375,6 +375,168 @@ fn refusal_preserves_file(
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 2);
 }
 
+// Reproduce the four native empty registry definitions after a DT restore,
+// using the synthetic 7-digit separator from the #1614 measurement.
+fn separated_module(case: &str) -> Scratch {
+    use ibcmd_config_apply::file_apply::table_definition;
+    use ibcmd_filedb::Mutation;
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict, serialize_row},
+        schema::{DbSchema, physical_tables},
+    };
+    let scratch = staged_tiny();
+    stage_existing_module(&scratch);
+    let mut db = open_for_write(&scratch.0).unwrap();
+    let mut published = db.rows("DBSCHEMA").unwrap();
+    let mut storage = db.rows("SCHEMASTORAGE").unwrap();
+    let Cell::Binary(bytes) = &mut published[0][0] else {
+        panic!()
+    };
+    let old = bytes.clone();
+    let mut schema = parse_row_strict(bytes).unwrap();
+    let tables = schema.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+    let mut names = vec![];
+    for table in &mut tables[1..] {
+        let t = table.as_list_mut().unwrap();
+        let name = t[0].as_str().unwrap().to_owned();
+        if !matches!(
+            name.as_str(),
+            "ExtensionsInfo" | "ExtensionsInfoNGS" | "ExtensionsRestruct" | "ExtensionsRestructNGS"
+        ) {
+            continue;
+        }
+        let fields = t[4].as_list_mut().unwrap();
+        fields.extend([
+            parse_row_strict(br#"{"DataSeparationUse53",0,{1,{"L",0,0,"",0}},"",0}"#).unwrap(),
+            parse_row_strict(br#"{"Fld54",1,{1,{"N",7,0,"",0}},"",0}"#).unwrap(),
+        ]);
+        fields[0] = Brace::atom(fields.len() - 1);
+        if name.starts_with("ExtensionsInfo") {
+            t[9] = parse_row_strict(br#"{1,{{1,"Fld54"}}}"#).unwrap();
+        } else {
+            t[6].as_list_mut().unwrap()[1].as_list_mut().unwrap()[2] =
+                parse_row_strict(br#"{2,"Fld54","ExtDataID"}"#).unwrap();
+        }
+        names.push(name);
+    }
+    assert_eq!(names.len(), 4);
+    *bytes = serialize_row(&schema);
+    let parsed = DbSchema::parse_strict(bytes).unwrap();
+    let mut definitions = vec![];
+    for name in names {
+        let table = physical_tables(&parsed.named(&name).unwrap()).unwrap();
+        let mut def = table_definition(&parsed, &table[0]).unwrap();
+        def.name.make_ascii_uppercase();
+        if name.starts_with("ExtensionsInfo") {
+            def.indexes[0].name.push('@');
+        }
+        if name == "ExtensionsRestructNGS" {
+            match case {
+                "index" => def.indexes[0].unique = true,
+                "width" => def.fields.last_mut().unwrap().length = 8,
+                _ => {}
+            }
+        }
+        definitions.push(def);
+    }
+    if case == "schema" {
+        *bytes = old.clone();
+    }
+    for cell in &mut storage[0] {
+        if let Cell::Binary(data) = cell
+            && *data == old
+        {
+            *data = bytes.clone();
+        }
+    }
+    let mut mutations = definitions
+        .iter()
+        .map(|definition| Mutation::Define {
+            definition,
+            rows: &[],
+        })
+        .collect::<Vec<_>>();
+    mutations.push(Mutation::Rows {
+        table: "DBSCHEMA",
+        rows: &published,
+    });
+    mutations.push(Mutation::Rows {
+        table: "SCHEMASTORAGE",
+        rows: &storage,
+    });
+    db.mutate(&mutations).unwrap();
+    scratch
+}
+
+#[test]
+fn existing_module_with_empty_separated_registries() {
+    let scratch = separated_module("native");
+    let snapshot = || {
+        file::read(&mut open_for_write(&scratch.0).unwrap())
+            .unwrap()
+            .configuration
+    };
+    let before = snapshot();
+    ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE)).unwrap();
+    let after = snapshot();
+    assert!(after.staged.is_empty());
+    let module = |rows: &[ibcmd_config_apply::snapshot::StoredRow]| {
+        rows.iter()
+            .find(|r| r.name == "6d1c2a0e-1cd0-4f00-9a00-000000000001.0")
+            .unwrap()
+            .bytes
+            .clone()
+    };
+    assert_ne!(module(&before.active), module(&after.active));
+    assert_eq!(module(&before.staged), module(&after.active));
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    for name in [
+        "_EXTENSIONSINFO",
+        "_EXTENSIONSINFONGS",
+        "_EXTENSIONSRESTRUCT",
+        "_EXTENSIONSRESTRUCTNGS",
+    ] {
+        assert!(db.rows(name).unwrap().is_empty());
+    }
+    assert_eq!(before.published_schema, after.published_schema);
+    assert_eq!(before.schema_storage, after.schema_storage);
+}
+
+#[test]
+fn separated_registries_refuse_pending_cas_and_nonmodule_changes() {
+    for case in ["pending", "descriptor"] {
+        let scratch = separated_module("native");
+        let mut db = open_for_write(&scratch.0).unwrap();
+        let reason = if case == "pending" {
+            let rows = db.config_rows("CONFIGSAVE").unwrap();
+            db.replace("CONFIGCASSAVE", &rows[..1]).unwrap();
+            "unresolved"
+        } else {
+            let mut rows = db.config_rows("CONFIGSAVE").unwrap();
+            let descriptor = rows
+                .iter_mut()
+                .find(|r| r.file_name == "6d1c2a0e-1cd0-4f00-9a00-000000000001")
+                .unwrap();
+            descriptor.binary[0] ^= 1;
+            db.replace("CONFIGSAVE", &rows).unwrap();
+            "registry layout"
+        };
+        refusal_preserves_file(&scratch, reason, || {
+            ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+        });
+    }
+}
+
+#[test]
+fn separated_registries_require_consistent_schema_fields_and_indexes() {
+    for case in ["schema", "width", "index"] {
+        let scratch = separated_module(case);
+        refusal_preserves_file(&scratch, "registry layout", || {
+            ibcmd_config_apply::file_apply::apply(&scratch.0, Some(FIXTURE_PROFILE))
+        });
+    }
+}
+
 #[test]
 fn existing_module_plan_refuses_stale_backend_context_even_with_same_semantic_source() {
     use ibcmd_config_apply::{file_apply, portable::plan_change};
