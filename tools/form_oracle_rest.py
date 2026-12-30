@@ -95,7 +95,7 @@ def inventory():
             if (group == "B" and kind not in STRUCTURED or
                     group == "C" and cls not in SPECIAL and cls not in SHARED or
                     key == "FormAttribute.extInfo"):
-                row.update(account="not_probed", reason="stage 2")
+                row.update(account="not_probed", status="not_probed", reason="stage 2")
                 continue
             if cls in SHARED:
                 row["hosts"] = HOSTS
@@ -555,6 +555,25 @@ def event_names(host):
     return ["OnChange", "StartChoice", "Click", "Selection"]
 
 
+def choice_item(value, title, picture=""):
+    return (f'<xr:Item><xr:Presentation>{localized(title)}</xr:Presentation>'
+            f'<xr:Value xsi:type="xs:string">{value}</xr:Value>{picture}</xr:Item>')
+
+
+def baseline(key, host):
+    if key.startswith("FormChoiceListDesTimeValue."):
+        return "<ChoiceList>" + choice_item("Item", "Label") + "</ChoiceList>"
+    if key.startswith("EventHandler."):
+        event = event_names(host)[0]
+        return f'<Events><Event name="{event}">ProbeHandler</Event></Events>'
+    if key == "FormChoiceParameterLink.datapath":
+        return ("<ChoiceParameterLinks><xr:Link><xr:Name>Filter.Owner</xr:Name>"
+                "<xr:DataPath>Items.SourceControl</xr:DataPath>"
+                "<xr:ValueChange>Clear</xr:ValueChange></xr:Link></ChoiceParameterLinks>")
+    if key == "FormTypeLink.datapath":
+        return "<TypeLink><xr:DataPath>DataControl</xr:DataPath><xr:LinkItem>0</xr:LinkItem></TypeLink>"
+    return ""
+
 def structured(key, host, tag, kind, enums):
     """Build XML subjects. All names refer to synthetic siblings or metadata."""
     def wrapped(values):
@@ -562,7 +581,7 @@ def structured(key, host, tag, kind, enums):
 
     if tag == "Events":
         names = event_names(host)
-        variants = ([(n, n, "ProbeHandler") for n in names] if key == "EventHandler.event"
+        variants = ([(n, n, "ProbeHandler") for n in names[1:]] if key == "EventHandler.event"
                     else [(n, names[0], n) for n in ("HandleA", "HandleB")])
         return wrapped((label, f'<Event name="{event}">{handler}</Event>')
                        for label, event, handler in variants)
@@ -581,8 +600,7 @@ def structured(key, host, tag, kind, enums):
             if key.endswith(".picture"):
                 ref = "Refresh" if suffix == "A" else "Add"
                 picture = f"<xr:Picture><xr:Ref>StdPicture.{ref}</xr:Ref></xr:Picture>"
-            entries.append((suffix, f'<xr:Item><xr:Presentation>{localized(title)}</xr:Presentation>'
-                            f'<xr:Value xsi:type="xs:string">{value}</xr:Value>{picture}</xr:Item>'))
+            entries.append((suffix, choice_item(value, title, picture)))
         return wrapped(entries)
     if tag == "ChoiceParameterLinks":
         return wrapped((n, f"<xr:Link><xr:Name>Filter.Owner</xr:Name><xr:DataPath>Items.{n}"
@@ -644,6 +662,9 @@ def context(key, host, tag, kind):
         if tag in ("ChoiceParameterLinks", "TypeLink", "CollapsedRepresentationItem"):
             siblings = "".join(f'<InputField name="Source{x}" id="{i}"><DataPath>Data{x}'
                                '</DataPath></InputField>' for i, x in enumerate("AB", 61))
+    if key in ("FormChoiceParameterLink.datapath", "FormTypeLink.datapath"):
+        attrs += attr("DataControl", 53, "xs:string")
+        siblings += '<InputField name="SourceControl" id="63"><DataPath>DataControl</DataPath></InputField>'
     return attrs, commands, siblings
 
 
@@ -672,6 +693,9 @@ def render(key, host, version, tag, kind, fragment):
             parameters = f"<Parameters>{record}</Parameters>"
     props = ""
     if host == "Form":
+        if tag == "@id":
+            xml = fo.wrap_form_xml(version)
+            return xml.replace("<Form ", f"<Form {fragment} ", 1) if fragment else xml
         props = "INSERT_HERE"
     elif template:
         # Edit the unqualified template before wrapping it in Designer namespaces.
@@ -701,7 +725,7 @@ def generate(plan, version, enums):
         tag, kind = row["xmlTag"], row["modelType"]
         for host in row["hosts"]:
             args = key, host, version, tag, kind
-            control = render(*args, "")
+            control = render(*args, baseline(key, host))
             for label, xml in structured(key, host, tag, kind, enums):
                 variant = render(*args, xml)
                 cases.append(Case(key, host, kind, tag, label, xml, control, variant))

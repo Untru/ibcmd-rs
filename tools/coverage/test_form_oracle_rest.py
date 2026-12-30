@@ -273,3 +273,22 @@ class ReplayTests(unittest.TestCase):
                     session.run_batch({"P": "<Form/>"})
             finally:
                 session.close()
+
+
+class NestedTests(unittest.TestCase):
+    def test_isolate_nested_choice_and_handler(self):
+        keys = ("FormChoiceListDesTimeValue.presentation", "FormChoiceListDesTimeValue.picture",
+                "FormChoiceListDesTimeValue.value", "EventHandler.event", "EventHandler.name")
+        plan = {k: r for k, r in rest.inventory().items() if k in keys}
+        for c in rest.generate(plan, "2.22", rest.domains()):
+            if c.key.startswith("FormChoice"):
+                self.assertIn("<xr:Item>", c.control)
+                if c.key.endswith(".value"):
+                    self.assertIn("<v8:content>Label</v8:content>", c.control)
+                else:
+                    self.assertIn('type="xs:string">Item</xr:Value>', c.control)
+            elif c.key == "EventHandler.event":
+                self.assertIn(">ProbeHandler</Event>", c.control)
+            else:
+                self.assertIn("<Event name=", c.control)
+            self.assertNotEqual(c.control, c.variant)
