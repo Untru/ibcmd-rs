@@ -23,7 +23,7 @@
 | `infobase` · каталоги, принимаемые для совместимости | — | `--system`, `--lock`, `--users-data`, `--session-data`, `--stt-data`, `--log-data`, `--ftext-data`, `--ftext2-data`, `--openid-data`, `--bin-data-strg`, `--clnt-notif-data`, `--websocket-data` | — |
 | `infobase` · версия формата и RAS | — | — | `--platform`, `--source-version` · `--rac`, `--ras-endpoint`, `--cluster-id`, `--infobase-id` для операций с расширениями |
 | `infobase create` | — | `--locale`, `-l` · `--date-offset` · `--create-database` · `--load` · `--import` · `--apply` · `--force`, `-F` | `--source-format`, `--source-profile` для `--import` · `--verify`, `--no-verify` |
-| `infobase config` · авторизация 1С | — | `--user`, `-u` · `--password`, `-P` | — |
+| `infobase config` · параметры пользователя 1С | — | `--user`, `-u` · `--password`, `-P` | — |
 | `infobase config export` | `<каталог\|архив.zip>` | `--file`, `-f` (обычный CF, допущенный локальный CFE) · `--extension`, `-e` · `--archive`, `-A` · `--threads`, `-T` · `--force` · `--ignore-unresolved-refs` · `--base`, `-b` · `--sync` | `--chart-series-names` |
 | `infobase config export info` | — | `--extension`, `-e` · `--out`, `-o` | — |
 | `infobase config export status` | — | `--extension`, `-e` · `--base`, `-b` · `--out`, `-o` · `--short`, `-s` | — |

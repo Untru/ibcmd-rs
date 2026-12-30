@@ -846,7 +846,16 @@ impl OutputReport {
     }
 }
 
+fn warn_ignored_export_login(common: &parse::Common) {
+    if common.user.is_some() || common.password.is_some() {
+        eprintln!(
+            "[WARN] Параметры --user и --password приняты для совместимости. Вход в информационную базу не проверяется."
+        );
+    }
+}
+
 fn run_export(mut request: ExportRequest) -> i32 {
+    warn_ignored_export_login(&request.common);
     let operation = if request.sync {
         Operation {
             command: EXPORT.command,
