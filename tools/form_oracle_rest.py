@@ -65,11 +65,19 @@ def xml_tag(key, name):
         "items": "ChildItems", "datapath": "DataPath", "autoFill": "Autofill",
     }
     special = {
+        "AbstractFormAttribute.fillChecking": "FillCheck",
+        "CheckBoxFieldExtInfo.equalElementsWidth": "EqualItemsWidth",
+        "RadioButtonsFieldExtInfo.equalElementsWidth": "EqualColumnsWidth",
+        "Decoration.formatted": "Title",
+        "PageGroupExtInfo.scrollOnCompress851": "ScrollOnCompress",
+        "TableHolder.autoTable": "Table",
         "FormAttribute.additionalColumns": "Columns",
         "AbstractDataPath.segments": "DataPath", "FormChoiceParameterLink.datapath": "ChoiceParameterLinks",
         "FormTypeLink.datapath": "TypeLink", "CommandHandler.name": "Action",
         "FormCommandHandlerContainer.handler": "Action",
     }
+    if name == "associatedTableElementId8315":
+        return "AssociatedTableElementId"
     if key.startswith(("EventHandler.", "EventHandlerContainer.")):
         return "Events"
     if key.startswith("FormChoiceListDesTimeValue."):
@@ -97,8 +105,13 @@ ScrollOnCompress SearchControlAddition SearchStringAddition Shortcut ShowCommand
 ShowInHeader SkipOnInput SpinButton TextColor Title TitleBackColor TitleDataPath TitleFont
 TitleHeight TitleLocation TitleTextColor ToolTip ToolTipRepresentation Type UseAlternationRowColorBWA
 UserVisible ValuesPicture VerticalAlign VerticalStretch ViewMode ViewStatusAddition Visible
-Width WidthInMonths
+Width WidthInMonths FillCheck EqualItemsWidth EqualColumnsWidth AssociatedTableElementId
+Table ComplexSettingsViewMode CurrentPageNumber Scale
 """.split())
+
+
+ELEMENT_TYPES = {cls + ".type" for cls in ("Addition", "Decoration", "FormField", "FormGroup")}
+CHECK_HOSTS = {"RepresentableDocumentField", "RowActionsPanel", "SelectedItemsActionsPanel"}
 
 
 def inventory():
@@ -119,6 +132,10 @@ def inventory():
             row = plan[key] = dict(group=group, modelType=kind, hosts=[], account="supplement",
                                    xmlTag=xml_tag(key, name), collection=feature["upperBound"] is None)
             row["shapeEvidence"] = "repository" if row["xmlTag"] in XML_WITNESSES else "candidate"
+            if key in ELEMENT_TYPES:
+                row.update(account="not_probed", status="not_probed", elementName=True,
+                           reason="type is the host element name")
+                continue
             if group == "phase0":
                 row["account"] = "phase0"
                 # Repeat sparse domains and lists at the original generator's cap.
@@ -132,7 +149,11 @@ def inventory():
                     key == "FormAttribute.extInfo"):
                 row.update(account="not_probed", status="not_probed", reason="stage 2")
                 continue
-            if cls in SHARED:
+            if key == "TableHolder.autoTable":
+                row["hosts"] = ["GanttChartField"]
+            elif key == "Decoration.formatted":
+                row["hosts"] = [h for h in HOSTS if HOST_GROUP.get(h) == "Decoration"]
+            elif cls in SHARED:
                 row["hosts"] = HOSTS
             elif cls in SPECIAL:
                 row["hosts"] = [SPECIAL[cls]]
@@ -275,7 +296,9 @@ def compare_export(source, exported, path, additions):
     if source.tag != exported.tag:
         return False
     for key, value in source.items():
-        if key != XSI_TYPE and exported.get(key) != value:
+        if key == XSI_TYPE and key not in exported.attrib:
+            continue
+        if exported.get(key) != value:
             return False
     for key, value in exported.items():
         if key not in source.attrib:
@@ -320,6 +343,12 @@ def expanded_types(xml, host):
     namespaces = {}
     stream = ET.iterparse(io.StringIO(xml), events=("start-ns", "end-ns", "end"))
     stack = []
+
+    def resolve(name):
+        prefix, _, local = name.rpartition(":")
+        uri = namespaces.get(prefix)
+        return "{" + uri + "}" + local if uri else name
+
     for event, item in stream:
         if event == "start-ns":
             prefix, uri = item
@@ -328,32 +357,69 @@ def expanded_types(xml, host):
         elif event == "end-ns":
             prefix, previous = stack.pop()
             namespaces[prefix] = previous
-        elif item.tag.split("}")[-1] == "Type" and item.text and ":" in item.text:
-            prefix, literal = item.text.split(":", 1)
-            if uri := namespaces.get(prefix):
-                item.text = "{" + uri + "}" + literal
+        else:
+            if item.tag.split("}")[-1] == "Type" and item.text and ":" in item.text:
+                item.text = resolve(item.text)
+            if XSI_TYPE in item.attrib:
+                item.set(XSI_TYPE, resolve(item.get(XSI_TYPE)))
     return target(stream.root, host)
 
 
 def export_delta(case, source, exported, supplied, values, export_xml):
-    if not values or not supplied:
-        return {}
-    if any(y.tag.split("}")[-1] == "Type" for x in source
-           if x.tag.split("}")[-1] == case.tag for y in x.iter()):
-        source = expanded_types(case.variant, case.host)
-        exported = expanded_types(export_xml, case.host)
+    delta = {}
+    if len(supplied) == 1 and len(values) > 1 and len(set(values)) == 1:
+        delta["repetitionCount"] = len(values)
+        del values[1:]
+    if not supplied:
+        return delta
+    if (case.key == "FormField.editMode" and supplied == ["Auto"] and values == ["EnterOnInput"]
+            and property_values(exported, "AutoEditMode") == ["true"]):
+        return dict(delta, exportAdditions=[dict(path="AutoEditMode", value="true")])
+
+    def elements(node):
+        return [x for x in node if x.tag.split("}")[-1] == case.tag]
+
+    left, right = elements(source), elements(exported)
+    if "repetitionCount" in delta:
+        right = right[:1]
+    if any(XSI_TYPE in y.attrib or y.tag.split("}")[-1] == "Type" for x in left for y in x.iter()):
+        a = elements(expanded_types(case.variant, case.host))
+        b = elements(expanded_types(export_xml, case.host))[:len(right)]
+
+        def types(nodes, parent=""):
+            seen = Counter()
+            for node in nodes:
+                seen[node.tag] += 1
+                path = f"{parent}/{node.tag}[{seen[node.tag]}]"
+                if XSI_TYPE in node.attrib:
+                    yield path, node.get(XSI_TYPE)
+                yield from types(node, path)
+
+        changes = []
+        resolved, raw_types, resolved_types = (dict(types(nodes)) for nodes in (a, right, b))
+        for path, raw in types(left):
+            out, actual = raw_types.get(path), resolved_types.get(path)
+            if raw != out or resolved[path] != actual:
+                changes.append(dict(path=path, supplied=raw, exported=out,
+                                    suppliedType=resolved[path], exportedType=actual))
+        if changes:
+            delta["typeChanges"] = changes
+        left, right = a, b
     elif supplied == values:
-        return {}
+        return delta
+    if not values:
+        return delta
     additions = []
-    if not case.tag.startswith("@"):
-        left = [x for x in source if x.tag.split("}")[-1] == case.tag]
-        right = [x for x in exported if x.tag.split("}")[-1] == case.tag]
-        if len(left) == len(right) and all(compare_export(a, b, case.tag, additions)
-                                             for a, b in zip(left, right)):
-            return {"exportAdditions": additions} if additions else {}
+    if left and len(left) == len(right) and all(compare_export(a, b, case.tag, additions)
+                                                  for a, b in zip(left, right)):
+        if additions:
+            delta["exportAdditions"] = additions
+        return delta
     if len(supplied) == len(values) == 1:
-        return {"normalized": {supplied[0]: values[0]}}
-    return {"normalized": {json.dumps(supplied): json.dumps(values)}}
+        delta["normalized"] = {supplied[0]: values[0]}
+    else:
+        delta["normalized"] = {json.dumps(supplied): json.dumps(values)}
+    return delta
 
 
 def observe(item, case):
@@ -431,6 +497,10 @@ def measure(case, control, variant, error, noise=()):
     if variant:
         result["bodySha256"] = fo.sha256_text(variant["raw_body"])
     if error:
+        if isinstance(error, NativeError) and error.stage == "timeout":
+            result["hungSide"] = error.side or ("variant" if control else "control")
+        elif isinstance(error, HangGuard) and error.side:
+            result["hungSide"] = error.side
         if isinstance(error, HangGuard):
             return dict(result, status="not_probed", reason=str(error), hungHost=error.host)
         if isinstance(error, CallLimit):
@@ -456,13 +526,12 @@ def measure(case, control, variant, error, noise=()):
             supplied = property_values(supplied_node, case.tag)
             exported = observation["xmlValues"]
             exported_node = target(ET.fromstring(variant["exported_xml"]), case.host)
+            result.update(export_delta(case, supplied_node, exported_node, supplied, exported,
+                                       variant["exported_xml"]))
             if (exported and exported == result["control"]["xmlValues"] and
                     omitted_children(supplied_node, exported_node, case.tag)):
-                result["xmlExport"] = "omitted"
-                result["omittedChild"] = True
-            else:
-                result.update(export_delta(case, supplied_node, exported_node, supplied, exported,
-                                           variant["exported_xml"]))
+                result.update(xmlExport="omitted", omittedChild=True)
+                result.pop("normalized", None)
         except Uncertain as exc:
             export_error = exc
         full = diff(before, after)
@@ -552,6 +621,7 @@ def xml_shape(row):
 
 
 SUCCESSFUL = ("measured", "region", "no_storage_change")
+CHILD_KINDS = ("ContextMenu", "ExtendedTooltip", "AutoCommandBar", "Addition", "Table")
 
 
 def classify_refusal(row, domain):
@@ -573,6 +643,13 @@ def summarize(rows):
     accepted = [r for r in rows if not r.get("normalized") and r["status"] in SUCCESSFUL]
     trials = [v for r in rows for v in r.get("attempts", [r])]
     result["shapesTried"] = sorted({v["xmlTag"] for v in trials})
+    for field in ("repetitionCount", "typeChanges", "hungSide"):
+        if details := {r["label"]: r[field] for r in rows if field in r}:
+            result[field] = details
+    if first["label"].startswith("enum_") and all(r["status"] in ("refused", "not_probed") for r in rows):
+        for key in ("message", "reasonClass"):
+            if details := sorted({r[key] for r in [*rows, *trials] if r.get(key)}):
+                result[key] = details
     if (first["label"].startswith("enum_")
             and any(r["status"] == "refused" for r in rows)
             and all(r["status"] == "refused" or
@@ -583,8 +660,8 @@ def summarize(rows):
     if incomplete and accepted:
         result["incomplete"] = incomplete
     if any(r.get("exportOmitted") or (r.get("diffs") and r.get("xmlExport") == "omitted")
-           for r in accepted):
-        result["exportOmitted"] = True
+           for r in rows):
+        result["exportOmitted"] = result["noRoundTrip"] = True
     for status in ("native_error", "control_refused", "refused"):
         failures = [r for r in rows if r["status"] == status]
         if status != "refused" and len({r["label"] for r in accepted}) >= 2:
@@ -643,19 +720,22 @@ def summarize(rows):
     elif values:
         status = "multi_slot" if len(values) > 1 else "measured"
         result["summary"] = "measured_slot"
-    elif not accepted and result["normalized"]:
+    elif result["normalized"] and (not accepted or any(r.get("diffs") for r in rows)):
         status = "normalized"
     elif not accepted:
         status = "ambiguous"
         result["reason"] = "no unchanged input literal"
+    elif any(r.get("diffs") for r in rows):
+        return dict(result, status="ambiguous", reason="unmapped storage changes")
     elif len(accepted) == len(rows) and all(r.get("xmlExport") == "omitted" for r in accepted):
-        status = "accepted_not_exported"
+        status = "shape_unproven"
 
     # Omission needs independent evidence that this property is stored.
     omitted = sorted(r["label"] for r in accepted if r["status"] == "no_storage_change"
                      and r["xmlExport"] == "omitted")
     result["omittedLiterals"] = omitted
     defaults = omitted if ((values or "containerSlot" in result) and
+                           first["feature"] != "EventHandler.event" and
                            first["modelType"] not in ("Picture", "LocalStringMapEntry")) else []
     if first["modelType"] in ("boolean", "Boolean"):
         result["xorByPath"] = {
@@ -674,7 +754,45 @@ def summarize(rows):
     result[paths_key] = sorted(values)
     result.update(status=status, controlWireByPath=control,
                   wireValuesByPath=values, observedDefaults=defaults)
+    if status == "multi_slot" or (status == "measured" and first["modelType"] in CHILD_KINDS):
+        roles = slot_roles(result, accepted)
+        result["slotRoles"] = roles
+        result["slotPaths"] = [p for p in result["slotPaths"] if roles[p] != "child_identity"]
+        if not result["slotPaths"]:
+            result.pop("summary")
     return result
+
+
+def slot_roles(record, rows):
+    wires = record["wireValuesByPath"]
+    roles = dict.fromkeys(wires, "unclassified")
+    kind = record["modelType"]
+    if kind in ("Color", "Shortcut"):
+        return dict.fromkeys(wires, "compound")
+    if kind in CHILD_KINDS:
+        identities = {}
+        for row in rows:
+            child = ET.fromstring(row["xml"])
+            if not child.get("name") or not child.get("id"):
+                return roles
+            identities[row["label"]] = {child.get("id"), wire(fo.BraceString(child.get("name")))}
+        for path, mapping in wires.items():
+            if all(value in identities[label] for label, value in mapping.items()):
+                roles[path] = "child_identity"
+    elif record["feature"] == "FormField.editMode" and len(wires) == 2:
+        # The newer encoding can distinguish Auto. The compatibility value
+        # mirrors the exported EditMode for every input including Auto.
+        domain = record.get("enumMap", {})
+        if "Auto" in domain and "EnterOnInput" in domain:
+            distinct = [p for p in wires if domain["Auto"][p] != domain["EnterOnInput"][p]]
+            if len(distinct) == 1 and all(len(set(v.values())) == 1 for k, v in domain.items() if k != "Auto"):
+                return {p: "primary" if p in distinct else "mirror" for p in wires}
+    elif record["feature"] == "FormItem.id":
+        depth = min(p.count("[") for p in wires)
+        primary = [p for p in wires if p.count("[") == depth]
+        if len(primary) == 1 and all(m == wires[primary[0]] for m in wires.values()):
+            return {p: "primary" if p in primary else "mirror" for p in wires}
+    return roles
 
 
 MARKER = ".managed-form-oracle"
@@ -686,13 +804,16 @@ def space(path, minimum):
         raise OSError("insufficient free space for form measurements")
 
 
-def prepare(path, minimum):
+def prepare(path, minimum, *, create=True):
     if path.is_symlink():
         raise ValueError("work directory must be local")
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    if not path.is_dir():
+        raise ValueError("missing work directory")
     space(path, minimum)
     marker = path / MARKER
-    if not any(path.iterdir()):
+    if create and not any(path.iterdir()):
         with marker.open("xb") as stream:
             stream.write(SIGNATURE)
     if marker.is_symlink() or not marker.is_file() or marker.read_bytes() != SIGNATURE:
@@ -828,8 +949,9 @@ class VerificationLimit(RuntimeError):
 
 
 class HangGuard(CallLimit):
-    def __init__(self, host):
+    def __init__(self, host, side=None):
         self.host = host
+        self.side = side
         super().__init__("hang guard")
 
 
@@ -838,12 +960,13 @@ def guard_key(key, host):
 
 
 class NativeError(RuntimeError):
-    def __init__(self, stage, detail):
+    def __init__(self, stage, detail, side=None):
         self.stage = stage
+        self.side = side
         super().__init__(f"{stage}: {detail}")
 
 
-def remove_scratch(path):
+def remove_scratch(path, limit):
     """A native helper can keep inherited file handles open after ibcmd exits."""
     deadline = None
     while True:
@@ -856,12 +979,12 @@ def remove_scratch(path):
             if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (32, 33, 145):
                 now = time.monotonic()
                 if deadline is None:
-                    deadline = now + 60
+                    deadline = now + limit
                 if now < deadline:
                     time.sleep(min(0.5, deadline - now))
                     continue
             print(f"warning: could not remove {path}: {exc}", file=sys.stderr)
-            return
+            return deadline is not None and now >= deadline
 
 
 class Native(fo.IbcmdBatchSession):
@@ -891,42 +1014,58 @@ class Native(fo.IbcmdBatchSession):
         self.accepted_features = set()
         self.screened = set()
         self.screen_timeouts = {}
+        self.trials = {}
         self.export_failures = set()
         self.archive = None
+        self.cleanup_limit = 60
+
+    def remove(self, path):
+        if remove_scratch(path, self.cleanup_limit):
+            self.cleanup_limit = 1
 
     def close(self):
-        remove_scratch(self.root)
+        self.remove(self.root)
 
     def run_attempt(self, forms):
         directory = Path(tempfile.mkdtemp(dir=self.root))
         try:
             return self.attempt(directory, forms)
         finally:
-            remove_scratch(directory)
+            self.remove(directory)
 
     def meter(self, path, maximum=None):
         self.counter = path
         guards = path.with_name("isolation.json")
         if guards.exists():
             state = read(guards)
-            self.hangs = {(key, group): host for key, group, host in state["timeouts"]}
+            self.hangs = {(g["feature"], g["group"]): g for g in state["guards"]}
             self.export_failures = set(state["exports"])
             self.accepted_features = set(state.get("accepted", []))
             self.screened = {tuple(pair) for pair in state.get("screened", [])}
             self.screen_timeouts = state.get("screenTimeouts", {})
+            self.trials = state.get("trials", {})
         self.previous = read(path) if path.exists() else 0
         if maximum is not None:
             self.limit = maximum - self.previous
         elif not path.exists():
             save(path, 0)
 
+    def retry_timeouts(self):
+        self.trials = {name: trial for name, trial in self.trials.items()
+                       if tuple(trial["pair"]) not in self.hangs}
+        self.screened.difference_update(self.hangs)
+        self.hangs.clear()
+        self.screen_timeouts.clear()
+        self.save_isolation()
+
     def save_isolation(self):
         # Isolation can succeed just before an interrupted health check.
         if self.counter:
             save(self.counter.with_name("isolation.json"),
-                 dict(timeouts=sorted((k, g, h) for (k, g), h in self.hangs.items()),
+                 dict(timeouts=sorted((k, g, h["hostKind"]) for (k, g), h in self.hangs.items()),
+                      guards=[self.hangs[k] for k in sorted(self.hangs)],
                       exports=sorted(self.export_failures), accepted=sorted(self.accepted_features),
-                      screened=sorted(self.screened), screenTimeouts=self.screen_timeouts))
+                      trials=self.trials, screened=sorted(self.screened), screenTimeouts=self.screen_timeouts))
 
     def reset(self):
         self.initialized = False
@@ -1140,12 +1279,12 @@ class Native(fo.IbcmdBatchSession):
         while pending:
             for name in list(pending):
                 case = self.form_cases.get(name)
-                if case and (host := self.hangs.get(guard_key(case.key, case.host))):
-                    refused[name] = HangGuard(host)
+                if case and (guard := self.hangs.get(guard_key(case.key, case.host))):
+                    refused[name] = HangGuard(guard["hostKind"], guard["hungSide"])
                     del pending[name]
             if not pending:
                 break
-            stage = None
+            stage = side = None
             try:
                 if self.counter is None:
                     self.check_budget()
@@ -1162,7 +1301,10 @@ class Native(fo.IbcmdBatchSession):
             except subprocess.TimeoutExpired:
                 stage, error = "timeout", f"exceeded {self.timeout}s"
                 if len(pending) == 1 and (case := self.form_cases.get(next(iter(pending)))):
-                    self.hangs[guard_key(case.key, case.host)] = case.host
+                    pair = guard_key(case.key, case.host)
+                    side = "control" if pending[case.name] == case.control else "variant"
+                    self.hangs[pair] = dict(feature=case.key, group=pair[1], hostKind=case.host,
+                                            case=case.name, stage=stage, message=error, hungSide=side)
                     self.save_isolation()
             except NativeError as exc:
                 stage, error = exc.stage, str(exc).removeprefix(exc.stage + ": ")
@@ -1226,7 +1368,7 @@ class Native(fo.IbcmdBatchSession):
                 if stage == "export" and (case := self.form_cases.get(name)):
                     self.export_failures.add(case.key)
                     self.save_isolation()
-                refused[name] = NativeError(stage, message) if stage else message
+                refused[name] = NativeError(stage, message, side) if stage else message
                 del pending[name]
         return {}, refused
 
@@ -1364,7 +1506,8 @@ class Archive:
         entry = dict(case=inputs, control=self.item(control), variant=self.item(variant))
         if error:
             entry["error"] = dict(message=str(error), stage=getattr(error, "stage", None),
-                                  skip=isinstance(error, CallLimit), host=getattr(error, "host", None))
+                                  skip=isinstance(error, CallLimit), host=getattr(error, "host", None),
+                                  side=getattr(error, "side", None))
         return entry
 
     def unpack(self, entry):
@@ -1375,9 +1518,9 @@ class Archive:
         if fault := entry.get("error"):
             error, stage = fault["message"], fault["stage"]
             if stage:
-                error = NativeError(stage, error.removeprefix(stage + ": "))
+                error = NativeError(stage, error.removeprefix(stage + ": "), fault.get("side"))
             elif fault["skip"]:
-                error = HangGuard(fault["host"]) if fault["host"] else CallLimit(error)
+                error = HangGuard(fault["host"], fault.get("side")) if fault["host"] else CallLimit(error)
         return Case(**inputs), self.restore(entry["control"]), self.restore(entry["variant"]), error
 
 
@@ -1415,8 +1558,7 @@ def representatives(cases, hints=()):
     chosen = {}
     for case in cases:
         pair = guard_key(case.key, case.host)
-        nested = (case.kind in ("Addition", "AutoCommandBar", "ContextMenu", "ExtendedTooltip", "Table")
-                  or case.tag == "ChildItems")
+        nested = case.kind in CHILD_KINDS or case.tag == "ChildItems"
         if nested or pair in hints:
             chosen.setdefault(pair, case)
     return sorted(chosen.items(), key=lambda item: item[0] not in hints)
@@ -1434,6 +1576,8 @@ def screen(session, cases, hints, progress=False):
             # Keep the actual failure and its archived pair distinct from
             # subsequent exclusions, even across a restart.
             session.screen_timeouts[case.name] = row
+        elif "evidence" in row and row["status"] != "native_error":
+            session.trials[case.name] = dict(pair=pair, evidence=row["evidence"])
         session.screened.add(pair)
         session.save_isolation()
         if progress:
@@ -1446,17 +1590,22 @@ def paired(session, cases):
     rows, groups = {}, {False: [], True: []}
     for c in cases:
         pair = guard_key(c.key, c.host)
+        guard = vars(session).get("hangs", {}).get(pair)
+        error = None
         if c.name in vars(session).get("screen_timeouts", {}):
             rows[c.name] = session.screen_timeouts[c.name]
+        elif guard and guard["case"] == c.name:
+            error = NativeError(guard["stage"], guard["message"], guard["hungSide"])
         elif (c.host == "InputField" and c.kind in ("Addition", "AutoCommandBar")
               and pair not in vars(session).get("screened", {}) and pair not in vars(session).get("hangs", {})
               and not c.selected):
             error = CallLimit("known native hang for nested input field")
+        else:
+            groups[c.kind == "FunctionalOption"].append(c)
+        if error:
             rows[c.name] = measure(c, None, None, error)
             if archive := vars(session).get("archive"):
                 rows[c.name]["evidence"] = archive.put([archive.pair(c, None, None, error)])
-        else:
-            groups[c.kind == "FunctionalOption"].append(c)
     for group in groups.values():
         if group:
             rows.update(try_shapes(session, group))
@@ -1472,14 +1621,27 @@ def try_shapes(session, pending):
     archive = vars(session).get("archive")
     while pending:
         session.form_cases = {c.name: c for c in pending}
-        missing = {c.name: c.control for c in pending if c.name not in controls}
+        # Reuse isolated first attempts while deciding fallback for the whole domain.
+        cached = {}
+        for c in pending:
+            trial = vars(session).get("trials", {}).get(c.name)
+            if archive and trial and not history[c.name]:
+                entry, = archive.load(trial["evidence"])
+                saved, control, variant, error = archive.unpack(entry)
+                if saved.control != c.control or saved.variant != c.variant or saved.name != c.name:
+                    raise ValueError("screened inputs changed")
+                cached[c.name] = c, control, variant, error
+        missing = {c.name: c.control for c in pending if c.name not in controls and c.name not in cached}
         accepted, failures = session.run_batch(missing) if missing else ({}, {})
         controls.update(accepted)
-        inputs = {c.name: c.variant for c in pending if c.name in controls}
+        inputs = {c.name: c.variant for c in pending if c.name in controls and c.name not in cached}
         variants, rejected = session.run_batch(inputs) if inputs else ({}, {})
         for c in pending:
             name = c.name
-            pair = c, controls.get(name), variants.get(name), failures.get(name) or rejected.get(name)
+            pair = cached.get(name) or (c, controls.get(name), variants.get(name),
+                                        failures.get(name) or rejected.get(name))
+            if pair[1]:
+                controls[name] = pair[1]
             rows[name] = evaluate(getattr(session, "noise", {}), *pair)
             if archive:
                 history[name].append(archive.pair(*pair))
@@ -1563,14 +1725,17 @@ def collect(session, cases, path, size, progress=False, retry_errors=False):
         elif progress:
             skipped += sum(r["status"] == "not_probed" for r in rows)
         if session is not None and "hangs" in vars(session):
-            for row in rows:
+            for case, row in zip(chunk, rows, strict=True):
                 if "bodySha256" in row:
                     session.accepted_features.add(row["feature"])
                 if row.get("stage") == "export":
                     session.export_failures.add(row["feature"])
                 if row.get("stage") == "timeout":
                     host = row["hostKind"]
-                    session.hangs.setdefault(guard_key(row["feature"], host), host)
+                    pair = guard_key(row["feature"], host)
+                    session.hangs.setdefault(pair, dict(feature=case.key, group=pair[1], hostKind=host,
+                                                        case=case.name, stage="timeout", hungSide=row["hungSide"],
+                                                        message=row["message"].removeprefix("timeout: ")))
         result.extend(rows)
     return result
 
@@ -1590,7 +1755,7 @@ CANDIDATES = {
     "SelectedRowsUse": "Auto DontUse Use Required NotRequired",
     "DefaultRepresentation": "Auto Text Picture PictureAndText",
     "InterfaceType": "Any Taxi Standard",
-    "DataCompositionComplexSettingsViewMode": "Auto Normal Usual Extended Quick Simple",
+    "DataCompositionComplexSettingsViewMode": "Show Auto Normal Usual Extended Quick Simple",
     "DataCompositionSettingsViewMode": "All QuickAccess",
 }
 
@@ -1650,15 +1815,14 @@ def domains(plugins=None):
             if labels:
                 source = "matrix, possibly cut at 12" if len(labels) == 12 else "matrix"
                 literals.declare(rec["modelType"], labels, source)
-    field = "ManagedFormFieldType"
-    extra = [k for k, cls, _ in fo.CONTROL_KIND_TEMPLATES if cls == "Field" and k not in literals[field]]
-    if extra:
-        literals.extra[field] = dict.fromkeys(extra, "candidate")
-        literals[field].extend(extra)
     if plugins is not None:
         source, declared = installed_domains(plugins)
         for name, values in declared.items():
             literals.declare(name, values, source)
+    mode = "DataCompositionComplexSettingsViewMode"
+    if "Show" not in literals[mode]:
+        literals[mode].append("Show")
+        literals.extra[mode] = {"Show": "xml_2_21_writer"}
     return literals
 
 
@@ -1714,6 +1878,8 @@ def choice_item(value, title, picture=""):
 
 
 def baseline(key, host):
+    if key == "Decoration.formatted":
+        return "<Title>" + localized("Caption") + "</Title>"
     if key.endswith(".functionalOptions"):
         return "<FunctionalOptions/>"
     if key.startswith("FormChoiceListDesTimeValue."):
@@ -1738,6 +1904,10 @@ def structured(key, host, tag, kind, enums):
     def wrapped(values):
         return [(label, f"<{tag}>{content}</{tag}>") for label, content in values]
 
+    if key == "Decoration.formatted":
+        return [(v, f'<Title formatted="{v}">{localized("Caption")}</Title>') for v in ("true", "false")]
+    if tag == "AssociatedTableElementId":
+        return [(v, f'<{tag} xsi:type="xs:string">{v}</{tag}>') for v in ("7", "13", "0")]
     if tag == "@DisplayImportance":
         return [("enum_" + value, f'DisplayImportance="{value}"') for value in enums[kind]]
     if tag in ("UseAlways", "Save"):
@@ -1746,8 +1916,9 @@ def structured(key, host, tag, kind, enums):
         return wrapped((n, f'<AdditionalColumns table="ProbeTarget.{n}"/>') for n in ("FieldA", "FieldB"))
     if tag == "Events":
         names = event_names(host)
+        handlers = ("HandleA", "HandleB") if key == "EventHandler.name" else ("EntryA", "EntryB")
         variants = ([(n, n, "ProbeHandler") for n in names[1:]] if key == "EventHandler.event"
-                    else [(n, names[0], n) for n in ("HandleA", "HandleB")])
+                    else [(n, names[0], n) for n in handlers])
         return wrapped((label, f'<Event name="{event}">{handler}</Event>')
                        for label, event, handler in variants)
     if tag == "Action":
@@ -1759,7 +1930,9 @@ def structured(key, host, tag, kind, enums):
     if tag == "ChoiceList":
         entries = []
         for suffix in ("A", "B"):
-            value = "Item" + suffix if key.endswith((".value", ".choiceList")) else "Item"
+            value = "Item" + suffix if key.endswith(".value") else "Item"
+            if key.endswith(".choiceList"):
+                value = "Entry" + suffix
             picture = ""
             title = "Label" + suffix if key.endswith(".presentation") else "Label"
             if key.endswith(".picture"):
@@ -1814,7 +1987,7 @@ def structured(key, host, tag, kind, enums):
         child = ET.fromstring(TEMPLATES[host]).find(tag)
         return [(n, ET.tostring(child, encoding="unicode").replace(child.get("name"), n, 1))
                 for n in ("NestedA", "NestedB")]
-    if kind in ("Addition", "ContextMenu", "ExtendedTooltip", "AutoCommandBar", "Table"):
+    if kind in CHILD_KINDS:
         return [(n, f'<{tag} name="{n}" id="81"/>') for n in ("NestedA", "NestedB")]
     if kind == "String":
         suffix = fo.sha256_text(key + "/" + host)[:8]
@@ -1824,6 +1997,8 @@ def structured(key, host, tag, kind, enums):
 
 def context(key, host, tag, kind):
     attrs = commands = siblings = ""
+    if tag == "ComplexSettingsViewMode":
+        attrs = attr("Composer", 51, "dcsset:SettingsComposer")
     if tag == "CommandName":
         commands = "".join(f'<Command name="Do{x}" id="{i}"><Action>Handle{x}</Action></Command>'
                            for i, x in enumerate("AB", 51))
@@ -1900,6 +2075,10 @@ def render(key, host, version, tag, kind, fragment):
         item = ET.fromstring(template)
         node = target(item, host)
         node.set("id", "41")
+        if tag == "ComplexSettingsViewMode":
+            fragment = "<DataPath>Composer.UserSettings</DataPath>" + fragment
+        if host == "PlannerField" and tag in ("MaxWidth", "MaxHeight"):
+            fragment = f"<Auto{tag}>false</Auto{tag}>" + fragment
         if tag.startswith("@"):
             if fragment:
                 node.set(tag[1:], fragment.split('"')[1])
@@ -1981,8 +2160,6 @@ def candidate_shapes(case):
             other = xml.replace(' ref="sys:DefaultGUIFont"', "")
         elif case.kind == "Picture":
             other = xml.replace("<xr:LoadTransparent>true</xr:LoadTransparent>", "")
-        elif case.kind == "Table":
-            other = f"<{tag}>" + xml.replace("<AutoTable ", "<Table ") + f"</{tag}>"
         else:
             raise ValueError("missing XML alternative for " + case.key)
         alt = replace(case, tag=tag, fragment=other, variant=case.variant.replace(xml, other, 1))
@@ -1993,24 +2170,63 @@ def candidate_shapes(case):
     return replace(case, alternatives=(alt,))
 
 
+# These experiments change different members under a shared XML wrapper.
+FACETS = {
+    "EventHandler.event": "/Event/@name", "EventHandler.name": "/Event",
+    "FormAttribute.additionalColumns": "/AdditionalColumns",
+    "FormAttributeAdditionalColumns.tablePath": "/AdditionalColumns",
+    "FormAttributeAdditionalColumns.columns": "/AdditionalColumns/Column",
+    "FormChoiceListDesTimeValue.picture": "/Item/Value/Picture",
+    "FormChoiceListDesTimeValue.presentation": "/Item/Value/Presentation",
+    "FormChoiceListDesTimeValue.value": "/Item/Value/Value",
+    "FormChoiceParameterLink.datapath": "/Link/DataPath",
+    "FormTypeLink.datapath": "/DataPath", "Decoration.formatted": "/@formatted",
+}
+OWNER_GROUPS = {"FormField": {"Field"}, "FormGroup": {"Group"}, "Decoration": {"Decoration"},
+                "Addition": {"Addition"}, "Group": {"Group"}, "DataItem": {"Field", "Table"}}
+
+
+def ownership(key, host):
+    cls = key.split(".")[0]
+    if cls in OWNER_GROUPS:
+        return 1 if HOST_GROUP.get(host) in OWNER_GROUPS[cls] else 3
+    if cls in SHARED or (cls not in SPECIAL and cls not in fo.XCORE_CLASS_TO_HOST):
+        return 2
+    return 0 if host in (SPECIAL.get(cls), fo.XCORE_CLASS_TO_HOST.get(cls)) else 3
+
+
+def measurements(plan):
+    groups = {}
+    for key, row in plan.items():
+        if key not in ELEMENT_TYPES:
+            for host in row["hosts"]:
+                groups.setdefault((host, row["xmlTag"] + FACETS.get(key, "")), []).append(key)
+    for (host, _), keys in groups.items():
+        # Prefer a concrete host declaration and a complete collection domain.
+        keys.sort(key=lambda k: (ownership(k, host), not plan[k].get("collection"),
+                                 k.endswith("8315"), k != "FormCommand.action", k))
+        yield host, keys[0], keys
+
+
 def generate(plan, version, enums):
     cases = []
-    for key, row in sorted(plan.items()):
+    for host, key, _ in sorted(measurements(plan), key=lambda item: item[1]):
+        row = plan[key]
         tag, kind = row["xmlTag"], row["modelType"]
-        for host in row["hosts"]:
-            args = key, host, version, tag, kind
-            control = render(*args, baseline(key, host))
-            samples = structured(key, host, tag, kind, enums)
-            if row.get("collection"):
-                samples = collection_samples(key, host, tag, kind, samples)
-            for label, xml in samples:
-                variant = render(*args, xml)
-                case = Case(key, host, kind, tag, label, xml, control, variant,
-                            row.get("shapeEvidence", "candidate"))
-                cases.append(candidate_shapes(case) if case.evidence == "candidate" else case)
+        args = key, host, version, tag, kind
+        control = render(*args, baseline(key, host))
+        samples = structured(key, host, tag, kind, enums)
+        if row.get("collection"):
+            samples = collection_samples(key, host, tag, kind, samples)
+        for label, xml in samples:
+            variant = render(*args, xml)
+            case = Case(key, host, kind, tag, label, xml, control, variant,
+                        row.get("shapeEvidence", "candidate"))
+            cases.append(candidate_shapes(case) if case.evidence == "candidate" else case)
     if len({c.name for c in cases}) != len(cases):
         raise ValueError("duplicate case")
     return cases
+
 
 def profile(spec, root):
     if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+:2\.\d+", spec):
@@ -2044,7 +2260,9 @@ def open_session(args, info):
     p = profile(info["platform"] + ":" + info["xmlVersion"], args.ibcmd_root)
     if fo.sha256_file(p.ibcmd_path) != info["ibcmdSha256"]:
         raise ValueError("native executable changed")
-    return Native(p, args.work, args.min_free_gb, args.timeout)
+    session = Native(p, args.work, args.min_free_gb, args.timeout)
+    session.cleanup_limit = getattr(args, "cleanup_limit", 60)
+    return session
 
 
 def load_calibration(session, cases, directory, retry):
@@ -2058,7 +2276,8 @@ def load_calibration(session, cases, directory, retry):
 
 def has_native_error(value):
     if isinstance(value, dict):
-        return value.get("status") == "native_error" or any(map(has_native_error, value.values()))
+        return (value.get("status") == "native_error" or value.get("reason") == "hang guard"
+                or any(map(has_native_error, value.values())))
     if isinstance(value, list):
         return any(map(has_native_error, value))
     return False
@@ -2090,11 +2309,35 @@ def isolation_hints(source, plan):
     return dict(sha256=sorted(hashes), pairs=[list(pair) for pair in sorted(pairs)])
 
 
-# 5d3e28a95 collected the same evidence before the cwd fix (LF and CRLF).
-PRE_CWD_FIX_COLLECTORS = (
-    "aabd917516f8450da8540d524e7aaa3f9880b76bb29d2a795313b049b77e98ea",
-    "1ff9079da5c19726dca5979ed4bc4ba05678788e21b236685a8b1b615c8f094f",
-)
+def host_missing(host, item):
+    root = ET.fromstring(item["exported_xml"])
+    if any(x.get("name") == "ProbeTarget" for x in root.iter()):
+        return False
+    try:
+        record(fo.parse_brace_ast(item["raw_body"]), host, "41")
+    except Uncertain as exc:
+        return str(exc) == "record not found"
+    return False
+
+
+def check_hosts(session, cases, directory):
+    hosts = sorted(CHECK_HOSTS.intersection(c.host for c in cases))
+    if not hosts:
+        return {}, cases
+    cache = directory / "hosts.json"
+    if cache.exists():
+        checks = read(cache)
+    else:
+        forms = {h: render("", h, session.profile.xml_version, "Baseline", "", "") for h in hosts}
+        results, errors = session.run_batch(forms)
+        if errors:
+            raise ValueError("host control failed: " + str(errors))
+        checks = {h: session.archive.item(results[h]) for h in hosts}
+        save(cache, checks)
+    if sorted(checks) != hosts:
+        raise ValueError("incomplete host checks")
+    dropped = {h for h, item in checks.items() if host_missing(h, session.archive.restore(item))}
+    return checks, [c for c in cases if c.host not in dropped]
 
 
 def run(args, meta, plan):
@@ -2105,10 +2348,6 @@ def run(args, meta, plan):
         # Freeze the original schedule even if the source collection is still running.
         if "isolationHints" in previous:
             meta["isolationHints"] = previous["isolationHints"]
-        collector = Path(__file__).name
-        digest = previous.get("sources", {}).get(collector)
-        if digest in PRE_CWD_FIX_COLLECTORS:
-            meta["sources"] = {**meta["sources"], collector: digest}
         if previous != meta:
             raise ValueError("different inputs, use a new work directory")
     else:
@@ -2123,31 +2362,117 @@ def run(args, meta, plan):
             directory = args.work / info["platform"]
             directory.mkdir(exist_ok=True)
             session.meter(directory / "calls.json")
+            if args.retry_errors:
+                session.retry_timeouts()
             session.archive = Archive(directory)
+            checks, cases = check_hosts(session, cases, directory)
             save(directory / "names.json", {c.name: [c.key, c.host, c.label] for c in cases})
             load_calibration(session, cases, directory, args.retry_errors)
             screen(session, cases, hints, progress=True)
             rows = collect(session, cases, directory, meta["batchSize"], progress=True,
                            retry_errors=args.retry_errors)
-            save(directory / "index.json", dict(noise=session.archive.put(session.noise),
+            save(directory / "index.json", dict(noise=session.archive.put(session.noise), hostChecks=checks,
                                                 pairs={c.name: row["evidence"]
                                                        for c, row in zip(cases, rows, strict=True)}))
         finally:
             session.close()
+            args.cleanup_limit = session.cleanup_limit
             print(info["platform"], session.calls, "native calls this invocation")
 
 
-def assemble(info, rows):
-    groups = {}
-    orders = {}
+def insertion_points(records):
+    points = {}
+    for rec in records:
+        host = points.setdefault(rec["hostKind"], [])
+        for row in rec.get("probes", {}).values():
+            for d in row.get("diffs", []):
+                if d.get("kind") != "region" or d["path"] or row["status"] != "region":
+                    continue
+                point = {k: d[k] for k in ("start", "controlLength", "probeLength")}
+                point["feature"] = rec["feature"]
+                before, after = (fo.parse_brace_ast(d[k]) for k in ("control", "probe"))
+                if len(set(d["slide"])) > 1:
+                    point["slide"] = d["slide"]
+                elif (before and after and all(isinstance(x, str) and x.isdecimal()
+                                               for x in (before[0], after[0]))):
+                    # Both intervals must fit a count followed by fixed-width entries.
+                    count = max(int(before[0]), int(after[0]))
+                    width = (max(len(before), len(after)) - 1) // max(1, count)
+                    if width and all(len(v) == 1 + width * int(v[0]) for v in (before, after)):
+                        point["countMember"] = d["start"]
+                if point not in host:
+                    host.append(point)
+    for host in points.values():
+        host.sort(key=lambda p: (p["start"], p["feature"], p["controlLength"], p["probeLength"]))
+    for rec in records:
+        paths = list(rec.get("controlWireByPath", {}))
+        if "containerSlot" in rec:
+            paths.append(rec["containerSlot"])
+        if any(int(path[1:path.index("]")]) >= p["start"] + p["controlLength"]
+               for p in points[rec["hostKind"]] if p["feature"] != rec.get("feature") for path in paths):
+            rec["afterInsertion"] = True
+    return points
+
+
+def assemble(info, rows, plan=None):
+    groups, orders = {}, {}
+    missing = {r["hostKind"]: r for r in rows if r["status"] == "host_not_stored"}
     for row in rows:
         host = row["hostKind"]
+        if host in missing or row["feature"] in ELEMENT_TYPES:
+            continue
         groups.setdefault((host, row["feature"]), []).append(row)
         if "tagOrder" in row:
             orders.setdefault(host, []).append(row["tagOrder"])
-    records = [summarize(group) for _, group in sorted(groups.items())]
+    aliases = {(h, k): keys for h, k, keys in measurements(plan)} if plan else {}
+    # A concrete declaration can already be covered by the reference matrix.
+    concrete = {}
+    for k, spec in (plan or {}).items():
+        cls = k.split(".")[0]
+        if cls not in SHARED and spec["account"] == "phase0" and not spec["hosts"]:
+            concrete[fo.XCORE_CLASS_TO_HOST.get(cls), spec["xmlTag"]] = k
+    records = list(missing.values())
+    for (host, key), group in sorted(groups.items()):
+        if plan and (host, key) not in aliases:
+            if key not in plan or host not in plan[key]["hosts"]:
+                raise ValueError("observation outside inventory")
+            continue
+        rec = summarize(group)
+        if key != "Decoration.formatted" or rec["xmlTag"] == "Title":
+            rec["xmlTag"] += FACETS.get(key, "")
+        rec["features"] = dict.fromkeys(aliases.get((host, key), [key]), "alias")
+        owner = concrete.get((host, plan[key]["xmlTag"])) if plan else None
+        if owner or ownership(key, host) < 3:
+            rec["features"][owner or key] = "owner"
+        records.append(rec)
     return dict(info, records=records, stats=Counter(r["status"] for r in records),
+                pathBase="Zero-based paths in the minimal control record. Later members shift after insertions.",
+                insertionPoints=insertion_points(records),
                 canonicalTagOrders={h: fo.merge_tag_orders(seq) for h, seq in orders.items()})
+
+
+def classify_omissions(platforms):
+    def tags(rec):
+        owners = [key for key, role in rec["features"].items() if role == "owner"]
+        return {(key, shape + FACETS.get(key, "")) for key in owners or rec["features"]
+                for shape in rec["shapesTried"]}
+
+    stored = [{(k, r["xmlTag"]) for r in p["records"]
+               if any(row.get("diffs") for row in r.get("probes", {}).values())
+               for k, role in r["features"].items() if role == "owner"} for p in platforms]
+    anywhere = set().union(*stored)
+    for platform, here in zip(platforms, stored, strict=True):
+        platform["comparisonBuilds"] = [p.get("platform") for p in platforms if p is not platform]
+        if not platform["comparisonBuilds"]:
+            platform["comparisonNote"] = "Single build: absent_in_build remains shape_unproven."
+        for rec in platform["records"]:
+            if rec["status"] == "shape_unproven":
+                evidence = tags(rec)
+                if evidence & here:
+                    rec["status"] = "not_applicable_to_host"
+                elif evidence & anywhere:
+                    rec["status"] = "absent_in_build"
+        platform["stats"] = Counter(r["status"] for r in platform["records"])
 
 
 def result_file(work, info):
@@ -2158,7 +2483,7 @@ def reconstruct(directory):
     archive = Archive(directory)
     index = read(directory / "index.json")
     names = read(directory / "names.json")
-    if not names or names.keys() != index["pairs"].keys():
+    if (not names and not index.get("hostChecks")) or names.keys() != index["pairs"].keys():
         raise ValueError("incomplete evidence index")
     noise = archive.load(index["noise"])
     for base in noise.values():
@@ -2166,12 +2491,16 @@ def reconstruct(directory):
             if cal["status"] == "accepted":
                 cal.update(noise_observation([archive.text(d) for d in cal["bodySha256"]]))
     groups, controls = {}, {}
+    checks = {host: archive.restore(item) for host, item in index.get("hostChecks", {}).items()}
     for name, digest in index["pairs"].items():
         history = []
         for entry in archive.load(digest):
             case, control, variant, error = archive.unpack(entry)
             if names[name] != [case.key, case.host, case.label] or name != case.name:
                 raise ValueError("mismatched evidence index")
+            # Earlier collections contain paired controls instead of host checks.
+            if case.host in CHECK_HOSTS and control and case.host not in checks:
+                checks[case.host] = control
             controls[fo.sha256_text(case.control)] = case.control
             history.append(evaluate(noise, case, control, variant, error))
         if not history:
@@ -2189,36 +2518,68 @@ def reconstruct(directory):
             for row, history in zip(chosen, histories, strict=True):
                 finish_shape(row, [attempt_details(r) for r in history], decided)
         rows.extend(chosen)
+    # Old archives identify the hung host in guard rows and preserve the
+    # corresponding timeout pair, including any successfully read control.
+    sides = {(r["feature"], r["hostKind"]): r["hungSide"] for r in rows if r.get("stage") == "timeout"}
+    for row in rows:
+        if "hungHost" in row and "hungSide" not in row:
+            row["hungSide"] = sides.get((row["feature"], row["hungHost"]), "unknown")
+    for host, item in sorted(checks.items()):
+        if host_missing(host, item):
+            rows.append(dict(hostKind=host, status="host_not_stored",
+                             controlBodySha256=fo.sha256_text(item["raw_body"]),
+                             exportSha256=fo.sha256_text(item["exported_xml"])))
     return rows, noise, controls
 
 
-def build(work, meta, out):
-    if meta.get("evidenceVersion") != 1:
-        raise ValueError("collection lacks portable evidence")
-    plan = meta["inventory"]
+def build(work, meta, out, additional=()):
+    if not out.is_dir() or out.is_symlink():
+        raise ValueError("expected an existing output directory")
+    if (additional or out.resolve() != work.resolve()) and os.path.lexists(out / MARKER):
+        raise ValueError("output is another work directory")
     builder = sources()
-    out.mkdir(parents=True, exist_ok=True)
-    summary = ["# Managed form measurements", "", f"Catalogue features: {len(plan)}", ""]
-    for info in meta["platforms"]:
-        profile(info["platform"] + ":" + info["xmlVersion"], work)
-        rows, noise, controls = reconstruct(work / info["platform"])
-        platform = assemble(info, rows)
-        platform["noise"] = noise
-        for record in platform["records"]:
-            kind = record["modelType"]
-            if kind in meta["enumSources"]:
-                record["enumSource"] = meta["enumSources"][kind]
-                if kind in meta["literalSources"]:
-                    record["literalSources"] = meta["literalSources"][kind]
-        report = dict(schemaVersion=4, features=plan, platforms=[platform], provenance=meta["sources"],
-                      builder=builder, controls=controls, enumSources=meta["enumSources"],
-                      enumDomains=meta["enums"], literalSources=meta["literalSources"])
-        save(result_file(out, info), report)
-        summary.extend(["## " + info["platform"], "", f"Probes: {len(rows)}", ""])
+    summary = ["# Managed form measurements", "", f"Catalogue features: {len(meta['inventory'])}", ""]
+    reports, manifests = {}, []
+    for source in (work, *additional):
+        prepare(source, 0, create=False)
+        inputs = meta if source == work else read(source / "manifest.json")
+        if inputs.get("evidenceVersion") != 1:
+            raise ValueError("collection lacks portable evidence")
+        manifests.append(inputs)
+        for info in inputs["platforms"]:
+            version = info["platform"]
+            profile(version + ":" + info["xmlVersion"], source)
+            if version in reports:
+                raise ValueError("duplicate build")
+            rows, noise, controls = reconstruct(source / version)
+            platform = assemble(info, rows, inputs["inventory"])
+            platform["noise"] = noise
+            platform["probeCount"] = sum(r["status"] != "host_not_stored" for r in rows)
+            for record in platform["records"]:
+                kind = record.get("modelType")
+                if kind in inputs["enumSources"]:
+                    record["enumSource"] = inputs["enumSources"][kind]
+                    if kind in inputs["literalSources"]:
+                        record["literalSources"] = inputs["literalSources"][kind]
+            reports[version] = dict(schemaVersion=5, features=inputs["inventory"], platforms=[platform],
+                                    provenance=inputs["sources"], builder=builder, controls=controls,
+                                    enumSources=inputs["enumSources"], enumDomains=inputs["enums"],
+                                    literalSources=inputs["literalSources"])
+    classify_omissions([r["platforms"][0] for r in reports.values()])
+    for version, report in reports.items():
+        platform, = report["platforms"]
+        save(result_file(out, platform), report)
+        slim = {k: v for k, v in platform.items() if k != "noise"}
+        slim["records"] = [{k: v for k, v in r.items() if k not in ("probes", "attempts")}
+                           for r in platform["records"]]
+        compact = {k: v for k, v in report.items() if k not in ("controls", "platforms")}
+        save(out / f"slim-{version}.json", dict(compact, platforms=[slim]))
+        summary.extend(["## " + version, "", f"Probes: {platform['probeCount']}", ""])
         summary.extend(f"- {k}: {n}" for k, n in sorted(platform["stats"].items()))
         summary.append("")
     manifest_file = "build-manifest.json" if out.resolve() == work.resolve() else "manifest.json"
-    save(out / manifest_file, dict(meta, builder=builder))
+    provenance = dict(collections=manifests) if additional else meta
+    save(out / manifest_file, dict(provenance, builder=builder))
     (out / "summary.md").write_bytes("\n".join(summary).encode())
 
 
@@ -2412,9 +2773,11 @@ def verify(args, meta, plan):
         try:
             counter = directory.parent / "calls.json"
             session.meter(directory / "calls.json", read(counter))
+            if args.retry_errors:
+                session.retry_timeouts()
             session.noise = platform["noise"]
             chosen = sample(platform["records"])
-            records = {(r["hostKind"], r["feature"]): r for r in platform["records"]}
+            records = {(r["hostKind"], r["feature"]): r for r in platform["records"] if "feature" in r}
             differences = []
             cases = [replay_case(c, records[c.host, c.key]["probes"][c.label])
                      for c in generate(plan, info["xmlVersion"], meta["enums"]) if (c.host, c.key) in chosen]
@@ -2439,6 +2802,7 @@ def verify(args, meta, plan):
             checks.append(result)
         finally:
             session.close()
+            args.cleanup_limit = session.cleanup_limit
             print(info["platform"], session.calls, "verification calls")
     save(args.work / "verify.json", checks)
     return int(failed)
@@ -2524,7 +2888,7 @@ def main(argv=None):
     for action in ("plan", "pilot", "run", "build", "verify"):
         cmd = commands.add_parser(action)
         if action != "plan":
-            cmd.add_argument("--work", type=Path, required=True)
+            cmd.add_argument("--work", type=Path, required=True, nargs="+" if action == "build" else None)
         if action in ("run", "verify", "pilot"):
             cmd.add_argument("--ibcmd-root", type=Path, required=True)
             cmd.add_argument("--min-free-gb", type=int, default=5)
@@ -2551,16 +2915,23 @@ def main(argv=None):
     plan = inventory() if args.action != "build" else None
     if args.action == "plan":
         enums = domains(args.edt_plugins_dir)
-        cases = generate(plan, "2.20", enums)
+        all_cases = generate(plan, "2.20", enums)
+        cases = [c for c in all_cases if c.host not in CHECK_HOSTS]
         calls, fallback = call_estimate(cases, args.batch_size)
         print(json.dumps(dict(groups=Counter(r["group"] for r in plan.values()),
                               accounts=Counter(r["account"] for r in plan.values()),
-                              probes=len(cases), callsWithoutRetriesPerBuild=calls,
+                              probes=len(cases), hostChecks=sorted(CHECK_HOSTS),
+                              conditionalProbes=len(all_cases) - len(cases),
+                              callsWithoutRetriesPerBuild=calls + 3,
                               extraCallsIfAllFallbacks=fallback, pilotProbes=len(pilot_cases(cases)),
                               enumSources=enums.sources, literalSources=enums.extra, features=plan), indent=2))
         return 0
+    if args.action == "build":
+        args.work, *additional = args.work
+        if additional and not args.out:
+            parser.error("multiple work directories require --out")
     args.work = args.work.absolute()
-    prepare(args.work, getattr(args, "min_free_gb", 0))
+    prepare(args.work, getattr(args, "min_free_gb", 0), create=args.action in ("run", "pilot"))
     if args.action == "pilot":
         return pilot(args, manifest(args), plan)
     if args.action == "run":
@@ -2569,7 +2940,7 @@ def main(argv=None):
         meta = read(args.work / "manifest.json")
         if args.action == "verify":
             return verify(args, meta, plan)
-        build(args.work, meta, args.out or args.work)
+        build(args.work, meta, args.out or args.work, additional)
     return 0
 
 

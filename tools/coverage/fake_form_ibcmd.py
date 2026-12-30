@@ -36,6 +36,9 @@ def main():
         raise SystemExit("relative native path")
     if not Path.cwd().samefile(db.parent.parent):
         raise SystemExit("child cwd differs from work folder")
+    for key in ("TEMP", "TMP"):
+        if not Path(os.environ[key]).samefile(db.parent):
+            raise SystemExit(key + " outside scratch directory")
     action = sys.argv[2] if sys.argv[2] == "create" else sys.argv[3]
     with (db.parent / "calls").open("a") as log:
         print(action, file=log)

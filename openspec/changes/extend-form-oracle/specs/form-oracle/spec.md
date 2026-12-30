@@ -190,7 +190,8 @@ recorded experiments with the current reader and identify both tool versions.
 ### Requirement: Collection scheduling
 
 The runner SHALL screen nested form elements independently for each host group
-and build. Only observations from the active build SHALL affect its measurements.
+and build. Only observations from the active build SHALL supply its wires.
+Other supplied builds MAY establish that an omitted representation is stored elsewhere.
 
 #### Scenario: Isolated import
 
@@ -213,3 +214,55 @@ and build. Only observations from the active build SHALL affect its measurements
 - **THEN** it tries the unconfirmed features first
 - **AND** a database still locked ten seconds after termination stops recovery before another create
 - **AND** progress reports exclusions and timeouts separately from the normal call rate
+
+### Requirement: Measurement identity and coordinates
+
+The planner SHALL share equivalent trials by host, XML property and value.
+The builder SHALL distinguish declarations from aliases and publish both
+a full local report and a compact report without probe histories.
+
+#### Scenario: Variable layout
+
+- **GIVEN** a measured insertion in the control record
+- **WHEN** the builder publishes a later path
+- **THEN** it marks the dependency and publishes the feature, start, lengths and any observed counter
+- **AND** each multi-slot path has a role and child identity stays outside scalar paths
+
+#### Scenario: Silent acceptance
+
+- **GIVEN** a property disappears without changing storage
+- **WHEN** the same feature and XML tag have storage evidence on another host or only in another supplied build
+- **THEN** the result is respectively not_applicable_to_host or absent_in_build
+- **AND** without such evidence it remains shape_unproven
+
+#### Scenario: Irreversible or rewritten value
+
+- **GIVEN** a probe changes storage
+- **WHEN** the writer drops the value or emits identical repeated elements
+- **THEN** the report marks no round trip for omission or counts equivalent copies as one value
+- **AND** it never reports no_storage_change for that domain
+
+#### Scenario: Missing host
+
+- **GIVEN** a host previously dropped by the writer
+- **WHEN** a single control check finds neither target record nor exported element
+- **THEN** collection reports host_not_stored and skips its feature trials
+
+### Requirement: Safe resumption
+
+The collector SHALL persist isolated timeouts before recovery and distinguish
+a stalled control from a stalled variant. Assembly and verification SHALL
+require existing work directories.
+
+#### Scenario: Interrupted reset
+
+- **GIVEN** a timeout followed by failed recovery
+- **WHEN** collection resumes
+- **THEN** the original case retains native_error and related exclusions identify the stalled side
+- **AND** an explicit retry resets affected screening and retries guarded pairs
+
+#### Scenario: Protected output
+
+- **GIVEN** a separate output directory carrying a work marker or a missing directory
+- **WHEN** assembly is requested
+- **THEN** it refuses without creating a directory or modifying its contents

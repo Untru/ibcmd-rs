@@ -17,4 +17,7 @@
 - [x] 15. Test portable evidence, isolated recovery and partial verification (#1622).
 - [x] 16. Test structured exports, noise and incomplete domains (#1622).
 - [x] 17. Check native diagnostics and replay saved observations (#1622).
-- [x] 18. Check isolated scheduling, timeout recovery and compatibility with earlier collections (#1622).
+- [x] 18. Check isolated scheduling, timeout recovery and offline reading of earlier collections (#1622).
+- [x] 19. Check host ownership, insertion points, slot roles and XML representations (#1622).
+- [x] 20. Check timeout retries, protected directories and offline reconstruction (#1622).
+- [x] 21. Compare compact and full reports with both archived builds (#1622).

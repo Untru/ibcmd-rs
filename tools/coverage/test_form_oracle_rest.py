@@ -19,16 +19,48 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(counts, {"phase0": 593, "A": 65, "B": 59, "C": 202})
         self.assertEqual(sum(r["account"] == "transient" for r in plan.values()), 26)
         self.assertTrue(all(r.get("reason") == "stage 2" for r in plan.values()
-                            if r["account"] == "not_probed"))
+                            if r["account"] == "not_probed" and not r.get("elementName")))
         self.assertEqual(plan["DynamicListExtInfo.queryText"]["account"], "not_probed")
         self.assertEqual(plan["Form.baseForm"]["reason"], "stage 2")
         self.assertEqual(plan["Form.interfaceType"]["account"], "supplement")
+
+    def test_measurement_identity_and_shapes(self):
+        plan = rest.inventory()
+        for cls in ("Addition", "Decoration", "FormField", "FormGroup"):
+            row = plan[cls + ".type"]
+            self.assertFalse(row["hosts"])
+            self.assertIn("element name", row["reason"])
+        cases = rest.generate(plan, "2.21", rest.domains())
+        self.assertEqual(len(cases), len({(c.host, c.tag, c.control, c.variant) for c in cases}))
+        self.assertEqual({c.key for c in cases if c.host == "Button" and c.tag == "TextColor"},
+                         {"Button.textColor"})
+        for feature, xml in {
+                "AbstractFormAttribute.fillChecking": "<FillCheck>ShowError",
+                "CheckBoxFieldExtInfo.equalElementsWidth": "<EqualItemsWidth>",
+                "RadioButtonsFieldExtInfo.equalElementsWidth": "<EqualColumnsWidth>",
+                "Decoration.formatted": '<Title formatted="true">',
+                "PageGroupExtInfo.scrollOnCompress851": "<ScrollOnCompress>",
+                "TableHolder.autoTable": "<Table ",
+                "Table.complexSettingsViewMode": "<ComplexSettingsViewMode>Show",
+        }.items():
+            self.assertTrue(any(c.key == feature and xml in c.fragment for c in cases), feature)
+
+    def test_concrete_ownership(self):
+        plan = rest.inventory()
+        rows = [dict(hostKind="Button", feature=k, label="color", xmlTag=plan[k]["xmlTag"],
+                     modelType=plan[k]["modelType"], status="no_storage_change", xmlExport="omitted")
+                for k in ("Decoration.textColor", "Button.textColor", "Decoration.autoMaxHeight")]
+        props = {r["xmlTag"]: r for r in rest.assemble({}, rows, plan)["records"]}
+        self.assertEqual(props["TextColor"]["features"], {"Button.textColor": "owner",
+                                                         "Decoration.textColor": "alias"})
+        self.assertEqual(props["AutoMaxHeight"]["features"]["Button.autoMaxHeight"], "owner")
+        self.assertEqual(props["AutoMaxHeight"]["features"]["Decoration.autoMaxHeight"], "alias")
 
     def test_shared_hosts(self):
         plan = rest.inventory()
         hosts = {"Form", *(h for h, _, _ in rest.fo.CONTROL_KIND_TEMPLATES)}
         for key in ("Visible.visible", "Titled.title", "FormField.readOnly",
-                    "FormGroup.type", "DataItem.dataPath", "Decoration.shortcut"):
+                    "DataItem.dataPath", "Decoration.shortcut"):
             self.assertEqual(set(plan[key]["hosts"]), hosts)
 
 
@@ -108,7 +140,9 @@ class ScalarTests(unittest.TestCase):
         self.assertEqual(len([c for c in cases if c.key == "Button.representation"]), 17)
         self.assertEqual(len({c.key for c in cases if c.kind == "Boolean"}), 49)
         for key, row in plan.items():
-            samples = [c for c in cases if c.key == key and c.host == row["hosts"][0]]
+            host = row["hosts"][0]
+            samples = [c for c in cases if c.tag == row["xmlTag"] and c.host == host]
+            self.assertEqual(len({c.key for c in samples}), 1)
             self.assertGreaterEqual(len(samples), 2)
             if row["modelType"] == "Boolean":
                 self.assertEqual({c.label for c in samples}, {"true", "false"})
@@ -200,30 +234,80 @@ class PipelineTests(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def test_resume_before_cwd_fix(self):
+    def test_changed_collector_rejected(self):
         args = ["run", *self.native, "--platforms", self.spec]
         rest.main(args)
         file = self.work / "manifest.json"
         meta = rest.read(file)
-        # Collector at 5d3e28a95 on LF and CRLF checkouts.
-        for digest in ("aabd917516f8450da8540d524e7aaa3f9880b76bb29d2a795313b049b77e98ea",
-                       "1ff9079da5c19726dca5979ed4bc4ba05678788e21b236685a8b1b615c8f094f"):
-            meta["sources"]["form_oracle_rest.py"] = digest
-            rest.save(file, meta)
-            with patch.object(FakeIbcmd, "attempt", side_effect=AssertionError):
-                self.assertEqual(rest.main(args), 0)
-            self.assertEqual(rest.read(file), meta)
-        rest.main(["build", *self.common])
-        self.assertEqual(rest.main(["verify", *self.native]), 0)
         for source in ("form_oracle.py", "form_oracle_rest.py"):
             rest.save(file, dict(meta, sources={**meta["sources"], source: "0" * 64}))
             with self.assertRaisesRegex(ValueError, "different inputs"):
                 rest.main(args)
 
+    def test_protect_work_and_output(self):
+        for cmd in (["build", *self.common], ["verify", *self.native]):
+            with self.assertRaises(ValueError):
+                rest.main(cmd)
+            self.assertFalse(self.work.exists())
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        out = self.work.parent / "other"
+        args = ["build", *self.common, "--out", str(out)]
+        with self.assertRaises(ValueError):
+            rest.main(args)
+        self.assertFalse(out.exists())
+        rest.prepare(out, 0)
+        with self.assertRaises(ValueError):
+            rest.main(args)
+        self.assertEqual(list(out.iterdir()), [out / rest.MARKER])
+
+    def test_dropped_host_once(self):
+        host = "RowActionsPanel"
+        seen = []
+        original = FakeIbcmd.attempt
+        def drop(session, directory, forms):
+            dropped = {n for n, xml in forms.items() if "<RowActionsPanel " in xml}
+            seen.extend(dropped)
+            output, error = original(session, directory, {n: x for n, x in forms.items() if n not in dropped})
+            output.update({n: dict(raw_body="{r,{empty}}", exported_xml="<Form/>") for n in dropped})
+            return output, error
+        plan = rest.inventory()
+        plan["Visible.visible"]["hosts"].append(host)
+        args = ["run", *self.native, "--platforms", self.spec]
+        with patch.object(FakeIbcmd, "attempt", drop):
+            rest.main(args)
+            rest.main(args)
+        self.assertEqual(len(seen), 1)
+        rest.main(["build", *self.common])
+        file, = self.work.glob("slim-*.json")
+        platform, = rest.read(file)["platforms"]
+        check, = [r for r in platform["records"] if r["hostKind"] == host]
+        self.assertEqual(check["status"], "host_not_stored")
+
+    def test_reconstruct_checks_case_and_recomputes_noise(self):
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        directory = self.work / self.spec.split(":")[0]
+        archive = rest.Archive(directory)
+        index = rest.read(directory / "index.json")
+        noise = archive.load(index["noise"])
+        noise["Button"]["paths"] = ["poison"]
+        index["noise"] = archive.put(noise)
+        rest.save(directory / "index.json", index)
+        _, rebuilt, _ = rest.reconstruct(directory)
+        self.assertNotIn("poison", rebuilt["Button"]["paths"])
+        names = rest.read(directory / "names.json")
+        key = next(iter(names))
+        names["wrong"] = names.pop(key)
+        index["pairs"]["wrong"] = index["pairs"].pop(key)
+        rest.save(directory / "names.json", names)
+        rest.save(directory / "index.json", index)
+        with self.assertRaisesRegex(ValueError, "mismatched"):
+            rest.reconstruct(directory)
+
     def test_portable_build(self):
         rest.main(["run", *self.native, "--platforms", self.spec])
         copy = self.work.parent / "copy"
         out = self.work.parent / "out"
+        out.mkdir()
         rest.shutil.copytree(self.work, copy)
         directory = copy / self.spec.split(":")[0]
         file = directory / "0.json"
@@ -242,6 +326,11 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(rebuilt["sources"], rest.read(copy / "manifest.json")["sources"])
             file, = out.glob("form-oracle-rest-*.json")
             self.assertNotIn("poisoned", file.read_text())
+            slim, = out.glob("slim-*.json")
+            self.assertNotIn('"probes":', slim.read_text())
+            self.assertNotIn('"attempts":', slim.read_text())
+            self.assertEqual(rest.read(slim)["platforms"][0]["stats"],
+                             rest.read(file)["platforms"][0]["stats"])
             self.assertFalse((copy / "summary.md").exists())
             before = file.read_bytes()
             rest.main(args)
@@ -1076,6 +1165,60 @@ class EvidenceTests(unittest.TestCase):
         row = BodyTests().row(before, after, label=label)
         return dict(row, modelType="Mode", label="enum_" + label, xmlExport=export)
 
+    def test_repetitions_and_auto(self):
+        def probe(key, tag, literal, exported):
+            xml = f"<{tag}>{literal}</{tag}>"
+            case = rest.Case(key, "Form", "Mode", tag, "enum_" + literal, xml,
+                             "<Form/>", "<Form>" + xml + "</Form>")
+            return rest.measure(case, dict(raw_body="{r,{1,1}}", exported_xml=case.control),
+                                dict(raw_body="{r,{2,3}}", exported_xml="<Form>" + exported + "</Form>"), None)
+        row = probe("Form.mode", "Mode", "MakeDisable", "<Mode>MakeDisable</Mode>" * 3)
+        self.assertEqual(row["repetitionCount"], 3)
+        self.assertEqual(row["xmlValues"], ["MakeDisable"])
+        self.assertEqual(rest.summarize([row])["enumMap"]["MakeDisable"]["[0]"], "2")
+        auto = probe("FormField.editMode", "EditMode", "Auto",
+                     "<EditMode>EnterOnInput</EditMode><AutoEditMode>true</AutoEditMode>")
+        self.assertEqual(rest.summarize([auto])["enumMap"]["Auto"], {"[0]": "2", "[1]": "3"})
+        rewrite = probe("FormField.editMode", "EditMode", "Auto", "<EditMode>EnterOnInput</EditMode>")
+        self.assertIn("normalized", rewrite)
+        base = self.mode("B", "{r,{0}}", "{r,{0}}")
+        self.assertEqual(rest.summarize([base, rewrite])["status"], "normalized")
+
+    def test_coordinates_and_roles(self):
+        region = self.mode("A", "{r,{0,x}}", "{r,{1,{a},x}}")
+        later = dict(self.mode("B", "{r,{0,x}}", "{r,{0,y}}"), feature="Form.other", xmlTag="Other")
+        result = rest.assemble({}, [region, later])
+        self.assertEqual(result["insertionPoints"]["Form"][0]["countMember"], 0)
+        uncertain = self.mode("A", "{r,{4,x}}", "{r,{9,{a},x}}")
+        point, = rest.assemble({}, [uncertain])["insertionPoints"]["Form"]
+        self.assertNotIn("countMember", point)
+        self.assertTrue(next(r for r in result["records"] if r["feature"] == "Form.other")["afterInsertion"])
+        child = dict(self.mode("C", "{r,{1,2}}", '{r,{81,"NestedA"}}'), modelType="ContextMenu",
+                     xml='<ContextMenu id="81" name="NestedA"/>')
+        summary = rest.summarize([child])
+        self.assertEqual(summary["slotPaths"], [])
+        self.assertEqual(set(summary["slotRoles"].values()), {"child_identity"})
+        single = dict(child, modelType="Addition", diffs=child["diffs"][1:])
+        self.assertEqual(rest.summarize([single])["slotPaths"], [])
+        self.assertEqual(rest.summarize([single])["slotRoles"], {"[1]": "child_identity"})
+        event = dict(later, feature="EventHandler.event")
+        dropped = dict(event, label="Selection", diffs=[], status="no_storage_change", xmlExport="omitted")
+        self.assertEqual(rest.summarize([event, dropped])["observedDefaults"], [])
+
+    def test_omission_classes(self):
+        row = self.mode("A", "{r,{0}}", "{r,{0}}", "omitted")
+        stored = self.mode("A", "{r,{0}}", "{r,{1}}")
+        a = rest.assemble({}, [row])
+        b = rest.assemble({}, [stored, dict(row, hostKind="Button")])
+        wrong_tag = rest.assemble({}, [dict(stored, xmlTag="Different"), dict(row, hostKind="Button")])
+        rest.classify_omissions([a, wrong_tag])
+        self.assertEqual(a["records"][0]["status"], "shape_unproven")
+        rest.classify_omissions([a])
+        self.assertEqual(a["records"][0]["status"], "shape_unproven")
+        rest.classify_omissions([a, b])
+        self.assertEqual(a["records"][0]["status"], "absent_in_build")
+        self.assertEqual(b["records"][0]["status"], "not_applicable_to_host")
+
     def test_export_facets_and_rewrites(self):
         def compare(source, export):
             tag = source.split(">")[0].split()[0][1:]
@@ -1085,6 +1228,22 @@ class EvidenceTests(unittest.TestCase):
                           root + source + "</Form>")
             return rest.measure(c, dict(raw_body="{r,{z}}", exported_xml=c.control),
                                 dict(raw_body="{r,{x}}", exported_xml=root + export + "</Form>"), None)
+        source = '<Value xsi:type="a:Color">x</Value>'
+        for other in ("b:Color", "b:Other", None):
+            export = source.replace("a:Color", other) if other else "<Value>x</Value>"
+            row = compare(source, export)
+            self.assertIn("typeChanges", row)
+            self.assertEqual("normalized" in row, other == "b:Other")
+        nested = '<Value><Item xsi:type="a:Color">x</Item></Value>'
+        exported = nested.replace("<Item ", '<Item xmlns:a="urn:other" ')
+        self.assertTrue(compare(nested, exported)["normalized"])
+        omitted = rest.Case("Fake.list", "Form", "Value", "List", "x", "", "<Form><List/></Form>",
+                            '<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+                            '<List><Item xsi:type="T"/></List></Form>')
+        body = dict(raw_body="{r,{0}}", exported_xml=omitted.control)
+        dropped = rest.measure(omitted, body, body, None)
+        self.assertTrue(dropped["omittedChild"])
+        self.assertIsNone(dropped["typeChanges"][0]["exported"])
         for source, exported, facet in (
                 ("<Type><a:Type>xs:decimal</a:Type></Type>",
                  "<Type><b:Type>xs:decimal</b:Type><b:NumberQualifiers/></Type>", "NumberQualifiers"),
@@ -1183,6 +1342,7 @@ class EvidenceTests(unittest.TestCase):
         row = self.mode("A", "{r,{x}}", "{r,{a}}", "omitted")
         summary = rest.summarize([row])
         self.assertTrue(summary["exportOmitted"])
+        self.assertTrue(summary["noRoundTrip"])
         self.assertEqual(summary["status"], "measured")
         unchanged = self.mode("B", "{r,{x}}", "{r,{x}}", "omitted")
         self.assertEqual(rest.summarize([unchanged])["enumMap"], {})
@@ -1202,20 +1362,22 @@ class EvidenceTests(unittest.TestCase):
         for kind in ("PictureSize", "MenuElementPlacementArea", "DataCompositionSettingsViewMode"):
             result = rest.summarize([dict(bad, modelType=kind)])
             self.assertEqual((result["status"], result["reason"]), ("not_probed", "no accepted XML shape"))
+            self.assertEqual(result["message"], [msg])
+            self.assertEqual(result["reasonClass"], [bad["reasonClass"]])
 
     def test_omitted_child_in_exported_parent(self):
         case = rest.Case("Form.entry", "Form", "Picture", "List", "A", "<List><Item><Ref>A</Ref></Item></List>",
                          "<Form><List><Item/></List></Form>", "<Form><List><Item><Ref>A</Ref></Item></List></Form>")
         body = dict(raw_body="{r,{z}}", exported_xml=case.control)
         row = rest.measure(case, body, body, None)
-        self.assertEqual(rest.summarize([row])["status"], "accepted_not_exported")
+        self.assertEqual(rest.summarize([row])["status"], "shape_unproven")
         altered = dict(body, exported_xml=case.variant.replace(">A<", ">B<"))
         self.assertIn("normalized", rest.measure(case, body, altered, None))
 
     def test_omissions_and_rewrites(self):
         omitted = [self.mode(v, "{r,{0}}", "{r,{0}}", "omitted") for v in ("A", "B")]
         result = rest.summarize(omitted)
-        self.assertEqual(result["status"], "accepted_not_exported")
+        self.assertEqual(result["status"], "shape_unproven")
         self.assertTrue(result["shapesTried"])
         self.assertEqual(result["observedDefaults"], [])
         rewritten = [dict(r, status="measured", xmlExport="present", normalized={"1.5": "1"}) for r in omitted]
@@ -1519,7 +1681,7 @@ class RecoveryTests(unittest.TestCase):
                     self.assertEqual(self.session.run_batch({"Good": ""}), ({"Good": {}}, {}))
                     path = self.session.attempt.call_args.args[0]
                 self.assertTrue(path.exists())
-                self.assertEqual(clock.monotonic(), 60)
+                self.assertEqual(clock.monotonic(), 1 if close else 60)
                 self.assertTrue(all(0 < c.args[0] <= 1 for c in clock.sleep.call_args_list))
                 line, = err.getvalue().splitlines()
                 self.assertIn("warning", line.lower())
@@ -1597,6 +1759,70 @@ class RecoveryTests(unittest.TestCase):
         fresh.attempt = Mock(side_effect=AssertionError)
         row, = rest.paired(fresh, [rest.replace(case, host="LabelField")])
         self.assertEqual((row["reason"], row["hungHost"]), ("hang guard", "CalendarField"))
+
+        original, = rest.paired(fresh, [case])
+        self.assertEqual((original["status"], original["stage"], original["hungSide"]),
+                         ("native_error", "timeout", "variant"))
+        self.assertEqual(row["hungSide"], "variant")
+        self.assertIn("exceeded", original["message"])
+
+    def test_screen_reuses_success_in_domain(self):
+        case = rest.replace(self.case, kind="Table")
+        self.session.archive = rest.Archive(self.path)
+        self.session.meter(self.path / "calls.json")
+        def ok(_, forms):
+            return {n: dict(raw_body="{r,{x}}", exported_xml=x) for n, x in forms.items()}, None
+        self.session.attempt = Mock(side_effect=ok)
+        rest.screen(self.session, [case], set())
+        row, = rest.collect(self.session, [case], self.path, 1)
+        self.assertEqual(row["status"], "no_storage_change")
+        self.assertEqual(self.session.attempt.call_count, 2)
+
+    def test_retry_screen_and_guard(self):
+        first = rest.replace(self.case, kind="Table")
+        second = rest.replace(first, label="13", variant=first.variant.replace("7", "13"))
+        cases = [first, second]
+        session = self.session
+        session.meter(self.path / "calls.json")
+        session.attempt = Mock(side_effect=[rest.subprocess.TimeoutExpired([], 1), ({}, None)])
+        rest.screen(session, cases, set())
+        rows = rest.collect(session, cases, self.path, 1)
+        self.assertEqual([r["status"] for r in rows], ["native_error", "not_probed"])
+        self.assertEqual([r["hungSide"] for r in rows], ["control", "control"])
+        session.retry_timeouts()
+        self.assertFalse(session.hangs or session.screened or session.screen_timeouts)
+        session.attempt = lambda _, forms: ({n: dict(raw_body="{r,{a}}", exported_xml=x)
+                                             for n, x in forms.items()}, None)
+        rest.screen(session, cases, set())
+        rows = rest.collect(session, cases, self.path, 1, retry_errors=True)
+        self.assertEqual([r["status"] for r in rows], ["no_storage_change"] * 2)
+
+    def test_kill_spends_database_recovery_time(self):
+        child = MagicMock(returncode=None)
+        def wait(timeout):
+            if child.wait.call_count == 1:
+                raise rest.subprocess.TimeoutExpired([], timeout)
+            child.returncode = -1
+            clock.monotonic.return_value += 9
+        child.wait.side_effect = wait
+        with patch.object(rest.subprocess, "Popen", return_value=child), patch.object(rest, "time") as clock, \
+                patch.object(self.session, "reset", side_effect=PermissionError):
+            clock.monotonic.return_value = 10
+            def advance(duration):
+                clock.monotonic.return_value += duration
+            clock.sleep.side_effect = advance
+            with self.assertRaisesRegex(RuntimeError, "still busy"):
+                self.session.run_batch({"Bad": self.case.control})
+            self.assertAlmostEqual(clock.monotonic(), 20)
+
+    def test_shared_recovery_deadline(self):
+        self.session.recovery_deadline = 10
+        with patch.object(rest, "time") as clock, patch.object(self.session, "reset", side_effect=PermissionError):
+            clock.monotonic.side_effect = [9.95, 10, 21]
+            with self.assertRaisesRegex(RuntimeError, "still busy"):
+                self.session.reset_after_timeout()
+            clock.sleep.assert_called_once()
+            self.assertAlmostEqual(clock.sleep.call_args.args[0], 0.05)
 
     def test_reference_budget(self):
         self.session.limit = 0
@@ -1962,7 +2188,7 @@ class MatchedTests(unittest.TestCase):
         session.run_batch.side_effect = lambda forms: (
             {n: dict(raw_body="{r,{x}}", exported_xml=cases[0].control) for n in forms}, {})
         result = rest.summarize(list(rest.paired(session, cases)))
-        self.assertEqual(result["status"], "accepted_not_exported")
+        self.assertEqual(result["status"], "shape_unproven")
         self.assertEqual(set(result["shapesTried"]), {"InterfaceType", "@InterfaceType"})
         self.assertTrue(all(len(v["attempts"]) == 2 for v in result["probes"].values()))
 

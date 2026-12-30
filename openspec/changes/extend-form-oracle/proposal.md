@@ -13,3 +13,7 @@ builder and replay check. Keep the published matrix immutable.
 Run a bounded diagnostic sample before collecting a matrix. Preserve
 structural changes, distinguish unstable controls from probe effects, and
 allow replay to resume after a failed native invocation.
+
+Publish control-relative paths, ownership, omission evidence and compact
+per-build results. Preserve the original timeout through interrupted
+recovery and allow the operator to retry guarded probes.
