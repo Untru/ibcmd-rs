@@ -1,5 +1,6 @@
 """Offline tests for the supplementary managed form measurements."""
 
+import io
 import re
 import sys
 import tempfile
@@ -248,6 +249,63 @@ class PipelineTests(unittest.TestCase):
             mock = patch.object(rest, name, value)
             mock.start()
             self.addCleanup(mock.stop)
+
+    @patch.object(rest, "event_names", return_value=("OnActivate", "Selection", "Drag", "DragEnd", "OnChange"))
+    def test_event_retry_preserves_successes_and_refusals(self, _names):
+        plan = {rest.EVENT_NAME: dict(hosts=["ChartField"], xmlTag="Events", modelType="Event",
+                                      account="supplement")}
+        cases = rest.generate(plan, "2.22", {})
+        first, skipped, failed, refused, good = cases
+        errors = {first.name: rest.NativeError("timeout", "stalled", "control"),
+                  skipped.name: rest.HangGuard(first.host, "control"),
+                  failed.name: rest.NativeError("export", "failed"), refused.name: "unknown element"}
+        original = FakeIbcmd.run_batch
+        def inject(session, forms):
+            ok, bad = original(session, {n: xml for n, xml in forms.items() if n not in errors})
+            bad.update({n: errors[n] for n in forms.keys() & errors.keys()})
+            return ok, bad
+
+        directory = self.work / self.spec.split(":")[0]
+        archive = rest.Archive(directory)
+        args = ["events", *self.native]
+        with patch.object(rest, "inventory", return_value=plan), patch.object(FakeIbcmd, "run_batch", inject):
+            with patch.object(rest, "generate", return_value=[first]):
+                rest.main(["run", *self.native, "--platforms", self.spec])
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                rest.main(args)
+            before, _ = rest.collection_index(directory)
+            evidence = archive.load(before["pairs"][first.name])[0]
+            self.assertEqual(evidence["error"]["stage"], "timeout")
+            self.assertIn("2 native errors, 1 skipped", output.getvalue().splitlines()[-1])
+            with patch.object(rest, "open_session", side_effect=AssertionError):
+                rest.main(args)
+                rest.main([*args, "--retry-errors", "--plan-only"])
+            errors.clear()
+            errors[good.name] = rest.NativeError("export", "must not replace good evidence")
+            errors[failed.name] = rest.NativeError("export", "still failing")
+            def interrupt(path, value):
+                if path == directory / "events/index.json":
+                    raise InterruptedError
+                save(path, value)
+
+            save = rest.save
+            with patch.object(rest, "save", interrupt), patch.object(rest, "paired", wraps=rest.paired) as paired:
+                with self.assertRaises(InterruptedError):
+                    rest.main([*args, "--retry-errors"])
+                self.assertEqual(paired.call_args.args[1], [first, skipped, failed])
+            with self.assertRaisesRegex(ValueError, "incomplete event"):
+                rest.main(["build", *self.common])
+            del errors[failed.name]
+            with patch.object(rest, "paired", wraps=rest.paired) as paired:
+                rest.main([*args, "--retry-errors"])
+                self.assertEqual(paired.call_args.args[1], [failed])
+            after, _ = rest.collection_index(directory)
+            self.assertEqual(before["pairs"][good.name], after["pairs"][good.name])
+            self.assertEqual(before["pairs"][refused.name], after["pairs"][refused.name])
+            for case in (first, skipped, failed):
+                self.assertNotIn("error", archive.load(after["pairs"][case.name])[0])
+            with patch.object(rest, "open_session", side_effect=AssertionError):
+                rest.main([*args, "--retry-errors"])
 
     def test_changed_collector_rejected(self):
         args = ["run", *self.native, "--platforms", self.spec]
@@ -894,7 +952,7 @@ class ProcessTests(unittest.TestCase):
                 self.assertNotIn("{0,1,0}", result.get("containerValues", {}).values())
                 self.assertEqual(events["OnChange"]["listPath"], "[3]")
                 if record["hostKind"] == "Table":
-                    self.assertEqual(events["OnActivateRow"], {"status": "ignored"})
+                    self.assertEqual(events["OnActivateRow"], {"status": "ignored", "needsContext": True})
                 else:
                     self.assertEqual(events["Selection"]["listPath"], "[2][0]")
                 for name, event in events.items():
@@ -918,6 +976,7 @@ class ProcessTests(unittest.TestCase):
                                    rest.render(*args, xml("Old")), rest.render(*args, xml("HandleA"))))
         chart, table = rest.paired(self.session, cases)
         self.assertTrue(chart["exportReordered"])
+        self.assertTrue(rest.slim_record(rest.summarize([chart]))["exportReordered"])
         self.assertNotIn("exportReordered", table)
         for row, path in ((chart, "[2][0][4]"), (table, "[3][2]")):
             self.assertNotIn("normalized", row)
@@ -958,6 +1017,9 @@ class ProcessTests(unittest.TestCase):
                 rest.main(["events", *args])
             with self.assertRaisesRegex(ValueError, "incomplete event"):
                 rest.main(["build", "--work", str(work)])
+            with patch.object(rest, "sources", return_value={"collector": "changed"}), \
+                    self.assertRaisesRegex(ValueError, "event schedule changed"):
+                rest.main(["events", *args])
             with patch.object(rest, "collect", wraps=rest.collect) as collect, \
                     patch.object(rest, "paired", wraps=rest.paired) as paired:
                 rest.main(["events", *args])
@@ -966,7 +1028,8 @@ class ProcessTests(unittest.TestCase):
                 new = collect.call_args.args[1]
                 self.assertEqual(len(new), 2 * len(rest.event_names("ChartField")) - 1)
                 self.assertTrue(all(c.tag == "Events" and c.variant != first.variant for c in new))
-            with patch.object(rest, "open_session", side_effect=AssertionError("unexpected launch")):
+            with patch.object(rest, "open_session", side_effect=AssertionError("unexpected launch")), \
+                    patch.object(rest, "sources", return_value={"reader": "changed"}):
                 rest.main(["events", *args])
                 rest.main(["build", "--work", str(work)])
             platform, = rest.read(next(work.glob("slim-*.json")))["platforms"]
@@ -974,6 +1037,15 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(platform["probeCount"], len(new) + len(original))
             self.assertTrue(all(r["events"]["OnChange"]["listPath"] == "[3]"
                                 for r in platform["records"] if "eventNamesTried" in r))
+            self.assertNotIn("ambiguous", platform["stats"])
+            for record in platform["records"]:
+                self.assertNotIn("ambiguous", record["attemptCounts"])
+                for event in record.get("events", {}).values():
+                    self.assertEqual(event["handlerSlot"], event["listPath"] + "[2]")
+            base = work / info["platform"] / "index.json"
+            rest.save(base, dict(rest.read(base), changed=True))
+            with self.assertRaisesRegex(ValueError, "event collection base changed"):
+                rest.main(["build", "--work", str(work)])
 
     def test_process_pipeline(self):
         plan = rest.inventory()
@@ -1431,6 +1503,13 @@ class EvidenceTests(unittest.TestCase):
                            for point in platform["insertionPoints"]["Form"] if point["feature"] != rec["feature"])
             self.assertEqual(bool(rec.get("afterInsertion")), expected, rec["feature"])
 
+    def test_event_coordinates_after_insertion(self):
+        insert = self.mode("A", "{r,{0,x}}", "{r,{1,y,x}}")
+        for field in ("listPath", "handlerSlot"):
+            event = dict(hostKind="Form", feature=rest.EVENT_NAME, events={"OnOpen": {field: "[1][2]"}})
+            rest.insertion_points([rest.summarize([insert]), event])
+            self.assertTrue(event["afterInsertion"], field)
+
     def test_slim_normalized_coordinates(self):
         row = dict(self.mode("A", "{r,{{a,{0}}}}", "{r,{{b,{1,z}}}}"), normalized={"A": "C"})
         result = rest.slim_record(rest.summarize([row]))
@@ -1449,6 +1528,10 @@ class EvidenceTests(unittest.TestCase):
         rest.classify_omissions([old, new])
         self.assertEqual({r["hostKind"]: r["status"] for r in old["records"]},
                          {"Button": "not_applicable_to_host", "UsualGroup": "absent_in_build"})
+        local = rest.assemble({}, [missing])
+        local["records"].extend(rest.assemble({}, [stored])["records"])
+        rest.classify_omissions([local])
+        self.assertEqual(local["records"][0]["status"], "shape_unproven")
 
     def test_shape_proof_includes_tried_element_before_attribute(self):
         missing = dict(self.mode("A", "{r,{0}}", "{r,{0}}", "omitted"), xmlTag="@Value",
@@ -1472,6 +1555,57 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("Alpha", record["events"]["OnOpen"]["wire"])
         changed = rest.replace(case, key="EventHandler.name", variant=xml.replace("Alpha", "Beta"))
         self.assertIn("normalized", rest.measure(changed, old, old, None))
+
+    def test_asymmetric_sibling_drop_is_a_rewrite(self):
+        def xml(handler, sibling):
+            return ("<Form><Events>" + rest.event_xml("OnOpen", handler) +
+                    (rest.event_xml("OnClose", "Other") if sibling else "") + "</Events></Form>")
+        case = rest.Case(rest.EVENT_HANDLER, "Form", "String", "Events", "OnOpen", "",
+                         xml("Old", True), xml("New", True))
+        before = dict(raw_body='{r,{{1,id,"Old",1,0}}}', exported_xml=case.control)
+        after = dict(raw_body='{r,{{1,id,"New",1,0}}}', exported_xml=xml("New", False))
+        row = rest.measure(case, before, after, None)
+        self.assertIn("normalized", row)
+        self.assertFalse(rest.summarize([row]).get("slotPaths"))
+
+    def test_event_failures_and_handler_list(self):
+        plan = {k: dict(v, hosts=["Form"]) for k, v in rest.inventory().items() if v["xmlTag"] == "Events"}
+        cases = {(c.key, c.label): c for c in rest.generate(plan, "2.22", {})}
+        def pair(key, name, before, after, error=None):
+            c = cases[key, name]
+            return rest.measure(c, before and dict(raw_body=before, exported_xml=c.control),
+                                after and dict(raw_body=after, exported_xml=c.variant), error)
+
+        presence = pair(rest.EVENT_NAME, "OnOpen", "{r,{{0,1,0}}}", '{r,{{1,id,"EntryA",1,0}}}')
+        handler = pair(rest.EVENT_HANDLER, "OnOpen", '{r,{{1,id,"HandleA",1,0}}}',
+                       '{r,{{1,id,"HandleB",1,0}}}')
+        moved = dict(handler, diffs=[dict(handler["diffs"][0], path="[1][2]")])
+        self.assertNotIn("handlerSlot", rest.event_evidence([presence, moved])["OnOpen"])
+        rows = [presence, handler,
+                pair(rest.EVENT_HANDLER, "OnClose", None, None, "unknown element"),
+                pair(rest.EVENT_NAME, "OnClose", "{r,{0}}", None, "unknown element"),
+                pair(rest.EVENT_NAME, "OnCreateAtServer", None, None, rest.NativeError("timeout", "stalled"))]
+        for rec in rest.assemble({}, rows, plan)["records"]:
+            for result in (rec, rest.slim_record(rec)):
+                events = result["events"]
+                self.assertEqual(events["OnClose"]["status"], "refused")
+                self.assertEqual(events["OnOpen"]["handlerSlot"], "[0][2]")
+                if result["feature"] == rest.EVENT_HANDLER:
+                    self.assertEqual(result["status"], "measured")
+                    self.assertEqual(result["slotPaths"], ["[0][2]"])
+                    self.assertEqual(result["incomplete"], ["OnClose"])
+                else:
+                    self.assertEqual(events["OnCreateAtServer"]["status"], "native_error")
+
+    def test_ignored_event_context(self):
+        names = ("BeforeWrite", "BeforeWriteAtServer", "OnOpen")
+        rows = [dict(hostKind="Form", feature=rest.EVENT_NAME, status="no_storage_change",
+                     eventNames=[n], eventBindings=[[], [[n, "EntryA"]]], containers=["{{0,1,0}}"])
+                for n in names]
+        events = rest.event_evidence(rows)
+        for n in names[:2]:
+            self.assertEqual(events[n], {"status": "ignored", "needsContext": True})
+        self.assertEqual(events["OnOpen"], {"status": "ignored"})
 
     def test_scalar_slot_invariant(self):
         row = dict(self.mode("A", "{r,{1,2}}", '{r,{81,"NestedA"}}'), modelType="ContextMenu",

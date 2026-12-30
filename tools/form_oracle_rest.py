@@ -701,9 +701,12 @@ def summarize(rows):
     if any(r.get("exportOmitted") or (r.get("diffs") and r.get("xmlExport") == "omitted")
            for r in rows):
         result["exportOmitted"] = result["noRoundTrip"] = True
+    # A singleton handler trial already compares two distinct handler values.
+    handler_measured = first["feature"] == EVENT_HANDLER and any(
+        r["status"] == "measured" and len(r.get("eventNames", ())) == 1 for r in accepted)
     for status in ("native_error", "control_refused", "refused"):
         failures = [r for r in rows if r["status"] == status]
-        if status != "refused" and len({r["label"] for r in accepted}) >= 2:
+        if status != "refused" and (handler_measured or len({r["label"] for r in accepted}) >= 2):
             continue
         if failures and (status != "refused" or len(failures) == len(rows)):
             return dict(result, status=status, message=sorted({r["message"] for r in failures}),
@@ -1100,12 +1103,17 @@ class Native(fo.IbcmdBatchSession):
         elif not path.exists():
             save(path, 0)
 
-    def retry_timeouts(self):
+    def retry_timeouts(self, pairs=None):
+        reset = self.hangs.keys() if pairs is None else self.hangs.keys() & pairs
         self.trials = {name: trial for name, trial in self.trials.items()
-                       if tuple(trial["pair"]) not in self.hangs}
-        self.screened.difference_update(self.hangs)
-        self.hangs.clear()
-        self.screen_timeouts.clear()
+                       if tuple(trial["pair"]) not in reset}
+        self.screened.difference_update(reset)
+        if pairs is None:
+            self.hangs.clear()
+            self.screen_timeouts.clear()
+        else:
+            for pair in reset:
+                self.screen_timeouts.pop(self.hangs.pop(pair)["case"], None)
         self.save_isolation()
 
     def save_isolation(self):
@@ -1737,7 +1745,10 @@ def batches(cases, size, *, together=False):
         yield chunk
 
 
-def collect(session, cases, path, size, progress=False, retry_errors=False):
+RETRY_EVENT_STATUSES = ("native_error", "not_probed")
+
+
+def collect(session, cases, path, size, progress=False, retry_errors=False, retry_events=False):
     """Checkpoint whole batches so interrupted pairs are never mixed."""
     path.mkdir(exist_ok=True)
     result = []
@@ -1754,11 +1765,19 @@ def collect(session, cases, path, size, progress=False, retry_errors=False):
                 for r, c in zip(rows, chunk)
             ):
                 raise ValueError("checkpoint inputs changed")
-        if rows is None or retry_errors and has_native_error(rows):
+        retry = []
+        if retry_events and rows:
+            retry = [i for i, row in enumerate(rows) if row["status"] in RETRY_EVENT_STATUSES]
+        if rows is None or retry or retry_errors and has_native_error(rows):
             if session is None:
                 raise ValueError("incomplete run")
             initial = session.calls - session.timeouts if progress else 0
-            rows = list(paired(session, chunk))
+            if retry:
+                # Event pairs are independent even within a partially failed checkpoint.
+                for i, row in zip(retry, paired(session, [chunk[i] for i in retry]), strict=True):
+                    rows[i] = row
+            else:
+                rows = list(paired(session, chunk))
             save(checkpoint, rows)
             if progress:
                 completed += 1
@@ -1950,7 +1969,7 @@ def registered_events():
     if not registry:
         raise ValueError("missing FORM_EVENT_UUIDS")
     table = registry[1].rstrip()
-    entry = re.compile(r'\s*\(\s*"(\w+)",\s*"[^"]*",\s*"([\w-]+)",\s*'
+    entry = re.compile(r'\s*\(\s*"(\w+)",\s*"([^"]*)",\s*"([\w-]+)",\s*'
                        r'(?:"[0-9a-f-]+"|FIELD_ON_CHANGE_EVENT_UUID),?\s*\),')
     result = {}
     offset = 0
@@ -1958,8 +1977,8 @@ def registered_events():
         match = entry.match(table, offset)
         if not match:
             raise ValueError("unrecognized FORM_EVENT_UUIDS entry")
-        host, name = match.groups()
-        result.setdefault(host, []).append(name)
+        host, main_class, name = match.groups()
+        result.setdefault(host, {}).setdefault(name, set()).add(main_class)
         offset = match.end()
     return result
 
@@ -2518,16 +2537,21 @@ def run(args, meta, plan):
             print(info["platform"], session.calls, "native calls this invocation")
 
 
+def event_checkpoint_dir(root, generation):
+    return root / f"retry-{generation}" if generation else root
+
+
 def collection_index(directory, *, resuming=False):
     index = read(directory / "index.json")
     names = read(directory / "names.json")
     if (not names and not index.get("hostChecks")) or names.keys() != index["pairs"].keys():
         raise ValueError("incomplete evidence index")
     extra = directory / "events" / "index.json"
-    if not resuming and extra.with_name("schedule.json").exists() and not extra.exists():
+    extension = read(extra) if extra.exists() else None
+    generation = extension.get("generation", 0) + 1 if extension is not None else 0
+    if not resuming and (event_checkpoint_dir(extra.parent, generation) / "schedule.json").exists():
         raise ValueError("incomplete event collection")
-    if extra.exists():
-        extension = read(extra)
+    if extension is not None:
         if extension["base"] != fo.sha256_file(directory / "index.json"):
             raise ValueError("event collection base changed")
         for name, (key, _, _) in list(names.items()):
@@ -2544,25 +2568,44 @@ def collection_index(directory, *, resuming=False):
     return index, names
 
 
-def event_calibration(session, pending, path, index):
+def event_calibration(session, pending, path, noise, retry):
     cached = path / "noise.json"
     if cached.exists():
-        return read(cached)
-    noise = session.archive.load(index["noise"])
+        noise = read(cached)
     controls = {}
     for case in pending:
         digest = fo.sha256_text(case.control)
         base = noise[case.host]
-        if digest != base["controlSha256"] and digest not in base["byControl"]:
+        cal = calibration_for(noise, case.host, digest)
+        if ((digest != base["controlSha256"] and digest not in base["byControl"])
+                or retry and cal["status"] in RETRY_EVENT_STATUSES):
             controls[digest] = case.control
     if controls:
         additions = calibrate_controls(session, controls)
         for case in pending:
             digest = fo.sha256_text(case.control)
             if digest in additions:
-                noise[case.host]["byControl"][digest] = additions[digest]
+                base = noise[case.host]
+                if digest == base["controlSha256"]:
+                    noise[case.host] = dict(additions[digest], controlSha256=digest, byControl=base["byControl"])
+                else:
+                    base["byControl"][digest] = additions[digest]
     save(cached, noise)
     return noise
+
+
+def event_status(entry, noise):
+    if fault := entry.get("error"):
+        if fault["skip"]:
+            return "not_probed"
+        return "native_error" if fault["stage"] else "refused"
+    case = entry["case"]
+    return calibration_for(noise, case["host"], case["control"])["status"]
+
+
+def event_totals(platform, counts):
+    print(f"{platform} event pairs remaining: {counts['native_error']} native errors, "
+          f"{counts['not_probed']} skipped, {counts['refused'] + counts['control_refused']} refused", flush=True)
 
 
 def extend_events(args, meta):
@@ -2574,6 +2617,7 @@ def extend_events(args, meta):
         directory = args.work / info["platform"]
         archive = Archive(directory)
         index, names = collection_index(directory, resuming=True)
+        noise = archive.load(index["noise"])
         saved = {}
         hosts = set()
         for name, (key, host, label) in names.items():
@@ -2584,31 +2628,49 @@ def extend_events(args, meta):
                 case = entry["case"]
                 if [case["key"], case["host"], case["label"]] != [key, host, label]:
                     raise ValueError("mismatched event evidence")
-                saved[host, case["control"], case["variant"]] = entry
+                pair = host, case["control"], case["variant"]
+                if pair not in saved or "error" in saved[pair]:
+                    saved[pair] = entry
         cases = [c for c in generate(plan, info["xmlVersion"], {}) if c.host in hosts]
         reuse, pending = {}, []
         for case in cases:
             pair = case.host, fo.sha256_text(case.control), fo.sha256_text(case.variant)
-            if pair in saved:
-                reuse[case.name] = saved[pair]
-            else:
+            entry = saved.get(pair)
+            if entry is None or (args.retry_errors and event_status(entry, noise) in RETRY_EVENT_STATUSES):
                 pending.append(case)
-        path = directory / "events"
-        if path.is_symlink():
+            else:
+                reuse[case.name] = entry
+        root = directory / "events"
+        current = root / "index.json"
+        # A completed schedule's offsets refer to the old set of missing pairs.
+        # Commit the new index only once every replacement has a checkpoint.
+        generation = read(current).get("generation", 0) + 1 if current.exists() else 0
+        path = event_checkpoint_dir(root, generation)
+        if root.is_symlink() or path.is_symlink():
             raise ValueError("event directory must be local")
         schedule = dict(base=fo.sha256_file(directory / "index.json"), sources=sources(),
                         inputs=[c.name for c in pending])
+        if generation:
+            schedule.update(generation=generation, previous=fo.sha256_file(current))
         schedule_file = path / "schedule.json"
-        if pending and schedule_file.exists() and read(schedule_file) != schedule:
+        if schedule_file.exists() and read(schedule_file) != schedule:
             raise ValueError("event schedule changed")
-        completed = 0
+        completed = offset = 0
         for group in batches(pending, meta["batchSize"]):
-            if not (path / f"{completed}.json").exists():
+            checkpoint = path / f"{offset}.json"
+            if not checkpoint.exists():
                 break
+            offset += len(group)
             completed += len(group)
+            if args.retry_errors:
+                completed -= sum(row["status"] in RETRY_EVENT_STATUSES for row in read(checkpoint))
         print(info["platform"], len(pending) - completed, "new event probes,",
               len(reuse) + completed, "reused", flush=True)
-        if args.plan_only or not pending:
+        counts = Counter(event_status(entry, noise) for entry in reuse.values())
+        if not pending:
+            event_totals(info["platform"], counts)
+            continue
+        if args.plan_only:
             continue
         session = open_session(args, info)
         try:
@@ -2616,16 +2678,21 @@ def extend_events(args, meta):
             save(schedule_file, schedule)
             session.archive = archive
             session.meter(directory / "calls.json")
-            session.noise = event_calibration(session, pending, path, index)
-            rows = collect(session, pending, path, meta["batchSize"], progress=True)
+            if args.retry_errors:
+                session.retry_timeouts({guard_key(c.key, c.host) for c in pending})
+            session.noise = event_calibration(session, pending, path, noise, args.retry_errors)
+            rows = collect(session, pending, path, meta["batchSize"], progress=True,
+                           retry_events=args.retry_errors)
             pairs = {c.name: row["evidence"] for c, row in zip(pending, rows, strict=True)}
             for case in cases:
                 if case.name in reuse:
                     # Preserve the archived observations under the new trial key.
                     _, control, variant, error = archive.unpack(reuse[case.name])
                     pairs[case.name] = archive.put([archive.pair(case, control, variant, error)])
-            save(path / "index.json", dict(schedule, pairs=pairs, noise=archive.put(session.noise),
-                                           names={c.name: [c.key, c.host, c.label] for c in cases}))
+            save(current, dict(schedule, pairs=pairs, noise=archive.put(session.noise),
+                               names={c.name: [c.key, c.host, c.label] for c in cases}))
+            counts.update(r["status"] for r in rows)
+            event_totals(info["platform"], counts)
         finally:
             session.close()
 
@@ -2699,6 +2766,9 @@ def event_evidence(rows):
                 continue
             if body in empty or (not before and row["status"] == "no_storage_change"):
                 events[name] = dict(status="ignored")
+                host = row["hostKind"]
+                if host == "Table" or (host == "Form" and any(registered_events()[host].get(name, ()))):
+                    events[name]["needsContext"] = True
                 continue
             tree = fo.parse_brace_ast(body)
             hits = [(path, node) for path, node in walk(tree)
@@ -2707,6 +2777,13 @@ def event_evidence(rows):
                 (path, node), = hits
                 events[name] = dict(status="stored", listPath=path, wire=subtree(node))
 
+    # A failed trial does not invalidate independent storage evidence.
+    for row in rows:
+        status = row["status"]
+        if status in ("refused", "control_refused", "native_error"):
+            for name in row["eventNames"]:
+                if events[name]["status"] in ("unproven", "refused"):
+                    events[name]["status"] = "native_error" if status == "native_error" else "refused"
     for row in usable:
         if row["feature"] != EVENT_HANDLER or row.get("normalized"):
             continue
@@ -3297,7 +3374,7 @@ def main(argv=None):
             cmd.add_argument("--isolation-from", type=Path, help="prior work directory or isolation.json")
         if action == "pilot":
             cmd.add_argument("--max-calls", type=int, default=150)
-        if action in ("run", "verify"):
+        if action in ("run", "verify", "events"):
             cmd.add_argument("--retry-errors", action="store_true")
         if action in ("plan", "run", "pilot"):
             cmd.add_argument("--batch-size", type=int, default=300 if action == "pilot" else 75)

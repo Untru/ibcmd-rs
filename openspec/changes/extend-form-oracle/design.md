@@ -95,6 +95,14 @@ python tools/form_oracle_rest.py events --work WORK --ibcmd-root ROOT
 python tools/form_oracle_rest.py build --work WORK --out OUT
 ```
 
+The final event counts distinguish native errors, skips and explicit
+refusals. Add --retry-errors to either events command to include native
+errors, timeouts and skipped pairs. Keep explicit refusals and successful
+pairs, including those in a partially failed batch. Each retry of a
+completed index uses separate checkpoints bound to that index. Resume an
+interruption with the same inputs, sources and options. A completed index
+remains readable when the builder changes.
+
 The event index reuses original non-event observations and exact matches
 of both XML inputs. Keep the original index and the supplementary collector
 hashes. A partial extension blocks assembly until the same command resumes
@@ -105,8 +113,13 @@ sides. Report the layout actually observed, including multi-binding slots.
 Each entry in events has a status. A stored binding carries listPath and
 wire. handlerSlot and handlerWires require an observed handler change.
 handlerContext identifies the names in older mixed trials. An ignored
-binding has no event wire. Raw edits can include the empty list on either
-side of a comparison. Failed trials can leave a name unproven.
+binding has no event wire. For an ignored Table event the probe lacks a
+data source. For an ignored Form event with a class-specific registry entry
+the probe lacks the main attribute context. Both cases carry needsContext.
+Raw edits can include the empty list on either side of a comparison.
+Without independent storage or omission evidence a failed trial gives the
+name refused or native_error. A failed sibling leaves a measured handler
+slot intact and appears in incomplete.
 
 After calibration the collector tests one representative per host group for
 each property that embeds a form element. Each control and its first variant

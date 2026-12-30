@@ -325,6 +325,14 @@ reports SHALL retain per-name storage outcomes and measured coordinates.
 - **WHEN** the collector compares no binding to one and HandleA to HandleB for that name
 - **THEN** both reports retain each stored name's list path, wires and handler slot
 - **AND** the dropped name is ignored without an empty list encoding
+- **AND** an ignored Table binding or a Form name tied to a main attribute class carries needsContext
+
+#### Scenario: Independent event failures
+
+- **GIVEN** a working handler and a refused control for another name
+- **WHEN** the builder summarizes the host
+- **THEN** the working handler keeps its slot and the record lists the incomplete trial
+- **AND** both reports distinguish refused names and native errors from unproven bindings
 
 #### Scenario: Archived bindings
 
@@ -337,8 +345,21 @@ reports SHALL retain per-name storage outcomes and measured coordinates.
 
 - **GIVEN** a completed portable collection
 - **WHEN** the operator extends its event coverage
-- **THEN** only missing event pairs require collection and the count is printed per build
+- **THEN** by default only missing event pairs require collection and the count is printed per build
 - **AND** a changed native executable prevents collection before any launch
+
+#### Scenario: Retrying failed pairs
+
+- **GIVEN** an archive with successful pairs, native errors and guarded skips
+- **WHEN** the operator runs events with --retry-errors
+- **THEN** the collector retries the errors and skips while preserving successful pairs
+- **AND** it prints the remaining error and skip counts per build
+
+#### Scenario: Updated reader
+
+- **GIVEN** a completed event index matching its base
+- **WHEN** the builder sources change
+- **THEN** the builder can still read the observations and records the new builder hashes
 
 #### Scenario: Interrupted event collection
 
