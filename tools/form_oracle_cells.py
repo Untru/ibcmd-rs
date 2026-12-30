@@ -489,24 +489,26 @@ class Refused(Exception):
         self.stage, self.message = stage, message
 
 
-def patched(bodies, load):
+def patched(bodies, load, untouched=()):
     """The answers of every patched form, bisecting a refused file.
 
-    `load` takes {form: body} and returns {form: exported_xml}; it raises
-    `Refused` when the platform rejects the file. A bisected file holds only
-    part of the patched forms, so each probe takes its own answer and the rest
-    of the forms keep the body the platform saved.
+    `load` takes {form: body} and returns {form: answer} for EVERY form of the
+    configuration; it raises `Refused` when the platform rejects the file. A
+    bisected file holds only part of the bodies, and the other forms answer
+    with the body the platform saved. So only the forms written into a file are
+    answered by it, besides the `untouched` ones that no file ever writes.
     """
     try:
-        return load(bodies)
+        return {form: answer for form, answer in load(bodies).items()
+                if form in bodies or form in untouched}
     except Refused as exc:
         if len(bodies) == 1:
             form, = bodies
             return {form: dict(error=(exc.stage, exc.message))}
         keys = sorted(bodies)
         half = len(keys) // 2
-        return {**patched({k: bodies[k] for k in keys[:half]}, load),
-                **patched({k: bodies[k] for k in keys[half:]}, load)}
+        return {**patched({k: bodies[k] for k in keys[:half]}, load, untouched),
+                **patched({k: bodies[k] for k in keys[half:]}, load, untouched)}
 
 
 def load_with(session, directory, cf):
@@ -576,7 +578,8 @@ def collect(session, work, units):
         for key in unit["holders"]:
             holders.setdefault(unit["name"], {})[key] = holder_place(unit["control"], key)
     bodies = {**{unit["form"]: unit["control"] for unit in units if "control" in unit}, **bodies}
-    answers = patched(bodies, load_with(session, directory, cf)) if bodies else {}
+    untouched = {unit["witness"] for unit in units if unit["witness"]}
+    answers = patched(bodies, load_with(session, directory, cf), untouched) if bodies else {}
     for unit in units:
         if unit["name"] in failures:
             for key, label, flags in entries(unit):
@@ -587,10 +590,10 @@ def collect(session, work, units):
                    if "exported_xml" in mine else None)
         if unit["witness"] and control and "exported_xml" in answers.get(unit["witness"], {}):
             # The untouched form still shows the title that every written body drops.
-            untouched = answers[unit["witness"]]["exported_xml"].replace(SLACK, "x")
-            if untouched != mine["exported_xml"]:
+            witness = answers[unit["witness"]]["exported_xml"].replace(SLACK, "x")
+            if witness != mine["exported_xml"]:
                 lines = [line.strip() for line in difflib.unified_diff(
-                    untouched.splitlines(), mine["exported_xml"].splitlines(), lineterm="", n=0)]
+                    witness.splitlines(), mine["exported_xml"].splitlines(), lineterm="", n=0)]
                 raise ValueError(f"writing a body changed the export of {unit['name']}: "
                                  + " | ".join(lines[2:10]))
         for key, cell in unit["cells"]:

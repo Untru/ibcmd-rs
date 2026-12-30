@@ -583,10 +583,14 @@ class TestCellsScene(unittest.TestCase):
         def load(bodies):
             if "bad" in bodies:
                 raise cells_scene.Refused("load", "refused")
+            # The platform exports every form: the ones a file leaves alone
+            # answer with the body it saved.
+            saved = dict.fromkeys(("one", "bad", "two", "witness", "other"), "saved")
             return {form: dict(exported_xml=self.export("<A>" + text + "</A>"))
-                    for form, text in bodies.items()}
-        answers = cells_scene.patched({"one": "1", "bad": "2", "two": "3"}, load)
-        self.assertEqual(set(answers), {"one", "bad", "two"})
+                    for form, text in {**saved, **bodies}.items()}
+        answers = cells_scene.patched({"one": "1", "bad": "2", "two": "3"}, load, {"witness"})
+        self.assertEqual(set(answers), {"one", "bad", "two", "witness"})
+        self.assertIn(">saved<", answers["witness"]["exported_xml"])
         self.assertEqual(answers["bad"], dict(error=("load", "refused")))
         self.assertIn(">1<", answers["one"]["exported_xml"])
         self.assertIn(">3<", answers["two"]["exported_xml"])
