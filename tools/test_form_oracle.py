@@ -210,8 +210,8 @@ class TestSettingsScene(unittest.TestCase):
         self.assertEqual({c.label for c in cases}, {"mdo", "type"})
         values = {"mdo": ('{"#",fc01b5df-97fe-449b-83d4-218a090e681e,' + self.UUID + '}',
                           '{"#",fc01b5df-97fe-449b-83d4-218a090e681e,<uuid>}'),
-                  "type": ('{"#",f5c65050-3bbb-11d5-b988-0050bae0a95d,{"Pattern",{"U"}}}',
-                           '{"#",f5c65050-3bbb-11d5-b988-0050bae0a95d,{"Pattern",{"U"}}}')}
+                  "type": ('{"#",f5c65050-3bbb-11d5-b988-0050bae0a95d,{"Pattern",{"#",591f3533-f6b9-5b87-aeac-7960e211d52d}}}',
+                           '{"#",f5c65050-3bbb-11d5-b988-0050bae0a95d,{"Pattern",{"#",591f3533-f6b9-5b87-aeac-7960e211d52d}}}')}
         for case in cases:
             self.assertNotIn("<Parameter", case.control)
             self.assertIn("<CommandName>Form.Command.RunProbe</CommandName>" + case.fragment, case.variant)
@@ -302,19 +302,28 @@ class TestSettingsScene(unittest.TestCase):
             left, right = first.fragment.split("<"), second.fragment.split("<")
             self.assertEqual(len(left), len(right), key + ": same elements")
             self.assertEqual(len([a for a, b in zip(left, right) if a != b]), 1, key)
-            for case in (first, second):
+            rows = []
+            for case, value in ((first, 11), (second, 12)):
                 control = self.body(self.attribute_record(case, "{0,0}"))
-                # An empty bag is the control the platform stores for an
-                # attribute without settings.
-                _, record, platform = self.published(
-                    case, control,
-                    self.body(self.attribute_record(
-                        case, '{0,1,"%s",{"#",%s,%s}}' % (bag_key, types[bag_key], "{%d}" % 11))))
-                self.assertEqual(record["status"], "measured_bag")
-                self.assertEqual(record["place"], ["[14]"])
-                self.assertEqual(record["bagPaths"], ["[14][1]." + bag_key])
-                self.assertEqual(platform["bagKeyFeatures"],
-                                 {settings_scene.ATTRIBUTES[key]: {"[14][1]." + bag_key: key}})
+                stored = self.body(self.attribute_record(
+                    case, '{0,1,"%s",{"#",%s,{%d}}}' % (bag_key, types[bag_key], value)))
+                rows.append(rest.measure(case, dict(control, exported_xml=case.control),
+                                         dict(stored, exported_xml=case.variant), None))
+            platform = rest.assemble({}, rows, self.plan, "settings")
+            record, = platform["records"]
+            self.assertEqual(record["status"], "measured_bag")
+            self.assertEqual(record["place"], ["[14]"])
+            self.assertEqual(record["bagPaths"], ["[14][1]." + bag_key])
+            self.assertEqual(platform["bagKeyFeatures"],
+                             {settings_scene.ATTRIBUTES[key]: {"[14][1]." + bag_key: key}})
+            for other in ([], [dict(rows[1], bagDiffs=rows[0]["bagDiffs"])],
+                          [dict(rows[1], status="refused", message="bad", reasonClass="other")]):
+                failed = rest.assemble({}, [rows[0], *other], self.plan, "settings")
+                self.assertEqual(failed["records"][0]["status"], "unproven")
+                self.assertFalse(failed["bagKeyFeatures"])
+            if bag_key == "GeographicalMap":
+                self.assertIn('<d4p1:legend show="true"', first.fragment)
+                self.assertIn('<d4p1:legend show="false"', second.fragment)
 
     #: The standard pairs of a dynamic list's bag; the control the platform
     #: stores for a list that holds only the standard `ListSettings` parts.
@@ -402,11 +411,19 @@ class TestSettingsScene(unittest.TestCase):
                     _, record, _ = self.published(case, control, control)
                     self.assertEqual(record["status"], "no_storage_change", label)
                     continue
-                keys = expected[label] or ("ProbeKey",)
+                keys = expected[label]
+                if label == "itemsPresentation":
+                    self.assertEqual(keys, settings_scene.GROUP_KEYS)
                 extra = tuple(documents.get(key, '"%s",{"N",1}' % key) for key in keys)
                 paths = ["[14][1]." + key for key in keys]
             control = self.list_record(case, ())
             _, record, platform = self.published(case, control, self.list_record(case, extra))
+            if label == settings_scene.LIST_EMPTY:
+                self.assertEqual(record["status"], "unproven")
+                self.assertEqual(sorted(map(rest.bag_key, record["probes"][label]["bagDiffs"])), paths)
+                self.assertEqual(rest.slim_record(record)["emptyListKeys"], sorted(self.KEYS7))
+                self.assertFalse(platform["bagKeyFeatures"])
+                continue
             self.assertEqual(record["status"], "measured_bag", label)
             self.assertEqual(record["place"], ["[14]"])
             self.assertEqual(record["bagPaths"], sorted(paths), label)
@@ -417,6 +434,15 @@ class TestSettingsScene(unittest.TestCase):
             # its bytes.
             for change in record["bagValuesByKey"].values():
                 self.assertNotIn("base64", str(change[label]))
+
+    def test_list_rejects_unrelated_missing_and_extra_keys(self):
+        case = next(c for c in self.cases if c.label == "filterAlpha")
+        control = self.list_record(case, ())
+        unrelated = '"Unrelated",{"N",1}'
+        for extra in ((), (unrelated,), (self.SEVEN[0], unrelated)):
+            _, record, platform = self.published(case, control, self.list_record(case, extra))
+            self.assertEqual(record["status"], "ambiguous")
+            self.assertFalse(platform["bagKeyFeatures"])
 
     def test_accounts(self):
         plan = scenes.plan(rest.inventory(), "all")

@@ -291,9 +291,8 @@ class Case:
     #: Read a property bag by its pair keys instead of by the position of its
     #: pairs. Stage 1 cases keep their archived positional records.
     bags: bool = False
-    #: The uuids a record keeps as its shape. Every other uuid of a change is
-    #: spelled `RUN_UUID`: the platform assigns it to the probe object at
-    #: import time, so it is not evidence of anything.
+    #: The first uuid identifies a metadata reference. Older archives also
+    #: list the type description uuid, whose payload contains only type ids.
     redact: tuple = ()
     #: A cell probe patches a stored body instead of supplying a form. The
     #: anchor is the body path of the cell, and a cell the body lacks is
@@ -558,37 +557,10 @@ def subtree(node):
     return node
 
 
-#: A uuid anywhere inside a wire value, unlike `fo.UUID_RE`, which anchors.
-UUID_TOKEN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
-                        r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-
-#: What a record spells in place of a uuid the probe XML does not declare.
-RUN_UUID = "<uuid>"
-
-
-def redact_run_uuids(changes, keep=()):
-    """Spell every uuid a case does not declare as the placeholder of one run.
-
-    A metadata reference stores the object uuid the import assigns, so the uuid
-    differs on every run and is not evidence. The type uuids of the value are
-    platform constants and stay as they are.
-    """
-    kept = {value.lower() for value in keep}
-    for change in changes:
-        for side in ("control", "probe"):
-            value = change.get(side)
-            if isinstance(value, str):
-                change[side] = redact_wire(value, kept)
-
-
-def redact_wires(wires, keep=()):
-    """The same spelling for a list of wire values."""
-    kept = {value.lower() for value in keep}
-    return [redact_wire(wire_value, kept) for wire_value in wires]
-
-
-def redact_wire(text, kept):
-    return UUID_TOKEN.sub(lambda match: match[0] if match[0].lower() in kept else RUN_UUID, text)
+def redact_reference(text, ref_type):
+    """Only the third member of an MDObjectRef is a run-specific object id."""
+    return re.sub(r'(\{"#",' + re.escape(ref_type) + r',)[0-9a-f-]{36}\}',
+                  r'\g<1><uuid>}', text, flags=re.I)
 
 
 # ---------------------------------------------------------------------------
@@ -1185,9 +1157,13 @@ def measure(case, control, variant, error, noise=()):
             result["containerNoise"] = sorted(p[len(left):] for p in calibrated if p.startswith(left))
             result["containers"] = [subtree(a)] if a == b else [subtree(a), subtree(b)]
         if case.redact:
-            redact_run_uuids([*changes, *bags], case.redact)
+            for change in (*changes, *bags, *outside):
+                for side in ("control", "probe"):
+                    if isinstance(change.get(side), str):
+                        change[side] = redact_reference(change[side], case.redact[0])
             if "containers" in result:
-                result["containers"] = redact_wires(result["containers"], case.redact)
+                result["containers"] = [redact_reference(text, case.redact[0])
+                                        for text in result["containers"]]
         if ((changes or bags or outside) and result.get("xmlExport") == "omitted"
                 and result.get("propertySupplied", True)):
             result["exportOmitted"] = True
@@ -1353,6 +1329,17 @@ def summarize(rows):
     result["outsideRecord"] = {r["label"]: r["outsideRecord"] for r in rows if r.get("outsideRecord")}
     result["normalized"] = {k: v for r in rows for k, v in r.get("normalized", {}).items()}
     accepted = [r for r in rows if not r.get("normalized") and r["status"] in SUCCESSFUL]
+    if first["feature"] == "DynamicListExtInfo.listSettings":
+        settings = scene_module().settings
+        if conflict := settings.list_conflict(rows):
+            return dict(result, status="ambiguous", reason=conflict)
+        # Removing every part proves presence, never the cause of one key.
+        accepted = [r for r in accepted if r["label"] != settings.LIST_EMPTY]
+        for row in rows:
+            if row["label"] == settings.LIST_EMPTY and row["status"] in SUCCESSFUL:
+                result["emptyListKeys"] = sorted(d["bagKey"] for d in row["bagDiffs"])
+        if "emptyListKeys" in result and len(rows) == 1:
+            return dict(result, status="unproven", reason="no individual list part")
     trials = [v for r in rows for v in r.get("attempts", [r])]
     result["shapesTried"] = sorted({v["xmlTag"] for v in trials})
     if first["xmlTag"] == "Events":
@@ -1450,6 +1437,11 @@ def summarize(rows):
             if bag_control.setdefault(key, change["control"]) != change["control"]:
                 return dict(result, status="ambiguous", reason="inconsistent bag wires " + key)
             bag_values.setdefault(key, {})[row["label"]] = change
+    if first["feature"] in scene_module().settings.ATTRIBUTES and accepted:
+        if (len(bag_values) != 1 or any(set(mapping) != {"first", "second"} or
+                                        mapping["first"] == mapping["second"]
+                                        for mapping in bag_values.values())):
+            return dict(result, status="unproven", reason="need two distinct stored settings values")
     for path, tokens in markers.items():
         if tokens.keys() == changed and len(set(tokens.values())) >= 2 and path not in values:
             control[path], values[path] = "<absent>", tokens

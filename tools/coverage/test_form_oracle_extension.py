@@ -180,11 +180,27 @@ class ExtensionTests(unittest.TestCase):
                 self.assertEqual(len({str(v) for v in r["enumMap"].values()}), 4)
 
         folders = set()
+        expected = {}
+        plan = self.scenes.plan(rest.inventory(), "all")
         out = self.root / "results"
         for spec in BUILDS:
             version = spec.split(":")[0]
             published = rest.read(rest.DATA / f"form-oracle-scenes-{version}.json")
             platform, = published["platforms"]
+            # The published reference predates the two additional scenes.
+            # Supply their full inventories without inventing measurements.
+            for name in ("settings", "cells"):
+                if name in platform["scenes"]:
+                    continue
+                features = {k: dict(v, status="not_probed", reason="offline")
+                            for k, v in plan.items() if v.get("scene") == name}
+                published["features"].update(features)
+                platform["scenes"][name] = dict(
+                    provenance={"probe": name}, pathBase=f"Scene {name}.",
+                    insertionPoints={}, bagKeyFeatures={}, stats={"not_probed": len(features)},
+                    records=[dict(feature=k, status="not_probed", reason="offline")
+                             for k in features])
+            expected[version] = rest.encode(published)
             for name, scene in platform.pop("scenes").items():
                 folder = self.root / name
                 folder.mkdir(exist_ok=True)
@@ -196,12 +212,12 @@ class ExtensionTests(unittest.TestCase):
         rest.merge_scenes(sorted(folders), out)
         # The published extension scene gives way to the one collected here.
         older = folders - {self.root / "extension"}
-        self.assertEqual(len(older), 4)
+        self.assertEqual(len(older), 6)
         for spec in BUILDS:
             version = spec.split(":")[0]
             filename = f"form-oracle-scenes-{version}.json"
-            self.assertEqual((out / filename).read_bytes(), (rest.DATA / filename).read_bytes())
-            # Match the fake executable's digest for the five-way merge.
+            self.assertEqual((out / filename).read_bytes(), expected[version])
+            # Match the fake executable's digest for the seven-way merge.
             for folder in older:
                 path = folder / f"slim-{version}.json"
                 data = rest.read(path)
@@ -217,7 +233,7 @@ class ExtensionTests(unittest.TestCase):
                 self.assertEqual(merged["features"][key]["status"], "not_stored")
             self.assertEqual(merged["platforms"][0]["scenes"]["extension"]["adoptedPropertyProbes"].keys(),
                              WIDTHS.keys())
-            self.assertEqual(len(merged["platforms"][0]["scenes"]), 5)
+            self.assertEqual(len(merged["platforms"][0]["scenes"]), 7)
         with self.assertRaisesRegex(ValueError, "missing scenes"):
             rest.merge_scenes([self.work, *sorted(older)[1:]], out)
 

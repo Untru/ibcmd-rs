@@ -73,9 +73,6 @@ TABLES = (("ListTarget", "Rows", 1), ("SecondTarget", "OtherRows", 11))
 #: The value type of a button parameter and of a type description.
 OBJECT_REF = "fc01b5df-97fe-449b-83d4-218a090e681e"
 TYPE_DESCRIPTION = "f5c65050-3bbb-11d5-b988-0050bae0a95d"
-#: The uuids a record of this scene keeps as its shape. Every other uuid of a
-#: value is the one the import assigns to the probe object.
-KEEP = (OBJECT_REF, TYPE_DESCRIPTION)
 
 #: The declared host, XML tag, container and shape evidence of every measured
 #: feature. `rest.inventory()` keeps these rows as `transient`, `not_stored` or
@@ -203,7 +200,7 @@ SETTINGS_FILES = {
     "PlannerExtInfo.plannerSettings": ("Planner", "displayTimeScaleWrapHeaders>true",
                                        "displayTimeScaleWrapHeaders>false"),
     "GeographicalSchemaExtInfo.geographicalSchema": ("GeographicalSchema",
-                                                     'showMode="AllData"', 'showMode="Size"'),
+                                                     '<d4p1:legend show="true"', '<d4p1:legend show="false"'),
     "GraphicalSchemeExtInfo.graphicalScheme": ("FlowchartContextType",
                                                "gridHorizontalStep>20", "gridHorizontalStep>30"),
 }
@@ -427,8 +424,7 @@ GROUP_KEYS = ("Group", "GroupSelectedSettingId", "GroupSelectedSettingPresentati
 #: Every list probe: its label, the slot it replaces, the slot's new value, the
 #: text that only the variant carries, and the pair keys the platform's answer
 #: ties to it. An empty tuple means the probe names no key: `itemsUserSettingID`
-#: alone stores nothing, and `itemsPresentation` was refused before the
-#: presentation carried its type.
+#: alone stores nothing.
 LIST_PROBES = (
     ("filterAlpha", "filter", filter_slot(FILTER_ITEM.format("AlphaValue")),
      FILTER_ITEM.format("AlphaValue"), ("Filter",)),
@@ -448,7 +444,7 @@ LIST_PROBES = (
      f'<dcsset:itemsUserSettingID>{PROBE_ID}</dcsset:itemsUserSettingID>',
      f'<dcsset:itemsUserSettingID>{PROBE_ID}</dcsset:itemsUserSettingID>', ()),
     ("itemsPresentation", "itemsUserSettingPresentation",
-     PRESENTATION.format("Probe presentation"), PRESENTATION.format("Probe presentation"), ()),
+     PRESENTATION.format("Probe presentation"), PRESENTATION.format("Probe presentation"), GROUP_KEYS),
     ("group", "group", GROUP_ITEM, GROUP_ITEM, GROUP_KEYS),
 )
 
@@ -459,6 +455,18 @@ LIST_EMPTY = "empty"
 #: The pair keys each list probe is expected to add, for a reader of the scene:
 #: the part names the key, never a position.
 LIST_KEYS = {label: keys for label, _, _, _, keys in LIST_PROBES}
+LIST_KEYS[LIST_EMPTY] = ("Filter", "Order", "Appearance", *GROUP_KEYS)
+
+
+def list_conflict(rows):
+    for row in rows:
+        if row["status"] not in rest.SUCCESSFUL:
+            continue
+        label = row["label"]
+        expected = sorted("[14][1]." + key for key in LIST_KEYS[label])
+        actual = sorted(map(rest.bag_key, row.get("bagDiffs", ())))
+        if actual != expected or row.get("diffs"):
+            return f"{label}: expected {expected}, got {actual} and {len(row.get('diffs', []))} slot changes"
 
 
 # ---------------------------------------------------------------------------
@@ -475,7 +483,7 @@ def cases(plan, version):
         out.append(rest.Case(key, host, row["modelType"], row["xmlTag"], label, fragment,
                              control, variant, evidence=evidence or row["shapeEvidence"],
                              container=container, bags=bags,
-                             redact=KEEP if key == "Button.parameter" else ()))
+                             redact=(OBJECT_REF,) if key == "Button.parameter" else ()))
 
     for key, label, fragment, evidence in (
             ("Button.parameter", "mdo", PARAMETER_MDO, "repository"),
