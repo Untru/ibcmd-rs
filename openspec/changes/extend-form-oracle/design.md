@@ -59,9 +59,9 @@ without a marker after reading the inputs. It refuses an output marked as anothe
 collection. For multiple work roots, supply a separate unmarked OUT. The full
 form-oracle-rest-BUILD.json is local and needed by verify. The slim-BUILD.json
 retains the inventory, counts, provenance, coordinates and value summaries
-without controls, calibration or probe histories. Compact JSON uses Unicode
-escapes for backslashes so a relative diagnostic retains its original text
-without a doubled separator resembling a UNC prefix. Copy the marked directory
+without controls, calibration or probe histories. Its source block names the
+native tool, build and method. Relative source files in native diagnostics use
+forward slashes. Copy the marked directory
 intact for offline analysis. Each platform has a name index, per-attempt input
 and output references, numbered process logs and a completed pair index. Keep
 this directory private. The objects directory stores gzip streams keyed by the

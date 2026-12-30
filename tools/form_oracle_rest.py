@@ -1509,14 +1509,9 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def save(path, data, *, compact=False):
+def save(path, data):
     temp = path.with_suffix(".partial")
-    payload = encode(data)
-    if compact:
-        # A doubled JSON backslash looks like a UNC prefix even in relative
-        # diagnostics. Unicode escapes preserve the decoded text for validation.
-        payload = payload.replace(rb"\\", rb"\u005c")
-    temp.write_bytes(payload)
+    temp.write_bytes(encode(data))
     temp.replace(path)
 
 
@@ -2985,6 +2980,9 @@ def slim_record(record):
             dict(supplied=slim_value(before), exported=slim_value(after))
             for before, after in sorted(record["normalized"].items())
         ]
+    if "message" in record:
+        # Native diagnostics cite relative source files with backslashes.
+        compact["message"] = [text.replace("\\", "/") for text in record["message"]]
     if "typeChanges" in record:
         compact["typeChanges"] = {
             label: [dict(edit, path=edit["path"].removeprefix("/").replace("]/", "].")) for edit in edits]
@@ -3063,7 +3061,10 @@ def build(work, meta, out, additional=()):
         slim["records"] = [slim_record(r) for r in platform["records"]]
         compact = {k: v for k, v in report.items() if k not in ("controls", "platforms")}
         save(result_file(out, platform), report)
-        save(out / f"slim-{version}.json", dict(compact, platforms=[slim]), compact=True)
+        save(out / f"slim-{version}.json", dict(compact, platforms=[slim], source=dict(
+            product="1C:Enterprise ibcmd", release=version,
+            derivation="clean-room black-box differential measurement via native ibcmd "
+                       "using synthetic Form.xcore-derived XML probes")))
         summary.extend(["## " + version, "", f"Probes: {platform['probeCount']}", ""])
         summary.extend(f"- {k}: {n}" for k, n in sorted(platform["stats"].items()))
         summary.append("")

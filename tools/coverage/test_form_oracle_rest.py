@@ -50,10 +50,10 @@ class PlanTests(unittest.TestCase):
         slim = rest.slim_record(record)
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "slim-test.json"
-            rest.save(file, dict(platforms=[dict(records=[slim])]), compact=True)
+            rest.save(file, dict(platforms=[dict(records=[slim])]))
             text = file.read_text(encoding="utf-8")
         saved, = self.assert_portable(text)["platforms"][0]["records"]
-        self.assertEqual(saved["message"], record["message"])
+        self.assertEqual(saved["message"], ["relative src/module/file.h"])
         self.assertEqual(saved["typeChanges"]["test"][0]["path"], "{urn:v}V[1].{urn:v}Item[1]")
         self.assertEqual(record["typeChanges"]["test"][0]["path"], path)
         self.assertEqual(record["normalized"][supplied], exported)
@@ -84,6 +84,7 @@ class PlanTests(unittest.TestCase):
             platform, = report["platforms"]
             self.assertEqual(platform["platform"], build)
             self.assertNotIn("noise", platform)
+            self.assertEqual(report["source"]["release"], build)
             reference = matrix[build.rsplit(".", 1)[0]]["properties"]
             compared = 0
             for record in platform["records"]:
