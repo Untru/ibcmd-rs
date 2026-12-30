@@ -669,6 +669,20 @@ pub struct UnresolvedDesignTimeRef {
     pub path: Option<String>,
 }
 
+impl UnresolvedDesignTimeRef {
+    pub(crate) fn at(mut error: anyhow::Error, prefix: impl FnOnce() -> String) -> anyhow::Error {
+        if let Some(pair) = error.downcast_mut::<Self>() {
+            let mut path = prefix();
+            if let Some(child) = &pair.path {
+                path.push('.');
+                path.push_str(child);
+            }
+            pair.path = Some(path);
+        }
+        error
+    }
+}
+
 impl std::fmt::Display for UnresolvedDesignTimeRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
@@ -2002,6 +2016,9 @@ pub fn write_standard_attributes_xml(
     let item_indent = format!("{indent}\t");
     let prop_indent = format!("{indent}\t\t");
     for attr in attrs {
+        let member = |name: &'static str| {
+            move |error| UnresolvedDesignTimeRef::at(error, || format!("{}.{name}", attr.name))
+        };
         out.push_str(&format!(
             "{item_indent}<xr:StandardAttribute name=\"{}\">\r\n",
             escape_xml(&attr.name).replace('"', "&quot;")
@@ -2030,7 +2047,8 @@ pub fn write_standard_attributes_xml(
                 "TransformValues"
             });
         write_leaf(out, &prop_indent, "xr:TypeReductionMode", trm);
-        write_typed_value_xml(out, &prop_indent, "xr:MaxValue", &attr.max_value, resolver)?;
+        write_typed_value_xml(out, &prop_indent, "xr:MaxValue", &attr.max_value, resolver)
+            .map_err(member("MaxValue"))?;
         write_localized_xml(out, &prop_indent, "xr:ToolTip", &attr.tool_tip);
         write_bool_leaf(out, &prop_indent, "xr:ExtendedEdit", attr.extended_edit);
         write_localized_xml(out, &prop_indent, "xr:Format", &attr.format);
@@ -2046,7 +2064,8 @@ pub fn write_standard_attributes_xml(
         write_bool_leaf(out, &prop_indent, "xr:PasswordMode", attr.password_mode);
         write_leaf(out, &prop_indent, "xr:DataHistory", &attr.data_history);
         write_bool_leaf(out, &prop_indent, "xr:MarkNegatives", attr.mark_negatives);
-        write_typed_value_xml(out, &prop_indent, "xr:MinValue", &attr.min_value, resolver)?;
+        write_typed_value_xml(out, &prop_indent, "xr:MinValue", &attr.min_value, resolver)
+            .map_err(member("MinValue"))?;
         write_localized_xml(out, &prop_indent, "xr:Synonym", &attr.synonym);
         write_leaf(out, &prop_indent, "xr:Comment", &attr.comment);
         write_leaf(
@@ -2067,7 +2086,8 @@ pub fn write_standard_attributes_xml(
             "xr:FillValue",
             &attr.fill_value,
             resolver,
-        )?;
+        )
+        .map_err(member("FillValue"))?;
         write_leaf(out, &prop_indent, "xr:Mask", &attr.mask);
         write_choice_parameters_xml(
             out,
@@ -2075,7 +2095,8 @@ pub fn write_standard_attributes_xml(
             "xr:ChoiceParameters",
             &attr.choice_parameters,
             resolver,
-        )?;
+        )
+        .map_err(member("ChoiceParameters"))?;
         out.push_str(&format!("{item_indent}</xr:StandardAttribute>\r\n"));
     }
     out.push_str(&format!("{indent}</{tag}>\r\n"));

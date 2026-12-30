@@ -1328,6 +1328,31 @@ fn encode_xml_object_node(
     indent: &str,
     parent_name_path: &str,
 ) -> Result<()> {
+    write_xml_object_node(
+        out,
+        object,
+        profile,
+        schema,
+        resolver,
+        indent,
+        parent_name_path,
+    )
+    .map_err(|error| {
+        crate::typed_value::UnresolvedDesignTimeRef::at(error, || {
+            format!("{}.{}", object.kind.xml_name(), object.name())
+        })
+    })
+}
+
+fn write_xml_object_node(
+    out: &mut String,
+    object: &IrObject,
+    profile: ProfileId,
+    schema: &ResolvedSchema,
+    resolver: &dyn RefResolver,
+    indent: &str,
+    parent_name_path: &str,
+) -> Result<()> {
     let root_tag = object.kind.xml_name();
     let inner_indent = format!("{indent}\t");
     let prop_indent = format!("{indent}\t\t");
@@ -1497,13 +1522,8 @@ fn encode_xml_object_node(
             }
         }
         write_xml_field(out, &prop_indent, object.kind, spec, value, resolver).map_err(
-            |mut error| {
-                if let Some(pair) =
-                    error.downcast_mut::<crate::typed_value::UnresolvedDesignTimeRef>()
-                {
-                    pair.path = Some(format!("{root_tag}.{}.{}", object.name(), spec.xml.tag));
-                }
-                error
+            |error| {
+                crate::typed_value::UnresolvedDesignTimeRef::at(error, || spec.xml.tag.to_owned())
             },
         )?;
     }
@@ -1673,16 +1693,7 @@ fn write_db_child_objects(
                 resolver,
                 &child_indent,
                 parent_name_path,
-            )
-            .map_err(|mut error| {
-                if let Some(pair) =
-                    error.downcast_mut::<crate::typed_value::UnresolvedDesignTimeRef>()
-                    && let Some(path) = &mut pair.path
-                {
-                    *path = format!("{}.{}.{path}", object.kind.xml_name(), object.name());
-                }
-                error
-            })?;
+            )?;
         }
     }
     out.push_str(&format!("{indent}</ChildObjects>\r\n"));
