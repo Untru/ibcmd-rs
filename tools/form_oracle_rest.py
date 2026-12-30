@@ -21,6 +21,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from functools import cache
+from itertools import zip_longest
 from pathlib import Path
 
 import form_oracle as fo
@@ -641,7 +642,13 @@ def inline_bag(before, after):
     for start in sorted(set(left) & set(right)):
         if not left[start] and not right[start]:
             continue
-        if bag_changes("", start, left[start], right[start]):
+        if left[start] != right[start]:
+            # A growing bag cannot consume part of the old tail (or vice
+            # versa). The count alone cannot distinguish that from a scalar.
+            shift = 2 * (len(right[start]) - len(left[start]))
+            growth = len(after) - len(before)
+            if (shift > 0 and growth < shift) or (shift < 0 and growth > shift):
+                raise Uncertain("inconsistent property bag alignment")
             found.append((start, left[start], right[start]))
     if len(found) > 1:
         raise Uncertain("more than one property bag holds the change")
@@ -654,7 +661,7 @@ def bag_key(change):
     The separator is a dot, as everywhere else in the report: a slash after a
     bracket reads as an absolute path to the corpus check.
     """
-    return ".".join(part for part in (change["bagPath"], change["bagKey"]) if part)
+    return f"{change['bagPath']}[{change['bagStart']}].{change['bagKey']}"
 
 
 def names_wire(names):
@@ -680,6 +687,7 @@ def bag_diff(control, probe, path=""):
             return
         named_before, named_after = named_bag(before), named_bag(after)
         if named_before is not None and named_after is not None:
+            visit(before[0], after[0], f"{path}[0]")
             bags.extend(bag_changes(path, 1, named_before, named_after))
             return
         found = inline_bag(before, after)
@@ -697,13 +705,17 @@ def bag_diff(control, probe, path=""):
         # The record goes on behind the bag. A pair that grew it must not
         # move the place of a member the probe did not touch.
         head = start + 1
-        before_tail = before[head + 2 * len(pairs_before):]
+        offset = head + 2 * len(pairs_before)
+        before_tail = before[offset:]
         after_tail = after[head + 2 * len(pairs_after):]
         if len(before_tail) != len(after_tail):
-            positional.extend(diff(before_tail, after_tail, path))
+            region, = diff(before_tail, after_tail, path)
+            region["start"] += offset
+            region["slide"] = [i + offset for i in region["slide"]]
+            positional.append(region)
             return
         for index, (left, right) in enumerate(zip(before_tail, after_tail)):
-            visit(left, right, f"{path}[{head + 2 * len(pairs_before) + index}]")
+            visit(left, right, f"{path}[{offset + index}]")
 
     visit(control, probe, path)
     return positional, bags
@@ -735,10 +747,9 @@ def bag_change(path, start, key, control, probe):
     """One pair of a property bag, compared as a value rather than a position."""
     change = dict(kind="bag", path=path, bagPath=path, bagStart=start, bagKey=key,
                   control=wire(control), probe=wire(probe))
-    if isinstance(control, list) and isinstance(probe, list):
-        document = value_documents(control, probe)
-        if document:
-            change.update(document, kind="bagDocument", control=None, probe=None)
+    document = value_documents(control, probe)
+    if document:
+        change.update(document, kind="bagDocument", control=None, probe=None)
     return change
 
 
@@ -763,8 +774,10 @@ def value_bytes(node):
     else:
         return None
     try:
-        return base64.b64decode(text)
-    except ValueError:
+        return base64.b64decode("".join(text.split()), validate=True)
+    except ValueError as exc:
+        if kind == "#":
+            raise Uncertain("invalid base64 document") from exc
         return None
 
 
@@ -778,15 +791,14 @@ def value_document(node):
     if data is None:
         return None
     start = data.find(b"<")
-    while start >= 0:
-        end = len(data)
-        while end > start and data[end - 1:end] in (b" ", b"\t", b"\r", b"\n", b"\x00"):
-            end -= 1
-        try:
-            return data[:start], ET.fromstring(data[start:end])
-        except ET.ParseError:
-            start = data.find(b"<", start + 1)
-    return None
+    if start < 0:
+        if node[0].value == "#":
+            raise Uncertain("missing XML document")
+        return None
+    try:
+        return data[:start], ET.fromstring(data[start:].rstrip(b" \t\r\n\x00"))
+    except (ET.ParseError, LookupError, ValueError) as exc:
+        raise Uncertain("invalid XML document") from exc
 
 
 def framing(raw):
@@ -797,50 +809,40 @@ def framing(raw):
 def value_documents(control, probe):
     """The elements of the documents two values frame that differ, or None."""
     left, right = value_document(control), value_document(probe)
-    if left is None or right is None:
+    if left is None and right is None:
+        for value in (control, probe):
+            for path, member in walk(value):
+                if path and (value_document(member) or
+                             isinstance(member, str) and member.startswith(BASE64_TOKEN)):
+                    raise Uncertain("unresolved embedded document")
         return None
-    (header, before), (other_header, after) = left, right
-    elements = element_changes(before, after)
-    report = dict(elements=elements)
-    if header != other_header:
-        report["header"] = dict(control=framing(header), probe=framing(other_header))
-    return report if elements or "header" in report else None
-
-
-def element_key(element):
-    """The name an element declares: its first child's text, or none."""
-    for child in element:
-        text = (child.text or "").strip()
-        if text:
-            return element.tag, text
-    return element.tag, ""
-
-
-def element_path(path, element):
-    """The path of one document element, dot-separated as the report spells it."""
-    key = element_key(element)[1]
-    tag = element.tag.split("}")[-1]
-    return f"{path}.{tag}[{key}]" if key else f"{path}.{tag}"
+    if ((left is None and control != "<absent>") or (right is None and probe != "<absent>")
+            or (left and right and control[:-1] != probe[:-1])):
+        raise Uncertain("incompatible document values")
+    header = dict(control=framing(left[0]) if left else None,
+                  probe=framing(right[0]) if right else None)
+    elements = element_changes(left[1] if left else None, right[1] if right else None)
+    if not elements and header["control"] == header["probe"] and control != probe:
+        raise Uncertain("unresolved document wire change")
+    return dict(header=header, elements=elements)
 
 
 def element_changes(control, probe, path=""):
-    """The elements of two stored documents that differ, by element identity."""
-    path = path or probe.tag.split("}")[-1]
-    if (control.tag != probe.tag or dict(control.attrib) != dict(probe.attrib)
-            or (control.text or "").strip() != (probe.text or "").strip()):
-        return [dict(path=path, control=slim_element(control), probe=slim_element(probe))]
-    remaining = [(element_key(child), child) for child in control]
+    """Compare children in document order, without inferring identities from text."""
+    element = probe if probe is not None else control
+    path = path or element.tag.split("}")[-1]
+    if (control is None or probe is None or control.tag != probe.tag
+            or control.attrib != probe.attrib or control.tail != probe.tail
+            or (control.text != probe.text and
+                (len(control) == len(probe) or (control.text or "").strip() or (probe.text or "").strip()))):
+        return [dict(path=path, control=slim_element(control) if control is not None else None,
+                     probe=slim_element(probe) if probe is not None else None)]
     changes = []
-    for child in probe:
-        key = element_key(child)
-        match = next((index for index, (other, _) in enumerate(remaining) if other == key), None)
-        if match is None:
-            changes.append(dict(path=element_path(path, child), control=None,
-                                probe=slim_element(child)))
-            continue
-        changes.extend(element_changes(remaining.pop(match)[1], child, element_path(path, child)))
-    changes.extend(dict(path=element_path(path, child), control=slim_element(child), probe=None)
-                   for _, child in remaining)
+    for index, (left, right) in enumerate(zip_longest(control, probe)):
+        child = right if right is not None else left
+        tag = child.tag.split("}")[-1]
+        suffix = f"[{index}]" if max(len(control), len(probe)) > 1 else ""
+        changes.extend(element_changes(left, right, f"{path}.{tag}{suffix}"))
     return changes
 
 
@@ -910,6 +912,8 @@ def measure(case, control, variant, error, noise=()):
             observation = observe(variant, case)
             result.update(observation)
             supplied = property_values(supplied_node, case.tag)
+            if case.bags:
+                result["propertySupplied"] = bool(supplied)
             exported = observation["xmlValues"]
             exported_node = host_node(target(ET.fromstring(variant["exported_xml"]), case.host),
                                       case.container)
@@ -923,7 +927,8 @@ def measure(case, control, variant, error, noise=()):
             export_error = exc
         full = diff(before, after)
         result["noise"], whole, conflict = split_noise(full, noise, case)
-        result["outsideRecord"] = whole
+        if not case.bags:
+            result["outsideRecord"] = whole
         left, a = record(before, case.host, left_id)
         right, b = record(after, case.host, right_id)
         if left != right:
@@ -946,13 +951,15 @@ def measure(case, control, variant, error, noise=()):
             witness = marker(case, before, after, left, region)
             if witness:
                 region["marker"] = witness
-        if not outside:
+        if not outside and not any(d["kind"] == "bagDocument" for d in bags):
             # Checkpoint only. A later region can require the original list
-            # even from a probe that left every value unchanged.
+            # even from a probe that left every value unchanged. A container
+            # around a document would publish the original base64 again.
             calibrated = set(noise.get("paths", []) if isinstance(noise, dict) else noise)
             result["containerNoise"] = sorted(p[len(left):] for p in calibrated if p.startswith(left))
             result["containers"] = [subtree(a)] if a == b else [subtree(a), subtree(b)]
-        if (changes or bags or outside) and result.get("xmlExport") == "omitted":
+        if ((changes or bags or outside) and result.get("xmlExport") == "omitted"
+                and result.get("propertySupplied", True)):
             result["exportOmitted"] = True
         if any("kind" in d for d in changes + outside):
             return dict(result, status="region")
@@ -1057,7 +1064,8 @@ def summarize(rows):
                         ("native_error", "control_refused", "refused", "not_probed"))
     if incomplete and accepted:
         result["incomplete"] = incomplete
-    if any(r.get("exportOmitted") or (r.get("diffs") and r.get("xmlExport") == "omitted")
+    if any(r.get("exportOmitted") or (r.get("diffs") and r.get("xmlExport") == "omitted"
+                                      and r.get("propertySupplied", True))
            for r in rows):
         result["exportOmitted"] = result["noRoundTrip"] = True
     # A singleton handler trial already compares two distinct handler values.
@@ -1120,6 +1128,7 @@ def summarize(rows):
         if tokens.keys() == changed and len(set(tokens.values())) >= 2 and path not in values:
             control[path], values[path] = "<absent>", tokens
 
+    storage_changed = any(r.get("diffs") or r.get("bagDiffs") for r in rows)
     status = "no_storage_change"
     if any(r["status"] == "region" for r in accepted):
         status = "region"
@@ -1134,15 +1143,17 @@ def summarize(rows):
                 status = result["summary"] = "measured_container"
     elif result["outsideRecord"]:
         return dict(result, status="ambiguous", reason="changes outside record")
-    elif values or bag_values:
+    elif bag_values and not values:
+        status = result["summary"] = "measured_bag"
+    elif values:
         status = "multi_slot" if len(values) + len(bag_values) > 1 else "measured"
         result["summary"] = "measured_slot"
-    elif result["normalized"] and (not accepted or any(r.get("diffs") for r in rows)):
+    elif result["normalized"] and (not accepted or storage_changed):
         status = "normalized"
     elif not accepted:
         status = "ambiguous"
         result["reason"] = "no unchanged input literal"
-    elif any(r.get("diffs") for r in rows):
+    elif storage_changed:
         return dict(result, status="ambiguous", reason="unmapped storage changes")
     elif len(accepted) == len(rows) and all(r.get("xmlExport") == "omitted" for r in accepted):
         status = "shape_unproven"
@@ -1170,9 +1181,10 @@ def summarize(rows):
         # A pair that moved stores the literal just as a slot does, so the map
         # keeps the whole domain of an enum the platform keeps in a bag.
         for key, mapping in bag_values.items():
-            for label, change in mapping.items():
-                if label.startswith("enum_") and change["kind"] != "bagOrder":
-                    result["enumMap"].setdefault(label[5:], {})[key] = change["probe"]
+            if all(change["kind"] == "bag" for change in mapping.values()):
+                for literal, wires in result["enumMap"].items():
+                    change = mapping.get("enum_" + literal)
+                    wires[key] = change["probe"] if change else bag_control[key]
     paths_key = "regionPaths" if status in ("region", "measured_container") else "slotPaths"
     result[paths_key] = sorted(values)
     result.update(status=status, controlWireByPath=control,
@@ -2763,8 +2775,11 @@ def profile(spec, root):
     return fo.PlatformProfile(build, str(exe), xml, f"Version{major}_{minor}_{patch}",
                               (major, minor) >= (8, 5))
 
-def sources():
-    return {p.name: fo.sha256_file(p) for p in (SEMANTICS, MATRIX, EVENT_REGISTRY, Path(fo.__file__), Path(__file__))}
+def sources(scene=None):
+    paths = [SEMANTICS, MATRIX, EVENT_REGISTRY, Path(fo.__file__), Path(__file__)]
+    if scene:
+        paths.append(Path(scene_module().__file__))
+    return {p.name: fo.sha256_file(p) for p in paths}
 
 
 def manifest(args):
@@ -2780,7 +2795,7 @@ def manifest(args):
                 platforms=[dict(platform=p.version, xmlVersion=p.xml_version,
                                 compatibilityMode=p.compat_mode, ibcmdSha256=fo.sha256_file(p.ibcmd_path))
                            for p in profiles],
-                sources=sources())
+                sources=sources(scene))
     if scene:
         # A stage 1 manifest has no scene key, so a resumed stage 1 collection
         # keeps comparing equal.
@@ -3283,7 +3298,7 @@ def classify_omissions(platforms):
             for row in probes:
                 for side in (row, row.get("control", {})):
                     exported.update((host, n) for n in side.get("exportedEvents", ()))
-            if any(row.get("diffs") for row in probes):
+            if any(row.get("diffs") or row.get("bagDiffs") for row in probes):
                 for key, role in rec["features"].items():
                     if role == "owner":
                         stored.setdefault((key, rec["xmlTag"]), set()).add((host, build_id))
@@ -3406,6 +3421,8 @@ def slim_record(record):
             counts[status] += 1
             if status in ("refused", "control_refused"):
                 refusals[trial["reasonClass"]] += 1
+        if row.get("normalized") and row.get("bagDiffs"):
+            compact.setdefault("normalizedBagDiffs", {})[label] = row["bagDiffs"]
         if record["status"] in ("region", "normalized"):
             for field, base in (("diffs", "record"), ("outsideRecord", "envelope")):
                 for edit in row.get(field, []):
@@ -3430,7 +3447,7 @@ def build(work, meta, out, additional=()):
         raise ValueError("expected an output directory")
     if (additional or out.resolve() != work.resolve()) and os.path.lexists(out / MARKER):
         raise ValueError("output is another work directory")
-    builder = sources()
+    builder = sources(meta.get("scene"))
     summary = ["# Managed form measurements", "", f"Catalogue features: {len(meta['inventory'])}", ""]
     reports, manifests = {}, []
     for source in (work, *additional):
@@ -3439,6 +3456,12 @@ def build(work, meta, out, additional=()):
         if inputs.get("evidenceVersion") != 1:
             raise ValueError("collection lacks portable evidence")
         manifests.append(inputs)
+        enum_sources = inputs["enumSources"]
+        # Old collections used a glob that fails the portable path check.
+        # Keep the archived manifest intact and cite the two fixtures in reports.
+        if (inputs.get("scene") and enum_sources.get("StandardPeriod") ==
+                "fixtures: tests/fixtures/**/Form.xml v8:StandardPeriodVariant"):
+            enum_sources = dict(enum_sources, StandardPeriod=scene_module().FALLBACK_DOMAINS["StandardPeriod"][1])
         for info in inputs["platforms"]:
             version = info["platform"]
             profile(version + ":" + info["xmlVersion"], source)
@@ -3453,13 +3476,13 @@ def build(work, meta, out, additional=()):
             platform["probeCount"] = sum("feature" in r for r in rows)
             for record in platform["records"]:
                 kind = record.get("modelType")
-                if kind in inputs["enumSources"]:
-                    record["enumSource"] = inputs["enumSources"][kind]
+                if kind in enum_sources:
+                    record["enumSource"] = enum_sources[kind]
                     if kind in inputs["literalSources"]:
                         record["literalSources"] = inputs["literalSources"][kind]
             reports[version] = dict(schemaVersion=5, features=inputs["inventory"], platforms=[platform],
                                     provenance=inputs["sources"], builder=builder, controls=controls,
-                                    enumSources=inputs["enumSources"], enumDomains=inputs["enums"],
+                                    enumSources=enum_sources, enumDomains=inputs["enums"],
                                     literalSources=inputs["literalSources"])
     classify_omissions([r["platforms"][0] for r in reports.values()])
     if out.resolve() != work.resolve():

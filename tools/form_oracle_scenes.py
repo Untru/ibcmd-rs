@@ -122,7 +122,8 @@ FALLBACK_DOMAINS = {
         "writer: crates/ibcmd-form-writer/src/lib.rs FormXmlUpdateOnDataChange"),
     "StandardPeriod": (
         ["Custom", "LastMonth"],
-        "fixtures: tests/fixtures/**/Form.xml v8:StandardPeriodVariant"),
+        "fixtures: tests/fixtures/native-export-commands/owned/recursive/Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml "
+        "tests/fixtures/native-evidence/8.3.27.2214/dcs-parameter-scalar-types/seed/Template.xml v8:StandardPeriodVariant"),
 }
 
 
@@ -519,10 +520,7 @@ FIELD_SORT_KEY = ('<Field xsi:type="dcssch:DataSetFieldField">\n'
                   '\t<dcssch:field>SortKey</dcssch:field>\n'
                   '</Field>')
 
-FIELD_CODE = ('<Field xsi:type="dcssch:DataSetFieldField">\n'
-              '\t<dcssch:dataPath>Code</dcssch:dataPath>\n'
-              '\t<dcssch:field>Code</dcssch:field>\n'
-              '</Field>')
+FIELD_CODE = FIELD_SORT_KEY.replace("<dcssch:field>SortKey", "<dcssch:field>Code")
 
 CALCULATED_A = ('<CalculatedField>\n'
                 '\t<dcssch:dataPath>CalcA</dcssch:dataPath>\n'
@@ -540,15 +538,8 @@ PARAMETER_A = ('<Parameter>\n'
                '\t<dcssch:value xsi:nil="true"/>\n'
                '</Parameter>')
 
-PARAMETER_TITLED = ('<Parameter>\n'
-                    '\t<dcssch:name>ParamA</dcssch:name>\n'
-                    '\t<dcssch:title>\n'
-                    '\t\t<v8:item>\n\t\t\t<v8:lang>en</v8:lang>\n'
-                    '\t\t\t<v8:content>Probe parameter</v8:content>\n\t\t</v8:item>\n'
-                    '\t</dcssch:title>\n'
-                    '\t<dcssch:valueType><v8:Type>xs:string</v8:Type></dcssch:valueType>\n'
-                    '\t<dcssch:value xsi:nil="true"/>\n'
-                    '</Parameter>')
+PARAMETER_VALUE = PARAMETER_A.replace('<dcssch:value xsi:nil="true"/>',
+                                      '<dcssch:value xsi:type="xs:string">Probe</dcssch:value>')
 
 #: A manual query that projects a key field and a second field. A key type and
 #: a key field belong to a manual query without a main table, so the control of
@@ -631,7 +622,7 @@ def probes(literals):
     add("DynamicListExtInfo.parameters", ATTRIBUTE, "parameter", "removed",
         settings={"Parameter": None})
     add("DynamicListExtInfo.parameters", ATTRIBUTE, "parameter", "changed",
-        settings={"Parameter": PARAMETER_TITLED})
+        settings={"Parameter": PARAMETER_VALUE})
 
     # A key field and a key type belong to a manual query without a main table,
     # so the control of these probes is a query that projects both fields.

@@ -111,6 +111,13 @@ class PlanTests(unittest.TestCase):
             for feature in features:
                 self.assertEqual(scene_plan()[feature]["hosts"], [host])
 
+    def test_period_evidence_names_concrete_fixtures(self):
+        labels, source = scenes.FALLBACK_DOMAINS["StandardPeriod"]
+        files = [rest.ROOT / path for path in source.split() if path.endswith(".xml")]
+        evidence = "".join(path.read_text(encoding="utf-8") for path in files)
+        for label in labels:
+            self.assertIn(f'StandardPeriodVariant">{label}<', evidence)
+
     def test_scene_domains_keep_installed_literals(self):
         before = rest.domains(None)
         literals = scenes.declare_domains(rest.domains(None))
@@ -247,6 +254,20 @@ class ProbeTests(unittest.TestCase):
             # The changed element is not the one the control already holds.
             self.assertNotIn(cases["changed"].fragment, cases["changed"].control)
 
+    def test_field_and_parameter_change_one_child(self):
+        for tag, child, value in (("Field", "field", "Code"), ("Parameter", "value", "Probe")):
+            with self.subTest(tag=tag):
+                case = next(c for c in self.cases if c.tag == tag and c.label == "changed")
+                before, after = (ET.fromstring(xml).find(".//{*}" + tag)
+                                 for xml in (case.control, case.variant))
+                changed = after.find("{*}" + child)
+                self.assertEqual(changed.text, value)
+                if tag == "Parameter":
+                    self.assertEqual(changed.get(rest.XSI_TYPE), "xs:string")
+                after.remove(changed)
+                before.remove(before.find("{*}" + child))
+                self.assertEqual(ET.tostring(before), ET.tostring(after))
+
     def test_candidates_carry_an_alternative(self):
         candidates = [c for c in self.cases if c.evidence == "candidate"]
         self.assertEqual({c.key for c in candidates},
@@ -353,6 +374,11 @@ class RunTests(unittest.TestCase):
 
     BUILD = "8.5.4.9999"
 
+    def test_scene_sources_are_recorded_only_for_scenes(self):
+        path = Path(scenes.__file__)
+        self.assertNotIn(path.name, rest.sources())
+        self.assertEqual(rest.sources(scenes.SCENE)[path.name], rest.fo.sha256_file(path))
+
     def test_run_and_build(self):
         script = Path(__file__).with_name("fake_form_ibcmd.py").resolve()
         with tempfile.TemporaryDirectory(prefix="scene test ") as tmp:
@@ -383,7 +409,7 @@ class RunTests(unittest.TestCase):
             for feature, record in records.items():
                 self.assertEqual(record["hostKind"], scenes.FEATURES[feature][0], feature)
                 self.assertIn(record["status"],
-                              ("measured", "multi_slot", "region", "measured_container",
+                              ("measured_bag", "region", "measured_container",
                                "no_storage_change", "shape_unproven"), feature)
             self.assertTrue((work / f"slim-{self.BUILD}.json").is_file())
             self.assertTrue((work / "manifest.json").is_file())
@@ -391,11 +417,13 @@ class RunTests(unittest.TestCase):
             self.assertEqual(manifest["scene"], scenes.SCENE)
             self.assertIn("DynamicListKeyType", manifest["enumSources"])
             self.assertIn("StandardPeriod", manifest["enumSources"])
+            for hashes in (manifest["sources"], report["provenance"], report["builder"]):
+                self.assertEqual(hashes["form_oracle_scenes.py"], rest.fo.sha256_file(Path(scenes.__file__)))
             # The built report carries the number -> property table, from the
             # measured keys alone.
-            self.assertEqual(platform["bagKeyFeatures"]["DynamicListTable"]["5"],
+            self.assertEqual(platform["bagKeyFeatures"]["DynamicListTable"][f"[{fake.TABLE_BAG_SLOT}].5"],
                              "DynamicListTableExtInfo.autoRefresh")
-            self.assertEqual(platform["bagKeyFeatures"]["DynamicListTable"]["16"],
+            self.assertEqual(platform["bagKeyFeatures"]["DynamicListTable"][f"[{fake.TABLE_BAG_SLOT}].16"],
                              "DynamicListTableExtInfo.userSettingsGroup")
             # The archived case keeps `bags`, so a rebuild reads the bags from
             # the stored bodies without another native process.
@@ -454,6 +482,97 @@ class BagTests(unittest.TestCase):
         control, variant = self.pair(case)
         return rest.measure(case, control, variant, None)
 
+    def test_named_bag_leading_member_is_positional(self):
+        changes, bags = rest.bag_diff(["0", "0"], ["1", "0"])
+        self.assertEqual(changes, [dict(path="[0]", control="0", probe="1")])
+        self.assertEqual(bags, [])
+
+    def test_inline_alignment_and_tail_coordinates(self):
+        parse = rest.fo.parse_brace_ast
+        with self.assertRaises(rest.Uncertain):
+            rest.bag_diff(parse('{0,5,{"B",0}}'), parse('{1,5,{"B",0}}'))
+        changes, bags = rest.bag_diff(parse('{x,1,5,{"B",0},a,b}'),
+                                      parse('{y,2,5,{"B",0},6,{"N",1},a,z,b}'))
+        self.assertEqual([d["bagKey"] for d in bags], ["6"])
+        prefix, tail = changes
+        self.assertEqual(prefix["path"], "[0]")
+        self.assertEqual((tail["start"], tail["slide"]), (5, [5, 5]))
+
+    def test_document_presence_order_tails_and_unresolved_wires(self):
+        def document(xml):
+            return [rest.fo.BraceString("S"), rest.fo.BraceString(base64.b64encode(xml).decode())]
+
+        def compare(a, b):
+            return rest.bag_change("", 1, "Doc", a, b)
+
+        value = document(b"<R><a/><b/></R>")
+        for a, b, missing in (("<absent>", value, "control"), (value, "<absent>", "probe")):
+            with self.subTest(missing=missing):
+                change = compare(a, b)
+                self.assertNotIn(value[1].value, json.dumps(change))
+                self.assertIsNone(change["header"][missing])
+                self.assertIsNone(change["elements"][0][missing])
+                self.assertEqual(change["elements"][0]["path"], "R")
+        for xml in (b"<R><b/><a/></R>", b"<R><a/>y<b/></R>"):
+            with self.subTest(xml=xml):
+                change = compare(value, document(xml))
+                self.assertEqual(change["kind"], "bagDocument")
+                self.assertTrue(change["elements"])
+                self.assertNotIn(value[1].value, json.dumps(change))
+        for other in (document(b"<bad>"), document(b"<R><a/><b/></R> "),
+                      rest.fo.parse_brace_ast('{"#",id,{#base64:!}}')):
+            with self.subTest(other=other), self.assertRaises(rest.Uncertain):
+                compare(value, other)
+        with self.assertRaises(rest.Uncertain):
+            compare("<absent>", [rest.fo.BraceString("L"), value])
+
+        case = rest.Case("Form.test", "Form", "String", "Test", "changed", "<Test>A</Test>",
+                         "<Form/>", "<Form><Test>A</Test></Form>", bags=True)
+        control = dict(raw_body="{r,{{1,5," + rest.wire(value) + ",x}}}", exported_xml=case.control)
+        for xml, status in ((b"<R><b/></R>", "region"), (b"<broken>", "ambiguous")):
+            variant = dict(raw_body="{r,{{1,5," + rest.wire(document(xml)) + ",x,y}}}",
+                           exported_xml=case.variant)
+            summary = rest.summarize([rest.measure(case, control, variant, None)])
+            self.assertNotIn(value[1].value, json.dumps(summary))
+            self.assertEqual(summary["status"], status)
+
+    def test_removal_is_not_export_loss(self):
+        for case in scene_cases():
+            if case.label == "removed":
+                row = self.measure(case)
+                self.assertTrue(row["bagDiffs"])
+                self.assertNotIn("exportOmitted", row)
+                self.assertNotIn("noRoundTrip", rest.summarize([row]))
+        case = next(c for c in scene_cases() if c.tag == "Field" and c.label == "changed")
+        control, variant = self.pair(case)
+        variant["exported_xml"] = next(c.variant for c in scene_cases() if c.tag == "Field" and c.label == "removed")
+        self.assertTrue(rest.summarize([rest.measure(case, control, variant, None)])["noRoundTrip"])
+
+    def test_bag_summary_defaults_normalization_and_build_comparison(self):
+        rows = [self.measure(c) for c in scene_cases() if c.tag == "ChoiceFoldersAndItems"]
+        default = next(r for r in rows if not r.get("bagDiffs"))
+        changed = next(r for r in rows if r.get("bagDiffs"))
+        summary = rest.summarize(rows)
+        self.assertEqual((summary["status"], summary["summary"]), ("measured_bag", "measured_bag"))
+        self.assertEqual(summary["enumMap"]["Items"], summary["bagControlByKey"])
+        normalized = dict(changed, normalized={"a": "b"})
+        compact = rest.slim_record(rest.summarize([default, normalized]))
+        self.assertEqual(compact["status"], "normalized")
+        self.assertEqual(compact["normalizedBagDiffs"], {changed["label"]: changed["bagDiffs"]})
+        summary["features"] = {summary["feature"]: "owner"}
+        other = dict(summary, probes={}, status="shape_unproven")
+        rest.classify_omissions([dict(records=[summary]), dict(records=[other])])
+        self.assertEqual(other["status"], "absent_in_build")
+
+    def test_distinct_bag_starts_have_distinct_coordinates(self):
+        row = next(self.measure(c) for c in scene_cases() if c.tag == "AutoRefresh" and c.label == "true")
+        edit, = row["bagDiffs"]
+        row["bagDiffs"].append(dict(edit, bagStart=edit["bagStart"] + 3))
+        summary = rest.summarize([row])
+        keys = {f"[{d['bagStart']}].5" for d in row["bagDiffs"]}
+        self.assertEqual(set(summary["bagPaths"]), keys)
+        self.assertEqual(set(summary["bagKeyFeatures"]), keys)
+
     def test_inserted_pair_is_one_added_key(self):
         case = next(c for c in scene_cases()
                     if c.key == "DynamicListExtInfo.autoSaveUserSettings" and c.label == "false")
@@ -473,9 +592,9 @@ class BagTests(unittest.TestCase):
         self.assertIn("(AutoSaveUserSettings false)", change["probe"])
         self.assertEqual(change["bagPath"], f"[{fake.ATTRIBUTE_BAG_SLOT}]")
         summary = rest.summarize([row])
-        self.assertEqual(summary["status"], "measured")
+        self.assertEqual(summary["status"], "measured_bag")
         key, = summary["bagPaths"]
-        self.assertEqual(key, change["bagPath"] + ".AutoSaveUserSettings")
+        self.assertEqual(key, change["bagPath"] + "[1].AutoSaveUserSettings")
         self.assertEqual(summary["slotPaths"], [])
         self.assertEqual(summary["bagControlByKey"][key], "<absent>")
         self.assertEqual(summary["bagValuesByKey"][key]["false"], change)
@@ -488,11 +607,11 @@ class BagTests(unittest.TestCase):
         change, = row["bagDiffs"]
         self.assertEqual(change["kind"], "bagDocument")
         self.assertEqual(change["bagKey"], "ServerState")
-        # The header bytes are the same, so only the document is reported.
-        self.assertNotIn("header", change)
+        header = dict(length=5, hex="41c1efbbbf")
+        self.assertEqual(change["header"], dict(control=header, probe=header))
         element, = change["elements"]
         self.assertEqual(element["path"],
-                         "UniversalListServerOnlyState.CalculatedField[CalcA].expression")
+                         "UniversalListServerOnlyState.CalculatedField.expression[1]")
         for side, text in (("control", "SortKey"), ("probe", "Description")):
             self.assertEqual(element[side]["tag"].split("}")[-1], "expression")
             self.assertEqual(element[side]["text"].strip(), text)
@@ -501,7 +620,7 @@ class BagTests(unittest.TestCase):
         self.assertNotIn("#base64:", published)
         self.assertNotIn("<UniversalListServerOnlyState", published)
         summary = rest.summarize([row])
-        self.assertEqual(summary["status"], "measured")
+        self.assertEqual(summary["status"], "measured_bag")
         key, = summary["bagPaths"]
         self.assertTrue(key.endswith(".ServerState"), key)
         self.assertNotIn("#base64:", json.dumps(summary))
@@ -511,7 +630,7 @@ class BagTests(unittest.TestCase):
                     if c.key == "DynamicListExtInfo.calculatedFields" and c.label == "removed")
         change, = self.measure(case)["bagDiffs"]
         element, = change["elements"]
-        self.assertEqual(element["path"], "UniversalListServerOnlyState.CalculatedField[CalcA]")
+        self.assertEqual(element["path"], "UniversalListServerOnlyState.CalculatedField")
         self.assertIsNone(element["probe"])
         self.assertEqual(element["control"]["tag"].split("}")[-1], "CalculatedField")
 
@@ -588,9 +707,10 @@ class BagTests(unittest.TestCase):
         self.assertEqual(change["control"], '{"B",0}')
         self.assertEqual(change["probe"], '{"B",1}')
         summary = rest.summarize([row])
-        self.assertEqual(summary["status"], "measured")
-        self.assertEqual(summary["bagPaths"], ["5"])
-        self.assertEqual(summary["bagKeyFeatures"], {"5": "DynamicListTableExtInfo.autoRefresh"})
+        self.assertEqual(summary["status"], "measured_bag")
+        key = f"[{fake.TABLE_BAG_SLOT}].5"
+        self.assertEqual(summary["bagPaths"], [key])
+        self.assertEqual(summary["bagKeyFeatures"], {key: "DynamicListTableExtInfo.autoRefresh"})
 
     def test_added_pair_of_a_numbered_bag_is_one_added_key(self):
         case = next(c for c in scene_cases()
