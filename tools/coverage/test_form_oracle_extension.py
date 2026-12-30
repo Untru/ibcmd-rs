@@ -137,14 +137,20 @@ class ExtensionTests(unittest.TestCase):
     def merged_features(self, version, plan, published):
         """The features a merge publishes for one build."""
         features = dict(published["features"])
+        family = ".".join(version.split(".")[:2])
         for key, row in plan.items():
-            if row["account"] in self.scenes.VERDICTS:
-                features[key] = rest.build_verdict(row, version)
+            if "verdicts" in row:
+                # The build's own verdict, spelled out here rather than taken
+                # from the production selector.
+                verdict = row["verdicts"][family]
+                features[key] = dict({k: v for k, v in row.items() if k != "verdicts"}, **verdict)
+            elif row["account"] in self.scenes.VERDICTS:
+                features[key] = row
         probes = published["platforms"][0]["scenes"]["extension"]["adoptedPropertyProbes"]
         extension = self.scenes.extension.declarations(rest.inventory(), probes)
-        for key in ("Form.extensionForm", "ExtensionUserChangedPropertyEntry.key",
-                    "ExtensionUserChangedPropertyEntry.value"):
-            features[key] = extension[key]
+        for key, row in extension.items():
+            # The published report predates the current notes and reasons.
+            features[key] = dict(features[key], **row) if key in features else row
         return features
 
     def collect(self, specs, reject=False):

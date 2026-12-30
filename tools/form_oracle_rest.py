@@ -4088,6 +4088,11 @@ def merge_scenes(folders, out):
                 if key in features and (status not in stored or features[key]["status"] in stored):
                     continue
                 row = features[key] = dict(stage2[key], status=status)
+                if status == "absent":
+                    # The build has no such record: a place measured elsewhere
+                    # and the storage note do not describe this body.
+                    row.pop("place", None)
+                    row.pop("note", None)
                 if status not in stored:
                     row["reason"] = (record.get("reason") or " | ".join(record.get("message", []))
                                      or ", ".join(f"{n} {s}" for s, n in record.get("attemptCounts", {}).items()))

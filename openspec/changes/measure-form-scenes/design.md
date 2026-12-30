@@ -160,12 +160,19 @@ the platform.
 
 Most stage 2 properties have no measured place. The plan gives each of them a
 verdict instead of a position: `not_stored` (the body has no place for the
-property), `derived` (the platform computes the value from other data; XML
-cannot set it, and a place may be published) and `no_xml` (the import ignores
-the tag and the export never writes it, so XML cannot carry the property). The
-verdict name is used for both `account` and `status`. The four `*.type`
-features keep no verdict because their type is the name of the host element,
-and the rows the extension scene declares are supplied by that scene.
+property's own value; a holder may keep its members in their own cells),
+`derived` (the platform computes the value from other data; XML cannot set it,
+and a place may be published) and `no_xml` (the import ignores the tag and the
+export never writes it, so XML cannot carry the property). The verdict name is
+used for both `account` and `status`. The four `*.type` features keep no
+verdict because their type is the name of the host element, and the rows the
+extension scene declares are supplied by that scene; without that scene those
+six rows stay `not_probed` and are not published.
+
+Only the combined plan replaces the rows stage 1 left without an account; a
+single-scene plan keeps the rows it published before. The combined plan is what
+`merge-scenes` reads, so each build's report carries the verdict of every row
+that has no scene of its own.
 
 A verdict that differs by build is published with the build's own verdict when
 `merge-scenes` writes each build's report. The plan carries both verdicts by

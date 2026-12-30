@@ -171,7 +171,8 @@ EXTENSIONS = {"CommandHandlerExtension", "EventHandlerExtension",
               "FormExtensionCommandHandlerContainer", "ExtensionUserChangedPropertyEntry"}
 
 #: The three verdicts for a property without a measured XML value. `not_stored`
-#: has no place in the body; `derived` is computed by the platform from other
+#: has no place for the property's own value in the body (a holder may keep its
+#: members in their own cells); `derived` is computed by the platform from other
 #: data and XML cannot set it (a place may be published); `no_xml` is ignored
 #: by the import and never written by the export.
 VERDICTS = ("not_stored", "derived", "no_xml")
@@ -198,8 +199,9 @@ BUILD_VERDICTS = {
     "Table.complexSettingsViewMode": {
         "8.3": ("not_stored", "The tag leaves the body and the export the same; 8.3.27.2214 never exports it."),
         "8.5": ("derived", "8.5.1.1621 and 8.5.4.2145 export Show for a table on Composer.UserSettings and for "
-                           "no other path; Show, DontShow and a nonsense XML value give the same body, and no "
-                           "other cell of the table and attribute records changes it (8.5.4)."),
+                           "no other path; Show, DontShow and a nonsense XML value give the same body. No "
+                           "successfully tested cell of the table and attribute records changes it, and the "
+                           "slot search found no place (8.5.4). DontShow set in Designer is untested."),
     },
 }
 
@@ -226,7 +228,8 @@ def disposition(key):
     if cls == "MultiLanguageDataPath":
         return "not_stored", (
             "The body has one path per item; EDT exports only the active path. The class is obsolete: EDT "
-            "replaced it with an ordinary data path in 2021.3 (press report, not measured).")
+            "replaced it with an ordinary data path in 2021.3 (press report, not measured). A real "
+            "multi-language attribute was not tested.")
     if key == "Form.commandPanelGlobalCommandSource":
         return "not_stored", (
             "The reference is stored on the item as CommandSource FormCommandPanelGlobalCommands; no cell of "
@@ -234,7 +237,9 @@ def disposition(key):
     if key == "Form.extensionForm":
         return "not_stored", "Back reference: the BaseForm record stays the same when the extension form changes (8.3.27, 8.5.1, 8.5.4)."
     if prop == "extInfo" and cls in HOLDERS:
-        return "not_stored", "No element of its own: form_xml_order writes the members directly into the item, including " + HOLDERS[cls] + "."
+        return "not_stored", ("No value of its own in the body: the holder has no independent XML value, and "
+                              "form_xml_order writes its members into the item's own cells, including "
+                              + HOLDERS[cls] + ".")
     if cls == "ExtensionAdoptedProperty" or key == "FormVisualEntity.userChangedProperties":
         return "not_stored", (
             "Changing the title, ReadOnly, Visible or an event of an adopted item changes only the cells of "
@@ -243,8 +248,8 @@ def disposition(key):
         return "not_stored", "Moving an adopted item changes only the order of the records (8.3.27, 8.5.1, 8.5.4)."
     if key == "FormItem.origin":
         return "derived", (
-            "3 for an item that BaseForm has, 0 for the extension's own item; written at import, no tag. The "
-            "name origin is inferred (8.3.27, 8.5.1, 8.5.4).")
+            "3 for an item that BaseForm has, 0 for the extension's own item; generated 8.5 panels carry 1. "
+            "Written at import, no tag. The name origin is inferred (8.3.27, 8.5.1, 8.5.4).")
     if key == "Group.degeneratable":
         return "not_stored", (
             "No cell of seven kinds of groups answers with the tag (8.3.27, 8.5.4); no such tag in 65 470 usual groups "
@@ -252,24 +257,25 @@ def disposition(key):
     if key in ("CommandBarHolder.topCommandBar", "CommandBarHolder.bottomCommandBar",
                "CommandBarHolder.fABCommandBar"):
         return "no_xml", (
-            "The tags leave the body and the export the same (8.3.27, 8.5.1, 8.5.4). On 8.5.4 six optional places of the form "
-            "record ([28], [33], [34], [52], [53], [59]) accept a panel record of kind 12, 13 or 14 and the "
-            "export stays the same; which place belongs to which bar is not known. All six are 0 in a form "
-            "made from XML; in 16 581 real 8.3 forms [28], [33] and [34] are 0.")
+            "The tags leave the body and the export the same (8.3.27, 8.5.1, 8.5.4). On 8.5.4 six optional, "
+            "template-relative places of the form record ([28], [33], [34], [52], [53], [59]) accept a panel "
+            "record of kind 12, 13 or 14 and the export stays the same; which place belongs to which bar is "
+            "not known. All six are 0 in a form made from XML; in 16 581 real 8.3 forms [28], [33] and [34] "
+            "are 0.")
     if key == "Form.interfaceType":
         return "not_stored", (
-            "The tag leaves the body the same (8.3.27, 8.5.1, 8.5.4); the body is the same under the four interface "
-            "compatibility modes, and no cell of the form record answers with the tag (8.3.27, 8.5.4).")
+            "The tag leaves the body the same (8.3.27.2214, 8.5.1.1664, 8.5.4.2145). 8.5.1.1664 and 8.5.4.2145 "
+            "give the same body in four interface compatibility modes; 8.3.27.2214 ran Taxi only. No cell of "
+            "the form record answers with the tag (8.3.27.2214, 8.5.4.2145).")
     if key in ("FormAttribute.comment", "FormCommand.comment", "FormParameter.comment"):
         return "not_stored", (
-            "The tag leaves the body the same (8.3.27, 8.5.1, 8.5.4). In 213 956 attribute, parameter and command records of "
-            "a real configuration made in Designer every string cell belongs to a known property (8.3 "
-            "records; the 8.5 command record adds two numbers, no string).")
+            "The tag leaves the body the same (8.3.27.2214, 8.5.1.1664, 8.5.4.2145). In 213 956 attribute, "
+            "parameter and command records of a real configuration made in Designer every string cell belongs "
+            "to a known property, so no cell holds a comment; whether a comment was ever entered is not known, "
+            "and the absence of storage is inferred (8.3 records; the 8.5 command record adds two numbers, no "
+            "string).")
     if key == "Table.complexSettingsViewMode":
-        return "derived", (
-            "8.5.1.1621 and 8.5.4.2145 export Show for a table on Composer.UserSettings and for no other path; "
-            "Show, DontShow and a nonsense XML value give the same body, and no other cell of the table and "
-            "attribute records changes it (8.5.4).")
+        return "derived", BUILD_VERDICTS["Table.complexSettingsViewMode"]["8.5"][1]
     if cls in EXTENSIONS or key == "Form.baseForm":
         return "not_probed", "Extension forms require a separate .cfe configuration and base form."
     if key.startswith(GEO) and prop in ("autoMaxHeight", "autoMaxWidth", "height", "horizontalStretch",
@@ -281,8 +287,11 @@ def disposition(key):
 def checked(result):
     """Refuse an account the plan does not know how to publish."""
     for key, row in result.items():
-        if row.get("account") not in KNOWN_ACCOUNTS:
-            raise ValueError("unknown account for feature %s: %r" % (key, row.get("account")))
+        accounts = [row.get("account")]
+        accounts += [verdict.get("account") for verdict in row.get("verdicts", {}).values()]
+        for account in accounts:
+            if account not in KNOWN_ACCOUNTS:
+                raise ValueError("unknown account for feature %s: %r" % (key, account))
     return result
 
 
@@ -320,8 +329,11 @@ def plan(inventory, scene):
     for key, row in result.items():
         if key in scene_features:
             continue
-        if (row.get("account") == "transient" or row.get("reason") == "stage 2"
-                or key in STAGE1_UNRESOLVED):
+        # Only the combined plan replaces the rows stage 1 left without an
+        # account. A single-scene plan keeps the rows it published before.
+        stage_two = row.get("reason") == "stage 2"
+        if stage_two or (scene == "all" and (row.get("account") == "transient"
+                                             or key in STAGE1_UNRESOLVED)):
             status, reason = disposition(key)
             if status == "stage1":
                 result[key] = dict(row, account=status, status="measured", reason=reason,

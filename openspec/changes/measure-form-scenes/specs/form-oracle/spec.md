@@ -177,15 +177,21 @@ be optional.
 
 The plan SHALL give every Form.xcore feature either a scene or one of three
 verdicts, and SHALL use the verdict name for both `account` and `status`:
-`not_stored` (the body has no place for the property), `derived` (the platform
-computes the value from other data of the form; XML cannot set it, and a place
-may be published) and `no_xml` (the native import ignores the tag and the
-native export never writes it, so XML cannot carry the property). A row whose
-verdict differs by build SHALL be published with that build's verdict. An
-account outside the known set SHALL fail the plan.
+`not_stored` (the body has no place for the property's own value; a holder may
+keep its members in their own cells), `derived` (the platform computes the
+value from other data of the form; XML cannot set it, and a place may be
+published) and `no_xml` (the native import ignores the tag and the native
+export never writes it, so XML cannot carry the property). A row whose verdict
+differs by build SHALL be published with that build's verdict. An account
+outside the known set, including an account nested under a per-build verdict,
+SHALL fail the plan.
 
 The only features without a verdict are the four `*.type` features, whose type
 is the name of the host element, and the rows the `extension` scene declares.
+Without that scene those six rows stay `not_probed` and are not published.
+
+Only the combined plan SHALL replace the rows stage 1 left without an account;
+a single-scene plan keeps the rows it published before.
 
 #### Scenario: Combined plan
 

@@ -93,6 +93,24 @@ class SceneTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unknown account"):
                 scenes.plan(rest.inventory(), "all")
 
+    def test_unknown_nested_verdict_is_an_error(self):
+        scenes = rest.scene_module()
+        bad = {"8.3": ("not_stored", "old"), "8.5": ("bogus", "new")}
+        with patch.dict(scenes.BUILD_VERDICTS, {"Table.complexSettingsViewMode": bad}):
+            with self.assertRaisesRegex(ValueError, "unknown account"):
+                scenes.plan(rest.inventory(), "all")
+
+    def test_single_scene_plan_keeps_the_rows_it_had(self):
+        scenes = rest.scene_module()
+        inventory = rest.inventory()
+        plan = scenes.plan(inventory, "forms")
+        # A row the combined plan disposes stays as stage 1 left it.
+        self.assertEqual(plan["Form.interfaceType"]["account"], "supplement")
+        self.assertEqual(plan["Group.degeneratable"]["account"], "transient")
+        for key in ("Form.interfaceType", "Group.degeneratable"):
+            self.assertEqual(plan[key], inventory[key])
+        self.assertEqual(scenes.plan(inventory, "all")["Form.interfaceType"]["account"], "not_stored")
+
     def test_expected_hosts(self):
         expected = {
             "CatalogForm": ("CatalogFormExtInfo", "useForFoldersAndItems"),
@@ -433,6 +451,31 @@ class MergeTests(unittest.TestCase):
                           new["Table.complexSettingsViewMode"]["status"]), ("derived", "derived"))
         self.assertNotEqual(old["Table.complexSettingsViewMode"]["reason"],
                             new["Table.complexSettingsViewMode"]["reason"])
+
+    def test_absent_build_drops_the_place(self):
+        other = "8.5.4.9999"
+        key = "ValueListItem.value"
+        values = next(folder for folder in self.inputs if folder.name == "values")
+        for folder, report in self.inputs.items():
+            folder.mkdir(exist_ok=True)
+            twin = json.loads(json.dumps(report))
+            twin["platforms"][0].update(platform=other, xmlVersion="2.22",
+                                        compatibilityMode="Version8_5_4")
+            twin["source"] = dict(twin["source"], release=other)
+            if folder == values:
+                record = next(r for r in report["platforms"][0]["records"] if r["feature"] == key)
+                record.update(status="absent", reason="no such record in this build")
+            rest.save(folder / f"slim-{self.build}.json", report)
+            rest.save(folder / f"slim-{other}.json", twin)
+        rest.main(["merge-scenes", "--in", *map(str, self.inputs), "--out", str(self.out)])
+        old = rest.read(self.out / f"form-oracle-scenes-{self.build}.json")["features"][key]
+        new = rest.read(self.out / f"form-oracle-scenes-{other}.json")["features"][key]
+        self.assertEqual(old["status"], "absent")
+        self.assertEqual(old["reason"], "no such record in this build")
+        self.assertNotIn("place", old)
+        self.assertNotIn("note", old)
+        self.assertEqual(new["status"], "measured")
+        self.assertEqual(new["place"], {"MobileCommandBarForm": ["[52][3]"]})
 
     def test_one_measured_host_is_enough(self):
         key = "ValueListItem.checkState"
