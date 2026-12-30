@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
@@ -472,6 +473,10 @@ def option_metadata(src, version):
                    for name in ("OptionA", "OptionB")) + flag
 
 
+class CallLimit(RuntimeError):
+    """A pilot must stop before launching another child."""
+
+
 class NativeError(RuntimeError):
     def __init__(self, stage, detail):
         self.stage = stage
@@ -490,6 +495,8 @@ class Native(fo.IbcmdBatchSession):
         self.minimum = minimum
         self.timeout = timeout
         self.calls = 0
+        self.limit = None
+        self.seconds = 0.0
         self.initialized = False
         self.noise = {}
 
@@ -501,16 +508,22 @@ class Native(fo.IbcmdBatchSession):
                 shutil.rmtree(path)
 
     def invoke(self, directory, command, *args):
+        if self.limit is not None and self.calls >= self.limit:
+            raise CallLimit("native call budget exhausted")
         space(self.root, self.minimum)
         self.calls += 1
         cmd = [*self.executable, "infobase", *command,
                "--db-path", self.root / "db", "--data", self.root / "data", *args]
         # subprocess.run kills and waits for this child on timeout.
-        return subprocess.run(cmd, cwd=directory, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, errors="replace",
-                              env=dict(os.environ, TEMP=str(self.root), TMP=str(self.root)),
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                              timeout=self.timeout)
+        started = time.monotonic()
+        try:
+            return subprocess.run(cmd, cwd=directory, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, errors="replace",
+                                  env=dict(os.environ, TEMP=str(self.root), TMP=str(self.root)),
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                  timeout=self.timeout)
+        finally:
+            self.seconds += time.monotonic() - started
 
     def _write_config_tree(self, src_dir, forms):
         super()._write_config_tree(src_dir, forms)
@@ -690,10 +703,11 @@ def paired(session, cases):
         yield rows[c.name]
 
 
-def collect(session, cases, path, size):
+def collect(session, cases, path, size, progress=False):
     """Checkpoint whole batches so interrupted pairs are never mixed."""
     path.mkdir(exist_ok=True)
     result = []
+    completed = calls = 0
     for start in range(0, len(cases), size):
         chunk = cases[start:start + size]
         checkpoint = path / f"{start}.json"
@@ -702,8 +716,18 @@ def collect(session, cases, path, size):
         else:
             if session is None:
                 raise ValueError("incomplete run")
+            initial = session.calls if progress else 0
             rows = list(paired(session, chunk))
             save(checkpoint, rows)
+            if progress:
+                completed += 1
+                calls += session.calls - initial
+                mean = session.seconds / max(1, session.calls)
+                done = start + len(chunk)
+                remaining = (len(cases) - done + size - 1) // size
+                eta = mean * calls * remaining / completed
+                print(f"{session.profile.version} {done}/{len(cases)} probes, {session.calls} calls, "
+                      f"{mean:.2f} s/call, ETA {eta:.0f}s", flush=True)
         if len(rows) != len(chunk) or any(
             (r["feature"], r["hostKind"], r["label"], r["controlSha256"])
             != (c.key, c.host, c.label, fo.sha256_text(c.control))
@@ -1164,7 +1188,7 @@ def run(args, meta, plan):
                 session.noise = read(calibration)
             else:
                 save(calibration, calibrate(session, cases))
-            collect(session, cases, directory, meta["batchSize"])
+            collect(session, cases, directory, meta["batchSize"], progress=True)
         finally:
             session.close()
             print(info["platform"], session.calls, "native calls this invocation")
@@ -1368,23 +1392,95 @@ def verify(args, meta, plan):
     return int(failed)
 
 
+def pilot_cases(cases):
+    """One value per declaring classifier and model type."""
+    chosen = {}
+    for case in cases:
+        family = case.key.split(".")[0]
+        preferred = fo.XCORE_CLASS_TO_HOST.get(family, "InputField")
+        rank = (case.host != preferred, case.evidence != "repository",
+                case.label in ("false", "0", "enum_Auto", "pair"), case.key)
+        key = family, case.kind
+        if key not in chosen or rank < chosen[key][0]:
+            chosen[key] = rank, case
+    return [entry[1] for _, entry in sorted(chosen.items())]
+
+
+def pilot(args, meta, plan):
+    info, = meta["platforms"]
+    cases = generate(plan, info["xmlVersion"], meta["enums"])
+    selected = pilot_cases(cases)
+    session = open_session(args, info)
+    session.limit = 40
+    print("family\ttype\thost\tstatus\treason\tmessage\tseconds/call")
+
+    def show(family, kind, host, row, seconds):
+        reason = row.get("reason", row.get("reasonClass", ""))
+        details = row.get("attempts", [row])
+        message = " | ".join(d.get("message", d.get("xmlExport", "")) for d in details)
+        print(f"{family}\t{kind}\t{host}\t{row['status']}\t{reason}\t"
+              f"{' '.join(message.split())}\t{seconds:.3f}", flush=True)
+
+    skipped = dict(status="not_probed", reason="call budget exhausted")
+    incomplete = False
+    try:
+        try:
+            controls = calibrate(session, cases)
+        except CallLimit:
+            controls = {}
+            incomplete = True
+        for host in sorted({c.host for c in cases}):
+            show("control", "-", host, controls.get(host, skipped),
+                 session.seconds / max(1, session.calls))
+        for start in range(0, len(selected), args.batch_size):
+            chunk = selected[start:start + args.batch_size]
+            calls, seconds = session.calls, session.seconds
+            rows = []
+            if not incomplete:
+                try:
+                    rows = list(paired(session, chunk))
+                except CallLimit:
+                    incomplete = True
+            mean = (session.seconds - seconds) / max(1, session.calls - calls)
+            for case, row in zip(chunk, rows or [skipped] * len(chunk), strict=True):
+                show(case.key.split(".")[0], case.kind, case.host, row, mean)
+    finally:
+        session.close()
+        print(info["platform"], session.calls, "pilot calls")
+    return int(incomplete)
+
+
+def call_estimate(cases, size):
+    # Two calibration configurations, then one control and one variant
+    # configuration per batch and metadata context. A fallback needs only
+    # another variant import, save and export.
+    initial, fallback = 6, 0
+    for start in range(0, len(cases), size):
+        chunk = cases[start:start + size]
+        initial += 6 * len({c.kind == "FunctionalOption" for c in chunk})
+        fallback += 3 * len({c.kind == "FunctionalOption" for c in chunk if c.alternatives})
+    return initial, fallback
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True, dest="action")
-    for action in ("plan", "run", "build", "verify"):
+    for action in ("plan", "pilot", "run", "build", "verify"):
         cmd = commands.add_parser(action)
         if action != "plan":
             cmd.add_argument("--work", type=Path, required=True)
-        if action in ("run", "verify"):
+        if action in ("run", "verify", "pilot"):
             cmd.add_argument("--ibcmd-root", type=Path, required=True)
             cmd.add_argument("--min-free-gb", type=int, default=5)
             cmd.add_argument("--timeout", type=int, default=180)
-        if action in ("plan", "run"):
-            cmd.add_argument("--batch-size", type=int, default=75)
+        if action in ("plan", "run", "pilot"):
+            cmd.add_argument("--batch-size", type=int, default=300 if action == "pilot" else 75)
             cmd.add_argument("--edt-plugins-dir", type=Path)
-        if action == "run":
+        if action in ("run", "pilot"):
             cmd.add_argument("--platforms", nargs="+", required=True, metavar="BUILD:XML")
     args = parser.parse_args(argv)
+    if args.action == "pilot" and len(args.platforms) != 1:
+        parser.error("pilot requires exactly one build")
     if (getattr(args, "min_free_gb", 0) < 0 or getattr(args, "timeout", 1) < 1
             or getattr(args, "batch_size", 1) < 1):
         parser.error("invalid size, space or timeout")
@@ -1392,14 +1488,17 @@ def main(argv=None):
     if args.action == "plan":
         enums = domains(args.edt_plugins_dir)
         cases = generate(plan, "2.20", enums)
-        batches = (len(cases) + args.batch_size - 1) // args.batch_size
+        calls, fallback = call_estimate(cases, args.batch_size)
         print(json.dumps(dict(groups=Counter(r["group"] for r in plan.values()),
                               accounts=Counter(r["account"] for r in plan.values()),
-                              probes=len(cases), callsWithoutRetriesPerBuild=batches * 6,
+                              probes=len(cases), callsWithoutRetriesPerBuild=calls,
+                              extraCallsIfAllFallbacks=fallback, pilotProbes=len(pilot_cases(cases)),
                               enumSources=enums.sources, literalSources=enums.extra, features=plan), indent=2))
         return 0
     args.work = args.work.absolute()
     prepare(args.work, getattr(args, "min_free_gb", 0))
+    if args.action == "pilot":
+        return pilot(args, manifest(args), plan)
     if args.action == "run":
         run(args, manifest(args), plan)
     else:

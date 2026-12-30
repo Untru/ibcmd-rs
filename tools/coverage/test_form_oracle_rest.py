@@ -667,3 +667,73 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(rest.comparable(a, ["[y]"]), rest.comparable(b, ["[y]"]))
         b["diffs"] = []
         self.assertNotEqual(rest.comparable(a, ["[y]"]), rest.comparable(b, ["[y]"]))
+
+
+class PilotTests(unittest.TestCase):
+    def setUp(self):
+        import io
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name) / "work"
+        build = "8.5.4." + "9999"
+        self.spec = build + ":2.22"
+        self.args = ["--work", str(self.work), "--min-free-gb", "0", "--ibcmd-root", temp.name,
+                     "--platforms", self.spec]
+        profile = rest.profile(self.spec, Path(temp.name))
+        exe = Path(profile.ibcmd_path)
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"fake")
+        self.session = rest.Native(profile, Path(temp.name), 0, 10)
+        self.session.executable = [sys.executable, Path(__file__).with_name("fake_form_ibcmd.py").resolve()]
+        self.addCleanup(self.session.close)
+        self.out = io.StringIO()
+        for mock in (patch.object(rest, "open_session", return_value=self.session),
+                     patch.object(sys, "stdout", self.out)):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_pilot(self):
+        self.assertEqual(rest.main(["pilot", *self.args]), 0)
+        self.assertLessEqual(self.session.calls, 40)
+        self.assertGreaterEqual(self.session.calls, 12)
+        cases = rest.generate(rest.inventory(), "2.22", rest.domains())
+        self.assertEqual(set(self.session.noise), {c.host for c in cases})
+        families = {(c.key.split(".")[0], c.kind) for c in cases}
+        lines = self.out.getvalue().splitlines()
+        self.assertIn("family\ttype\thost\tstatus\treason\tmessage\tseconds/call", lines)
+        rows = [line.split("\t") for line in lines if line.count("\t") == 6]
+        self.assertEqual(Counter(tuple(r[:2]) for r in rows if r[0] not in ("family", "control")),
+                         Counter(families))
+        self.assertTrue(all(float(r[-1]) >= 0 for r in rows if r[0] != "family"))
+        self.assertFalse((self.work / "manifest.json").exists())
+
+    def test_budget_includes_failures(self):
+        result = rest.subprocess.CompletedProcess([], 17, "", "")
+        with patch.object(rest.subprocess, "run", return_value=result) as calls:
+            self.assertNotEqual(rest.main(["pilot", *self.args]), 0)
+            self.assertEqual(calls.call_count, 40)
+            self.assertIn("budget", self.out.getvalue())
+            self.assertIn("not_probed", self.out.getvalue())
+
+    def test_only_one_build(self):
+        with patch.object(sys, "stderr", self.out), self.assertRaises(SystemExit):
+            rest.main(["pilot", *self.args, self.spec])
+        self.assertIn("one build", self.out.getvalue())
+        self.assertFalse(self.work.exists())
+
+    def test_progress(self):
+        plan = rest.inventory()
+        with patch.object(rest, "inventory", return_value={"FormAttribute.comment": plan["FormAttribute.comment"]}):
+            self.assertEqual(rest.main(["run", *self.args, "--batch-size", "1"]), 0)
+        self.assertIn("1/2", self.out.getvalue())
+        self.assertIn("ETA", self.out.getvalue())
+        self.assertIn("s/call", self.out.getvalue())
+
+
+class EnvelopeTests(unittest.TestCase):
+    def test_long_outside(self):
+        a = "{r,{bag},{" + ",".join(["a"] * 40) + "}}"
+        b = "{r,{bag},{" + ",".join(["b"] * 40) + "}}"
+        row = BodyTests().row(a, b)
+        self.assertEqual([d["path"] for d in row["outsideRecord"]],
+                         [f"[2][{i}]" for i in range(40)])

@@ -9,4 +9,4 @@
 - [x] 7. Exercise XML variants, refusals and normalization (#1622).
 - [x] 8. Exercise native failures and control calibration (#1622).
 - [x] 9. Check replay checkpoints, provenance and per-build output (#1622).
-- [ ] 10. Exercise pilot coverage and the process limit (#1622).
+- [x] 10. Exercise pilot coverage and the process limit (#1622).

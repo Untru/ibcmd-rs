@@ -17,6 +17,7 @@ directory on Windows and one writer per directory.
 
 ```text
 python tools/form_oracle_rest.py plan
+python tools/form_oracle_rest.py pilot --platforms BUILD:XML --ibcmd-root ROOT --work PILOT
 python tools/form_oracle_rest.py run --platforms BUILD:XML [BUILD:XML ...] --ibcmd-root ROOT --work WORK --min-free-gb 5 --timeout 180
 python tools/form_oracle_rest.py build --work WORK
 python tools/form_oracle_rest.py verify --ibcmd-root ROOT --work WORK
@@ -24,11 +25,18 @@ python tools/form_oracle_rest.py verify --ibcmd-root ROOT --work WORK
 
 ROOT contains one directory per full build number, each with bin/ibcmd.exe.
 For enum declarations, supply the supported EDT installation's plugins
-directory with --edt-plugins-dir on both plan and run. Without EDT the plan
+directory with --edt-plugins-dir on plan, pilot and run. Without EDT the plan
 uses previously exercised literals and synthetic candidates. Treat external
 domains as open. Only native results establish how a literal is handled.
 
-The initial directory must be empty. Resume collection with the same
+Use a separate empty directory for the pilot. It selects one value per
+declaring classifier and model type, with a default batch size of 300.
+Timings are mean seconds per native invocation in the corresponding batch.
+Smaller batches and retries can exhaust the budget. Inspect the table even
+when the command succeeds. The exit code flags incomplete coverage if the
+budget runs out.
+
+The initial collection directory must be empty. Resume collection with the same
 arguments. Each batch uses separate control and variant configurations.
 Each successful configuration takes three calls. Failed imports add retries
 and may split batches. The space threshold is a reserve checked before each
@@ -38,12 +46,14 @@ and the assembled report. A hard interruption can leave scratch data.
 Build needs no installation. Read the inventory once per catalogue key and
 the records once per feature and host within each build. Paths are relative
 to the matched record, with zero-based half-open ranges for list edits.
-The probe context is the control XML. The probe XML fragment replaces or
+Each build has its own JSON report. Look up controlSha256 in the controls
+dictionary for the complete XML used in a pair. The probe XML fragment replaces or
 adds the target property. The wire maps use probe labels as in phase 0.
 Inspect refused literals alongside successful ones. An omitted tag alone
 cannot establish a default.
 
-Verify runs each selected value in isolation. Include the first reference
+Verify runs each selected value in isolation. Repeat the same command
+to reuse completed samples for an unchanged report. Include the first reference
 build in the collection to also check the phase 0 sample. Inspect verify.json
 for each difference. Verification returns a failing exit code on differences.
 
