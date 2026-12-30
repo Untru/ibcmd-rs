@@ -97,3 +97,31 @@ class CollectionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rest.prepare(path, 0)
             self.assertEqual([p.name for p in path.iterdir()], ["foreign"])
+
+
+class ScalarTests(unittest.TestCase):
+    def test_group_a_and_uncapped_domain(self):
+        plan = {k: v for k, v in rest.inventory().items() if v["group"] == "A"}
+        domains = rest.domains()
+        domains["ButtonRepresentation"] = [f"Literal{i}" for i in range(17)]
+        cases = rest.generate(plan, "2.22", domains)
+        self.assertEqual(len({c.key for c in cases}), 65)
+        self.assertEqual(len([c for c in cases if c.key == "Button.representation"]), 17)
+        self.assertEqual(len({c.key for c in cases if c.kind == "Boolean"}), 49)
+        for key, row in plan.items():
+            samples = [c for c in cases if c.key == key and c.host == row["hosts"][0]]
+            self.assertGreaterEqual(len(samples), 2)
+            if row["modelType"] == "Boolean":
+                self.assertEqual({c.label for c in samples}, {"true", "false"})
+                for case in samples:
+                    self.assertNotIn("<" + case.tag + ">", case.control)
+                    self.assertIn(case.fragment, case.variant)
+                    self.assertIn('version="2.22"', case.variant)
+
+    def test_build_profiles(self):
+        p = rest.profile("8.5.4." + "9999:2.22", Path("tools"))
+        self.assertEqual(p.xml_version, "2.22")
+        self.assertEqual(p.compat_mode, "Version8_5_4")
+        for entry in ("8.3.26." + "9999:2.20", "8.5.4." + "9999:2.19", "unknown"):
+            with self.assertRaises(ValueError):
+                rest.profile(entry, Path("tools"))

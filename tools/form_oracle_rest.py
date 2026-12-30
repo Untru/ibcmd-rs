@@ -430,6 +430,92 @@ def collect(session, cases, path, size):
         result.extend(rows)
     return result
 
+# These are XML inputs to try, never evidence of acceptance or wire values.
+CANDIDATES = {
+    "ButtonRepresentation": "Auto Text Picture PictureAndText TextAndPicture",
+    "PictureBackgroundShowMode": "Auto DontShow Always Show Never OnHover",
+    "PictureSize": "Auto RealSize Stretch Proportionally Fit Tile Center Normal",
+    "OnMainServerUnavalableBehavior": "Auto DontChange Disable Hide Show Enable",
+    "InterfaceType": "Any Taxi Standard",
+    "DataCompositionComplexSettingsViewMode": "Auto Normal Usual Extended Quick Simple",
+    "DataCompositionSettingsViewMode": "Auto Normal Usual Extended Quick Simple",
+}
+
+
+def domains(plugins=None):
+    literals = {k: v.split() for k, v in CANDIDATES.items()}
+    for features in read(MATRIX)["platforms"][0]["properties"].values():
+        for rec in features.values():
+            labels = [x[5:] for x in rec.get("probes", {}) if x.startswith("enum_")]
+            if labels:
+                literals[rec["modelType"]] = labels
+    if plugins is not None:
+        declared = fo.extract_clean_enum_literals_from_edt(plugins)
+        if not declared:
+            raise ValueError("Form.xcore enum declarations unavailable")
+        literals.update({name: values for name, values in declared.items() if values})
+    return literals
+
+
+def scalar(tag, kind, enums):
+    if kind in enums:
+        return [("enum_" + value, f"<{tag}>{value}</{tag}>") for value in enums[kind]]
+    if kind in ("boolean", "Boolean"):
+        return fo.synthesize_probe_xml_values(tag, "boolean", {})
+    values = {
+        "Date": ["2028-02-16T00:00:00", "2030-04-18T00:00:00"],
+        "Shortcut": ["Ctrl+F6", "Shift+F7"],
+        "int": ["7", "13", "0"],
+        "double": ["7.5", "13.25"],
+        "String": ["OracleProbeStr", "OtherProbeStr"],
+    }
+    if kind in values:
+        return [(value, f"<{tag}>{value}</{tag}>") for value in values[kind]]
+    alternatives = {
+        "Color": ("#123456", "#654321"),
+        "Font": ('height="12"', 'height="16"'),
+        "Picture": ("StdPicture.Refresh", "StdPicture.Add"),
+        "Border": ('width="2"', 'width="3"'),
+    }
+    if kind in alternatives:
+        (label, xml), = fo.synthesize_probe_xml_values(tag, kind, {})
+        return [(label, xml), (label + "2", xml.replace(*alternatives[kind]))]
+    raise ValueError("unsupported scalar " + kind)
+
+
+def render(host, version, tag, fragment):
+    template = TEMPLATES.get(host, "")
+    # Expand self-closing targets before inserting any properties.
+    template = re.sub(r'<(\w+) (name="ProbeTarget"[^>]*)/>', r'<\1 \2></\1>', template)
+    root, child = fo.insert_prop_into_host(host, template, fragment)
+    return fo.wrap_form_xml(version, root, child)
+
+
+def generate(plan, version, enums):
+    cases = []
+    for key, row in sorted(plan.items()):
+        tag, kind = row["xmlTag"], row["modelType"]
+        for host in row["hosts"]:
+            control = render(host, version, tag, "")
+            for label, xml in scalar(tag, kind, enums):
+                variant = render(host, version, tag, xml)
+                cases.append(Case(key, host, kind, tag, label, xml, control, variant))
+    if len({c.name for c in cases}) != len(cases):
+        raise ValueError("duplicate case")
+    return cases
+
+
+def profile(spec, root):
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+:2\.\d+", spec):
+        raise ValueError("expected BUILD:XML")
+    build, xml = spec.split(":")
+    major, minor, patch, _ = map(int, build.split("."))
+    if (major, minor, patch) < (8, 3, 27) or int(xml.split(".")[-1]) < 20:
+        raise ValueError("unsupported platform or XML")
+    exe = root.resolve() / build / "bin/ibcmd.exe"
+    return fo.PlatformProfile(build, str(exe), xml, f"Version{major}_{minor}_{patch}",
+                              (major, minor) >= (8, 5))
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_subparsers(required=True).add_parser("plan")
