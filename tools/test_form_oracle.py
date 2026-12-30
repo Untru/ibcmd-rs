@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import form_oracle as fo  # noqa: E402
 import form_oracle_rest as rest  # noqa: E402
 import form_oracle_scenes_forms as scenes  # noqa: E402
+import form_oracle_settings as settings_scene  # noqa: E402
 
 
 class TestSceneProbes(unittest.TestCase):
@@ -165,6 +166,280 @@ class TestSceneProbes(unittest.TestCase):
         self.assertEqual(record["reason"], "accepted, not stored in this host")
         rows[0]["attempts"][0]["status"] = "refused"
         self.assertNotEqual(rest.summarize(rows).get("reason"), record["reason"])
+
+
+class TestSettingsScene(unittest.TestCase):
+    """The `settings` scene: a button parameter, an addition source, attribute
+    settings and the parts of a dynamic list's `ListSettings`."""
+
+    UUID = "9f1c5a7e-1d2b-4c3d-8e4f-5a6b7c8d9e0f"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plan = scenes.plan(rest.inventory(), "settings")
+        cls.domains = scenes.declare_domains(rest.domains(), "settings")
+        cls.cases = scenes.cases(cls.plan, "2.20", cls.domains, "settings")
+
+    def case(self, key, host, label):
+        return next(c for c in self.cases if (c.key, c.host, c.label) == (key, host, label))
+
+    @staticmethod
+    def identifier(case):
+        return rest.target(ET.fromstring(case.variant), case.host).get("id")
+
+    def published(self, case, control, variant):
+        """One measured row through the tool's own classification to its record."""
+        row = rest.measure(case, dict(control, exported_xml=case.control),
+                           dict(variant, exported_xml=case.variant), None)
+        platform = rest.assemble({}, [row], self.plan, "settings")
+        record, = platform["records"]
+        return row, record, platform
+
+    @staticmethod
+    def body(record):
+        return dict(raw_body="{4,{root," + record + "},module,{1}}")
+
+    def button_record(self, case, value):
+        name = self.identifier(case)
+        return ('{37,{' + name + ',' + self.UUID + '},"ProbeTarget",'
+                + ",".join(["0"] * 30) + "," + value + "}")
+
+    def test_button_parameter(self):
+        cases = [c for c in self.cases if c.key == "Button.parameter"]
+        self.assertEqual({c.label for c in cases}, {"mdo", "type"})
+        values = {"mdo": ('{"#",fc01b5df-97fe-449b-83d4-218a090e681e,' + self.UUID + '}',
+                          '{"#",fc01b5df-97fe-449b-83d4-218a090e681e,<uuid>}'),
+                  "type": ('{"#",f5c65050-3bbb-11d5-b988-0050bae0a95d,{"Pattern",{"U"}}}',
+                           '{"#",f5c65050-3bbb-11d5-b988-0050bae0a95d,{"Pattern",{"U"}}}')}
+        for case in cases:
+            self.assertNotIn("<Parameter", case.control)
+            self.assertIn("<CommandName>Form.Command.RunProbe</CommandName>" + case.fragment, case.variant)
+            control = self.body(self.button_record(case, '{"U"}'))
+            stored, published = values[case.label]
+            _, record, _ = self.published(case, control, self.body(self.button_record(case, stored)))
+            self.assertEqual(record["status"], "measured_container")
+            self.assertEqual(record["place"], ["[33]"])
+            self.assertEqual(record["containerSlot"], "[33]")
+            self.assertEqual(record["containerControl"], '{"U"}')
+            # The object uuid is the one the import assigns: the shape of the
+            # value stays, the uuid of one run does not.
+            self.assertEqual(record["containerValues"][case.label], published)
+        mdo = self.case("Button.parameter", "Button", "mdo")
+        self.assertIn('<Parameter xsi:type="xr:MDObjectRef">Catalog.', mdo.fragment)
+        type_case = self.case("Button.parameter", "Button", "type")
+        self.assertIn('<v8:Type>cfg:CatalogRef.', type_case.fragment)
+        self.assertEqual(type_case.evidence, "candidate")
+
+    def addition_record(self, case, value):
+        name = self.identifier(case)
+        return ('{37,{' + name + ',' + self.UUID + '},"ProbeTarget",'
+                + ",".join(["0"] * 16) + "," + value + ",0}")
+
+    def test_addition_source(self):
+        kinds = ("SearchStringAddition", "ViewStatusAddition", "SearchControlAddition")
+        codes = {"SearchStringAddition": "0", "ViewStatusAddition": "1",
+                 "SearchControlAddition": "2"}
+        tables = {"ListTarget": "1", "SecondTarget": "11"}
+        cases = [c for c in self.cases if c.key == "Addition.source"]
+        self.assertEqual([c.host for c in cases], [kind for kind in kinds for _ in tables])
+        for case in cases:
+            kind, table = case.host, case.label
+            self.assertEqual(case.fragment, f"<AdditionSource><Item>{table}</Item>"
+                                            f"<Type>{settings_scene.ADDITIONS[kind]}</Type></AdditionSource>")
+            self.assertNotIn("AdditionSource", case.control)
+            # A free-standing addition: a child of the form, next to the tables.
+            root = ET.fromstring(case.variant)
+            node = rest.target(root, kind)
+            parent = next(owner for owner in root.iter() if node in list(owner))
+            self.assertEqual(parent.tag.split("}")[-1], "ChildItems")
+            control = self.body(self.addition_record(case, "{-1,-1}"))
+            stored = self.body(self.addition_record(case, "{" + tables[table] + "," + codes[kind] + "}"))
+            _, record, _ = self.published(case, control, stored)
+            self.assertEqual(record["status"], "measured_container")
+            self.assertEqual(record["place"], ["[19]"])
+            self.assertEqual(record["containerSlot"], "[19]")
+            self.assertEqual(record["slotPaths"], ["[19][0]", "[19][1]"])
+            self.assertEqual(record["controlWireByPath"], {"[19][0]": "-1", "[19][1]": "-1"})
+            # The two tables of the form prove the first cell, the three kinds
+            # the second one.
+            self.assertEqual(record["wireValuesByPath"]["[19][0]"], {table: tables[table]})
+            self.assertEqual(record["wireValuesByPath"]["[19][1]"], {table: codes[kind]})
+
+    def attribute_record(self, case, bag):
+        name = self.identifier(case)
+        head = ["9", "{" + name + "}", "0", '"ProbeTarget"', "{1,0}",
+                '{"Pattern",{"#",e603103e-a318-4edc-a014-b1c6cf94d49f}}',
+                "{0}", "{0}", "{0,0}", "{0,0}", "0", "0", "0", "0"]
+        return "{" + ",".join(head + [bag]) + "}"
+
+    def test_attribute_settings(self):
+        keys = {"ChartExtInfo.chart": "Chart",
+                "GanttChartExtInfo.ganttChart": "GanttChart",
+                "DendrogramExtInfo.dendrogram": "Dendrogram",
+                "PlannerExtInfo.plannerSettings": "Planner",
+                "GeographicalSchemaExtInfo.geographicalSchema": "GeographicalMap",
+                "GraphicalSchemeExtInfo.graphicalScheme": "Flowchart",
+                "SpreadsheetDocumentExtInfo.spreadsheetData": "Moxel"}
+        types = {"Chart": "3543ef08-3316-4f7e-9447-0cd0a1cbf1d5",
+                 "GanttChart": "3a6e63bf-16aa-42eb-b48c-2fff9670ad2f",
+                 "Dendrogram": "2957f638-fc52-4bbb-9bd5-614550730ca6",
+                 "Planner": "43dc7f37-5b1d-42a7-8f28-f545080d0255",
+                 "GeographicalMap": "95de81b0-81c3-4936-9dbb-6400e5c90378",
+                 "Flowchart": "4af83795-fc2a-48cd-9bea-ce665789a62c",
+                 "Moxel": "e603103e-a318-4edc-a014-b1c6cf94d49f"}
+        for key, bag_key in keys.items():
+            cases = {c.label: c for c in self.cases if c.key == key}
+            self.assertEqual(set(cases), {"first", "second"})
+            first, second = cases["first"], cases["second"]
+            self.assertNotIn("<Settings", first.control)
+            self.assertEqual(first.fragment, settings_scene.CONTENTS[key][0])
+            self.assertTrue(first.fragment.startswith("<Settings ")
+                            and first.fragment.endswith("</Settings>"))
+            self.assertIn('xsi:type="', first.fragment)
+            self.assertIn("xmlns:", first.fragment)
+            # The second variant is the accepted fragment with one value changed.
+            left, right = first.fragment.split("<"), second.fragment.split("<")
+            self.assertEqual(len(left), len(right), key + ": same elements")
+            self.assertEqual(len([a for a, b in zip(left, right) if a != b]), 1, key)
+            for case in (first, second):
+                control = self.body(self.attribute_record(case, "{0,0}"))
+                # An empty bag is the control the platform stores for an
+                # attribute without settings.
+                _, record, platform = self.published(
+                    case, control,
+                    self.body(self.attribute_record(
+                        case, '{0,1,"%s",{"#",%s,%s}}' % (bag_key, types[bag_key], "{%d}" % 11))))
+                self.assertEqual(record["status"], "measured_bag")
+                self.assertEqual(record["place"], ["[14]"])
+                self.assertEqual(record["bagPaths"], ["[14][1]." + bag_key])
+                self.assertEqual(platform["bagKeyFeatures"],
+                                 {settings_scene.ATTRIBUTES[key]: {"[14][1]." + bag_key: key}})
+
+    #: The standard pairs of a dynamic list's bag; the control the platform
+    #: stores for a list that holds only the standard `ListSettings` parts.
+    STANDARD = (
+        ('"QueryText",{"S",""}'),
+        ('"MainTable",{"#",fc01b5df-97fe-449b-83d4-218a090e681e,' + UUID + '}'),
+        ('"MainTableCategory",{"N",1}'),
+        ('"KeyType",{"N",0}'),
+        ('"KeyFields",{"#",51e7a0d2-530b-11d4-b98a-008048da3034,{0}}'),
+        ('"DynamicalDataSelection",{"B",0}'),
+        ('"AutoFillAvailableFields",{"B",1}'),
+        ('"ManualQuery",{"B",0}'),
+        ('"AutoSaveUserSettings",{"B",1}'),
+        ('"GetInvisibleFieldPresentations",{"B",1}'),
+        ('"ServerState",{"S",""}'),
+        ('"DataParameters",{"#",6217eee1-6289-49d2-9315-d87888cd2d62,{0}}'),
+        # The field map's own pair: the writer takes its name from the
+        # configuration, so the count is what this control fixes.
+        ('"FieldMap",{"N",0}'),
+    )
+
+    def list_record(self, case, extra):
+        pairs = list(self.STANDARD) + list(extra)
+        bag = "{0,%d,%s}" % (len(pairs), ",".join(pairs))
+        return self.body(self.attribute_record(case, bag))
+
+    #: The seven entries a bare `<ListSettings/>` makes the platform write.
+    SEVEN = ('"Filter",{"#",f6841c6b-6c71-4c82-ae9e-d08b49db326c,{#base64:77u/PEludGVybmFsLz4=}}',
+             '"Order",{"#",11743ff3-2db3-4cfc-9404-90ed8209437f,{#base64:77u/PEludGVybmFsLz4=}}',
+             '"Appearance",{"#",93de27ad-a2d8-4b10-a82b-483c9b0648fe,{#base64:77u/PEludGVybmFsLz4=}}',
+             '"GroupSelectedSettingId",{"S","11111111-2222-3333-4444-555555555551"}',
+             '"GroupSelectedSettingViewMode",{"N",0}',
+             '"Group",{"#",e2e2f2e9-e309-4212-9c70-3ab32dd93b4d,{#base64:77u/PEludGVybmFsLz4=}}',
+             '"GroupSelectedSettingPresentation",{"#",87024738-fc2a-4436-ada1-df79d395c424,'
+             '{1,"en","Summary"}}')
+    KEYS7 = ["Filter", "Order", "Appearance", "Group", "GroupSelectedSettingId",
+             "GroupSelectedSettingViewMode", "GroupSelectedSettingPresentation"]
+
+    @staticmethod
+    def list_parts(xml):
+        """The `ListSettings` children of a form, by local name."""
+        node = next(node for node in ET.fromstring(xml).iter()
+                    if node.tag.split("}")[-1] == "ListSettings")
+        return {child.tag.split("}")[-1]: ET.tostring(child) for child in node}
+
+    def test_list_settings(self):
+        #: The one entry a part with content is expected to add.
+        documents = {"Filter": '"Filter",{"#",f6841c6b-6c71-4c82-ae9e-d08b49db326c,'
+                                '{#base64:77u/PEludGVybmFsLz4=}}',
+                     "Order": '"Order",{"#",11743ff3-2db3-4cfc-9404-90ed8209437f,'
+                              '{#base64:77u/PEludGVybmFsLz4=}}',
+                     "Appearance": '"Appearance",{"#",93de27ad-a2d8-4b10-a82b-483c9b0648fe,'
+                                   '{#base64:77u/PEludGVybmFsLz4=}}'}
+        expected = {label: keys[0] for label, keys in settings_scene.LIST_KEYS.items() if keys}
+        self.assertTrue(all(len(keys) == 1 for keys in settings_scene.LIST_KEYS.values() if keys))
+        cases = {c.label: c for c in self.cases if c.key == "DynamicListExtInfo.listSettings"}
+        self.assertEqual(set(cases), {label for label, *_ in settings_scene.LIST_PROBES}
+                         | {settings_scene.LIST_EMPTY})
+        for label, case in cases.items():
+            # The control spells the standard parts and nothing else.
+            control_parts = self.list_parts(case.control)
+            self.assertEqual(sorted(control_parts),
+                             ["conditionalAppearance", "filter", "itemsUserSettingID",
+                              "itemsViewMode", "order"])
+            self.assertNotIn("<dcsset:item ", case.control)
+            self.assertIn(settings_scene.FILTER_ID, case.control)
+            self.assertIn(case.fragment, case.variant)
+            self.assertNotIn(case.fragment, case.control)
+            if label == settings_scene.LIST_EMPTY:
+                # A bare <ListSettings/> writes all seven entries.
+                self.assertEqual(self.list_parts(case.variant), {})
+                extra, paths = self.SEVEN, sorted("[14][1]." + key for key in self.KEYS7)
+            else:
+                # Exactly one part differs, so each key gets its own cause.
+                variant_parts = self.list_parts(case.variant)
+                changed = [name for name in set(control_parts) | set(variant_parts)
+                           if control_parts.get(name) != variant_parts.get(name)]
+                self.assertEqual(len(changed), 1, label)
+                key = expected.get(label, "ProbeKey")
+                extra = (documents.get(key, '"ProbeKey",{"N",1}'),)
+                paths = ["[14][1]." + key]
+            control = self.list_record(case, ())
+            _, record, platform = self.published(case, control, self.list_record(case, extra))
+            self.assertEqual(record["status"], "measured_bag", label)
+            self.assertEqual(record["place"], ["[14]"])
+            self.assertEqual(record["bagPaths"], paths, label)
+            self.assertEqual(platform["bagKeyFeatures"],
+                             {"DynamicListAttribute":
+                              {path: "DynamicListExtInfo.listSettings" for path in paths}})
+            # A stored settings document is published by its shape, never by
+            # its bytes.
+            for change in record["bagValuesByKey"].values():
+                self.assertNotIn("base64", str(change[label]))
+
+    def test_accounts(self):
+        plan = scenes.plan(rest.inventory(), "all")
+        accounts = {}
+        for row in plan.values():
+            accounts[row["account"]] = accounts.get(row["account"], 0) + 1
+        self.assertEqual(accounts, {"phase0": 589, "supplement": 189, "scene": 73,
+                                    "not_stored": 28, "transient": 18, "not_probed": 13,
+                                    "stage1": 9})
+        # The 326 features of the stage 1 remainder keep their total: the ten
+        # of this scene move between accounts, they do not leave the set.
+        self.assertEqual(sum(1 for row in plan.values() if row["group"] != "phase0"), 326)
+        self.assertEqual({key for key, row in plan.items() if row.get("scene") == "settings"},
+                         set(settings_scene.FEATURES))
+        for key in settings_scene.FEATURES:
+            self.assertEqual(plan[key]["account"], "scene")
+            self.assertNotIn("status", plan[key])
+            self.assertNotIn("reason", plan[key])
+        # The rule that called the addition's source not stored is gone: the
+        # feature reaches its scene instead of a disposition.
+        self.assertEqual(plan["Addition.source"]["scene"], "settings")
+
+    def test_forms_are_well_formed(self):
+        for version in ("2.20", "2.21", "2.22"):
+            cases = scenes.cases(self.plan, version, self.domains, "settings")
+            self.assertEqual(len(cases), len(self.cases))
+            for case in cases:
+                self.assertIn(f'version="{version}"', case.control)
+                for xml in (case.control, case.variant):
+                    root = ET.fromstring(xml)
+                    self.assertEqual(root.tag.split("}")[-1], "Form")
+                    rest.target(root, case.host)
+                    rest.host_node(rest.target(root, case.host), case.container)
 
 
 class TestFormOracle(unittest.TestCase):

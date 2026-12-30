@@ -63,7 +63,13 @@ HOST_TAG = {**dict.fromkeys(ADOPTED, "Form"),
             "ChartOfCharacteristicTypesForm": "Form", "DocumentForm": "Form",
             "ReportForm": "Form", "SettingsComposerForm": "Form",
             "CommandInterfaceForm": "Form", "ConditionalAppearanceForm": "Form",
-            "ValueListAttribute": "Attribute", "MobileCommandBarForm": "Form"}
+            "ValueListAttribute": "Attribute",
+            **dict.fromkeys(("ChartSettingsAttribute", "GanttChartSettingsAttribute",
+                             "DendrogramSettingsAttribute", "PlannerSettingsAttribute",
+                             "GeographicalSchemaSettingsAttribute",
+                             "GraphicalSchemeSettingsAttribute",
+                             "SpreadsheetDocumentSettingsAttribute"), "Attribute"),
+            "MobileCommandBarForm": "Form"}
 
 
 def read(path):
@@ -284,6 +290,10 @@ class Case:
     #: Read a property bag by its pair keys instead of by the position of its
     #: pairs. Stage 1 cases keep their archived positional records.
     bags: bool = False
+    #: The uuids a record keeps as its shape. Every other uuid of a change is
+    #: spelled `RUN_UUID`: the platform assigns it to the probe object at
+    #: import time, so it is not evidence of anything.
+    redact: tuple = ()
 
     @property
     def name(self):
@@ -530,6 +540,39 @@ def subtree(node):
     if isinstance(node, list):
         return "{" + ",".join(map(subtree, node)) + "}"
     return node
+
+
+#: A uuid anywhere inside a wire value, unlike `fo.UUID_RE`, which anchors.
+UUID_TOKEN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
+                        r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+#: What a record spells in place of a uuid the probe XML does not declare.
+RUN_UUID = "<uuid>"
+
+
+def redact_run_uuids(changes, keep=()):
+    """Spell every uuid a case does not declare as the placeholder of one run.
+
+    A metadata reference stores the object uuid the import assigns, so the uuid
+    differs on every run and is not evidence. The type uuids of the value are
+    platform constants and stay as they are.
+    """
+    kept = {value.lower() for value in keep}
+    for change in changes:
+        for side in ("control", "probe"):
+            value = change.get(side)
+            if isinstance(value, str):
+                change[side] = redact_wire(value, kept)
+
+
+def redact_wires(wires, keep=()):
+    """The same spelling for a list of wire values."""
+    kept = {value.lower() for value in keep}
+    return [redact_wire(wire_value, kept) for wire_value in wires]
+
+
+def redact_wire(text, kept):
+    return UUID_TOKEN.sub(lambda match: match[0] if match[0].lower() in kept else RUN_UUID, text)
 
 
 # ---------------------------------------------------------------------------
@@ -988,6 +1031,10 @@ def measure(case, control, variant, error, noise=()):
             calibrated = set(noise.get("paths", []) if isinstance(noise, dict) else noise)
             result["containerNoise"] = sorted(p[len(left):] for p in calibrated if p.startswith(left))
             result["containers"] = [subtree(a)] if a == b else [subtree(a), subtree(b)]
+        if case.redact:
+            redact_run_uuids([*changes, *bags], case.redact)
+            if "containers" in result:
+                result["containers"] = redact_wires(result["containers"], case.redact)
         if ((changes or bags or outside) and result.get("xmlExport") == "omitted"
                 and result.get("propertySupplied", True)):
             result["exportOmitted"] = True
@@ -2883,6 +2930,11 @@ def sources(scene=None):
         paths += [Path(scene_module().__file__), Path(scene_module().lists.__file__)]
         if scene == "extension":
             paths.append(Path(scene_module().extension.__file__))
+        if scene in ("settings", "all"):
+            settings = scene_module().settings
+            paths.append(Path(settings.__file__))
+            # The accepted fragments define the probes as much as the module.
+            paths.extend(sorted(Path(settings.SHAPES).glob("*.xml")))
     return {p.name: fo.sha256_file(p) for p in paths}
 
 
@@ -2907,6 +2959,10 @@ def manifest(args):
         for module in (scene_module(), scene_module().lists):
             path = Path(module.__file__)
             info["sources"][path.name] = fo.sha256_file(path)
+        if scene in ("settings", "all"):
+            settings = scene_module().settings
+            for path in [Path(settings.__file__), *sorted(Path(settings.SHAPES).glob("*.xml"))]:
+                info["sources"][path.name] = fo.sha256_file(path)
     return info
 
 
@@ -3669,8 +3725,11 @@ def merge_scenes(folders, out):
         raise ValueError("expected the same nonempty set of builds in every results directory")
     catalogue = inventory()
     plan = scene_module().plan(catalogue, "all")
+    # The stage 2 reason marks the phase 2 features; a feature probed by a scene
+    # keeps no reason, whatever account it came from, so the scene selects it.
     original = {k: plan[k] for k, row in catalogue.items()
-                if row.get("reason") == "stage 2" and plan[k]["account"] != "stage1"}
+                if plan[k]["account"] != "stage1"
+                and (plan[k].get("scene") or row.get("reason") == "stage 2")}
     allowed = set(scene_module().SCENES) - {"all"}
     required = allowed - {"extension"}
     stored = ("measured", "measured_bag", "measured_container", "multi_slot")

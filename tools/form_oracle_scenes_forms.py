@@ -9,8 +9,9 @@ import form_oracle as fo
 import form_oracle_rest as rest
 import form_oracle_scenes as lists
 import form_oracle_extension as extension
+import form_oracle_settings as settings
 
-SCENES = (lists.SCENE, "forms", "commands", "values", "extension", "all")
+SCENES = (lists.SCENE, "forms", "commands", "values", "settings", "extension", "all")
 GROUPS = (lists.GROUP, lists.OTHER_GROUP)
 FOLDERS = "useForFoldersAndItems"
 EXCLUDED = "FormStandardCommandSource.excludedCommands"
@@ -102,6 +103,7 @@ PLACES = {
                                        note="Conditional appearance is a range, from this member (its count) to the end of "
                                             "[3], after the attributes. The container values show the range in added braces."),
 }
+PLACES.update(settings.PLACES)
 
 
 def with_places(inventory):
@@ -179,8 +181,6 @@ def disposition(key):
         return "not_stored", "EDT marks this containment transient and native_command_source writes FormCommandPanelGlobalCommands on the item."
     if prop == "extInfo" and cls in HOLDERS:
         return "not_stored", "form_xml_order lists the members directly, including " + HOLDERS[cls] + "."
-    if key == "Addition.source":
-        return "not_stored", "form_xml_order gives AdditionSource only Item and Type, supplied by the table additions."
     if cls in EXTENSIONS or key in ("Form.baseForm", "Form.extensionForm"):
         return "not_probed", "Extension forms require a separate .cfe configuration and base form."
     if key.startswith(GEO) and prop in ("autoMaxHeight", "autoMaxWidth", "height", "horizontalStretch",
@@ -194,6 +194,8 @@ def plan(inventory, scene):
         raise ValueError("unknown scene: " + scene)
     if scene == "extension":
         return with_places({**inventory, **extension.declarations(inventory)})
+    if scene == "settings":
+        return with_places({**inventory, **settings.declarations(inventory)})
     result = lists.plan(inventory) if scene in (lists.SCENE, "all") else dict(inventory)
     if scene == lists.SCENE:
         return result
@@ -210,14 +212,16 @@ def plan(inventory, scene):
                 row["container"], = path
             result[key] = row
     for key, row in result.items():
-        if row.get("reason") == "stage 2" and key not in lists.FEATURES and not any(
-                key in features for features in FEATURES.values()):
+        if row.get("reason") == "stage 2" and key not in lists.FEATURES and key not in settings.FEATURES \
+                and not any(key in features for features in FEATURES.values()):
             status, reason = disposition(key)
             if status == "stage1":
                 result[key] = dict(row, account=status, status="measured", reason=reason,
                                    measuredHost="GeographicalSchemaField")
             else:
                 result[key] = dict(row, account=status, status=status, reason=reason)
+    if scene == "all":
+        result.update(settings.declarations(result))
     return with_places(result)
 
 
@@ -227,6 +231,9 @@ def path_base(scene):
         note += " Adopted forms use the full .cfe form envelope."
     if scene in ("commands", "values", "all"):
         note += " CommandInterfaceForm and ConditionalAppearanceForm use the full form envelope."
+    if scene in ("settings", "all"):
+        note += (" A button, an addition and an attribute use the full form envelope;"
+                 " a document-typed attribute and a dynamic list share the attribute record.")
     return note
 
 
@@ -322,6 +329,12 @@ def write_metadata(src_dir, version, scene):
             path = f"Catalogs/{CHOICE}/Forms/{name}"
             files[path + ".xml"] = object_xml(version, "Form", name, (), CHOICE_PROPERTIES)
             files[path + "/Ext/Form.xml"] = choice_list_form(version)
+    if scene in ("settings", "all"):
+        # The one catalogue a reference and a list can name. The other
+        # configuration scenes already declare it, so add it once.
+        for kind, name, xml in settings.metadata(version):
+            if f"<{kind}>{name}</{kind}>" not in refs:
+                add(kind, name, xml)
 
     config = src_dir / "Configuration.xml"
     xml = config.read_text(encoding="utf-8-sig")
@@ -634,4 +647,6 @@ def cases(plan, version, literals, scene):
             for key in FEATURES[name]:
                 row = plan[key]
                 generate(version, row, emit, literals)
+    if scene in ("settings", "all"):
+        out.extend(settings.cases(plan, version))
     return out
