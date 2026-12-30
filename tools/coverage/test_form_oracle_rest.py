@@ -125,3 +125,25 @@ class ScalarTests(unittest.TestCase):
         for entry in ("8.3.26." + "9999:2.20", "8.5.4." + "9999:2.19", "unknown"):
             with self.assertRaises(ValueError):
                 rest.profile(entry, Path("tools"))
+
+
+class ContextTests(unittest.TestCase):
+    def test_context_and_templates(self):
+        cases = rest.generate(rest.inventory(), "2.22", rest.domains())
+        for case in cases:
+            root = rest.ET.fromstring(case.variant)
+            rest.target(root, case.host)
+            if case.key == "Button.commandName":
+                self.assertEqual(case.variant.count("<CommandName>"), 1)
+                self.assertIn('name="' + case.label.split(".")[-1] + '"', case.control)
+            if case.key == "InputFieldExtInfo.choiceParameterLinks":
+                self.assertIn('name="SourceA"', case.control)
+                self.assertIn('name="SourceB"', case.control)
+                self.assertIn(case.label, case.fragment)
+            if case.key == "DataItem.dataPath":
+                self.assertIn('<Attribute name="' + case.label + '"', case.control)
+                self.assertEqual(case.control, case.variant.replace(case.fragment, ""))
+        for key in ("EventHandler.name", "AbstractFormAttribute.valueType",
+                    "FormCommand.action", "FormParameter.keyParameter", "Form.attributes",
+                    "InputFieldExtInfo.typeLink", "FormChoiceListDesTimeValue.presentation"):
+            self.assertGreaterEqual(len({c.label for c in cases if c.key == key}), 2)

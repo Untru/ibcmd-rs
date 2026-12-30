@@ -51,6 +51,23 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def xml_tag(key, name):
+    aliases = {
+        "id": "@id", "valueType": "Type", "formCommands": "Commands",
+        "items": "ChildItems", "datapath": "DataPath", "autoFill": "Autofill",
+        "onMainServerUnavalableBehavior": "OnMainServerUnavailableBehavior",
+    }
+    special = {
+        "AbstractDataPath.segments": "DataPath", "FormChoiceParameterLink.datapath": "ChoiceParameterLinks",
+        "FormTypeLink.datapath": "TypeLink", "CommandHandler.name": "Action",
+        "FormCommandHandlerContainer.handler": "Action",
+    }
+    if key.startswith(("EventHandler.", "EventHandlerContainer.")):
+        return "Events"
+    if key.startswith("FormChoiceListDesTimeValue."):
+        return "ChoiceList"
+    return special.get(key, aliases.get(name, fo.feature_to_xml_tag(name)))
+
 def inventory():
     """Separate source coverage from the potentially many measurements per key."""
     package = next(p for p in read(SEMANTICS)["packages"] if p["resource"] == "model/Form.xcore")
@@ -67,7 +84,7 @@ def inventory():
             old = prior.get(cls, {}).get(name)
             group = "C" if old is None else "phase0" if "probes" in old else groups[old["status"]]
             row = plan[key] = dict(group=group, modelType=kind, hosts=[], account="supplement",
-                                   xmlTag=fo.feature_to_xml_tag(name))
+                                   xmlTag=xml_tag(key, name))
             if group == "phase0":
                 row["account"] = "phase0"
                 # Repeat sparse domains and lists at the original generator's cap.
@@ -436,6 +453,14 @@ CANDIDATES = {
     "PictureBackgroundShowMode": "Auto DontShow Always Show Never OnHover",
     "PictureSize": "Auto RealSize Stretch Proportionally Fit Tile Center Normal",
     "OnMainServerUnavalableBehavior": "Auto DontChange Disable Hide Show Enable",
+    "FillChecking": "DontCheck ShowError Auto",
+    "FormElementCommandBarLocation": "Auto None Top Bottom Left Right",
+    "FormElementTitleLocation": "Auto None Left Top Right Bottom LeftIfPossible",
+    "DisplayImportance": "Auto VeryLow Low Usual High VeryHigh",
+    "CommandActionPurpose": "Auto Client Server ClientAndServer",
+    "CurrentRowUse": "Auto DontUse Use Required NotRequired",
+    "SelectedRowsUse": "Auto DontUse Use Required NotRequired",
+    "DefaultRepresentation": "Auto Text Picture PictureAndText",
     "InterfaceType": "Any Taxi Standard",
     "DataCompositionComplexSettingsViewMode": "Auto Normal Usual Extended Quick Simple",
     "DataCompositionSettingsViewMode": "Auto Normal Usual Extended Quick Simple",
@@ -449,6 +474,9 @@ def domains(plugins=None):
             labels = [x[5:] for x in rec.get("probes", {}) if x.startswith("enum_")]
             if labels:
                 literals[rec["modelType"]] = labels
+    literals["ManagedFormFieldType"] = list(dict.fromkeys(
+        literals["ManagedFormFieldType"] + [k for k, cls, _ in fo.CONTROL_KIND_TEMPLATES
+                                            if cls == "Field"]))
     if plugins is not None:
         declared = fo.extract_clean_enum_literals_from_edt(plugins)
         if not declared:
@@ -483,12 +511,160 @@ def scalar(tag, kind, enums):
     raise ValueError("unsupported scalar " + kind)
 
 
-def render(host, version, tag, fragment):
+def attr(name, identifier, value_type):
+    return (f'<Attribute name="{name}" id="{identifier}"><Type>'
+            f'<v8:Type>{value_type}</v8:Type></Type></Attribute>')
+
+
+def localized(text):
+    return f"<v8:item><v8:lang>en</v8:lang><v8:content>{text}</v8:content></v8:item>"
+
+
+def event_names(host):
+    if host == "Form":
+        return ["OnOpen", "OnClose", "OnCreateAtServer"]
+    if host == "Button":
+        return ["Click", "BeforeExecution", "AfterExecution"]
+    return ["OnChange", "StartChoice", "Click", "Selection"]
+
+
+def structured(key, host, tag, kind, enums):
+    """Build XML subjects. All names refer to synthetic siblings or metadata."""
+    def wrapped(values):
+        return [(label, f"<{tag}>{content}</{tag}>") for label, content in values]
+
+    if tag == "Events":
+        names = event_names(host)
+        variants = ([(n, n, "ProbeHandler") for n in names] if key == "EventHandler.event"
+                    else [(n, names[0], n) for n in ("HandleA", "HandleB")])
+        return wrapped((label, f'<Event name="{event}">{handler}</Event>')
+                       for label, event, handler in variants)
+    if tag == "Action":
+        return wrapped((n, n) for n in ("ActionA", "ActionB"))
+    if tag == "@id":
+        return [(n, f'id="{n}"') for n in ("91", "92")]
+    if tag == "DataPath" or kind == "AbstractDataPath" and tag not in ("ChoiceParameterLinks", "TypeLink"):
+        return wrapped((n, n) for n in ("DataA", "DataB"))
+    if tag == "ChoiceList":
+        entries = []
+        for suffix in ("A", "B"):
+            value = "Item" + suffix if key.endswith((".value", ".choiceList")) else "Item"
+            picture = ""
+            title = "Label" + suffix if key.endswith(".presentation") else "Label"
+            if key.endswith(".picture"):
+                ref = "Refresh" if suffix == "A" else "Add"
+                picture = f"<xr:Picture><xr:Ref>StdPicture.{ref}</xr:Ref></xr:Picture>"
+            entries.append((suffix, f'<xr:Item><xr:Presentation>{localized(title)}</xr:Presentation>'
+                            f'<xr:Value xsi:type="xs:string">{value}</xr:Value>{picture}</xr:Item>'))
+        return wrapped(entries)
+    if tag == "ChoiceParameterLinks":
+        return wrapped((n, f"<xr:Link><xr:Name>Filter.Owner</xr:Name><xr:DataPath>Items.{n}"
+                           "</xr:DataPath><xr:ValueChange>Clear</xr:ValueChange></xr:Link>")
+                       for n in ("SourceA", "SourceB"))
+    if tag == "TypeLink":
+        return wrapped((n, f"<xr:DataPath>{n}</xr:DataPath><xr:LinkItem>0</xr:LinkItem>")
+                       for n in ("DataA", "DataB"))
+    if kind == "ChoiceParameter":
+        return wrapped((n, '<xr:Parameter><xr:Name>Filter.Owner</xr:Name>'
+                           f'<xr:Value xsi:type="xs:string">{n}</xr:Value></xr:Parameter>')
+                       for n in ("Alpha", "Bravo"))
+    if kind == "LocalStringMapEntry":
+        texts = ("NFD=2", "NFD=4") if "Format" in tag else ("Alpha", "Bravo")
+        return wrapped((text, localized(text)) for text in texts)
+    if kind == "Command":
+        return wrapped((n, n) for n in ("Form.Command.DoA", "Form.Command.DoB"))
+    if kind == "TypeDescription":
+        return wrapped((n, f"<v8:Type>{n}</v8:Type>") for n in ("xs:decimal", "xs:dateTime"))
+    if kind == "Value":
+        return [(n, f'<{tag} xsi:type="xs:decimal">{n}</{tag}>') for n in ("17", "29")]
+    if kind == "AdjustableBoolean":
+        return wrapped((n, f"<xr:Common>{n}</xr:Common>") for n in ("true", "false"))
+    if kind == "FunctionalOption":
+        return wrapped((n, f"<xr:Item>FunctionalOption.{n}</xr:Item>") for n in ("OptionA", "OptionB"))
+    if kind == "FormAttribute":
+        return wrapped((n, attr(n, 71, "xs:string")) for n in ("DataA", "DataB"))
+    if kind in ("FormCommand", "FormParameter"):
+        node = kind.removeprefix("Form")
+        body = "<Type><v8:Type>xs:string</v8:Type></Type>" if node == "Parameter" else ""
+        return wrapped((n, f'<{node} name="{n}" id="71">{body}</{node}>') for n in ("NameA", "NameB"))
+    if kind in ("FormAttributeColumn", "FormAttributeAdditionalColumns"):
+        return wrapped((n, f'<Column name="{n}" id="81"><Type><v8:Type>xs:string</v8:Type>'
+                           '</Type></Column>') for n in ("ColumnA", "ColumnB"))
+    if kind == "FormItem":
+        if tag == "ChildItems":
+            return wrapped((n, f'<InputField name="{n}" id="81"/>') for n in ("ChildA", "ChildB"))
+        return wrapped((n, n) for n in ("SourceA", "SourceB"))
+    if kind in ("Addition", "ContextMenu", "ExtendedTooltip", "AutoCommandBar", "Table"):
+        return [(n, f'<{tag} name="{n}" id="81"/>') for n in ("NestedA", "NestedB")]
+    return scalar(tag, kind, enums)
+
+
+def context(key, host, tag, kind):
+    attrs = commands = siblings = ""
+    if tag == "CommandName":
+        commands = "".join(f'<Command name="Do{x}" id="{i}"><Action>Handle{x}</Action></Command>'
+                           for i, x in enumerate("AB", 51))
+    if (kind == "AbstractDataPath" or tag in ("DataPath", "ChoiceParameterLinks", "TypeLink",
+                                               "CollapsedRepresentationItem", "ChoiceParameters")):
+        value_type = {
+            "CalendarField": "xs:dateTime", "CheckBoxField": "xs:boolean",
+            "ProgressBarField": "xs:decimal", "TrackBarField": "xs:decimal",
+            "Table": "v8:ValueTable", "PictureField": "v8:Picture",
+            "PeriodField": "v8:StandardPeriod", "ChartField": "v8:Chart",
+            "SpreadSheetDocumentField": "v8:SpreadsheetDocument",
+        }.get(host, "xs:string")
+        attrs = attr("DataA", 51, value_type) + attr("DataB", 52, value_type)
+        if tag in ("ChoiceParameterLinks", "TypeLink", "CollapsedRepresentationItem"):
+            siblings = "".join(f'<InputField name="Source{x}" id="{i}"><DataPath>Data{x}'
+                               '</DataPath></InputField>' for i, x in enumerate("AB", 61))
+    return attrs, commands, siblings
+
+
+def render(key, host, version, tag, kind, fragment):
+    attrs, commands, siblings = context(key, host, tag, kind)
+    parameters = ""
     template = TEMPLATES.get(host, "")
-    # Expand self-closing targets before inserting any properties.
-    template = re.sub(r'<(\w+) (name="ProbeTarget"[^>]*)/>', r'<\1 \2></\1>', template)
-    root, child = fo.insert_prop_into_host(host, template, fragment)
-    return fo.wrap_form_xml(version, root, child)
+    if host == "ContextMenu":
+        template = '<InputField name="Parent" id="40"><ContextMenu name="ProbeTarget" id="41"/></InputField>'
+    elif host == "AutoCommandBar":
+        template = TEMPLATES["Table"].replace('name="ProbeTarget"', 'name="Parent"').replace(
+            'name="ProbeTargetCB"', 'name="ProbeTarget"')
+    if host in ("Attribute", "Parameter", "Command"):
+        default_type = ""
+        if host != "Command" and (tag != "Type" or not fragment):
+            base = "v8:ValueTable" if tag in ("Columns", "AdditionalColumns", "TablePath") else "xs:string"
+            default_type = f"<Type><v8:Type>{base}</v8:Type></Type>"
+        identity = fragment if tag == "@id" and fragment else 'id="41"'
+        body = "" if tag == "@id" else fragment
+        record = f'<{host} name="ProbeTarget" {identity}>{default_type}{body}</{host}>'
+        if host == "Attribute":
+            attrs += record
+        elif host == "Command":
+            commands += record
+        else:
+            parameters = f"<Parameters>{record}</Parameters>"
+    props = ""
+    if host == "Form":
+        props = "INSERT_HERE"
+    elif template:
+        # Edit the unqualified template before wrapping it in Designer namespaces.
+        item = ET.fromstring(template)
+        node = target(item, host)
+        if tag == "@id":
+            if fragment:
+                node.set("id", fragment.split('"')[1])
+        else:
+            existing = node.find(tag)
+            if existing is not None and fragment:
+                node.remove(existing)
+            node.text = "INSERT_HERE"
+        template = ET.tostring(item, encoding="unicode", short_empty_elements=False)
+        template = template.replace("INSERT_HERE", fragment)
+    if host == "Form" and tag in ("Attributes", "ChildItems", "AutoCommandBar"):
+        xml = fo.wrap_form_xml(version, child_items=siblings, attributes=attrs, commands=commands)
+        return re.sub(f"<{tag}[^>]*/>", fragment, xml, count=1) if fragment else xml
+    return fo.wrap_form_xml(version, props, template + siblings, attrs, commands, parameters).replace(
+        "INSERT_HERE", fragment)
 
 
 def generate(plan, version, enums):
@@ -496,14 +672,14 @@ def generate(plan, version, enums):
     for key, row in sorted(plan.items()):
         tag, kind = row["xmlTag"], row["modelType"]
         for host in row["hosts"]:
-            control = render(host, version, tag, "")
-            for label, xml in scalar(tag, kind, enums):
-                variant = render(host, version, tag, xml)
+            args = key, host, version, tag, kind
+            control = render(*args, "")
+            for label, xml in structured(key, host, tag, kind, enums):
+                variant = render(*args, xml)
                 cases.append(Case(key, host, kind, tag, label, xml, control, variant))
     if len({c.name for c in cases}) != len(cases):
         raise ValueError("duplicate case")
     return cases
-
 
 def profile(spec, root):
     if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+:2\.\d+", spec):
