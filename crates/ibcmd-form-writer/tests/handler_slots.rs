@@ -475,6 +475,42 @@ fn every_event_row_is_stored_as_measured() {
 }
 
 #[test]
+fn shared_handler_keeps_each_fields_call_type() {
+    let table = table();
+    let cell = cells(&table)
+        .into_iter()
+        .find(|c| c.extension() && c.event_name() == Some("OnChange"))
+        .unwrap();
+    let source = form_xml("2.20", &cell, &serde_json::json!([["Before", "Shared"]]));
+    let field =
+        &source[source.find("<InputField ").unwrap()..source.find("</ChildItems>").unwrap()];
+    let second = field
+        .replace(FIELD, "SecondField")
+        .replace("Before", "After")
+        .replace(r#"id="1""#, r#"id="4""#)
+        .replace(r#"id="2""#, r#"id="5""#)
+        .replace(r#"id="3""#, r#"id="6""#);
+    let source = source.replace(field, &format!("{field}{second}"));
+    let body = compile(&source, "two fields");
+    let mut adoption = extension_adoption(&body, "two fields");
+    adoption.base_form = Some(ibcmd_form_body::FormBaseForm {
+        version: "2.20",
+        children: String::new(),
+    });
+    let xml = export(&body, Some(&adoption), "two fields");
+    for (field, mode) in [(FIELD, "Before"), ("SecondField", "After")] {
+        let start = xml.find(&format!(r#"<InputField name="{field}""#)).unwrap();
+        let owner = xml[start..].split("</InputField>").next().unwrap();
+        assert!(
+            owner.contains(&format!(
+                r#"<Event name="OnChange" callType="{mode}">Shared</Event>"#
+            )),
+            "{owner}"
+        );
+    }
+}
+
+#[test]
 fn every_row_is_exported_as_measured() {
     let table = table();
     let mut walked = 0_usize;

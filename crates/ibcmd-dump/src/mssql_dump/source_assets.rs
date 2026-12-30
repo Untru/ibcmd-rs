@@ -2713,6 +2713,11 @@ fn write_source_asset_inner(
                         ),
                         None => (xml, Vec::new()),
                     };
+                    if let Some(adoption) = &adoption
+                        && adoption.base_form.is_none()
+                    {
+                        super::extension::form::check_call_types(&xml, adoption)?;
+                    }
                     diagnostics = extraction_diagnostics;
                     let form_write_started = Instant::now();
                     let path = output_dir.join(&asset.primary_path);

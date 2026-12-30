@@ -51,7 +51,7 @@ use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::sql::SqlExec;
 
 mod defined_types;
-mod form;
+pub(super) mod form;
 mod project;
 mod standalone;
 #[doc(hidden)]
@@ -1738,10 +1738,9 @@ fn export_extension_records_to_source(
             ));
         }
         if entry.disposition == StorageExportDisposition::Supported
-            && let Err(error) = adjust_form_files(output_dir, entry, &context, &original_payloads)
-                .and_then(|()| {
-                    adjust_predefined_files(output_dir, entry, &context, &original_payloads)
-                })
+            && let Err(error) = adjust_form_files(output_dir, entry, &context).and_then(|()| {
+                adjust_predefined_files(output_dir, entry, &context, &original_payloads)
+            })
         {
             fail_outputs(output_dir, entry, error);
             continue;
@@ -2309,13 +2308,11 @@ fn adjust_predefined_files(
 /// (no schema namespace on the root of `Ext/Form.xml`) and the completion of
 /// items saved by an older platform (see [`form`]). The call types of an
 /// adopted form and its base form are written with the form itself
-/// (`form_extension::form_adoption`); here they are only checked against the
-/// stored event blocks of a form without a base form record.
+/// and checked before the source asset is written.
 fn adjust_form_files(
     output_dir: &Path,
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
-    packed_rows: &BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
     let adopted = entry
         .logical_name
@@ -2348,14 +2345,6 @@ fn adjust_form_files(
         let mut adjusted = text.clone();
         if let Some(upgraded) = form::upgrade_items(&adjusted, inherited_tables.as_ref()) {
             adjusted = upgraded;
-        }
-        if adopted.is_some() {
-            let packed = packed_rows
-                .get(&entry.logical_name)
-                .context("the adopted form's storage body is missing")?;
-            let body = ibcmd_metadata_blob::parse_form_body_blob(packed)
-                .context("the adopted form's storage body is not readable")?;
-            form::check_call_types(&adjusted, &body.layout)?;
         }
         if old_root && !adjusted.contains("dcssch:") {
             adjusted = without_schema_namespace(&adjusted);

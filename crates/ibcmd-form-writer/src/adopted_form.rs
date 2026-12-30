@@ -851,12 +851,13 @@ mod tests {
             );
             let body = crate::compile_native_form_body_through(source.as_bytes(), None, None, None)
                 .unwrap();
-            let types = ibcmd_form_body::form_event_call_types(&body);
-            assert_eq!(
-                types.get("OnCreateAtServer", "ProbeValidate"),
-                Some("ChangeAndValidate")
+            let id = "9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b";
+            assert!(
+                body.contains(&format!(
+                    r#"{{1,{id},"ProbeValidate",1,0,{id},3,2,"ProbeFinish",1}}"#
+                )),
+                "{body}"
             );
-            assert_eq!(types.get("OnCreateAtServer", "ProbeFinish"), Some("After"));
         }
     }
 

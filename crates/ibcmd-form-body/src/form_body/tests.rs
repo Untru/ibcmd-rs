@@ -822,6 +822,7 @@ fn parses_platform_before_load_user_settings_event_identifier() {
         Some(FormBodyEvent {
             name: "BeforeLoadUserSettingsAtServer".to_string(),
             handler: "HandlerA".to_string(),
+            stored_code: None,
             call_type: None,
         })
     );
@@ -840,6 +841,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
         Some(FormBodyEvent {
             name: "OnUpdateUserSettingSetAtServer".to_string(),
             handler: "RootHandler".to_string(),
+            stored_code: None,
             call_type: None,
         })
     );
@@ -848,6 +850,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
         Some(FormBodyEvent {
             name: EVENT_ID.to_string(),
             handler: "RootHandler".to_string(),
+            stored_code: None,
             call_type: None,
         })
     );
@@ -859,6 +862,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
         vec![FormBodyEvent {
             name: "OnUpdateUserSettingSetAtServer".to_string(),
             handler: "TableHandler".to_string(),
+            stored_code: None,
             call_type: None,
         }]
     );
@@ -867,6 +871,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
         vec![FormBodyEvent {
             name: "OnUpdateUserSettingSetAtServer".to_string(),
             handler: "TableHandler".to_string(),
+            stored_code: None,
             call_type: None,
         }]
     );
@@ -4670,11 +4675,13 @@ fn formatter_spells_the_call_type_the_model_carries() {
         FormBodyEvent {
             name: "BeforeClose".to_string(),
             handler: "Расш_ПередЗакрытиемВместо".to_string(),
+            stored_code: None,
             call_type: Some("Override"),
         },
         FormBodyEvent {
             name: "OnOpen".to_string(),
             handler: "ПриОткрытии".to_string(),
+            stored_code: None,
             call_type: None,
         },
     ];
@@ -4710,7 +4717,7 @@ fn formatter_spells_the_call_type_the_model_carries() {
 fn adopted_primary_command_action_uses_call_type_from_slot_sixteen() {
     let prefix = r#"{9,{10,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,1,"#;
     let adoption = crate::form_extension::FormAdoption {
-        call_types: Default::default(),
+        event_blocks: Default::default(),
         command_call_type: Some("Before"),
         base_form: None,
     };
@@ -6101,16 +6108,19 @@ fn extracts_input_field_input_hint_from_extended_options_bag36() {
             FormBodyEvent {
                 name: "OnChange".to_string(),
                 handler: "ОтборСрокВыполненияПриИзменении".to_string(),
+                stored_code: Some(0),
                 call_type: None,
             },
             FormBodyEvent {
                 name: "Clearing".to_string(),
                 handler: "ОтборСрокВыполненияОчистка".to_string(),
+                stored_code: Some(0),
                 call_type: None,
             },
             FormBodyEvent {
                 name: "ChoiceProcessing".to_string(),
                 handler: "ОтборСрокВыполненияОбработкаВыбора".to_string(),
+                stored_code: Some(0),
                 call_type: None,
             },
         ]
@@ -6670,6 +6680,7 @@ fn keeps_nested_auto_command_bar_controls_and_table_order() {
     table.events.push(FormBodyEvent {
         name: "Selection".to_string(),
         handler: "RowsSelection".to_string(),
+        stored_code: None,
         call_type: None,
     });
 
@@ -9717,7 +9728,7 @@ fn adopted_command_actions_restore_after_and_override_from_native_bindings() {
     // The native CancelAcceptance and ImportFromExternalFile action tuples
     // from localization-mr1482.cfe (BER710, 8.3.27).
     let adoption = crate::form_extension::FormAdoption {
-        call_types: Default::default(),
+        event_blocks: Default::default(),
         command_call_type: Some("Before"),
         base_form: None,
     };
@@ -9810,19 +9821,67 @@ fn extracts_every_binding_of_a_repeatedly_bound_form_item_event() {
 }
 
 #[test]
+fn child_bindings_keep_their_own_codes_with_shared_handlers() {
+    for (id, name) in [
+        ("1960479b-4d89-4eba-8b39-0aa802020558", "StartChoice"),
+        ("b50dc41b-c15a-4ebe-a17f-d01e51c47de6", "Clearing"),
+        ("b3c10170-c5ff-4cba-b537-679e1c872b45", "OnStartEdit"),
+        ("11707a99-4eb9-4373-bc8c-84891483a034", "Click"),
+    ] {
+        let block = format!(r#"{{1,{id},"Shared",1,0,{id},0,2,"Shared",1}}"#);
+        let mut events = parse_form_child_item_event_fields(&[&block], true);
+        assert!(!format_form_events_xml(&events, 0).contains("callType"));
+        crate::adoption_without_base_form(&block).unwrap().mark(
+            &mut events,
+            None,
+            &mut [],
+            &mut [],
+        );
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.name.as_str(), e.call_type))
+                .collect::<Vec<_>>(),
+            [(name, Some("Before")), (name, Some("After"))]
+        );
+    }
+}
+
+#[test]
+fn strict_options_keep_the_primary_and_after_codes() {
+    let id = "526c501f-ed3f-4db4-8731-fd0324707501";
+    let schema = FormChildItemEventCollectionSchema::from_pages_layout(
+        "22",
+        30,
+        "Pages",
+        Some("3"),
+        &["3", "1", "{}", "2", "0"],
+    )
+    .unwrap();
+    let block = format!(r#"{{1,{id},"Shared",1,0,{id},2,2,"Shared",1}}"#);
+    let fields = split_1c_braced_fields(&block, 0).unwrap();
+    let mut events = parse_form_schema_backed_event_record(schema, &fields);
+    crate::adoption_without_base_form(&block)
+        .unwrap()
+        .mark(&mut events, None, &mut [], &mut []);
+    assert_eq!(
+        events.iter().map(|e| e.call_type).collect::<Vec<_>>(),
+        [Some("Override"), Some("After")]
+    );
+}
+
+#[test]
 fn extracts_the_after_handler_behind_a_child_items_change_and_validate() {
     let event = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
     let record = format!("{{1,{event},\"ChangeValues\",1,0,{event},3,2,\"RefreshDisplay\",1}}");
-    let events = parse_form_child_item_event_fields(&[&record], true);
-    let modes = crate::form_event_call_types(&record);
+    let mut events = parse_form_child_item_event_fields(&[&record], true);
+    crate::adoption_without_base_form(&record)
+        .unwrap()
+        .mark(&mut events, None, &mut [], &mut []);
     assert_eq!(
         events
             .iter()
-            .map(|event| (
-                event.name.as_str(),
-                event.handler.as_str(),
-                modes.get(&event.name, &event.handler),
-            ))
+            .map(|event| (event.name.as_str(), event.handler.as_str(), event.call_type,))
             .collect::<Vec<_>>(),
         [
             ("OnChange", "ChangeValues", Some("ChangeAndValidate")),
@@ -12109,11 +12168,13 @@ fn parses_multiple_form_child_item_events_from_single_record() {
             FormBodyEvent {
                 name: "OnChange".to_string(),
                 handler: "Changed".to_string(),
+                stored_code: None,
                 call_type: None,
             },
             FormBodyEvent {
                 name: "ChoiceProcessing".to_string(),
                 handler: "Picked".to_string(),
+                stored_code: None,
                 call_type: None,
             },
         ]
@@ -12135,11 +12196,13 @@ fn collects_nested_form_child_item_events_from_extended_options() {
                 FormBodyEvent {
                     name: "OnChange".to_string(),
                     handler: "Changed".to_string(),
+                    stored_code: None,
                     call_type: None,
                 },
                 FormBodyEvent {
                     name: "ChoiceProcessing".to_string(),
                     handler: "Picked".to_string(),
+                    stored_code: None,
                     call_type: None,
                 },
             ]
@@ -12161,11 +12224,13 @@ fn parses_uuid_clearing_and_choice_processing_events() {
             FormBodyEvent {
                 name: "Clearing".to_string(),
                 handler: "ClearHandler".to_string(),
+                stored_code: None,
                 call_type: None,
             },
             FormBodyEvent {
                 name: "ChoiceProcessing".to_string(),
                 handler: "ChoiceHandler".to_string(),
+                stored_code: None,
                 call_type: None,
             },
         ]
@@ -12185,6 +12250,7 @@ fn parses_uuid_before_row_change_event() {
         vec![FormBodyEvent {
             name: "BeforeRowChange".to_string(),
             handler: "BeforeChangeHandler".to_string(),
+            stored_code: None,
             call_type: None,
         }]
     );

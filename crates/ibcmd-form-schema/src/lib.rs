@@ -2128,6 +2128,11 @@ pub struct FormCommandSchema<'a> {
     extra_action_slots: (usize, usize),
 }
 
+/// The exact empty later binding in a command or event trailer.
+pub fn is_cleared_after(handler: &str, code: &str) -> bool {
+    handler.trim() == r#""""# && code.trim() == "0"
+}
+
 impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
@@ -2156,8 +2161,7 @@ impl<'a> FormCommandSchema<'a> {
             && string(fields[PRIMARY], true)
             && bindings.len().is_multiple_of(2)
             && bindings.chunks_exact(2).all(|binding| {
-                let cleared =
-                    bindings.len() == 2 && binding[0].trim() == r#""""# && binding[1].trim() == "0";
+                let cleared = bindings.len() == 2 && is_cleared_after(binding[0], binding[1]);
                 string(binding[0], cleared)
             })
     }

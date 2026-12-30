@@ -1118,7 +1118,7 @@ fn extract_form_body_xml_from_body_detailed_single(
 /// keeps the identifier (ИТК x3: `OnHover` 21 bindings and
 /// `OnSelectedRowsSetChange` 3, every one by uuid in the 8.3.27.2214 dumps
 /// and by name in the 8.5.1.1529 ones; fixture `form_events`).
-const V85_ONLY_EVENTS: [(&str, &str); 2] = [
+pub const V85_ONLY_EVENTS: [(&str, &str); 2] = [
     ("OnHover", "c676f87f-6c33-4dba-aad8-0526726d1bcf"),
     (
         "OnSelectedRowsSetChange",
@@ -1620,9 +1620,9 @@ pub(super) use ibcmd_format_schema::form_commands::{
 pub struct FormBodyEvent {
     pub name: String,
     pub handler: String,
-    /// The call type of the handler on an adopted form (`Before`, `After` or
-    /// `Override`), `None` where the writer spells no `callType`
-    /// (`form_extension::FormAdoption::mark`).
+    /// The binding's own trailer code. A bare handler pair has none.
+    pub stored_code: Option<u8>,
+    /// Only adopted forms spell the stored type in XML.
     pub call_type: Option<&'static str>,
 }
 
@@ -2000,28 +2000,16 @@ impl FormCommand {
     /// the primary slot first, then `After`, each with the call type its slot
     /// stores -- spelled only on an adopted form (`spells_call_types`).
     fn action_elements(&self) -> Vec<(Option<&'static str>, &str)> {
-        let mut elements = Vec::with_capacity(2);
-        if let Some((call_type, handler)) = self.slots.primary() {
-            elements.push((
-                self.spells_call_types.then(|| call_type.xml_name()),
-                handler.as_str(),
-            ));
-        }
-        if let Some(handler) = self.slots.after() {
-            elements.push((
-                self.spells_call_types
-                    .then_some(FormCommandActionCallType::After.xml_name()),
-                handler.as_str(),
-            ));
-        }
-        // Handlers beyond the slots keep the shape they were published in:
-        // plain `<Action>` elements, with no call type.
-        elements.extend(
-            self.trailing_actions
-                .iter()
-                .map(|handler| (None, handler.as_str())),
-        );
-        elements
+        self.slots
+            .exported_actions(self.spells_call_types)
+            .into_iter()
+            .map(|(mode, handler)| (mode.map(FormCommandActionCallType::xml_name), handler))
+            .chain(
+                self.trailing_actions
+                    .iter()
+                    .map(|handler| (None, handler.as_str())),
+            )
+            .collect()
     }
 }
 
@@ -4303,7 +4291,7 @@ fn form_root_event_extension_owns(identifier: &str, write_extension: Option<&str
     ibcmd_format_schema::form_events::form_root_event_extension_owns(identifier, write_extension)
 }
 
-pub(super) fn extract_form_body_events(
+pub fn extract_form_body_events(
     fields: &[&str],
     write_extension: Option<&str>,
 ) -> Vec<FormBodyEvent> {
@@ -4353,6 +4341,7 @@ pub(super) fn collect_form_body_events(
                     events.push(FormBodyEvent {
                         name,
                         handler: binding.handler,
+                        stored_code: Some(binding.code),
                         call_type: None,
                     });
                 }
@@ -4418,6 +4407,7 @@ pub(super) fn parse_form_body_event_pair(
     Some(FormBodyEvent {
         name: event,
         handler: handler.to_string(),
+        stored_code: None,
         call_type: None,
     })
 }
@@ -23692,7 +23682,9 @@ fn parse_form_extended_tooltip_option_events(fields: &[&str]) -> Option<Vec<Form
         return Some(Vec::new());
     }
     let events = parse_form_child_item_event_record(fields, true);
-    (events.len() == count).then_some(events)
+    (events.len() == count
+        || (!events.is_empty() && events.iter().all(|e| e.stored_code.is_some())))
+    .then_some(events)
 }
 
 /// The leading member of a braced value, as its split would trim it, and the
@@ -24535,7 +24527,7 @@ fn parse_form_schema_backed_event_record(
     else {
         return Vec::new();
     };
-    if fields.len() < 1 + count * 2 + 2 {
+    if count > fields.len().saturating_sub(3) / 2 {
         return Vec::new();
     }
 
@@ -24579,7 +24571,7 @@ fn parse_form_schema_backed_event_record(
             return Vec::new();
         }
 
-        // Each event's metadata group opens `<identifier>,0,<handler count>`.
+        // Each metadata group opens `<identifier>,<code>,<handler count>`.
         // A count above one is followed by that many minus one
         // `<handler>,1` pairs: one event of one item can be bound more than
         // once, and the platform writes an `<Event>` element for every
@@ -24597,10 +24589,15 @@ fn parse_form_schema_backed_event_record(
         // for the empty one only the extra. The single-binding groups of every
         // other item in the corpus are `<id>,0,1` with nothing after them,
         // which is this same shape at count one.
+        let Some(mode) = fields
+            .get(metadata_start + 1)
+            .and_then(|code| code.trim().parse().ok())
+        else {
+            return Vec::new();
+        };
         if !fields
             .get(metadata_start)
             .is_some_and(|field| field.trim().eq_ignore_ascii_case(event_id))
-            || fields.get(metadata_start + 1).map(|field| field.trim()) != Some("0")
         {
             return Vec::new();
         }
@@ -24611,8 +24608,18 @@ fn parse_form_schema_backed_event_record(
         else {
             return Vec::new();
         };
+        if !valid_primary_mode(mode, !handler.is_empty(), binding_count) {
+            return Vec::new();
+        }
+        if !handler.is_empty() {
+            events.push(FormBodyEvent {
+                name: name.to_string(),
+                handler: handler.to_string(),
+                stored_code: Some(mode),
+                call_type: None,
+            });
+        }
         metadata_start += 3;
-        let mut extra_handlers = Vec::with_capacity(binding_count - 1);
         for _ in 1..binding_count {
             let (Some(handler_field), Some(flag)) =
                 (fields.get(metadata_start), fields.get(metadata_start + 1))
@@ -24631,22 +24638,13 @@ fn parse_form_schema_backed_event_record(
             {
                 return Vec::new();
             }
-            extra_handlers.push(extra.to_string());
+            events.push(FormBodyEvent {
+                name: name.to_string(),
+                handler: extra.to_string(),
+                stored_code: Some(1),
+                call_type: None,
+            });
             metadata_start += 2;
-        }
-        if !handler.is_empty() {
-            events.push(FormBodyEvent {
-                name: name.to_string(),
-                handler: handler.to_string(),
-                call_type: None,
-            });
-        }
-        for extra in extra_handlers {
-            events.push(FormBodyEvent {
-                name: name.to_string(),
-                handler: extra,
-                call_type: None,
-            });
         }
     }
     if metadata_start != fields.len() {
@@ -24655,7 +24653,7 @@ fn parse_form_schema_backed_event_record(
     events
 }
 
-pub(super) fn parse_form_child_item_event_fields(
+pub fn parse_form_child_item_event_fields(
     fields: &[&str],
     names_events: bool,
 ) -> Vec<FormBodyEvent> {
@@ -24674,10 +24672,9 @@ pub(super) fn parse_form_child_item_event_fields(
         let Some(nested) = split_1c_braced_fields(field, 0) else {
             continue;
         };
-        let head = parse_form_child_item_event_record(&nested, names_events);
         append_unique_form_body_events(
             &mut events,
-            interleave_form_child_item_event_bindings(&nested, names_events, head),
+            parse_form_child_item_event_record(&nested, names_events),
         );
     }
     for window in fields.windows(2) {
@@ -24698,9 +24695,13 @@ pub(super) fn parse_form_child_item_event_record(
     else {
         return Vec::new();
     };
-    if count == 0 || fields.len() < 1 + count * 2 {
+    if count == 0 || count > fields.len().saturating_sub(1) / 2 {
         return Vec::new();
     }
+    if let Some(events) = parse_child_event_bindings(fields, names_events, count) {
+        return events;
+    }
+    // A partial record supplies only the head pairs, without call types.
     let mut events = Vec::new();
     for item_index in 0..count {
         let event_index = 1 + item_index * 2;
@@ -24718,67 +24719,22 @@ pub(super) fn parse_form_child_item_event_record(
     events
 }
 
-/// The bindings an event collection carries *beyond* the first one of each
-/// event, read from the metadata trailer that follows the head pair list.
-///
-/// One event of one item can be bound more than once, and the platform writes
-/// an `<Event>` element for every binding. The head pair list carries the
-/// first binding of each event -- which is all
-/// [`parse_form_child_item_event_record`] reads -- and the trailer carries the
-/// rest: `<identifier>,<primary mode>,<binding count>` followed by that
-/// count minus one `<handler>,1` pairs. Code 3 carries an explicit
-/// ChangeAndValidate handler and at most one After handler.
-///
-/// Evidence, ERP УХ 3.3.3.3
-/// `Catalogs/НастройкиРаспределенияЗатратМСФО/Forms/ФормаЭлемента`, whose
-/// items carry 26 such extra bindings and whose dynamic-list table
-/// `КомпоновщикБазыРаспределенияНастройкиОтбор` states the whole shape at
-/// once: three head pairs -- `Выбор`, an *empty* `OnStartEdit` handler and
-/// `ПриИзменении` -- and three trailer groups, each
-/// `<id>,0,2,"Расш1_…После",1`. The platform writes five elements: the two
-/// non-empty head handlers each followed by their own extra, and for the empty
-/// head only the extra. Every single-binding collection of the corpus spells
-/// the same trailer at count one, `<id>,0,1`, with nothing after it.
-fn interleave_form_child_item_event_bindings(
-    fields: &[&str],
-    names_events: bool,
-    head: Vec<FormBodyEvent>,
-) -> Vec<FormBodyEvent> {
-    let Some(extra) = parse_form_child_item_event_extra_bindings(fields, names_events) else {
-        return head;
-    };
-    if extra.iter().all(Vec::is_empty) {
-        return head;
-    }
-    // `head` holds one entry per *bound* event, in the order of the pair list,
-    // while `extra` is indexed by that list: an entry whose head handler is
-    // empty contributes nothing to `head` but can still carry extras.
-    let mut head = head.into_iter().peekable();
-    let mut events = Vec::new();
-    for (event_index, extras) in extra.into_iter().enumerate() {
-        if let Some(bound) = head.peek()
-            && fields
-                .get(2 + event_index * 2)
-                .and_then(|field| parse_1c_quoted_string_with_len(field.trim()))
-                .is_some_and(|(handler, _)| handler.trim() == bound.handler)
-            && let Some(bound) = head.next()
-        {
-            events.push(bound);
-        }
-        events.extend(extras);
-    }
-    events.extend(head);
-    events
+fn valid_primary_mode(mode: u8, bound: bool, count: usize) -> bool {
+    mode == 0
+        || (matches!(
+            mode,
+            crate::form_extension::OVERRIDE | crate::form_extension::CHANGE_AND_VALIDATE
+        ) && bound
+            && count <= 2)
 }
 
-fn parse_form_child_item_event_extra_bindings(
+/// Walk the trailer in lockstep with the head pairs. An empty head
+/// still consumes its own metadata and may have an After binding.
+fn parse_child_event_bindings(
     fields: &[&str],
     names_events: bool,
-) -> Option<Vec<Vec<FormBodyEvent>>> {
-    let count = fields
-        .first()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|count| *count > 0)?;
+    count: usize,
+) -> Option<Vec<FormBodyEvent>> {
     let trailer_start = 1 + count * 2;
     if fields.len() < trailer_start + 2
         || fields[trailer_start].trim() != "1"
@@ -24794,10 +24750,6 @@ fn parse_form_child_item_event_extra_bindings(
         if !fields
             .get(index)
             .is_some_and(|field| field.trim().eq_ignore_ascii_case(event_id))
-            || !matches!(
-                primary_mode,
-                0 | crate::form_extension::OVERRIDE | crate::form_extension::CHANGE_AND_VALIDATE
-            )
         {
             return None;
         }
@@ -24805,74 +24757,60 @@ fn parse_form_child_item_event_extra_bindings(
             .get(index + 2)
             .and_then(|field| field.trim().parse::<usize>().ok())
             .filter(|bindings| *bindings >= 1)?;
-        // A primary slot of a call type other than `Before` names a handler --
-        // an element without one never fills a slot -- and the platform gives
-        // it at most one After handler behind it (`handler-slots` rows
-        // `[["Override","First"],["After","Second"]]` and
-        // `[["ChangeAndValidate","First"],["After","Second"]]`, both stored
-        // with the After handler as the only later binding).
-        if primary_mode != 0
-            && (binding_count > 2
-                || parse_form_child_item_event_pair(
-                    event_id,
-                    fields[2 + event_index * 2],
-                    names_events,
-                )
-                .is_none())
-        {
+        let head =
+            parse_form_child_item_event_pair(event_id, fields[2 + event_index * 2], names_events);
+        if !valid_primary_mode(primary_mode, head.is_some(), binding_count) {
             return None;
         }
+        if let Some(mut event) = head {
+            event.stored_code = Some(primary_mode);
+            events.push(event);
+        }
         index += 3;
-        let mut bound = Vec::with_capacity(binding_count - 1);
         for _ in 1..binding_count {
             let (Some(handler_field), Some(flag)) = (fields.get(index), fields.get(index + 1))
             else {
                 return None;
             };
+            if primary_mode == 0
+                && binding_count == 2
+                && ibcmd_form_schema::is_cleared_after(handler_field, flag)
+            {
+                index += 2;
+                continue;
+            }
             if flag.trim() != "1" {
                 return None;
             }
-            bound.push(parse_form_child_item_event_pair(
-                fields[1 + event_index * 2],
-                handler_field,
-                names_events,
-            )?);
+            let mut event =
+                parse_form_child_item_event_pair(event_id, handler_field, names_events)?;
+            event.stored_code = Some(1);
+            events.push(event);
             index += 2;
         }
-        events.push(bound);
     }
     (index == fields.len()).then_some(events)
 }
 
-/// Append the bindings of one source to the item's event list, dropping the
-/// ones the list already carries from another source.
-///
-/// A source is a record or an option bag that spells the same item's events in
-/// its own way, so the same binding is often described twice. Occurrences
-/// *inside* one source are kept, though: the platform binds one handler to one
-/// event twice, in the primary slot and in the `After` one, and writes both
-/// elements (`handler-slots` rows `[["Before","First"],["After","First"]]`).
-/// Each binding is therefore counted: an incoming one is dropped only while
-/// the list already holds an unpaired one.
+/// The same block can be visible through more than one reader. Only
+/// deduplicate across sources, never within a single ordered block.
 pub(super) fn append_unique_form_body_events(
     target: &mut Vec<FormBodyEvent>,
     extra: Vec<FormBodyEvent>,
 ) {
-    let mut present: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for event in target.iter() {
-        *present
-            .entry((event.name.clone(), event.handler.clone()))
-            .or_default() += 1;
-    }
+    let prior = target.len();
     for event in extra {
-        let paired = present
-            .entry((event.name.clone(), event.handler.clone()))
-            .or_default();
-        if *paired == 0 {
-            target.push(event);
-        } else {
-            *paired -= 1;
+        if let Some(existing) = target[..prior].iter_mut().find(|existing| {
+            existing.name == event.name
+                && existing.handler == event.handler
+                && (existing.stored_code == event.stored_code
+                    || existing.stored_code.is_none()
+                    || event.stored_code.is_none())
+        }) {
+            existing.stored_code = existing.stored_code.or(event.stored_code);
+            continue;
         }
+        target.push(event);
     }
 }
 
@@ -24895,10 +24833,9 @@ pub(super) fn collect_form_nested_child_item_event_records(
         let Some(nested) = split_1c_braced_fields(field, 0) else {
             continue;
         };
-        let head = parse_form_child_item_event_record(&nested, NAMES_EVENTS);
         append_unique_form_body_events(
             events,
-            interleave_form_child_item_event_bindings(&nested, NAMES_EVENTS, head),
+            parse_form_child_item_event_record(&nested, NAMES_EVENTS),
         );
         collect_form_nested_child_item_event_records(&nested, events);
     }
@@ -24918,6 +24855,7 @@ pub(super) fn parse_form_child_item_event_pair(
     Some(FormBodyEvent {
         name: event,
         handler: handler.to_string(),
+        stored_code: None,
         call_type: None,
     })
 }
