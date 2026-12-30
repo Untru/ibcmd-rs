@@ -2766,8 +2766,9 @@ def event_evidence(rows):
                 continue
             if body in empty or (not before and row["status"] == "no_storage_change"):
                 events[name] = dict(status="ignored")
-                host = row["hostKind"]
-                if host == "Table" or (host == "Form" and any(registered_events()[host].get(name, ()))):
+                # The probe table has no data source, the probe form no main
+                # attribute. Some names dropped here are stored by UUID.
+                if row["hostKind"] in ("Table", "Form"):
                     events[name]["needsContext"] = True
                 continue
             tree = fo.parse_brace_ast(body)

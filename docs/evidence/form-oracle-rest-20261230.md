@@ -22,8 +22,8 @@ Black-box measurement through native `ibcmd.exe` (synthetic Designer XML, import
 |---|---:|
 | Result in at least one build: a slot, a container or region coordinates | 183 |
 | Result in at least one build: only child elements or a normalized value | 7 |
-| Left for stage 2: dynamic list, settings composer, conditional appearance, command interface, embedded documents | 101 |
-| Transient, never stored | 26 |
+| Left for stage 2: dynamic list, settings composer, conditional appearance, command interface, embedded documents, `baseForm`, `extInfo` and others | 101 |
+| Marked transient in the model, not measured | 26 |
 | Not proven | 9 |
 
 Not proven:
@@ -83,7 +83,9 @@ Each report has `pathBase` and `insertionPoints` (root level only). Records carr
 
 The other field kinds showed only `OnChange`. Event paths shift too: with `UserVisible` set on an input field, `[39][36]` and `[40]` become `[40][36]` and `[41]`.
 
-On `Table` 27 names were ignored and 11 stored; on `Form` 13 and 28. **"Ignored" on these two hosts is not proof that the event is unsupported:** it may need a data source or a main attribute that the probe form does not have. The files mark such names `needsContext`: all 27 on `Table`, `BeforeWrite` and `BeforeWriteAtServer` on `Form`.
+On `Table` 27 names were ignored and 11 stored; on `Form` 13 and 28. **"Ignored" on these two hosts is not proof that the event is unsupported:** it may need a data source or a main attribute that the probe form does not have. The files mark all of them `needsContext`.
+
+Six of the ignored names on each host are stored when the event is written by its UUID (mapping in `form_events.rs`): `AfterWrite`, `AfterWriteAtServer`, `BeforeWrite`, `BeforeWriteAtServer`, `OnReadAtServer`, `OnWriteAtServer` on `Form`; `AfterDeleteRow`, `BeforeAddRow`, `BeforeDeleteRow`, `BeforeEditEnd`, `BeforeRowChange`, `OnStartEdit` on `Table`.
 
 ## 6. Checks
 
@@ -95,7 +97,7 @@ On `Table` 27 names were ignored and 11 stored; on `Form` 13 and 28. **"Ignored"
 | `8.5.1` | 319 | 34 | 187 |
 | `8.5.4` | 317 | 35 | 188 |
 
-- **Independent recomputation:** a reviewer recomputed 8,283 records of the main collection from the raw form bodies with a separate parser and found no wrong slot, wire value or container. The event probes were collected later and were not part of it.
+- **Independent recomputation:** a reviewer recomputed 8,283 records of the main collection from the raw form bodies with a separate parser and found no wrong slot, wire value or container. The event probes were collected later and checked the same way: 616 host and event pairs, no difference in list path, handler slot, wire value or status.
 - **Repeat on the platform** (`verify`, sample of the main collection): `8.3.27.2214` 233 probes, no difference; `8.5.1.1621` 254 probes, no difference; `8.5.4.2145` 269 probes, no difference.
 - **Phase 0 probes repeated on `8.3.27`:** 163, same results except the refusal class of two (`ViewStatusAdditionExtInfo.border`, `Button.placementArea`).
 

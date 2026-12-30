@@ -131,8 +131,8 @@ Each entry in events has a status. A stored binding carries listPath and
 wire. handlerSlot and handlerWires require an observed handler change.
 handlerContext identifies the names in older mixed trials. An ignored
 binding has no event wire. For an ignored Table event the probe lacks a
-data source. For an ignored Form event with a class-specific registry entry
-the probe lacks the main attribute context. Both cases carry needsContext.
+data source, for an ignored Form event it lacks a main attribute. Both cases
+carry needsContext. Some Form names dropped here are stored by UUID.
 Raw edits can include the empty list on either side of a comparison.
 Without independent storage or omission evidence a failed trial gives the
 name refused or native_error. A failed sibling leaves a measured handler

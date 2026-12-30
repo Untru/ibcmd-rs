@@ -1658,14 +1658,14 @@ class EvidenceTests(unittest.TestCase):
                     self.assertEqual(events["OnCreateAtServer"]["status"], "native_error")
 
     def test_ignored_event_context(self):
-        names = ("BeforeWrite", "BeforeWriteAtServer", "OnOpen")
-        rows = [dict(hostKind="Form", feature=rest.EVENT_NAME, status="no_storage_change",
+        cases = (("Form", "BeforeWrite"), ("Form", "AfterWrite"), ("Table", "OnActivateRow"), ("InputField", "Click"))
+        rows = [dict(hostKind=host, feature=rest.EVENT_NAME, status="no_storage_change",
                      eventNames=[n], eventBindings=[[], [[n, "EntryA"]]], containers=["{{0,1,0}}"])
-                for n in names]
+                for host, n in cases]
         events = rest.event_evidence(rows)
-        for n in names[:2]:
+        for _, n in cases[:3]:
             self.assertEqual(events[n], {"status": "ignored", "needsContext": True})
-        self.assertEqual(events["OnOpen"], {"status": "ignored"})
+        self.assertEqual(events["Click"], {"status": "ignored"})
 
     def test_scalar_slot_invariant(self):
         row = dict(self.mode("A", "{r,{1,2}}", '{r,{81,"NestedA"}}'), modelType="ContextMenu",

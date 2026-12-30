@@ -333,7 +333,7 @@ reports SHALL retain per-name storage outcomes and measured coordinates.
 - **WHEN** the collector compares no binding to one and HandleA to HandleB for that name
 - **THEN** both reports retain each stored name's list path, wires and handler slot
 - **AND** the dropped name is ignored without an empty list encoding
-- **AND** an ignored Table binding or a Form name tied to a main attribute class carries needsContext
+- **AND** an ignored Table or Form binding carries needsContext
 
 #### Scenario: Independent event failures
 
