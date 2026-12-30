@@ -660,6 +660,35 @@ fn explicit_design_time_pair(text: &str) -> Option<(&str, &str)> {
         .filter(|(ty, value)| is_uuid(ty) && is_uuid(value))
 }
 
+/// A stored pair that could not be projected into a Designer name.
+#[derive(Debug, Clone)]
+pub struct UnresolvedDesignTimeRef {
+    pub type_id: String,
+    pub value_id: String,
+    pub owner: Option<String>,
+    pub path: Option<String>,
+}
+
+impl std::fmt::Display for UnresolvedDesignTimeRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            type_id,
+            value_id,
+            owner,
+            ..
+        } = self;
+        match owner {
+            Some(owner) => write!(
+                f,
+                "design-time value {value_id} does not belong to {owner} (type {type_id})"
+            ),
+            None => write!(f, "unknown design-time type {type_id} for value {value_id}"),
+        }
+    }
+}
+
+impl std::error::Error for UnresolvedDesignTimeRef {}
+
 pub fn decode_design_time_ref(
     type_id: &str,
     value: &str,
@@ -691,10 +720,20 @@ pub fn decode_design_time_ref(
             return Ok(base_enum);
         }
         if local.is_some() || !resolver.allow_raw_unresolved_db_refs() {
-            bail!("design-time value {value} does not belong to {owner} (type {type_id})");
+            bail!(UnresolvedDesignTimeRef {
+                type_id,
+                value_id: value,
+                owner: Some(owner),
+                path: None
+            });
         }
     } else if !resolver.allow_raw_unresolved_db_refs() {
-        bail!("unknown design-time type {type_id} for value {value}");
+        bail!(UnresolvedDesignTimeRef {
+            type_id,
+            value_id: value,
+            owner: None,
+            path: None
+        });
     }
     Ok(format!("{type_id}.{value}"))
 }

@@ -24324,3 +24324,21 @@ fn eds_guard_compatibility_alias_does_not_pollute_foreign_types() {
         }
     );
 }
+
+#[test]
+fn design_time_reference_details_stay_out_of_the_persisted_diagnostic() {
+    let pair = ibcmd_ir::typed_value::UnresolvedDesignTimeRef {
+        type_id: "c8cd9b87-5541-4dc4-9452-05e7ae8b48a5".into(),
+        value_id: "cab00000-0000-4000-8000-000000000002".into(),
+        owner: Some("Catalog.Items".into()),
+        path: Some("Catalog.Items.Attribute.ParentItem.FillValue".into()),
+    };
+    let diagnostic =
+        MetadataSourceExtractionDiagnostic::model_failure("Catalog", &pair.clone().into());
+    assert!(diagnostic.design_time_reference.is_some());
+    let json = serde_json::to_string(&diagnostic).unwrap();
+    assert!(json.contains("unresolved_design_time_value"));
+    for token in ["Items", "ParentItem", &pair.type_id, &pair.value_id] {
+        assert!(!json.contains(token), "{json}");
+    }
+}

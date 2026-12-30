@@ -383,7 +383,7 @@ fn clean_room_corpus_stored_row_route_holds_its_baseline() {
     }
 }
 
-fn minimal_configuration_element_for(
+pub(super) fn minimal_configuration_element_for(
     kind: &str,
     name: &str,
     child_uuid: &str,

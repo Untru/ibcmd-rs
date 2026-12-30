@@ -1496,7 +1496,16 @@ fn encode_xml_object_node(
                 bail!("FilterCriterion type contains an unresolved type id");
             }
         }
-        write_xml_field(out, &prop_indent, object.kind, spec, value, resolver)?;
+        write_xml_field(out, &prop_indent, object.kind, spec, value, resolver).map_err(
+            |mut error| {
+                if let Some(pair) =
+                    error.downcast_mut::<crate::typed_value::UnresolvedDesignTimeRef>()
+                {
+                    pair.path = Some(format!("{root_tag}.{}.{}", object.name(), spec.xml.tag));
+                }
+                error
+            },
+        )?;
     }
     out.push_str(&format!("{inner_indent}</Properties>\r\n"));
 
@@ -1664,7 +1673,16 @@ fn write_db_child_objects(
                 resolver,
                 &child_indent,
                 parent_name_path,
-            )?;
+            )
+            .map_err(|mut error| {
+                if let Some(pair) =
+                    error.downcast_mut::<crate::typed_value::UnresolvedDesignTimeRef>()
+                    && let Some(path) = &mut pair.path
+                {
+                    *path = format!("{}.{}.{path}", object.kind.xml_name(), object.name());
+                }
+                error
+            })?;
         }
     }
     out.push_str(&format!("{indent}</ChildObjects>\r\n"));

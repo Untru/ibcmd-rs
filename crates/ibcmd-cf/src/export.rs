@@ -149,6 +149,15 @@ pub enum StorageExportDisposition {
     Failed,
 }
 
+/// Structured detail for a reference that prevented descriptor export.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DesignTimeReferenceDiagnostic {
+    pub code: &'static str,
+    pub path: String,
+    pub type_uuid: String,
+    pub value_uuid: String,
+}
+
 /// Stable per-record export result.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct StorageExportEntryReport {
@@ -160,6 +169,8 @@ pub struct StorageExportEntryReport {
     pub outputs: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub design_time_reference: Option<Box<DesignTimeReferenceDiagnostic>>,
 }
 
 impl StorageExportEntryReport {
@@ -300,6 +311,7 @@ impl StorageExportEntryReport {
             disposition,
             outputs,
             message,
+            design_time_reference: None,
         }
     }
 }
