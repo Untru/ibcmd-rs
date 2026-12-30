@@ -449,7 +449,8 @@ class XmlTests(unittest.TestCase):
         return rest.generate({key: dict(row, hosts=[host or row["hosts"][0]])}, "2.22", self.enums)[0]
 
     def test_diagnostic(self):
-        for path in (chr(81) + r":\work dir\CommonForms\Probe\Ext\Form.xml",
+        drive = "Q:"
+        for path in (rf"{drive}\work dir\CommonForms\Probe\Ext\Form.xml",
                      r"\\server\share name\Form.xml", "file:" + "/" * 3 + "root with spaces/Configuration.xml"):
             self.assertEqual(rest.diagnostic(path + ":7:12 unknown property Widget"),
                              "<path>:7:12 unknown property Widget")
@@ -737,3 +738,58 @@ class EnvelopeTests(unittest.TestCase):
         row = BodyTests().row(a, b)
         self.assertEqual([d["path"] for d in row["outsideRecord"]],
                          [f"[2][{i}]" for i in range(40)])
+
+    def test_missing_export_target_keeps_evidence(self):
+        xml = rest.render("Fake.value", "Button", "2.22", "Value", "String", "")
+        case = rest.Case("Fake.value", "Button", "String", "Value", "x", "", xml, xml)
+        a = dict(raw_body='{r,{{41,"ProbeTarget",a}},before}', exported_xml=xml)
+        b = dict(raw_body='{r,{{41,"ProbeTarget",b}},after}', exported_xml="<Form/>")
+        row = rest.measure(case, a, b, None)
+        self.assertEqual(row["status"], "ambiguous")
+        self.assertEqual(row["outsideRecord"], [dict(path="[2]", control="before", probe="after")])
+        self.assertEqual(row["diffs"], [dict(path="[2]", control="a", probe="b")])
+
+    def test_no_mixed_shape_slots(self):
+        common = dict(feature="Fake.mode", hostKind="Button", modelType="Mode", status="measured",
+                      shapeEvidence="candidate", xmlExport="present")
+        a = dict(common, xmlTag="Mode", label="enum_First", diffs=[dict(path="[a]", control="0", probe="a")])
+        b = dict(common, xmlTag="@Mode", label="enum_Second", diffs=[dict(path="[b]", control="0", probe="b")])
+        self.assertEqual(rest.summarize([a, b])["status"], "ambiguous")
+
+    def test_candidate_control_matches_shape(self):
+        plan = rest.inventory()
+        key = "FormTypeLink.datapath"
+        c = rest.generate({key: plan[key]}, "2.22", rest.domains())[0]
+        alternate, = c.alternatives
+        self.assertIn("<LinkByType>", alternate.control)
+        self.assertNotIn("<TypeLink>", alternate.control)
+        session = Mock()
+        def batch(forms):
+            failed = {n: "unknown property TypeLink" for n, xml in forms.items() if "<TypeLink>" in xml}
+            return {n: dict(exported_xml=xml, raw_body='{r,{{41,"ProbeTarget",a}}}')
+                    for n, xml in forms.items() if n not in failed}, failed
+        session.run_batch.side_effect = batch
+        row, = rest.paired(session, [c])
+        self.assertEqual(row["status"], "no_storage_change")
+        self.assertEqual(row["attempts"][0]["status"], "control_refused")
+        self.assertEqual(row["controlSha256"], rest.fo.sha256_text(alternate.control))
+
+    def test_partial_pilot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = rest.Native(None, Path(tmp), 0, 1)
+            self.addCleanup(session.close)
+            session.attempt = Mock(side_effect=[({}, "CommonForms/Bad/Ext/Form.xml unknown property"),
+                                                rest.CallLimit("budget")])
+            _, failures = session.run_batch({"Bad": "", "Pending": ""})
+            self.assertIn("unknown property", failures["Bad"])
+            self.assertIsInstance(failures["Pending"], rest.CallLimit)
+
+    def test_alternative_preserves_value(self):
+        plan = rest.inventory()
+        cases = rest.generate({k: v for k, v in plan.items() if v["modelType"] in
+                               ("Color", "Picture", "Font", "Table")}, "2.22", rest.domains())
+        for c in cases:
+            for alt in c.alternatives:
+                self.assertNotIn(f">{c.label}</Value>", alt.fragment)
+                self.assertNotEqual(c.fragment, alt.fragment)
+                rest.target(rest.ET.fromstring(alt.variant), alt.host)

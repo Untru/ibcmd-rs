@@ -249,17 +249,12 @@ def property_values(node, tag):
             else (x.text or "").strip() for x in node if x.tag.split("}")[-1] == tag]
 
 
-def observe(item, case, source):
-    raw = item["raw_body"]
-    if not raw.strip().endswith("}") or "\ufffd" in raw:
-        raise RuntimeError("missing or damaged form body")
-    identifier = target(ET.fromstring(source), case.host).get("id")
-    tree = fo.parse_brace_ast(raw)
+def observe(item, case):
     exported = target(ET.fromstring(item["exported_xml"]), case.host)
     order = [x.tag.split("}")[-1] for x in exported]
     values = property_values(exported, case.tag)
-    return tree, identifier, dict(bodySha256=fo.sha256_text(raw), tagOrder=order,
-                      xmlExport="present" if values else "omitted", xmlValues=values)
+    return dict(bodySha256=fo.sha256_text(item["raw_body"]), tagOrder=order,
+                xmlExport="present" if values else "omitted", xmlValues=values)
 
 
 def marker(case, before, after, prefix, change):
@@ -267,7 +262,8 @@ def marker(case, before, after, prefix, change):
     if len(set(change["slide"])) != 1:
         return None
     literal = case.label.removeprefix("enum_")
-    if not literal or not re.search(r'(?:>|")' + re.escape(literal) + r'(?:<|")', case.fragment) or literal in ("true", "false"):
+    if (not literal or literal in ("true", "false") or
+            not re.search(r'(?:>|")' + re.escape(literal) + r'(?:<|")', case.fragment)):
         return None
     def matches(tree):
         return [(p, wire(x)) for p, x in walk(tree)
@@ -293,19 +289,31 @@ def measure(case, control, variant, error, noise=()):
     if variant:
         result["bodySha256"] = fo.sha256_text(variant["raw_body"])
     if error:
+        if isinstance(error, CallLimit):
+            return dict(result, status="not_probed", reason=str(error))
         if isinstance(error, NativeError):
             return dict(result, status="native_error", reasonClass=error.stage, message=str(error))
         status = "refused" if control else "control_refused"
         return dict(result, status=status, reasonClass=reason_class(error), message=error)
     try:
-        before, left_id, result["control"] = observe(control, case, case.control)
-        after, right_id, observation = observe(variant, case, case.variant)
-        result.update(observation)
-        if observation["xmlValues"]:
-            supplied = property_values(target(ET.fromstring(case.variant), case.host), case.tag)
+        before = fo.parse_brace_ast(control["raw_body"])
+        after = fo.parse_brace_ast(variant["raw_body"])
+        left_id = target(ET.fromstring(case.control), case.host).get("id")
+        supplied_node = target(ET.fromstring(case.variant), case.host)
+        right_id = supplied_node.get("id")
+        # An export can omit the target even when its body was written.
+        # Preserve the body observations independently in either direction.
+        export_error = None
+        try:
+            result["control"] = observe(control, case)
+            observation = observe(variant, case)
+            result.update(observation)
+            supplied = property_values(supplied_node, case.tag)
             exported = observation["xmlValues"]
             if len(supplied) == len(exported) == 1 and supplied != exported:
                 result["normalized"] = {supplied[0]: exported[0]}
+        except Uncertain as exc:
+            export_error = exc
         full = diff(before, after)
         result["noise"] = [d for d in full if d["path"] in noise and "kind" not in d]
         whole = [d for d in full if d not in result["noise"]]
@@ -318,6 +326,8 @@ def measure(case, control, variant, error, noise=()):
         ignored = {d["path"] for d in result["noise"]}
         changes = [d for d in diff(a, b) if left + d["path"] not in ignored]
         result.update(outsideRecord=outside, diffs=changes)
+        if export_error:
+            raise export_error
         regions = [d for d in changes if d.get("kind") == "region"]
         for region in regions:
             witness = marker(case, before, after, left, region)
@@ -343,7 +353,13 @@ def summarize(rows):
             return dict(result, status=status, message=sorted({r["message"] for r in failures}),
                         reasonClass=sorted({r["reasonClass"] for r in failures}))
     if all(r["status"] == "not_probed" for r in rows):
-        return dict(result, status="not_probed", reason="no accepted XML shape")
+        return dict(result, status="not_probed", reason=first["reason"])
+    accepted = {(r["xmlTag"], r.get("controlSha256")) for r in rows
+                if r["status"] in ("measured", "region", "no_storage_change")}
+    if len(accepted) > 1:
+        return dict(result, status="ambiguous", reason="different shapes or controls")
+    if accepted:
+        result["xmlTag"] = next(iter(accepted))[0]
     result["normalized"] = {k: v for r in rows for k, v in r.get("normalized", {}).items()}
     control, values, defaults = {}, {}, []
     markers = {}
@@ -378,9 +394,9 @@ def summarize(rows):
     if values:
         status = "multi_slot" if len(values) > 1 else "measured"
         result["summary"] = "measured_slot"
-    # Uniform omission can also mean that the host ignores the tag entirely.
     if any(row["status"] == "region" for row in rows):
         status = "region"
+    # Uniform omission can also mean that the host ignores the tag entirely.
     if not values or len(defaults) != 1:
         defaults = []
     if first["modelType"] in ("boolean", "Boolean"):
@@ -496,6 +512,7 @@ class Native(fo.IbcmdBatchSession):
         self.timeout = timeout
         self.calls = 0
         self.limit = None
+        self.exhausted = False
         self.seconds = 0.0
         self.initialized = False
         self.noise = {}
@@ -507,9 +524,13 @@ class Native(fo.IbcmdBatchSession):
             if path.is_dir():
                 shutil.rmtree(path)
 
-    def invoke(self, directory, command, *args):
+    def check_budget(self):
         if self.limit is not None and self.calls >= self.limit:
+            self.exhausted = True
             raise CallLimit("native call budget exhausted")
+
+    def invoke(self, directory, command, *args):
+        self.check_budget()
         space(self.root, self.minimum)
         self.calls += 1
         cmd = [*self.executable, "infobase", *command,
@@ -586,10 +607,14 @@ class Native(fo.IbcmdBatchSession):
         while pending:
             stage = None
             try:
+                self.check_budget()
                 with tempfile.TemporaryDirectory(dir=self.root) as temp:
                     accepted, error = self.attempt(Path(temp), pending)
                 if error is None:
                     return accepted, refused
+            except CallLimit as exc:
+                refused.update(dict.fromkeys(pending, exc))
+                return {}, refused
             except subprocess.TimeoutExpired:
                 stage, error = "timeout", f"exceeded {self.timeout}s"
             except NativeError as exc:
@@ -634,6 +659,9 @@ def calibrate(session, cases):
         a, b = "Control" + host, "Alias" + host
         error = failed.get(a) or failed.get(b) or rejected.get(a)
         if error:
+            if isinstance(error, CallLimit):
+                noise[host] = dict(status="not_probed", reason=str(error), paths=[])
+                continue
             native = isinstance(error, NativeError)
             noise[host] = dict(status="native_error" if native else "control_refused",
                                message=str(error), reasonClass=error.stage if native else reason_class(error),
@@ -669,33 +697,44 @@ def paired(session, cases):
         for c in cases:
             yield results[c.name]
         return
-    controls, failures = session.run_batch({c.name: c.control for c in cases})
-    pending = {c.name: c for c in cases if c.name in controls}
-    attempts = {c.name: [] for c in cases}
-    rows = {c.name: measure(c, None, None, failures[c.name]) for c in cases if c.name in failures}
+    pending = {c.name: c for c in cases}
+    controls, rows = {}, {}
+    attempts = {name: [] for name in pending}
+    noise = getattr(session, "noise", {})
     while pending:
-        variants, rejected = session.run_batch({n: c.variant for n, c in pending.items()})
+        missing = {n: c.control for n, c in pending.items() if n not in controls}
+        failures = {}
+        if missing:
+            accepted, failures = session.run_batch(missing)
+            controls.update(accepted)
+        inputs = {n: c.variant for n, c in pending.items() if n in controls}
+        variants, rejected = session.run_batch(inputs) if inputs else ({}, {})
         retry = {}
         for name, c in pending.items():
-            calibration = session.noise.get(c.host, {}) if isinstance(getattr(session, "noise", None), dict) else {}
-            row = measure(c, controls[name], variants.get(name), rejected.get(name),
-                          calibration.get("paths", ()))
-            if calibration.get("message") and row["status"] not in ("native_error", "refused"):
+            calibration = noise.get(c.host, {}) if isinstance(noise, dict) else {}
+            error = failures.get(name) or rejected.get(name)
+            row = measure(c, controls.get(name), variants.get(name), error, calibration.get("paths", ()))
+            if calibration.get("message") and not error:
                 row.update(status="ambiguous", reason="control calibration failed",
                            message=calibration["message"])
             if c.evidence == "candidate":
                 attempts[name].append({k: row[k] for k in (
-                    "xmlTag", "xml", "status", "message", "reasonClass", "xmlExport",
-                    "inputSha256", "bodySha256", "xmlValues", "diffs", "outsideRecord") if k in row})
-                kept = (row.get("xmlExport") == "present" and
+                    "xmlTag", "xml", "status", "message", "reasonClass", "reason", "xmlExport",
+                    "controlSha256", "controlBodySha256", "inputSha256", "bodySha256",
+                    "xmlValues", "diffs", "outsideRecord", "noise") if k in row})
+                kept = (any(row.get("xmlValues", [])) and
                         row["xmlValues"] != row["control"]["xmlValues"])
-                if not kept and row["status"] != "native_error":
-                    if c.alternatives:
-                        retry[name] = c.alternatives[0]
+                if not kept and not isinstance(error, (NativeError, CallLimit)):
+                    alt = next(iter(c.alternatives), None)
+                    if alt and (name in controls or alt.control != c.control):
+                        retry[name] = alt
+                        if alt.control != c.control:
+                            controls.pop(name, None)
                         continue
-                    row = {k: row[k] for k in ("feature", "hostKind", "modelType", "xmlTag", "label",
-                                                "shapeEvidence", "controlSha256", "inputSha256")}
-                    row.update(status="not_probed", reason="no accepted XML shape")
+                    if name in controls:
+                        row = {k: row[k] for k in ("feature", "hostKind", "modelType", "xmlTag", "label",
+                                                    "shapeEvidence", "controlSha256", "inputSha256")}
+                        row.update(status="not_probed", reason="no accepted XML shape")
                 row["attempts"] = attempts[name]
             rows[name] = row
         pending = retry
@@ -729,9 +768,9 @@ def collect(session, cases, path, size, progress=False):
                 print(f"{session.profile.version} {done}/{len(cases)} probes, {session.calls} calls, "
                       f"{mean:.2f} s/call, ETA {eta:.0f}s", flush=True)
         if len(rows) != len(chunk) or any(
-            (r["feature"], r["hostKind"], r["label"], r["controlSha256"])
-            != (c.key, c.host, c.label, fo.sha256_text(c.control))
-            or r["inputSha256"] not in {fo.sha256_text(v.variant) for v in (c, *c.alternatives)}
+            (r["feature"], r["hostKind"], r["label"]) != (c.key, c.host, c.label)
+            or (r["controlSha256"], r["inputSha256"]) not in {
+                (fo.sha256_text(v.control), fo.sha256_text(v.variant)) for v in (c, *c.alternatives)}
             for r, c in zip(rows, chunk)
         ):
             raise ValueError("checkpoint inputs changed")
@@ -1113,9 +1152,19 @@ def candidate_shapes(case):
             other = xml.replace("<xr:Common>", "").replace("</xr:Common>", "")
         elif case.kind == "LocalStringMapEntry":
             other = f"<{tag}>" + " ".join(re.findall(r"<v8:content>(.*?)</v8:content>", xml)) + f"</{tag}>"
+        elif case.kind == "Color":
+            other = xml.replace(' xsi:type="v8ui:Color"', "")
+        elif case.kind == "Font":
+            other = xml.replace(' ref="sys:DefaultGUIFont"', "")
+        elif case.kind == "Picture":
+            other = xml.replace("<xr:LoadTransparent>true</xr:LoadTransparent>", "")
+        elif case.kind == "Table":
+            other = f"<{tag}>" + xml.replace("<AutoTable ", "<Table ") + f"</{tag}>"
         else:
-            other = f"<{tag}><Value>{case.label}</Value></{tag}>"
+            raise ValueError("missing XML alternative for " + case.key)
         alt = replace(case, tag=tag, fragment=other, variant=case.variant.replace(xml, other, 1))
+    if case.key == "FormTypeLink.datapath":
+        alt = replace(alt, control=case.control.replace("TypeLink>", "LinkByType>"))
     if alt.variant == case.variant:
         raise ValueError(f"duplicate shape for {case.key}")
     return replace(case, alternatives=(alt,))
@@ -1224,7 +1273,8 @@ def build(work, meta, plan):
                 record["enumSource"] = meta["enumSources"][kind]
                 if kind in meta["literalSources"]:
                     record["literalSources"] = meta["literalSources"][kind]
-        controls = {fo.sha256_text(c.control): c.control for c in cases}
+        controls = {fo.sha256_text(v.control): v.control
+                    for c in cases for v in (c, *c.alternatives)}
         report = dict(schemaVersion=2, features=plan, platforms=[platform], provenance=meta["sources"],
                       controls=controls, enumSources=meta["enumSources"], enumDomains=meta["enums"],
                       literalSources=meta["literalSources"])
@@ -1421,44 +1471,34 @@ def pilot(args, meta, plan):
         print(f"{family}\t{kind}\t{host}\t{row['status']}\t{reason}\t"
               f"{' '.join(message.split())}\t{seconds:.3f}", flush=True)
 
-    skipped = dict(status="not_probed", reason="call budget exhausted")
-    incomplete = False
     try:
-        try:
-            controls = calibrate(session, cases)
-        except CallLimit:
-            controls = {}
-            incomplete = True
-        for host in sorted({c.host for c in cases}):
-            show("control", "-", host, controls.get(host, skipped),
-                 session.seconds / max(1, session.calls))
+        controls = calibrate(session, cases)
+        for host, control in controls.items():
+            show("control", "-", host, control, session.seconds / max(1, session.calls))
         for start in range(0, len(selected), args.batch_size):
             chunk = selected[start:start + args.batch_size]
             calls, seconds = session.calls, session.seconds
-            rows = []
-            if not incomplete:
-                try:
-                    rows = list(paired(session, chunk))
-                except CallLimit:
-                    incomplete = True
+            rows = list(paired(session, chunk))
             mean = (session.seconds - seconds) / max(1, session.calls - calls)
-            for case, row in zip(chunk, rows or [skipped] * len(chunk), strict=True):
+            for case, row in zip(chunk, rows, strict=True):
                 show(case.key.split(".")[0], case.kind, case.host, row, mean)
     finally:
         session.close()
         print(info["platform"], session.calls, "pilot calls")
-    return int(incomplete)
+    return int(session.exhausted)
 
 
 def call_estimate(cases, size):
     # Two calibration configurations, then one control and one variant
-    # configuration per batch and metadata context. A fallback needs only
-    # another variant import, save and export.
+    # configuration per batch and metadata context. Charge an additional
+    # control round when a fallback changes the nested baseline.
     initial, fallback = 6, 0
     for start in range(0, len(cases), size):
         chunk = cases[start:start + size]
         initial += 6 * len({c.kind == "FunctionalOption" for c in chunk})
         fallback += 3 * len({c.kind == "FunctionalOption" for c in chunk if c.alternatives})
+        if any(v.control != c.control for c in chunk for v in c.alternatives):
+            fallback += 3
     return initial, fallback
 
 
