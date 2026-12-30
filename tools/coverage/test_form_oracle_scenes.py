@@ -192,6 +192,30 @@ class ProbeTests(unittest.TestCase):
             value = case.label[5:]
             self.assertIn(f'<v8:variant xsi:type="v8:StandardPeriodVariant">{value}'
                           '</v8:variant>', case.variant)
+        # `Custom` carries two different real dates, so both are stored.
+        custom = next(c for c in cases if c.label == "enum_Custom")
+        self.assertEqual(re.findall(r"<v8:(startDate|endDate)>([^<]+)<", custom.variant),
+                         [("startDate", "2020-01-01T00:00:00"),
+                          ("endDate", "2020-02-01T00:00:00")])
+        # `LastMonth` derives its dates, so the probe supplies none at all.
+        last = next(c for c in cases if c.label == "enum_LastMonth")
+        self.assertNotIn("startDate", last.variant)
+        self.assertNotIn("endDate", last.variant)
+
+    def test_top_level_parent_is_a_design_time_reference_first(self):
+        """A reference value is spelled the way the repository writes one."""
+        cases = {c.label: c for c in self.cases
+                 if c.key == "DynamicListTableExtInfo.topLevelParent"}
+        self.assertEqual(set(cases), {"empty", "other"})
+        for label, owner in (("empty", scenes.CATALOG), ("other", scenes.OTHER_CATALOG)):
+            case = cases[label]
+            self.assertEqual(case.evidence, "candidate")
+            self.assertIn('xsi:type="xr:DesignTimeRef"', case.fragment)
+            self.assertIn(f"Catalog.{owner}.EmptyRef", case.fragment)
+            # The typed element, which the platform stored as a plain string,
+            # stays as the one alternative.
+            alternative, = case.alternatives
+            self.assertIn('xsi:type="cfg:CatalogRef.', alternative.fragment)
 
     def test_query_texts_are_two_valid_queries(self):
         cases = [c for c in self.cases if c.key == "DynamicListExtInfo.queryText"]
@@ -241,13 +265,16 @@ class ProbeTests(unittest.TestCase):
         """The record locator matches the measured name, so it must be unique."""
         for host in (scenes.ATTRIBUTE, scenes.TABLE):
             case = next(c for c in self.cases if c.host == host)
-            hits = [x for x in ET.fromstring(case.variant).iter() if x.get("name") == "ProbeTarget"]
+            root = ET.fromstring(case.variant)
+            hits = [x for x in root.iter() if x.get("name") == "ProbeTarget"]
             self.assertEqual(len(hits), 1, host)
             self.assertEqual(hits[0].tag.split("}")[-1], rest.HOST_TAG[host], host)
-            self.assertEqual(len(rest.record(fake.dynamic_list_record(ET.fromstring(case.control),
-                                                                      "instance"),
-                                             host, rest.target(ET.fromstring(case.control), host)
-                                             .get("id"))), 2, host)
+            # `record` walks the parsed body, not the text the fixture writes.
+            body = rest.fo.parse_brace_ast(
+                fake.dynamic_list_record(ET.fromstring(case.control), "instance"))
+            _, node = rest.record(
+                body, host, rest.target(ET.fromstring(case.control), host).get("id"))
+            self.assertIsInstance(node, list, host)
 
     def test_attribute_probes_bind_a_table_without_fields(self):
         """A probe that changes the fields of a list must not name one in the table."""
@@ -327,7 +354,7 @@ class RunTests(unittest.TestCase):
     BUILD = "8.5.4.9999"
 
     def test_run_and_build(self):
-        fake = Path(__file__).with_name("fake_form_ibcmd.py").resolve()
+        script = Path(__file__).with_name("fake_form_ibcmd.py").resolve()
         with tempfile.TemporaryDirectory(prefix="scene test ") as tmp:
             root = Path(tmp)
             exe = root / self.BUILD / "bin/ibcmd.exe"
@@ -340,7 +367,7 @@ class RunTests(unittest.TestCase):
             def session(*_):
                 obj = rest.Native(rest.replace(rest.profile(spec, root), ibcmd_path=sys.executable),
                                   work, 0, 30)
-                obj.executable = [sys.executable, str(fake)]
+                obj.executable = [sys.executable, str(script)]
                 obj.scene = scenes.SCENE
                 return obj
 
@@ -364,6 +391,20 @@ class RunTests(unittest.TestCase):
             self.assertEqual(manifest["scene"], scenes.SCENE)
             self.assertIn("DynamicListKeyType", manifest["enumSources"])
             self.assertIn("StandardPeriod", manifest["enumSources"])
+            # The built report carries the number -> property table, from the
+            # measured keys alone.
+            self.assertEqual(platform["bagKeyFeatures"]["DynamicListTable"]["5"],
+                             "DynamicListTableExtInfo.autoRefresh")
+            self.assertEqual(platform["bagKeyFeatures"]["DynamicListTable"]["16"],
+                             "DynamicListTableExtInfo.userSettingsGroup")
+            # The archived case keeps `bags`, so a rebuild reads the bags from
+            # the stored bodies without another native process.
+            rows, _, _ = rest.reconstruct(work / self.BUILD)
+            archived = [d for row in rows
+                        if row.get("feature") == "DynamicListTableExtInfo.autoRefresh"
+                        for d in row.get("bagDiffs", [])]
+            self.assertTrue(archived)
+            self.assertTrue(all(d["bagStart"] == fake.TABLE_BAG_SLOT for d in archived))
 
     def test_scene_collection_refuses_verify(self):
         with tempfile.TemporaryDirectory(prefix="scene test ") as tmp:
@@ -424,12 +465,13 @@ class BagTests(unittest.TestCase):
         change, = row["bagDiffs"]
         self.assertEqual(change["kind"], "bag")
         self.assertEqual(change["bagKey"], "AutoSaveUserSettings")
+        self.assertEqual(change["bagStart"], 1)
         self.assertEqual(change["control"], "<absent>")
         # The fixture stores one portable projection per property of the form.
         self.assertTrue(change["probe"].startswith('{"S","'), change["probe"])
         self.assertIn("AutoSaveUserSettings", change["probe"])
         self.assertIn("(AutoSaveUserSettings false)", change["probe"])
-        self.assertRegex(change["bagPath"], r"^\[\d+\]$")
+        self.assertEqual(change["bagPath"], f"[{fake.ATTRIBUTE_BAG_SLOT}]")
         summary = rest.summarize([row])
         self.assertEqual(summary["status"], "measured")
         key, = summary["bagPaths"]
@@ -481,11 +523,12 @@ class BagTests(unittest.TestCase):
                 '{"#",02023637-7868-4a5f-8576-835a76e0c9ba,{#base64:%s}}'
                 % base64.b64encode(raw).decode())
 
-        change = rest.bag_change("[14]", "Filter",
+        change = rest.bag_change("[14]", 1, "Filter",
                                  value("<Filter><Item>1</Item></Filter>"),
                                  value("<Filter><Item>2</Item></Filter>", b"\x41\xc2"))
         self.assertEqual(change["kind"], "bagDocument")
         self.assertEqual(change["bagKey"], "Filter")
+        self.assertEqual(change["bagStart"], 1)
         # Bytes the collector does not decode stay a header, never a guess.
         self.assertEqual(change["header"], {"control": {"length": 2, "hex": "41c1"},
                                             "probe": {"length": 2, "hex": "41c2"}})
@@ -493,6 +536,112 @@ class BagTests(unittest.TestCase):
         self.assertEqual(element["path"], "Filter.Item")
         self.assertEqual(element["control"]["text"], "1")
         self.assertEqual(element["probe"]["text"], "2")
+
+    # --- the two layouts the platform writes ------------------------------
+
+    def test_named_bag_counts_from_member_one(self):
+        """The attribute's settings are `{0,<count>,"Name",<value>,…}`."""
+        case = next(c for c in scene_cases() if c.host == scenes.ATTRIBUTE)
+        body = rest.fo.parse_brace_ast(
+            fake.dynamic_list_record(ET.fromstring(case.control), "instance"))
+        identifier = rest.target(ET.fromstring(case.control), scenes.ATTRIBUTE).get("id")
+        _, node = rest.record(body, scenes.ATTRIBUTE, identifier)
+        self.assertEqual(len(node), fake.ATTRIBUTE_BAG_SLOT + 1)
+        pairs = rest.named_bag(node[fake.ATTRIBUTE_BAG_SLOT])
+        self.assertIsNotNone(pairs)
+        self.assertEqual(node[fake.ATTRIBUTE_BAG_SLOT][0], "0")
+        self.assertEqual(node[fake.ATTRIBUTE_BAG_SLOT][1], str(len(pairs)))
+        self.assertEqual(len(node[fake.ATTRIBUTE_BAG_SLOT]), 2 + 2 * len(pairs))
+        self.assertTrue(all(isinstance(name, rest.fo.BraceString) for name, _ in pairs))
+
+    def test_table_bag_is_a_count_at_member_fifty_four(self):
+        """The table's record goes on behind an inline numbered bag."""
+        case = next(c for c in scene_cases()
+                    if c.host == scenes.TABLE and c.key == "DynamicListTableExtInfo.autoRefresh")
+        body = rest.fo.parse_brace_ast(
+            fake.dynamic_list_record(ET.fromstring(case.control), "instance"))
+        identifier = rest.target(ET.fromstring(case.control), scenes.TABLE).get("id")
+        _, node = rest.record(body, scenes.TABLE, identifier)
+        # The control names ten list properties, so the count is ten and the
+        # record goes on at 75, exactly as the platform wrote it.
+        self.assertEqual(node[fake.TABLE_BAG_SLOT], "10")
+        tail = fake.TABLE_BAG_SLOT + 1 + 2 * 10
+        self.assertEqual(tail, 75)
+        self.assertEqual(len(node), tail + 1)
+        self.assertEqual(node[tail], rest.fo.parse_brace_ast("{0,1,0}"))
+        keys = [int(node[fake.TABLE_BAG_SLOT + 1 + 2 * index]) for index in range(10)]
+        self.assertEqual(keys, [5, 6, 7, 8, 9, 10, 11, 12, 14, 20])
+        # A property the platform keeps in a fixed slot is not a bag pair.
+        self.assertNotIn(19, keys)
+
+    def test_changed_value_of_a_numbered_bag_is_its_key(self):
+        case = next(c for c in scene_cases()
+                    if c.key == "DynamicListTableExtInfo.autoRefresh" and c.label == "true")
+        row = self.measure(case)
+        self.assertEqual(row["status"], "measured")
+        self.assertFalse(row["diffs"])
+        change, = row["bagDiffs"]
+        self.assertEqual(change["kind"], "bag")
+        self.assertEqual(change["bagPath"], "")
+        self.assertEqual(change["bagStart"], fake.TABLE_BAG_SLOT)
+        self.assertEqual(change["bagKey"], "5")
+        self.assertEqual(change["control"], '{"B",0}')
+        self.assertEqual(change["probe"], '{"B",1}')
+        summary = rest.summarize([row])
+        self.assertEqual(summary["status"], "measured")
+        self.assertEqual(summary["bagPaths"], ["5"])
+        self.assertEqual(summary["bagKeyFeatures"], {"5": "DynamicListTableExtInfo.autoRefresh"})
+
+    def test_added_pair_of_a_numbered_bag_is_one_added_key(self):
+        case = next(c for c in scene_cases()
+                    if c.key == "DynamicListTableExtInfo.userSettingsGroup" and c.label == "other")
+        row = self.measure(case)
+        self.assertEqual(row["status"], "measured")
+        self.assertFalse(row["diffs"])
+        change, = row["bagDiffs"]
+        self.assertEqual(change["bagStart"], fake.TABLE_BAG_SLOT)
+        self.assertEqual(change["bagKey"], "16")
+        self.assertEqual(change["control"], "<absent>")
+        self.assertEqual(change["probe"], '{"N",28}')
+
+    def test_a_change_behind_a_bag_keeps_its_own_place(self):
+        """The record goes on behind the bag: a grown bag does not shift it."""
+        def body(pairs, tail):
+            members = ["55", "1", '"ProbeTarget"']
+            members += ["{0}" if index % 2 else "0"
+                        for index in range(fake.TABLE_BAG_SLOT - len(members))]
+            members += fake.numbered_bag(pairs) + [tail]
+            return rest.fo.parse_brace_ast("{" + ",".join(members) + "}")
+
+        control = body([(5, '{"B",0}'), (6, '{"N",60}')], "{0,1,0}")
+        probe = body([(5, '{"B",0}'), (6, '{"N",60}'), (16, '{"N",28}')], "{0,2,0}")
+        positional, bags = rest.bag_diff(control, probe)
+        # The tail is compared at its own place, not at the index the new pair
+        # pushed it to in the probe.
+        self.assertEqual([d["path"] for d in positional],
+                         [f"[{fake.TABLE_BAG_SLOT + 1 + 2 * 2}][1]"])
+        self.assertEqual(positional[0]["probe"], "2")
+        added, = bags
+        self.assertEqual(added["bagKey"], "16")
+
+    def test_two_bags_for_one_change_are_uncertain(self):
+        control = rest.fo.parse_brace_ast('{1,1,{"B",0},1,1,{"B",0}}')
+        probe = rest.fo.parse_brace_ast('{1,1,{"B",1},1,1,{"B",1}}')
+        with self.assertRaisesRegex(rest.Uncertain, "more than one property bag"):
+            rest.bag_diff(control, probe)
+
+    def test_a_list_that_only_looks_like_a_bag_is_not_one(self):
+        # The keys of a numbered bag ascend; a descending pair is no bag.
+        control = rest.fo.parse_brace_ast('{2,5,{"B",0},4,{"B",0}}')
+        probe = rest.fo.parse_brace_ast('{2,5,{"B",1},4,{"B",0}}')
+        positional, bags = rest.bag_diff(control, probe)
+        self.assertEqual(bags, [])
+        self.assertEqual([d["path"] for d in positional], ["[2][1]"])
+        # A named bag needs a quoted name; a number is not one.
+        self.assertIsNone(rest.named_bag(rest.fo.parse_brace_ast('{0,1,5,{"B",0}}')))
+        # A value must be typed; a bare number is not.
+        self.assertIsNone(rest.named_bag(rest.fo.parse_brace_ast('{0,1,"Name",5}')))
+        self.assertEqual(rest.bag_starts(rest.fo.parse_brace_ast('{2,5,"B",4,{"B",0}}')), {})
 
 
 class Stage1Tests(unittest.TestCase):

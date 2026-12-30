@@ -271,7 +271,7 @@ class Case:
     #: The one element between the host and the property, when a scene nests
     #: the property inside a settings block.
     container: str = ""
-    #: Read a property bag by its pair names instead of by the position of its
+    #: Read a property bag by its pair keys instead of by the position of its
     #: pairs. Stage 1 cases keep their archived positional records.
     bags: bool = False
 
@@ -521,35 +521,122 @@ def subtree(node):
 
 
 # ---------------------------------------------------------------------------
-# Property bags: a list whose own count declares its name/value pairs
+# Property bags: a declared count, then that many key/value pairs
 # ---------------------------------------------------------------------------
+#
+# The platform stores two shapes, and both are read by their own structure:
+#
+# * a named bag is its own list, `{0,<count>,"Name",<value>,…}`, with the
+#   count at member 1 and a string name for every pair -- the settings of a
+#   dynamic list attribute;
+# * a numbered bag sits inline in a longer record, `<count>,<key>,<value>,…`,
+#   with an ascending integer key for every pair and the rest of the record
+#   behind it -- a table's properties and a form root's.
+#
+# A pair value is always a typed value: a list led by one of the quoted type
+# letters. Only the count, the keys and the values decide that a list is a
+# bag; the feature that stores it never does.
 
-def bag_pairs(node):
-    """The name/value pairs of a property bag, or None.
+#: The quoted first members a stored typed value can begin with.
+VALUE_TYPES = frozenset({"S", "N", "B", "#", "U", "D", "R", "L"})
 
-    A bag is recognized by its own structure, never by the property it stores:
-    a declared count equal to the number of pairs that follow, a string name
-    and a typed list value for every pair. The settings of a dynamic list are
-    stored that way, so the position of a pair moves with the fields in use and
-    only its name identifies it.
+
+def typed_value(node):
+    """A stored typed value: a list led by one of the quoted type letters."""
+    return (isinstance(node, list) and bool(node)
+            and isinstance(node[0], fo.BraceString) and node[0].value in VALUE_TYPES)
+
+
+def pair_key(pair):
+    """The name or the number one bag pair declares."""
+    key, _ = pair
+    return key.value if isinstance(key, fo.BraceString) else key
+
+
+def bag_entries(node, start, count, *, named):
+    """The pairs of a bag whose count is `node[start]`, or None.
+
+    A pair is a key and a typed value. A named bag keys its pairs by string; a
+    numbered bag by an integer in ascending order, which a coincidence does
+    not reproduce. Nothing here asks which property a pair stores.
     """
-    if not isinstance(node, list) or len(node) < 3:
-        return None
-    count = node[0]
-    if not isinstance(count, str) or not count.isdigit():
-        return None
-    declared = int(count)
-    if declared < 1 or len(node) != 1 + 2 * declared:
+    if count < 0 or start < 0 or start + 1 + 2 * count > len(node):
         return None
     pairs = []
-    for index in range(declared):
-        name, value = node[1 + 2 * index], node[2 + 2 * index]
-        if not isinstance(name, fo.BraceString):
+    previous = None
+    for index in range(count):
+        key = node[start + 1 + 2 * index]
+        value = node[start + 2 + 2 * index]
+        if not typed_value(value):
             return None
-        if not (isinstance(value, list) and value and isinstance(value[0], fo.BraceString)):
-            return None
-        pairs.append((name, value))
+        if named:
+            if not isinstance(key, fo.BraceString):
+                return None
+        else:
+            if not isinstance(key, str) or not key.isdigit():
+                return None
+            number = int(key)
+            if previous is not None and number <= previous:
+                return None
+            previous = number
+        pairs.append((key, value))
     return pairs
+
+
+def named_bag(node):
+    """A named bag `{0,<count>,"Name",<value>,…}`: its count at member 1.
+
+    The declared count must account for the whole list, so a record that only
+    starts with a number is not one. An empty bag has a count of zero and no
+    pairs, which lets it meet the pairs of the other side.
+    """
+    if not isinstance(node, list) or len(node) < 2:
+        return None
+    if not isinstance(node[0], str) or not node[0].isdigit():
+        return None
+    count = node[1]
+    if not isinstance(count, str) or not count.isdigit():
+        return None
+    if len(node) != 2 + 2 * int(count):
+        return None
+    return bag_entries(node, 1, int(count), named=True)
+
+
+def bag_starts(node):
+    """Every member index at which `node` declares a numbered bag.
+
+    A count of zero is a start too, so an empty bag on one side can meet the
+    pairs of the other. The pairs must fit, so a stray number followed by
+    anything but ascending integer keys and typed values is not a start.
+    """
+    starts = {}
+    for index, member in enumerate(node):
+        if not isinstance(member, str) or not member.isdigit():
+            continue
+        pairs = bag_entries(node, index, int(member), named=False)
+        if pairs is not None:
+            starts[index] = pairs
+    return starts
+
+
+def inline_bag(before, after):
+    """The one numbered bag both records declare at the same start, with a change.
+
+    The start must be the same member on both sides: a number that only one
+    record carries is not evidence of a bag. A start whose pairs do not differ
+    explains no change and is skipped. Two starts that both explain one change
+    are not a guess, so the walk refuses them.
+    """
+    left, right = bag_starts(before), bag_starts(after)
+    found = []
+    for start in sorted(set(left) & set(right)):
+        if not left[start] and not right[start]:
+            continue
+        if bag_changes("", start, left[start], right[start]):
+            found.append((start, left[start], right[start]))
+    if len(found) > 1:
+        raise Uncertain("more than one property bag holds the change")
+    return found[0] if found else None
 
 
 def bag_key(change):
@@ -567,11 +654,12 @@ def names_wire(names):
 
 
 def bag_diff(control, probe, path=""):
-    """Positional changes outside a bag; inside one, one change per pair name.
+    """Positional changes outside a bag; inside one, one change per bag key.
 
     An inserted pair shifts every later position, so a positional comparison
     would report a region whose shape depends on the fields in use. The pairs
-    are compared as a mapping instead: an inserted pair is one added key.
+    are compared as a mapping instead: an inserted pair is one added key, and
+    the record behind the bag is compared at its own place, without the shift.
     """
     positional, bags = [], []
 
@@ -581,45 +669,62 @@ def bag_diff(control, probe, path=""):
         if not isinstance(before, list) or not isinstance(after, list):
             positional.extend(diff(before, after, path))
             return
-        pairs_before, pairs_after = bag_pairs(before), bag_pairs(after)
-        if pairs_before is not None and pairs_after is not None:
-            bags.extend(bag_changes(path, pairs_before, pairs_after))
+        named_before, named_after = named_bag(before), named_bag(after)
+        if named_before is not None and named_after is not None:
+            bags.extend(bag_changes(path, 1, named_before, named_after))
             return
-        if pairs_before is not None or pairs_after is not None or len(before) != len(after):
-            # One side is not a bag, or the list is not one: keep the position.
-            positional.extend(diff(before, after, path))
+        found = inline_bag(before, after)
+        if found is None:
+            if len(before) != len(after):
+                positional.extend(diff(before, after, path))
+                return
+            for index, (left, right) in enumerate(zip(before, after)):
+                visit(left, right, f"{path}[{index}]")
             return
-        for index, (left, right) in enumerate(zip(before, after)):
-            visit(left, right, f"{path}[{index}]")
+        start, pairs_before, pairs_after = found
+        bags.extend(bag_changes(path, start, pairs_before, pairs_after))
+        for index in range(start):
+            visit(before[index], after[index], f"{path}[{index}]")
+        # The record goes on behind the bag. A pair that grew it must not
+        # move the place of a member the probe did not touch.
+        head = start + 1
+        before_tail = before[head + 2 * len(pairs_before):]
+        after_tail = after[head + 2 * len(pairs_after):]
+        if len(before_tail) != len(after_tail):
+            positional.extend(diff(before_tail, after_tail, path))
+            return
+        for index, (left, right) in enumerate(zip(before_tail, after_tail)):
+            visit(left, right, f"{path}[{head + 2 * len(pairs_before) + index}]")
 
     visit(control, probe, path)
     return positional, bags
 
 
-def bag_changes(path, before, after):
-    """The pairs of one bag that were added, removed or changed, by name."""
-    control = {name.value: value for name, value in before}
-    probe = {name.value: value for name, value in after}
+def bag_changes(path, start, before, after):
+    """The pairs of one bag that were added, removed or changed, by key."""
+    control = {pair_key(pair): pair[1] for pair in before}
+    probe = {pair_key(pair): pair[1] for pair in after}
     if len(control) != len(before) or len(probe) != len(after):
-        raise Uncertain("property bag repeats a name")
-    changes = [bag_change(path, name, "<absent>", probe[name])
-               for name in (pair.value for pair, _ in after) if name not in control]
-    changes += [bag_change(path, name, control[name], "<absent>")
-                for name in (pair.value for pair, _ in before) if name not in probe]
-    changes += [bag_change(path, name, control[name], probe[name])
-                for name in (pair.value for pair, _ in before)
-                if name in probe and control[name] != probe[name]]
-    kept = [name for name in control if name in probe]
-    if kept != [name for name in probe if name in control]:
-        changes.append(dict(kind="bagOrder", path=path, bagPath=path, bagKey="",
-                            control=names_wire(kept),
-                            probe=names_wire(name for name in probe if name in control)))
+        raise Uncertain("property bag repeats a key")
+    changes = [bag_change(path, start, key, "<absent>", probe[key])
+               for key in (pair_key(pair) for pair in after) if key not in control]
+    changes += [bag_change(path, start, key, control[key], "<absent>")
+                for key in (pair_key(pair) for pair in before) if key not in probe]
+    changes += [bag_change(path, start, key, control[key], probe[key])
+                for key in (pair_key(pair) for pair in before)
+                if key in probe and control[key] != probe[key]]
+    kept = [pair_key(pair) for pair in before if pair_key(pair) in probe]
+    if kept != [pair_key(pair) for pair in after if pair_key(pair) in control]:
+        changes.append(dict(kind="bagOrder", path=path, bagPath=path, bagStart=start,
+                            bagKey="", control=names_wire(kept),
+                            probe=names_wire(pair_key(pair) for pair in after
+                                             if pair_key(pair) in control)))
     return changes
 
 
-def bag_change(path, name, control, probe):
+def bag_change(path, start, key, control, probe):
     """One pair of a property bag, compared as a value rather than a position."""
-    change = dict(kind="bag", path=path, bagPath=path, bagKey=name,
+    change = dict(kind="bag", path=path, bagPath=path, bagStart=start, bagKey=key,
                   control=wire(control), probe=wire(probe))
     if isinstance(control, list) and isinstance(probe, list):
         document = value_documents(control, probe)
@@ -1053,16 +1158,28 @@ def summarize(rows):
             for row in accepted if row["status"] == "measured" or row["label"] in defaults
             or row.get("xmlExport") == "present"
         }
+        # A pair that moved stores the literal just as a slot does, so the map
+        # keeps the whole domain of an enum the platform keeps in a bag.
+        for key, mapping in bag_values.items():
+            for label, change in mapping.items():
+                if label.startswith("enum_") and change["kind"] != "bagOrder":
+                    result["enumMap"].setdefault(label[5:], {})[key] = change["probe"]
     paths_key = "regionPaths" if status in ("region", "measured_container") else "slotPaths"
     result[paths_key] = sorted(values)
     result.update(status=status, controlWireByPath=control,
                   wireValuesByPath=values, observedDefaults=defaults)
     if bag_values:
-        # A bag member is a coordinate of its own: the bag and the pair name,
+        # A bag member is a coordinate of its own: the bag and the pair key,
         # so an inserted pair never moves another member's report.
         result["bagPaths"] = sorted(bag_values)
         result["bagControlByKey"] = bag_control
         result["bagValuesByKey"] = bag_values
+        # The number -> property table the reader needs, built only from a key
+        # whose pair actually moved in a measured probe. A pure reordering
+        # names no property, so it stays out of it.
+        result["bagKeyFeatures"] = {
+            key: first["feature"] for key, mapping in bag_values.items()
+            if any(change["kind"] != "bagOrder" for change in mapping.values())}
     if status == "multi_slot" or (status == "measured" and first["modelType"] in CHILD_KINDS):
         roles = slot_roles(result, accepted)
         result["slotRoles"] = roles
@@ -3122,9 +3239,20 @@ def assemble(info, rows, plan=None, scene=None):
                                     modelType=plan[EVENT_COLLECTION]["modelType"], xmlTag="Events",
                                     features={EVENT_COLLECTION: "owner"}))
         records.append(rec)
+    # The reader's number -> property table: one bag key names the feature that
+    # moved it, per host, and only where a measured probe moved it.
+    bag_keys = {}
+    for record in records:
+        for key, feature in record.pop("bagKeyFeatures", {}).items():
+            bag_keys.setdefault(record["hostKind"], {}).setdefault(key, set()).add(feature)
+    bag_key_features = {
+        host: {key: sorted(features)[0] if len(features) == 1 else sorted(features)
+               for key, features in sorted(keys.items())}
+        for host, keys in sorted(bag_keys.items())}
     return dict(info, records=records, stats=Counter(r["status"] for r in records),
                 pathBase=scene_module().path_base(scene),
                 insertionPoints=insertion_points(records),
+                bagKeyFeatures=bag_key_features,
                 canonicalTagOrders={h: fo.merge_tag_orders(seq) for h, seq in orders.items()})
 
 

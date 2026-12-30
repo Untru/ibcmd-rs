@@ -70,19 +70,40 @@ repository could not prove:
 
 ## Property bags and stored documents
 
-The settings of a dynamic list are not a positional layout. The attribute
-record holds a property bag: a declared count, then a name and a typed value
-in turn. The number and the place of the pairs depend on the fields in use, so
-a positional index such as `[14][57][1]` is worthless to a reader.
+The settings of a dynamic list are not a positional layout. The platform
+stores two bag shapes, and both are read by their own structure:
 
-A bag is recognized by its own structure — the declared count equals the
-number of name/value pairs, every name is a string and every value is a typed
-list — never by the feature that stores it. Inside a bag the pairs are
-compared as a mapping: an inserted pair is one added key with its own name,
-not a region that covers every later pair. The record of a scene case reports
-`bagPath` (the position of the bag), `bagKey` (the name of the pair) and the
-wires of the value, in `bagPaths`, `bagControlByKey` and `bagValuesByKey`;
+* a **named bag** is its own list, `{0,<count>,"Name",<value>,…}`: member 0 is
+  a leading number, member 1 the count, then a string name and a typed value
+  in turn. The width is exactly `2 + 2 * count`. A dynamic list attribute
+  keeps its settings this way at member 14 of its record;
+* a **numbered bag** sits inline in a longer record, `<count>,<key>,<value>,…`:
+  the count, then an ascending integer key and a typed value for every pair,
+  and the rest of the record behind them. A table's properties are such a bag
+  at member 54 of its record (the record goes on at 75 with `{0,1,0}`), and a
+  form root's at member 18.
+
+A typed value is a list led by one of the quoted type letters (`"S"`, `"N"`,
+`"B"`, `"#"`, `"U"`, `"D"`, `"R"`, `"L"`). Only the count, the keys and the
+values decide that a list is a bag — never the feature that stores it. The
+inline search needs the same start on both sides, so a stray number does not
+become a bag; an empty bag (count 0) on one side meets the pairs of the other;
+two starts that both explain one change make the case `Uncertain` rather than
+a guess.
+
+Inside a bag the pairs are compared as a mapping: an inserted pair is one
+added key with its own key, not a region that covers every later pair. A
+change behind an inline bag is compared at its own place, without the shift
+the grown bag causes. The record of a scene case reports `bagPath` (the
+record-relative path of the list, `""` for the record itself), `bagStart` (the
+member holding the count), `bagKey` (the name or the number of the pair) and
+the wires of the value, in `bagPaths`, `bagControlByKey` and `bagValuesByKey`;
 `slotPaths` keeps only the changes outside a bag.
+
+Every bag key is linked with the feature that moved it, so a reader gets the
+number → property table without parsing a position. The table is built only
+from measured pairs, per host, in `bagKeyFeatures`; a key two features claim
+is published as a list instead of a name.
 
 `calculatedFields`, `fields` and `parameters` are stored in the key
 `ServerState` as base64 of a few header bytes followed by a
@@ -96,7 +117,9 @@ their hex.
 
 A stage 1 case keeps its present positional record byte for byte: only a case
 that declares `bags` is read this way, so the committed reference data does
-not move.
+not move. The flag is part of the archived case, so `reconstruct` and `build`
+read the bags of a finished collection from the stored bodies without another
+native run.
 
 ## Enum domains
 

@@ -66,23 +66,65 @@ changes which fields the list offers.
 
 ### Requirement: Property bags
 
-The collector SHALL read a stored property bag by the names of its pairs and
-SHALL recognize a bag by its own structure — a declared count equal to the
-number of name/value pairs, a string name and a typed list value for every
-pair — never by the feature that stores it.
+The collector SHALL read a stored property bag by its pair keys and SHALL
+recognize a bag by its own structure — a declared count followed by that many
+key/value pairs, every value a typed list, and the key a string (a named bag)
+or an ascending integer (a numbered bag) — never by the feature that stores
+it. A named bag is its own list and starts at member 1; a numbered bag starts
+at any member of a record and the record goes on behind it.
 
-#### Scenario: Inserted pair
+#### Scenario: Inserted pair of a named bag
 
-- **GIVEN** a control body and a probe body whose bag differs by one inserted pair
+- **GIVEN** a control body and a probe body whose named bag differs by one inserted pair
 - **WHEN** the pair is measured
 - **THEN** the report names the bag and the inserted key with the wires of its value
 - **AND** no region and no position of another pair is reported
+
+#### Scenario: Changed value of a numbered bag
+
+- **GIVEN** a table whose inline numbered bag holds a different value for one key
+- **WHEN** the pair is measured
+- **THEN** the report carries the bag path (empty for the record itself), the
+  member holding the count, the key and the two wires
+
+#### Scenario: Change behind a grown bag
+
+- **GIVEN** a numbered bag that gained a pair and a record member behind it that changed
+- **WHEN** the pair is measured
+- **THEN** the added key and the later member are reported at their own places
+- **AND** no region covers the shift the new pair caused
+
+#### Scenario: Two candidates
+
+- **GIVEN** a control body and a probe body where two numbered bags both explain the change
+- **WHEN** the pair is measured
+- **THEN** the case is `Uncertain`, not a guess
+
+#### Scenario: A list that only looks like a bag
+
+- **GIVEN** a list whose count, keys or values do not form a bag
+- **WHEN** the pair is measured
+- **THEN** it is read by position as before
+
+#### Scenario: Number to property
+
+- **GIVEN** measured pairs of a numbered bag, each moved by one feature
+- **WHEN** the report is built
+- **THEN** `bagKeyFeatures` links every measured key of a host with its feature
+- **AND** a key no measured probe moved is not linked
 
 #### Scenario: Positional record of a stage 1 case
 
 - **GIVEN** a stage 1 case, whose record is read by position
 - **WHEN** the report is built
 - **THEN** its record is the one the committed reference data holds, byte for byte
+
+#### Scenario: Finished collection rebuilt
+
+- **GIVEN** a work directory collected with a scene
+- **WHEN** its report is built or reconstructed
+- **THEN** the bag result comes from the stored bodies
+- **AND** no native process runs
 
 ### Requirement: Stored documents
 

@@ -365,6 +365,24 @@ PERIOD_CUSTOM = (
     '</Period>'
 )
 
+#: The period probes the platform answered. `Custom` carries two different
+#: real dates, so both dates are stored and a change of either one is visible.
+#: `LastMonth` carries no dates at all: the platform derives them, and the
+#: empty pair only made it store `Custom` and change nothing. A date the
+#: platform drops stays reported as dropped, never as a measured slot.
+PERIOD_PROBES = {
+    "Custom": (
+        '<Period>\n'
+        '\t<v8:variant xsi:type="v8:StandardPeriodVariant">Custom</v8:variant>\n'
+        '\t<v8:startDate>2020-01-01T00:00:00</v8:startDate>\n'
+        '\t<v8:endDate>2020-02-01T00:00:00</v8:endDate>\n'
+        '</Period>'),
+    "LastMonth": (
+        '<Period>\n'
+        '\t<v8:variant xsi:type="v8:StandardPeriodVariant">LastMonth</v8:variant>\n'
+        '</Period>'),
+}
+
 TABLE_DEFAULTS = {
     "CommandBarLocation": "<CommandBarLocation>None</CommandBarLocation>",
     "AutoRefresh": "<AutoRefresh>false</AutoRefresh>",
@@ -644,10 +662,9 @@ def probes(literals):
         add("DynamicListTableExtInfo.choiceFoldersAndItems", TABLE, "automatic", "enum_" + value,
             table={"ChoiceFoldersAndItems": _element("ChoiceFoldersAndItems", value)})
 
-    for value in literals["StandardPeriod"]:
-        period = (f'<Period>\n\t<v8:variant xsi:type="v8:StandardPeriodVariant">{value}</v8:variant>\n'
-                  '\t<v8:startDate>0001-01-01T00:00:00</v8:startDate>\n'
-                  '\t<v8:endDate>0001-01-01T00:00:00</v8:endDate>\n</Period>')
+    for value, period in PERIOD_PROBES.items():
+        if value not in literals["StandardPeriod"]:
+            raise ValueError("the StandardPeriod domain lacks " + value)
         add("DynamicListTableExtInfo.period", TABLE, "automatic", "enum_" + value,
             table={"Period": period})
 
@@ -655,11 +672,18 @@ def probes(literals):
         add("DynamicListTableExtInfo.updateOnDataChange", TABLE, "automatic", "enum_" + value,
             table={"UpdateOnDataChange": _element("UpdateOnDataChange", value)})
 
-    for label, reference in (("ref", EMPTY_REF), ("dangling", OTHER_REF)):
-        parent = f'<TopLevelParent xsi:type="cfg:CatalogRef.{CATALOG}">{reference}</TopLevelParent>'
+    # A reference value is spelled the way the repository writes one to an
+    # empty catalogue item: a design-time reference, which the platform
+    # resolves to the type and the value. The typed element was stored as a
+    # plain string instead, so it stays as the candidate alternative.
+    for label, owner, reference in (("empty", CATALOG, EMPTY_REF),
+                                    ("other", OTHER_CATALOG, OTHER_REF)):
+        parent = (f'<TopLevelParent xsi:type="xr:DesignTimeRef">'
+                  f'Catalog.{owner}.EmptyRef</TopLevelParent>')
         add("DynamicListTableExtInfo.topLevelParent", TABLE, "automatic", label,
             table={"TopLevelParent": parent},
-            alternative=f"<TopLevelParent>{reference}</TopLevelParent>")
+            alternative=(f'<TopLevelParent xsi:type="cfg:CatalogRef.{CATALOG}">'
+                         f'{reference}</TopLevelParent>'))
 
     # Both reference properties name an item of the form. A name no item
     # declares is not a refusal: the platform stores the id it happens to

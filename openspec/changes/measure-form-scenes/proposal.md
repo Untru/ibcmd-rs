@@ -22,7 +22,9 @@ untouched. `--scene` selects it; without the option the collector plans and
 runs exactly what it planned and ran before.
 
 The first collection on 8.3.27.2214, 8.5.1.1621 and 8.5.4.2145 showed that the
-settings of a list are stored as a property bag whose pairs are named, and
-that three of them are stored as an XML document inside a base64 value. The
-report reads a bag by pair name and a document by element, so a change no
-longer appears as a position that moves with every inserted pair.
+settings of a list are stored as a property bag: a named bag at member 14 of
+the attribute record, and a numbered inline bag at member 54 of a table record
+whose record goes on behind it. Three of the values are stored as an XML
+document inside a base64 value. The report reads a bag by pair key and a
+document by element, so a change no longer appears as a position that moves
+with every inserted pair.
