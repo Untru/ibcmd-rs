@@ -95,7 +95,8 @@ PLACES = {
     GEO + "borderColor": dict(place={"GeographicalSchemaField": ["[39][7]"]},
                               note="Complete border colour record."),
     "Form.conditionalAppearance": dict(place={"ConditionalAppearanceForm": ["[3][4]"]}, regionStart=True,
-                                       note="Start of conditional appearance after the attributes in this probe."),
+                                       note="Conditional appearance is a range, from this member (its count) to the end of "
+                                            "[3], after the attributes. The container values show the range in added braces."),
 }
 
 
@@ -104,7 +105,7 @@ def with_places(inventory):
     result = dict(inventory)
     for key, declaration in PLACES.items():
         row = inventory.get(key, {})
-        if row.get("account") == "scene" and "place" not in row:
+        if row.get("account") == "scene":
             result[key] = dict(row, **declaration)
     return result
 
