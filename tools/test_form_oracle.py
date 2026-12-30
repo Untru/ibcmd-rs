@@ -14,6 +14,7 @@ import form_oracle as fo  # noqa: E402
 import form_oracle_rest as rest  # noqa: E402
 import form_oracle_scenes_forms as scenes  # noqa: E402
 import form_oracle_settings as settings_scene  # noqa: E402
+import form_oracle_cells as cells_scene  # noqa: E402
 
 
 class TestSceneProbes(unittest.TestCase):
@@ -292,7 +293,7 @@ class TestSettingsScene(unittest.TestCase):
             self.assertEqual(set(cases), {"first", "second"})
             first, second = cases["first"], cases["second"]
             self.assertNotIn("<Settings", first.control)
-            self.assertEqual(first.fragment, settings_scene.CONTENTS[key][0])
+            self.assertEqual(first.fragment, settings_scene.contents("2.20")[key][0])
             self.assertTrue(first.fragment.startswith("<Settings ")
                             and first.fragment.endswith("</Settings>"))
             self.assertIn('xsi:type="', first.fragment)
@@ -367,8 +368,7 @@ class TestSettingsScene(unittest.TestCase):
                               '{#base64:77u/PEludGVybmFsLz4=}}',
                      "Appearance": '"Appearance",{"#",93de27ad-a2d8-4b10-a82b-483c9b0648fe,'
                                    '{#base64:77u/PEludGVybmFsLz4=}}'}
-        expected = {label: keys[0] for label, keys in settings_scene.LIST_KEYS.items() if keys}
-        self.assertTrue(all(len(keys) == 1 for keys in settings_scene.LIST_KEYS.values() if keys))
+        expected = settings_scene.LIST_KEYS
         cases = {c.label: c for c in self.cases if c.key == "DynamicListExtInfo.listSettings"}
         self.assertEqual(set(cases), {label for label, *_ in settings_scene.LIST_PROBES}
                          | {settings_scene.LIST_EMPTY})
@@ -382,6 +382,9 @@ class TestSettingsScene(unittest.TestCase):
             self.assertIn(settings_scene.FILTER_ID, case.control)
             self.assertIn(case.fragment, case.variant)
             self.assertNotIn(case.fragment, case.control)
+            if label == "itemsPresentation":
+                # Without its type the import refuses the whole form.
+                self.assertIn('xsi:type="v8:LocalStringType"', case.fragment)
             if label == settings_scene.LIST_EMPTY:
                 # A bare <ListSettings/> writes all seven entries.
                 self.assertEqual(self.list_parts(case.variant), {})
@@ -392,14 +395,21 @@ class TestSettingsScene(unittest.TestCase):
                 changed = [name for name in set(control_parts) | set(variant_parts)
                            if control_parts.get(name) != variant_parts.get(name)]
                 self.assertEqual(len(changed), 1, label)
-                key = expected.get(label, "ProbeKey")
-                extra = (documents.get(key, '"ProbeKey",{"N",1}'),)
-                paths = ["[14][1]." + key]
+                if label == "itemsUserSettingID":
+                    # Measured: the id alone, with the view mode Normal, stores
+                    # nothing, so the body equals the control.
+                    control = self.list_record(case, ())
+                    _, record, _ = self.published(case, control, control)
+                    self.assertEqual(record["status"], "no_storage_change", label)
+                    continue
+                keys = expected[label] or ("ProbeKey",)
+                extra = tuple(documents.get(key, '"%s",{"N",1}' % key) for key in keys)
+                paths = ["[14][1]." + key for key in keys]
             control = self.list_record(case, ())
             _, record, platform = self.published(case, control, self.list_record(case, extra))
             self.assertEqual(record["status"], "measured_bag", label)
             self.assertEqual(record["place"], ["[14]"])
-            self.assertEqual(record["bagPaths"], paths, label)
+            self.assertEqual(record["bagPaths"], sorted(paths), label)
             self.assertEqual(platform["bagKeyFeatures"],
                              {"DynamicListAttribute":
                               {path: "DynamicListExtInfo.listSettings" for path in paths}})
@@ -413,14 +423,17 @@ class TestSettingsScene(unittest.TestCase):
         accounts = {}
         for row in plan.values():
             accounts[row["account"]] = accounts.get(row["account"], 0) + 1
-        self.assertEqual(accounts, {"phase0": 589, "supplement": 189, "scene": 73,
+        self.assertEqual(accounts, {"phase0": 589, "supplement": 186, "scene": 76,
                                     "not_stored": 28, "transient": 18, "not_probed": 13,
                                     "stage1": 9})
         # The 326 features of the stage 1 remainder keep their total: the ten
-        # of this scene move between accounts, they do not leave the set.
+        # of this scene and the three of the cells scene move between accounts,
+        # they do not leave the set.
         self.assertEqual(sum(1 for row in plan.values() if row["group"] != "phase0"), 326)
         self.assertEqual({key for key, row in plan.items() if row.get("scene") == "settings"},
                          set(settings_scene.FEATURES))
+        self.assertEqual({key for key, row in plan.items() if row.get("scene") == "cells"},
+                         set(cells_scene.FEATURES))
         for key in settings_scene.FEATURES:
             self.assertEqual(plan[key]["account"], "scene")
             self.assertNotIn("status", plan[key])
@@ -440,6 +453,180 @@ class TestSettingsScene(unittest.TestCase):
                     self.assertEqual(root.tag.split("}")[-1], "Form")
                     rest.target(root, case.host)
                     rest.host_node(rest.target(root, case.host), case.container)
+
+    def test_later_build_element(self):
+        """2.22 exports one Gantt chart member the older builds do not know."""
+        element = "<d4p1:intervalEditStep>Auto</d4p1:intervalEditStep>"
+        for version, present in (("2.20", False), ("2.21", False), ("2.22", True)):
+            cases = scenes.cases(self.plan, version, self.domains, "settings")
+            gantt = next(c for c in cases if c.key == "GanttChartExtInfo.ganttChart")
+            self.assertEqual(element in gantt.variant, present, version)
+            # One shape file: the element is inserted, not kept in a second copy.
+            self.assertEqual(gantt.variant.count("<d4p1:intervalEditStep>"), int(present))
+
+
+class TestCellsScene(unittest.TestCase):
+    """The `cells` scene: one cell of a stored form body, patched in a saved .cf."""
+
+    UUID = "9f1c5a7e-1d2b-4c3d-8e4f-5a6b7c8d9e0f"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plan = scenes.plan(rest.inventory(), "cells")
+        cls.domains = scenes.declare_domains(rest.domains(), "cells")
+        cls.cases = scenes.cases(cls.plan, "2.20", cls.domains, "cells")
+
+    def case(self, key, label):
+        case, = [c for c in self.cases if (c.key, c.label) == (key, label)]
+        return case
+
+    def body(self, value, index=70, group=None):
+        """A body whose record of `ProbeTarget` carries `value` in the cell."""
+        cells = ["0"] * (index + 1)
+        cells[index] = value
+        if group is not None:
+            group = int(group)
+            members = ["0"] * (max(group, 2) + 1)
+            members[group] = "{" + ",".join(cells) + "}"
+        else:
+            members = cells
+        members[0], members[1], members[2] = "37", '{"#",' + self.UUID + ',1}', '"ProbeTarget"'
+        record = "{" + ",".join(members) + "}"
+        # The root member 1 is the list of records, so a record sits at [1][0].
+        return dict(raw_body="{4,{" + record + "},module,{1}}")
+
+    @staticmethod
+    def export(element):
+        body = "" if element is None else element
+        return ('<Form xmlns="http://v8.1c.ru/8.3/xcf/logform">'
+                '<AutoCommandBar name="ProbeTarget" id="-1">' + body + "</AutoCommandBar></Form>")
+
+    def published(self, case, anchor, control, variant, exported, answered):
+        """One row through the tool's own classification to its record."""
+        case = rest.replace(case, anchor=anchor)
+        row = rest.measure(case, dict(control, exported_xml=self.export(exported)),
+                           dict(variant, exported_xml=self.export(answered)), None)
+        # The declared place is the cell's path inside the record; the synthetic
+        # body nests the record at [1][0], so the record is asked for that path.
+        plan = {k: (dict(v, place={v["hosts"][0]: [anchor]}) if k == case.key else v)
+                for k, v in self.plan.items()}
+        platform = rest.assemble({}, [row], plan, "cells")
+        record, = platform["records"]
+        return row, record
+
+    def answered(self, key, value):
+        return ("<AppearanceMode>UsualGroup</AppearanceMode>" if value == "2"
+                else "<AppearanceMode>Auto</AppearanceMode>") if key.endswith("appearanceMode") \
+            else ("<FixInCard>false</FixInCard>" if value == "0" else "")
+
+    def test_cell_records(self):
+        for key in cells_scene.FEATURES:
+            group, index, control = cells_scene.CONTROL[key]
+            value = cells_scene.PROBES[key][0][0]
+            case = next(c for c in self.cases if c.key == key)
+            label = case.label
+            place = ("[" + group + "]" if group else "") + f"[{index}]"
+            self.assertEqual(self.plan[key]["place"], {case.host: [place]}, key)
+            anchor = "[1][0]" + place
+            row, record = self.published(case, anchor,
+                                         self.body(control, index, group or None),
+                                         self.body(value, index, group or None),
+                                         "<AppearanceMode>CommandBar</AppearanceMode>"
+                                         if key.endswith("appearanceMode") else "<FixInCard>true</FixInCard>",
+                                         self.answered(key, value))
+            self.assertEqual(row["status"], "measured_export", key)
+            self.assertEqual(record["status"], "measured_export", key)
+            self.assertEqual(record["slotPaths"], [anchor], key)
+            self.assertEqual(record["controlWireByPath"][anchor], control, key)
+            self.assertEqual(record["wireValuesByPath"][anchor][label], value, key)
+            self.assertEqual(record["place"], [anchor], key)
+            self.assertEqual(row["cell"]["path"], anchor)
+            # The export's answer is published by name and value, not by text.
+            self.assertEqual([c["path"] for c in row["exportChanges"]],
+                             ["Form.AutoCommandBar." + cells_scene.FEATURES[key][1]], key)
+
+    def test_no_change_and_unproven(self):
+        case = self.case("FormField.fixInCard", "0")
+        anchor = "[1][0][70]"
+        # The body moved, the export answered nothing: the property is not exported.
+        row, record = self.published(case, anchor, self.body("1"), self.body("0"),
+                                     "<FixInCard>true</FixInCard>", "<FixInCard>true</FixInCard>")
+        self.assertEqual(row["status"], "no_storage_change")
+        self.assertEqual(record["status"], "no_storage_change")
+        self.assertEqual(record["observedDefaults"], ["0"])
+        # Two elements differ: the cell cannot be tied to one property.
+        two = ('<Form xmlns="http://v8.1c.ru/8.3/xcf/logform">'
+               '<AutoCommandBar name="ProbeTarget" id="-1"><FixInCard>false</FixInCard>'
+               '<AppearanceMode>Auto</AppearanceMode></AutoCommandBar></Form>')
+        row = rest.measure(rest.replace(case, anchor=anchor),
+                           dict(self.body("1"), exported_xml=self.export("<FixInCard>true</FixInCard>")),
+                           dict(self.body("0"), exported_xml=two), None)
+        self.assertEqual(row["status"], "unproven")
+        self.assertIn("more than one element", row["reason"])
+        # A body whose cell did not move proves nothing either.
+        row = rest.measure(rest.replace(case, anchor=anchor), self.body("1"), self.body("1"), None)
+        self.assertEqual(row["status"], "ambiguous")
+
+    def test_absent_cell(self):
+        """A build whose record has no such cell publishes the absence, not a guess."""
+        case = self.case("FormField.fixInCard", "0")
+        reason = "the record of ProbeTarget has no cell [70] on this build"
+        row = rest.measure(rest.replace(case, absent=reason), None, None, None)
+        self.assertEqual(row["status"], "absent")
+        self.assertIn("[70]", row["reason"])
+        platform = rest.assemble({}, [row], self.plan, "cells")
+        record, = platform["records"]
+        self.assertEqual(record["status"], "absent")
+        self.assertTrue(record["reason"])
+
+    def test_patched_body_changes_one_cell(self):
+        """The patch rewrites the named cell and leaves every other byte alone."""
+        body = self.body("1")["raw_body"]
+        path = (1, 0, 70)
+        patched = cells_scene.edited(body, path, "0")
+        self.assertEqual(len(body), len(patched))
+        before = {p: body[a:b] for p, a, b in cells_scene.spans(body)}
+        after = {p: patched[a:b] for p, a, b in cells_scene.spans(patched)}
+        self.assertEqual(sorted(before), sorted(after))
+        scalars = {p for p in before if not before[p].startswith("{")}
+        self.assertEqual({p for p in scalars if before[p] != after[p]}, {path})
+        self.assertEqual((before[path], after[path]), ("1", "0"))
+        self.assertEqual(cells_scene.leaf(cells_scene.node_at(fo.parse_brace_ast(patched), path)), "0")
+        # The record and its cell are found by name, not by a hard-coded offset.
+        tree = fo.parse_brace_ast(body)
+        self.assertEqual(cells_scene.cell_path(tree, "", 70), path)
+        self.assertIsNone(cells_scene.cell_path(tree, "", 200))
+        nested = fo.parse_brace_ast(self.body("1", 3, 20)["raw_body"])
+        self.assertEqual(cells_scene.cell_path(nested, "20", 3), (1, 0, 20, 3))
+
+    def test_accounts(self):
+        self.assertEqual(set(cells_scene.FEATURES) & set(self.plan), set(cells_scene.FEATURES))
+        for key in cells_scene.FEATURES:
+            self.assertEqual(self.plan[key]["account"], "scene")
+            self.assertEqual(self.plan[key]["scene"], "cells")
+            self.assertNotIn("status", self.plan[key])
+            self.assertNotIn("reason", self.plan[key])
+        self.assertEqual({c.key for c in self.cases}, set(cells_scene.FEATURES))
+        self.assertEqual(len(self.cases), 8)
+        # The scene's status counts as a measured one for the merged report.
+        self.assertIn("measured_export", rest.SUCCESSFUL)
+
+    def test_forms_are_well_formed(self):
+        for version in ("2.20", "2.21", "2.22"):
+            cases = scenes.cases(self.plan, version, self.domains, "cells")
+            self.assertEqual(len(cases), 8)
+            for case in cases:
+                self.assertIn(f'version="{version}"', case.control)
+                for xml in (case.control, case.variant):
+                    root = ET.fromstring(xml)
+                    self.assertEqual(root.tag.split("}")[-1], "Form")
+                    # Exactly one element of the probed kind carries the probe name.
+                    rest.target(root, case.host)
+                    names = [x.get("name") for x in root.iter() if x.get("name")]
+                    self.assertEqual(len(names), len(set(names)), case.key)
+                    # An addition names an element the form has.
+                    for item in root.iter("{http://v8.1c.ru/8.3/xcf/logform}Item"):
+                        self.assertIn(item.text, names, case.key)
 
 
 class TestFormOracle(unittest.TestCase):

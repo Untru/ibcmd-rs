@@ -91,66 +91,70 @@ ROOT_SHIFT = " The position is for this control and shifts with bag size and chi
 PLACES = {
     "Button.parameter": dict(
         place={"Button": ["[33]"]},
-        note="Expected: the button record keeps the command parameter's typed value at [33]. "
-             "An unset parameter is {\"U\"}; a metadata reference is {\"#\"," + OBJECT_REF
+        note="The button record keeps the command parameter's typed value at [33]. An unset "
+             "parameter is {\"U\"}; a metadata reference is {\"#\"," + OBJECT_REF
              + ",<uuid>} and a type description {\"#\"," + TYPE_DESCRIPTION + ",...}. The object "
              "uuid is the one the import assigns, so it is published as <uuid>."),
     "Addition.source": dict(
         place={kind: ["[19]"] for kind in ADDITIONS},
-        note="Expected: the addition record keeps {<parent table id>,<type>} at [19], {-1,-1} "
-             "when the addition names no source. Expected type codes: "
-             "SearchStringRepresentation 0, ViewStatusRepresentation 1, SearchControl 2. The "
-             "probe names one of two tables, so the first cell is proved to follow the XML."),
+        note="The addition record keeps {<parent table id>,<type>} at [19], {-1,-1} when the "
+             "addition names no source. Type: SearchStringRepresentation 0, "
+             "ViewStatusRepresentation 1, SearchControl 2. The probe names one of two tables, "
+             "so the first cell is proved to follow the XML."),
     "ChartExtInfo.chart": dict(
         place={"ChartSettingsAttribute": ["[14]"]},
-        note="Expected: the attribute bag keeps key \"Chart\" with the accepted "
+        note="The attribute bag keeps key \"Chart\" with the accepted "
              "form_oracle_settings_shapes/Chart.xml as {\"#\","
              "3543ef08-3316-4f7e-9447-0cd0a1cbf1d5,<document>}."),
     "GanttChartExtInfo.ganttChart": dict(
         place={"GanttChartSettingsAttribute": ["[14]"]},
-        note="Expected: the attribute bag keeps key \"GanttChart\" with the accepted "
+        note="The attribute bag keeps key \"GanttChart\" with the accepted "
              "form_oracle_settings_shapes/GanttChart.xml as {\"#\","
              "3a6e63bf-16aa-42eb-b48c-2fff9670ad2f,<document>}; the document nests the chart "
-             "record."),
+             "record. 2.22 exports one more member of it, <d4p1:intervalEditStep>, which 2.20 "
+             "and 2.21 do not know, so only that build's fragment carries it."),
     "DendrogramExtInfo.dendrogram": dict(
         place={"DendrogramSettingsAttribute": ["[14]"]},
-        note="Expected: the attribute bag keeps key \"Dendrogram\" with the accepted "
+        note="The attribute bag keeps key \"Dendrogram\" with the accepted "
              "form_oracle_settings_shapes/Dendrogram.xml as {\"#\","
              "2957f638-fc52-4bbb-9bd5-614550730ca6,<document>}."),
     "PlannerExtInfo.plannerSettings": dict(
         place={"PlannerSettingsAttribute": ["[14]"]},
-        note="Expected: the attribute bag keeps key \"Planner\" with the accepted "
+        note="The attribute bag keeps key \"Planner\" with the accepted "
              "form_oracle_settings_shapes/Planner.xml as {\"#\","
              "43dc7f37-5b1d-42a7-8f28-f545080d0255,<document>}."),
     "GeographicalSchemaExtInfo.geographicalSchema": dict(
         place={"GeographicalSchemaSettingsAttribute": ["[14]"]},
-        note="Expected: the attribute bag keeps key \"GeographicalMap\" with the accepted "
+        note="The attribute bag keeps key \"GeographicalMap\" with the accepted "
              "form_oracle_settings_shapes/GeographicalSchema.xml as {\"#\","
              "95de81b0-81c3-4936-9dbb-6400e5c90378,<document>}. That document carries its "
              "settings as attributes of <Settings>."),
     "GraphicalSchemeExtInfo.graphicalScheme": dict(
         place={"GraphicalSchemeSettingsAttribute": ["[14]"]},
-        note="Expected: the attribute bag keeps key \"Flowchart\" with the accepted "
+        note="The attribute bag keeps key \"Flowchart\" with the accepted "
              "form_oracle_settings_shapes/FlowchartContextType.xml as {\"#\","
              "4af83795-fc2a-48cd-9bea-ce665789a62c,<document>}."),
     "SpreadsheetDocumentExtInfo.spreadsheetData": dict(
         place={"SpreadsheetDocumentSettingsAttribute": ["[14]"]},
-        note="Expected: the attribute bag keeps key \"Moxel\" with the accepted spreadsheet "
+        note="The attribute bag keeps key \"Moxel\" with the accepted spreadsheet "
              "document as {\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f,<document>}; the two "
              "variants differ in one cell's text."),
     "DynamicListExtInfo.listSettings": dict(
         place={lists.ATTRIBUTE: ["[14]"]},
-        note="Expected keys: \"Filter\", \"Order\", \"Appearance\", \"Group\", "
+        note="Keys: \"Filter\", \"Order\", \"Appearance\", \"Group\", "
              "\"GroupSelectedSettingId\", \"GroupSelectedSettingViewMode\" and "
-             "\"GroupSelectedSettingPresentation\". <dcsset:filter> gives Filter, "
-             "<dcsset:order> Order and <dcsset:conditionalAppearance> Appearance, each a "
-             "document of its own kind uuid. A <dcsset:item "
-             "xsi:type=\"dcsset:StructureItemGroup\"> with <dcsset:groupItems> gives Group and, "
-             "with <dcsset:itemsUserSettingID>, <dcsset:itemsViewMode> and "
-             "<dcsset:itemsUserSettingPresentation>, the three GroupSelectedSetting* keys. "
-             "The control spells the standard parts under the platform's default user setting "
-             "ids and stores none of the seven; a part with content adds its own entry, and a "
-             "bare <ListSettings/> makes the platform write all seven." + ROOT_SHIFT),
+             "\"GroupSelectedSettingPresentation\". The control spells the standard parts under "
+             "the platform's default user setting ids and stores none of the seven. A "
+             "<dcsset:filter> with an item adds Filter, a <dcsset:order> with an item adds "
+             "Order, a <dcsset:conditionalAppearance> with an item adds Appearance, each a "
+             "document of its own kind uuid. <dcsset:itemsViewMode> alone changes four entries "
+             "at once: Group, GroupSelectedSettingId, GroupSelectedSettingViewMode and "
+             "GroupSelectedSettingPresentation; a <dcsset:item "
+             "xsi:type=\"dcsset:StructureItemGroup\"> with <dcsset:groupItems> does the same. "
+             "<dcsset:itemsUserSettingID> alone, with the view mode Normal, stores nothing: the "
+             "body equals the control. <dcsset:itemsUserSettingPresentation> needs "
+             "xsi:type=\"v8:LocalStringType\"; without it the import refuses the form with an "
+             "XDTO error. A bare <ListSettings/> makes the platform write all seven." + ROOT_SHIFT),
 }
 
 
@@ -235,18 +239,33 @@ def changed(text, old, new, name):
     return text.replace(old, new, 1)
 
 
-def contents():
+def after(text, anchor, insert, name):
+    """The same element with `insert` placed right after `anchor`."""
+    if anchor not in text:
+        raise ValueError(f"{name}: {anchor!r} is not in the accepted fragment")
+    return text.replace(anchor, anchor + insert, 1)
+
+
+#: The one element that 2.22 exports and the older builds do not know: the Gantt
+#: chart carries it right after the interval text representation, and the
+#: import of 2.20 and 2.21 refuses it, so it belongs to that version alone.
+LATER_VERSION = (2, 22)
+INTERVAL_EDIT_STEP = ("<d4p1:intervalTextRepresentation>Auto</d4p1:intervalTextRepresentation>",
+                      "<d4p1:intervalEditStep>Auto</d4p1:intervalEditStep>")
+
+
+def contents(version):
     """Two `<Settings>` elements per attribute feature: the file, then one change."""
     result = {}
+    later = tuple(int(part) for part in version.split(".")) >= LATER_VERSION
     for key, (name, old, new) in SETTINGS_FILES.items():
         first = shape(name)
+        if later and key == "GanttChartExtInfo.ganttChart":
+            first = after(first, *INTERVAL_EDIT_STEP, name)
         result[key] = (first, changed(first, old, new, name))
     result["SpreadsheetDocumentExtInfo.spreadsheetData"] = (
         SPREADSHEET, changed(SPREADSHEET, ">Alpha<", ">Bravo<", "SpreadsheetDocument"))
     return result
-
-
-CONTENTS = contents()
 
 
 # ---------------------------------------------------------------------------
@@ -346,8 +365,11 @@ GROUP_ITEM = ('<dcsset:item xsi:type="dcsset:StructureItemGroup"><dcsset:groupIt
               '<dcsset:periodAdditionEnd>00010101</dcsset:periodAdditionEnd></dcsset:item>'
               '</dcsset:groupItems><dcsset:itemsUserSettingID>' + PROBE_ID
               + '</dcsset:itemsUserSettingID></dcsset:item>')
-PRESENTATION = ('<dcsset:itemsUserSettingPresentation><v8:item><v8:lang>en</v8:lang>'
-                '<v8:content>{}</v8:content></v8:item></dcsset:itemsUserSettingPresentation>')
+#: The presentation carries its type: without it the import refuses the whole
+#: form with an XDTO error.
+PRESENTATION = ('<dcsset:itemsUserSettingPresentation xsi:type="v8:LocalStringType">'
+                '<v8:item><v8:lang>en</v8:lang><v8:content>{}</v8:content></v8:item>'
+                '</dcsset:itemsUserSettingPresentation>')
 
 
 def filter_slot(item=""):
@@ -396,10 +418,17 @@ def list_form(version, settings):
                           lists.ATTRIBUTE)
 
 
+#: The four entries the platform writes at once when the items view mode or the
+#: group item changes.
+GROUP_KEYS = ("Group", "GroupSelectedSettingId", "GroupSelectedSettingPresentation",
+              "GroupSelectedSettingViewMode")
+
+
 #: Every list probe: its label, the slot it replaces, the slot's new value, the
-#: text that only the variant carries, and the pair keys it is expected to add.
-#: The four last probes were not tried with the platform; the run tells their
-#: keys, so they name none.
+#: text that only the variant carries, and the pair keys the platform's answer
+#: ties to it. An empty tuple means the probe names no key: `itemsUserSettingID`
+#: alone stores nothing, and `itemsPresentation` was refused before the
+#: presentation carried its type.
 LIST_PROBES = (
     ("filterAlpha", "filter", filter_slot(FILTER_ITEM.format("AlphaValue")),
      FILTER_ITEM.format("AlphaValue"), ("Filter",)),
@@ -414,13 +443,13 @@ LIST_PROBES = (
     ("appearanceGreen", "appearance", appearance_slot(APPEARANCE_ITEM.format("#00FF00")),
      APPEARANCE_ITEM.format("#00FF00"), ("Appearance",)),
     ("itemsViewMode", "itemsViewMode", '<dcsset:itemsViewMode>QuickAccess</dcsset:itemsViewMode>',
-     '<dcsset:itemsViewMode>QuickAccess</dcsset:itemsViewMode>', ()),
+     '<dcsset:itemsViewMode>QuickAccess</dcsset:itemsViewMode>', GROUP_KEYS),
     ("itemsUserSettingID", "itemsUserSettingID",
      f'<dcsset:itemsUserSettingID>{PROBE_ID}</dcsset:itemsUserSettingID>',
      f'<dcsset:itemsUserSettingID>{PROBE_ID}</dcsset:itemsUserSettingID>', ()),
     ("itemsPresentation", "itemsUserSettingPresentation",
      PRESENTATION.format("Probe presentation"), PRESENTATION.format("Probe presentation"), ()),
-    ("group", "group", GROUP_ITEM, GROUP_ITEM, ()),
+    ("group", "group", GROUP_ITEM, GROUP_ITEM, GROUP_KEYS),
 )
 
 #: The label of the probe that keeps no `<ListSettings>` part at all: the
@@ -462,7 +491,7 @@ def cases(plan, version):
             emit("Addition.source", kind, table, source, template.replace(HOLE, ""),
                  template.replace(HOLE, source), bags=False)
 
-    for key, (first, second) in CONTENTS.items():
+    for key, (first, second) in contents(version).items():
         template = attribute_form(version, key, HOLE)
         for label, block in (("first", first), ("second", second)):
             emit(key, ATTRIBUTES[key], label, block, template.replace(HOLE, ""),

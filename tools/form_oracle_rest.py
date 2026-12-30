@@ -294,6 +294,12 @@ class Case:
     #: spelled `RUN_UUID`: the platform assigns it to the probe object at
     #: import time, so it is not evidence of anything.
     redact: tuple = ()
+    #: A cell probe patches a stored body instead of supplying a form. The
+    #: anchor is the body path of the cell, and a cell the body lacks is
+    #: published as absent with the reason.
+    cells: bool = False
+    anchor: str = ""
+    absent: str = ""
 
     @property
     def name(self):
@@ -933,7 +939,69 @@ def split_noise(changes, calibration, case):
     return noise, stable, conflict
 
 
+def nested(tree, path):
+    """The node at a body path: a list of list indexes."""
+    for index in path:
+        tree = tree[index]
+    return tree
+
+
+def measure_export(case, control, variant, error):
+    """A record measured by patching a cell of the stored body and exporting it.
+
+    The XML here is the export's answer, not the input: the platform writes
+    these properties and drops them on import, so the element that answers a
+    patched cell names the property that cell holds.
+    """
+    result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
+                  xmlTag=case.tag, label=case.label, xml=case.fragment,
+                  shapeEvidence=case.evidence, cellPath=case.anchor, exportProbe=True,
+                  inputSha256=fo.sha256_text(case.variant),
+                  controlSha256=fo.sha256_text(case.control))
+    if case.absent:
+        return dict(result, status="absent", reason=case.absent)
+    if control:
+        result["controlBodySha256"] = fo.sha256_text(control["raw_body"])
+    if variant:
+        result["bodySha256"] = fo.sha256_text(variant["raw_body"])
+    if error:
+        if isinstance(error, CallLimit):
+            return dict(result, status="not_probed", reason=str(error))
+        if isinstance(error, NativeError):
+            return dict(result, status="native_error", stage=error.stage,
+                        reasonClass=error.stage, message=str(error))
+        status = "refused" if control else "control_refused"
+        return dict(result, status=status, reasonClass=reason_class(error), message=error)
+    if not control or not variant:
+        return dict(result, status="ambiguous", reason="no stored body")
+    path = [int(x) for x in re.findall(r"\[(\d+)\]", case.anchor)]
+    before, after = (fo.parse_brace_ast(control["raw_body"]),
+                     fo.parse_brace_ast(variant["raw_body"]))
+    old, new = (wire(nested(before, path)), wire(nested(after, path)))
+    if old == new:
+        return dict(result, status="ambiguous", reason="the cell did not change")
+    result["cell"] = dict(path=case.anchor, control=old, probe=new)
+    diffs = [dict(path=case.anchor, control=old, probe=new)]
+    try:
+        changes = element_changes(ET.fromstring(control["exported_xml"]),
+                                  ET.fromstring(variant["exported_xml"]))
+    except ET.ParseError:
+        return dict(result, diffs=diffs, status="ambiguous", reason="unreadable export")
+    result["exportChanges"] = changes
+    if not changes:
+        # The body moved and the export did not: no slot is published for it,
+        # the same way a supplied value that is not stored has no diff.
+        return dict(result, status="no_storage_change")
+    if len(changes) > 1:
+        return dict(result, diffs=diffs, status="unproven",
+                    reason="more than one element differs: "
+                           + ", ".join(c["path"] for c in changes[:3]))
+    return dict(result, diffs=diffs, status="measured_export")
+
+
 def measure(case, control, variant, error, noise=()):
+    if case.cells:
+        return measure_export(case, control, variant, error)
     result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
                   xmlTag=case.tag, label=case.label, xml=case.fragment,
                   shapeEvidence=case.evidence, inputSha256=fo.sha256_text(case.variant),
@@ -1095,7 +1163,7 @@ def xml_shape(row):
     return row["xmlTag"], row.get("controlSha256"), shape
 
 
-SUCCESSFUL = ("measured", "region", "no_storage_change")
+SUCCESSFUL = ("measured", "measured_export", "region", "no_storage_change")
 CHILD_KINDS = ("ContextMenu", "ExtendedTooltip", "AutoCommandBar", "Addition", "Table")
 
 
@@ -1124,12 +1192,47 @@ def reciprocal_command_types(rows):
             and b["diffs"] == [dict(path=change["path"], control=change["probe"], probe=change["control"])])
 
 
+def export_summary(result, rows):
+    """A record whose value was written into the body and read back from the export."""
+    result["exportChanges"] = {r["label"]: r.get("exportChanges", []) for r in rows
+                               if "exportChanges" in r}
+    if all(r["status"] == "absent" for r in rows):
+        return dict(result, status="absent", reason=rows[0]["reason"])
+    failures = [r for r in rows if r["status"] in ("native_error", "refused", "control_refused",
+                                                   "not_probed")]
+    if failures:
+        return dict(result, status=failures[0]["status"],
+                    message=sorted({r.get("message", "") for r in failures}),
+                    reasonClass=sorted({r.get("reasonClass", "other") for r in failures}))
+    broken = [r for r in rows if r["status"] == "unproven"]
+    if broken:
+        return dict(result, status="unproven", reason=broken[0]["reason"])
+    ambiguous = [r for r in rows if r["status"] == "ambiguous"]
+    if ambiguous:
+        return dict(result, status="ambiguous", reason=ambiguous[0]["reason"])
+    control, values = {}, {}
+    for row in rows:
+        for change in row.get("diffs", []):
+            control.setdefault(change["path"], change["control"])
+            values.setdefault(change["path"], {})[row["label"]] = change["probe"]
+    result["controlWireByPath"] = control
+    result["wireValuesByPath"] = values
+    result["slotPaths"] = sorted(values)
+    result["observedDefaults"] = sorted(r["label"] for r in rows
+                                        if r["status"] == "no_storage_change")
+    if not values:
+        return dict(result, status="no_storage_change", reason="accepted, not exported in this host")
+    return dict(result, status="measured_export", summary="measured_slot")
+
+
 def summarize(rows):
     first = rows[0]
     rows = [classify_refusal(r, rows) for r in rows]
     result = {k: first[k] for k in ("hostKind", "modelType", "xmlTag", "feature")}
     result["probes"] = {r["label"]: {k: v for k, v in r.items() if k not in ("containers", "containerNoise")}
                         for r in rows}
+    if first.get("exportProbe"):
+        return export_summary(result, rows)
     if first["hostKind"] in ADOPTED:
         messages = {r["label"]: r["message"] for r in rows if r.get("message")}
         if messages:
@@ -2935,6 +3038,8 @@ def sources(scene=None):
             paths.append(Path(settings.__file__))
             # The accepted fragments define the probes as much as the module.
             paths.extend(sorted(Path(settings.SHAPES).glob("*.xml")))
+        if scene in ("cells", "all"):
+            paths.append(Path(scene_module().cells.__file__))
     return {p.name: fo.sha256_file(p) for p in paths}
 
 
@@ -2963,6 +3068,9 @@ def manifest(args):
             settings = scene_module().settings
             for path in [Path(settings.__file__), *sorted(Path(settings.SHAPES).glob("*.xml"))]:
                 info["sources"][path.name] = fo.sha256_file(path)
+        if scene in ("cells", "all"):
+            path = Path(scene_module().cells.__file__)
+            info["sources"][path.name] = fo.sha256_file(path)
     return info
 
 
@@ -3084,6 +3192,10 @@ def run(args, meta, plan):
             if args.retry_errors:
                 session.retry_timeouts()
             session.archive = Archive(directory)
+            if meta.get("scene") == "cells":
+                # The scene writes into a stored body, so it collects itself.
+                scene_module().run_cells(session, directory, plan, info, args)
+                continue
             checks, cases = check_hosts(session, cases, directory, args.retry_errors)
             # A host admitted on retry must not change completed batch boundaries.
             schedules = {}
@@ -3732,7 +3844,7 @@ def merge_scenes(folders, out):
                 and (plan[k].get("scene") or row.get("reason") == "stage 2")}
     allowed = set(scene_module().SCENES) - {"all"}
     required = allowed - {"extension"}
-    stored = ("measured", "measured_bag", "measured_container", "multi_slot")
+    stored = ("measured", "measured_export", "measured_bag", "measured_container", "multi_slot")
     fields = ("platform", "xmlVersion", "ibcmdSha256", "compatibilityMode")
     reports = {}
     for filename in sorted(files[0]):

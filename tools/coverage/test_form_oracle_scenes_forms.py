@@ -111,6 +111,9 @@ class SceneTests(unittest.TestCase):
             for case in planned("all", version):
                 if case.key in lists.FEATURES:
                     continue
+                if case.cells:
+                    # A cell probe supplies no element: it patches a stored body.
+                    continue
                 self.assertTrue(case.bags)
                 self.assertEqual(bool(case.alternatives), case.evidence == "candidate", case.key)
                 for probe in (case, *case.alternatives):
@@ -130,6 +133,15 @@ class SceneTests(unittest.TestCase):
                     self.assertEqual(len(new), 1, case.key)
                     self.assertNotEqual(old, new, case.key)
                     self.assertIn(probe.fragment, probe.variant)
+
+    def test_cell_probes_patch_a_body(self):
+        """A cell probe carries the cell's path and no supplied element."""
+        for case in planned("cells", "2.20"):
+            self.assertTrue(case.cells)
+            self.assertFalse(case.bags)
+            self.assertEqual(case.control, case.variant)
+            self.assertEqual(case.anchor, "")
+            self.assertEqual(case.evidence, "repository")
 
     def test_families_and_domains(self):
         scenes = rest.scene_module()

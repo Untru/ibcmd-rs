@@ -10,8 +10,9 @@ import form_oracle_rest as rest
 import form_oracle_scenes as lists
 import form_oracle_extension as extension
 import form_oracle_settings as settings
+import form_oracle_cells as cells
 
-SCENES = (lists.SCENE, "forms", "commands", "values", "settings", "extension", "all")
+SCENES = (lists.SCENE, "forms", "commands", "values", "settings", "extension", "cells", "all")
 GROUPS = (lists.GROUP, lists.OTHER_GROUP)
 FOLDERS = "useForFoldersAndItems"
 EXCLUDED = "FormStandardCommandSource.excludedCommands"
@@ -104,6 +105,7 @@ PLACES = {
                                             "[3], after the attributes. The container values show the range in added braces."),
 }
 PLACES.update(settings.PLACES)
+PLACES.update(cells.PLACES)
 
 
 def with_places(inventory):
@@ -196,6 +198,8 @@ def plan(inventory, scene):
         return with_places({**inventory, **extension.declarations(inventory)})
     if scene == "settings":
         return with_places({**inventory, **settings.declarations(inventory)})
+    if scene == "cells":
+        return with_places({**inventory, **cells.declarations(inventory)})
     result = lists.plan(inventory) if scene in (lists.SCENE, "all") else dict(inventory)
     if scene == lists.SCENE:
         return result
@@ -222,7 +226,13 @@ def plan(inventory, scene):
                 result[key] = dict(row, account=status, status=status, reason=reason)
     if scene == "all":
         result.update(settings.declarations(result))
+        result.update(cells.declarations(result))
     return with_places(result)
+
+
+def run_cells(session, directory, plan, info, args):
+    """The cells collector: the scene owns its forms and its .cf patch."""
+    return cells.run(session, directory, plan, info, args)
 
 
 def path_base(scene):
@@ -234,6 +244,9 @@ def path_base(scene):
     if scene in ("settings", "all"):
         note += (" A button, an addition and an attribute use the full form envelope;"
                  " a document-typed attribute and a dynamic list share the attribute record.")
+    if scene in ("cells", "all"):
+        note += (" A cell probe rewrites one cell of a stored form body inside a saved .cf and"
+                 " reads the export: its record cites the cell path, not a supplied element.")
     return note
 
 
@@ -624,6 +637,8 @@ def value_cases(version, row, emit, literals):
 def cases(plan, version, literals, scene):
     if scene == "extension":
         return list(extension.cases(plan, version))
+    if scene == "cells":
+        return list(cells.cases(plan, version))
     out = lists.cases(plan, version, literals) if scene in (lists.SCENE, "all") else []
 
     def emit(host, template, label, fragment, *, control="", alternative=None):
@@ -649,4 +664,6 @@ def cases(plan, version, literals, scene):
                 generate(version, row, emit, literals)
     if scene in ("settings", "all"):
         out.extend(settings.cases(plan, version))
+    if scene in ("cells", "all"):
+        out.extend(cells.cases(plan, version))
     return out
