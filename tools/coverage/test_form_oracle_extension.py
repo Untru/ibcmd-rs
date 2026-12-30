@@ -194,17 +194,20 @@ class ExtensionTests(unittest.TestCase):
                           dict(published, features=features, provenance=scene["provenance"],
                                platforms=[dict(platform, **scene)]))
         rest.merge_scenes(sorted(folders), out)
+        # The published extension scene gives way to the one collected here.
+        older = folders - {self.root / "extension"}
+        self.assertEqual(len(older), 4)
         for spec in BUILDS:
             version = spec.split(":")[0]
             filename = f"form-oracle-scenes-{version}.json"
             self.assertEqual((out / filename).read_bytes(), (rest.DATA / filename).read_bytes())
             # Match the fake executable's digest for the five-way merge.
-            for folder in folders:
+            for folder in older:
                 path = folder / f"slim-{version}.json"
                 data = rest.read(path)
                 data["platforms"][0]["ibcmdSha256"] = rest.fo.sha256_text("")
                 rest.save(path, data)
-        rest.merge_scenes([self.work, *sorted(folders)], out)
+        rest.merge_scenes([self.work, *sorted(older)], out)
         for spec in BUILDS:
             version = spec.split(":")[0]
             merged = rest.read(out / f"form-oracle-scenes-{version}.json")
@@ -216,7 +219,7 @@ class ExtensionTests(unittest.TestCase):
                              WIDTHS.keys())
             self.assertEqual(len(merged["platforms"][0]["scenes"]), 5)
         with self.assertRaisesRegex(ValueError, "missing scenes"):
-            rest.merge_scenes([self.work, *sorted(folders)[1:]], out)
+            rest.merge_scenes([self.work, *sorted(older)[1:]], out)
 
     def test_refusal_keeps_both_streams_and_other_probes(self):
         self.collect(BUILDS[:1], reject=True)
