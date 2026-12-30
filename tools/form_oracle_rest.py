@@ -3880,7 +3880,8 @@ def reconstruct(directory):
             if stage == "timeout":
                 failure["hungSide"] = "control"
             rows.append(failure)
-        elif host_missing(host, item):
+        # A cell absent on a build keeps the body that proves it, and no export.
+        elif "exported_xml" in item and host_missing(host, item):
             rows.append(dict(hostKind=host, status="host_not_stored",
                              controlBodySha256=fo.sha256_text(item["raw_body"]),
                              exportSha256=fo.sha256_text(item["exported_xml"])))
