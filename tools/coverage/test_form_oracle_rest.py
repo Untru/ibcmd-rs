@@ -147,3 +147,98 @@ class ContextTests(unittest.TestCase):
                     "FormCommand.action", "FormParameter.keyParameter", "Form.attributes",
                     "InputFieldExtInfo.typeLink", "FormChoiceListDesTimeValue.presentation"):
             self.assertGreaterEqual(len({c.label for c in cases if c.key == key}), 2)
+
+
+from unittest.mock import patch
+
+
+class FakeIbcmd(rest.Native):
+    """A synthetic writer with its own storage convention."""
+
+    interference = False
+
+    def attempt(self, directory, forms):
+        result = {}
+        for name, xml in forms.items():
+            root = rest.ET.fromstring(xml)
+            node = next(x for x in root.iter() if x.get("name") == "ProbeTarget")
+            fields = {x.tag.split("}")[-1]: x.text for x in node}
+            if "Visible" in fields and node.tag.endswith("InputField"):
+                return {}, f"CommonForms/{name}/Ext/Form.xml: invalid Visible"
+            nullable = {None: "missing", "false": "off", "true": "on"}[fields.get("ChoiceButton")]
+            mode = ["First", "Second", "Third", "Fourth", "Fifth"].index(
+                fields.get("Representation", "First"))
+            if self.interference and len(forms) > 1 and "Representation" in fields:
+                mode += 10
+            bits = 64 | (8 if fields.get("Visible") == "true" else 0)
+            link = rest.uuid.uuid5(rest.uuid.NAMESPACE_DNS, fields.get("CommandName", "empty"))
+            insert = ",extra" if fields.get("Width") else ""
+            body = ('{outer,{"ProbeTarget","unrelated"},{' + node.get("id") +
+                    ',"ProbeTarget",{abc,{left' + insert + ',right},' +
+                    f'{nullable},{link},{bits},{mode}' + '}}}')
+            result[name] = dict(raw_body=body, exported_xml=xml)
+        return result, None
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name) / "work"
+        build = "8.5.4." + "9999"
+        exe = Path(temp.name) / build / "bin/ibcmd.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"synthetic writer")
+        self.common = ["--work", str(self.work)]
+        self.native = self.common + ["--ibcmd-root", temp.name, "--min-free-gb", "0"]
+        self.spec = build + ":2.22"
+        plan = rest.inventory()
+        keys = ("Button.representation", "Button.commandName", "InputFieldExtInfo.choiceButton",
+                "Visible.visible", "Group.width")
+        small = {k: dict(plan[k], hosts=["InputField", "Button"]) for k in keys}
+        values = rest.domains()
+        values["ButtonRepresentation"] = ["First", "Second", "Third", "Fourth", "Fifth"]
+        for name, value in (("inventory", lambda: small), ("domains", lambda _: values),
+                            ("Native", FakeIbcmd)):
+            mock = patch.object(rest, name, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_roundtrip(self):
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        rest.main(["build", *self.common])
+        output, = self.work.glob("form-oracle-rest-*.json")
+        summary = self.work / "summary.md"
+        original = (output.read_bytes(), summary.read_bytes())
+        rest.main(["build", *self.common])
+        self.assertEqual((output.read_bytes(), summary.read_bytes()), original)
+        records = rest.read(output)["platforms"][0]["records"]
+        props = {(r["hostKind"], r["feature"]): r for r in records}
+        self.assertEqual(props["InputField", "Visible.visible"]["status"], "refused")
+        self.assertIn("invalid Visible", str(props["InputField", "Visible.visible"]["message"]))
+
+        def mapping(host, key):
+            row = props[host, key]
+            self.assertEqual(row["status"], "measured")
+            return next(iter(row["wireValuesByPath"].values()))
+
+        self.assertEqual(mapping("Button", "Visible.visible"), {"true": "72"})
+        self.assertEqual(mapping("InputField", "InputFieldExtInfo.choiceButton"),
+                         {"false": "off", "true": "on"})
+        self.assertEqual(set(props["InputField", "InputFieldExtInfo.choiceButton"]
+                             ["controlWireByPath"].values()), {"missing"})
+        self.assertEqual(mapping("Button", "Button.representation")["enum_Fifth"], "4")
+        self.assertEqual(len(props["Button", "Button.representation"]["probes"]), 5)
+        self.assertTrue(all(rest.fo.UUID_RE.fullmatch(v)
+                            for v in mapping("Button", "Button.commandName").values()))
+        width = props["Button", "Group.width"]
+        self.assertEqual(width["status"], "multi_slot")
+        self.assertEqual(len(width["slotPaths"]), 2)
+        self.assertEqual(rest.main(["verify", *self.native]), 0)
+
+    def test_interference(self):
+        with patch.object(FakeIbcmd, "interference", True):
+            rest.main(["run", *self.native, "--platforms", self.spec])
+            rest.main(["build", *self.common])
+            self.assertEqual(rest.main(["verify", *self.native]), 1)
+            self.assertIn("Button.representation", (self.work / "verify.json").read_text())

@@ -436,6 +436,8 @@ def collect(session, cases, path, size):
         if checkpoint.exists():
             rows = read(checkpoint)
         else:
+            if session is None:
+                raise ValueError("incomplete run")
             rows = list(paired(session, chunk))
             save(checkpoint, rows)
         if len(rows) != len(chunk) or any(
@@ -692,15 +694,218 @@ def profile(spec, root):
     return fo.PlatformProfile(build, str(exe), xml, f"Version{major}_{minor}_{patch}",
                               (major, minor) >= (8, 5))
 
-def main():
+def manifest(args):
+    profiles = [profile(item, args.ibcmd_root) for item in args.platforms]
+    if len({p.version for p in profiles}) != len(profiles):
+        raise ValueError("duplicate build")
+    return dict(batchSize=args.batch_size, enums=domains(args.edt_plugins_dir),
+                platforms=[dict(platform=p.version, xmlVersion=p.xml_version,
+                                compatibilityMode=p.compat_mode, ibcmdSha256=fo.sha256_file(p.ibcmd_path))
+                           for p in profiles],
+                sources={p.name: fo.sha256_file(p) for p in (SEMANTICS, MATRIX, Path(fo.__file__),
+                                                             Path(__file__))})
+
+
+def open_session(args, info):
+    p = profile(info["platform"] + ":" + info["xmlVersion"], args.ibcmd_root)
+    if fo.sha256_file(p.ibcmd_path) != info["ibcmdSha256"]:
+        raise ValueError("native executable changed")
+    return Native(p, args.work, args.min_free_gb, args.timeout)
+
+
+def run(args, meta, plan):
+    file = args.work / "manifest.json"
+    if file.exists() and read(file) != meta:
+        raise ValueError("different inputs, use a new work directory")
+    save(file, meta)
+    for info in meta["platforms"]:
+        session = open_session(args, info)
+        try:
+            cases = generate(plan, info["xmlVersion"], meta["enums"])
+            collect(session, cases, args.work / info["platform"], meta["batchSize"])
+        finally:
+            session.close()
+            print(info["platform"], session.calls, "native calls this invocation")
+
+
+def assemble(info, rows):
+    groups = {}
+    orders = {}
+    for row in rows:
+        host = row["hostKind"]
+        groups.setdefault((host, row["feature"]), []).append(row)
+        if "tagOrder" in row:
+            orders.setdefault(host, []).append(row["tagOrder"])
+    records = [summarize(group) for _, group in sorted(groups.items())]
+    return dict(info, records=records, stats=Counter(r["status"] for r in records),
+                canonicalTagOrders={h: fo.merge_tag_orders(seq) for h, seq in orders.items()})
+
+
+def result_file(work, meta):
+    builds = "-".join(p["platform"] for p in meta["platforms"])
+    return work / f"form-oracle-rest-{builds}.json"
+
+
+def build(work, meta, plan):
+    platforms = []
+    summary = ["# Managed form measurements", "", f"Catalogue features: {len(plan)}", ""]
+    for info in meta["platforms"]:
+        cases = generate(plan, info["xmlVersion"], meta["enums"])
+        rows = collect(None, cases, work / info["platform"], meta["batchSize"])
+        platform = assemble(info, rows)
+        platforms.append(platform)
+        summary.extend(["## " + info["platform"], "", f"Probes: {len(rows)}", ""])
+        summary.extend(f"- {k}: {n}" for k, n in sorted(platform["stats"].items()))
+        summary.append("")
+    report = dict(schemaVersion=1, features=plan, platforms=platforms, provenance=meta["sources"])
+    save(result_file(work, meta), report)
+    (work / "summary.md").write_bytes("\n".join(summary).encode())
+
+
+def sample(records):
+    """Select at least one twentieth of both host pairs and distinct features."""
+    measured = [(r["hostKind"], r["feature"]) for r in records
+                if r["status"] in ("measured", "multi_slot")]
+    if not measured:
+        raise ValueError("no measurements to verify")
+    ranked = sorted(measured, key=lambda pair: fo.sha256_text("/".join(pair)))
+    chosen = set(ranked[:max(10, (len(ranked) + 19) // 20)])
+    hosts, features = set(), set()
+    minimum = (len({k for _, k in measured}) + 19) // 20
+    for host, key in ranked:
+        if host not in hosts or len(features) < minimum:
+            chosen.add((host, key))
+            hosts.add(host)
+            features.add(key)
+    return chosen
+
+
+def reference_cases(platform):
+    by_host = {}
+    for cls, features in sorted(platform["properties"].items()):
+        for name, row in sorted(features.items()):
+            if row.get("summary") == "measured_slot":
+                by_host.setdefault(row["hostKind"], []).append((cls + "." + name, row))
+    selected = {}
+    while len(selected) < 60:
+        if not any(by_host.values()):
+            raise ValueError("insufficient phase 0 measurements")
+        for group in by_host.values():
+            if group:
+                key, row = group.pop(0)
+                selected[key] = row
+                if len(selected) == 60:
+                    break
+    cases = []
+    version = platform["xmlVersion"]
+    for key, row in selected.items():
+        host, tag, kind = row["hostKind"], row["xmlTag"], row["modelType"]
+        literals = [label[5:] for label in row["probes"] if label.startswith("enum_")]
+        template = TEMPLATES.get(host, "")
+        control = fo.wrap_form_xml(version, child_items=template)
+        for label, xml in fo.synthesize_probe_xml_values(tag, kind, {kind: literals}):
+            props, child = fo.insert_prop_into_host(host, template, xml)
+            variant = fo.wrap_form_xml(version, props, child)
+            cases.append(Case(key, host, kind, tag, label, xml, control, variant))
+    return selected, cases
+
+
+def compare_reference(session, reference):
+    selected, cases = reference_cases(reference)
+    differences = []
+    for case in cases:
+        expected = selected[case.key]["probes"][case.label]
+        actual, = paired(session, [case])
+        prior = dict(expected)
+        status = {"no_storage_change": "unchanged", "refused": "rejected_by_platform"}
+        current = dict(status=status.get(actual["status"], actual["status"]))
+        if "diffs" in actual:
+            current.update(xmlExport=actual["xmlExport"],
+                           xmlValue=next(iter(actual["xmlValues"]), None), diffs=actual["diffs"])
+        else:
+            current["error"] = actual.get("message", actual.get("reason"))
+        if current != prior:
+            differences.append(dict(feature=case.key, hostKind=case.host, label=case.label,
+                                    expected=prior, observed=current))
+    return dict(features=sorted(selected), probes=len(cases), differences=differences)
+
+
+def verify(args, meta, plan):
+    report = read(result_file(args.work, meta))
+    reference = read(MATRIX)["platforms"][0]
+    checks = []
+    failed = False
+    for info, platform in zip(meta["platforms"], report["platforms"], strict=True):
+        session = open_session(args, info)
+        try:
+            chosen = sample(platform["records"])
+            records = {(r["hostKind"], r["feature"]): r for r in platform["records"]}
+            differences = []
+            count = 0
+            for case in generate(plan, info["xmlVersion"], meta["enums"]):
+                pair = (case.host, case.key)
+                if pair not in chosen:
+                    continue
+                expected = records[pair]["probes"][case.label]
+                actual, = paired(session, [case])
+                count += 1
+                if expected != actual:
+                    differences.append(dict(feature=case.key, hostKind=case.host, label=case.label,
+                                            expected=expected, observed=actual))
+            result = dict(platform=info["platform"], sample=sorted(chosen), probes=count,
+                          differences=differences)
+            failed |= bool(differences)
+            if info["platform"] == reference["platform"]:
+                result["phase0"] = compare_reference(session, reference)
+                failed |= bool(result["phase0"]["differences"])
+            checks.append(result)
+        finally:
+            session.close()
+            print(info["platform"], session.calls, "verification calls")
+    save(args.work / "verify.json", checks)
+    return int(failed)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_subparsers(required=True).add_parser("plan")
-    parser.parse_args()
+    commands = parser.add_subparsers(required=True, dest="action")
+    for action in ("plan", "run", "build", "verify"):
+        cmd = commands.add_parser(action)
+        if action != "plan":
+            cmd.add_argument("--work", type=Path, required=True)
+        if action in ("run", "verify"):
+            cmd.add_argument("--ibcmd-root", type=Path, required=True)
+            cmd.add_argument("--min-free-gb", type=int, default=5)
+            cmd.add_argument("--timeout", type=int, default=180)
+        if action in ("plan", "run"):
+            cmd.add_argument("--batch-size", type=int, default=75)
+            cmd.add_argument("--edt-plugins-dir", type=Path)
+        if action == "run":
+            cmd.add_argument("--platforms", nargs="+", required=True, metavar="BUILD:XML")
+    args = parser.parse_args(argv)
+    if (getattr(args, "min_free_gb", 0) < 0 or getattr(args, "timeout", 1) < 1
+            or getattr(args, "batch_size", 1) < 1):
+        parser.error("invalid size, space or timeout")
     plan = inventory()
-    print(json.dumps(dict(groups=Counter(r["group"] for r in plan.values()),
-                          accounts=Counter(r["account"] for r in plan.values()),
-                          features=plan), indent=2))
+    if args.action == "plan":
+        cases = generate(plan, "2.20", domains(args.edt_plugins_dir))
+        batches = (len(cases) + args.batch_size - 1) // args.batch_size
+        print(json.dumps(dict(groups=Counter(r["group"] for r in plan.values()),
+                              accounts=Counter(r["account"] for r in plan.values()),
+                              probes=len(cases), callsWithoutRetriesPerBuild=batches * 6,
+                              features=plan), indent=2))
+        return 0
+    args.work = args.work.absolute()
+    prepare(args.work, getattr(args, "min_free_gb", 0))
+    if args.action == "run":
+        run(args, manifest(args), plan)
+    else:
+        meta = read(args.work / "manifest.json")
+        if args.action == "verify":
+            return verify(args, meta, plan)
+        build(args.work, meta, plan)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
