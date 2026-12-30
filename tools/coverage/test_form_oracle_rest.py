@@ -293,7 +293,7 @@ class NestedTests(unittest.TestCase):
                 if c.key.endswith(".value"):
                     self.assertIn("<v8:content>Label</v8:content>", c.control)
                 else:
-                    self.assertIn('type="xs:string">Item</xr:Value>', c.control)
+                    self.assertIn('type="xs:string">Item</Value>', c.control)
             elif c.key == "EventHandler.event":
                 self.assertIn(">ProbeHandler</Event>", c.control)
             else:
@@ -396,3 +396,122 @@ class BodyTests(unittest.TestCase):
                     return sum(x.tag.split("}")[-1] == node for x in rest.ET.fromstring(xml).iter())
                 sizes = {count(xml) for c in cases if c.key == key for xml in (c.control, c.variant)}
                 self.assertEqual(sizes, {0, 1, 2})
+
+
+class XmlTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.plan = rest.inventory()
+        cls.enums = rest.domains()
+
+    def one(self, key, host=None):
+        row = self.plan[key]
+        return rest.generate({key: dict(row, hosts=[host or row["hosts"][0]])}, "2.22", self.enums)[0]
+
+    def test_diagnostic(self):
+        for path in (chr(81) + r":\work dir\CommonForms\Probe\Ext\Form.xml",
+                     r"\\server\share name\Form.xml", "file:" + "/" * 3 + "root with spaces/Configuration.xml"):
+            self.assertEqual(rest.diagnostic(path + ":7:12 unknown property Widget"),
+                             "<path>:7:12 unknown property Widget")
+        for message, reason in (("unknown property Widget", "unknown property"),
+                                ("invalid value 17", "bad value"),
+                                ("unresolved reference Owner", "unresolved reference"),
+                                ("unexpected", "other")):
+            self.assertEqual(rest.reason_class(message), reason)
+
+    def test_shapes(self):
+        for key, expected in {
+            "FormItem.displayImportance": 'DisplayImportance="',
+            "FormAttribute.main": "<MainAttribute>",
+            "FormCommand.modifiesStoredData": "<ModifiesSavedData>",
+            "FormAttribute.notDefaultUseAlwaysAttributes": "<UseAlways><Field>ProbeTarget.",
+            "FormAttribute.settingsSavedData": "<Save><Field>ProbeTarget.",
+            "FormAttributeAdditionalColumns.tablePath": '<AdditionalColumns table="ProbeTarget.',
+            "FormCommand.functionalOptions": "<Item>FunctionalOption.",
+            "InputFieldExtInfo.choiceParameters": '<app:item name="Filter.Owner"><app:value',
+            "InputFieldExtInfo.choiceList": '<xr:CheckState>0</xr:CheckState><xr:Value xsi:type="FormChoiceListDesTimeValue">',
+            "InputFieldExtInfo.choiceParameterLinks": '<xr:DataPath xsi:type="xs:string">',
+        }.items():
+            with self.subTest(key=key):
+                c = self.one(key)
+                self.assertIn(expected, c.variant)
+                self.assertEqual(c.evidence, "repository")
+        for key in ("Form.parameters", "FormParameter.comment"):
+            self.assertNotRegex(self.one(key).variant, r"<Parameter [^>]*id=")
+
+    def test_type_namespaces(self):
+        for host, name in (("PictureField", "v8ui:Picture"), ("ChartField", "chart:Chart"),
+                           ("SpreadSheetDocumentField", "mxl:SpreadsheetDocument")):
+            xml = self.one("DataItem.dataPath", host).control
+            self.assertIn(">" + name + "<", xml)
+            self.assertIn("xmlns:" + name.split(":")[0] + "=", xml)
+
+    def test_options_metadata(self):
+        case = self.one("FormCommand.functionalOptions")
+        with tempfile.TemporaryDirectory() as work:
+            session = rest.Native(rest.profile("8.5.4." + "9999:2.22", Path(work)), Path(work), 0, 1)
+            try:
+                for index, xml in enumerate((case.control, case.variant)):
+                    src = Path(work) / str(index)
+                    session._write_config_tree(src, {"Test": (str(rest.uuid.uuid4()), xml)})
+                    for name in ("OptionA", "OptionB"):
+                        self.assertIn(f"<FunctionalOption>{name}</FunctionalOption>",
+                                      (src / "Configuration.xml").read_text(encoding="utf-8-sig"))
+                        option = rest.ET.parse(src / "FunctionalOptions" / (name + ".xml"))
+                        constant = option.findtext(".//{*}Location").split(".")[1]
+                        self.assertTrue((src / "Constants" / (constant + ".xml")).exists())
+            finally:
+                session.close()
+
+    def test_bad_control_isolated(self):
+        cases = [self.one("InputFieldExtInfo.choiceParameterLinks"), self.one("InputFieldExtInfo.choiceButton")]
+        session = Mock()
+        def batch(forms):
+            return ({n: dict(raw_body='{r,{{41,"ProbeTarget",a}}}', exported_xml=xml)
+                     for n, xml in forms.items() if "SourceA" not in xml},
+                    {n: "unresolved reference SourceA" for n, xml in forms.items() if "SourceA" in xml})
+        session.run_batch.side_effect = batch
+        bad, ok = rest.paired(session, cases)
+        self.assertEqual(rest.summarize([bad])["status"], "control_refused")
+        self.assertEqual(bad["reasonClass"], "unresolved reference")
+        self.assertEqual(ok["status"], "no_storage_change")
+        self.assertNotIn("SourceA", self.one("InputFieldExtInfo.typeLink").control)
+        self.assertNotIn("DataA", self.one("InputFieldExtInfo.choiceParameters").control)
+
+    def test_candidate_fallback(self):
+        c = self.one("Form.interfaceType")
+        session = Mock()
+        def batch(forms):
+            return {n: dict(raw_body="{r,{bag}}", exported_xml=xml if xml != c.variant else c.control)
+                    for n, xml in forms.items()}, {}
+        session.run_batch.side_effect = batch
+        row, = rest.paired(session, [c])
+        self.assertEqual(row["xmlExport"], "present")
+        self.assertEqual(row["shapeEvidence"], "candidate")
+        self.assertEqual(len(row["attempts"]), 2)
+        self.assertNotEqual(row["xml"], c.fragment)
+        def reject(forms):
+            if c.control in forms.values():
+                return batch(forms)
+            return {}, {n: "unknown property " + str(len(xml)) for n, xml in forms.items()}
+        session.run_batch.side_effect = reject
+        row, = rest.paired(session, [c])
+        summary = rest.summarize([row])
+        self.assertEqual((summary["status"], summary["reason"]), ("not_probed", "no accepted XML shape"))
+        self.assertGreaterEqual(len(row["attempts"]), 2)
+        self.assertTrue(all("unknown property" in a["message"] for a in row["attempts"]))
+
+    def test_normalization(self):
+        c = self.one("Button.representation")
+        def item(value, xml):
+            return dict(raw_body='{r,{{41,"ProbeTarget",' + value + '}}}', exported_xml=xml)
+        row = rest.measure(c, item("a", c.control),
+                           item("b", c.variant.replace(c.fragment, "<Representation>Canonical</Representation>")), None)
+        summary = rest.summarize([row])
+        self.assertNotIn(c.label[5:], summary["enumMap"])
+        self.assertEqual(row["normalized"], {c.label[5:]: "Canonical"})
+
+    def test_distinct_rendered_values(self):
+        for kind in ("Color", "Font", "Picture", "Border"):
+            with self.subTest(kind=kind):
+                self.assertGreaterEqual(len({xml for _, xml in rest.scalar("Test", kind, {})}), 2)

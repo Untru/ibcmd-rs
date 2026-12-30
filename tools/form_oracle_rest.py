@@ -13,7 +13,7 @@ import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import form_oracle as fo
@@ -52,11 +52,15 @@ def read(path):
 
 def xml_tag(key, name):
     aliases = {
+        "displayImportance": "@DisplayImportance", "main": "MainAttribute",
+        "modifiesStoredData": "ModifiesSavedData", "notDefaultUseAlwaysAttributes": "UseAlways",
+        "settingsSavedData": "Save", "tablePath": "Columns",
         "id": "@id", "valueType": "Type", "formCommands": "Commands",
         "items": "ChildItems", "datapath": "DataPath", "autoFill": "Autofill",
         "onMainServerUnavalableBehavior": "OnMainServerUnavailableBehavior",
     }
     special = {
+        "FormAttribute.additionalColumns": "Columns",
         "AbstractDataPath.segments": "DataPath", "FormChoiceParameterLink.datapath": "ChoiceParameterLinks",
         "FormTypeLink.datapath": "TypeLink", "CommandHandler.name": "Action",
         "FormCommandHandlerContainer.handler": "Action",
@@ -66,6 +70,31 @@ def xml_tag(key, name):
     if key.startswith("FormChoiceListDesTimeValue."):
         return "ChoiceList"
     return special.get(key, aliases.get(name, fo.feature_to_xml_tag(name)))
+
+# XML witnesses in tests/fixtures/**/Form.xml and the XML assertions in
+# form_body/tests.rs, mssql_dump/tests.rs and form_root_tests.rs. This identifies
+# a spelling and representation, never the hosts that will accept it.
+XML_WITNESSES = frozenset("""
+@id @DisplayImportance MainAttribute ModifiesSavedData UseAlways Save
+Action Attributes AutoAddIncomplete AutoCellHeight AutoChoiceIncomplete AutoCommandBar
+AutoMarkIncomplete AutoMaxHeight AutoMaxWidth Autofill AvailableTypes BackColor Border
+BorderColor CellHyperlink ChildItems ChoiceButton ChoiceList ChoiceListButton
+ChoiceParameterLinks ChoiceParameters ClearButton Columns ColumnsCount CommandBarLocation
+CommandName Commands Comment ContextMenu CreateButton CurrentRowUse DataPath DefaultItem
+DropListButton Edit EditFormat EditMode Enabled Events ExtendedEdit ExtendedTooltip
+FixingInTable Font FooterDataPath FooterFont FooterHorizontalAlign FooterTextColor Format
+FunctionalOptions GroupHorizontalAlign GroupVerticalAlign HeaderHorizontalAlign HeaderPicture
+Height HeightInMonths HeightInTableRows HorizontalAlign HorizontalStretch InputHint KeyParameter
+MarkNegatives MarkRequiredComplete MaxHeight MaxWidth MultiLine MultipleValueDataPath
+MultipleValuePresentDataPath NonselectedPictureText OpenButton Parameters PasswordMode Picture
+PictureSize QuickChoice ReadOnly Representation RowFilter RowPictureDataPath SavedData
+ScrollOnCompress SearchControlAddition SearchStringAddition Shortcut ShowCommandBar ShowInFooter
+ShowInHeader SkipOnInput SpinButton TextColor Title TitleBackColor TitleDataPath TitleFont
+TitleHeight TitleLocation TitleTextColor ToolTip ToolTipRepresentation Type UseAlternationRowColorBWA
+UserVisible ValuesPicture VerticalAlign VerticalStretch ViewMode ViewStatusAddition Visible
+Width WidthInMonths
+""".split())
+
 
 def inventory():
     """Separate source coverage from the potentially many measurements per key."""
@@ -84,6 +113,7 @@ def inventory():
             group = "C" if old is None else "phase0" if "probes" in old else groups[old["status"]]
             row = plan[key] = dict(group=group, modelType=kind, hosts=[], account="supplement",
                                    xmlTag=xml_tag(key, name), collection=feature["upperBound"] is None)
+            row["shapeEvidence"] = "repository" if row["xmlTag"] in XML_WITNESSES else "candidate"
             if group == "phase0":
                 row["account"] = "phase0"
                 # Repeat sparse domains and lists at the original generator's cap.
@@ -192,6 +222,8 @@ class Case:
     fragment: str
     control: str
     variant: str
+    evidence: str = "repository"
+    alternatives: tuple = ()
 
     @property
     def name(self):
@@ -208,6 +240,13 @@ def target(root, host):
     return hits[0]
 
 
+def property_values(node, tag):
+    if tag.startswith("@"):
+        return [node.get(tag[1:])] if tag[1:] in node.attrib else []
+    return [ET.tostring(x, encoding="unicode").strip() if len(x) or x.attrib
+            else (x.text or "").strip() for x in node if x.tag.split("}")[-1] == tag]
+
+
 def observe(item, case, source):
     raw = item["raw_body"]
     if not raw.strip().endswith("}") or "\ufffd" in raw:
@@ -216,10 +255,7 @@ def observe(item, case, source):
     tree = fo.parse_brace_ast(raw)
     exported = target(ET.fromstring(item["exported_xml"]), case.host)
     order = [x.tag.split("}")[-1] for x in exported]
-    values = [ET.tostring(x, encoding="unicode").strip() if len(x) or x.attrib
-              else (x.text or "") for x in exported if x.tag.split("}")[-1] == case.tag]
-    if case.tag.startswith("@") and case.tag[1:] in exported.attrib:
-        values = [exported.get(case.tag[1:])]
+    values = property_values(exported, case.tag)
     return tree, identifier, dict(bodySha256=fo.sha256_text(raw), tagOrder=order,
                       xmlExport="present" if values else "omitted", xmlValues=values)
 
@@ -248,18 +284,24 @@ def marker(case, before, after, prefix, change):
 def measure(case, control, variant, error):
     result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
                   xmlTag=case.tag, label=case.label, xml=case.fragment,
-                  context=case.control, inputSha256=fo.sha256_text(case.variant),
+                  shapeEvidence=case.evidence, context=case.control, inputSha256=fo.sha256_text(case.variant),
                   controlSha256=fo.sha256_text(case.control))
     if control:
         result["controlBodySha256"] = fo.sha256_text(control["raw_body"])
     if variant:
         result["bodySha256"] = fo.sha256_text(variant["raw_body"])
     if error:
-        return dict(result, status="refused", message=error)
+        status = "refused" if control else "control_refused"
+        return dict(result, status=status, reasonClass=reason_class(error), message=error)
     try:
         before, left_id, result["control"] = observe(control, case, case.control)
         after, right_id, observation = observe(variant, case, case.variant)
         result.update(observation)
+        if observation["xmlValues"]:
+            supplied = property_values(target(ET.fromstring(case.variant), case.host), case.tag)
+            exported = observation["xmlValues"]
+            if len(supplied) == len(exported) == 1 and supplied != exported:
+                result["normalized"] = {supplied[0]: exported[0]}
         whole = diff(before, after)
         result["outsideRecord"] = whole
         left, a = record(before, case.host, left_id)
@@ -287,6 +329,15 @@ def summarize(rows):
     first = rows[0]
     result = {k: first[k] for k in ("hostKind", "modelType", "xmlTag", "feature")}
     result["probes"] = {r["label"]: r for r in rows}
+    result["shapeEvidence"] = first.get("shapeEvidence", "repository")
+    for status in ("native_error", "control_refused"):
+        failures = [r for r in rows if r["status"] == status]
+        if failures:
+            return dict(result, status=status, message=sorted({r["message"] for r in failures}),
+                        reasonClass=sorted({r["reasonClass"] for r in failures}))
+    if all(r["status"] == "not_probed" for r in rows):
+        return dict(result, status="not_probed", reason="no accepted XML shape")
+    result["normalized"] = {k: v for r in rows for k, v in r.get("normalized", {}).items()}
     control, values, defaults = {}, {}, []
     markers = {}
     errors = set()
@@ -314,7 +365,8 @@ def summarize(rows):
     if reason:
         return dict(result, status="ambiguous", reason=reason)
     if all(r["status"] == "refused" for r in rows):
-        return dict(result, status="refused", message=sorted(errors))
+        return dict(result, status="refused", message=sorted(errors),
+                    reasonClass=sorted({r["reasonClass"] for r in rows}))
     status = "no_storage_change"
     if values:
         status = "multi_slot" if len(values) > 1 else "measured"
@@ -334,7 +386,8 @@ def summarize(rows):
         result["enumMap"] = {
             row["label"][5:]: {path: mapping.get(row["label"], control[path])
                                for path, mapping in values.items()}
-            for row in rows if row["status"] == "measured" or row["label"] in defaults
+            for row in rows if not row.get("normalized") and
+            (row["status"] == "measured" or row["label"] in defaults)
         }
     result.update(status=status, slotPaths=sorted(values), controlWireByPath=control,
                   wireValuesByPath=values, observedDefaults=sorted(defaults))
@@ -363,13 +416,54 @@ def prepare(path, minimum):
         raise ValueError("unmarked work directory")
 
 
-def diagnostic(text):
-    # Remove paths before folding lines, including spaces and network shares.
-    text = re.sub(r"(?i)(file:|[a-z]:[\\/]|\\\\|(?<!\w)/)[^\r\n]*", "<path>", text)
+def reason_class(text):
+    for pattern, reason in (
+        (r"unknown (?:property|element|attribute)|unexpected element|неизвестн\w* (?:свойство|элемент)|свойство не обнаружено", "unknown property"),
+        (r"unresolved|reference not found|cannot resolve|не найдена ссылка|неизвестная ссылка", "unresolved reference"),
+        (r"invalid|bad value|недопустим|неверное значение|ошибка преобразования", "bad value"),
+    ):
+        if re.search(pattern, text, re.I):
+            return reason
+    return "other"
+
+
+def diagnostic(text, root=None):
+    start = r"(?i)(?:file:/{0,3}|[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
+    text = re.sub(start + r"""[^\r\n"'<>]*?\.(?:xml|bsl|1cd|cf|exe|log)\b""", "<path>", text)
+    if root:
+        text = re.sub(re.escape(str(root)), "<path>", text, flags=re.I)
+    text = re.sub(start + r"""[^\s"'<>]*""", "<path>", text)
     for key in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
         if os.environ.get(key):
             text = re.sub(re.escape(os.environ[key]), "<private>", text, flags=re.I)
     return " | ".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def option_metadata(src, version):
+    def uid(key):
+        return uuid.uuid5(uuid.NAMESPACE_URL, "form-oracle/" + key)
+
+    def write(kind, name, props, internal=""):
+        folder = src / (kind + "s")
+        folder.mkdir(exist_ok=True)
+        xml = (f'<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{version}" '
+               'xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core" '
+               'xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+               f'<{kind} uuid="{uid(name)}">{internal}<Properties><Name>{name}</Name>'
+               f'{props}</Properties></{kind}></MetaDataObject>')
+        (folder / (name + ".xml")).write_text(xml, encoding="utf-8-sig")
+        return f"<{kind}>{name}</{kind}>"
+
+    types = "".join(
+        f'<xr:GeneratedType name="Constant{category}.Flag" category="{category}">'
+        f'<xr:TypeId>{uid(category + "Type")}</xr:TypeId>'
+        f'<xr:ValueId>{uid(category + "Value")}</xr:ValueId></xr:GeneratedType>'
+        for category in ("Manager", "ValueManager", "ValueKey"))
+    flag = write("Constant", "Flag", "<Type><v8:Type>xs:boolean</v8:Type></Type>",
+                 f"<InternalInfo>{types}</InternalInfo>")
+    return "".join(write("FunctionalOption", name,
+                         "<Location>Constant.Flag</Location><PrivilegedGetMode>true</PrivilegedGetMode><Content/>")
+                   for name in ("OptionA", "OptionB")) + flag
 
 
 class Native(fo.IbcmdBatchSession):
@@ -409,6 +503,9 @@ class Native(fo.IbcmdBatchSession):
         config = src_dir / "Configuration.xml"
         xml = config.read_text(encoding="utf-8-sig")
         xml = xml.replace("<ChildObjects>", "<ChildObjects><Language>German</Language>")
+        if any("<FunctionalOptions" in body for _, body in forms.values()):
+            refs = option_metadata(src_dir, self.profile.xml_version)
+            xml = xml.replace("</ChildObjects>", refs + "</ChildObjects>")
         config.write_text(xml, encoding="utf-8-sig")
 
     def attempt(self, directory, forms):
@@ -447,7 +544,7 @@ class Native(fo.IbcmdBatchSession):
                 accepted, error = self.attempt(Path(temp), pending)
             if error is None:
                 return accepted, refused
-            message = diagnostic(error)
+            message = diagnostic(error, self.root)
             if re.search(r"access denied|permission denied|disk full|not enough space|licen[sc]e|"
                          r"отказано в доступе|недостаточно места|лицензи", error, re.I):
                 raise RuntimeError("native environment failure: " + message)
@@ -483,12 +580,41 @@ def save(path, data):
 
 
 def paired(session, cases):
+    # Extra configuration metadata must never invalidate unrelated controls.
+    options = [c for c in cases if c.kind == "FunctionalOption"]
+    if options and len(options) != len(cases):
+        grouped = [options, [c for c in cases if c.kind != "FunctionalOption"]]
+        results = {c.name: r for group in grouped for c, r in zip(group, paired(session, group), strict=True)}
+        for c in cases:
+            yield results[c.name]
+        return
     controls, failures = session.run_batch({c.name: c.control for c in cases})
-    variants, rejected = session.run_batch({c.name: c.variant for c in cases if c.name in controls})
-    for case in cases:
-        name = case.name
-        error = "control: " + failures[name] if name in failures else rejected.get(name)
-        yield measure(case, controls.get(name), variants.get(name), error)
+    pending = {c.name: c for c in cases if c.name in controls}
+    attempts = {c.name: [] for c in cases}
+    rows = {c.name: measure(c, None, None, failures[c.name]) for c in cases if c.name in failures}
+    while pending:
+        variants, rejected = session.run_batch({n: c.variant for n, c in pending.items()})
+        retry = {}
+        for name, c in pending.items():
+            row = measure(c, controls[name], variants.get(name), rejected.get(name))
+            if c.evidence == "candidate":
+                attempts[name].append({k: row[k] for k in (
+                    "xmlTag", "xml", "status", "message", "reasonClass", "xmlExport",
+                    "inputSha256", "bodySha256", "xmlValues", "diffs", "outsideRecord") if k in row})
+                kept = (row.get("xmlExport") == "present" and
+                        row["xmlValues"] != row["control"]["xmlValues"])
+                if not kept and row["status"] != "native_error":
+                    if c.alternatives:
+                        retry[name] = c.alternatives[0]
+                        continue
+                    row = {k: row[k] for k in ("feature", "hostKind", "modelType", "xmlTag", "label",
+                                                "shapeEvidence", "controlSha256", "inputSha256")}
+                    row.update(status="not_probed", reason="no accepted XML shape")
+                row["attempts"] = attempts[name]
+            rows[name] = row
+        pending = retry
+    for c in cases:
+        yield rows[c.name]
 
 
 def collect(session, cases, path, size):
@@ -506,8 +632,9 @@ def collect(session, cases, path, size):
             rows = list(paired(session, chunk))
             save(checkpoint, rows)
         if len(rows) != len(chunk) or any(
-            (r["feature"], r["hostKind"], r["label"], r["inputSha256"], r["controlSha256"])
-            != (c.key, c.host, c.label, fo.sha256_text(c.variant), fo.sha256_text(c.control))
+            (r["feature"], r["hostKind"], r["label"], r["controlSha256"])
+            != (c.key, c.host, c.label, fo.sha256_text(c.control))
+            or r["inputSha256"] not in {fo.sha256_text(v.variant) for v in (c, *c.alternatives)}
             for r, c in zip(rows, chunk)
         ):
             raise ValueError("checkpoint inputs changed")
@@ -597,11 +724,15 @@ def event_names(host):
 
 
 def choice_item(value, title, picture=""):
-    return (f'<xr:Item><xr:Presentation>{localized(title)}</xr:Presentation>'
-            f'<xr:Value xsi:type="xs:string">{value}</xr:Value>{picture}</xr:Item>')
+    return ('<xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState>'
+            '<xr:Value xsi:type="FormChoiceListDesTimeValue">'
+            f'<Presentation>{localized(title)}</Presentation>'
+            f'<Value xsi:type="xs:string">{value}</Value>{picture}</xr:Value></xr:Item>')
 
 
 def baseline(key, host):
+    if key.endswith(".functionalOptions"):
+        return "<FunctionalOptions/>"
     if key.startswith("FormChoiceListDesTimeValue."):
         return "<ChoiceList>" + choice_item("Item", "Label") + "</ChoiceList>"
     if key.startswith("EventHandler."):
@@ -609,7 +740,7 @@ def baseline(key, host):
         return f'<Events><Event name="{event}">ProbeHandler</Event></Events>'
     if key == "FormChoiceParameterLink.datapath":
         return ("<ChoiceParameterLinks><xr:Link><xr:Name>Filter.Owner</xr:Name>"
-                "<xr:DataPath>Items.SourceControl</xr:DataPath>"
+                '<xr:DataPath xsi:type="xs:string">Items.SourceControl</xr:DataPath>'
                 "<xr:ValueChange>Clear</xr:ValueChange></xr:Link></ChoiceParameterLinks>")
     if key == "FormTypeLink.datapath":
         return "<TypeLink><xr:DataPath>DataControl</xr:DataPath><xr:LinkItem>0</xr:LinkItem></TypeLink>"
@@ -620,6 +751,12 @@ def structured(key, host, tag, kind, enums):
     def wrapped(values):
         return [(label, f"<{tag}>{content}</{tag}>") for label, content in values]
 
+    if tag == "@DisplayImportance":
+        return [("enum_" + value, f'DisplayImportance="{value}"') for value in enums[kind]]
+    if tag in ("UseAlways", "Save"):
+        return wrapped((n, f"<Field>ProbeTarget.{n}</Field>") for n in ("FieldA", "FieldB"))
+    if key in ("FormAttributeAdditionalColumns.tablePath", "FormAttribute.additionalColumns"):
+        return wrapped((n, f'<AdditionalColumns table="ProbeTarget.{n}"/>') for n in ("FieldA", "FieldB"))
     if tag == "Events":
         names = event_names(host)
         variants = ([(n, n, "ProbeHandler") for n in names[1:]] if key == "EventHandler.event"
@@ -640,19 +777,19 @@ def structured(key, host, tag, kind, enums):
             title = "Label" + suffix if key.endswith(".presentation") else "Label"
             if key.endswith(".picture"):
                 ref = "Refresh" if suffix == "A" else "Add"
-                picture = f"<xr:Picture><xr:Ref>StdPicture.{ref}</xr:Ref></xr:Picture>"
+                picture = f"<Picture><xr:Ref>StdPicture.{ref}</xr:Ref></Picture>"
             entries.append((suffix, choice_item(value, title, picture)))
         return wrapped(entries)
     if tag == "ChoiceParameterLinks":
-        return wrapped((n, f"<xr:Link><xr:Name>Filter.Owner</xr:Name><xr:DataPath>Items.{n}"
+        return wrapped((n, f'<xr:Link><xr:Name>Filter.Owner</xr:Name><xr:DataPath xsi:type="xs:string">Items.{n}'
                            "</xr:DataPath><xr:ValueChange>Clear</xr:ValueChange></xr:Link>")
                        for n in ("SourceA", "SourceB"))
     if tag == "TypeLink":
         return wrapped((n, f"<xr:DataPath>{n}</xr:DataPath><xr:LinkItem>0</xr:LinkItem>")
                        for n in ("DataA", "DataB"))
     if kind == "ChoiceParameter":
-        return wrapped((n, '<xr:Parameter><xr:Name>Filter.Owner</xr:Name>'
-                           f'<xr:Value xsi:type="xs:string">{n}</xr:Value></xr:Parameter>')
+        return wrapped((n, '<app:item name="Filter.Owner"><app:value xsi:type="FormChoiceListDesTimeValue">'
+                           f'<Presentation/><Value xsi:type="xs:string">{n}</Value></app:value></app:item>')
                        for n in ("Alpha", "Bravo"))
     if kind == "LocalStringMapEntry":
         texts = ("NFD=2", "NFD=4") if "Format" in tag else ("Alpha", "Bravo")
@@ -666,13 +803,14 @@ def structured(key, host, tag, kind, enums):
     if kind == "AdjustableBoolean":
         return wrapped((n, f"<xr:Common>{n}</xr:Common>") for n in ("true", "false"))
     if kind == "FunctionalOption":
-        return wrapped((n, f"<xr:Item>FunctionalOption.{n}</xr:Item>") for n in ("OptionA", "OptionB"))
+        return wrapped((n, f"<Item>FunctionalOption.{n}</Item>") for n in ("OptionA", "OptionB"))
     if kind == "FormAttribute":
         return wrapped((n, attr(n, 71, "xs:string")) for n in ("DataA", "DataB"))
     if kind in ("FormCommand", "FormParameter"):
         node = kind.removeprefix("Form")
         body = "<Type><v8:Type>xs:string</v8:Type></Type>" if node == "Parameter" else ""
-        return wrapped((n, f'<{node} name="{n}" id="71">{body}</{node}>') for n in ("NameA", "NameB"))
+        identity = "" if node == "Parameter" else ' id="71"'
+        return wrapped((n, f'<{node} name="{n}"{identity}>{body}</{node}>') for n in ("NameA", "NameB"))
     if kind in ("FormAttributeColumn", "FormAttributeAdditionalColumns"):
         return wrapped((n, f'<Column name="{n}" id="81"><Type><v8:Type>xs:string</v8:Type>'
                            '</Type></Column>') for n in ("ColumnA", "ColumnB"))
@@ -690,22 +828,23 @@ def context(key, host, tag, kind):
     if tag == "CommandName":
         commands = "".join(f'<Command name="Do{x}" id="{i}"><Action>Handle{x}</Action></Command>'
                            for i, x in enumerate("AB", 51))
-    if (kind == "AbstractDataPath" or tag in ("DataPath", "ChoiceParameterLinks", "TypeLink",
-                                               "CollapsedRepresentationItem", "ChoiceParameters")):
+    if (kind == "AbstractDataPath" and tag not in ("UseAlways", "Save", "Columns") or
+            tag in ("DataPath", "ChoiceParameterLinks", "TypeLink", "CollapsedRepresentationItem")):
         value_type = {
             "CalendarField": "xs:dateTime", "CheckBoxField": "xs:boolean",
             "ProgressBarField": "xs:decimal", "TrackBarField": "xs:decimal",
-            "Table": "v8:ValueTable", "PictureField": "v8:Picture",
-            "PeriodField": "v8:StandardPeriod", "ChartField": "v8:Chart",
-            "SpreadSheetDocumentField": "v8:SpreadsheetDocument",
+            "Table": "v8:ValueTable", "PictureField": "v8ui:Picture",
+            "PeriodField": "v8:StandardPeriod", "ChartField": "chart:Chart",
+            "SpreadSheetDocumentField": "mxl:SpreadsheetDocument",
         }.get(host, "xs:string")
         attrs = attr("DataA", 51, value_type) + attr("DataB", 52, value_type)
-        if tag in ("ChoiceParameterLinks", "TypeLink", "CollapsedRepresentationItem"):
+        if tag in ("ChoiceParameterLinks", "CollapsedRepresentationItem"):
             siblings = "".join(f'<InputField name="Source{x}" id="{i}"><DataPath>Data{x}'
                                '</DataPath></InputField>' for i, x in enumerate("AB", 61))
     if key in ("FormChoiceParameterLink.datapath", "FormTypeLink.datapath"):
         attrs += attr("DataControl", 53, "xs:string")
-        siblings += '<InputField name="SourceControl" id="63"><DataPath>DataControl</DataPath></InputField>'
+        if tag == "ChoiceParameterLinks":
+            siblings += '<InputField name="SourceControl" id="63"><DataPath>DataControl</DataPath></InputField>'
     if key == "AbstractDataPath.segments":
         attrs += ('<Attribute name="DataRows" id="54"><Type><v8:Type>v8:ValueTable</v8:Type></Type>'
                   '<Columns><Column name="Cell" id="55"><Type><v8:Type>xs:string</v8:Type></Type>'
@@ -725,10 +864,23 @@ def render(key, host, version, tag, kind, fragment):
     if host in ("Attribute", "Parameter", "Command"):
         default_type = ""
         if host != "Command" and (tag != "Type" or not fragment):
-            base = "v8:ValueTable" if tag in ("Columns", "AdditionalColumns", "TablePath") else "xs:string"
+            base = "v8:ValueTable" if tag in ("Columns", "UseAlways", "Save") else "xs:string"
             default_type = f"<Type><v8:Type>{base}</v8:Type></Type>"
         identity = fragment if tag == "@id" and fragment else 'id="41"'
+        if host == "Parameter":
+            identity = ""
         body = "" if tag == "@id" else fragment
+        if tag in ("Save", "UseAlways") or key.startswith("FormAttributeAdditionalColumns.") or key == "FormAttribute.additionalColumns":
+            child_type = "xs:string" if tag != "Columns" else "v8:ValueTable"
+            columns = "".join(f'<Column name="Field{x}" id="{i}"><Type><v8:Type>{child_type}</v8:Type>'
+                              '</Type></Column>' for i, x in enumerate("AB", 71))
+            if tag == "Columns":
+                inner = fragment.removeprefix("<Columns>").removesuffix("</Columns>")
+                if key == "FormAttributeAdditionalColumns.columns":
+                    inner = f'<AdditionalColumns table="ProbeTarget.FieldA">{inner}</AdditionalColumns>'
+                body = f"<Columns>{columns}{inner}</Columns>"
+            else:
+                body += f"<Columns>{columns}</Columns>"
         record = f'<{host} name="ProbeTarget" {identity}>{default_type}{body}</{host}>'
         if host == "Attribute":
             attrs += record
@@ -738,7 +890,7 @@ def render(key, host, version, tag, kind, fragment):
             parameters = f"<Parameters>{record}</Parameters>"
     props = ""
     if host == "Form":
-        if tag == "@id":
+        if tag.startswith("@"):
             xml = fo.wrap_form_xml(version)
             return xml.replace("<Form ", f"<Form {fragment} ", 1) if fragment else xml
         props = "INSERT_HERE"
@@ -747,9 +899,9 @@ def render(key, host, version, tag, kind, fragment):
         item = ET.fromstring(template)
         node = target(item, host)
         node.set("id", "41")
-        if tag == "@id":
+        if tag.startswith("@"):
             if fragment:
-                node.set("id", fragment.split('"')[1])
+                node.set(tag[1:], fragment.split('"')[1])
         else:
             existing = node.find(tag)
             if existing is not None and fragment:
@@ -757,11 +909,17 @@ def render(key, host, version, tag, kind, fragment):
             node.text = "INSERT_HERE"
         template = ET.tostring(item, encoding="unicode", short_empty_elements=False)
         template = template.replace("INSERT_HERE", fragment)
+    if host == "Form" and tag in ("Parameters", "Commands"):
+        return fo.wrap_form_xml(version, extra_tail=fragment)
     if host == "Form" and tag in ("Attributes", "ChildItems", "AutoCommandBar"):
         xml = fo.wrap_form_xml(version, child_items=siblings, attributes=attrs, commands=commands)
         return re.sub(f"<{tag}[^>]*/>", fragment, xml, count=1) if fragment else xml
-    return fo.wrap_form_xml(version, props, template + siblings, attrs, commands, parameters).replace(
+    xml = fo.wrap_form_xml(version, props, template + siblings, attrs, commands, parameters).replace(
         "INSERT_HERE", fragment)
+    for prefix, ns in (("chart", "chart"), ("mxl", "spreadsheet")):
+        if f">{prefix}:" in xml:
+            xml = xml.replace("<Form ", f'<Form xmlns:{prefix}="http://v8.1c.ru/8.2/data/{ns}" ', 1)
+    return xml
 
 
 def collection_samples(key, host, tag, kind, samples):
@@ -772,7 +930,8 @@ def collection_samples(key, host, tag, kind, samples):
         return samples + [("nested", "<DataPath>DataRows.Cell</DataPath>")]
     if key == "FormChoiceListDesTimeValue.presentation":
         extra = localized("Bravo").replace(">en<", ">de<")
-        return samples + [("pair", first.replace("</xr:Presentation>", extra + "</xr:Presentation>"))]
+        empty = first.replace(localized("LabelA"), "")
+        return samples + [("empty", empty), ("pair", first.replace("</Presentation>", extra + "</Presentation>"))]
     a = first.removeprefix(opening).removesuffix(closing)
     b = second.removeprefix(opening).removesuffix(closing)
     if kind == "LocalStringMapEntry":
@@ -784,6 +943,36 @@ def collection_samples(key, host, tag, kind, samples):
     b = b.replace("Filter.Owner", "Filter.Other")
     label = "Source" if tag == "ChoiceParameterLinks" else "pair"
     return samples + [(label, opening + a + b + closing)]
+
+
+def candidate_shapes(case):
+    """Try the catalogue element, then an alternative on the same control."""
+    tag, xml = case.tag, case.fragment
+    simple = re.fullmatch(r"<\w+>([^<]+)</\w+>", xml)
+    if simple:
+        attr_xml = f'{tag}="{simple[1]}"'
+        pattern = r"<Form " if case.host == "Form" else rf'<{case.host} name="ProbeTarget"'
+        variant, count = re.subn(pattern, lambda m: m[0] + " " + attr_xml + " ",
+                                 case.control, count=1)
+        if count != 1:
+            raise ValueError("missing candidate host")
+        alt = replace(case, tag="@" + tag, fragment=attr_xml, variant=variant)
+    else:
+        if tag == "TypeLink":
+            other = xml.replace("TypeLink>", "LinkByType>")
+            tag = "LinkByType"
+        elif case.kind == "Value":
+            other = f"<{tag}>{case.label}</{tag}>"
+        elif case.kind == "AdjustableBoolean":
+            other = xml.replace("<xr:Common>", "").replace("</xr:Common>", "")
+        elif case.kind == "LocalStringMapEntry":
+            other = f"<{tag}>" + " ".join(re.findall(r"<v8:content>(.*?)</v8:content>", xml)) + f"</{tag}>"
+        else:
+            other = f"<{tag}><Value>{case.label}</Value></{tag}>"
+        alt = replace(case, tag=tag, fragment=other, variant=case.variant.replace(xml, other, 1))
+    if alt.variant == case.variant:
+        raise ValueError(f"duplicate shape for {case.key}")
+    return replace(case, alternatives=(alt,))
 
 
 def generate(plan, version, enums):
@@ -798,7 +987,9 @@ def generate(plan, version, enums):
                 samples = collection_samples(key, host, tag, kind, samples)
             for label, xml in samples:
                 variant = render(*args, xml)
-                cases.append(Case(key, host, kind, tag, label, xml, control, variant))
+                case = Case(key, host, kind, tag, label, xml, control, variant,
+                            row.get("shapeEvidence", "candidate"))
+                cases.append(candidate_shapes(case) if case.evidence == "candidate" else case)
     if len({c.name for c in cases}) != len(cases):
         raise ValueError("duplicate case")
     return cases
