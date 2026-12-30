@@ -162,6 +162,7 @@ class ExtensionTests(unittest.TestCase):
             self.assertEqual(platform["xmlVersion"], xml)
             self.assertEqual(platform["probeCount"], 12)
             self.assertEqual(platform["adoptedPropertyProbes"].keys(), WIDTHS.keys())
+            self.assertFalse(any("xml" in probe for probe in platform["adoptedPropertyProbes"].values()))
             for key in ENTRIES:
                 self.assertEqual(report["features"][key]["status"], "not_stored")
             records = {r["feature"]: r for r in platform["records"]}

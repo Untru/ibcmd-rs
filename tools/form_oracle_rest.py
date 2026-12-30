@@ -3616,7 +3616,9 @@ def build(work, meta, out, additional=()):
                 # Widths test for an additional mark across the entire envelope.
                 # Keep this evidence separate from the ordinary width records.
                 extension = scene_module().extension
-                probes = {r["feature"]: {k: v for k, v in r.items() if k not in ("containers", "containerNoise")}
+                # This evidence is published, and compact reports carry no XML text.
+                drop = ("containers", "containerNoise", "xml")
+                probes = {r["feature"]: {k: v for k, v in r.items() if k not in drop}
                           for r in rows if r["feature"] in extension.WIDTHS}
                 rows = [r for r in rows if r["feature"] not in extension.WIDTHS]
                 inventory = {**inventory, **extension.declarations(inventory, probes)}
