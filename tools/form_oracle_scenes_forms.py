@@ -306,6 +306,8 @@ def object_xml(version, kind, name, categories, properties):
 def write_metadata(src_dir, version, scene):
     if scene == lists.SCENE:
         return lists.write_metadata(src_dir, version)
+    if scene == "cells":
+        return  # its forms name no metadata object
     files, refs = {}, []
 
     def add(kind, name, xml):
