@@ -21,6 +21,11 @@ Shapes come from the repository, never from a guess:
   -- a complete and valid list form, and `.../seed/Catalogs/FilterProbe.xml` --
   a catalogue with an attribute.
 
+The scene ran on 8.3.27.2214, 8.5.1.1621 and 8.5.4.2145, and its answers are
+part of the shapes here: the settings of a list are stored as a property bag
+whose pairs are named, an attribute probe needs a table that names no field,
+and both reference properties name an item of the form rather than an id.
+
 A shape none of them proves is a candidate and carries an alternative, as in
 stage 1. Names are synthetic and Latin; nothing here comes from a real
 configuration.
@@ -45,14 +50,23 @@ FORM = "DynamicListForm"
 
 CATALOG = "FilterProbe"
 OTHER_CATALOG = "OtherProbe"
-GROUP = "SettingsGroup"
 
-#: The form-item class uuid the platform writes for an item it cannot name.
-ITEM_TYPE_UUID = "02023637-7868-4a5f-8576-835a76e0c9ba"
-#: An item reference that resolves to no item of the form.
-DANGLING_ITEM = "5:" + ITEM_TYPE_UUID
+#: The form item both reference properties name. The platform resolves the
+#: name to the item's id, and a name no item declares becomes a dangling
+#: reference to whatever element happens to carry that id.
+GROUP = "SettingsGroup"
+OTHER_GROUP = "OtherGroup"
+
+#: The record locator matches the measured name, so the element a case does
+#: not measure is named apart: the attribute of a table probe is `ListSource`,
+#: the table of an attribute probe is `ListTable`. Two records called
+#: `ProbeTarget` would make every probe ambiguous.
+LIST_SOURCE = "ListSource"
+LIST_TABLE = "ListTable"
+
 EMPTY_REF = "00000000-0000-0000-0000-000000000000"
 OTHER_REF = "11111111-1111-1111-1111-111111111111"
+
 
 #: Queries over the scene's catalogue. The configuration's script variant is
 #: English, so the texts are English too.
@@ -353,8 +367,6 @@ PERIOD_CUSTOM = (
 
 TABLE_DEFAULTS = {
     "CommandBarLocation": "<CommandBarLocation>None</CommandBarLocation>",
-    "DataPath": "<DataPath>ProbeTarget</DataPath>",
-    "RowPictureDataPath": "<RowPictureDataPath>ProbeTarget.DefaultPicture</RowPictureDataPath>",
     "AutoRefresh": "<AutoRefresh>false</AutoRefresh>",
     "AutoRefreshPeriod": "<AutoRefreshPeriod>60</AutoRefreshPeriod>",
     "Period": PERIOD_CUSTOM,
@@ -367,27 +379,30 @@ TABLE_DEFAULTS = {
     "AllowGettingCurrentRowURL": "<AllowGettingCurrentRowURL>true</AllowGettingCurrentRowURL>",
 }
 
-#: The table's own children and additions, after the properties.
-TABLE_ADDITIONS = (
-    '<ContextMenu name="ProbeTargetContextMenu" id="2"/>',
-    '<AutoCommandBar name="ProbeTargetCommandBar" id="3"><Autofill>false</Autofill></AutoCommandBar>',
-    '<ExtendedTooltip name="ProbeTargetExtendedTooltip" id="4"/>',
-    '<SearchStringAddition name="ProbeTargetSearchString" id="5">\n'
-    '\t<AdditionSource>\n\t\t<Item>ProbeTarget</Item>\n\t\t<Type>SearchStringRepresentation</Type>\n'
-    '\t</AdditionSource>\n\t<ContextMenu name="ProbeTargetSearchStringContextMenu" id="6"/>\n'
-    '\t<ExtendedTooltip name="ProbeTargetSearchStringExtendedTooltip" id="7"/>\n'
-    '</SearchStringAddition>',
-    '<ViewStatusAddition name="ProbeTargetViewStatus" id="8">\n'
-    '\t<AdditionSource>\n\t\t<Item>ProbeTarget</Item>\n\t\t<Type>ViewStatusRepresentation</Type>\n'
-    '\t</AdditionSource>\n\t<ContextMenu name="ProbeTargetViewStatusContextMenu" id="9"/>\n'
-    '\t<ExtendedTooltip name="ProbeTargetViewStatusExtendedTooltip" id="10"/>\n'
-    '</ViewStatusAddition>',
-    '<SearchControlAddition name="ProbeTargetSearchControl" id="11">\n'
-    '\t<AdditionSource>\n\t\t<Item>ProbeTarget</Item>\n\t\t<Type>SearchControl</Type>\n'
-    '\t</AdditionSource>\n\t<ContextMenu name="ProbeTargetSearchControlContextMenu" id="12"/>\n'
-    '\t<ExtendedTooltip name="ProbeTargetSearchControlExtendedTooltip" id="13"/>\n'
-    '</SearchControlAddition>',
-)
+
+def _additions(name):
+    """The table's own children and additions, after the properties."""
+    return (
+        f'<ContextMenu name="{name}ContextMenu" id="2"/>',
+        f'<AutoCommandBar name="{name}CommandBar" id="3"><Autofill>false</Autofill></AutoCommandBar>',
+        f'<ExtendedTooltip name="{name}ExtendedTooltip" id="4"/>',
+        f'<SearchStringAddition name="{name}SearchString" id="5">\n'
+        f'\t<AdditionSource>\n\t\t<Item>{name}</Item>\n\t\t<Type>SearchStringRepresentation</Type>\n'
+        f'\t</AdditionSource>\n\t<ContextMenu name="{name}SearchStringContextMenu" id="6"/>\n'
+        f'\t<ExtendedTooltip name="{name}SearchStringExtendedTooltip" id="7"/>\n'
+        '</SearchStringAddition>',
+        f'<ViewStatusAddition name="{name}ViewStatus" id="8">\n'
+        f'\t<AdditionSource>\n\t\t<Item>{name}</Item>\n\t\t<Type>ViewStatusRepresentation</Type>\n'
+        f'\t</AdditionSource>\n\t<ContextMenu name="{name}ViewStatusContextMenu" id="9"/>\n'
+        f'\t<ExtendedTooltip name="{name}ViewStatusExtendedTooltip" id="10"/>\n'
+        '</ViewStatusAddition>',
+        f'<SearchControlAddition name="{name}SearchControl" id="11">\n'
+        f'\t<AdditionSource>\n\t\t<Item>{name}</Item>\n\t\t<Type>SearchControl</Type>\n'
+        f'\t</AdditionSource>\n\t<ContextMenu name="{name}SearchControlContextMenu" id="12"/>\n'
+        f'\t<ExtendedTooltip name="{name}SearchControlExtendedTooltip" id="13"/>\n'
+        '</SearchControlAddition>',
+    )
+
 
 #: One label field per catalogue field the list offers.
 TABLE_COLUMNS = (
@@ -397,7 +412,12 @@ TABLE_COLUMNS = (
     ("Note", 23, 24, 25),
 )
 
-GROUP_ITEM = '<UsualGroup name="' + GROUP + '" id="27"/>'
+#: The items the two reference properties name. Both exist in every control,
+#: so a probe only changes which one it refers to.
+GROUP_ITEMS = (
+    f'<UsualGroup name="{GROUP}" id="27"/>',
+    f'<UsualGroup name="{OTHER_GROUP}" id="28"/>',
+)
 
 ATTRIBUTE_ID = "26"
 
@@ -413,37 +433,53 @@ def _settings_block(values):
             + "\n</Settings>")
 
 
-def _table_block(overrides=None):
-    values = dict(TABLE_DEFAULTS)
+def _table_block(name, list_name, overrides=None, columns=True):
+    """The table bound to the list; `columns` adds one field per catalogue field."""
+    values = dict(TABLE_DEFAULTS, DataPath=f"<DataPath>{list_name}</DataPath>")
+    if columns:
+        values["RowPictureDataPath"] = (
+            f"<RowPictureDataPath>{list_name}.DefaultPicture</RowPictureDataPath>")
     values.update(overrides or {})
-    lines = [values[name] for name in TABLE_ORDER if values.get(name)]
-    lines.extend(TABLE_ADDITIONS)
-    columns = "\n".join(
-        f'<LabelField name="{name}" id="{field}">\n'
-        f'\t<DataPath>ProbeTarget.{name}</DataPath>\n'
-        f'\t<ContextMenu name="{name}ContextMenu" id="{menu}"/>\n'
-        f'\t<ExtendedTooltip name="{name}ExtendedTooltip" id="{tip}"/>\n'
-        '</LabelField>'
-        for name, field, menu, tip in TABLE_COLUMNS)
-    lines.append('<ChildItems>\n' + _carry(columns, "\t") + "\n</ChildItems>")
-    return ('<Table name="ProbeTarget" id="1">\n' + _carry("\n".join(lines), "\t")
+    lines = [values[key] for key in TABLE_ORDER if values.get(key)]
+    lines.extend(_additions(name))
+    if columns:
+        items = "\n".join(
+            f'<LabelField name="{field}" id="{id}">\n'
+            f'\t<DataPath>{list_name}.{field}</DataPath>\n'
+            f'\t<ContextMenu name="{field}ContextMenu" id="{menu}"/>\n'
+            f'\t<ExtendedTooltip name="{field}ExtendedTooltip" id="{tip}"/>\n'
+            '</LabelField>'
+            for field, id, menu, tip in TABLE_COLUMNS)
+        lines.append('<ChildItems>\n' + _carry(items, "\t") + "\n</ChildItems>")
+    return (f'<Table name="{name}" id="1">\n' + _carry("\n".join(lines), "\t")
             + "\n</Table>")
 
 
-def _attribute_block(settings):
-    return ('<Attribute name="ProbeTarget" id="' + ATTRIBUTE_ID + '">\n'
+def _attribute_block(name, settings):
+    return ('<Attribute name="' + name + '" id="' + ATTRIBUTE_ID + '">\n'
             '\t<Type>\n\t\t<v8:Type>cfg:DynamicList</v8:Type>\n\t</Type>\n'
             '\t<MainAttribute>true</MainAttribute>\n'
             '\t' + _carry(_settings_block(settings), "\t") + "\n</Attribute>")
 
 
-def form_xml(version, settings, table=None, root=""):
-    """A complete list form: the attribute, the table and the group it names."""
-    items = _table_block(table) + "\n" + GROUP_ITEM
+def form_xml(version, settings, host, table=None, root=""):
+    """A complete list form: the attribute, the table and the groups it names.
+
+    Only the element a case measures carries the name its record locator
+    looks for, so the two records of one form never collide. An attribute
+    probe also needs a table that names no field: its probes change which
+    fields the list offers, and a column or a row picture would then point at
+    a field that no longer exists and the platform refuses the import.
+    """
+    attribute_probe = host == ATTRIBUTE
+    list_name = "ProbeTarget" if attribute_probe else LIST_SOURCE
+    table_name = LIST_TABLE if attribute_probe else "ProbeTarget"
+    items = (_table_block(table_name, list_name, table, columns=not attribute_probe)
+             + "\n" + "\n".join(GROUP_ITEMS))
     return fo.wrap_form_xml(
         version, root_props="\t" + root if root else "",
         child_items="\t\t" + _carry(items, "\t\t"),
-        attributes="\t\t" + _carry(_attribute_block(settings), "\t\t"))
+        attributes="\t\t" + _carry(_attribute_block(list_name, settings), "\t\t"))
 
 
 SETTINGS_AUTOMATIC = {
@@ -476,7 +512,7 @@ CALCULATED_A = ('<CalculatedField>\n'
                 '</CalculatedField>')
 
 CALCULATED_B = ('<CalculatedField>\n'
-                '\t<dcssch:dataPath>CalcB</dcssch:dataPath>\n'
+                '\t<dcssch:dataPath>CalcA</dcssch:dataPath>\n'
                 '\t<dcssch:expression>Description</dcssch:expression>\n'
                 '</CalculatedField>')
 
@@ -496,16 +532,32 @@ PARAMETER_TITLED = ('<Parameter>\n'
                     '\t<dcssch:value xsi:nil="true"/>\n'
                     '</Parameter>')
 
+#: A manual query that projects a key field and a second field. A key type and
+#: a key field belong to a manual query without a main table, so the control of
+#: those probes names neither a main table nor an automatic query.
+SETTINGS_KEYED = dict(SETTINGS_MANUAL, QueryText=f"<QueryText>{QUERY_B}</QueryText>")
+
+KEY_FIELD_REF = "<KeyField>Ref</KeyField>"
+
 #: A control form per group of probes that must share one baseline. Every
 #: feature keeps exactly one control, so its probes stay comparable.
 CONTROLS = {
-    # A list that names no table: the probe inserts the main table itself.
-    "bare": dict(settings={"ListSettings": "<ListSettings/>"}),
+    # A list that names no table: the probe inserts the main table itself. The
+    # platform reads a manual query and a dynamic read from every list, so the
+    # control names them even where it names no table.
+    "bare": dict(settings={"ManualQuery": "<ManualQuery>false</ManualQuery>",
+                           "DynamicDataRead": "<DynamicDataRead>true</DynamicDataRead>",
+                           "ListSettings": "<ListSettings/>"}),
     "automatic": dict(settings=SETTINGS_AUTOMATIC),
     "manual": dict(settings=SETTINGS_MANUAL),
     "fields": dict(settings=dict(SETTINGS_AUTOMATIC, Field=FIELD_SORT_KEY)),
     "calculated": dict(settings=dict(SETTINGS_AUTOMATIC, CalculatedField=CALCULATED_A)),
     "parameter": dict(settings=dict(SETTINGS_MANUAL, Parameter=PARAMETER_A)),
+    "keyed": dict(settings=SETTINGS_KEYED),
+    "typed": dict(settings=dict(SETTINGS_KEYED, KeyField=KEY_FIELD_REF)),
+    # The form names one group, so a probe changes which group it refers to
+    # instead of inserting a property the platform stores by position.
+    "form": dict(settings=SETTINGS_AUTOMATIC, root=f"<GroupList>{GROUP}</GroupList>"),
 }
 
 
@@ -563,15 +615,15 @@ def probes(literals):
     add("DynamicListExtInfo.parameters", ATTRIBUTE, "parameter", "changed",
         settings={"Parameter": PARAMETER_TITLED})
 
-    add("DynamicListExtInfo.keyField", ATTRIBUTE, "automatic", "description",
+    # A key field and a key type belong to a manual query without a main table,
+    # so the control of these probes is a query that projects both fields.
+    add("DynamicListExtInfo.keyField", ATTRIBUTE, "keyed", "description",
         settings={"KeyField": "<KeyField>Description</KeyField>"})
-    add("DynamicListExtInfo.keyField", ATTRIBUTE, "automatic", "code",
-        settings={"KeyField": "<KeyField>Code</KeyField>"})
-    add("DynamicListExtInfo.keyField", ATTRIBUTE, "automatic", "pair",
-        settings={"KeyField": "<KeyField>Description</KeyField>\n<KeyField>Code</KeyField>"})
+    add("DynamicListExtInfo.keyField", ATTRIBUTE, "keyed", "pair",
+        settings={"KeyField": KEY_FIELD_REF + "\n<KeyField>Description</KeyField>"})
 
     for value in literals["DynamicListKeyType"]:
-        add("DynamicListExtInfo.keyType", ATTRIBUTE, "automatic", "enum_" + value,
+        add("DynamicListExtInfo.keyType", ATTRIBUTE, "typed", "enum_" + value,
             settings={"KeyType": _element("KeyType", value)})
 
     # --- DynamicListTableExtInfo: properties of the table -------------------
@@ -609,16 +661,19 @@ def probes(literals):
             table={"TopLevelParent": parent},
             alternative=f"<TopLevelParent>{reference}</TopLevelParent>")
 
+    # Both reference properties name an item of the form. A name no item
+    # declares is not a refusal: the platform stores the id it happens to
+    # spell, so a dangling probe measures an element it never named.
     add("DynamicListTableExtInfo.userSettingsGroup", TABLE, "automatic", "group",
         table={"UserSettingsGroup": f"<UserSettingsGroup>{GROUP}</UserSettingsGroup>"})
-    add("DynamicListTableExtInfo.userSettingsGroup", TABLE, "automatic", "dangling",
-        table={"UserSettingsGroup": f"<UserSettingsGroup>{DANGLING_ITEM}</UserSettingsGroup>"})
+    add("DynamicListTableExtInfo.userSettingsGroup", TABLE, "automatic", "other",
+        table={"UserSettingsGroup": f"<UserSettingsGroup>{OTHER_GROUP}</UserSettingsGroup>"})
 
     # --- DynamicListFormExtInfo: the form of a dynamic list -----------------
-    add("DynamicListFormExtInfo.groupList", FORM, "automatic", "group",
+    add("DynamicListFormExtInfo.groupList", FORM, "form", "group",
         root=f"<GroupList>{GROUP}</GroupList>")
-    add("DynamicListFormExtInfo.groupList", FORM, "automatic", "dangling",
-        root=f"<GroupList>{DANGLING_ITEM}</GroupList>")
+    add("DynamicListFormExtInfo.groupList", FORM, "form", "other",
+        root=f"<GroupList>{OTHER_GROUP}</GroupList>")
 
     return out
 
@@ -640,15 +695,18 @@ def _case(probe, plan, version):
     row = plan[feature]
     control = CONTROLS[probe["control"]]
     settings = dict(control["settings"], **probe["settings"])
-    control_xml = form_xml(version, control["settings"])
-    variant_xml = form_xml(version, settings, probe["table"], probe["root"] or "")
+    control_xml = form_xml(version, control["settings"], host, root=control.get("root", ""))
+    variant_xml = form_xml(version, settings, host, probe["table"], probe["root"] or "")
     tag = row["xmlTag"]
     fragment = _fragment(probe, tag)
     if fragment and _flat(fragment) not in _flat(variant_xml):
         raise ValueError("scene probe does not carry its shape: " + feature)
+    # The settings of a dynamic list are a property bag, so the record of a
+    # scene is read by pair name: a probe that adds a field must not report the
+    # position every later pair moved to.
     case = rest.Case(feature, host, row["modelType"], tag, probe["label"], fragment,
-                     control_xml, variant_xml, probe["evidence"], (), False,
-                     "Settings" if host == ATTRIBUTE else "")
+                     control_xml, variant_xml, evidence=probe["evidence"],
+                     container="Settings" if host == ATTRIBUTE else "", bags=True)
     if probe["evidence"] != "candidate":
         return case
     if not probe["alternative"]:

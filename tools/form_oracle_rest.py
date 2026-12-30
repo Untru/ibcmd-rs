@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import io
 import json
@@ -270,6 +271,9 @@ class Case:
     #: The one element between the host and the property, when a scene nests
     #: the property inside a settings block.
     container: str = ""
+    #: Read a property bag by its pair names instead of by the position of its
+    #: pairs. Stage 1 cases keep their archived positional records.
+    bags: bool = False
 
     @property
     def name(self):
@@ -516,6 +520,216 @@ def subtree(node):
     return node
 
 
+# ---------------------------------------------------------------------------
+# Property bags: a list whose own count declares its name/value pairs
+# ---------------------------------------------------------------------------
+
+def bag_pairs(node):
+    """The name/value pairs of a property bag, or None.
+
+    A bag is recognized by its own structure, never by the property it stores:
+    a declared count equal to the number of pairs that follow, a string name
+    and a typed list value for every pair. The settings of a dynamic list are
+    stored that way, so the position of a pair moves with the fields in use and
+    only its name identifies it.
+    """
+    if not isinstance(node, list) or len(node) < 3:
+        return None
+    count = node[0]
+    if not isinstance(count, str) or not count.isdigit():
+        return None
+    declared = int(count)
+    if declared < 1 or len(node) != 1 + 2 * declared:
+        return None
+    pairs = []
+    for index in range(declared):
+        name, value = node[1 + 2 * index], node[2 + 2 * index]
+        if not isinstance(name, fo.BraceString):
+            return None
+        if not (isinstance(value, list) and value and isinstance(value[0], fo.BraceString)):
+            return None
+        pairs.append((name, value))
+    return pairs
+
+
+def bag_key(change):
+    """The coordinate of one bag member, so a reader need not parse a position.
+
+    The separator is a dot, as everywhere else in the report: a slash after a
+    bracket reads as an absolute path to the corpus check.
+    """
+    return ".".join(part for part in (change["bagPath"], change["bagKey"]) if part)
+
+
+def names_wire(names):
+    """A list of pair names in the brace spelling the report uses for wires."""
+    return "{" + ",".join(json.dumps(name, ensure_ascii=False) for name in names) + "}"
+
+
+def bag_diff(control, probe, path=""):
+    """Positional changes outside a bag; inside one, one change per pair name.
+
+    An inserted pair shifts every later position, so a positional comparison
+    would report a region whose shape depends on the fields in use. The pairs
+    are compared as a mapping instead: an inserted pair is one added key.
+    """
+    positional, bags = [], []
+
+    def visit(before, after, path):
+        if before == after:
+            return
+        if not isinstance(before, list) or not isinstance(after, list):
+            positional.extend(diff(before, after, path))
+            return
+        pairs_before, pairs_after = bag_pairs(before), bag_pairs(after)
+        if pairs_before is not None and pairs_after is not None:
+            bags.extend(bag_changes(path, pairs_before, pairs_after))
+            return
+        if pairs_before is not None or pairs_after is not None or len(before) != len(after):
+            # One side is not a bag, or the list is not one: keep the position.
+            positional.extend(diff(before, after, path))
+            return
+        for index, (left, right) in enumerate(zip(before, after)):
+            visit(left, right, f"{path}[{index}]")
+
+    visit(control, probe, path)
+    return positional, bags
+
+
+def bag_changes(path, before, after):
+    """The pairs of one bag that were added, removed or changed, by name."""
+    control = {name.value: value for name, value in before}
+    probe = {name.value: value for name, value in after}
+    if len(control) != len(before) or len(probe) != len(after):
+        raise Uncertain("property bag repeats a name")
+    changes = [bag_change(path, name, "<absent>", probe[name])
+               for name in (pair.value for pair, _ in after) if name not in control]
+    changes += [bag_change(path, name, control[name], "<absent>")
+                for name in (pair.value for pair, _ in before) if name not in probe]
+    changes += [bag_change(path, name, control[name], probe[name])
+                for name in (pair.value for pair, _ in before)
+                if name in probe and control[name] != probe[name]]
+    kept = [name for name in control if name in probe]
+    if kept != [name for name in probe if name in control]:
+        changes.append(dict(kind="bagOrder", path=path, bagPath=path, bagKey="",
+                            control=names_wire(kept),
+                            probe=names_wire(name for name in probe if name in control)))
+    return changes
+
+
+def bag_change(path, name, control, probe):
+    """One pair of a property bag, compared as a value rather than a position."""
+    change = dict(kind="bag", path=path, bagPath=path, bagKey=name,
+                  control=wire(control), probe=wire(probe))
+    if isinstance(control, list) and isinstance(probe, list):
+        document = value_documents(control, probe)
+        if document:
+            change.update(document, kind="bagDocument", control=None, probe=None)
+    return change
+
+
+# ---------------------------------------------------------------------------
+# Documents stored inside a value: header bytes, then an XML tree
+# ---------------------------------------------------------------------------
+
+#: The prefix the platform puts in front of base64 bytes inside a value.
+BASE64_TOKEN = "#base64:"
+
+
+def value_bytes(node):
+    """The bytes a typed value carries, or None when it carries none."""
+    if not isinstance(node, list) or not node or not isinstance(node[0], fo.BraceString):
+        return None
+    kind = node[0].value
+    if kind == "S" and len(node) == 2 and isinstance(node[1], fo.BraceString):
+        text = node[1].value
+    elif (kind == "#" and len(node) == 3 and isinstance(node[2], list) and len(node[2]) == 1
+          and isinstance(node[2][0], str) and node[2][0].startswith(BASE64_TOKEN)):
+        text = node[2][0][len(BASE64_TOKEN):]
+    else:
+        return None
+    try:
+        return base64.b64decode(text)
+    except ValueError:
+        return None
+
+
+def value_document(node):
+    """The document a stored value frames: the bytes before it and its tree.
+
+    A stored document begins after a few header bytes the collector does not
+    decode, so they stay a header rather than becoming a guess.
+    """
+    data = value_bytes(node)
+    if data is None:
+        return None
+    start = data.find(b"<")
+    while start >= 0:
+        end = len(data)
+        while end > start and data[end - 1:end] in (b" ", b"\t", b"\r", b"\n", b"\x00"):
+            end -= 1
+        try:
+            return data[:start], ET.fromstring(data[start:end])
+        except ET.ParseError:
+            start = data.find(b"<", start + 1)
+    return None
+
+
+def framing(raw):
+    """Header bytes the collector does not decode, kept as they are."""
+    return dict(length=len(raw), hex=raw.hex())
+
+
+def value_documents(control, probe):
+    """The elements of the documents two values frame that differ, or None."""
+    left, right = value_document(control), value_document(probe)
+    if left is None or right is None:
+        return None
+    (header, before), (other_header, after) = left, right
+    elements = element_changes(before, after)
+    report = dict(elements=elements)
+    if header != other_header:
+        report["header"] = dict(control=framing(header), probe=framing(other_header))
+    return report if elements or "header" in report else None
+
+
+def element_key(element):
+    """The name an element declares: its first child's text, or none."""
+    for child in element:
+        text = (child.text or "").strip()
+        if text:
+            return element.tag, text
+    return element.tag, ""
+
+
+def element_path(path, element):
+    """The path of one document element, dot-separated as the report spells it."""
+    key = element_key(element)[1]
+    tag = element.tag.split("}")[-1]
+    return f"{path}.{tag}[{key}]" if key else f"{path}.{tag}"
+
+
+def element_changes(control, probe, path=""):
+    """The elements of two stored documents that differ, by element identity."""
+    path = path or probe.tag.split("}")[-1]
+    if (control.tag != probe.tag or dict(control.attrib) != dict(probe.attrib)
+            or (control.text or "").strip() != (probe.text or "").strip()):
+        return [dict(path=path, control=slim_element(control), probe=slim_element(probe))]
+    remaining = [(element_key(child), child) for child in control]
+    changes = []
+    for child in probe:
+        key = element_key(child)
+        match = next((index for index, (other, _) in enumerate(remaining) if other == key), None)
+        if match is None:
+            changes.append(dict(path=element_path(path, child), control=None,
+                                probe=slim_element(child)))
+            continue
+        changes.extend(element_changes(remaining.pop(match)[1], child, element_path(path, child)))
+    changes.extend(dict(path=element_path(path, child), control=slim_element(child), probe=None)
+                   for _, child in remaining)
+    return changes
+
+
 def split_noise(changes, calibration, case):
     if not isinstance(calibration, dict):
         calibration = {"paths": calibration}
@@ -602,8 +816,12 @@ def measure(case, control, variant, error, noise=()):
             raise Uncertain("record moved")
         outside = [d for d in whole if not d["path"].startswith(left)]
         ignored = {d["path"] for d in result["noise"] if d not in whole}
-        changes = [d for d in diff(a, b) if left + d["path"] not in ignored]
+        positional, bags = bag_diff(a, b) if case.bags else (diff(a, b), [])
+        changes = [d for d in positional if left + d["path"] not in ignored]
+        bags = [d for d in bags if left + d["path"] not in ignored]
         result.update(outsideRecord=outside, diffs=changes)
+        if bags:
+            result["bagDiffs"] = bags
         if conflict:
             paths = sorted(d["path"] for d in result["noise"])
             raise Uncertain("probe overlaps calibration noise " + ", ".join(paths))
@@ -620,7 +838,7 @@ def measure(case, control, variant, error, noise=()):
             calibrated = set(noise.get("paths", []) if isinstance(noise, dict) else noise)
             result["containerNoise"] = sorted(p[len(left):] for p in calibrated if p.startswith(left))
             result["containers"] = [subtree(a)] if a == b else [subtree(a), subtree(b)]
-        if (changes or outside) and result.get("xmlExport") == "omitted":
+        if (changes or bags or outside) and result.get("xmlExport") == "omitted":
             result["exportOmitted"] = True
         if any("kind" in d for d in changes + outside):
             return dict(result, status="region")
@@ -628,7 +846,7 @@ def measure(case, control, variant, error, noise=()):
             raise Uncertain("changes outside record")
     except Uncertain as exc:
         return dict(result, status="ambiguous", reason=str(exc))
-    return dict(result, status="measured" if changes else "no_storage_change")
+    return dict(result, status="measured" if changes or bags else "no_storage_change")
 
 
 def common_container(rows):
@@ -766,6 +984,7 @@ def summarize(rows):
     if accepted:
         result["xmlTag"] = accepted[0]["xmlTag"]
     control, values, markers = {}, {}, {}
+    bag_control, bag_values = {}, {}
     changed = {r["label"] for r in accepted if r.get("diffs")}
     for row in accepted:
         for change in row.get("diffs", []):
@@ -778,6 +997,11 @@ def summarize(rows):
             if control.setdefault(path, change["control"]) != change["control"]:
                 return dict(result, status="ambiguous", reason="inconsistent control wires")
             values.setdefault(path, {})[row["label"]] = change["probe"]
+        for change in row.get("bagDiffs", []):
+            key = bag_key(change)
+            if bag_control.setdefault(key, change["control"]) != change["control"]:
+                return dict(result, status="ambiguous", reason="inconsistent bag wires " + key)
+            bag_values.setdefault(key, {})[row["label"]] = change
     for path, tokens in markers.items():
         if tokens.keys() == changed and len(set(tokens.values())) >= 2 and path not in values:
             control[path], values[path] = "<absent>", tokens
@@ -796,8 +1020,8 @@ def summarize(rows):
                 status = result["summary"] = "measured_container"
     elif result["outsideRecord"]:
         return dict(result, status="ambiguous", reason="changes outside record")
-    elif values:
-        status = "multi_slot" if len(values) > 1 else "measured"
+    elif values or bag_values:
+        status = "multi_slot" if len(values) + len(bag_values) > 1 else "measured"
         result["summary"] = "measured_slot"
     elif result["normalized"] and (not accepted or any(r.get("diffs") for r in rows)):
         status = "normalized"
@@ -813,7 +1037,7 @@ def summarize(rows):
     omitted = sorted(r["label"] for r in accepted if r["status"] == "no_storage_change"
                      and r["xmlExport"] == "omitted")
     result["omittedLiterals"] = omitted
-    defaults = omitted if ((values or "containerSlot" in result) and
+    defaults = omitted if ((values or bag_values or "containerSlot" in result) and
                            first["xmlTag"] != "Events" and first["feature"] != EVENT_NAME and
                            first["modelType"] not in ("Picture", "LocalStringMapEntry")) else []
     if first["modelType"] in ("boolean", "Boolean"):
@@ -833,11 +1057,17 @@ def summarize(rows):
     result[paths_key] = sorted(values)
     result.update(status=status, controlWireByPath=control,
                   wireValuesByPath=values, observedDefaults=defaults)
+    if bag_values:
+        # A bag member is a coordinate of its own: the bag and the pair name,
+        # so an inserted pair never moves another member's report.
+        result["bagPaths"] = sorted(bag_values)
+        result["bagControlByKey"] = bag_control
+        result["bagValuesByKey"] = bag_values
     if status == "multi_slot" or (status == "measured" and first["modelType"] in CHILD_KINDS):
         roles = slot_roles(result, accepted)
         result["slotRoles"] = roles
         result["slotPaths"] = [p for p in result["slotPaths"] if roles[p] != "child_identity"]
-        if not result["slotPaths"]:
+        if not result["slotPaths"] and not bag_values:
             result.pop("summary")
             result["status"] = "child_identity"
     return result

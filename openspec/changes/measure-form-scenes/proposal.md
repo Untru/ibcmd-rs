@@ -20,3 +20,9 @@ A scene keeps its own work directory, its own probes and its own report, and
 leaves the stage 1 plan, the stage 1 inputs and the committed reference data
 untouched. `--scene` selects it; without the option the collector plans and
 runs exactly what it planned and ran before.
+
+The first collection on 8.3.27.2214, 8.5.1.1621 and 8.5.4.2145 showed that the
+settings of a list are stored as a property bag whose pairs are named, and
+that three of them are stored as an XML document inside a base64 value. The
+report reads a bag by pair name and a document by element, so a change no
+longer appears as a position that moves with every inserted pair.

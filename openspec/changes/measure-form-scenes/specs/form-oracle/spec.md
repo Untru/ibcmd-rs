@@ -33,13 +33,23 @@ native import and SHALL refuse a configuration that already declares one.
 ### Requirement: Scene probes
 
 A scene SHALL probe each feature against one control form per feature and
-SHALL vary only the property under test.
+SHALL vary only the property under test. A control form SHALL be valid for the
+combination of properties it declares: a key field and a key type only inside a
+manual query without a main table, and a table that names no field when a probe
+changes which fields the list offers.
 
 #### Scenario: Control carries the property
 
 - **GIVEN** a property the platform may omit at its default
 - **WHEN** the probes of that feature are built
 - **THEN** the control form already contains the property and each probe changes its value
+
+#### Scenario: Two records in one form
+
+- **GIVEN** a control form that declares a list attribute and a table bound to it
+- **WHEN** a probe is located in the stored body
+- **THEN** only the element the case measures carries the name the locator matches
+- **AND** the other element carries a different name
 
 #### Scenario: Unproven shape
 
@@ -53,6 +63,45 @@ SHALL vary only the property under test.
 - **WHEN** the scene's probes are built
 - **THEN** the domain is declared from repository-proven literals with its source
 - **AND** an installed or previously measured domain is kept
+
+### Requirement: Property bags
+
+The collector SHALL read a stored property bag by the names of its pairs and
+SHALL recognize a bag by its own structure — a declared count equal to the
+number of name/value pairs, a string name and a typed list value for every
+pair — never by the feature that stores it.
+
+#### Scenario: Inserted pair
+
+- **GIVEN** a control body and a probe body whose bag differs by one inserted pair
+- **WHEN** the pair is measured
+- **THEN** the report names the bag and the inserted key with the wires of its value
+- **AND** no region and no position of another pair is reported
+
+#### Scenario: Positional record of a stage 1 case
+
+- **GIVEN** a stage 1 case, whose record is read by position
+- **WHEN** the report is built
+- **THEN** its record is the one the committed reference data holds, byte for byte
+
+### Requirement: Stored documents
+
+The collector SHALL decode a value that frames an XML document, SHALL compare
+the documents as trees and SHALL publish the changed elements as structures.
+
+#### Scenario: Changed element
+
+- **GIVEN** two values that frame documents differing in one element
+- **WHEN** the pair is measured
+- **THEN** the report names the path of that element and carries both structures
+- **AND** it carries neither the document text nor the base64 that holds it
+
+#### Scenario: Unknown header
+
+- **GIVEN** bytes in front of the document that the collector does not decode
+- **WHEN** the pair is measured
+- **THEN** the bytes are reported as a header with their length and their hex
+- **AND** they are not interpreted
 
 ### Requirement: Scene evidence
 

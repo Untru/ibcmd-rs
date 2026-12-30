@@ -1,5 +1,8 @@
 """Offline tests for the synthetic scenes of the managed form oracle."""
 
+import base64
+import json
+import re
 import sys
 import tempfile
 import unittest
@@ -234,6 +237,53 @@ class ProbeTests(unittest.TestCase):
     def test_case_names_are_unique(self):
         self.assertEqual(len({c.name for c in self.cases}), len(self.cases))
 
+    def test_only_the_measured_element_carries_its_name(self):
+        """The record locator matches the measured name, so it must be unique."""
+        for host in (scenes.ATTRIBUTE, scenes.TABLE):
+            case = next(c for c in self.cases if c.host == host)
+            hits = [x for x in ET.fromstring(case.variant).iter() if x.get("name") == "ProbeTarget"]
+            self.assertEqual(len(hits), 1, host)
+            self.assertEqual(hits[0].tag.split("}")[-1], rest.HOST_TAG[host], host)
+            self.assertEqual(len(rest.record(fake.dynamic_list_record(ET.fromstring(case.control),
+                                                                      "instance"),
+                                             host, rest.target(ET.fromstring(case.control), host)
+                                             .get("id"))), 2, host)
+
+    def test_attribute_probes_bind_a_table_without_fields(self):
+        """A probe that changes the fields of a list must not name one in the table."""
+        case = next(c for c in self.cases if c.host == scenes.ATTRIBUTE)
+        table, = [x for x in ET.fromstring(case.variant).iter() if x.tag.split("}")[-1] == "Table"]
+        self.assertEqual(table.get("name"), scenes.LIST_TABLE)
+        self.assertEqual(table.findtext("{*}DataPath"), "ProbeTarget")
+        self.assertIsNone(table.find("{*}RowPictureDataPath"))
+        self.assertIsNone(table.find("{*}ChildItems"))
+        # A table probe keeps the full table bound to its own attribute.
+        case = next(c for c in self.cases if c.host == scenes.TABLE)
+        table, = [x for x in ET.fromstring(case.variant).iter() if x.tag.split("}")[-1] == "Table"]
+        self.assertEqual(table.get("name"), "ProbeTarget")
+        self.assertEqual(table.findtext("{*}DataPath"), scenes.LIST_SOURCE)
+        self.assertEqual(table.findtext("{*}RowPictureDataPath"),
+                         scenes.LIST_SOURCE + ".DefaultPicture")
+        columns = table.find("{*}ChildItems")
+        self.assertIsNotNone(columns)
+        self.assertEqual(len(columns), len(scenes.TABLE_COLUMNS))
+
+    def test_reference_probes_name_form_items(self):
+        """A name no item declares is stored as whatever element carries its id."""
+        for case in (c for c in self.cases if c.tag in ("UserSettingsGroup", "GroupList")):
+            root = ET.fromstring(case.variant)
+            items = {x.get("name") for x in root.iter() if x.tag.split("}")[-1] == "UsualGroup"}
+            self.assertEqual(items, {scenes.GROUP, scenes.OTHER_GROUP})
+            name = re.search(r"<(?:UserSettingsGroup|GroupList)>([^<]*)<", case.variant).group(1)
+            self.assertIn(name, items, case.key)
+        # Both values differ from each other and from nothing else.
+        for feature in ("DynamicListTableExtInfo.userSettingsGroup",
+                        "DynamicListFormExtInfo.groupList"):
+            values = {c.label: c.fragment for c in self.cases if c.key == feature}
+            self.assertEqual(set(values), {"group", "other"}, feature)
+            self.assertIn(scenes.GROUP, values["group"])
+            self.assertIn(scenes.OTHER_GROUP, values["other"])
+
 
 class MetadataTests(unittest.TestCase):
     def test_two_catalogues_are_declared(self):
@@ -346,6 +396,103 @@ class ExportTests(unittest.TestCase):
         # it would be empty and the rewrite would go unnoticed.
         self.assertEqual(row["normalized"], {"true": "false"})
         self.assertIn(row["status"], ("measured", "region"))
+
+
+class BagTests(unittest.TestCase):
+    """The settings of a dynamic list are a property bag, not a fixed layout."""
+
+    @staticmethod
+    def pair(case):
+        """The control and the probe body the fixture writes for one case."""
+        return (dict(raw_body=fake.dynamic_list_record(ET.fromstring(case.control), "instance"),
+                     exported_xml=case.control),
+                dict(raw_body=fake.dynamic_list_record(ET.fromstring(case.variant), "instance"),
+                     exported_xml=case.variant))
+
+    def measure(self, case):
+        control, variant = self.pair(case)
+        return rest.measure(case, control, variant, None)
+
+    def test_inserted_pair_is_one_added_key(self):
+        case = next(c for c in scene_cases()
+                    if c.key == "DynamicListExtInfo.autoSaveUserSettings" and c.label == "false")
+        row = self.measure(case)
+        self.assertEqual(row["status"], "measured")
+        # A positional reading would report a region that covers every pair
+        # after the insertion; the bag reports the inserted key alone.
+        self.assertFalse(row["diffs"])
+        change, = row["bagDiffs"]
+        self.assertEqual(change["kind"], "bag")
+        self.assertEqual(change["bagKey"], "AutoSaveUserSettings")
+        self.assertEqual(change["control"], "<absent>")
+        # The fixture stores one portable projection per property of the form.
+        self.assertTrue(change["probe"].startswith('{"S","'), change["probe"])
+        self.assertIn("AutoSaveUserSettings", change["probe"])
+        self.assertIn("(AutoSaveUserSettings false)", change["probe"])
+        self.assertRegex(change["bagPath"], r"^\[\d+\]$")
+        summary = rest.summarize([row])
+        self.assertEqual(summary["status"], "measured")
+        key, = summary["bagPaths"]
+        self.assertEqual(key, change["bagPath"] + ".AutoSaveUserSettings")
+        self.assertEqual(summary["slotPaths"], [])
+        self.assertEqual(summary["bagControlByKey"][key], "<absent>")
+        self.assertEqual(summary["bagValuesByKey"][key]["false"], change)
+
+    def test_changed_calculated_field_is_the_changed_element(self):
+        case = next(c for c in scene_cases()
+                    if c.key == "DynamicListExtInfo.calculatedFields" and c.label == "changed")
+        row = self.measure(case)
+        self.assertEqual(row["status"], "measured")
+        change, = row["bagDiffs"]
+        self.assertEqual(change["kind"], "bagDocument")
+        self.assertEqual(change["bagKey"], "ServerState")
+        # The header bytes are the same, so only the document is reported.
+        self.assertNotIn("header", change)
+        element, = change["elements"]
+        self.assertEqual(element["path"],
+                         "UniversalListServerOnlyState.CalculatedField[CalcA].expression")
+        for side, text in (("control", "SortKey"), ("probe", "Description")):
+            self.assertEqual(element[side]["tag"].split("}")[-1], "expression")
+            self.assertEqual(element[side]["text"].strip(), text)
+        # Never the document text or the base64 that carries it.
+        published = json.dumps(row["bagDiffs"])
+        self.assertNotIn("#base64:", published)
+        self.assertNotIn("<UniversalListServerOnlyState", published)
+        summary = rest.summarize([row])
+        self.assertEqual(summary["status"], "measured")
+        key, = summary["bagPaths"]
+        self.assertTrue(key.endswith(".ServerState"), key)
+        self.assertNotIn("#base64:", json.dumps(summary))
+
+    def test_removed_field_is_an_element_of_the_document(self):
+        case = next(c for c in scene_cases()
+                    if c.key == "DynamicListExtInfo.calculatedFields" and c.label == "removed")
+        change, = self.measure(case)["bagDiffs"]
+        element, = change["elements"]
+        self.assertEqual(element["path"], "UniversalListServerOnlyState.CalculatedField[CalcA]")
+        self.assertIsNone(element["probe"])
+        self.assertEqual(element["control"]["tag"].split("}")[-1], "CalculatedField")
+
+    def test_a_framed_document_reports_its_header(self):
+        """`Filter` and its siblings hold the document behind a base64 token."""
+        def value(document, header=b"\x41\xc1"):
+            raw = header + document.encode("utf-8") + b"  "
+            return rest.fo.parse_brace_ast(
+                '{"#",02023637-7868-4a5f-8576-835a76e0c9ba,{#base64:%s}}'
+                % base64.b64encode(raw).decode())
+
+        change = rest.bag_change("[14]", "Filter",
+                                 value("<Filter><Item>1</Item></Filter>"),
+                                 value("<Filter><Item>2</Item></Filter>", b"\x41\xc2"))
+        self.assertEqual(change["kind"], "bagDocument")
+        self.assertEqual(change["bagKey"], "Filter")
+        # Bytes the collector does not decode stay a header, never a guess.
+        self.assertEqual(change["header"], {"control": {"length": 2, "hex": "41c1"},
+                                            "probe": {"length": 2, "hex": "41c2"}})
+        element, = change["elements"]
+        self.assertEqual(element["path"], "Filter.Item")
+        self.assertEqual(element["control"]["text"], "1")
+        self.assertEqual(element["probe"]["text"], "2")
 
 
 class Stage1Tests(unittest.TestCase):

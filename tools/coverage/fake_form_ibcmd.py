@@ -1,5 +1,6 @@
 """Process fixture for the form oracle. Write an independent Format 15 container."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -58,6 +59,12 @@ TABLE_CHILDREN = {"ChildItems", "ContextMenu", "AutoCommandBar", "ExtendedToolti
 #: Root children that are collections, not properties.
 ROOT_CHILDREN = {"AutoCommandBar", "ChildItems", "Attributes", "Commands", "Events", "Parameters"}
 
+#: The settings children the platform keeps in the `ServerState` document.
+DOCUMENT_CHILDREN = {"Field", "CalculatedField", "Parameter"}
+
+#: The header bytes the platform writes in front of a stored document.
+DOCUMENT_HEADER = b"\x41\xc1"
+
 
 def dynamic_list_parts(root):
     """The list attribute, its settings block and the table bound to it."""
@@ -68,35 +75,100 @@ def dynamic_list_parts(root):
     if attribute is None:
         return None
     settings = next((x for x in attribute if x.tag.split("}")[-1] == "Settings"), None)
+    name = attribute.get("name")
     table = next((x for x in root.iter() if x.tag.split("}")[-1] == "Table"
-                  and x.get("name") == "ProbeTarget"), None)
+                  and (x.findtext("{*}DataPath") or "").strip() == name), None)
     if settings is None or table is None:
         return None
     return attribute, settings, table
 
 
-def pairs(element, skip=()):
-    """One pair per property, so any change of a value reaches the body."""
-    out = []
+def flat(element):
+    return " ".join(ET.tostring(element, encoding="unicode").split())
+
+
+def value_text(element):
+    """A portable projection of one property: no markup and no path-like text.
+
+    The real platform stores a typed value here, not the XML it read. The
+    projection keeps every name, attribute and text so that any change of the
+    element still reaches the body, and it keeps the report free of XML.
+    """
+    parts = [element.tag.split("}")[-1]]
+    parts.extend(f"{name.split('}')[-1]}={value}" for name, value in sorted(element.attrib.items()))
+    text = " ".join((element.text or "").split())
+    if text:
+        parts.append(text)
+    parts.extend(value_text(child) for child in element)
+    return "(" + " ".join(parts) + ")"
+
+
+def property_pairs(element, skip=()):
+    """One pair per property; a property the form spells twice becomes one pair.
+
+    A stored bag never repeats a name, so a repeated child is folded into the
+    value of its single pair instead of producing two pairs of the same name.
+    """
+    values = {}
     for child in element:
         name = child.tag.split("}")[-1]
         if name in skip:
             continue
-        text = " ".join(ET.tostring(child, encoding="unicode").split())
-        out.append('"%s",{"S","%s"}' % (name, text.replace('"', '""')))
-    return ",".join(out)
+        values.setdefault(name, []).append(value_text(child))
+    return [(name, '{"S","%s"}' % " ".join(parts).replace('"', '""'))
+            for name, parts in values.items()]
+
+
+def pairs(element, skip=()):
+    """One pair per property, each preceded by a comma for the record's tail."""
+    return "".join(f',"{name}",{value}' for name, value in property_pairs(element, skip))
+
+
+def bag(pairs):
+    """A property bag: the declared count, then a name and a typed value each."""
+    entries = [str(len(pairs)), *[f'"{name}",{value}' for name, value in pairs]]
+    return "{" + ",".join(entries) + "}"
+
+
+def base64_lines(raw):
+    encoded = base64.b64encode(raw).decode()
+    return "\r\r\n".join(encoded[index:index + 64] for index in range(0, len(encoded), 64))
+
+
+def document(children):
+    """The `ServerState` value: header bytes, then the XML document they frame."""
+    blocks = [child for child in children if child.tag.split("}")[-1] in DOCUMENT_CHILDREN]
+    body = "".join(flat(child) + "\r\n" for child in blocks)
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\r\n'
+           '<UniversalListServerOnlyState xmlns="" '
+           'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+           'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
+           + (">\r\n" + body + "</UniversalListServerOnlyState>" if blocks else "/>"))
+    raw = DOCUMENT_HEADER + b"\xef\xbb\xbf" + xml.encode("utf-8") + b"  "
+    return '{"S","%s"}' % base64_lines(raw)
+
+
+def settings_pairs(settings):
+    """The list's own properties; the document children go into `ServerState`."""
+    return [*property_pairs(settings, DOCUMENT_CHILDREN), ("ServerState", document(settings))]
+
+
+def table_pairs(table):
+    return property_pairs(table, TABLE_CHILDREN)
 
 
 def dynamic_list_record(root, instance):
-    """A body whose list settings and table properties follow the form XML."""
+    """A body whose list settings and table properties are property bags."""
     parts = dynamic_list_parts(root)
     if parts is None:
         return None
     attribute, settings, table = parts
     return ('{revision,{bag,"' + root.get("name", "Form") + '",' + instance +
             pairs(root, ROOT_CHILDREN) + '},module,'
-            '{attrs,{9,{' + attribute.get("id") + '},0,"ProbeTarget",{' + pairs(settings) + '}}},'
-            '{items,{' + table.get("id") + ',"ProbeTarget",{' + pairs(table, TABLE_CHILDREN) + '}}},'
+            '{attrs,{9,{' + attribute.get("id") + '},0,"' + attribute.get("name") + '",' +
+            bag(settings_pairs(settings)) + '}},'
+            '{items,{' + table.get("id") + ',"' + table.get("name") + '",' +
+            bag(table_pairs(table)) + '}},'
             '{parameters},{commands}}')
 
 

@@ -48,6 +48,56 @@ order and literals come from `crates/ibcmd-form-writer`,
 guess. A shape only one fixture shows (`TopLevelParent` as a reference) is a
 candidate and carries an alternative, as in stage 1.
 
+The first collection on the three supported builds settled the shapes the
+repository could not prove:
+
+* The record locator matches the measured name, so the element a case does not
+  measure is named apart: the attribute of a table probe is `ListSource`, the
+  table of an attribute probe is `ListTable`. Two records called
+  `ProbeTarget` make every probe ambiguous.
+* An attribute probe changes which fields the list offers, so its table has a
+  `DataPath` to the list and no columns and no `RowPictureDataPath`: a column
+  would point at a field the probe removed, and the platform refuses the
+  import. A table probe keeps the full table.
+* A key field and a key type belong to a manual query without a main table, so
+  those probes run against a query that projects both key fields.
+* A list names a manual query and a dynamic read, so even the control that
+  names no table carries them.
+* Both reference properties name an item of the form. A name no item declares
+  is not a refusal: the platform stores the id it happens to spell, so a
+  dangling probe measured an element it never named. Each property now has two
+  probes over two real groups of the form.
+
+## Property bags and stored documents
+
+The settings of a dynamic list are not a positional layout. The attribute
+record holds a property bag: a declared count, then a name and a typed value
+in turn. The number and the place of the pairs depend on the fields in use, so
+a positional index such as `[14][57][1]` is worthless to a reader.
+
+A bag is recognized by its own structure — the declared count equals the
+number of name/value pairs, every name is a string and every value is a typed
+list — never by the feature that stores it. Inside a bag the pairs are
+compared as a mapping: an inserted pair is one added key with its own name,
+not a region that covers every later pair. The record of a scene case reports
+`bagPath` (the position of the bag), `bagKey` (the name of the pair) and the
+wires of the value, in `bagPaths`, `bagControlByKey` and `bagValuesByKey`;
+`slotPaths` keeps only the changes outside a bag.
+
+`calculatedFields`, `fields` and `parameters` are stored in the key
+`ServerState` as base64 of a few header bytes followed by a
+`<UniversalListServerOnlyState>` document; `Filter`, `Order`, `Group` and
+`Appearance` frame a DCS document the same way. Such a value is decoded, its
+XML trees are compared, and the changed elements are published as
+`slim_element` structures with a path inside the document — never as XML text
+and never as base64, which the corpus check forbids. The bytes in front of the
+document are not decoded: they are reported as `header` with their length and
+their hex.
+
+A stage 1 case keeps its present positional record byte for byte: only a case
+that declares `bags` is read this way, so the committed reference data does
+not move.
+
 ## Enum domains
 
 A scene needs domains the collector may not have loaded. `declare_domains`
@@ -68,9 +118,15 @@ inputs and the report are the stage 1 ones.
 A scene form is written under `CommonForms`, as every probe form is; a list
 form of a catalogue would be a different container and is not proven here.
 The `mainTable` control names no table — the state a new list attribute
-starts in — so both catalogues are inserted rather than changed.
+starts in — so both catalogues are inserted rather than changed. It still
+names its manual query and its dynamic read, and the platform may refuse the
+combination for a reason of its own: a list without a table has nothing to
+build an automatic query from.
 A scene control keeps `MainAttribute` on its list attribute, and the native
 attribute record must carry the attribute id for the stage 1 locator to find
 it. A control with `ManualQuery=true` carries no `MainTable` — the proven
 manual shape — so the `customQuery=false` probe may regenerate or drop
 `QueryText`; the measurement reports that as an omission rather than a slot.
+A scene collection has not yet been read back on the platform since the bags
+and the documents were introduced: the fixture follows the layout the
+collection reported, and the next native run is what confirms it.
