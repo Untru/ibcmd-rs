@@ -68,6 +68,23 @@ without regenerating cases or trusting checkpoint conclusions. With a separate
 output directory, manifest.json records the collector sources and builder
 sources. In place, build-manifest.json preserves the original run manifest.
 
+## Published measurements
+
+Build 8.3.27.2214, 8.5.1.1621 and 8.5.4.2145 together so each report
+uses both other builds for omission evidence. Copy only slim-BUILD.json
+to crates/ibcmd-schema/data/form-oracle-rest-BUILD.json. The full report
+of the same name in OUT stays local. The committed files cover 919
+catalogue features, including unmeasured features.
+
+The offline test compares slots for the same feature and host within
+each release line. The phase 0 matrix uses 8.3.27.2214, 8.5.1.1150 and
+8.5.4.2072. Of 337, 353 and 352 shared measurements respectively, 30,
+34 and 35 use a measured container covering the earlier coordinates.
+All other shared slot sets agree. This comparison replays saved evidence
+offline. The verify command requires a separate native run.
+
+## Host and event collection
+
 Before calibration, check RepresentableDocumentField, RowActionsPanel and
 SelectedItemsActionsPanel once per build. A control missing from both the
 body and the export produces one host_not_stored record. Only surviving

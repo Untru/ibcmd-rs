@@ -14,6 +14,66 @@ import form_oracle_rest as rest
 
 
 class PlanTests(unittest.TestCase):
+    def test_committed_measurements(self):
+        matrix = {p["platform"].rsplit(".", 1)[0]: p for p in rest.read(rest.MATRIX)["platforms"]}
+        features = set(rest.inventory())
+        self.assertEqual(len(features), 919)
+        builds = {"8.3.27.2214": 337, "8.5.1.1621": 353, "8.5.4.2145": 352}
+        for build, overlap in builds.items():
+            file = rest.DATA / f"form-oracle-rest-{build}.json"
+            self.assertLess(file.stat().st_size, 3_000_000)
+            # Allow XML empty tags and expanded element paths such as /{namespace}Tag.
+            absolute = r'(?i)\b[a-z]:(?:\\\\|/)|\\\\\\\\|file:/|["\s]/(?!>|\{https?://)'
+            self.assertIsNone(re.search(absolute, file.read_text(encoding="utf-8")), build)
+            report = rest.read(file)
+            self.assertEqual(set(report["features"]), features)
+            platform, = report["platforms"]
+            self.assertEqual(platform["platform"], build)
+            self.assertNotIn("noise", platform)
+            reference = matrix[build.rsplit(".", 1)[0]]["properties"]
+            compared = 0
+            for record in platform["records"]:
+                host = record["hostKind"]
+                key = record.get("feature")
+                identity = build, host, key
+                self.assertNotIn("probes", record, identity)
+                paths = set()
+                for field in ("slotPaths", "regionPaths", "controlWireByPath", "wireValuesByPath", "slotRoles"):
+                    paths.update(record.get(field, ()))
+                if "containerSlot" in record:
+                    paths.add(record["containerSlot"])
+                for event in record.get("events", {}).values():
+                    paths.update(event[k] for k in ("listPath", "handlerSlot") if k in event)
+                for edits in record.get("regions", {}).values():
+                    for edit in edits:
+                        if edit["base"] == "record":
+                            paths.add(edit["path"] or f"[{edit['start']}]")
+                for point in platform["insertionPoints"][host]:
+                    end = point["start"] + point["controlLength"]
+                    if point["feature"] != key and any(int(p.split("]")[0][1:]) >= end for p in paths):
+                        self.assertTrue(record.get("afterInsertion"), identity)
+
+                if record["status"] in ("measured", "multi_slot"):
+                    self.assertTrue(record.get("slotPaths"), identity)
+                elif record["status"] == "measured_container":
+                    self.assertTrue(record.get("containerSlot"), identity)
+                else:
+                    continue
+                for feature in record["features"]:
+                    cls, name = feature.split(".")
+                    prior = reference.get(cls, {}).get(name, {})
+                    if prior.get("hostKind") != host or prior.get("summary") != "measured_slot":
+                        continue
+                    compared += 1
+                    if record["status"] == "measured_container":
+                        parent = record["containerSlot"]
+                        for slot in prior["slotPaths"]:
+                            self.assertTrue(slot in (parent, parent + ".len") or slot.startswith(parent + "["),
+                                            (identity, feature, slot, parent))
+                    else:
+                        self.assertCountEqual(record["slotPaths"], prior["slotPaths"], (identity, feature))
+            self.assertEqual(compared, overlap, build)
+
     def test_partition(self):
         plan = rest.inventory()
         counts = Counter(row["group"] for row in plan.values())

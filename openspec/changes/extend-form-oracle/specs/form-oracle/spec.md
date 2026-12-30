@@ -29,7 +29,8 @@ unambiguous measurements as wire mappings.
 
 ### Requirement: Reproducibility
 
-The builder SHALL reproduce identical bytes from saved observations.
+The builder SHALL reproduce identical bytes for the same builder sources,
+saved observations and ordered list of builds.
 Verification SHALL compare isolated and grouped measurements with collected results
 and matching reference data.
 
@@ -236,6 +237,13 @@ a full local report and a compact report without probe histories.
 - **AND** root insertion points and nested shifts are distinguished
 - **AND** child_identity records keep wires and measured and multi_slot records have nonempty slotPaths
 - **AND** attempt counts distinguish ignored input from classified refusals
+
+#### Scenario: Published compact evidence
+
+- **GIVEN** the three committed compact reports and the phase 0 matrix
+- **WHEN** the offline test matches measured features by release line and host
+- **THEN** scalar paths agree and each measured container covers the corresponding matrix paths
+- **AND** each report accounts for 919 features, contains no absolute filesystem paths and is smaller than 3 MB
 
 #### Scenario: Merged declarations
 
