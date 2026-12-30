@@ -17,8 +17,8 @@ directory on Windows and one writer per directory.
 
 ```text
 python tools/form_oracle_rest.py plan
-python tools/form_oracle_rest.py pilot --platforms BUILD:XML --ibcmd-root ROOT --work PILOT
-python tools/form_oracle_rest.py run --platforms BUILD:XML [BUILD:XML ...] --ibcmd-root ROOT --work WORK --min-free-gb 5 --timeout 180
+python tools/form_oracle_rest.py pilot --platforms BUILD:XML --ibcmd-root ROOT --work PILOT --max-calls 150
+python tools/form_oracle_rest.py run --platforms BUILD:XML [BUILD:XML ...] --ibcmd-root ROOT --work WORK --min-free-gb 5 --timeout 60
 python tools/form_oracle_rest.py build --work WORK
 python tools/form_oracle_rest.py verify --ibcmd-root ROOT --work WORK
 ```
@@ -29,12 +29,15 @@ directory with --edt-plugins-dir on plan, pilot and run. Without EDT the plan
 uses previously exercised literals and synthetic candidates. Treat external
 domains as open. Only native results establish how a literal is handled.
 
-Use a separate empty directory for the pilot. It selects one value per
+Use a separate empty directory for the pilot. It selects two values per
 declaring classifier and model type, with a default batch size of 300.
 Timings are mean seconds per native invocation in the corresponding batch.
 Smaller batches and retries can exhaust the budget. Inspect the table even
 when the command succeeds. The exit code flags incomplete coverage if the
-budget runs out.
+budget runs out. Each invocation creates a separate pilot-* directory
+with input XML, decoded bodies, exports, a report and unfiltered process
+output. Keep it private. Native messages can contain local paths and names.
+Check the report for individual outcomes when the table combines two values.
 
 The initial collection directory must be empty. Resume collection with the same
 arguments. Each batch uses separate control and variant configurations.
@@ -42,6 +45,11 @@ Each successful configuration takes three calls. Failed imports add retries
 and may split batches. The space threshold is a reserve checked before each
 call. Allow extra space for a scratch database, a single export, checkpoints
 and the assembled report. A hard interruption can leave scratch data.
+Use --retry-errors on run or verify to repeat batches containing native
+failures. Failed health checks stop collection before the batch checkpoint.
+Candidate values stay together even when a domain exceeds the target batch
+size. A shape must produce a different export from the matching control
+for at least one value. A refused literal remains visible alongside valid ones.
 
 Build needs no installation. Read the inventory once per catalogue key and
 the records once per feature and host within each build. Paths are relative
@@ -52,8 +60,12 @@ adds the target property. The wire maps use probe labels as in phase 0.
 Inspect refused literals alongside successful ones. An omitted tag alone
 cannot establish a default.
 
-Verify runs each selected value in isolation. Repeat the same command
-to reuse completed samples for an unchanged report. Include the first reference
+Verify isolates all values for thirty distinct features (or all if fewer
+are available). Other batches contain at most one probe per host and per
+feature. Replays use the selected shape, including for omitted defaults.
+The calls.json counters charge each launch and persist across restarts.
+Verification stops if another launch would exceed the collection total.
+Repeat the same command to reuse completed samples for an unchanged report. Include the first reference
 build in the collection to also check the phase 0 sample. Inspect verify.json
 for each difference. Verification returns a failing exit code on differences.
 
@@ -63,7 +75,16 @@ Keep the matched record's coordinate system for consumers. Record other
 changes from the envelope root. Edit distance can align a counter with an
 inserted value, so keep the complete changed interval and its possible
 placements. Only a unique probe token that moves with a second value can
-identify an entry within it.
+identify an entry within it. Contradictory probes invalidate that inference.
+
+In report version 3 a measured_slot summary is reserved for scalar results.
+A measured_container summary identifies the nearest stable parent member in
+containerSlot. Read its complete values from containerControl and
+containerValues. The original region remains under probes. outsideRecord
+groups envelope edits by probe label. Exports that rewrite a literal appear
+under normalized and do not contribute to wire maps. observedDefaults can
+hold several omitted values. Control calibration is indexed by host and by
+the hash of each additional control in byControl.
 
 A pilot groups representative inputs to limit process launches. Charge
 every attempt, including retries, to the same budget. A pilot can run out

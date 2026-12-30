@@ -30,7 +30,7 @@ unambiguous measurements as wire mappings.
 ### Requirement: Reproducibility
 
 The builder SHALL reproduce identical bytes from saved observations.
-Verification SHALL compare isolated measurements with collected results
+Verification SHALL compare isolated and grouped measurements with collected results
 and matching reference data.
 
 #### Scenario: Batch interference
@@ -42,7 +42,9 @@ and matching reference data.
 ### Requirement: Pilot
 
 The pilot SHALL exercise controls and representative properties on one
-build within forty native invocations, counting failures and retries.
+build within a configurable limit of 150 native invocations by default,
+counting failures and retries. It SHALL retain raw diagnostics and paired
+artifacts only in the local pilot directory.
 
 #### Scenario: Preliminary measurement
 
@@ -121,3 +123,21 @@ and calibrate each distinct control in its own metadata context.
 - **GIVEN** a path that varies between identical controls
 - **WHEN** the path also carries the probe input
 - **THEN** the report flags the ambiguity and retains the noise evidence
+
+
+### Requirement: Replay budget
+
+Verification SHALL stay within the number of native launches used for collection.
+
+#### Scenario: A complete sample
+
+- **GIVEN** a report with at least thirty distinct measured features
+- **WHEN** verification schedules the sample
+- **THEN** at least thirty features have isolated replays
+- **AND** other probes may share a configuration only across distinct hosts and properties
+
+#### Scenario: Exhausted allowance
+
+- **GIVEN** verification has used its allowance
+- **WHEN** another configuration is needed
+- **THEN** verification fails before launching a process or saving an incomplete batch

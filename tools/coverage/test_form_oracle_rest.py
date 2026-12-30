@@ -630,6 +630,23 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(len(row["noise"]), 2)
 
 
+    def test_partial_export(self):
+        self.session.evidence = self.session.root / "pilot"
+        self.session.evidence.mkdir()
+        _, failed = self.session.run_batch({"Bad": self.fault("export")})
+        self.assertEqual(failed["Bad"].stage, "export")
+        outputs = [rest.read(f) for f in self.session.evidence.glob("output-*.json")]
+        self.assertTrue(any("Bad" in output and output["Bad"]["raw_body"] for output in outputs))
+
+    def test_unfiltered_native_trace(self):
+        self.session.evidence = self.session.root / "pilot"
+        self.session.evidence.mkdir()
+        _, failed = self.session.run_batch({"Bad": self.fault("reject")})
+        call = rest.read(self.session.evidence / "call-00001.json")
+        self.assertIn(str(self.session.root), call["stderr"])
+        self.assertNotIn(str(self.session.root), failed["Bad"])
+
+
 class ProvenanceTests(unittest.TestCase):
     def test_domains(self):
         import zipfile
@@ -720,10 +737,40 @@ class PilotTests(unittest.TestCase):
                 rest.main(["pilot", *self.args])
             self.assertEqual(calls.call_count, 6)
 
+    def test_custom_budget(self):
+        self.assertEqual(rest.main(["pilot", *self.args, "--max-calls", "2"]), 1)
+        self.assertEqual(self.session.calls, 2)
+        self.assertIn("budget", self.out.getvalue())
+
+    def test_local_pilot_evidence(self):
+        plan = rest.inventory()
+        small = {"FormAttribute.comment": plan["FormAttribute.comment"]}
+        with patch.object(rest, "inventory", return_value=small):
+            self.assertEqual(rest.main(["pilot", *self.args]), 0)
+        self.assertEqual(self.session.limit, 150)
+        evidence, = self.work.glob("pilot-*")
+        saved = rest.read(evidence / "report.json")
+        self.assertEqual(len(saved["rows"]), 2)
+        calls = sorted(evidence.glob("call-*.json"))
+        self.assertEqual(len(calls), self.session.calls)
+        self.assertTrue(all("stdout" in rest.read(c) and "stderr" in rest.read(c) for c in calls))
+        outputs = [rest.read(c) for c in sorted(evidence.glob("output-*.json"))]
+        for case in rest.generate(small, "2.22", rest.domains()):
+            control, probe = [out[case.name] for out in outputs if case.name in out]
+            self.assertEqual(control["exported_xml"], case.control)
+            self.assertEqual(probe["exported_xml"], case.variant)
+            self.assertIn(case.label, probe["raw_body"])
+            self.assertNotEqual(control["raw_body"], probe["raw_body"])
+
+    def test_default_timeout(self):
+        with patch.object(rest, "pilot", return_value=0) as pilot:
+            rest.main(["pilot", *self.args])
+            self.assertEqual(pilot.call_args.args[0].timeout, 60)
+
     def test_budget_includes_failures(self):
         result = rest.subprocess.CompletedProcess([], 17, "", "unknown property")
         with patch.object(rest.subprocess, "run", return_value=result) as calls:
-            self.assertNotEqual(rest.main(["pilot", *self.args]), 0)
+            self.assertNotEqual(rest.main(["pilot", *self.args, "--max-calls", "40"]), 0)
             self.assertEqual(calls.call_count, 40)
             self.assertIn("budget", self.out.getvalue())
             self.assertIn("not_probed", self.out.getvalue())
@@ -1194,3 +1241,52 @@ class MatchedTests(unittest.TestCase):
         self.assertEqual({r["xmlTag"] for r in rows}, {"@InterfaceType"})
         self.assertEqual(rest.summarize(rows)["observedDefaults"], ["enum_Any", "enum_Standard"])
         self.assertTrue(all(len(r["attempts"]) == 2 for r in rows))
+
+
+class ReplayBudgetTests(unittest.TestCase):
+    def test_full_plan_cost(self):
+        cases = rest.generate(rest.inventory(), "2.20", rest.domains())
+        run_calls, _ = rest.call_estimate(cases, 75)
+        records = [dict(hostKind=g[0].host, feature=g[0].key, status="measured_container")
+                   for g in rest.families(cases)]
+        sample = rest.sample(records)
+        chosen = [c for c in cases if (c.host, c.key) in sample]
+        batches = rest.replay_batches(chosen, 30)
+        self.assertGreaterEqual(len({b[0].key for b in batches if len(b) == 1}), 30)
+        self.assertEqual(Counter(c.name for c in chosen), Counter(c.name for b in batches for c in b))
+        self.assertTrue(any(len(b) > 1 for b in batches))
+        for batch in batches:
+            self.assertEqual(len(batch), len({c.host for c in batch}))
+            self.assertEqual(len(batch), len({c.key for c in batch}))
+            self.assertEqual(len({c.kind == "FunctionalOption" for c in batch}), 1)
+        _, reference = rest.reference_cases(rest.read(rest.MATRIX)["platforms"][0])
+        reference_batches = rest.replay_batches(reference, 0)
+        self.assertLessEqual(6 * (len(batches) + len(reference_batches) + 1), run_calls)
+
+    def test_preselected_default(self):
+        key = "Form.interfaceType"
+        cases = rest.generate({key: rest.inventory()[key]}, "2.22", rest.domains())
+        case = next(c for c in cases if c.label == "enum_Any")
+        expected = dict(inputSha256=rest.fo.sha256_text(case.variant), controlSha256=rest.fo.sha256_text(case.control))
+        session = Mock()
+        session.run_batch.side_effect = lambda forms: (
+            {n: dict(raw_body="{r,{a}}", exported_xml=case.control) for n in forms}, {})
+        row, = rest.paired(session, [rest.replay_case(case, expected)])
+        self.assertEqual(row["status"], "no_storage_change")
+        self.assertEqual(session.run_batch.call_count, 2)
+
+    def test_persistent_ceiling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for i in range(2):
+                session = rest.Native(None, work, 0, 1)
+                self.addCleanup(session.close)
+                session.meter(work / "count.json", 1)
+                with patch.object(rest.subprocess, "run", return_value=rest.subprocess.CompletedProcess([], 0, "", "")) as run:
+                    if i:
+                        with self.assertRaisesRegex(RuntimeError, "verification"):
+                            session.invoke(work, ["create"])
+                        run.assert_not_called()
+                    else:
+                        session.invoke(work, ["create"])
+                        run.assert_called_once()

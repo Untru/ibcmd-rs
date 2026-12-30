@@ -13,4 +13,4 @@
 - [x] 11. Check scalar eligibility and enclosing lists across probes (#1622).
 - [x] 12. Check native diagnostics, recovery and checkpoint retries (#1622).
 - [x] 13. Check representative XML and host selection (#1622).
-- [ ] 14. Exercise per-control calibration, shape selection and bounded replays (#1622).
+- [x] 14. Exercise per-control calibration, shape selection and bounded replays (#1622).

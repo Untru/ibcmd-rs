@@ -610,6 +610,15 @@ class Native(fo.IbcmdBatchSession):
         self.initialized = False
         self.noise = {}
         self.crashes = 0
+        self.evidence = self.counter = None
+
+    def meter(self, path, maximum=None):
+        self.counter = path
+        self.previous = read(path) if path.exists() else 0
+        if maximum is not None:
+            self.limit = maximum - self.previous
+        elif not path.exists():
+            save(path, 0)
 
     def reset(self):
         self.initialized = False
@@ -620,6 +629,8 @@ class Native(fo.IbcmdBatchSession):
 
     def check_budget(self):
         if self.limit is not None and self.calls >= self.limit:
+            if self.counter:
+                raise RuntimeError("verification exceeds collection call count")
             self.exhausted = True
             raise CallLimit("native call budget exhausted")
 
@@ -627,10 +638,13 @@ class Native(fo.IbcmdBatchSession):
         self.check_budget()
         space(self.root, self.minimum)
         self.calls += 1
+        if self.counter:
+            save(self.counter, self.previous + self.calls)
         cmd = [*self.executable, "infobase", *command,
                "--db-path", self.root / "db", "--data", self.root / "data", *args]
         # subprocess.run kills and waits for this child on timeout.
         started = time.monotonic()
+        result = None
         try:
             result = subprocess.run(cmd, cwd=directory, stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, errors="replace",
@@ -644,11 +658,19 @@ class Native(fo.IbcmdBatchSession):
             else:
                 self.crashes = 0
             return result
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             self.crashes += 1
+            result = exc
             raise
         finally:
-            self.seconds += time.monotonic() - started
+            elapsed = time.monotonic() - started
+            self.seconds += elapsed
+            if self.evidence and result is not None:
+                def output(data):
+                    return data.decode(errors="replace") if isinstance(data, bytes) else data or ""
+                save(self.evidence / f"call-{self.calls:05}.json",
+                     dict(command=command, seconds=elapsed, exit=getattr(result, "returncode", "timeout"),
+                          stdout=output(result.stdout), stderr=output(result.stderr)))
 
     def _write_config_tree(self, src_dir, forms):
         super()._write_config_tree(src_dir, forms)
@@ -671,6 +693,8 @@ class Native(fo.IbcmdBatchSession):
         src, cf, export = directory / "src", directory / "out.cf", directory / "export"
         named = {name: (str(uuid.uuid5(uuid.NAMESPACE_URL, "form-oracle/" + name)), xml)
                  for name, xml in forms.items()}
+        if self.evidence:
+            save(self.evidence / f"input-{self.calls + 1:05}.json", forms)
         self._write_config_tree(src, named)
         if self.initialized:
             result = self.invoke(directory, ["config", "import"], src)
@@ -686,24 +710,32 @@ class Native(fo.IbcmdBatchSession):
             return {}, message
         self.initialized = True
         export.mkdir()
-        for operation, path in (("save", cf), ("export", export)):
+        def perform(operation, path):
             result = self.invoke(directory, ["config", operation], path)
             if result.returncode:
                 detail = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
                 raise NativeError(operation, detail or f"exit {result.returncode}")
+
+        perform("save", cf)
         output = {}
         try:
             members = {k.lower(): v for k, v in fo.read_cf_members(cf).items()}
             for name, (uid, _) in named.items():
-                xml = export / "CommonForms" / name / "Ext/Form.xml"
                 body = fo.decode_cf_text_member(members[uid + ".0"])
                 if not body.strip().startswith("{") or not body.strip().endswith("}") or "\ufffd" in body:
                     raise ValueError("invalid body")
+                output[name] = dict(raw_body=body)
+            perform("export", export)
+            for name in named:
+                xml = export / "CommonForms" / name / "Ext/Form.xml"
                 exported = xml.read_text(encoding="utf-8-sig")
                 ET.fromstring(exported)
-                output[name] = dict(raw_body=body, exported_xml=exported)
+                output[name]["exported_xml"] = exported
         except (ValueError, KeyError, IndexError, FileNotFoundError, ET.ParseError) as exc:
             raise NativeError("output", type(exc).__name__) from exc
+        finally:
+            if self.evidence:
+                save(self.evidence / f"output-{self.calls:05}.json", output)
         return output, None
 
     def check_baseline(self):
@@ -736,7 +768,8 @@ class Native(fo.IbcmdBatchSession):
         while pending:
             stage = None
             try:
-                self.check_budget()
+                if self.exhausted:
+                    raise CallLimit("native call budget exhausted")
                 with tempfile.TemporaryDirectory(dir=self.root) as temp:
                     accepted, error = self.attempt(Path(temp), pending.copy())
                 if error is None:
@@ -1463,6 +1496,7 @@ def run(args, meta, plan):
             cases = generate(plan, info["xmlVersion"], meta["enums"])
             directory = args.work / info["platform"]
             directory.mkdir(exist_ok=True)
+            session.meter(directory / "calls.json")
             calibration = directory / "noise.json"
             if calibration.exists() and not (args.retry_errors and has_native_error(read(calibration))):
                 session.noise = read(calibration)
@@ -1506,7 +1540,7 @@ def build(work, meta, plan):
                     record["literalSources"] = meta["literalSources"][kind]
         controls = {fo.sha256_text(v.control): v.control
                     for c in cases for v in (c, *c.alternatives)}
-        report = dict(schemaVersion=2, features=plan, platforms=[platform], provenance=meta["sources"],
+        report = dict(schemaVersion=3, features=plan, platforms=[platform], provenance=meta["sources"],
                       controls=controls, enumSources=meta["enumSources"], enumDomains=meta["enums"],
                       literalSources=meta["literalSources"])
         save(result_file(work, info), report)
@@ -1525,9 +1559,9 @@ def sample(records):
     ranked = sorted(measured, key=lambda pair: fo.sha256_text("/".join(pair)))
     chosen = set(ranked[:max(10, (len(ranked) + 19) // 20)])
     hosts, features = set(), set()
-    minimum = (len({k for _, k in measured}) + 19) // 20
+    minimum = max(30, (len({k for _, k in measured}) + 19) // 20)
     for host, key in ranked:
-        if host not in hosts or len(features) < minimum:
+        if host not in hosts or key not in features and len(features) < minimum:
             chosen.add((host, key))
             hosts.add(host)
             features.add(key)
@@ -1574,7 +1608,7 @@ def reference_cases(platform):
 def comparable(row, noise):
     # Raw body hashes include calibrated volatility. Retain every stable
     # difference, including changes outside the matched record.
-    ignored = {"message", "noise", "containers"}
+    ignored = {"message", "noise", "containers", "attempts"}
     if noise:
         ignored.update(("bodySha256", "controlBodySha256"))
     if isinstance(row, list):
@@ -1607,12 +1641,12 @@ def reference_difference(case, expected, actual):
     if "reasonClass" in actual:
         current["reasonClass"] = actual["reasonClass"]
     if "diffs" in actual:
-        value = next(iter(actual["xmlValues"]), None)
+        value = next(iter(actual.get("xmlValues", [])), None)
         if value and value.startswith("<"):
             node = ET.fromstring(value)
             if (node.text or "").strip():
                 value = node.text.strip()
-        current.update(xmlExport=actual["xmlExport"], xmlValue=value, diffs=actual["diffs"])
+        current.update(xmlExport=actual.get("xmlExport"), xmlValue=value, diffs=actual["diffs"])
     if actual.get("outsideRecord"):
         current["outsideRecord"] = actual["outsideRecord"]
     if current == prior:
@@ -1621,10 +1655,58 @@ def reference_difference(case, expected, actual):
                 kind=difference_kind(case, prior, current), expected=prior, observed=current)
 
 
+def replay_case(case, expected):
+    # The accepted representation was established across the full domain.
+    # A replay of a single omitted value cannot rediscover it.
+    for v in (case, *case.alternatives):
+        if (fo.sha256_text(v.variant) == expected["inputSha256"] and
+                fo.sha256_text(v.control) == expected["controlSha256"]):
+            return replace(v, alternatives=(), selected=True)
+    raise ValueError("unknown replay inputs")
+
+
+def replay_batches(cases, isolated):
+    # Prefer small domains on busy hosts for the independent replays.
+    loads = Counter(c.host for c in cases)
+    groups = sorted(families(cases), key=lambda g: (len(g), -loads[g[0].host], g[0].name))
+    solo, selected, remaining = [], set(), []
+    for group in groups:
+        key = group[0].key
+        if len(selected) < isolated and key not in selected:
+            selected.add(key)
+            solo.extend([c] for c in group)
+        else:
+            remaining.extend(group)
+
+    packed = []
+    for c in sorted(remaining, key=lambda c: (-loads[c.host], c.name)):
+        for batch in packed:
+            if ((batch[0].kind == "FunctionalOption") == (c.kind == "FunctionalOption")
+                    and all(p.host != c.host and p.key != c.key for p in batch)):
+                batch.append(c)
+                break
+        else:
+            packed.append([c])
+    return solo + packed
+
+
+def replay(session, cases, directory, isolated, retry_errors):
+    directory.mkdir(exist_ok=True)
+    for i, batch in enumerate(replay_batches(cases, isolated)):
+        rows = collect(session, batch, directory / str(i), len(batch), retry_errors=retry_errors)
+        yield from zip(batch, rows, strict=True)
+
+
 def compare_reference(session, reference, directory, retry_errors=False):
     selected, cases = reference_cases(reference)
     differences = []
-    for case, actual in zip(cases, collect(session, cases, directory, 1, retry_errors=retry_errors), strict=True):
+    directory.mkdir(exist_ok=True)
+    calibration = directory / "noise.json"
+    if calibration.exists() and not (retry_errors and has_native_error(read(calibration))):
+        session.noise = read(calibration)
+    else:
+        save(calibration, calibrate(session, cases))
+    for case, actual in replay(session, cases, directory, 0, retry_errors):
         expected = selected[case.key]["probes"][case.label]
         delta = reference_difference(case, expected, actual)
         if delta:
@@ -1645,14 +1727,15 @@ def verify(args, meta, plan):
         directory.mkdir(exist_ok=True)
         session = open_session(args, info)
         try:
+            counter = directory.parent / "calls.json"
+            session.meter(directory / "calls.json", read(counter))
             session.noise = platform["noise"]
             chosen = sample(platform["records"])
             records = {(r["hostKind"], r["feature"]): r for r in platform["records"]}
             differences = []
-            cases = [c for c in generate(plan, info["xmlVersion"], meta["enums"])
-                     if (c.host, c.key) in chosen]
-            rows = collect(session, cases, directory / "sample", 1, retry_errors=args.retry_errors)
-            for case, actual in zip(cases, rows, strict=True):
+            cases = [replay_case(c, records[c.host, c.key]["probes"][c.label])
+                     for c in generate(plan, info["xmlVersion"], meta["enums"]) if (c.host, c.key) in chosen]
+            for case, actual in replay(session, cases, directory / "sample", 30, args.retry_errors):
                 expected = records[case.host, case.key]["probes"][case.label]
                 paths = calibration_for(session.noise, case.host, actual["controlSha256"])["paths"]
                 if comparable(expected, paths) != comparable(actual, paths):
@@ -1700,30 +1783,35 @@ def pilot(args, meta, plan):
     cases = generate(plan, info["xmlVersion"], meta["enums"])
     selected = pilot_cases(cases)
     session = open_session(args, info)
-    session.limit = 40
+    session.limit = args.max_calls
+    session.evidence = Path(tempfile.mkdtemp(prefix="pilot-", dir=args.work))
+    report = dict(manifest=meta, rows=[], names={c.name: [c.key, c.host, c.label] for c in selected})
     print("family\ttype\thost\tstatus\treason\tmessage\tseconds/call")
 
     def show(family, kind, host, row, seconds):
         reason = row.get("reason", row.get("reasonClass", ""))
-        details = row.get("attempts", [row])
-        message = " | ".join(str(d.get("message", d.get("xmlExport", ""))) for d in details)
+        details = row.get("probes", {"control": row}).values()
+        message = " | ".join(str(d.get("message", d.get("xmlExport", "")))
+                             for value in details for d in value.get("attempts", [value]))
         print(f"{family}\t{kind}\t{host}\t{row['status']}\t{reason}\t"
               f"{' '.join(message.split())}\t{seconds:.3f}", flush=True)
 
     try:
         controls = calibrate(session, cases)
+        report["noise"] = controls
         for host, control in controls.items():
             show("control", "-", host, control, session.seconds / max(1, session.calls))
         for chunk in batches(selected, args.batch_size, together=True):
             calls, seconds = session.calls, session.seconds
             rows = list(paired(session, chunk))
+            report["rows"].extend(rows)
             mean = (session.seconds - seconds) / max(1, session.calls - calls)
-            for group in families(chunk):
-                case = group[0]
-                values = [row for row in rows if (row["feature"], row["hostKind"]) == (case.key, case.host)]
-                show(case.key.split(".")[0], case.kind, case.host, summarize(values), mean)
+            for result in assemble(info, rows)["records"]:
+                show(result["feature"].split(".")[0], result["modelType"], result["hostKind"], result, mean)
     finally:
         session.close()
+        report.update(calls=session.calls, exhausted=session.exhausted)
+        save(session.evidence / "report.json", report)
         print(info["platform"], session.calls, "pilot calls")
     return int(session.exhausted)
 
@@ -1751,7 +1839,9 @@ def main(argv=None):
         if action in ("run", "verify", "pilot"):
             cmd.add_argument("--ibcmd-root", type=Path, required=True)
             cmd.add_argument("--min-free-gb", type=int, default=5)
-            cmd.add_argument("--timeout", type=int, default=180)
+            cmd.add_argument("--timeout", type=int, default=60)
+        if action == "pilot":
+            cmd.add_argument("--max-calls", type=int, default=150)
         if action in ("run", "verify"):
             cmd.add_argument("--retry-errors", action="store_true")
         if action in ("plan", "run", "pilot"):
@@ -1763,7 +1853,7 @@ def main(argv=None):
     if args.action == "pilot" and len(args.platforms) != 1:
         parser.error("pilot requires exactly one build")
     if (getattr(args, "min_free_gb", 0) < 0 or getattr(args, "timeout", 1) < 1
-            or getattr(args, "batch_size", 1) < 1):
+            or getattr(args, "batch_size", 1) < 1 or getattr(args, "max_calls", 1) < 1):
         parser.error("invalid size, space or timeout")
     plan = inventory()
     if args.action == "plan":
