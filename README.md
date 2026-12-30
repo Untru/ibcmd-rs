@@ -1,5 +1,15 @@
 # ibcmd-rs
 
+> [!IMPORTANT]
+> **Проект переехал из `Untru/ibcmd-rs` в [1c-neurofish/ibcmd-rs](https://github.com/1c-neurofish/ibcmd-rs).**
+> Открывайте [задачи](https://github.com/1c-neurofish/ibcmd-rs/issues) и [pull requests](https://github.com/1c-neurofish/ibcmd-rs/pulls) в новом репозитории.
+> Все прежние задачи и PR уже перенесены. [Доска проекта](https://github.com/orgs/1c-neurofish/projects/1) · [Релизы](https://github.com/1c-neurofish/ibcmd-rs/releases)
+>
+> Если `origin` указывает на `Untru/ibcmd-rs`, выберите команду для своего способа подключения.
+>
+> - **HTTPS** — `git remote set-url origin https://github.com/1c-neurofish/ibcmd-rs.git`
+> - **SSH** — `git remote set-url origin git@github.com:1c-neurofish/ibcmd-rs.git`
+
 `ibcmd-rs` — автономная Rust-утилита для работы с конфигурациями 1С без
 установленной платформы: выгрузка и загрузка XML, сборка и разбор `CF`/`CFE`/
 `EPF`/`ERF`, конвертация EDT ↔ XML, автономный перевод исходников по внешним
@@ -16,7 +26,7 @@
 > Рабочим для повседневного использования он станет только к версии `1.0`; до тех пор это
 > инструмент для тестов, пилотов и исследований. Команды, которые пишут в базу, запускайте
 > только на копиях баз. Что сделано и что впереди — в
-> [майлстоунах](https://github.com/Untru/ibcmd-rs/milestones). [Обзор изменений в 0.0.15-alpha](https://github.com/Untru/ibcmd-rs/releases/tag/v0.0.15-alpha).
+> [майлстоунах](https://github.com/1c-neurofish/ibcmd-rs/milestones). [Обзор изменений в 0.0.15-alpha](https://github.com/1c-neurofish/ibcmd-rs/releases/tag/v0.0.15-alpha).
 >
 > **Поддерживаемые версии:** проект развивается только начиная с платформы **1С:Предприятие 8.3.27**
 > (формат выгрузки XML `2.20` и выше: `8.3.27`, `8.5.1`, `8.5.4`) и **1C:EDT 2025.1+**
@@ -68,7 +78,7 @@
 
 **Что и куда отправляется:**
 - **Статистика каждого запуска** (при включённом `--report-issue` или `--telemetry`): команда, длительность, статус (`ok`/`error`), версия `ibcmd-rs`, ОС, платформа/профиль, имя/версия/вендор конфигурации из `Configuration.xml`/`Configuration.mdo` — сохраняется **приватно** на сервере разработчика (в публичные GitHub Issue имя и вендор конфигурации **не попадают**).
-- **При ошибке или панике** (при `--report-issue`): сохраняется локальный обезличенный `ibcmd-rs-report-*.md`, создаётся (или обновляется при повторе) GitHub Issue с меткой [`auto-report`](https://github.com/Untru/ibcmd-rs/issues?q=is%3Aissue+label%3Aauto-report) (без паролей, токенов, серверов, `<USER_HOME>` и имени конфигурации). Для офлайн-режима укажите `--report-endpoint local`.
+- **При ошибке или панике** (при `--report-issue`): сохраняется локальный обезличенный `ibcmd-rs-report-*.md`, создаётся (или обновляется при повторе) GitHub Issue с меткой [`auto-report`](https://github.com/1c-neurofish/ibcmd-rs/issues?q=is%3Aissue+label%3Aauto-report) (без паролей, токенов, серверов, `<USER_HOME>` и имени конфигурации). Для офлайн-режима укажите `--report-endpoint local`.
 - **Отправка файлов для воспроизведения ошибки (только по вашему согласию):** после ошибки утилита предложит в интерактивном терминале приватно отправить разработчику только проблемные файлы, всю конфигурацию/расширение или свой путь (архив до 500 МБ хранится приватно на сервере разработчика и **никогда не публикуется в GitHub**). Когда у `cf` или `convert` включена только телеметрия, перенаправленный `stderr` содержит только JSON ошибки. В остальных случаях в неинтерактивном режиме (CI / ИИ-агент / `--no-prompt`) утилита не ждёт ввода и печатает приватную веб-ссылку и готовую команду.
   ```powershell
   ibcmd-rs report-upload --token <ТОКЕН_ИЗ_ОТЧЁТА> <путь-к-файлу-или-папке>
@@ -78,7 +88,7 @@
 ```powershell
 ibcmd-rs --report-issue --no-prompt convert ./in ./out --source-format edt --target-format xml --source-profile edt-2027.1-xml-2.20 --target-profile xml-2.20
 ```
-В выводе появятся строки `[REPORT] Saved diagnostic report: ...`, `[REPORT] Created/Added ... GitHub issue ...` и приватная ссылка/команда для отправки файлов — перейдите по ссылке или откройте [список `auto-report` Issues](https://github.com/Untru/ibcmd-rs/issues?q=is%3Aissue+label%3Aauto-report).
+В выводе появятся строки `[REPORT] Saved diagnostic report: ...`, `[REPORT] Created/Added ... GitHub issue ...` и приватная ссылка/команда для отправки файлов — перейдите по ссылке или откройте [список `auto-report` Issues](https://github.com/1c-neurofish/ibcmd-rs/issues?q=is%3Aissue+label%3Aauto-report).
 
 <a id="ai-agent"></a>
 ### Помочь проекту через ИИ-агента
@@ -109,7 +119,7 @@ ibcmd-rs --report-issue --no-prompt convert ./in ./out --source-format edt --tar
 ````
 
 **Доступность `cf bootstrap --base-free`.** Этот режим входит в выпуск `0.0.15-alpha`
-(добавлен в [PR #422](https://github.com/Untru/ibcmd-rs/pull/422)).
+(добавлен в [PR #422](https://github.com/1c-neurofish/ibcmd-rs/pull/422)).
 Для обычной конфигурации `.cf` команда без этого ключа использует прежний
 компилятор с ограниченным набором деревьев XML; см.
 [пояснение в справочнике](docs/COMMANDS.md#файлы-cf-и-конвертация).
@@ -140,10 +150,10 @@ ibcmd-rs --report-issue --no-prompt convert ./in ./out --source-format edt --tar
 - **0.11** — расширение для VS Code.
 
 Ход работ по каждой версии — задачи в её
-[майлстоуне](https://github.com/Untru/ibcmd-rs/milestones), с доказательствами
+[майлстоуне](https://github.com/1c-neurofish/ibcmd-rs/milestones), с доказательствами
 в закрытых задачах.
 Расширение покрытия типовых конфигураций и платформ продолжается отдельно:
-это направление [отложено](https://github.com/Untru/ibcmd-rs/milestone/6), его
+это направление [отложено](https://github.com/1c-neurofish/ibcmd-rs/milestone/6), его
 открытые задачи не считаются завершёнными выпуском 0.9.
 
 ## Что умеет
@@ -165,14 +175,14 @@ ibcmd-rs --report-issue --no-prompt convert ./in ./out --source-format edt --tar
 | Сравнить два дерева XML | `ibcmd-rs source-diff` | — |
 | Перевести интерфейс или модель конфигурации/расширения по словарям | `ibcmd-rs translate` (`--dry-run`, `--output`, `--build`) | Парные EDT/XML, EN→RU/RO и RU→EN, повторная выгрузка CF/CFE и проверки штатной платформой 8.5.1.1529 в [измеренной области](docs/evidence/translation-acceptance-20261201.md) |
 | Конвертировать проект EDT ↔ XML без EDT и Java | `ibcmd-rs convert <вход> <выход> --source-format edt\|xml --target-format xml\|edt --source-profile <профиль> --target-profile <профиль>` | Серии EDT `2025.1`, `2025.2`, `2026.1`, `2026.2` (XML `2.20` и `2.21`): 339/339 файлов на 8.3.27 и 14/14 на 8.5.1, ускорение в 15–170× против `1cedtcli` ([отчёт](openspec/changes/add-edt-2026-2-2-profile/evidence/edt-series-2025-2026-windows-20261210.md)) |
-| Автоматически отправить отчёт об ошибке в GitHub Issues | `ibcmd-rs --report-issue <команда ...>` (или `IBCMD_RS_REPORT_ISSUE=1`) | Работает со всеми командами, маскирует пароли/токены/пути, дедуплицирует повторные ошибки по fingerprint ([список репортов](https://github.com/Untru/ibcmd-rs/issues?q=is%3Aissue+label%3Aauto-report)) |
+| Автоматически отправить отчёт об ошибке в GitHub Issues | `ibcmd-rs --report-issue <команда ...>` (или `IBCMD_RS_REPORT_ISSUE=1`) | Работает со всеми командами, маскирует пароли/токены/пути, дедуплицирует повторные ошибки по fingerprint ([список репортов](https://github.com/1c-neurofish/ibcmd-rs/issues?q=is%3Aissue+label%3Aauto-report)) |
 
 [Справочник команд](docs/COMMANDS.md) описывает запуск, настройки и переменные
 окружения. В [таблицах параметров](docs/CLI-PARAMETERS.md) по каждой команде
 отмечены штатный синтаксис 1С и дополнения ibcmd-rs.
 Если README открыт из распакованного релиза, полная справка доступна на GitHub:
-[команды](https://github.com/Untru/ibcmd-rs/blob/v0.0.15-alpha/docs/COMMANDS.md) ·
-[параметры](https://github.com/Untru/ibcmd-rs/blob/v0.0.15-alpha/docs/CLI-PARAMETERS.md).
+[команды](https://github.com/1c-neurofish/ibcmd-rs/blob/v0.0.15-alpha/docs/COMMANDS.md) ·
+[параметры](https://github.com/1c-neurofish/ibcmd-rs/blob/v0.0.15-alpha/docs/CLI-PARAMETERS.md).
 
 Скорость на одной машине, ERP УХ (около 140 тысяч файлов):
 
@@ -205,10 +215,10 @@ SQL Server; для остальных случаев используйте шт
   Собственное первое применение уже предусмотрено для File, PostgreSQL и
   SQL Server в описанной в [справочнике](docs/COMMANDS.md) области. За её
   пределами команда возвращает явный отказ; обязательность дальнейшей
-  реализации и приёмки отслеживается в [#817](https://github.com/Untru/ibcmd-rs/issues/817).
+  реализации и приёмки отслеживается в [#817](https://github.com/1c-neurofish/ibcmd-rs/issues/817).
 
 Для Windows скачайте архив `ibcmd-rs-<версия>-x86_64-pc-windows-msvc.zip` со страницы
-[Releases](https://github.com/Untru/ibcmd-rs/releases) и распакуйте его.
+[Releases](https://github.com/1c-neurofish/ibcmd-rs/releases) и распакуйте его.
 
 ## Как подменить ibcmd
 
@@ -802,4 +812,4 @@ VSIX включает `ibcmd-rs`; Windows x64 — `ibcmd-rs.exe`. Свой ис�
 ![Дерево офлайн-фикстуры — иллюстрация, проверенная через API редактора](editors/vscode/images/offline-tree.svg)
 
 Готовые VSIX публикуются в GitHub Releases в составе выпуска. Отдельная
-публикация в Marketplace/Open VSX остаётся задачей владельца [#828](https://github.com/Untru/ibcmd-rs/issues/828).
+публикация в Marketplace/Open VSX остаётся задачей владельца [#828](https://github.com/1c-neurofish/ibcmd-rs/issues/828).
