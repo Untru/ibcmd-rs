@@ -2688,24 +2688,27 @@ fn write_source_asset_inner(
                                     asset.primary_path.display()
                                 )
                             })?,
-                        None if context.source_version == InfobaseConfigSourceVersion::V2_21 => (
-                            super::form::xml_2_21_writer::apply_xml_2_21_upgrade_defaults(xml)
+                        None => (
+                            super::form::upgrade_legacy_form(&xml, context.source_version)
                                 .map_err(|error| {
                                     anyhow::Error::new(SourceAssetRefusal::new(
-                                        "source.form.xml-2-21-upgrade",
+                                        if context.source_version == InfobaseConfigSourceVersion::V2_22 {
+                                            "source.form.xml-2-22-upgrade"
+                                        } else {
+                                            "source.form.xml-2-21-upgrade"
+                                        },
                                         MetadataSourceFailureClass::Unsupported,
                                         format!("{error:#}"),
                                     ))
                                 })
                                 .with_context(|| {
                                     format!(
-                                        "failed to upgrade the 8.3.27 form body of source asset {} to 2.21",
-                                        asset.primary_path.display()
+                                        "failed to upgrade the 8.3.27 form body of source asset {} to {}",
+                                        asset.primary_path.display(), context.source_version.as_str()
                                     )
                                 })?,
                             Vec::new(),
                         ),
-                        None => (xml, Vec::new()),
                     };
                     if let (Some(adoption), Some(extension)) = (&adoption, &extension)
                         && adoption.base_form.is_none()

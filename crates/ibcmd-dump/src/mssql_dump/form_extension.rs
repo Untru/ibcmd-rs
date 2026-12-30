@@ -102,7 +102,7 @@ pub(super) fn form_adoption(
             Ok(None)
         };
     };
-    let v85 = source_version == InfobaseConfigSourceVersion::V2_21;
+    let v85 = source_version != InfobaseConfigSourceVersion::V2_20;
     let (base, facts) = if super::form::layout_8_5_1::is_form_body_8_5_1(&base) {
         let (converted, facts) = super::form::layout_8_5_1::down_convert_form_body_8_5_1(&base)
             .context("the adopted form's 8.5 base form")?;
@@ -146,7 +146,7 @@ pub(super) fn form_adoption(
             )?
             .0
         }
-        (true, None) => super::form::xml_2_21_writer::apply_xml_2_21_upgrade_defaults(base_xml)?,
+        (true, None) => super::form::upgrade_legacy_form(&base_xml, source_version)?,
     };
     Ok(Some(FormAdoption {
         stored_events: Vec::new(),
