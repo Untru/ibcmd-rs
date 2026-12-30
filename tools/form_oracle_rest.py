@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import difflib
 import gzip
 import io
 import json
@@ -975,6 +976,41 @@ def shows(exported_xml, tag):
     return ""
 
 
+def export_changes(before, after, path=""):
+    """The elements that differ between two exports, siblings aligned.
+
+    An element the export adds shifts the ones behind it, so siblings are
+    matched by content and not by position. White space between them is not a
+    difference.
+    """
+    def name(node):
+        return node.tag.split("}")[-1]
+
+    def shape(node):
+        return (node.tag, tuple(sorted(node.attrib.items())), (node.text or "").strip(),
+                tuple(shape(child) for child in node))
+
+    here = path + ("." if path else "") + name(before)
+    old, new = [shape(child) for child in before], [shape(child) for child in after]
+    changes = []
+    if shape(before)[:3] != shape(after)[:3]:
+        changes.append(dict(path=here, control=(before.text or "").strip(),
+                            probe=(after.text or "").strip()))
+    for kind, a, b, c, d in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if kind == "equal":
+            continue
+        gone, come = list(before)[a:b], list(after)[c:d]
+        if [name(node) for node in gone] == [name(node) for node in come]:
+            for left, right in zip(gone, come):
+                changes += export_changes(left, right, here)
+            continue
+        changes += [dict(path=here + "." + name(node), control=(node.text or "").strip(),
+                         probe=None) for node in gone]
+        changes += [dict(path=here + "." + name(node), control=None,
+                         probe=(node.text or "").strip()) for node in come]
+    return changes
+
+
 def measure_place(case, control, variant, error):
     """A record with no cell of its own: its place in the body is the evidence."""
     result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
@@ -1030,8 +1066,8 @@ def measure_export(case, control, variant, error):
     result["cell"] = dict(path=case.anchor, control=old, probe=new)
     diffs = [dict(path=case.anchor, control=old, probe=new)]
     try:
-        changes = element_changes(ET.fromstring(control["exported_xml"]),
-                                  ET.fromstring(variant["exported_xml"]))
+        changes = export_changes(ET.fromstring(control["exported_xml"]),
+                                 ET.fromstring(variant["exported_xml"]))
     except ET.ParseError:
         return dict(result, diffs=diffs, status="ambiguous", reason="unreadable export")
     result["exportChanges"] = changes
@@ -1269,6 +1305,13 @@ def export_summary(result, rows):
         return dict(result, status="absent", reason=rows[0]["reason"])
     failures = [r for r in rows if r["status"] in ("native_error", "refused", "control_refused",
                                                    "not_probed")]
+    answered = any(r["status"] == "measured_export" for r in rows)
+    if controls and answered and all(r["status"] == "native_error" for r in failures):
+        # The platform refuses a value outside the range of the cell; the other
+        # values keep their answers.
+        result["refusedValues"] = {r["label"]: r.get("reasonClass", "other") for r in failures}
+        rows = [r for r in rows if r not in failures]
+        failures = []
     if failures:
         return dict(result, status=failures[0]["status"],
                     message=sorted({r.get("message", "") for r in failures}),

@@ -212,12 +212,24 @@ def record_path(tree, name, path=()):
     return None
 
 
+def holds_kind(tree, index, kind):
+    """Whether member `index` is a group record of that kind with the flag 1 before it.
+
+    The flag is the owner's own member: 0 stands there when no record follows.
+    """
+    if not 0 < index < len(tree):
+        return False
+    flag, child = tree[index - 1], tree[index]
+    return (not isinstance(flag, list) and leaf(flag) == "1" and isinstance(child, list)
+            and len(child) > 20 and not isinstance(child[5], list) and leaf(child[5]) == kind)
+
+
 def kind_path(tree, kind, path=()):
-    """The record of one kind: member 5 holds the kind, the flag 1 sits before it."""
+    """The first record of one kind that its owner's flag announces."""
     if isinstance(tree, list):
-        if (len(tree) > 5 and leaf(tree[4]) == "1" and leaf(tree[5]) == kind):
-            return path
         for index, child in enumerate(tree):
+            if holds_kind(tree, index, kind):
+                return path + (index,)
             found = kind_path(child, kind, path + (index,))
             if found is not None:
                 return found
@@ -281,15 +293,16 @@ def holder_place(body, key):
     """(parent path text, cell path text, reason) of a holder record."""
     row = HOLDERS[key]
     tree = fo.parse_brace_ast(body)
-    found, parent = kind_path(tree, row["kind"]), record_path(tree, row["parent"])
-    if found is None:
-        return "", "", "no record of kind " + row["kind"] + " with the flag 1 in the body"
+    parent = record_path(tree, row["parent"])
     if parent is None:
         return "", "", "no record of " + row["parent"] + " in the body"
-    if found != parent + (row["index"],):
-        return "", "", ("the record of kind " + row["kind"] + " is at " + path_text(found)
-                        + ", not at the declared " + path_text(parent + (row["index"],)))
-    return path_text(parent), path_text((row["index"],)), ""
+    if holds_kind(node_at(tree, parent), row["index"], row["kind"]):
+        return path_text(parent), path_text((row["index"],)), ""
+    found = kind_path(tree, row["kind"])
+    if found is None:
+        return "", "", "no record of kind " + row["kind"] + " with the flag 1 before it"
+    return "", "", ("the record of kind " + row["kind"] + " is at " + path_text(found)
+                    + ", not at the declared " + path_text(parent + (row["index"],)))
 
 
 def patched_cf(source, target, bodies):
@@ -571,7 +584,8 @@ def collect(session, work, units):
             if path is None:
                 continue
             value = leaf(node_at(tree, path))
-            cells.setdefault(unit["name"], {})[key] = (path_text(path), path_text(record), value)
+            cells.setdefault(unit["name"], {})[key] = (
+                path_text(path[len(record):]), path_text(record), value)
             for probe in probes_for(value, key):
                 form = form_name(unit["name"], key, probe)
                 bodies[form] = edited(unit["control"], path, probe)

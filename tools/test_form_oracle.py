@@ -599,8 +599,9 @@ class TestCellsScene(unittest.TestCase):
         """The panel's record takes the bar's place and keeps the bar's id and name."""
         # Member 1 is the element's id, member 6 its name.
         bar = '{37,{1,uuid-bar},0,0,1,8,"ProbeTarget",0,{"1","2"}}'
-        panel = '{41,{1,uuid-panel},0,0,1,11,"Panel",{"3"}}'
-        body = "{4,{" + bar + "," + panel + "},module,{1}}"
+        # The owner's flag 1 announces the panel's record.
+        panel = '{22,{1,uuid-panel},1,0,0,11,"Panel",' + ",".join(["0"] * 22) + "}"
+        body = "{4,{" + bar + ",1," + panel + "},module,{1}}"
         moved = cells_scene.transplant(body, "11")
         tree = fo.parse_brace_ast(moved)
         record = cells_scene.node_at(tree, cells_scene.record_path(
@@ -612,7 +613,7 @@ class TestCellsScene(unittest.TestCase):
         self.assertEqual(moved.count("uuid-bar"), 1)
         self.assertEqual(moved.count("uuid-panel"), 1)
         # The bar's record is gone and the panel's own record is still there.
-        self.assertEqual(moved.count("{41,"), 2)
+        self.assertEqual(moved.count("{22,"), 2)
         self.assertEqual(moved.count("{37,"), 0)
         with self.assertRaises(ValueError):
             cells_scene.transplant("{4,{" + bar + "},module,{1}}", "11")
@@ -622,19 +623,41 @@ class TestCellsScene(unittest.TestCase):
         key = "RowActionsPanelHolder.rowActionsPanel"
         # Members 6..112 are the record's own; the panel sits at 113.
         table = ('{37,{1,uuid-t},"TableTarget",0,1,8,'
-                 + ",".join(["0"] * 107))
-        panel = '{41,{1,uuid-p},"Panel",0,1,11}'
+                 + ",".join(["0"] * 106) + ",1")
+        panel = '{22,{1,uuid-p},1,0,0,11,"Panel",' + ",".join(["0"] * 22) + "}"
         parent, place, reason = cells_scene.holder_place(
             "{4,{" + table + "," + panel + "}},module,{1}}", key)
         self.assertEqual((parent, place, reason), ("[1][0]", "[113]", ""))
         self.assertEqual(self.plan[key]["place"], {"Table": ["[113]"]})
         # A record that sits elsewhere is published as absent with the reason.
         short = ('{37,{1,uuid-t},"TableTarget",0,"1","8",'
-                 + ",".join(["0"] * 110) + "}")
+                 + ",".join(["0"] * 110) + "},1")
         parent, place, reason = cells_scene.holder_place(
             "{4,{" + short + "," + panel + "}},module,{1}}", key)
         self.assertEqual((parent, place), ("", ""))
         self.assertIn("[113]", reason)
+
+    def test_export_changes_align_siblings(self):
+        """An element the export adds does not make its shifted siblings differ."""
+        form = "<F><A/>{}<B i='1'><C>x</C></B>\n\t</F>"
+        changes = rest.export_changes(rest.ET.fromstring(form.format("")),
+                                      rest.ET.fromstring(form.format("<Pin>true</Pin>\n\t\t")))
+        self.assertEqual(changes, [dict(path="F.Pin", control=None, probe="true")])
+        changes = rest.export_changes(
+            rest.ET.fromstring(form.format("")),
+            rest.ET.fromstring(form.format("").replace(">x<", ">y<")))
+        self.assertEqual(changes, [dict(path="F.B.C", control="x", probe="y")])
+
+    def test_a_refused_value_keeps_the_other_answers(self):
+        rows = [dict(label="c", status="measured_control", cellPath="[70]",
+                     cell=dict(control="2"), shows="", exportProbe=True),
+                dict(label="1", status="measured_export", exportChanges=[dict(path="F.Pin")],
+                     diffs=[dict(path="[70]", control="2", probe="1")]),
+                dict(label="3", status="native_error", reasonClass="load", message="no")]
+        record = rest.export_summary({}, rows)
+        self.assertEqual(record["status"], "measured_export")
+        self.assertEqual(record["refusedValues"], {"3": "load"})
+        self.assertEqual(rest.export_summary({}, [rows[0], rows[2]])["status"], "native_error")
 
     def test_no_change_and_unproven(self):
         case = self.case("FormField.fixInCard", "1")
