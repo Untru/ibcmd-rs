@@ -1029,6 +1029,29 @@ pub(crate) fn strict_source_content_equal(relative: &str, state: &[u8], tree: &[
     }
 }
 
+/// Inspect only scalar command properties, never strings or form elements.
+/// During the initial read report invalid macOS keys before building indexes.
+pub(super) fn metadata_shortcuts(xml: &[u8]) -> Result<Option<Vec<u8>>> {
+    if memchr::memmem::find(xml, b"Cmd+").is_none()
+        && memchr::memmem::find(xml, b"Option+").is_none()
+    {
+        return Ok(None);
+    }
+    use ibcmd_xml::import_forms::{ImportDocument, normalize_with_shortcuts};
+    let mut invalid = None;
+    let normalized = normalize_with_shortcuts(xml, ImportDocument::Metadata, |_, value| {
+        let local = ibcmd_format_schema::form::windows_metadata_shortcut(value);
+        if local.is_none() && value.split('+').any(|m| matches!(m, "Cmd" | "Option")) {
+            invalid = Some(value.to_owned());
+        }
+        local
+    });
+    if let Some(value) = invalid {
+        anyhow::bail!("unsupported shortcut {value:?}");
+    }
+    Ok(normalized)
+}
+
 /// Applies the exact canonicalizations that native `ibcmd config import`
 /// performs when importing legacy XML exported from a `.cf` database:
 /// 1. Dropping nil UUID `<Group>00000000-0000-0000-0000-000000000000</Group>`
@@ -1052,6 +1075,11 @@ fn normalize_native_import_tree_xml<'a>(
         .map(std::borrow::Cow::Owned)
         .unwrap_or(std::borrow::Cow::Borrowed(tree));
     let lower = relative.replace('\\', "/").to_ascii_lowercase();
+    if lower.ends_with(".xml")
+        && let Ok(Some(normalized)) = metadata_shortcuts(&out)
+    {
+        out = std::borrow::Cow::Owned(normalized);
+    }
     let kind = if lower.ends_with("commandinterface.xml") {
         Some(ImportDocument::CommandInterface)
     } else if lower.ends_with("/ext/form.xml") {
@@ -2564,6 +2592,49 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn portable_metadata_shortcuts_only_match_command_properties() {
+        let xml = |key: &str| {
+            format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Report><ChildObjects><Command><Properties><Shortcut>{key}</Shortcut></Properties></Command></ChildObjects></Report></MetaDataObject>"#
+            )
+        };
+        let same = |a: &str, b: &str| {
+            strict_source_content_equal("Reports/Probe.xml", a.as_bytes(), b.as_bytes())
+        };
+        for (mac, win) in [
+            ("Cmd+Option+F", "Ctrl+Alt+F"),
+            ("Cmd+Shift+S", "Ctrl+Shift+S"),
+            ("Cmd+P", "Ctrl+P"),
+            ("Option+Num +", "Alt+Num +"),
+        ] {
+            assert!(same(&xml(win), &xml(mac)));
+            for tag in [
+                "Comment",
+                "Shortcut extra=\"1\"",
+                "Shortcut xmlns=\"urn:foreign\"",
+            ] {
+                let edit = |s: &str| {
+                    xml(s).replace("<Shortcut>", &format!("<{tag}>")).replace(
+                        "</Shortcut>",
+                        &format!("</{}>", tag.split_whitespace().next().unwrap()),
+                    )
+                };
+                assert!(!same(&edit(win), &edit(mac)));
+            }
+        }
+        for bad in [
+            "Cmd+Alt+F",
+            "Cmd+Cmd+F",
+            "Ctrl+Option+F",
+            "Option+Cmd+F",
+            "Cmd+F13",
+        ] {
+            assert!(super::metadata_shortcuts(xml(bad).as_bytes()).is_err());
+        }
+        assert!(!same(&xml("Ctrl+P"), &xml("Cmd+S")));
     }
 
     #[test]

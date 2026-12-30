@@ -407,7 +407,12 @@ pub(super) fn read_descriptor_xmls(
             .map(|path| {
                 fs::read(path)
                     .with_context(|| format!("failed to read {}", path.display()))
-                    .map(|bytes| (path.clone(), std::sync::Arc::new(bytes)))
+                    .and_then(|bytes| {
+                        super::stage_guard::metadata_shortcuts(&bytes).with_context(|| {
+                            format!("{}: invalid command shortcut", path.display())
+                        })?;
+                        Ok((path.clone(), std::sync::Arc::new(bytes)))
+                    })
             })
             .collect::<Result<Vec<_>>>()
     })?

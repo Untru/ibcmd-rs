@@ -1205,7 +1205,10 @@ fn decode_xml_field(
             let reference = node.text.trim();
             Ok(IrValue::Ref(reference.to_owned()))
         }
-        ValueKind::Shortcut => Ok(IrValue::Str(node.text.trim().to_owned())),
+        ValueKind::Shortcut => Ok(IrValue::Str(
+            ibcmd_format_schema::form::windows_metadata_shortcut(node.text.trim())
+                .unwrap_or_else(|| node.text.trim().to_owned()),
+        )),
         ValueKind::TypeDescription => Ok(IrValue::TypePattern(
             crate::type_pattern::decode_designer(node, resolver)?,
         )),

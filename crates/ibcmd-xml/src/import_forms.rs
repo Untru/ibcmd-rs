@@ -9,6 +9,7 @@ use crate::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWri
 pub enum ImportDocument {
     Form,
     CommandInterface,
+    Metadata,
 }
 
 pub(super) type Namespaces = BTreeMap<String, String>;
@@ -205,11 +206,12 @@ pub fn normalize(source: &[u8], kind: ImportDocument) -> Option<Vec<u8>> {
 pub fn normalize_with_shortcuts(
     source: &[u8],
     kind: ImportDocument,
-    project: fn(&str, &str) -> Option<String>,
+    mut project: impl FnMut(&str, &str) -> Option<String>,
 ) -> Option<Vec<u8>> {
     let document = XmlReader::from_slice(source).ok()?;
     let root = document.root();
     let expected = match kind {
+        ImportDocument::Metadata => ("MetaDataObject", "http://v8.1c.ru/8.3/MDClasses"),
         ImportDocument::Form => ("Form", "http://v8.1c.ru/8.3/xcf/logform"),
         ImportDocument::CommandInterface => {
             ("CommandInterface", "http://v8.1c.ru/8.3/xcf/extrnprops")
@@ -225,10 +227,12 @@ pub fn normalize_with_shortcuts(
         source: &'a XmlElement,
         next: usize,
         children: Vec<XmlNode>,
+        family_member: bool,
         undo: Undo,
     }
     let mut stack = vec![Frame {
         source: root,
+        family_member: true,
         next: 0,
         children: vec![],
         undo,
@@ -242,6 +246,7 @@ pub fn normalize_with_shortcuts(
                 let undo = enter(child, &mut ns);
                 stack.push(Frame {
                     source: child,
+                    family_member: uri(child, &ns) == family,
                     next: 0,
                     children: vec![],
                     undo,
@@ -251,7 +256,22 @@ pub fn normalize_with_shortcuts(
             }
         } else {
             let completed = stack.pop()?;
-            let is_shortcut = matches!(kind, ImportDocument::Form)
+            let metadata_command = matches!(kind, ImportDocument::Metadata)
+                && matches!(stack.len(), 3 | 5)
+                && stack.iter().all(|frame| frame.family_member)
+                && match stack.as_slice() {
+                    [_, owner, properties] => {
+                        owner.source.name().local() == "CommonCommand"
+                            && properties.source.name().local() == "Properties"
+                    }
+                    [_, _, children, command, properties] => {
+                        children.source.name().local() == "ChildObjects"
+                            && command.source.name().local() == "Command"
+                            && properties.source.name().local() == "Properties"
+                    }
+                    _ => false,
+                };
+            let is_shortcut = (matches!(kind, ImportDocument::Form) || metadata_command)
                 && !family.is_empty()
                 && completed.source.name().local() == "Shortcut"
                 && uri(completed.source, &ns) == family

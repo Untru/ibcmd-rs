@@ -258,6 +258,23 @@ pub fn format_shortcut_tuple(key_code: u16, mask: u16, key_set: ShortcutKeySet) 
     Some(parts.join("+"))
 }
 
+/// Native macOS metadata commands use the same key and modifier mask as
+/// Windows. Only accept spellings that round-trip exactly, including order.
+pub fn windows_metadata_shortcut(text: &str) -> Option<String> {
+    if !text.starts_with("Cmd+") && !text.starts_with("Option+") {
+        return None;
+    }
+    let windows = text
+        .replacen("Cmd+", "Ctrl+", 1)
+        .replacen("Option+", "Alt+", 1);
+    let (key, mask) = parse_shortcut_tuple(&windows, false, ShortcutKeySet::Standard).ok()?;
+    let canonical = format_shortcut_tuple(key, mask, ShortcutKeySet::Standard)?;
+    let mac = canonical
+        .replacen("Ctrl+", "Cmd+", 1)
+        .replacen("Alt+", "Option+", 1);
+    (mac == text).then_some(canonical)
+}
+
 /// Formats an XML `<Shortcut>` spelling into its native `{0,<vk>,<modifiers>}`
 /// braced representation (accepts Windows modifier names `Ctrl`/`Alt`/`Shift`).
 pub fn format_shortcut_value(text: &str) -> Option<String> {
