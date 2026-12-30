@@ -298,8 +298,17 @@ class Case:
     #: anchor is the body path of the cell, and a cell the body lacks is
     #: published as absent with the reason.
     cells: bool = False
+    #: The cell's path inside the record, and the record's own path in the body.
+    #: The report publishes the cell's place, the reader needs both.
     anchor: str = ""
+    record: str = ""
     absent: str = ""
+    #: The row of the control's own value: it is published with what the
+    #: export shows for it, not as a slot.
+    controlValue: bool = False
+    #: A record with no cell of its own: the place of the record is the
+    #: evidence, and `fragment` names the kind the record must have.
+    placeOnly: bool = False
 
     @property
     def name(self):
@@ -946,6 +955,39 @@ def nested(tree, path):
     return tree
 
 
+def cell_tree(body, case):
+    """The cell node of a stored body: the record's path, then the cell's own."""
+    tree = fo.parse_brace_ast(body["raw_body"])
+    if case.record:
+        tree = nested(tree, [int(x) for x in re.findall(r"\[(\d+)\]", case.record)])
+    return nested(tree, [int(x) for x in re.findall(r"\[(\d+)\]", case.anchor)])
+
+
+def shows(exported_xml, tag):
+    """The text of the first element of that name in an export, or ""."""
+    try:
+        root = ET.fromstring(exported_xml)
+    except ET.ParseError:
+        return ""
+    for element in root.iter():
+        if element.tag.split("}")[-1] == tag:
+            return (element.text or "").strip()
+    return ""
+
+
+def measure_place(case, control, variant, error):
+    """A record with no cell of its own: its place in the body is the evidence."""
+    result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
+                  xmlTag=case.tag, label=case.label, xml=case.fragment,
+                  shapeEvidence=case.evidence, cellPath=case.anchor, exportProbe=True,
+                  placeOnly=True, inputSha256=fo.sha256_text(case.variant),
+                  controlSha256=fo.sha256_text(case.control))
+    if case.absent:
+        return dict(result, status="absent", reason=case.absent)
+    result["cell"] = dict(path=case.anchor, control=case.fragment, probe="")
+    return dict(result, status="measured_place")
+
+
 def measure_export(case, control, variant, error):
     """A record measured by patching a cell of the stored body and exporting it.
 
@@ -960,6 +1002,13 @@ def measure_export(case, control, variant, error):
                   controlSha256=fo.sha256_text(case.control))
     if case.absent:
         return dict(result, status="absent", reason=case.absent)
+    if case.controlValue:
+        if not control or not variant or error:
+            return dict(result, status="not_probed", reason="the control has no export")
+        result["cell"] = dict(path=case.anchor,
+                              control=wire(nested(cell_tree(control, case), [])), probe="")
+        result["shows"] = shows(variant["exported_xml"], case.tag)
+        return dict(result, status="measured_control")
     if control:
         result["controlBodySha256"] = fo.sha256_text(control["raw_body"])
     if variant:
@@ -974,10 +1023,8 @@ def measure_export(case, control, variant, error):
         return dict(result, status=status, reasonClass=reason_class(error), message=error)
     if not control or not variant:
         return dict(result, status="ambiguous", reason="no stored body")
-    path = [int(x) for x in re.findall(r"\[(\d+)\]", case.anchor)]
-    before, after = (fo.parse_brace_ast(control["raw_body"]),
-                     fo.parse_brace_ast(variant["raw_body"]))
-    old, new = (wire(nested(before, path)), wire(nested(after, path)))
+    before, after = cell_tree(control, case), cell_tree(variant, case)
+    old, new = wire(before), wire(after)
     if old == new:
         return dict(result, status="ambiguous", reason="the cell did not change")
     result["cell"] = dict(path=case.anchor, control=old, probe=new)
@@ -1001,6 +1048,8 @@ def measure_export(case, control, variant, error):
 
 def measure(case, control, variant, error, noise=()):
     if case.cells:
+        if case.placeOnly:
+            return measure_place(case, control, variant, error)
         return measure_export(case, control, variant, error)
     result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
                   xmlTag=case.tag, label=case.label, xml=case.fragment,
@@ -1163,7 +1212,7 @@ def xml_shape(row):
     return row["xmlTag"], row.get("controlSha256"), shape
 
 
-SUCCESSFUL = ("measured", "measured_export", "region", "no_storage_change")
+SUCCESSFUL = ("measured", "measured_export", "measured_place", "region", "no_storage_change")
 CHILD_KINDS = ("ContextMenu", "ExtendedTooltip", "AutoCommandBar", "Addition", "Table")
 
 
@@ -1196,6 +1245,26 @@ def export_summary(result, rows):
     """A record whose value was written into the body and read back from the export."""
     result["exportChanges"] = {r["label"]: r.get("exportChanges", []) for r in rows
                                if "exportChanges" in r}
+    controls = [r for r in rows if r["status"] == "measured_control"]
+    if controls:
+        # The control's own value is not a slot: it is what the export shows
+        # for a record the platform itself wrote. Two forms holding the same
+        # cell must hold the same value there, or the cell is not one place.
+        wires = {}
+        for r in controls:
+            seen = wires.setdefault(r["cellPath"], {r["cell"]["control"]: r.get("shows", "")})
+            seen.setdefault(r["cell"]["control"], r.get("shows", ""))
+        mixed = sorted(path for path, seen in wires.items() if len(seen) > 1)
+        if mixed:
+            return dict(result, status="ambiguous",
+                        reason="the control holds different values at " + ", ".join(mixed))
+        result["controlValues"] = {path: {"value": next(iter(seen)),
+                                          "shows": next(iter(seen.values()))}
+                                   for path, seen in wires.items()}
+    places = [r for r in rows if r["status"] == "measured_place"]
+    if len(places) == len(rows):
+        return dict(result, status="measured_place",
+                    slotPaths=[r["cellPath"] for r in places])
     if all(r["status"] == "absent" for r in rows):
         return dict(result, status="absent", reason=rows[0]["reason"])
     failures = [r for r in rows if r["status"] in ("native_error", "refused", "control_refused",
@@ -3844,7 +3913,8 @@ def merge_scenes(folders, out):
                 and (plan[k].get("scene") or row.get("reason") == "stage 2")}
     allowed = set(scene_module().SCENES) - {"all"}
     required = allowed - {"extension"}
-    stored = ("measured", "measured_export", "measured_bag", "measured_container", "multi_slot")
+    stored = ("measured", "measured_export", "measured_place", "measured_bag",
+              "measured_container", "multi_slot")
     fields = ("platform", "xmlVersion", "ibcmdSha256", "compatibilityMode")
     reports = {}
     for filename in sorted(files[0]):

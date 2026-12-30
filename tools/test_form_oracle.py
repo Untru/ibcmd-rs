@@ -423,17 +423,17 @@ class TestSettingsScene(unittest.TestCase):
         accounts = {}
         for row in plan.values():
             accounts[row["account"]] = accounts.get(row["account"], 0) + 1
-        self.assertEqual(accounts, {"phase0": 589, "supplement": 186, "scene": 76,
-                                    "not_stored": 28, "transient": 18, "not_probed": 13,
+        self.assertEqual(accounts, {"phase0": 587, "supplement": 186, "scene": 84,
+                                    "not_stored": 28, "transient": 12, "not_probed": 13,
                                     "stage1": 9})
         # The 326 features of the stage 1 remainder keep their total: the ten
-        # of this scene and the three of the cells scene move between accounts,
+        # of this scene and the eleven of the cells scene move between accounts,
         # they do not leave the set.
         self.assertEqual(sum(1 for row in plan.values() if row["group"] != "phase0"), 326)
         self.assertEqual({key for key, row in plan.items() if row.get("scene") == "settings"},
                          set(settings_scene.FEATURES))
         self.assertEqual({key for key, row in plan.items() if row.get("scene") == "cells"},
-                         set(cells_scene.FEATURES))
+                         set(cells_scene.FEATURES) | set(cells_scene.HOLDERS))
         for key in settings_scene.FEATURES:
             self.assertEqual(plan[key]["account"], "scene")
             self.assertNotIn("status", plan[key])
@@ -476,20 +476,38 @@ class TestCellsScene(unittest.TestCase):
         cls.domains = scenes.declare_domains(rest.domains(), "cells")
         cls.cases = scenes.cases(cls.plan, "2.20", cls.domains, "cells")
 
+    #: The synthetic body keeps the probe record at [1][0]. The cell's place is
+    #: published inside the record; the body path of the record is not.
+    RECORD = "[1][0]"
+
+    def cases_of(self, key):
+        return [c for c in self.cases if c.key == key]
+
     def case(self, key, label):
-        case, = [c for c in self.cases if (c.key, c.label) == (key, label)]
-        return case
+        """A case by its value: the label carries the unit's name and the value."""
+        hits = [c for c in self.cases_of(key) if c.label.endswith(":" + label)]
+        self.assertTrue(hits, (key, label))
+        return hits[0]
+
+    @staticmethod
+    def wire_of(text):
+        """What the tool publishes for a cell that holds this text."""
+        return cells_scene.leaf(fo.parse_brace_ast(text))
+
+    @staticmethod
+    def place(key):
+        group, index = cells_scene.FEATURES[key]["cell"]
+        return ("[" + group + "]" if group else "") + f"[{index}]"
 
     def body(self, value, index=70, group=None):
         """A body whose record of `ProbeTarget` carries `value` in the cell."""
-        cells = ["0"] * (index + 1)
-        cells[index] = value
+        members = ["0"] * (index + 1)
+        members[index] = value
         if group is not None:
             group = int(group)
-            members = ["0"] * (max(group, 2) + 1)
-            members[group] = "{" + ",".join(cells) + "}"
-        else:
-            members = cells
+            outer = ["0"] * (max(group, 2) + 1)
+            outer[group] = "{" + ",".join(members) + "}"
+            members = outer
         members[0], members[1], members[2] = "37", '{"#",' + self.UUID + ',1}', '"ProbeTarget"'
         record = "{" + ",".join(members) + "}"
         # The root member 1 is the list of records, so a record sits at [1][0].
@@ -501,77 +519,149 @@ class TestCellsScene(unittest.TestCase):
         return ('<Form xmlns="http://v8.1c.ru/8.3/xcf/logform">'
                 '<AutoCommandBar name="ProbeTarget" id="-1">' + body + "</AutoCommandBar></Form>")
 
-    def published(self, case, anchor, control, variant, exported, answered):
-        """One row through the tool's own classification to its record."""
-        case = rest.replace(case, anchor=anchor)
+    def published(self, case, place, control, variant, exported, answered):
+        """One row through the tool's own classification to its record.
+
+        The plan is the scene's own: a place that differs from the measured
+        path comes back from `apply_place` as a conflict.
+        """
+        case = rest.replace(case, anchor=place, record=self.RECORD)
         row = rest.measure(case, dict(control, exported_xml=self.export(exported)),
                            dict(variant, exported_xml=self.export(answered)), None)
-        # The declared place is the cell's path inside the record; the synthetic
-        # body nests the record at [1][0], so the record is asked for that path.
-        plan = {k: (dict(v, place={v["hosts"][0]: [anchor]}) if k == case.key else v)
-                for k, v in self.plan.items()}
-        platform = rest.assemble({}, [row], plan, "cells")
+        platform = rest.assemble({}, [row], self.plan, "cells")
         record, = platform["records"]
         return row, record
 
-    def answered(self, key, value):
-        return ("<AppearanceMode>UsualGroup</AppearanceMode>" if value == "2"
-                else "<AppearanceMode>Auto</AppearanceMode>") if key.endswith("appearanceMode") \
-            else ("<FixInCard>false</FixInCard>" if value == "0" else "")
-
     def test_cell_records(self):
-        for key in cells_scene.FEATURES:
-            group, index, control = cells_scene.CONTROL[key]
-            value = cells_scene.PROBES[key][0][0]
-            case = next(c for c in self.cases if c.key == key)
-            label = case.label
-            place = ("[" + group + "]" if group else "") + f"[{index}]"
+        for key, feature in cells_scene.FEATURES.items():
+            group, index = feature["cell"]
+            control, value = feature["values"][0], feature["values"][1]
+            case = self.case(key, value)
+            place, tag = self.place(key), feature["tag"]
             self.assertEqual(self.plan[key]["place"], {case.host: [place]}, key)
-            anchor = "[1][0]" + place
-            row, record = self.published(case, anchor,
-                                         self.body(control, index, group or None),
-                                         self.body(value, index, group or None),
-                                         "<AppearanceMode>CommandBar</AppearanceMode>"
-                                         if key.endswith("appearanceMode") else "<FixInCard>true</FixInCard>",
-                                         self.answered(key, value))
+            row, record = self.published(
+                case, place, self.body(control, index, group or None),
+                self.body(value, index, group or None),
+                f"<{tag}>{control}</{tag}>", f"<{tag}>{value}</{tag}>")
             self.assertEqual(row["status"], "measured_export", key)
             self.assertEqual(record["status"], "measured_export", key)
-            self.assertEqual(record["slotPaths"], [anchor], key)
-            self.assertEqual(record["controlWireByPath"][anchor], control, key)
-            self.assertEqual(record["wireValuesByPath"][anchor][label], value, key)
-            self.assertEqual(record["place"], [anchor], key)
-            self.assertEqual(row["cell"]["path"], anchor)
+            self.assertEqual(record["slotPaths"], [place], key)
+            self.assertEqual(record["controlWireByPath"][place], self.wire_of(control), key)
+            self.assertEqual(record["wireValuesByPath"][place][case.label],
+                             self.wire_of(value), key)
+            self.assertEqual(record["place"], [place], key)
+            self.assertEqual(row["cell"], dict(path=place, control=self.wire_of(control),
+                                               probe=self.wire_of(value)), key)
             # The export's answer is published by name and value, not by text.
             self.assertEqual([c["path"] for c in row["exportChanges"]],
-                             ["Form.AutoCommandBar." + cells_scene.FEATURES[key][1]], key)
+                             ["Form.AutoCommandBar." + tag], key)
+
+    def test_control_publishes_its_own_value(self):
+        """The control's row is not a slot: it shows what the platform itself wrote."""
+        key = "SelectedItemsActionsPanel.fillStdCommands"
+        place = self.place(key)
+        case = self.case(key, "control")
+        self.assertTrue(case.controlValue)
+        body = self.body("2", 1, "20")
+        exported = self.export("<FillStdCommands>Auto</FillStdCommands>")
+        row = rest.measure(rest.replace(case, anchor=place, record=self.RECORD),
+                           dict(body, exported_xml=exported),
+                           dict(body, exported_xml=exported), None)
+        self.assertEqual(row["status"], "measured_control")
+        self.assertEqual(row["cell"], dict(path=place, control=self.wire_of("2"), probe=""))
+        self.assertEqual(row["shows"], "Auto")
+        # A probe never repeats the value the control holds.
+        self.assertEqual(cells_scene.probes_for("2", key), ["0", "1"])
+        self.assertEqual(cells_scene.probes_for("0", "FormField.showInCard"), ["1"])
+        platform = rest.assemble({}, [row], self.plan, "cells")
+        record, = platform["records"]
+        self.assertEqual(record["controlValues"],
+                         {place: dict(value=self.wire_of("2"), shows="Auto")})
+
+    def test_probes_take_their_own_body(self):
+        """Each probe answers from its own form, and a refused form keeps its error."""
+        def load(bodies):
+            if "bad" in bodies:
+                raise cells_scene.Refused("load", "refused")
+            return {form: dict(exported_xml=self.export("<A>" + text + "</A>"))
+                    for form, text in bodies.items()}
+        answers = cells_scene.patched({"one": "1", "bad": "2", "two": "3"}, load)
+        self.assertEqual(set(answers), {"one", "bad", "two"})
+        self.assertEqual(answers["bad"], dict(error=("load", "refused")))
+        self.assertIn(">1<", answers["one"]["exported_xml"])
+        self.assertIn(">3<", answers["two"]["exported_xml"])
+
+    def test_transplant_keeps_the_bar_identity(self):
+        """The panel's record takes the bar's place and keeps the bar's id and name."""
+        # Member 1 is the element's id, member 6 its name.
+        bar = '{37,{1,uuid-bar},0,0,1,8,"ProbeTarget",0,{"1","2"}}'
+        panel = '{41,{1,uuid-panel},0,0,1,11,"Panel",{"3"}}'
+        body = "{4,{" + bar + "," + panel + "},module,{1}}"
+        moved = cells_scene.transplant(body, "11")
+        tree = fo.parse_brace_ast(moved)
+        record = cells_scene.node_at(tree, cells_scene.record_path(
+            tree, cells_scene.PROBE_NAME))
+        self.assertEqual(cells_scene.leaf(record[5]), "11")
+        self.assertEqual(cells_scene.leaf(record[6]), '"ProbeTarget"')
+        # The bar's id moved with it; the panel's own id stayed in its own record.
+        self.assertEqual(cells_scene.leaf(record[1][1]), "uuid-bar")
+        self.assertEqual(moved.count("uuid-bar"), 1)
+        self.assertEqual(moved.count("uuid-panel"), 1)
+        # The bar's record is gone and the panel's own record is still there.
+        self.assertEqual(moved.count("{41,"), 2)
+        self.assertEqual(moved.count("{37,"), 0)
+        with self.assertRaises(ValueError):
+            cells_scene.transplant("{4,{" + bar + "},module,{1}}", "11")
+
+    def test_holder_place(self):
+        """A holder has no cell: its own place in the parent record is the evidence."""
+        key = "RowActionsPanelHolder.rowActionsPanel"
+        # Members 6..112 are the record's own; the panel sits at 113.
+        table = ('{37,{1,uuid-t},"TableTarget",0,1,8,'
+                 + ",".join(["0"] * 107))
+        panel = '{41,{1,uuid-p},"Panel",0,1,11}'
+        parent, place, reason = cells_scene.holder_place(
+            "{4,{" + table + "," + panel + "}},module,{1}}", key)
+        self.assertEqual((parent, place, reason), ("[1][0]", "[113]", ""))
+        self.assertEqual(self.plan[key]["place"], {"Table": ["[113]"]})
+        # A record that sits elsewhere is published as absent with the reason.
+        short = ('{37,{1,uuid-t},"TableTarget",0,"1","8",'
+                 + ",".join(["0"] * 110) + "}")
+        parent, place, reason = cells_scene.holder_place(
+            "{4,{" + short + "," + panel + "}},module,{1}}", key)
+        self.assertEqual((parent, place), ("", ""))
+        self.assertIn("[113]", reason)
 
     def test_no_change_and_unproven(self):
-        case = self.case("FormField.fixInCard", "0")
-        anchor = "[1][0][70]"
+        case = self.case("FormField.fixInCard", "1")
+        place = self.place("FormField.fixInCard")
         # The body moved, the export answered nothing: the property is not exported.
-        row, record = self.published(case, anchor, self.body("1"), self.body("0"),
+        row, record = self.published(case, place, self.body("0"), self.body("1"),
                                      "<FixInCard>true</FixInCard>", "<FixInCard>true</FixInCard>")
         self.assertEqual(row["status"], "no_storage_change")
         self.assertEqual(record["status"], "no_storage_change")
-        self.assertEqual(record["observedDefaults"], ["0"])
+        self.assertEqual(record["observedDefaults"], [case.label])
         # Two elements differ: the cell cannot be tied to one property.
         two = ('<Form xmlns="http://v8.1c.ru/8.3/xcf/logform">'
                '<AutoCommandBar name="ProbeTarget" id="-1"><FixInCard>false</FixInCard>'
                '<AppearanceMode>Auto</AppearanceMode></AutoCommandBar></Form>')
-        row = rest.measure(rest.replace(case, anchor=anchor),
-                           dict(self.body("1"), exported_xml=self.export("<FixInCard>true</FixInCard>")),
-                           dict(self.body("0"), exported_xml=two), None)
+        row = rest.measure(rest.replace(case, anchor=place, record=self.RECORD),
+                           dict(self.body("0"), exported_xml=self.export("<FixInCard>true</FixInCard>")),
+                           dict(self.body("1"), exported_xml=two), None)
         self.assertEqual(row["status"], "unproven")
         self.assertIn("more than one element", row["reason"])
         # A body whose cell did not move proves nothing either.
-        row = rest.measure(rest.replace(case, anchor=anchor), self.body("1"), self.body("1"), None)
+        row = rest.measure(rest.replace(case, anchor=place, record=self.RECORD),
+                           self.body("1"), self.body("1"), None)
         self.assertEqual(row["status"], "ambiguous")
 
     def test_absent_cell(self):
         """A build whose record has no such cell publishes the absence, not a guess."""
-        case = self.case("FormField.fixInCard", "0")
+        case = self.case("FormField.fixInCard", "1")
+        place = self.place("FormField.fixInCard")
         reason = "the record of ProbeTarget has no cell [70] on this build"
-        row = rest.measure(rest.replace(case, absent=reason), None, None, None)
+        row = rest.measure(rest.replace(case, anchor=place, record=self.RECORD,
+                                        absent=reason), None, None, None)
         self.assertEqual(row["status"], "absent")
         self.assertIn("[70]", row["reason"])
         platform = rest.assemble({}, [row], self.plan, "cells")
@@ -600,33 +690,59 @@ class TestCellsScene(unittest.TestCase):
         self.assertEqual(cells_scene.cell_path(nested, "20", 3), (1, 0, 20, 3))
 
     def test_accounts(self):
-        self.assertEqual(set(cells_scene.FEATURES) & set(self.plan), set(cells_scene.FEATURES))
-        for key in cells_scene.FEATURES:
+        features = set(cells_scene.FEATURES) | set(cells_scene.HOLDERS)
+        self.assertTrue(features <= set(self.plan))
+        for key in features:
             self.assertEqual(self.plan[key]["account"], "scene")
             self.assertEqual(self.plan[key]["scene"], "cells")
             self.assertNotIn("status", self.plan[key])
             self.assertNotIn("reason", self.plan[key])
-        self.assertEqual({c.key for c in self.cases}, set(cells_scene.FEATURES))
-        self.assertEqual(len(self.cases), 8)
-        # The scene's status counts as a measured one for the merged report.
+            self.assertIn("place", self.plan[key])
+        self.assertEqual({c.key for c in self.cases}, features)
+        self.assertEqual(len(self.cases), 44)
+        # Two forms carry the same cell: their cases must not share an archive name.
+        self.assertEqual(len({c.name for c in self.cases}), len(self.cases))
+        for key in cells_scene.FEATURES:
+            labels = {c.label.split(":", 1)[1] for c in self.cases_of(key)}
+            self.assertEqual(labels, set(cells_scene.FEATURES[key]["values"]) | {"control"}, key)
+        # The scene's statuses count as measured ones for the merged report.
         self.assertIn("measured_export", rest.SUCCESSFUL)
+        self.assertIn("measured_place", rest.SUCCESSFUL)
+        # The inventory keeps its totals: the scene moves accounts, not features.
+        inventory = rest.inventory()
+        self.assertEqual(len(inventory), 919)
+        self.assertEqual(sum(1 for row in inventory.values() if row["group"] != "phase0"), 326)
+        self.assertEqual(self.counted(inventory),
+                         {"not_probed": 114, "phase0": 589, "supplement": 190, "transient": 26})
+        # Eleven features leave their accounts for the scene, nothing else moves.
+        self.assertEqual(self.counted(self.plan),
+                         {"not_probed": 114, "phase0": 587, "scene": 11,
+                          "supplement": 187, "transient": 20})
+
+    @staticmethod
+    def counted(rows):
+        counts = {}
+        for row in rows.values():
+            counts[row["account"]] = counts.get(row["account"], 0) + 1
+        return counts
 
     def test_forms_are_well_formed(self):
+        units = {"bar-form", "bar-table", "field", "group", "row", "selected"}
         for version in ("2.20", "2.21", "2.22"):
             cases = scenes.cases(self.plan, version, self.domains, "cells")
-            self.assertEqual(len(cases), 8)
+            self.assertEqual(len(cases), 44)
+            self.assertEqual({c.label.split(":", 1)[0] for c in cases}, units)
             for case in cases:
                 self.assertIn(f'version="{version}"', case.control)
                 for xml in (case.control, case.variant):
                     root = ET.fromstring(xml)
                     self.assertEqual(root.tag.split("}")[-1], "Form")
-                    # Exactly one element of the probed kind carries the probe name.
-                    rest.target(root, case.host)
-                    names = [x.get("name") for x in root.iter() if x.get("name")]
-                    self.assertEqual(len(names), len(set(names)), case.key)
+                    # Every name of a form is unique: a probe target is one element.
+                    seen = [x.get("name") for x in root.iter() if x.get("name")]
+                    self.assertEqual(len(seen), len(set(seen)), case.key)
                     # An addition names an element the form has.
                     for item in root.iter("{http://v8.1c.ru/8.3/xcf/logform}Item"):
-                        self.assertIn(item.text, names, case.key)
+                        self.assertIn(item.text, seen, case.key)
 
 
 class TestFormOracle(unittest.TestCase):

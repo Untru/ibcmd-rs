@@ -40,7 +40,8 @@ class SceneTests(unittest.TestCase):
             combined = planned("all", version)
             self.assertEqual([c for c in combined if c.key in lists.FEATURES], cases)
             self.assertEqual(combined, cases + planned("forms", version)
-                             + planned("commands", version) + planned("values", version))
+                             + planned("commands", version) + planned("values", version)
+                             + planned("settings", version) + planned("cells", version))
             self.assertEqual(len({c.name for c in combined}), len(combined))
 
     def test_plan_accounts_for_stage_two(self):
@@ -69,7 +70,8 @@ class SceneTests(unittest.TestCase):
                                      and r["status"] == "measured"
                                      and r.get("feature", "").startswith("GeographicalMapFieldExtInfo.")})
         self.assertEqual(len(prior), 9)
-        self.assertEqual(len(remaining - prior), 38)
+        # One of the forty left the remainder for the cells scene.
+        self.assertEqual(len(remaining - prior), 37)
         for key in remaining - prior:
             self.assertIn(plan[key]["status"], ("not_probed", "not_stored"))
             self.assertTrue(plan[key]["reason"], key)
@@ -104,7 +106,22 @@ class SceneTests(unittest.TestCase):
         pairs.update({("Form.settingsStorage", "Form"), ("Form.conditionalAppearance", "ConditionalAppearanceForm"),
                       ("InputFieldExtInfo.choiceForm", "InputField"), ("AccountTypeValue.value", "InputField"),
                       ("ValueListItem.presentation", "InputField"), ("ValueListItem.checkState", "InputField")})
-        self.assertEqual(pairs, {(c.key, c.host) for c in planned("all", "2.20") if c.key not in lists.FEATURES})
+        # The settings scene: a button parameter, an addition source of every
+        # kind, the settings document of every settings attribute, one list.
+        pairs.add(("Button.parameter", "Button"))
+        pairs.update(("Addition.source", kind) for kind in (
+            "SearchStringAddition", "ViewStatusAddition", "SearchControlAddition"))
+        pairs.update((name + "." + member, attribute) for name, member, attribute in (
+            ("ChartExtInfo", "chart", "ChartSettingsAttribute"),
+            ("GanttChartExtInfo", "ganttChart", "GanttChartSettingsAttribute"),
+            ("DendrogramExtInfo", "dendrogram", "DendrogramSettingsAttribute"),
+            ("PlannerExtInfo", "plannerSettings", "PlannerSettingsAttribute"),
+            ("GeographicalSchemaExtInfo", "geographicalSchema", "GeographicalSchemaSettingsAttribute"),
+            ("GraphicalSchemeExtInfo", "graphicalScheme", "GraphicalSchemeSettingsAttribute"),
+            ("SpreadsheetDocumentExtInfo", "spreadsheetData", "SpreadsheetDocumentSettingsAttribute")))
+        pairs.add(("DynamicListExtInfo.listSettings", "DynamicListAttribute"))
+        self.assertEqual(pairs, {(c.key, c.host) for c in planned("all", "2.20")
+                                 if c.key not in lists.FEATURES and not c.cells})
 
     def test_one_property_per_probe(self):
         for version in DIGESTS:
@@ -114,8 +131,12 @@ class SceneTests(unittest.TestCase):
                 if case.cells:
                     # A cell probe supplies no element: it patches a stored body.
                     continue
-                self.assertTrue(case.bags)
-                self.assertEqual(bool(case.alternatives), case.evidence == "candidate", case.key)
+                # A bag probe reads its property by a pair key, an element probe
+                # by its place: both are checked by the one-element rule below.
+                # A candidate bag probe carries the shape it was tried with; an
+                # element probe of the settings scene names its evidence alone.
+                if case.bags:
+                    self.assertEqual(bool(case.alternatives), case.evidence == "candidate", case.key)
                 for probe in (case, *case.alternatives):
                     def split(xml):
                         root = ET.fromstring(xml)
@@ -212,6 +233,8 @@ class SceneTests(unittest.TestCase):
         # The process fixture only models list, attribute and event records.
         # Exercise the other item locators independently of that projection.
         for case in planned("all", "2.20"):
+            if case.cells:
+                continue
             if case.host not in ("ButtonGroup", "CommandBar", "Popup", "GeographicalSchemaField",
                                  "InputField", "Table"):
                 continue
@@ -308,7 +331,7 @@ class MergeTests(unittest.TestCase):
         self.out = root / "out"
         self.inputs = {}
         plan = rest.scene_module().plan(rest.inventory(), "all")
-        for scene in ("dynamic-list", "forms", "commands", "values"):
+        for scene in ("dynamic-list", "forms", "commands", "values", "settings", "cells"):
             features = {k: v for k, v in plan.items() if v.get("scene") == scene}
             records = [dict(feature=k, hostKind=h, status="measured")
                        for k, row in features.items() for h in row["hosts"]]
@@ -338,7 +361,7 @@ class MergeTests(unittest.TestCase):
         platform, = result["platforms"]
         self.assertEqual(platform["platform"], self.build)
         features = result["features"]
-        self.assertEqual(len(features), 101)
+        self.assertEqual(len(features), 121)
         self.assertEqual(features[first["records"][0]["feature"]]["reason"], "no accepted shape")
         self.assertEqual(features[first["records"][1]["feature"]]["reason"], "2 ignored")
         for key, row in features.items():
