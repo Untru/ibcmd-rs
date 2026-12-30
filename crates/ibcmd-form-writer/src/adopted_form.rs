@@ -382,9 +382,6 @@ pub fn without_adoption(
         let empty = matches!(&event, Event::Empty(_));
         match event {
             Event::Start(node) | Event::Empty(node) => {
-                // A command's `<Action>` of a form without `<BaseForm>`: every
-                // dialect compiles it through the native writer, which reads
-                // the slot from the element's `callType`.
                 let matches_action_path = matched_path_depth == depth
                     && STANDALONE_COMMAND_ACTION_PATH.get(depth) == Some(&node.name().as_ref())
                     && matches!(reader.resolve_element(node.name()).0,
@@ -412,11 +409,7 @@ pub fn without_adoption(
                         && FormCommandActionCallType::from_xml(&call_type)
                             != Some(FormCommandActionCallType::Before)
                     {
-                        // An `<Action>` of a form without `<BaseForm>` carries
-                        // nothing but its `callType`, and a handler that is not
-                        // plain text is unmeasured. An empty element is fine: it
-                        // empties its slot (`handler-slots` row
-                        // `[["After",""]]`).
+                        // Standalone interceptors require plain text or an empty action.
                         if !matches_action_path
                             || depth + 1 != STANDALONE_COMMAND_ACTION_PATH.len()
                             || node.attributes().count() != 1
@@ -492,8 +485,8 @@ fn folded_events(
     stand_ins: &mut std::collections::BTreeMap<String, Bindings>,
     allocate_handler: &mut impl FnMut() -> String,
 ) -> Result<String> {
-    // (name, call type, handler) per line, in order.
-    let mut lines = Vec::new();
+    let mut order = Vec::new();
+    let mut groups = std::collections::BTreeMap::<String, Bindings>::new();
     let mut reader = quick_xml::Reader::from_str(body);
     let mut first_start = None;
     let mut last_end = 0;
@@ -544,7 +537,13 @@ fn folded_events(
                 _ => None,
             })
             .collect::<String>();
-        lines.push((name, call_type, handler.trim().to_owned()));
+        if !groups.contains_key(&name) {
+            order.push(name.clone());
+        }
+        groups.entry(name).or_default().push((
+            handler.trim().to_owned(),
+            call_type.unwrap_or_else(|| "Before".to_owned()),
+        ));
         last_end = end;
     }
     let Some(first_start) = first_start else {
@@ -552,34 +551,12 @@ fn folded_events(
     };
     let indent_start = body[..first_start].rfind('\n').map_or(0, |at| at + 1);
     let indent = &body[indent_start..first_start];
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::BTreeMap<String, Vec<(Option<String>, String)>> =
-        std::collections::BTreeMap::new();
-    for (name, call_type, handler) in lines {
-        if !groups.contains_key(&name) {
-            order.push(name.clone());
-        }
-        groups.entry(name).or_default().push((call_type, handler));
-    }
     let mut folded = Vec::new();
     for name in order {
-        let group = &groups[&name];
-        // Every group takes the event rule, spelled or not: an element that
-        // names no handler is ignored whatever its call type says, and an
-        // event that names none at all is not stored
-        // (`FormHandlerSlots::from_event_actions`).
         let stand_in = allocate_handler();
         stand_ins.insert(
             stand_in.clone(),
-            group
-                .iter()
-                .map(|(call_type, handler)| {
-                    (
-                        handler.clone(),
-                        call_type.clone().unwrap_or_else(|| "Before".to_owned()),
-                    )
-                })
-                .collect(),
+            groups.remove(&name).context("missing event bindings")?,
         );
         folded.push(format!("<Event name=\"{name}\">{stand_in}</Event>"));
     }
@@ -591,13 +568,7 @@ fn folded_events(
     ))
 }
 
-/// The configuration-style event blocks of `plain`
-/// (`{N,(event,"handler")xN,1,0,(event,0,1)xN`), each stand-in's event stored
-/// as the platform stores an adopted form's: the primary slot (its
-/// `Before`/`Override`/`ChangeAndValidate` handler with code 0/2/3) first,
-/// then the `After` one as a `"<handler>",1` pair, with the binding count
-/// raised to two. An event whose elements name no handler is not stored at
-/// all, and one whose stand-in names nothing stays as it was.
+/// Replace each compiled stand-in with its resolved slots in stored order.
 pub fn with_call_type_blocks(
     plain: &str,
     stand_ins: &std::collections::BTreeMap<String, Bindings>,
@@ -907,10 +878,7 @@ mod tests {
                 r#",2,0,"ProbeКоманда",1,0,2}"#,
             ),
             ("2.20", "Override", r#","ProbeКоманда",3,0,0,"#, ",1,2,0,2}"),
-            // A 2.21 form of a configuration keeps the same two slots
-            // (`handler-slots` ordinary `command` rows for 2.20 and 2.21); its
-            // record only appends 8.5 members after them, so the slots are
-            // asserted without the record's end.
+            // The 8.5 record appends members after the slots.
             (
                 "2.21",
                 "After",
@@ -954,13 +922,6 @@ mod tests {
     -> anyhow::Result<()> {
         let compile =
             |xml: &str| crate::compile_native_form_body_through(xml.as_bytes(), None, None, None);
-        // The `handler-slots` table's shapes, on a form that carries no
-        // `<BaseForm>`: every `<Action>` writes the slot of its own call type,
-        // an empty one empties that slot (2.20 ordinary rows
-        // `[["After",""]]` and `[["Before","First"],["After",""]]`), a
-        // `ChangeAndValidate` handler is the primary slot's code 3 (row
-        // `[["ChangeAndValidate","First"]]`) and a plain action behind an
-        // `After` one keeps both slots (row `[[null,"First"],["After","Second"]]`).
         for (action, slot, bindings) in [
             (
                 r#"<Action callType="After"/>"#,

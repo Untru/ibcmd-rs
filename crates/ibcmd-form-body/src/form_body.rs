@@ -1954,22 +1954,13 @@ pub struct FormCommand {
     pub(super) picture_transparent_pixel: Option<(i64, i64)>,
     pub(super) shortcut: Option<String>,
     pub(super) use_rights: Option<FormRightsSetting>,
-    /// `<Action>`: the handlers the record stores, in the two slots the
-    /// platform gives them -- the primary one with its call type and the
-    /// `After` one.
     pub(super) slots: FormHandlerSlots<String>,
-    /// Handlers the record carries beyond the two slots. The platform writes
-    /// none -- its binding count is `1 + number of After handlers` -- but a
-    /// record that has them keeps them, published as they were: plain
-    /// `<Action>` elements behind the slots.
+    /// Extra bindings in unmeasured layouts remain untyped.
     pub(super) trailing_actions: Vec<String>,
     pub(super) representation: Option<&'static str>,
     pub(super) functional_options: Vec<String>,
     pub(super) modifies_saved_data: Option<bool>,
     pub(super) current_row_use: Option<FormCommandCurrentRowProperties>,
-    /// Whether the XML spells each action's `callType`: set on an adopted
-    /// form (`form_extension::FormAdoption::mark`), whose every action carries
-    /// the call type its slot stores; an ordinary form spells none.
     pub(super) spells_call_types: bool,
 }
 
@@ -1996,9 +1987,6 @@ impl FormCommand {
         }
     }
 
-    /// The `<Action>` elements the form's XML spells, in the record's order:
-    /// the primary slot first, then `After`, each with the call type its slot
-    /// stores -- spelled only on an adopted form (`spells_call_types`).
     fn action_elements(&self) -> Vec<(Option<&'static str>, &str)> {
         self.slots
             .exported_actions(self.spells_call_types)
@@ -4301,13 +4289,7 @@ pub fn extract_form_body_events(
     events
 }
 
-/// `seen` holds every binding the walk has already published, with the call
-/// type code the record stores for it (`None` when the record the walk read
-/// spells no code). The code is part of the key because the platform binds one
-/// handler to one event twice -- in the primary slot and in the `After` one --
-/// and writes both elements (`handler-slots` rows
-/// `[["Before","First"],["After","First"]]`); the same binding met twice is
-/// still published once.
+/// Include the code so the same handler can occupy both slots.
 pub(super) fn collect_form_body_events(
     fields: &[&str],
     write_extension: Option<&str>,
@@ -11235,12 +11217,7 @@ fn parse_form_command_members(
         Some(2) if measured_layout => FormCommandActionCallType::Override,
         _ => FormCommandActionCallType::Before,
     };
-    // The two slots are read out of the shapes the platform was measured to
-    // write: a primary handler (or none) and at most one later binding. A
-    // record that carries more bindings, and the `{11,…}` template layout,
-    // are published as they were before the slots were read: the first later
-    // handler fills an empty primary slot and the rest follow as plain
-    // `<Action>` elements, with the form's own default call type.
+    // Revision 11 templates and longer records retain the previous fallback.
     let (slots, trailing_actions) = if measured_layout {
         let after = match later.pop() {
             None => AfterSlot::Absent,
@@ -32878,8 +32855,6 @@ fn format_form_body_open_xml_with_dcs_profiles(
                 }
                 xml.push_str("\t\t\t</Picture>\r\n");
             }
-            // The primary slot first, then `After`, each with the call type the
-            // adopted form spells for its slot; an ordinary form spells none.
             for (call_type, handler) in command.action_elements() {
                 ibcmd_form_schema::append_form_command_action_xml(
                     &mut xml,
