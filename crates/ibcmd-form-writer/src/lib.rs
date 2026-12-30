@@ -7532,6 +7532,9 @@ fn format_native_form_body_with_bindings(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
+    // The command records below are written after `defaults` moves into the
+    // root property bag, so the one fact they need is read out first.
+    let one_slot_commands = defaults.one_slot_commands;
     let root_bag = native_root_property_bag(
         properties,
         &bindings.attributes,
@@ -7815,10 +7818,10 @@ fn format_native_form_body_with_bindings(
             .actions
             .iter()
             .map(|(call_type, handler)| (*call_type, handler.as_str()));
-        let actions = if defaults.one_slot_commands {
+        let actions = if one_slot_commands {
             ibcmd_form_schema::FormHandlerSlots::from_last_action(actions)
         } else {
-            ibcmd_form_schema::FormHandlerSlots::from_actions(actions)
+            ibcmd_form_schema::FormHandlerSlots::from_command_actions(actions)
         };
         commands.push_str(
             &ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {

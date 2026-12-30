@@ -3973,7 +3973,7 @@ pub fn format_form_value_list_element_type(type_pattern: &str) -> String {
 pub use ibcmd_form_schema::CHANGE_AND_VALIDATE_ACTION_CODE;
 /// The call type an `<Action>` element's `callType` names, and the two slots
 /// the record stores its handlers in ([`ibcmd_form_schema::FormHandlerSlots`]).
-pub use ibcmd_form_schema::{FormCommandActionCallType, FormHandlerSlots};
+pub use ibcmd_form_schema::{AfterSlot, FormCommandActionCallType, FormHandlerSlots};
 
 /// A form command, as the body stores it.
 ///
@@ -4059,17 +4059,20 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         "2",
     )?;
     // The primary slot keeps the empty handler of a command whose only
-    // handler is `After`, and an After handler follows the primary code as a
-    // `"<handler>",1` pair that raises the binding count to two. Override and
-    // ChangeAndValidate stay in the primary slot with codes 2 and 3.
+    // handler is `After`, and the later binding follows the primary code: a
+    // named one as `"<handler>",1`, the cleared `After` of a command as
+    // `"",0`. Override and ChangeAndValidate stay in the primary slot with
+    // codes 2 and 3.
     let primary_handler = command
         .actions
         .primary()
         .map_or("", |(_, handler)| *handler);
     let after_bindings = command
         .actions
-        .after()
-        .map_or_else(String::new, |handler| format!(",{},1", quoted(handler)));
+        .after_binding()
+        .map_or_else(String::new, |(handler, code)| {
+            format!(",{},{}", quoted(handler), code)
+        });
     let bindings = command.actions.stored_binding_count();
     let primary_action_call_type = command.actions.primary_code();
     Some(format!(
@@ -4095,9 +4098,9 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
 #[test]
 fn writes_the_primary_and_after_form_command_actions() {
     let record = format_form_command(&NativeFormCommand {
-        actions: FormHandlerSlots::new(
+        actions: FormHandlerSlots::with_after(
             Some((FormCommandActionCallType::Before, "RunHandler")),
-            Some("AfterHandler"),
+            "AfterHandler",
         ),
         ..NativeFormCommand::default()
     })
@@ -4110,7 +4113,7 @@ fn writes_the_primary_and_after_form_command_actions() {
 #[test]
 fn writes_an_after_only_action_in_the_second_binding() {
     let record = format_form_command(&NativeFormCommand {
-        actions: FormHandlerSlots::new(None, Some("AfterHandler")),
+        actions: FormHandlerSlots::with_after(None, "AfterHandler"),
         ..NativeFormCommand::default()
     })
     .expect("an after-only action");
@@ -4120,22 +4123,38 @@ fn writes_an_after_only_action_in_the_second_binding() {
 
 #[cfg(test)]
 #[test]
+fn writes_a_cleared_after_as_an_empty_later_pair() {
+    // An empty `<After>` behind a named one leaves the record's `"",0` pair
+    // (`handler-slots`, extension command `[["After","First"],["After",""]]`),
+    // and the form writes no element for it.
+    let record = format_form_command(&NativeFormCommand {
+        actions: FormHandlerSlots::from_record(None, ibcmd_form_schema::AfterSlot::Cleared),
+        ..NativeFormCommand::default()
+    })
+    .expect("a cleared after slot");
+    assert!(record.contains(r#"},"",3,0,0,"#));
+    assert!(record.ends_with(r#",2,0,"",0,0,2}"#), "{record}");
+}
+
+#[cfg(test)]
+#[test]
 fn writes_change_and_validate_in_the_primary_call_type_slot() {
     let command = NativeFormCommand {
-        actions: FormHandlerSlots::new(
-            Some((FormCommandActionCallType::ChangeAndValidate, "RunHandler")),
-            None,
-        ),
+        actions: FormHandlerSlots::without_after(Some((
+            FormCommandActionCallType::ChangeAndValidate,
+            "RunHandler",
+        ))),
         representation: Some("Text"),
         ..NativeFormCommand::default()
     };
     let record = format_form_command(&command).unwrap();
     assert!(record.contains(r#""RunHandler",0,0,0,"#));
     assert!(record.ends_with(",{0,0},1,0,1,3,0,2}"));
-    // An empty handler leaves the primary slot empty, and its code with it:
-    // the record is still a command, with nothing to run.
+    // An empty `ChangeAndValidate` clears the primary slot and its code with
+    // it (`handler-slots` row `[["ChangeAndValidate",""]]`): the record is
+    // still a command, with nothing to run.
     let empty = format_form_command(&NativeFormCommand {
-        actions: FormHandlerSlots::new(None, None),
+        actions: FormHandlerSlots::without_after(None),
         ..command
     })
     .unwrap();

@@ -28,6 +28,7 @@ pub struct FormEventBinding {
     pub code: u8,
 }
 
+pub(super) const OVERRIDE: u8 = 2;
 pub(super) const CHANGE_AND_VALIDATE: u8 =
     ibcmd_form_schema::FormEventCollectionSchema::CHANGE_AND_VALIDATE as u8;
 pub const CALL_TYPES: [&str; 4] = ["Before", "After", "Override", "ChangeAndValidate"];
@@ -109,45 +110,66 @@ pub fn adopted_base_record_slot(body: &ParsedFormBodyBlob) -> Option<usize> {
 }
 
 /// Call types of the handlers of a form body: by event and handler, and by
-/// handler alone for an event whose name the block does not spell. A key
-/// bound under two call types is left out (nothing to choose from).
+/// handler alone for an event whose name the block does not spell. Each list
+/// keeps the stored order, so a handler the body binds to one event twice --
+/// in both slots -- answers with the call type of each binding in turn
+/// (`handler-slots` rows `[["Before","First"],["After","First"]]`, exported as
+/// two elements, `Before` first).
 #[derive(Debug, Default)]
 pub struct EventCallTypes {
-    by_event: BTreeMap<(String, String), Option<&'static str>>,
-    by_handler: BTreeMap<String, Option<&'static str>>,
+    by_event: BTreeMap<(String, String), Vec<&'static str>>,
+    by_handler: BTreeMap<String, Vec<&'static str>>,
 }
 
 impl EventCallTypes {
     fn insert(&mut self, event: String, handler: String, call_type: &'static str) {
-        fn merge<K: Ord>(
-            map: &mut BTreeMap<K, Option<&'static str>>,
-            key: K,
-            call_type: &'static str,
-        ) {
-            map.entry(key)
-                .and_modify(|known| {
-                    if *known != Some(call_type) {
-                        *known = None;
-                    }
-                })
-                .or_insert(Some(call_type));
-        }
-        merge(&mut self.by_handler, handler.clone(), call_type);
-        merge(&mut self.by_event, (event, handler), call_type);
+        self.by_handler
+            .entry(handler.clone())
+            .or_default()
+            .push(call_type);
+        self.by_event
+            .entry((event, handler))
+            .or_default()
+            .push(call_type);
     }
 
-    /// The call type of `handler` bound to the event `event` (its XML name).
+    /// Every call type the body stores for `handler` bound to the event
+    /// `event` (its XML name), in stored order; empty when it binds none.
+    pub fn occurrences(&self, event: &str, handler: &str) -> &[&'static str] {
+        self.by_event
+            .get(&(event.to_owned(), handler.to_owned()))
+            .or_else(|| self.by_handler.get(handler))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The call type of `handler` bound to `event`, when every binding of it
+    /// stores the same one.
     pub fn get(&self, event: &str, handler: &str) -> Option<&'static str> {
-        match self.by_event.get(&(event.to_owned(), handler.to_owned())) {
-            Some(known) => *known,
-            None => self.by_handler.get(handler).copied().flatten(),
-        }
+        let stored = self.occurrences(event, handler);
+        let (first, rest) = stored.split_first()?;
+        rest.iter()
+            .all(|call_type| call_type == first)
+            .then_some(*first)
+    }
+
+    /// The call type of the `occurrence`-th binding of `handler` to `event`,
+    /// in stored order. A handler the body binds once answers for every
+    /// occurrence of it; one it binds in both slots answers each with the call
+    /// type of its own slot.
+    pub fn occurrence(
+        &self,
+        event: &str,
+        handler: &str,
+        occurrence: usize,
+    ) -> Option<&'static str> {
+        let stored = self.occurrences(event, handler);
+        stored.get(occurrence).or_else(|| stored.first()).copied()
     }
 
     #[cfg(test)]
     fn handler(handler: &str, call_type: &'static str) -> Self {
         let mut map = Self::default();
-        map.by_handler.insert(handler.to_owned(), Some(call_type));
+        map.by_handler.insert(handler.to_owned(), vec![call_type]);
         map
     }
 }
@@ -204,6 +226,17 @@ impl FormAdoption {
     pub fn event_call_type(&self, event: &str, handler: &str) -> Option<&'static str> {
         self.call_types.get(event, handler)
     }
+    /// The stored call type of the `occurrence`-th binding of `handler` to
+    /// `event`, in the body's stored order: a handler the body binds in both
+    /// slots carries the call type of its own slot in each occurrence.
+    pub fn event_call_type_at(
+        &self,
+        event: &str,
+        handler: &str,
+        occurrence: usize,
+    ) -> Option<&'static str> {
+        self.call_types.occurrence(event, handler, occurrence)
+    }
     /// Hands every event handler of the form's model its call type, and every
     /// command handler the form's: the writer then spells `callType` where
     /// the model says so.
@@ -227,8 +260,18 @@ impl FormAdoption {
     }
 
     fn mark_events(&self, events: &mut [FormBodyEvent]) {
+        // The model lists a handler once per binding, in the body's stored
+        // order: two bindings of one handler to one event take the call type
+        // of their own slot, not the one the other slot stores.
+        let mut marked = BTreeMap::new();
         for event in events {
-            event.call_type = self.call_types.get(&event.name, &event.handler);
+            let occurrence = marked
+                .entry((event.name.clone(), event.handler.clone()))
+                .or_insert(0_usize);
+            event.call_type = self
+                .call_types
+                .occurrence(&event.name, &event.handler, *occurrence);
+            *occurrence += 1;
         }
     }
 

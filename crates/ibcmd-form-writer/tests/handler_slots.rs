@@ -3,14 +3,15 @@
 //!
 //! `fixtures/handler-slots/native.json` is measured on three builds
 //! (`xmlVersion` 2.20, 2.21 and 2.22), for a form of an extension (its source
-//! carries a `<BaseForm>`) and for an `ordinary` form, over 25 element lists
-//! each: `input` is the `<Action>`/`<Event>` list in document order, then what
-//! the body stores (`handler`, `code`, `count`, `after`, and `stored` for an
-//! event), and `export` is what the platform writes back.
+//! carries a `<BaseForm>`) and for an `ordinary` form, over nine cells: a
+//! command, a form's own event and the two events of a field. Each cell holds
+//! rows of `input` -- the `<Action>`/`<Event>` list in document order -- what
+//! the body stores (`handler`, `code` and `later`, or `null` for an event that
+//! fills neither slot) and `export`, what the platform writes back.
 //!
-//! Every row is walked twice: the writer's XML -> body record, and the
-//! reader's body -> XML elements. The rows are data; the only thing this test
-//! knows about them is the shape of the fixture.
+//! Every row of every cell is walked twice: the writer's XML -> body record,
+//! and the reader's body -> XML elements. The rows are data; the only thing
+//! this test knows about them is the shape of the fixture.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,22 +28,64 @@ use serde_json::Value;
 
 const FIXTURE: &str = include_str!("fixtures/handler-slots/native.json");
 
-/// The command and the event every row binds.
+/// The command every `command` row binds.
 const COMMAND: &str = "Run";
-/// The command record's own action slot, member 8 (`FormCommandSchema`).
+/// The form event every `form OnOpen` row binds.
+const FORM_EVENT: &str = "OnOpen";
+/// The field every `field` row binds its event on, and its attribute.
+const FIELD: &str = "ProbeField";
+const FIELD_ATTRIBUTE: &str = "ProbeText";
+
+/// The record's own action slot, member 8 (`FormCommandSchema`).
 const PRIMARY_ACTION_SLOT: usize = 8;
-const EVENT: &str = "OnOpen";
 
 fn table() -> Value {
     serde_json::from_str(FIXTURE).expect("the handler-slots fixture is JSON")
 }
 
-/// The rows of one cell of the table: a build's form kind and member kind.
-fn cell_rows<'a>(table: &'a Value, form: &str, member: &str) -> &'a [Value] {
-    table[form][member]
+/// One cell of the table: the form kind it was measured on, the member kind,
+/// the builds and the rows.
+struct Cell<'a> {
+    form: &'a str,
+    holder: &'a str,
+    versions: Vec<&'a str>,
+    rows: &'a [Value],
+}
+
+impl Cell<'_> {
+    fn extension(&self) -> bool {
+        self.form == "extension"
+    }
+
+    /// The `<Event>` name the holder binds, `None` for a command.
+    fn event_name(&self) -> Option<&'static str> {
+        match self.holder {
+            "command" => None,
+            "form OnOpen" => Some(FORM_EVENT),
+            "field OnChange" => Some("OnChange"),
+            "field StartChoice" => Some("StartChoice"),
+            other => panic!("the fixture has no holder {other:?}"),
+        }
+    }
+}
+
+fn cells(table: &Value) -> Vec<Cell<'_>> {
+    table["tables"]
         .as_array()
-        .unwrap_or_else(|| panic!("{form}/{member} rows are missing"))
-        .as_slice()
+        .expect("the fixture holds its tables in a list")
+        .iter()
+        .map(|cell| Cell {
+            form: cell["form"].as_str().expect("a form kind"),
+            holder: cell["holder"].as_str().expect("a member kind"),
+            versions: cell["xmlVersions"]
+                .as_array()
+                .expect("the builds a cell was measured on")
+                .iter()
+                .map(|version| version.as_str().expect("a Designer XML version"))
+                .collect(),
+            rows: cell["rows"].as_array().expect("the rows of a cell"),
+        })
+        .collect()
 }
 
 /// One row's `input` as the XML elements it spells: an element without a
@@ -66,22 +109,41 @@ fn elements(tag: &str, attributes: &str, input: &Value) -> String {
     out
 }
 
-fn form_xml(version: &str, extension: bool, commands: &str, events: &str) -> String {
-    let events = if events.is_empty() {
-        String::new()
-    } else {
-        format!("<Events>{events}</Events>")
+/// The form one row was measured on: the holder's elements, in a form of the
+/// cell's kind and the given dialect.
+fn form_xml(version: &str, cell: &Cell<'_>, input: &Value) -> String {
+    let events = match cell.event_name() {
+        None => String::new(),
+        Some(name) => {
+            let elements = elements("Event", &format!(" name=\"{name}\""), input);
+            match cell.holder {
+                "form OnOpen" => format!("<Events>{elements}</Events>"),
+                // A field names its own events; its record holds `OnChange`
+                // and its payload the rest, so both slots of both are measured
+                // here.
+                _ => format!(
+                    "<ChildItems><InputField name=\"{FIELD}\" id=\"1\">\
+                     <DataPath>{FIELD_ATTRIBUTE}</DataPath>\
+                     <ContextMenu name=\"{FIELD}ContextMenu\" id=\"2\"/>\
+                     <ExtendedTooltip name=\"{FIELD}ExtendedTooltip\" id=\"3\"/>\
+                     <Events>{elements}</Events>\
+                     </InputField></ChildItems>\
+                     <Attributes><Attribute name=\"{FIELD_ATTRIBUTE}\" id=\"1\">\
+                     <Type><v8:Type>xs:string</v8:Type></Type></Attribute></Attributes>"
+                ),
+            }
+        }
     };
-    let commands = if commands.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "<Commands><Command name=\"{COMMAND}\" id=\"1000001\">{commands}</Command></Commands>"
-        )
+    let commands = match cell.event_name() {
+        None => format!(
+            "<Commands><Command name=\"{COMMAND}\" id=\"1000001\">{}</Command></Commands>",
+            elements("Action", "", input)
+        ),
+        Some(_) => String::new(),
     };
     // An extension's form is the one that carries a `<BaseForm>`; its dialect
     // is the form's own.
-    let base = if extension {
+    let base = if cell.extension() {
         format!(
             "<BaseForm version=\"{version}\"><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/><Attributes/></BaseForm>"
         )
@@ -89,7 +151,7 @@ fn form_xml(version: &str, extension: bool, commands: &str, events: &str) -> Str
         String::new()
     };
     format!(
-        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"><AutoCommandBar name="FormCommandBar" id="-1"/>{events}<Attributes/>{commands}{base}</Form>"#
+        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="{version}"><AutoCommandBar name="FormCommandBar" id="-1"/>{events}{commands}{base}</Form>"#
     )
 }
 
@@ -218,6 +280,11 @@ fn expected_export(row: &Value) -> Vec<(Option<String>, String)> {
         .collect()
 }
 
+/// A stored handler name as the record quotes it.
+fn quoted(handler: &str) -> String {
+    format!("\"{}\"", handler.replace('"', "\"\""))
+}
+
 /// The adoption the reader needs to spell an extension's call types: its
 /// event blocks store them, its commands are `Before`, and there is no
 /// `<BaseForm>` to write.
@@ -227,139 +294,172 @@ fn extension_adoption(body: &ParsedFormBodyBlob, context: &str) -> FormAdoption 
 }
 
 #[test]
-fn every_command_row_is_stored_and_exported_as_measured() {
+fn every_command_row_is_stored_as_measured() {
     let table = table();
-    for (build, forms) in table["builds"].as_object().expect("builds are an object") {
-        let version = forms["xmlVersion"].as_str().expect("a build's XML version");
-        for form in ["extension", "ordinary"] {
-            let extension = form == "extension";
-            let rows = cell_rows(forms, form, "command");
-            assert_eq!(rows.len(), 25, "{build} {form} command rows");
-            for row in rows {
-                let context = format!("{build} {form} command {}", row["input"]);
-                let xml = form_xml(
-                    version,
-                    extension,
-                    &elements("Action", "", &row["input"]),
-                    "",
+    let mut walked = 0_usize;
+    for cell in cells(&table) {
+        if cell.event_name().is_some() {
+            continue;
+        }
+        for version in &cell.versions {
+            for row in cell.rows {
+                let context = format!(
+                    "{} {}/{} command {}",
+                    version, cell.form, cell.holder, row["input"]
                 );
+                let xml = form_xml(version, &cell, &row["input"]);
                 let body = compile(&xml, &context);
-
                 let record = command_record(&body);
                 let (fields, _) = ibcmd_1c_text::brace_list::fields(record, 0)
                     .expect("the command record is a list");
-                assert_eq!(
-                    fields[PRIMARY_ACTION_SLOT].trim(),
-                    format!("\"{}\"", row["handler"].as_str().expect("a stored handler")),
-                    "{context}: the stored primary handler"
+                let stored = &row["stored"];
+                assert!(
+                    !stored.is_null(),
+                    "{context}: a command record always exists"
                 );
                 assert_eq!(
-                    fields[FormCommandSchema::ACTION_BINDING_COUNT_SLOT].trim(),
-                    row["count"].as_u64().expect("a binding count").to_string(),
-                    "{context}: the stored binding count"
+                    fields[PRIMARY_ACTION_SLOT].trim(),
+                    quoted(stored["handler"].as_str().expect("a stored handler")),
+                    "{context}: the stored primary handler\n{record}"
                 );
                 assert_eq!(
                     fields[FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT].trim(),
-                    row["code"].as_u64().expect("a primary code").to_string(),
-                    "{context}: the stored primary call type code"
+                    stored["code"].as_u64().expect("a primary code").to_string(),
+                    "{context}: the stored primary call type code\n{record}"
                 );
-                for (index, handler) in row["after"]
-                    .as_array()
-                    .expect("after is a list")
-                    .iter()
-                    .enumerate()
-                {
+                let later = stored["later"].as_array().expect("later is a list");
+                assert_eq!(
+                    fields[FormCommandSchema::ACTION_BINDING_COUNT_SLOT].trim(),
+                    (1 + later.len()).to_string(),
+                    "{context}: the stored binding count\n{record}"
+                );
+                for (index, pair) in later.iter().enumerate() {
+                    let pair = pair.as_array().expect("a later binding is a pair");
                     let at = FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT + 1 + 2 * index;
                     assert_eq!(
                         fields[at].trim(),
-                        format!("\"{}\"", handler.as_str().expect("an After handler")),
-                        "{context}: the stored After handler"
+                        quoted(pair[0].as_str().expect("a later handler")),
+                        "{context}: the stored later handler\n{record}"
                     );
-                    assert_eq!(fields[at + 1].trim(), "1", "{context}: its code");
+                    assert_eq!(
+                        fields[at + 1].trim(),
+                        pair[1].as_u64().expect("a later code").to_string(),
+                        "{context}: the stored later code\n{record}"
+                    );
                 }
-
-                let adoption = extension.then(|| extension_adoption(&body, &context));
-                let xml = export(&body, adoption.as_ref(), &context);
-                assert_eq!(
-                    exported(&xml, "Action", &context),
-                    expected_export(row),
-                    "{context}: the exported actions\n{xml}"
-                );
+                walked += 1;
             }
         }
     }
+    assert_eq!(
+        walked,
+        3 * 40 + 2 * 40 + 40,
+        "the command rows of the table"
+    );
 }
 
 #[test]
-fn every_event_row_is_stored_and_exported_as_measured() {
+fn every_event_row_is_stored_as_measured() {
     let table = table();
-    for (build, forms) in table["builds"].as_object().expect("builds are an object") {
-        let version = forms["xmlVersion"].as_str().expect("a build's XML version");
-        for form in ["extension", "ordinary"] {
-            let extension = form == "extension";
-            let rows = cell_rows(forms, form, "event");
-            assert_eq!(rows.len(), 25, "{build} {form} event rows");
-            for row in rows {
-                let context = format!("{build} {form} event {}", row["input"]);
-                let xml = form_xml(
-                    version,
-                    extension,
-                    "",
-                    &elements("Event", &format!(" name=\"{EVENT}\""), &row["input"]),
+    let mut walked = 0_usize;
+    for cell in cells(&table) {
+        let Some(name) = cell.event_name() else {
+            continue;
+        };
+        for version in &cell.versions {
+            for row in cell.rows {
+                let context = format!(
+                    "{} {}/{} event {}",
+                    version, cell.form, cell.holder, row["input"]
                 );
+                let xml = form_xml(version, &cell, &row["input"]);
                 let body = compile(&xml, &context);
-
-                let stored = row["stored"]
-                    .as_bool()
-                    .expect("whether the event is stored");
                 let member = event_member(&body);
                 let bindings = member.map_or_else(Vec::new, |member| {
                     parse_form_event_block(member).expect("a parsed event block")
                 });
-                if !stored {
+                let stored = &row["stored"];
+                if stored.is_null() {
                     assert!(
                         member.is_none() && bindings.is_empty(),
                         "{context}: an event that fills neither slot is not stored\n{}",
                         body.layout
                     );
-                } else {
-                    let handler = row["handler"].as_str().expect("a stored handler");
-                    let code = u8::try_from(row["code"].as_u64().expect("a primary code"))
-                        .expect("a code in range");
-                    let mut expected = Vec::new();
-                    if !handler.is_empty() {
-                        expected.push((handler.to_owned(), code));
-                    }
-                    for handler in row["after"].as_array().expect("after is a list") {
-                        expected
-                            .push((handler.as_str().expect("an After handler").to_owned(), 1u8));
-                    }
-                    let actual = bindings
-                        .iter()
-                        .map(|binding: &FormEventBinding| (binding.handler.clone(), binding.code))
-                        .collect::<Vec<_>>();
-                    assert_eq!(actual, expected, "{context}: the stored event handlers");
-                    assert!(
-                        bindings.iter().all(|binding| binding.event == EVENT),
-                        "{context}: every binding names {EVENT}"
-                    );
-                    assert!(
-                        member.expect("a stored event block").contains(&format!(
-                            "{EVENT},{code},{}",
-                            row["count"].as_u64().expect("a binding count")
-                        )),
-                        "{context}: the stored primary code and binding count"
-                    );
+                    walked += 1;
+                    continue;
                 }
-
-                let adoption = extension.then(|| extension_adoption(&body, &context));
-                let xml = export(&body, adoption.as_ref(), &context);
-                assert_eq!(
-                    exported(&xml, "Event", &context),
-                    expected_export(row),
-                    "{context}: the exported events\n{xml}"
+                let handler = stored["handler"].as_str().expect("a stored handler");
+                let code = u8::try_from(stored["code"].as_u64().expect("a primary code"))
+                    .expect("a code in range");
+                let later = stored["later"].as_array().expect("later is a list");
+                let mut expected = Vec::new();
+                if !handler.is_empty() {
+                    expected.push((handler.to_owned(), code));
+                }
+                for pair in later {
+                    let pair = pair.as_array().expect("a later binding is a pair");
+                    expected.push((
+                        pair[0].as_str().expect("a later handler").to_owned(),
+                        u8::try_from(pair[1].as_u64().expect("a later code"))
+                            .expect("a code in range"),
+                    ));
+                }
+                let actual = bindings
+                    .iter()
+                    .map(|binding: &FormEventBinding| (binding.handler.clone(), binding.code))
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{context}: the stored event handlers");
+                assert!(
+                    bindings.iter().all(|binding| binding.event == name),
+                    "{context}: every binding names {name}"
                 );
+                assert!(
+                    member
+                        .expect("a stored event block")
+                        .contains(&format!(",{code},{}", 1 + later.len())),
+                    "{context}: the stored primary code and binding count"
+                );
+                walked += 1;
             }
         }
     }
+    assert_eq!(
+        walked,
+        3 * 40 + 3 * 20 + 3 * 20 + 3 * 40 + 3 * 20 + 3 * 20,
+        "the event rows of the table"
+    );
+}
+
+#[test]
+fn every_row_is_exported_as_measured() {
+    let table = table();
+    let mut walked = 0_usize;
+    for cell in cells(&table) {
+        let element = if cell.event_name().is_some() {
+            "Event"
+        } else {
+            "Action"
+        };
+        for version in &cell.versions {
+            for row in cell.rows {
+                let context = format!(
+                    "{} {}/{} export {}",
+                    version, cell.form, cell.holder, row["input"]
+                );
+                let xml = form_xml(version, &cell, &row["input"]);
+                let body = compile(&xml, &context);
+                let adoption = cell
+                    .extension()
+                    .then(|| extension_adoption(&body, &context));
+                let xml = export(&body, adoption.as_ref(), &context);
+                assert_eq!(
+                    exported(&xml, element, &context),
+                    expected_export(row),
+                    "{context}: the exported elements\n{xml}"
+                );
+                walked += 1;
+            }
+        }
+    }
+    assert_eq!(walked, 720, "the rows of the table, on every build");
 }

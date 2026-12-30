@@ -22,7 +22,7 @@ mod event_collection;
 pub use event_collection::{FormEventCollectionSchema, FormEventHandlerSlots};
 mod handler_slots;
 pub use handler_slots::{
-    CHANGE_AND_VALIDATE_ACTION_CODE, FormCommandActionCallType, FormHandlerSlots,
+    AfterSlot, CHANGE_AND_VALIDATE_ACTION_CODE, FormCommandActionCallType, FormHandlerSlots,
 };
 mod body_envelope;
 pub mod embedded_spreadsheet;
@@ -2221,11 +2221,12 @@ impl<'a> FormCommandSchema<'a> {
         }
         for index in 0..bindings.checked_sub(1)? {
             let handler = fields.get(17 + index * 2)?.trim();
-            if !handler.starts_with('"')
-                || !handler.ends_with('"')
-                || handler.len() < 3
-                || fields.get(18 + index * 2).map(|field| field.trim()) != Some("1")
-            {
+            let code = fields.get(18 + index * 2).map(|field| field.trim());
+            // A named handler with code 1, or the `"",0` pair an empty
+            // `<Action callType="After"/>` leaves behind a named one
+            // (`handler-slots` row `[["After","First"],["After",""]]`).
+            let named = handler.starts_with('"') && handler.ends_with('"') && handler.len() >= 3;
+            if !(named && code == Some("1") || handler == r#""""# && code == Some("0")) {
                 return None;
             }
         }

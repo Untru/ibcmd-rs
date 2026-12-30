@@ -56,12 +56,18 @@ pub(crate) fn check_call_types(xml: &str, layout: &str) -> anyhow::Result<()> {
         }
         let event = attr("name").context("form event has no name")?;
         let handler = handler();
-        let stored = call_types.get(event, &handler).with_context(|| {
-            format!("adopted form event {event}/{handler} has no unambiguous stored call type")
-        })?;
-        if attr("callType") != Some(stored) {
+        // The platform binds one handler to one event twice, in both slots,
+        // and writes both elements, each with the call type of its own slot
+        // (`handler-slots` rows `[["Before","First"],["After","First"]]`), so
+        // every call type the body stores for the handler is accepted here.
+        let stored = call_types.occurrences(event, &handler);
+        if stored.is_empty() {
+            bail!("adopted form event {event}/{handler} has no stored call type");
+        }
+        if attr("callType").is_none_or(|call_type| !stored.contains(&call_type)) {
             bail!(
-                "adopted form event {event}/{handler} is not written with its stored call type {stored}"
+                "adopted form event {event}/{handler} is not written with its stored call type ({})",
+                stored.join(", ")
             );
         }
     }

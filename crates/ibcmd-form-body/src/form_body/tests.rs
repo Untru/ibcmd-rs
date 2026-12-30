@@ -4656,13 +4656,10 @@ fn formatter_spells_the_call_type_the_model_carries() {
         picture_load_transparent: false,
         picture_transparent_pixel: None,
         shortcut: None,
-        slots: FormHandlerSlots::new(
-            Some((
-                FormCommandActionCallType::Before,
-                "КомандаВыполнить".to_string(),
-            )),
-            None,
-        ),
+        slots: FormHandlerSlots::without_after(Some((
+            FormCommandActionCallType::Before,
+            "КомандаВыполнить".to_string(),
+        ))),
         trailing_actions: Vec::new(),
         representation: None,
         functional_options: Vec::new(),
@@ -4725,7 +4722,7 @@ fn adopted_primary_command_action_uses_call_type_from_slot_sixteen() {
         let mut commands = [command];
         adoption.mark(&mut [], None, &mut [], &mut commands);
         assert_eq!(
-            commands[0].slots.primary().map(|(call_type, _)| *call_type),
+            commands[0].slots.primary().map(|(call_type, _)| call_type),
             Some(expected)
         );
         assert!(commands[0].spells_call_types);
@@ -4747,13 +4744,10 @@ fn formatter_emits_form_command_children_in_native_order() {
         picture_load_transparent: false,
         picture_transparent_pixel: None,
         shortcut: None,
-        slots: FormHandlerSlots::new(
-            Some((
-                FormCommandActionCallType::Before,
-                "ЗаписатьИЗакрытьВыполнить".to_string(),
-            )),
-            None,
-        ),
+        slots: FormHandlerSlots::without_after(Some((
+            FormCommandActionCallType::Before,
+            "ЗаписатьИЗакрытьВыполнить".to_string(),
+        ))),
         trailing_actions: Vec::new(),
         representation: Some("TextPicture"),
         functional_options: vec!["FunctionalOption.ИспользоватьФункцию".to_string()],
@@ -9658,6 +9652,11 @@ fn extracts_primary_and_later_form_command_actions() {
     assert!(command.trailing_actions.is_empty());
 }
 
+/// The platform stores one later binding (`handler-slots` fixture: `count` is
+/// `1 + number of After handlers`), so a record with more of them is not a
+/// shape it writes. It keeps the shape it was published in: the first later
+/// handler fills the empty primary slot and the rest follow as plain
+/// `<Action>` elements.
 #[test]
 fn promotes_the_first_later_action_and_keeps_the_remaining_bindings() {
     let command = parse_form_command(
@@ -9665,11 +9664,14 @@ fn promotes_the_first_later_action_and_keeps_the_remaining_bindings() {
         &BTreeMap::new(),
     )
     .expect("later action bindings");
-    assert!(command.slots.primary().is_none());
     assert_eq!(
-        command.slots.after().map(String::as_str),
-        Some("FirstHandler")
+        command
+            .slots
+            .primary()
+            .map(|(call_type, handler)| (call_type, handler.as_str())),
+        Some((FormCommandActionCallType::Before, "FirstHandler"))
     );
+    assert_eq!(command.slots.after(), None);
     assert_eq!(command.trailing_actions, ["SecondHandler"]);
 }
 
@@ -9698,7 +9700,6 @@ fn adopted_command_actions_restore_after_and_override_from_native_bindings() {
         let command = parse_form_command(record, &BTreeMap::new()).unwrap();
         assert!(!command.spells_call_types);
         assert_eq!(command.action_elements(), [(None, handler)]);
-        let primary_filled = command.slots.primary().is_some();
         let mut commands = [command];
         adoption.mark(&mut [], None, &mut [], &mut commands);
         assert!(commands[0].spells_call_types);
@@ -9712,15 +9713,10 @@ fn adopted_command_actions_restore_after_and_override_from_native_bindings() {
         let template_record = record.replacen("{9,", "{11,", 1);
         let mut template = [parse_form_command(&template_record, &BTreeMap::new()).unwrap()];
         adoption.mark(&mut [], None, &mut [], &mut template);
-        // The template layout stores no `Override`: a filled primary slot
-        // spells the form's own default, `Before`, as it did before the record
-        // carried a call type per slot.
-        let template_expected: Vec<(Option<&'static str>, &str)> = if primary_filled {
-            vec![(Some("Before"), handler)]
-        } else {
-            vec![(Some("After"), handler)]
-        };
-        assert_eq!(template[0].action_elements(), template_expected);
+        // The template layout stores no `Override` and keeps the shape it was
+        // published in: its later binding fills the empty primary slot, which
+        // spells the form's own default, `Before`.
+        assert_eq!(template[0].action_elements(), [(Some("Before"), handler)]);
     }
 }
 

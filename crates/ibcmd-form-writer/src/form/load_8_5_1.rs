@@ -70,8 +70,37 @@ fn form_root_declares_version(xml: &[u8], version: &str) -> bool {
     let Some(at) = text.find("<Form") else {
         return false;
     };
-    let end = text[at..].find('>').map_or(text.len(), |end| at + end);
-    text[at..end].contains(&format!("version=\"{version}\""))
+    let tag = &text[at..];
+    let end = tag.find('>').unwrap_or(tag.len());
+    form_root_version(&tag[..end]) == Some(version)
+}
+
+/// The `version` attribute of the root's start tag, however the tag spells it:
+/// this writer's own XML writes double quotes and no spaces, an editor or
+/// another tool may write single quotes and spaces around the `=`.
+fn form_root_version(tag: &str) -> Option<&str> {
+    let mut rest = tag;
+    while let Some(at) = rest.find("version") {
+        let after_name = &rest[at + "version".len()..];
+        let preceded_by_space = rest[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace);
+        rest = after_name;
+        if !preceded_by_space {
+            continue;
+        }
+        let Some(after_equals) = after_name.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = after_equals.trim_start();
+        let Some(quote @ ('"' | '\'')) = value.chars().next() else {
+            continue;
+        };
+        let quoted = &value[quote.len_utf8()..];
+        return quoted.find(quote).map(|end| &quoted[..end]);
+    }
+    None
 }
 
 /// What a 2.21 `Form.xml` says that only the members 8.5 appends hold.

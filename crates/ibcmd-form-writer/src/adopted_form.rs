@@ -488,51 +488,36 @@ fn folded_events(
                 _ => None,
             })
             .collect::<String>();
-        lines.push((name, call_type, handler, body[start..end].to_owned()));
+        lines.push((name, call_type, handler));
         last_end = end;
     }
     let Some(first_start) = first_start else {
         return Ok(body.to_owned());
     };
-    if lines.iter().all(|(_, call_type, _, _)| call_type.is_none()) {
-        return Ok(body.to_owned());
-    }
     let indent_start = body[..first_start].rfind('\n').map_or(0, |at| at + 1);
     let indent = &body[indent_start..first_start];
     let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::BTreeMap<String, Vec<(Option<String>, String, String)>> =
+    let mut groups: std::collections::BTreeMap<String, Vec<(Option<String>, String)>> =
         std::collections::BTreeMap::new();
-    for (name, call_type, handler, line) in lines {
+    for (name, call_type, handler) in lines {
         if !groups.contains_key(&name) {
             order.push(name.clone());
         }
-        groups
-            .entry(name)
-            .or_default()
-            .push((call_type, handler, line));
+        groups.entry(name).or_default().push((call_type, handler));
     }
     let mut folded = Vec::new();
     for name in order {
         let group = &groups[&name];
-        if group.iter().all(|(call_type, _, _)| call_type.is_none()) {
-            folded.extend(group.iter().map(|(_, _, line)| line.clone()));
-            continue;
-        }
-        // Every element writes the slot of its own call type, and the last one
-        // of a slot wins (`FormHandlerSlots::from_actions`); a
-        // `ChangeAndValidate` element that names no handler would be stored as
-        // nothing at all, so it stays refused instead of silently lost.
-        if group.iter().any(|(call_type, handler, _)| {
-            call_type.as_deref() == Some("ChangeAndValidate") && handler.is_empty()
-        }) {
-            bail!("unsupported ChangeAndValidate bindings for event {name}");
-        }
+        // Every group takes the event rule, spelled or not: an element that
+        // names no handler is ignored whatever its call type says, and an
+        // event that names none at all is not stored
+        // (`FormHandlerSlots::from_event_actions`).
         let stand_in = allocate_handler();
         stand_ins.insert(
             stand_in.clone(),
             group
                 .iter()
-                .map(|(call_type, handler, _)| {
+                .map(|(call_type, handler)| {
                     (
                         handler.clone(),
                         call_type.clone().unwrap_or_else(|| "Before".to_owned()),
@@ -555,7 +540,7 @@ fn folded_events(
 /// as the platform stores an adopted form's: the primary slot (its
 /// `Before`/`Override`/`ChangeAndValidate` handler with code 0/2/3) first,
 /// then the `After` one as a `"<handler>",1` pair, with the binding count
-/// raised to two. An event whose elements fill neither slot is not stored at
+/// raised to two. An event whose elements name no handler is not stored at
 /// all, and one whose stand-in names nothing stays as it was.
 pub fn with_call_type_blocks(
     plain: &str,
@@ -598,14 +583,15 @@ pub fn with_call_type_blocks(
                 tails.push(format!("{event},0,1"));
                 continue;
             };
-            let slots =
-                FormHandlerSlots::from_actions(bindings.iter().map(|(handler, call_type)| {
+            let slots = FormHandlerSlots::from_event_actions(bindings.iter().map(
+                |(handler, call_type)| {
                     (
                         FormCommandActionCallType::from_xml(call_type),
                         handler.as_str(),
                     )
-                }));
-            // Neither slot filled: the platform stores no event record at all.
+                },
+            ));
+            // No handler named: the platform stores no event record at all.
             if slots.is_empty() {
                 continue;
             }
@@ -625,8 +611,9 @@ pub fn with_call_type_blocks(
         }
         out.push_str(&plain[copied..start]);
         if first.is_empty() {
-            // Every event of the block filled neither slot.
-            out.push_str("{0}");
+            // Every event of the block named no handler: the native empty
+            // collection, as the writer stores a form without events.
+            out.push_str("{0,1,0}");
         } else {
             out.push_str(&format!(
                 "{{{},{},1,0,{}}}",
@@ -845,19 +832,38 @@ mod tests {
             None,
             None,
         );
-        for (call_type, action_slot, binding_slots) in [
-            ("After", r#","",3,0,0,"#, r#",2,0,"ProbeКоманда",1,0,2}"#),
-            ("Override", r#","ProbeКоманда",3,0,0,"#, ",1,2,0,2}"),
+        for (dialect, call_type, action_slot, binding_slots) in [
+            (
+                "2.20",
+                "After",
+                r#","",3,0,0,"#,
+                r#",2,0,"ProbeКоманда",1,0,2}"#,
+            ),
+            ("2.20", "Override", r#","ProbeКоманда",3,0,0,"#, ",1,2,0,2}"),
+            // A 2.21 form of a configuration keeps the same two slots
+            // (`handler-slots` ordinary `command` rows for 2.20 and 2.21); its
+            // record only appends 8.5 members after them, so the slots are
+            // asserted without the record's end.
+            (
+                "2.21",
+                "After",
+                r#","",3,0,0,"#,
+                r#",2,0,"ProbeКоманда",1,0,"#,
+            ),
+            ("2.21", "Override", r#","ProbeКоманда",3,0,0,"#, ",1,2,0,"),
         ] {
             let action = format!(r#"<Action callType="{call_type}">ProbeКоманда</Action>"#);
             for events in ["", STANDALONE_COMMAND_EVENTS] {
-                let source = standalone_command_form("2.20", events, &action);
+                let source = standalone_command_form(dialect, events, &action);
                 let raw =
                     crate::compile_native_form_body_through(source.as_bytes(), None, None, None)?;
                 let body = ibcmd_form_body::parse_form_body_plain(&raw)?;
                 let commands = &body.trailing[2];
-                assert!(commands.contains(action_slot), "{commands}");
-                assert!(commands.contains(binding_slots), "{commands}");
+                assert!(commands.contains(action_slot), "{dialect}: {commands}");
+                assert!(commands.contains(binding_slots), "{dialect}: {commands}");
+                if dialect != "2.20" {
+                    continue;
+                }
                 let adoption = ibcmd_form_body::adoption_without_base_form(&body.layout)?;
                 let Some(DetailedFormBodyExtraction::Emitted { xml, .. }) =
                     extract_form_body_xml_from_body_detailed_timed(
@@ -877,7 +883,8 @@ mod tests {
     }
 
     #[test]
-    fn standalone_adopted_command_refuses_malformed_actions() -> anyhow::Result<()> {
+    fn standalone_adopted_command_stores_measured_actions_and_refuses_malformed_xml()
+    -> anyhow::Result<()> {
         let compile =
             |xml: &str| crate::compile_native_form_body_through(xml.as_bytes(), None, None, None);
         // The `handler-slots` table's shapes, on a form that carries no

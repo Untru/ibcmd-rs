@@ -49,7 +49,7 @@ use ibcmd_1c_vocab::{
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::dcs::{DcsConditionalAppearance, DcsFilter, DcsOrder};
 use ibcmd_form_schema::{
-    FORM_DECORATION_HEADER_XML_ORDER, FORM_EXTENDED_TOOLTIP_XML_ORDER,
+    AfterSlot, FORM_DECORATION_HEADER_XML_ORDER, FORM_EXTENDED_TOOLTIP_XML_ORDER,
     FORM_FIELD_HEADER_PICTURE_XML_ORDER, FORM_INPUT_FIELD_BUTTON_XML_ORDER,
     FORM_INPUT_FIELD_TAIL_XML_ORDER, FORM_LABEL_DECORATION_ALIGNMENT_TAIL_XML_ORDER,
     FORM_LABEL_DECORATION_GEOMETRY_XML_ORDER, FORM_LABEL_DECORATION_VISUAL_TAIL_XML_ORDER,
@@ -4313,11 +4313,18 @@ pub(super) fn extract_form_body_events(
     events
 }
 
+/// `seen` holds every binding the walk has already published, with the call
+/// type code the record stores for it (`None` when the record the walk read
+/// spells no code). The code is part of the key because the platform binds one
+/// handler to one event twice -- in the primary slot and in the `After` one --
+/// and writes both elements (`handler-slots` rows
+/// `[["Before","First"],["After","First"]]`); the same binding met twice is
+/// still published once.
 pub(super) fn collect_form_body_events(
     fields: &[&str],
     write_extension: Option<&str>,
     events: &mut Vec<FormBodyEvent>,
-    seen: &mut BTreeSet<(String, String)>,
+    seen: &mut BTreeSet<(String, String, Option<u8>)>,
 ) {
     for field in fields {
         let field = field.trim();
@@ -4342,7 +4349,7 @@ pub(super) fn collect_form_body_events(
                 if !is_probable_form_event_handler(&binding.handler) {
                     continue;
                 }
-                if seen.insert((name.clone(), binding.handler.clone())) {
+                if seen.insert((name.clone(), binding.handler.clone(), Some(binding.code))) {
                     events.push(FormBodyEvent {
                         name,
                         handler: binding.handler,
@@ -4353,7 +4360,7 @@ pub(super) fn collect_form_body_events(
             continue;
         }
         for event in parse_form_body_event_fields(&nested, write_extension) {
-            if seen.insert((event.name.clone(), event.handler.clone())) {
+            if seen.insert((event.name.clone(), event.handler.clone(), None)) {
                 events.push(event);
             }
         }
@@ -11228,26 +11235,53 @@ fn parse_form_command_members(
         Some(2) if measured_layout => FormCommandActionCallType::Override,
         _ => FormCommandActionCallType::Before,
     };
-    // The schema has verified that every later binding ends with code 1
-    // (`After`). The platform stores one such handler; a record that carries
-    // more keeps the first in the After slot and the rest as they were
-    // published, as plain `<Action>` elements behind the slots.
+    // The record's later bindings, each a quoted handler and its code.
     let mut later = (0..count)
-        .filter_map(|index| fields.get(start + index * 2))
-        .filter_map(|field| parse_1c_quoted_string_with_len(field.trim()))
-        .map(|(handler, _)| handler)
-        .filter(|handler| !handler.is_empty())
+        .filter_map(|index| {
+            let handler = fields.get(start + index * 2)?;
+            let code = fields.get(start + index * 2 + 1)?.trim();
+            let (handler, _) = parse_1c_quoted_string_with_len(handler.trim())?;
+            Some((handler, code.to_owned()))
+        })
         .collect::<Vec<_>>();
-    let after = if later.is_empty() {
-        None
+    // The two slots are read out of the shapes the platform was measured to
+    // write: a primary handler (or none) and at most one later binding. A
+    // record that carries more bindings, and the `{11,…}` template layout,
+    // are published as they were before the slots were read: the first later
+    // handler fills an empty primary slot and the rest follow as plain
+    // `<Action>` elements, with the form's own default call type.
+    let (slots, trailing_actions) = if measured_layout && later.len() <= 1 {
+        let after = match later.pop() {
+            None => AfterSlot::Absent,
+            // The `"",0` pair of a cleared `After` slot.
+            Some((handler, _)) if handler.is_empty() => AfterSlot::Cleared,
+            Some((handler, _)) => AfterSlot::Handler(handler),
+        };
+        (
+            FormHandlerSlots::from_record(
+                (!action.is_empty()).then_some((primary_call_type, action)),
+                after,
+            ),
+            Vec::new(),
+        )
     } else {
-        Some(later.remove(0))
+        let mut later = later
+            .into_iter()
+            .map(|(handler, _)| handler)
+            .filter(|handler| !handler.is_empty())
+            .collect::<Vec<_>>();
+        let primary = if action.is_empty() && !later.is_empty() {
+            later.remove(0)
+        } else {
+            action
+        };
+        (
+            FormHandlerSlots::without_after(
+                (!primary.is_empty()).then_some((primary_call_type, primary)),
+            ),
+            later,
+        )
     };
-    let trailing_actions = later;
-    let slots = FormHandlerSlots::new(
-        (!action.is_empty()).then_some((primary_call_type, action)),
-        after,
-    );
     if id.is_empty() || name.is_empty() {
         return None;
     }
@@ -24763,7 +24797,10 @@ fn parse_form_child_item_event_extra_bindings(
         if !fields
             .get(index)
             .is_some_and(|field| field.trim().eq_ignore_ascii_case(event_id))
-            || !matches!(primary_mode, 0 | crate::form_extension::CHANGE_AND_VALIDATE)
+            || !matches!(
+                primary_mode,
+                0 | crate::form_extension::OVERRIDE | crate::form_extension::CHANGE_AND_VALIDATE
+            )
         {
             return None;
         }
@@ -24771,7 +24808,13 @@ fn parse_form_child_item_event_extra_bindings(
             .get(index + 2)
             .and_then(|field| field.trim().parse::<usize>().ok())
             .filter(|bindings| *bindings >= 1)?;
-        if primary_mode == crate::form_extension::CHANGE_AND_VALIDATE
+        // A primary slot of a call type other than `Before` names a handler --
+        // an element without one never fills a slot -- and the platform gives
+        // it at most one After handler behind it (`handler-slots` rows
+        // `[["Override","First"],["After","Second"]]` and
+        // `[["ChangeAndValidate","First"],["After","Second"]]`, both stored
+        // with the After handler as the only later binding).
+        if primary_mode != 0
             && (binding_count > 2
                 || parse_form_child_item_event_pair(
                     event_id,
@@ -24804,18 +24847,35 @@ fn parse_form_child_item_event_extra_bindings(
     (index == fields.len()).then_some(events)
 }
 
+/// Append the bindings of one source to the item's event list, dropping the
+/// ones the list already carries from another source.
+///
+/// A source is a record or an option bag that spells the same item's events in
+/// its own way, so the same binding is often described twice. Occurrences
+/// *inside* one source are kept, though: the platform binds one handler to one
+/// event twice, in the primary slot and in the `After` one, and writes both
+/// elements (`handler-slots` rows `[["Before","First"],["After","First"]]`).
+/// Each binding is therefore counted: an incoming one is dropped only while
+/// the list already holds an unpaired one.
 pub(super) fn append_unique_form_body_events(
     target: &mut Vec<FormBodyEvent>,
     extra: Vec<FormBodyEvent>,
 ) {
+    let mut present: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for event in target.iter() {
+        *present
+            .entry((event.name.clone(), event.handler.clone()))
+            .or_default() += 1;
+    }
     for event in extra {
-        if target
-            .iter()
-            .any(|existing| existing.name == event.name && existing.handler == event.handler)
-        {
-            continue;
+        let paired = present
+            .entry((event.name.clone(), event.handler.clone()))
+            .or_default();
+        if *paired == 0 {
+            target.push(event);
+        } else {
+            *paired -= 1;
         }
-        target.push(event);
     }
 }
 
