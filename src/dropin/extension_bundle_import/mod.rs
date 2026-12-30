@@ -606,15 +606,17 @@ fn run(common: &Common, mut input: Input) -> Result<Report> {
             "unmeasured exact extension staging build"
         );
     }
-    let temporary = common.temp.as_deref();
+    // macOS commonly supplies TMPDIR under /var -> /private/var.
+    // Resolve only the implicit parent and carry that exact path through
+    // both the source containment check and private payload creation.
+    let parent = match common.temp.as_deref() {
+        Some(path) => std::path::absolute(path)?,
+        None => std::env::temp_dir().canonicalize()?,
+    };
+    crate::infobase::export_commands::validate_unlinked_path(&parent)?;
+    let temporary = Some(parent.as_path());
     {
-        let temp = std::path::absolute(
-            temporary
-                .map(Path::to_owned)
-                .unwrap_or_else(std::env::temp_dir),
-        )?;
-        crate::infobase::export_commands::validate_unlinked_path(&temp)?;
-        let temp = temp.canonicalize()?;
+        let temp = parent.canonicalize()?;
         let path = match &input {
             Input::Bundle(source) => &source.root,
             Input::Named { source, .. } => &source.path,
