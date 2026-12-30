@@ -21,3 +21,5 @@
 - [x] 19. Check host ownership, insertion points, slot roles and XML representations (#1622).
 - [x] 20. Check timeout retries, protected directories and offline reconstruction (#1622).
 - [x] 21. Compare compact and full reports with both archived builds (#1622).
+- [x] 22. Test host events, per-host errors, retry and event omission evidence (#1622).
+- [x] 23. Check compact regions, nested shifts, child identities, owners, attempts and output creation (#1622).

@@ -55,6 +55,20 @@ class PlanTests(unittest.TestCase):
                                                          "Decoration.textColor": "alias"})
         self.assertEqual(props["AutoMaxHeight"]["features"]["Button.autoMaxHeight"], "owner")
         self.assertEqual(props["AutoMaxHeight"]["features"]["Decoration.autoMaxHeight"], "alias")
+        self.assertEqual(props["AutoMaxHeight"]["feature"], "Button.autoMaxHeight")
+
+    def test_geographical_owner_and_replay_key(self):
+        plan = rest.inventory()
+        trial, owner = "Decoration.height", "GeographicalMapFieldExtInfo.height"
+        host = "GeographicalSchemaField"
+        row = dict(hostKind=host, feature=trial, modelType="trial type", xmlTag="Height",
+                   label="tall", status="measured", diffs=[dict(path="[1]", control="0", probe="9")])
+        record, = rest.assemble({}, [row], plan)["records"]
+        self.assertEqual(record["feature"], owner)
+        self.assertEqual(record["modelType"], plan[owner]["modelType"])
+        self.assertEqual(record["features"][owner], "owner")
+        self.assertEqual(record["features"][trial], "alias")
+        self.assertEqual(rest.sample([record]), {(host, trial)})
 
     def test_shared_hosts(self):
         plan = rest.inventory()
@@ -251,14 +265,56 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(self.work.exists())
         rest.main(["run", *self.native, "--platforms", self.spec])
         out = self.work.parent / "other"
-        args = ["build", *self.common, "--out", str(out)]
+        fresh = out.parent / "results" / "fresh"
+        rest.main(["build", *self.common, "--out", str(fresh)])
+        self.assertTrue((fresh / "summary.md").is_file())
+        self.assertFalse((fresh / rest.MARKER).exists())
+        missing = out.parent / "missing"
         with self.assertRaises(ValueError):
-            rest.main(args)
-        self.assertFalse(out.exists())
+            rest.main(["build", "--work", str(self.work), str(missing), "--out", str(missing)])
+        self.assertFalse(missing.exists())
+        args = ["build", *self.common, "--out", str(out)]
         rest.prepare(out, 0)
         with self.assertRaises(ValueError):
             rest.main(args)
         self.assertEqual(list(out.iterdir()), [out / rest.MARKER])
+
+    def test_failed_host_checks_are_local(self):
+        refused, stalled = "RowActionsPanel", "SelectedItemsActionsPanel"
+        rest.inventory()["Visible.visible"]["hosts"].extend([refused, stalled])
+        args = ["run", *self.native, "--platforms", self.spec]
+        original = FakeIbcmd.run_batch
+        calls = []
+
+        def check(session, forms):
+            if refused in forms or stalled in forms:
+                calls.append(set(forms))
+                return {}, {refused: "unknown element", stalled: rest.NativeError("timeout", "stalled")}
+            return original(session, forms)
+
+        with patch.object(FakeIbcmd, "run_batch", check):
+            rest.main(args)
+            rest.main(args)
+        self.assertEqual(calls, [{refused, stalled}])
+        rest.main(["build", *self.common])
+        platform, = rest.read(next(self.work.glob("slim-*.json")))["platforms"]
+        checks = {r["hostKind"]: r for r in platform["records"] if r.get("hostCheck")}
+        self.assertEqual(checks[refused]["status"], "control_refused")
+        self.assertEqual(checks[refused]["reasonClass"], "unknown property")
+        self.assertEqual(checks[stalled]["status"], "native_error")
+        self.assertEqual(checks[stalled]["stage"], "timeout")
+        self.assertEqual(checks[stalled]["hungSide"], "control")
+        self.assertEqual(platform["probeCount"], 28)
+        self.assertTrue(platform["stats"]["measured"])
+        def recover(session, forms):
+            self.assertFalse(any("<Button " in xml for xml in forms.values()))
+            return original(session, forms)
+
+        with patch.object(FakeIbcmd, "run_batch", recover):
+            rest.main([*args, "--retry-errors"])
+        rest.main(["build", *self.common])
+        platform, = rest.read(next(self.work.glob("slim-*.json")))["platforms"]
+        self.assertTrue(any(r["hostKind"] == stalled and r.get("feature") for r in platform["records"]))
 
     def test_dropped_host_once(self):
         host = "RowActionsPanel"
@@ -1230,13 +1286,69 @@ class EvidenceTests(unittest.TestCase):
                      xml='<ContextMenu id="81" name="NestedA"/>')
         summary = rest.summarize([child])
         self.assertEqual(summary["slotPaths"], [])
+        self.assertEqual(summary["status"], "child_identity")
         self.assertEqual(set(summary["slotRoles"].values()), {"child_identity"})
         single = dict(child, modelType="Addition", diffs=child["diffs"][1:])
         self.assertEqual(rest.summarize([single])["slotPaths"], [])
+        self.assertEqual(rest.summarize([single])["status"], "child_identity")
         self.assertEqual(rest.summarize([single])["slotRoles"], {"[1]": "child_identity"})
         event = dict(later, feature="EventHandler.event")
         dropped = dict(event, label="Selection", diffs=[], status="no_storage_change", xmlExport="omitted")
         self.assertEqual(rest.summarize([event, dropped])["observedDefaults"], [])
+
+    def test_scalar_slot_invariant(self):
+        row = dict(self.mode("A", "{r,{1,2}}", '{r,{81,"NestedA"}}'), modelType="ContextMenu",
+                   xml='<ContextMenu id="81" name="NestedA"/>')
+        for kind in ("ContextMenu", "Mode"):
+            for diffs in (row["diffs"], row["diffs"][:1]):
+                result = rest.summarize([dict(row, modelType=kind, diffs=diffs)])
+                self.assertEqual(result["status"] in ("measured", "multi_slot"), bool(result["slotPaths"]))
+
+    def test_event_name_must_be_proven_on_this_host(self):
+        stored = dict(self.mode("A", "{r,{0}}", "{r,{1}}"), feature="EventHandler.name",
+                      xmlTag="Events", eventNames=["OnOpen"])
+        omitted = dict(self.mode("A", "{r,{0}}", "{r,{0}}", "omitted"), feature="EventHandler.name",
+                       xmlTag="Events", hostKind="Pages", eventNames=["OnChange"])
+        platform = rest.assemble({}, [stored, omitted])
+        rest.classify_omissions([platform])
+        record = next(r for r in platform["records"] if r["hostKind"] == "Pages")
+        self.assertEqual(record["status"], "shape_unproven")
+        self.assertIn("OnChange", record["reason"])
+
+    def test_slim_region_evidence(self):
+        for before, after, base in (("{r,{0,x}}", "{r,{1,y,x}}", "record"),
+                                    ("{r,{x},{0}}", "{r,{x},{1,y}}", "envelope")):
+            row = self.mode("A", before, after)
+            record = rest.slim_record(rest.summarize([row]))
+            self.assertEqual(record["status"], "region")
+            edit, = record["regions"][row["label"]]
+            self.assertEqual(edit["base"], base)
+            for key in ("path", "start", "controlLength", "probeLength", "control", "probe"):
+                self.assertEqual(edit[key], (row["diffs"] or row["outsideRecord"])[0][key])
+            self.assertNotIn("probes", record)
+
+    def test_nested_shift_scope(self):
+        growth = self.mode("A", "{r,{{0},x}}", "{r,{{1,y},x}}")
+        inner = dict(self.mode("B", "{r,{{1,y},x}}", "{r,{{1,z},x}}"), feature="Form.inner")
+        sibling = dict(self.mode("C", "{r,{{0},x}}", "{r,{{0},z}}"), feature="Form.sibling")
+        result = rest.assemble({}, [growth, inner, sibling])
+        self.assertIn("root level only", result["pathBase"])
+        self.assertEqual(result["insertionPoints"]["Form"], [])
+        rows = {r["feature"]: r for r in result["records"]}
+        self.assertTrue(rows["Form.inner"]["nestedShift"])
+        self.assertFalse(rows[growth["feature"]].get("nestedShift"))
+        self.assertFalse(rows["Form.sibling"].get("nestedShift"))
+        root = rest.assemble({}, [self.mode("D", "{r,{0,x}}", "{r,{1,y,x}}")])
+        self.assertEqual(root["insertionPoints"]["Form"][0]["scope"], "root level only")
+
+    def test_compact_attempt_counts(self):
+        row = self.mode("A", "{r,{0}}", "{r,{0}}", "omitted")
+        row["attempts"] = [dict(xmlTag="A", status="refused", reasonClass="bad value"),
+                           dict(xmlTag="B", status="no_storage_change", xmlExport="omitted")]
+        record = rest.slim_record(rest.summarize([row]))
+        self.assertEqual(record["attemptCounts"], {"refused": 1, "ignored": 1})
+        self.assertEqual(record["refusalClasses"], {"bad value": 1})
+        self.assertNotIn("attempts", record)
 
     def test_omission_classes(self):
         row = self.mode("A", "{r,{0}}", "{r,{0}}", "omitted")

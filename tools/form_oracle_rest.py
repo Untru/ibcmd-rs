@@ -426,8 +426,11 @@ def observe(item, case):
     exported = target(ET.fromstring(item["exported_xml"]), case.host)
     order = [x.tag.split("}")[-1] for x in exported]
     values = property_values(exported, case.tag)
-    return dict(bodySha256=fo.sha256_text(item["raw_body"]), tagOrder=order,
-                xmlExport="present" if values else "omitted", xmlValues=values)
+    result = dict(bodySha256=fo.sha256_text(item["raw_body"]), tagOrder=order,
+                  xmlExport="present" if values else "omitted", xmlValues=values)
+    if case.tag == "Events":
+        result["exportedEvents"] = [e.get("name") for e in exported.findall("{*}Events/{*}Event")]
+    return result
 
 
 def marker(case, before, after, prefix, change):
@@ -767,6 +770,7 @@ def summarize(rows):
         result["slotPaths"] = [p for p in result["slotPaths"] if roles[p] != "child_identity"]
         if not result["slotPaths"]:
             result.pop("summary")
+            result["status"] = "child_identity"
     return result
 
 
@@ -2376,23 +2380,30 @@ def host_missing(host, item):
     return False
 
 
-def check_hosts(session, cases, directory):
+def check_hosts(session, cases, directory, retry=False):
     hosts = sorted(CHECK_HOSTS.intersection(c.host for c in cases))
     if not hosts:
         return {}, cases
     cache = directory / "hosts.json"
-    if cache.exists():
-        checks = read(cache)
-    else:
-        forms = {h: render("", h, session.profile.xml_version, "Baseline", "", "") for h in hosts}
+    checks = read(cache) if cache.exists() else {}
+    pending = [h for h in hosts if h not in checks or (retry and "stage" in checks[h])]
+    if pending:
+        forms = {h: render("", h, session.profile.xml_version, "Baseline", "", "") for h in pending}
         results, errors = session.run_batch(forms)
-        if errors:
-            raise ValueError("host control failed: " + str(errors))
-        checks = {h: session.archive.item(results[h]) for h in hosts}
+        for host in pending:
+            if host in errors:
+                error = errors[host]
+                item = dict(message=str(error))
+                if isinstance(error, NativeError):
+                    item["stage"] = error.stage
+            else:
+                item = results[host]
+            checks[host] = session.archive.item(item)
         save(cache, checks)
     if sorted(checks) != hosts:
         raise ValueError("incomplete host checks")
-    dropped = {h for h, item in checks.items() if host_missing(h, session.archive.restore(item))}
+    dropped = {h for h, item in checks.items()
+               if "message" in item or host_missing(h, session.archive.restore(item))}
     return checks, [c for c in cases if c.host not in dropped]
 
 
@@ -2421,15 +2432,27 @@ def run(args, meta, plan):
             if args.retry_errors:
                 session.retry_timeouts()
             session.archive = Archive(directory)
-            checks, cases = check_hosts(session, cases, directory)
+            checks, cases = check_hosts(session, cases, directory, args.retry_errors)
+            # A host admitted on retry must not change completed batch boundaries.
+            schedules = {}
+            for case in cases:
+                path = directory / case.host if case.host in checks else directory
+                schedules.setdefault(path, []).append(case)
             save(directory / "names.json", {c.name: [c.key, c.host, c.label] for c in cases})
-            load_calibration(session, cases, directory, args.retry_errors)
+            noise = {}
+            for path, group in schedules.items():
+                path.mkdir(exist_ok=True)
+                load_calibration(session, group, path, args.retry_errors)
+                noise.update(session.noise)
+            session.noise = noise
             screen(session, cases, hints, progress=True)
-            rows = collect(session, cases, directory, meta["batchSize"], progress=True,
-                           retry_errors=args.retry_errors)
-            save(directory / "index.json", dict(noise=session.archive.put(session.noise), hostChecks=checks,
-                                                pairs={c.name: row["evidence"]
-                                                       for c, row in zip(cases, rows, strict=True)}))
+            pairs = {}
+            for path, group in schedules.items():
+                rows = collect(session, group, path, meta["batchSize"], progress=True,
+                               retry_errors=args.retry_errors)
+                pairs.update((c.name, r["evidence"]) for c, r in zip(group, rows, strict=True))
+            save(directory / "index.json", dict(noise=session.archive.put(noise), hostChecks=checks,
+                                                pairs=pairs))
         finally:
             session.close()
             args.cleanup_limit = session.cleanup_limit
@@ -2438,13 +2461,19 @@ def run(args, meta, plan):
 
 def insertion_points(records):
     points = {}
+    nested = {}
     for rec in records:
         host = points.setdefault(rec["hostKind"], [])
+        lists = nested.setdefault(rec["hostKind"], set())
         for row in rec.get("probes", {}).values():
             for d in row.get("diffs", []):
-                if d.get("kind") != "region" or d["path"] or row["status"] != "region":
+                if d.get("kind") != "region" or row["status"] != "region":
+                    continue
+                if d["path"]:
+                    lists.add((d["path"], rec["feature"]))
                     continue
                 point = {k: d[k] for k in ("start", "controlLength", "probeLength")}
+                point["scope"] = "root level only"
                 point["feature"] = rec["feature"]
                 before, after = (fo.parse_brace_ast(d[k]) for k in ("control", "probe"))
                 if len(set(d["slide"])) > 1:
@@ -2464,6 +2493,10 @@ def insertion_points(records):
         paths = list(rec.get("controlWireByPath", {}))
         if "containerSlot" in rec:
             paths.append(rec["containerSlot"])
+        coordinates = {d["path"] for row in rec.get("probes", {}).values() for d in row.get("diffs", [])}
+        if any(path.startswith(parent + "[") for parent, feature in nested[rec["hostKind"]]
+               if feature != rec.get("feature") for path in coordinates.union(paths)):
+            rec["nestedShift"] = True
         if any(int(path[1:path.index("]")]) >= p["start"] + p["controlLength"]
                for p in points[rec["hostKind"]] if p["feature"] != rec.get("feature") for path in paths):
             rec["afterInsertion"] = True
@@ -2472,7 +2505,7 @@ def insertion_points(records):
 
 def assemble(info, rows, plan=None):
     groups, orders = {}, {}
-    missing = {r["hostKind"]: r for r in rows if r["status"] == "host_not_stored"}
+    missing = {r["hostKind"]: r for r in rows if r.get("hostCheck") or r["status"] == "host_not_stored"}
     for row in rows:
         host = row["hostKind"]
         if host in missing or row["feature"] in ELEMENT_TYPES:
@@ -2481,11 +2514,13 @@ def assemble(info, rows, plan=None):
         if "tagOrder" in row:
             orders.setdefault(host, []).append(row["tagOrder"])
     aliases = {(h, k): keys for h, k, keys in measurements(plan)} if plan else {}
-    # A concrete declaration can already be covered by the reference matrix.
+    # A declaration may have no direct trial, including in earlier archives.
     concrete = {}
     for k, spec in (plan or {}).items():
         cls = k.split(".")[0]
-        if cls not in SHARED and spec["account"] == "phase0" and not spec["hosts"]:
+        if cls == "GeographicalMapFieldExtInfo":
+            concrete["GeographicalSchemaField", spec["xmlTag"]] = k
+        elif cls not in SHARED and spec["account"] == "phase0" and not spec["hosts"]:
             concrete[fo.XCORE_CLASS_TO_HOST.get(cls), spec["xmlTag"]] = k
     records = list(missing.values())
     for (host, key), group in sorted(groups.items()):
@@ -2500,9 +2535,12 @@ def assemble(info, rows, plan=None):
         owner = concrete.get((host, plan[key]["xmlTag"])) if plan else None
         if owner or ownership(key, host) < 3:
             rec["features"][owner or key] = "owner"
+        if owner and owner != key:
+            rec.update(feature=owner, modelType=plan[owner]["modelType"], trialFeature=key)
         records.append(rec)
     return dict(info, records=records, stats=Counter(r["status"] for r in records),
-                pathBase="Zero-based paths in the minimal control record. Later members shift after insertions.",
+                pathBase="Zero-based paths in the minimal control record. insertionPoints covers root level only. "
+                         "See afterInsertion for later members and nestedShift for variable nested lists.",
                 insertionPoints=insertion_points(records),
                 canonicalTagOrders={h: fo.merge_tag_orders(seq) for h, seq in orders.items()})
 
@@ -2518,11 +2556,19 @@ def classify_omissions(platforms):
                for k, role in r["features"].items() if role == "owner"} for p in platforms]
     anywhere = set().union(*stored)
     for platform, here in zip(platforms, stored, strict=True):
+        exported = {(r["hostKind"], name) for r in platform["records"] if "eventNamesTried" in r
+                    for row in r["probes"].values() for side in (row, row.get("control", {}))
+                    for name in side.get("exportedEvents", [])}
         platform["comparisonBuilds"] = [p.get("platform") for p in platforms if p is not platform]
         if not platform["comparisonBuilds"]:
             platform["comparisonNote"] = "Single build: absent_in_build remains shape_unproven."
         for rec in platform["records"]:
             if rec["status"] == "shape_unproven":
+                if "eventNamesTried" in rec:
+                    names = rec["eventNamesTried"]
+                    if not names or any((rec["hostKind"], n) not in exported for n in names):
+                        rec["reason"] = "event names tried: " + ", ".join(names)
+                        continue
                 evidence = tags(rec)
                 if evidence & here:
                     rec["status"] = "not_applicable_to_host"
@@ -2581,16 +2627,54 @@ def reconstruct(directory):
         if "hungHost" in row and "hungSide" not in row:
             row["hungSide"] = sides.get((row["feature"], row["hungHost"]), "unknown")
     for host, item in sorted(checks.items()):
-        if host_missing(host, item):
+        if "message" in item:
+            stage = item.get("stage")
+            failure = dict(item, hostKind=host, hostCheck=True,
+                           status="native_error" if stage else "control_refused",
+                           reasonClass=stage or reason_class(item["message"]))
+            if stage == "timeout":
+                failure["hungSide"] = "control"
+            rows.append(failure)
+        elif host_missing(host, item):
             rows.append(dict(hostKind=host, status="host_not_stored",
                              controlBodySha256=fo.sha256_text(item["raw_body"]),
                              exportSha256=fo.sha256_text(item["exported_xml"])))
     return rows, noise, controls
 
 
+def slim_record(record):
+    compact = {k: v for k, v in record.items() if k not in ("probes", "attempts")}
+    counts, refusals = Counter(), Counter()
+    for label, row in record.get("probes", {}).items():
+        for trial in row.get("attempts", [row]):
+            status = trial["status"]
+            if status == "no_storage_change" and trial.get("xmlExport") == "omitted":
+                status = "ignored"
+            counts[status] += 1
+            if status in ("refused", "control_refused"):
+                refusals[trial["reasonClass"]] += 1
+        if record["status"] == "region":
+            for field, base in (("diffs", "record"), ("outsideRecord", "envelope")):
+                for edit in row.get(field, []):
+                    if "kind" not in edit:
+                        continue
+                    region = dict(edit, base=base)
+                    if edit["kind"] == "replacement":
+                        parent, index = edit["path"].rsplit("[", 1)
+                        region.update(path=parent, start=int(index[:-1]), controlLength=1, probeLength=1)
+                    compact.setdefault("regions", {}).setdefault(label, []).append(region)
+    if counts:
+        compact["attemptCounts"] = counts
+    if refusals:
+        compact["refusalClasses"] = refusals
+    if record["status"] == "region" and not compact.get("regions"):
+        raise ValueError("region without coordinates")
+    return compact
+
+
 def build(work, meta, out, additional=()):
-    if not out.is_dir() or out.is_symlink():
-        raise ValueError("expected an existing output directory")
+    if out.is_symlink() or (out.exists() and not out.is_dir()):
+        raise ValueError("expected an output directory")
     if (additional or out.resolve() != work.resolve()) and os.path.lexists(out / MARKER):
         raise ValueError("output is another work directory")
     builder = sources()
@@ -2610,7 +2694,7 @@ def build(work, meta, out, additional=()):
             rows, noise, controls = reconstruct(source / version)
             platform = assemble(info, rows, inputs["inventory"])
             platform["noise"] = noise
-            platform["probeCount"] = sum(r["status"] != "host_not_stored" for r in rows)
+            platform["probeCount"] = sum("feature" in r for r in rows)
             for record in platform["records"]:
                 kind = record.get("modelType")
                 if kind in inputs["enumSources"]:
@@ -2622,13 +2706,14 @@ def build(work, meta, out, additional=()):
                                     enumSources=inputs["enumSources"], enumDomains=inputs["enums"],
                                     literalSources=inputs["literalSources"])
     classify_omissions([r["platforms"][0] for r in reports.values()])
+    if out.resolve() != work.resolve():
+        out.mkdir(parents=True, exist_ok=True)
     for version, report in reports.items():
         platform, = report["platforms"]
-        save(result_file(out, platform), report)
         slim = {k: v for k, v in platform.items() if k != "noise"}
-        slim["records"] = [{k: v for k, v in r.items() if k not in ("probes", "attempts")}
-                           for r in platform["records"]]
+        slim["records"] = [slim_record(r) for r in platform["records"]]
         compact = {k: v for k, v in report.items() if k not in ("controls", "platforms")}
+        save(result_file(out, platform), report)
         save(out / f"slim-{version}.json", dict(compact, platforms=[slim]))
         summary.extend(["## " + version, "", f"Probes: {platform['probeCount']}", ""])
         summary.extend(f"- {k}: {n}" for k, n in sorted(platform["stats"].items()))
@@ -2641,7 +2726,7 @@ def build(work, meta, out, additional=()):
 
 def sample(records):
     """Select at least one twentieth of both host pairs and distinct features."""
-    measured = [(r["hostKind"], r["feature"]) for r in records
+    measured = [(r["hostKind"], r.get("trialFeature", r["feature"])) for r in records
                 if r["status"] in ("measured", "multi_slot", "region", "measured_container")]
     if not measured:
         raise ValueError("no measurements to verify")
@@ -2833,7 +2918,8 @@ def verify(args, meta, plan):
                 session.retry_timeouts()
             session.noise = platform["noise"]
             chosen = sample(platform["records"])
-            records = {(r["hostKind"], r["feature"]): r for r in platform["records"] if "feature" in r}
+            records = {(r["hostKind"], r.get("trialFeature", r["feature"])): r
+                       for r in platform["records"] if "feature" in r}
             differences = []
             cases = [replay_case(c, records[c.host, c.key]["probes"][c.label])
                      for c in generate(plan, info["xmlVersion"], meta["enums"]) if (c.host, c.key) in chosen]

@@ -228,12 +228,33 @@ a full local report and a compact report without probe histories.
 - **THEN** it marks the dependency and publishes the feature, start, lengths and any observed counter
 - **AND** each multi-slot path has a role and child identity stays outside scalar paths
 
+#### Scenario: Compact evidence
+
+- **GIVEN** a region, a growing nested list or an identity-only edit
+- **WHEN** the builder omits probe histories
+- **THEN** each region retains path, start, lengths and both values
+- **AND** root insertion points and nested shifts are distinguished
+- **AND** child_identity records keep wires and measured and multi_slot records have nonempty slotPaths
+- **AND** attempt counts distinguish ignored input from classified refusals
+
+#### Scenario: Merged declarations
+
+- **GIVEN** a shared trial and a concrete declaration on the same host
+- **WHEN** the builder attributes the measurement
+- **THEN** feature and modelType identify the owner and replay retains the original trial key
+
 #### Scenario: Silent acceptance
 
 - **GIVEN** a property disappears without changing storage
 - **WHEN** the same feature and XML tag have storage evidence on another host or only in another supplied build
 - **THEN** the result is respectively not_applicable_to_host or absent_in_build
 - **AND** without such evidence it remains shape_unproven
+
+#### Scenario: Unproven event
+
+- **GIVEN** an omitted event name with no proof of validity on this host
+- **WHEN** other hosts store the same tag
+- **THEN** the record remains shape_unproven and lists the names tried
 
 #### Scenario: Irreversible or rewritten value
 
@@ -248,6 +269,12 @@ a full local report and a compact report without probe histories.
 - **WHEN** a single control check finds neither target record nor exported element
 - **THEN** collection reports host_not_stored and skips its feature trials
 
+#### Scenario: Failed host check
+
+- **GIVEN** a refused or timed-out host control and successful recovery
+- **WHEN** collection continues
+- **THEN** the failed host retains its diagnostic and only other eligible hosts proceed
+
 ### Requirement: Safe resumption
 
 The collector SHALL persist isolated timeouts before recovery and distinguish
@@ -261,9 +288,15 @@ require existing work directories.
 - **THEN** the original case retains native_error and related exclusions identify the stalled side
 - **AND** an explicit retry resets affected screening and retries guarded pairs
 
+#### Scenario: New output
+
+- **GIVEN** validated work directories and a missing output folder
+- **WHEN** assembly succeeds
+- **THEN** the builder creates the output folder without a work marker
+
 #### Scenario: Protected output
 
-- **GIVEN** a separate output directory carrying a work marker or a missing directory
+- **GIVEN** a separate output directory carrying a work marker or a missing work directory
 - **WHEN** assembly is requested
 - **THEN** it refuses without creating a directory or modifying its contents
 

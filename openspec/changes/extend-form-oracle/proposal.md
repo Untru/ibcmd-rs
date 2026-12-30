@@ -17,3 +17,7 @@ allow replay to resume after a failed native invocation.
 Publish control-relative paths, ownership, omission evidence and compact
 per-build results. Preserve the original timeout through interrupted
 recovery and allow the operator to retry guarded probes.
+
+Choose events by host, isolate failed host checks and keep region coordinates,
+nested shift warnings and refusal counts in compact output. Identify owners
+separately from replay keys and distinguish child identities from property slots.

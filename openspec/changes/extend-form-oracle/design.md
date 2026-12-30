@@ -53,8 +53,9 @@ different export or a storage change on an omitted property can establish the
 representation for a domain. A refused literal remains visible alongside valid
 ones.
 
-Build needs no installation. Supply existing directories. Only run and pilot
-initialize a work root. Build refuses an output directory marked as another
+Build needs no installation. Supply existing marked work directories.
+Only run and pilot initialize a work root. Build creates a missing OUT
+without a marker after reading the inputs. It refuses an output marked as another
 collection. For multiple work roots, supply a separate unmarked OUT. The full
 form-oracle-rest-BUILD.json is local and needed by verify. The slim-BUILD.json
 retains the inventory, counts, provenance, coordinates and value summaries
@@ -71,6 +72,19 @@ Before calibration, check RepresentableDocumentField, RowActionsPanel and
 SelectedItemsActionsPanel once per build. A control missing from both the
 body and the export produces one host_not_stored record. Only surviving
 hosts proceed to feature trials. The plan lists the conditional cost separately.
+A refusal or timeout produces one hostCheck record with control_refused
+or native_error and its diagnostic. Other hosts continue after recovery.
+An explicit retry can admit a previously stalled host. Separate checkpoints
+for conditional hosts keep the other batches reusable.
+
+Choose representative events from FORM_EVENT_UUIDS, the group writer
+and observed field exports. Use distinct names for paired bindings and
+vary one handler at a time. With one known name, compare presence with
+removal and skip duplicate bindings. Unknown hosts keep the candidate set.
+The builder reads eventNamesTried from both sides of the original pairs.
+It requires confirmation of each name in an export on that host and build
+before using cross-host evidence for silent omissions. Otherwise the record
+remains shape_unproven and lists the names tried.
 
 After calibration the collector tests one representative per host group for
 each property that embeds a form element. Each control and its first variant
@@ -103,9 +117,11 @@ that returned before the deadline.
 Read the inventory once per catalogue key and
 the records once per hostKind and xmlTag within each build. Nested trials
 qualify the tag by the member under test, e.g. Events/Event/@name. The
-feature field identifies the trial for replay. Use features for attribution.
+feature and modelType fields identify the owner when available. Replay
+uses trialFeature when present and feature otherwise. Use features for attribution.
 An owner is the host declaration or applicable shared interface. An alias
 shares the trial and cannot establish ownership. A tag may have only aliases.
+GeographicalSchemaField uses the GeographicalMapFieldExtInfo declaration.
 For fields, groups, additions and decorations, the element name encodes the
 type. Their type features require no property probe. Paths are relative
 to the matched record, with zero-based half-open ranges for list edits.
@@ -135,10 +151,11 @@ placements. Only a unique probe token that moves with a second value can
 identify an entry within it. Contradictory probes invalidate that inference.
 
 In report version 5 pathBase identifies the minimal control layout.
-insertionPoints lists record-level edits by host, feature, start,
+insertionPoints covers the root level only. It lists edits by host, feature, start,
 controlLength and probeLength. countMember identifies the changing count
 when witnessed. afterInsertion warns that a later coordinate can shift.
-Features can edit the same region. Do not sum their lengths independently.
+nestedShift flags coordinates inside a list whose length changes in another
+trial on this host. Features can edit the same region. Do not sum their lengths independently.
 A measured_slot summary is reserved for scalar results.
 Structural edits expose any internal paths as regionPaths. Only scalar
 measurements publish slotPaths with confirmed wires. A change from an atom
@@ -147,6 +164,8 @@ siblings, but any overlap with the candidate value blocks that inference.
 
 slotRoles distinguishes primary, mirror, compound, child_identity and
 unclassified. Child ids and names retain wire evidence outside slotPaths.
+Identity-only records have status child_identity. Both measured and multi_slot
+require at least one property path.
 Equal repeated exports have a repetitionCount. A changed or dropped xsi:type
 appears under typeChanges. A different resolved type counts as a rewrite.
 AutoEditMode=true together with EditMode=EnterOnInput preserves Auto in
@@ -157,7 +176,10 @@ corresponding tag sets exportOmitted and noRoundTrip ("no round trip"). Check
 incomplete for failed labels when at least two accepted values survive a
 native failure. A measured_container summary identifies the nearest stable
 parent member in containerSlot. Read its complete values from containerControl
-and containerValues. The original region remains under probes. outsideRecord
+and containerValues. For region records the compact report groups edits
+by probe label in regions, including the record or envelope base, path,
+start, both lengths and both wire values. The full report retains the original
+edits under probes. outsideRecord
 groups envelope edits by probe label. Exports that rewrite a literal appear
 under normalized and do not contribute to wire maps. observedDefaults can hold
 several omitted values. Dropped event names never establish defaults. Control
@@ -180,7 +202,10 @@ An unchanged, omitted property is not_applicable_to_host when the same
 feature and tag have storage evidence elsewhere on this build. Evidence
 only on another supplied build gives absent_in_build. The rest remain
 shape_unproven, including possible build differences in a single-build file.
-The probes retain individual attempts. A domain whose only storage changes
+The probes retain individual attempts. Compact records count attempts by
+outcome in attemptCounts and by refusal class in refusalClasses. An omitted
+value with unchanged storage counts as ignored. Each attempted shape counts
+once per input, including discarded alternatives. A domain whose only storage changes
 are rewrites has status normalized. Refusal of all enum literals yields
 not_probed with message and reasonClass. No domain with observed edits can
 have status no_storage_change.
