@@ -104,3 +104,20 @@ after a batch of native failures or five consecutive process failures.
 - **WHEN** scheduling probes
 - **THEN** the affected pair has an explicit exclusion reason
 - **AND** the pilot exercises the same property in a supported table structure
+
+### Requirement: Matched experiments
+
+The runner SHALL select a candidate representation per host and property,
+and calibrate each distinct control in its own metadata context.
+
+#### Scenario: Omitted default
+
+- **GIVEN** a candidate whose export differs from the control for one value
+- **WHEN** the platform omits another value in the same representation
+- **THEN** the omitted value remains a probe of the selected representation
+
+#### Scenario: Volatile probe path
+
+- **GIVEN** a path that varies between identical controls
+- **WHEN** the path also carries the probe input
+- **THEN** the report flags the ambiguity and retains the noise evidence

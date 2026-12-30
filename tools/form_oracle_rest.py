@@ -225,6 +225,7 @@ class Case:
     variant: str
     evidence: str = "repository"
     alternatives: tuple = ()
+    selected: bool = False
 
     @property
     def name(self):
@@ -293,6 +294,32 @@ def containers(a, b):
     return candidates
 
 
+def split_noise(changes, calibration, case):
+    if not isinstance(calibration, dict):
+        calibration = {"paths": calibration}
+    paths = set(calibration.get("paths", ()))
+    unstable = set(calibration.get("unstable", ()))
+    literals = set(re.findall(r'>([^<>]+)<|="([^"]+)"', case.fragment))
+    tokens = {a or b for a, b in literals} | {case.label.removeprefix("enum_")}
+    if "true" in tokens:
+        tokens.add("1")
+    if "false" in tokens:
+        tokens.add("0")
+    noise, stable = [], []
+    conflict = False
+    for d in changes:
+        path = d["path"]
+        if not any(path.startswith(p) or p.startswith(path) for p in paths | unstable):
+            stable.append(d)
+            continue
+        noise.append(d)
+        if (path not in paths or "kind" in d or d["control"].startswith("{") or
+                d["probe"].startswith("{") or d["probe"].strip('"') in tokens):
+            conflict = True
+            stable.append(d)
+    return noise, stable, conflict
+
+
 def measure(case, control, variant, error, noise=()):
     result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
                   xmlTag=case.tag, label=case.label, xml=case.fragment,
@@ -329,17 +356,18 @@ def measure(case, control, variant, error, noise=()):
         except Uncertain as exc:
             export_error = exc
         full = diff(before, after)
-        result["noise"] = [d for d in full if d["path"] in noise and "kind" not in d]
-        whole = [d for d in full if d not in result["noise"]]
+        result["noise"], whole, conflict = split_noise(full, noise, case)
         result["outsideRecord"] = whole
         left, a = record(before, case.host, left_id)
         right, b = record(after, case.host, right_id)
         if left != right:
             raise Uncertain("record moved")
         outside = [d for d in whole if not d["path"].startswith(left)]
-        ignored = {d["path"] for d in result["noise"]}
+        ignored = {d["path"] for d in result["noise"] if d not in whole}
         changes = [d for d in diff(a, b) if left + d["path"] not in ignored]
         result.update(outsideRecord=outside, diffs=changes)
+        if conflict:
+            raise Uncertain("probe overlaps calibration noise")
         if export_error:
             raise export_error
         regions = [d for d in changes if d.get("kind") == "region"]
@@ -433,7 +461,8 @@ def summarize(rows):
 
     # Omission needs independent evidence that this property is stored.
     defaults = sorted(r["label"] for r in accepted if r["status"] == "no_storage_change"
-                      and r["xmlExport"] == "omitted" and (values or "containerSlot" in result))
+                      and r["xmlExport"] == "omitted" and (values or "containerSlot" in result)
+                      and r["modelType"] not in ("Picture", "LocalStringMapEntry"))
     if first["modelType"] in ("boolean", "Boolean"):
         result["xorByPath"] = {
             path: {label: int(control[path]) ^ int(token) for label, token in mapping.items()}
@@ -757,18 +786,47 @@ class Native(fo.IbcmdBatchSession):
 
 
 def calibrate(session, cases):
+    # Include both the empty host and every context, including fallback shapes.
     hosts = sorted({c.host for c in cases})
-    controls = {host: render("", host, session.profile.xml_version, "Baseline", "", "")
-                for host in hosts}
-    primary = {"Control" + h: xml for h, xml in controls.items()}
-    aliases = {"Alias" + h: xml for h, xml in controls.items()}
+    base = {h: render("", h, session.profile.xml_version, "Baseline", "", "") for h in hosts}
+    controls = {fo.sha256_text(xml): xml for xml in base.values()}
+    contexts = {h: set() for h in hosts}
+    for case in cases:
+        for c in (case, *case.alternatives):
+            digest = fo.sha256_text(c.control)
+            controls[digest] = c.control
+            contexts[c.host].add(digest)
+    observations = {}
+    for options in (False, True):
+        group = {k: v for k, v in controls.items() if ("<FunctionalOptions" in v) == options}
+        if group:
+            observations.update(calibrate_controls(session, group))
+    noise = {}
+    for host, xml in base.items():
+        digest = fo.sha256_text(xml)
+        noise[host] = dict(observations[digest], controlSha256=digest,
+                           byControl={k: observations[k] for k in sorted(contexts[host] - {digest})})
+    session.noise = noise
+    return noise
+
+
+def calibration_for(noise, host, digest):
+    base = noise.get(host, {}) if isinstance(noise, dict) else {}
+    if base.get("controlSha256", digest) == digest:
+        return base
+    return base["byControl"].get(digest, dict(status="control_refused", message="missing calibration"))
+
+
+def calibrate_controls(session, controls):
+    primary = {"Control" + k[:20]: xml for k, xml in controls.items()}
+    aliases = {"Alias" + k[:20]: xml for k, xml in controls.items()}
     session.reset()
     first, failed = session.run_batch({**primary, **aliases})
     session.reset()
     second, rejected = session.run_batch(primary)
     noise = {}
-    for host in hosts:
-        a, b = "Control" + host, "Alias" + host
+    for host in controls:
+        a, b = "Control" + host[:20], "Alias" + host[:20]
         error = failed.get(a) or failed.get(b) or rejected.get(a)
         if error:
             if isinstance(error, CallLimit):
@@ -782,11 +840,12 @@ def calibrate(session, cases):
         raw = [item["raw_body"] for item in (first[a], first[b], second[a])]
         base, alias, other = map(fo.parse_brace_ast, raw)
         names, databases = diff(base, alias), diff(base, other)
-        paths = sorted({d["path"] for d in names + databases if "kind" not in d
-                        and not any(d[key].startswith("{") for key in ("control", "probe"))})
-        noise[host] = dict(status="accepted", paths=paths, byName=names, byDatabase=databases,
-                           bodySha256=list(map(fo.sha256_text, raw)))
-    session.noise = noise
+        edits = names + databases
+        unstable = {d["path"] for d in edits if "kind" in d or
+                    any(d[key].startswith("{") for key in ("control", "probe"))}
+        paths = {d["path"] for d in edits if not any(d["path"].startswith(p) for p in unstable)}
+        noise[host] = dict(status="accepted", paths=sorted(paths), unstable=sorted(unstable),
+                           byName=names, byDatabase=databases, bodySha256=list(map(fo.sha256_text, raw)))
     return noise
 
 
@@ -801,67 +860,83 @@ def save(path, data):
 
 
 def paired(session, cases):
-    # Preserve catalogue coverage while excluding nonterminating imports.
-    unsafe = {c.name for c in cases if c.host == "InputField" and c.kind in ("Addition", "AutoCommandBar")}
-    if unsafe:
-        safe = iter(paired(session, [c for c in cases if c.name not in unsafe]))
-        for c in cases:
-            if c.name in unsafe:
-                yield measure(c, None, None, CallLimit("known native hang for nested input field"))
-            else:
-                yield next(safe)
-        return
-    # Extra configuration metadata must never invalidate unrelated controls.
-    options = [c for c in cases if c.kind == "FunctionalOption"]
-    if options and len(options) != len(cases):
-        grouped = [options, [c for c in cases if c.kind != "FunctionalOption"]]
-        results = {c.name: r for group in grouped for c, r in zip(group, paired(session, group), strict=True)}
-        for c in cases:
-            yield results[c.name]
-        return
-    pending = {c.name: c for c in cases}
-    controls, rows = {}, {}
-    attempts = {name: [] for name in pending}
-    noise = getattr(session, "noise", {})
-    while pending:
-        missing = {n: c.control for n, c in pending.items() if n not in controls}
-        failures = {}
-        if missing:
-            accepted, failures = session.run_batch(missing)
-            controls.update(accepted)
-        inputs = {n: c.variant for n, c in pending.items() if n in controls}
-        variants, rejected = session.run_batch(inputs) if inputs else ({}, {})
-        retry = {}
-        for name, c in pending.items():
-            calibration = noise.get(c.host, {}) if isinstance(noise, dict) else {}
-            error = failures.get(name) or rejected.get(name)
-            row = measure(c, controls.get(name), variants.get(name), error, calibration.get("paths", ()))
-            if calibration.get("message") and not error:
-                row.update(status="ambiguous", reason="control calibration failed",
-                           message=calibration["message"])
-            if c.evidence == "candidate":
-                attempts[name].append({k: row[k] for k in (
-                    "xmlTag", "xml", "status", "message", "reasonClass", "reason", "xmlExport",
-                    "controlSha256", "controlBodySha256", "inputSha256", "bodySha256",
-                    "xmlValues", "diffs", "outsideRecord", "noise") if k in row})
-                kept = (any(row.get("xmlValues", [])) and
-                        row["xmlValues"] != row["control"]["xmlValues"])
-                if not kept and not isinstance(error, (NativeError, CallLimit)):
-                    alt = next(iter(c.alternatives), None)
-                    if alt and (name in controls or alt.control != c.control):
-                        retry[name] = alt
-                        if alt.control != c.control:
-                            controls.pop(name, None)
-                        continue
-                    if name in controls:
-                        row = {k: row[k] for k in ("feature", "hostKind", "modelType", "xmlTag", "label",
-                                                    "shapeEvidence", "controlSha256", "inputSha256")}
-                        row.update(status="not_probed", reason="no accepted XML shape")
-                row["attempts"] = attempts[name]
-            rows[name] = row
-        pending = retry
+    # Keep options metadata out of unrelated configurations.
+    rows, groups = {}, {False: [], True: []}
     for c in cases:
-        yield rows[c.name]
+        if c.host == "InputField" and c.kind in ("Addition", "AutoCommandBar"):
+            rows[c.name] = measure(c, None, None, CallLimit("known native hang for nested input field"))
+        else:
+            groups[c.kind == "FunctionalOption"].append(c)
+    for group in groups.values():
+        if group:
+            rows.update(try_shapes(session, group))
+    for case in cases:
+        yield rows[case.name]
+
+
+def try_shapes(session, pending):
+    controls, rows = {}, {}
+    attempts = {c.name: [] for c in pending}
+    while pending:
+        missing = {c.name: c.control for c in pending if c.name not in controls}
+        accepted, failures = session.run_batch(missing) if missing else ({}, {})
+        controls.update(accepted)
+        inputs = {c.name: c.variant for c in pending if c.name in controls}
+        variants, rejected = session.run_batch(inputs) if inputs else ({}, {})
+        for c in pending:
+            name = c.name
+            cal = calibration_for(getattr(session, "noise", {}), c.host, fo.sha256_text(c.control))
+            error = failures.get(name) or rejected.get(name)
+            row = measure(c, controls.get(name), variants.get(name), error, cal)
+            if not error and cal.get("status", "accepted") != "accepted":
+                status = cal["status"] if cal["status"] != "control_refused" else "ambiguous"
+                row.update(status=status, reason="control calibration failed: " + cal.get("reason", ""),
+                           message=cal.get("message", ""), reasonClass=cal.get("reasonClass", "other"))
+            rows[name] = row
+        retry = []
+        for group in families(pending):
+            if group[0].evidence != "candidate" or group[0].selected:
+                continue
+            current = [rows[c.name] for c in group]
+            kept = any(r.get("xmlValues") and r["xmlValues"] != r["control"]["xmlValues"]
+                       for r in current)
+            blocked = any(r["status"] in ("native_error", "not_probed", "ambiguous") for r in current)
+            fallback = not (kept or blocked) and all(
+                c.alternatives and (c.name in controls or c.alternatives[0].control != c.control)
+                for c in group)
+            for c, row in zip(group, current, strict=True):
+                attempts[c.name].append({k: v for k, v in row.items() if k not in
+                                         ("containers", "control", "feature", "modelType", "hostKind")})
+                if fallback:
+                    alt = c.alternatives[0]
+                    retry.append(alt)
+                    if alt.control != c.control:
+                        controls.pop(c.name, None)
+                    continue
+                if not (kept or blocked) and c.name in controls:
+                    row.update(status="not_probed", reason="no accepted XML shape")
+                row["attempts"] = attempts[c.name]
+        pending = retry
+    return rows
+
+
+def batches(cases, size, *, together=False):
+    """Keep candidate decisions atomic even at a checkpoint boundary."""
+    chunk = []
+    for group in families(cases):
+        if together or group[0].evidence == "candidate" and not group[0].selected:
+            if chunk and len(chunk) + len(group) > size:
+                yield chunk
+                chunk = []
+            chunk.extend(group)
+        else:
+            for case in group:
+                if len(chunk) >= size:
+                    yield chunk
+                    chunk = []
+                chunk.append(case)
+    if chunk:
+        yield chunk
 
 
 def collect(session, cases, path, size, progress=False, retry_errors=False):
@@ -869,9 +944,9 @@ def collect(session, cases, path, size, progress=False, retry_errors=False):
     path.mkdir(exist_ok=True)
     result = []
     completed = calls = 0
-    for start in range(0, len(cases), size):
-        chunk = cases[start:start + size]
-        checkpoint = path / f"{start}.json"
+    chunks = list(batches(cases, size))
+    for index, chunk in enumerate(chunks):
+        checkpoint = path / f"{len(result)}.json"
         rows = read(checkpoint) if checkpoint.exists() else None
         if rows is not None:
             if len(rows) != len(chunk) or any(
@@ -891,8 +966,8 @@ def collect(session, cases, path, size, progress=False, retry_errors=False):
                 completed += 1
                 calls += session.calls - initial
                 mean = session.seconds / max(1, session.calls)
-                done = start + len(chunk)
-                remaining = (len(cases) - done + size - 1) // size
+                done = len(result) + len(chunk)
+                remaining = len(chunks) - index - 1
                 eta = mean * calls * remaining / completed
                 print(f"{session.profile.version} {done}/{len(cases)} probes, {session.calls} calls, "
                       f"{mean:.2f} s/call, ETA {eta:.0f}s", flush=True)
@@ -1579,7 +1654,7 @@ def verify(args, meta, plan):
             rows = collect(session, cases, directory / "sample", 1, retry_errors=args.retry_errors)
             for case, actual in zip(cases, rows, strict=True):
                 expected = records[case.host, case.key]["probes"][case.label]
-                paths = session.noise[case.host]["paths"]
+                paths = calibration_for(session.noise, case.host, actual["controlSha256"])["paths"]
                 if comparable(expected, paths) != comparable(actual, paths):
                     differences.append(dict(feature=case.key, hostKind=case.host, label=case.label,
                                             kind=difference_kind(case, expected, actual),
@@ -1639,8 +1714,7 @@ def pilot(args, meta, plan):
         controls = calibrate(session, cases)
         for host, control in controls.items():
             show("control", "-", host, control, session.seconds / max(1, session.calls))
-        for start in range(0, len(selected), args.batch_size):
-            chunk = selected[start:start + args.batch_size]
+        for chunk in batches(selected, args.batch_size, together=True):
             calls, seconds = session.calls, session.seconds
             rows = list(paired(session, chunk))
             mean = (session.seconds - seconds) / max(1, session.calls - calls)
@@ -1658,9 +1732,8 @@ def call_estimate(cases, size):
     # Two calibration configurations, then one control and one variant
     # configuration per batch and metadata context. Charge an additional
     # control round when a fallback changes the nested baseline.
-    initial, fallback = 6, 0
-    for start in range(0, len(cases), size):
-        chunk = cases[start:start + size]
+    initial, fallback = 6 * len({c.kind == "FunctionalOption" for c in cases}), 0
+    for chunk in batches(cases, size):
         initial += 6 * len({c.kind == "FunctionalOption" for c in chunk})
         fallback += 3 * len({c.kind == "FunctionalOption" for c in chunk if c.alternatives})
         if any(v.control != c.control for c in chunk for v in c.alternatives):

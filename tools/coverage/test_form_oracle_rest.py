@@ -1074,3 +1074,123 @@ class RepresentativeTests(unittest.TestCase):
             self.assertEqual(len(values), len(set(values)))
         names = [c.label for c in self.pilot if c.kind == "String"]
         self.assertEqual(len(names), len(set(names)))
+
+
+class MatchedTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        plan = rest.inventory()
+        cls.cases = rest.generate({k: plan[k] for k in ("Form.interfaceType", "Button.onlyInAllActions")},
+                                  "2.22", rest.domains())
+
+    def test_defaults_across_boundaries(self):
+        session = Mock()
+        def batch(forms):
+            ok, errors = {}, {}
+            for n, xml in forms.items():
+                case = next(c for c in self.cases if c.name == n)
+                if case.label == "enum_Standard" and xml == case.variant:
+                    errors[n] = "bad value"
+                    continue
+                changed = xml == case.variant and case.label in ("true", "enum_Taxi")
+                value = "b" if changed else "a"
+                body = "{r,{" + value + "}}" if case.host == "Form" else '{r,{41,"ProbeTarget",' + value + '}}'
+                ok[n] = dict(raw_body=body, exported_xml=xml if changed else case.control)
+            return ok, errors
+        session.run_batch.side_effect = batch
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = rest.collect(session, self.cases, Path(tmp), 1)
+        for h, default in (("Button", "false"), ("Form", "enum_Any")):
+            with self.subTest(host=h):
+                group = [r for r in rows if r["hostKind"] == h]
+                result = rest.summarize(group)
+                self.assertEqual(result["observedDefaults"], [default])
+                self.assertTrue(all(len(r["attempts"]) == 1 for r in group))
+                self.assertEqual(result["probes"][default]["status"], "no_storage_change")
+                if h == "Form":
+                    self.assertEqual(result["probes"]["enum_Standard"]["status"], "refused")
+                    self.assertEqual(result["enumMap"], {"Any": {"[0]": "a"}, "Taxi": {"[0]": "b"}})
+
+    def test_unchanged_control_is_not_kept(self):
+        session = Mock()
+        def batch(forms):
+            return {n: dict(raw_body="{r,{z}}", exported_xml="<Form><InterfaceType>Any</InterfaceType></Form>")
+                    for n in forms}, {}
+        session.run_batch.side_effect = batch
+        rows = list(rest.paired(session, [c for c in self.cases if c.host == "Form"]))
+        self.assertTrue(all(r["status"] == "not_probed" and len(r["attempts"]) == 2 for r in rows))
+
+    def test_per_control_calibration(self):
+        case = next(c for c in self.cases if c.host == "Form")
+        extra = rest.replace(case, control="<Form><Extra/></Form>", variant="<Form><Extra/><Mode/></Form>",
+                             key="Form.more", evidence="repository", alternatives=())
+        session = Mock()
+        session.profile.xml_version = "2.22"
+        def batch(forms):
+            return {n: dict(raw_body="{r,{" + (n if "Extra" in xml else "z") + "}}", exported_xml=xml)
+                    for n, xml in forms.items()}, {}
+        session.run_batch.side_effect = batch
+        noise = rest.calibrate(session, [case, extra])
+        digest = rest.fo.sha256_text(extra.control)
+        self.assertEqual(noise["Form"]["paths"], [])
+        self.assertEqual(noise["Form"]["byControl"][digest]["paths"], ["[1][0]"])
+        seen = [v for call in session.run_batch.call_args_list for v in call.args[0].values()]
+        self.assertEqual(seen.count(extra.control), 3)
+        session.noise["Form"]["byControl"][digest] = dict(status="native_error", reasonClass="save",
+                                                         message="broken", paths=[])
+        row, = rest.paired(session, [extra])
+        self.assertEqual(row["status"], "native_error")
+        self.assertIn("calibration", row["reason"])
+
+    def test_noisy_probe(self):
+        for value, body in (("7", "7"), ("true", "1"), ("Label", '"Label"'),
+                            ("7", "{0,7}"), ("7", "{x}")):
+            with self.subTest(body=body):
+                fragment = f"<Mode>{value}</Mode>"
+                case = rest.Case("Form.mode", "Form", "String", "Mode", value, fragment,
+                                 "<Form/>", "<Form>" + fragment + "</Form>")
+                a = dict(raw_body="{r,{0}}", exported_xml=case.control)
+                b = dict(raw_body="{r,{" + body + "}}", exported_xml=case.variant)
+                row = rest.measure(case, a, b, None, ["[1][0]"])
+                self.assertEqual(row["status"], "ambiguous")
+                self.assertIn("noise", row["reason"])
+                self.assertEqual(row["noise"][0]["probe"], body)
+                self.assertEqual(rest.summarize([row])["status"], "ambiguous")
+
+    def test_structural_noise(self):
+        session = Mock()
+        session.profile.xml_version = "2.22"
+        def batch(forms):
+            return {n: dict(raw_body="{r,{{a,b},z}}" if n.startswith("Alias") else "{r,{{a},{z}}}")
+                    for n in forms}, {}
+        session.run_batch.side_effect = batch
+        case = next(c for c in self.cases if c.host == "Form")
+        result = rest.calibrate(session, [case])["Form"]
+        self.assertEqual(result["paths"], [])
+        self.assertEqual(result["unstable"], ["[1][0]", "[1][1]"])
+        a = dict(raw_body="{r,{{a},{z}}}", exported_xml=case.control)
+        b = dict(raw_body="{r,{{a,b},{z}}}", exported_xml=case.variant)
+        row = rest.measure(case, a, b, None, result)
+        self.assertEqual(row["status"], "ambiguous")
+        self.assertEqual(row["noise"][0]["kind"], "region")
+        self.assertIn("noise", row["reason"])
+
+    def test_form_content_omission_is_not_default(self):
+        changed = BodyTests().row("{r,{a}}", "{r,{b}}")
+        omitted = BodyTests().row("{r,{a}}", "{r,{a}}", label="B")
+        for kind in ("Picture", "LocalStringMapEntry"):
+            result = rest.summarize([dict(r, modelType=kind) for r in (changed, omitted)])
+            self.assertEqual(result["observedDefaults"], [])
+
+    def test_shape_kept_on_second_attempt_for_all(self):
+        cases = [c for c in self.cases if c.host == "Form"]
+        session = Mock()
+        def batch(forms):
+            return {n: dict(raw_body="{r,{b}}" if 'InterfaceType="Taxi"' in xml else "{r,{a}}",
+                            exported_xml=xml if 'InterfaceType="Taxi"' in xml else cases[0].control)
+                    for n, xml in forms.items()}, {}
+        session.run_batch.side_effect = batch
+        rows = list(rest.paired(session, cases))
+        self.assertEqual({r["xmlTag"] for r in rows}, {"@InterfaceType"})
+        self.assertEqual(rest.summarize(rows)["observedDefaults"], ["enum_Any", "enum_Standard"])
+        self.assertTrue(all(len(r["attempts"]) == 2 for r in rows))
