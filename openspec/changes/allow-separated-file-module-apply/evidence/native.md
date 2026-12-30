@@ -13,7 +13,7 @@ Windows x64. The report concerns macOS arm64, ERP and 8.3.27.2490. The independe
 
 Both releases of the platform produced uppercase restored registry names. The four empty tables have a _DATASEPARATIONUSE53 Boolean and nullable _FLD54 numeric(7,0) suffix. The two Info tables have unique _S_HPK@ (separator, ID) and _S_PK (ID) indexes. The two Restruct tables have nonunique _1 (separator, data ID) and _2 (data ID, type) indexes. The test varies the system table allocation numbers independently of those names.
 
-On both profiles the released converter refused with "first File publication has an unsupported _EXTENSIONSINFO registry layout". The patched debug executable (SHA-256 f70f33ef86d3f76f79e81394dad44819a0579c0266d60d00308e6dea6611d5db) and native apply succeeded on the same staged input. All eight native export files matched byte for byte for each pair, including ConfigDumpInfo.xml. Compared with the initial export only the module and ConfigDumpInfo.xml changed. DBSCHEMA bytes, registry columns and indexes were preserved, ConfigSave emptied and repeat apply did not change the .1CD hash.
+On both profiles the released converter refused with "first File publication has an unsupported _EXTENSIONSINFO registry layout". The patched debug executable at 844e0c72b (SHA-256 9f6dd301a9c25691228fce5ddd6cf97e9ae9b5b5edb391e022e9790068b7c191) and native apply succeeded on the same staged input. All eight native export files matched byte for byte for each pair, including ConfigDumpInfo.xml. Compared with the initial export only the module and ConfigDumpInfo.xml changed. DBSCHEMA bytes, registry columns and indexes were preserved, ConfigSave emptied and repeat apply did not change the .1CD hash.
 
 | Platform | Exported module SHA-256 |
 | --- | --- |
