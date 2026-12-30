@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+import zipfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -284,7 +285,7 @@ def marker(case, before, after, prefix, change):
 def measure(case, control, variant, error, noise=()):
     result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
                   xmlTag=case.tag, label=case.label, xml=case.fragment,
-                  shapeEvidence=case.evidence, context=case.control, inputSha256=fo.sha256_text(case.variant),
+                  shapeEvidence=case.evidence, inputSha256=fo.sha256_text(case.variant),
                   controlSha256=fo.sha256_text(case.control))
     if control:
         result["controlBodySha256"] = fo.sha256_text(control["raw_body"])
@@ -734,21 +735,70 @@ CANDIDATES = {
 }
 
 
+class Domains(dict):
+    def __init__(self):
+        super().__init__()
+        self.sources = {}
+        self.extra = {}
+
+    def declare(self, name, labels, source):
+        self[name] = labels
+        self.sources[name] = source
+        self.extra.pop(name, None)
+
+
+def installed_domains(plugins):
+    jars = list(plugins.glob("com._1c.g5.v8.dt.form.model_*.jar"))
+    if len(jars) != 1:
+        raise ValueError("expected one installed form model")
+    # OSGi bundle versions can differ from the EDT product release.
+    version = re.search(r"(?<!\d)(20\d\d\.\d+(?:\.\d+)?(?:\+\d+)?)",
+                        plugins.parent.name) or re.search(r"_(20\d\d\.\d+(?:\.\d+)?(?:\+\d+)?)", jars[0].name)
+    if not version or tuple(map(int, version[1].split("+")[0].split(".")[:2])) < (2025, 1):
+        raise ValueError("unknown or unsupported EDT release")
+    with zipfile.ZipFile(jars[0]) as archive:
+        source = archive.read("model/Form.xcore").decode("utf-8-sig")
+    # The phase 0 line reader silently drops inline literals and unrecognized
+    # syntax. Refuse incomplete declarations instead of marking them complete.
+    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+    source = re.sub(r"@\w+(?:\.\w+)*(?:\([^)]*\))?", "", source)
+    enums = {}
+    for name, body in re.findall(r"\benum\s+\^?(\w+)\s*\{([^{}]*)\}", source):
+        labels = []
+        for line in re.split(r"[,\n]", body):
+            if not line.strip():
+                continue
+            m = re.fullmatch(r'\^?(\w+)(?:\s+as\s+"([^"]+)")?(?:\s*=\s*-?\d+)?', line.strip())
+            if not m:
+                raise ValueError("unknown enum syntax in " + name)
+            labels.append(m[2] or m[1])
+        if not labels or len(set(labels)) != len(labels) or name in enums:
+            raise ValueError("invalid enum " + name)
+        enums[name] = labels
+    if not enums or len(enums) != len(re.findall(r"\benum\s+\^?\w+\s*\{", source)):
+        raise ValueError("incomplete Form.xcore declarations")
+    return "Form.xcore " + version[1], enums
+
+
 def domains(plugins=None):
-    literals = {k: v.split() for k, v in CANDIDATES.items()}
+    literals = Domains()
+    for name, labels in CANDIDATES.items():
+        literals.declare(name, labels.split(), "candidate")
     for features in read(MATRIX)["platforms"][0]["properties"].values():
         for rec in features.values():
             labels = [x[5:] for x in rec.get("probes", {}) if x.startswith("enum_")]
             if labels:
-                literals[rec["modelType"]] = labels
-    literals["ManagedFormFieldType"] = list(dict.fromkeys(
-        literals["ManagedFormFieldType"] + [k for k, cls, _ in fo.CONTROL_KIND_TEMPLATES
-                                            if cls == "Field"]))
+                source = "matrix, possibly cut at 12" if len(labels) == 12 else "matrix"
+                literals.declare(rec["modelType"], labels, source)
+    field = "ManagedFormFieldType"
+    extra = [k for k, cls, _ in fo.CONTROL_KIND_TEMPLATES if cls == "Field" and k not in literals[field]]
+    if extra:
+        literals.extra[field] = dict.fromkeys(extra, "candidate")
+        literals[field].extend(extra)
     if plugins is not None:
-        declared = fo.extract_clean_enum_literals_from_edt(plugins)
-        if not declared:
-            raise ValueError("Form.xcore enum declarations unavailable")
-        literals.update({name: values for name, values in declared.items() if values})
+        source, declared = installed_domains(plugins)
+        for name, values in declared.items():
+            literals.declare(name, values, source)
     return literals
 
 
@@ -1081,7 +1131,9 @@ def manifest(args):
     profiles = [profile(item, args.ibcmd_root) for item in args.platforms]
     if len({p.version for p in profiles}) != len(profiles):
         raise ValueError("duplicate build")
-    return dict(batchSize=args.batch_size, enums=domains(args.edt_plugins_dir),
+    enums = domains(args.edt_plugins_dir)
+    return dict(batchSize=args.batch_size, enums=enums, enumSources=enums.sources,
+                literalSources=enums.extra,
                 platforms=[dict(platform=p.version, xmlVersion=p.xml_version,
                                 compatibilityMode=p.compat_mode, ibcmdSha256=fo.sha256_file(p.ibcmd_path))
                            for p in profiles],
@@ -1131,32 +1183,38 @@ def assemble(info, rows):
                 canonicalTagOrders={h: fo.merge_tag_orders(seq) for h, seq in orders.items()})
 
 
-def result_file(work, meta):
-    builds = "-".join(p["platform"] for p in meta["platforms"])
-    return work / f"form-oracle-rest-{builds}.json"
+def result_file(work, info):
+    return work / f"form-oracle-rest-{info['platform']}.json"
 
 
 def build(work, meta, plan):
-    platforms = []
     summary = ["# Managed form measurements", "", f"Catalogue features: {len(plan)}", ""]
     for info in meta["platforms"]:
         cases = generate(plan, info["xmlVersion"], meta["enums"])
         rows = collect(None, cases, work / info["platform"], meta["batchSize"])
         platform = assemble(info, rows)
         platform["noise"] = read(work / info["platform"] / "noise.json")
-        platforms.append(platform)
+        for record in platform["records"]:
+            kind = record["modelType"]
+            if kind in meta["enumSources"]:
+                record["enumSource"] = meta["enumSources"][kind]
+                if kind in meta["literalSources"]:
+                    record["literalSources"] = meta["literalSources"][kind]
+        controls = {fo.sha256_text(c.control): c.control for c in cases}
+        report = dict(schemaVersion=2, features=plan, platforms=[platform], provenance=meta["sources"],
+                      controls=controls, enumSources=meta["enumSources"], enumDomains=meta["enums"],
+                      literalSources=meta["literalSources"])
+        save(result_file(work, info), report)
         summary.extend(["## " + info["platform"], "", f"Probes: {len(rows)}", ""])
         summary.extend(f"- {k}: {n}" for k, n in sorted(platform["stats"].items()))
         summary.append("")
-    report = dict(schemaVersion=1, features=plan, platforms=platforms, provenance=meta["sources"])
-    save(result_file(work, meta), report)
     (work / "summary.md").write_bytes("\n".join(summary).encode())
 
 
 def sample(records):
     """Select at least one twentieth of both host pairs and distinct features."""
     measured = [(r["hostKind"], r["feature"]) for r in records
-                if r["status"] in ("measured", "multi_slot")]
+                if r["status"] in ("measured", "multi_slot", "region")]
     if not measured:
         raise ValueError("no measurements to verify")
     ranked = sorted(measured, key=lambda pair: fo.sha256_text("/".join(pair)))
@@ -1187,6 +1245,13 @@ def reference_cases(platform):
                 selected[key] = row
                 if len(selected) == 60:
                     break
+    # Successful measurements alone do not exercise the refusal comparison.
+    refused = set()
+    for cls, features in sorted(platform["properties"].items()):
+        for name, row in sorted(features.items()):
+            if row.get("summary") == "rejected_by_platform" and row["hostKind"] not in refused:
+                selected[cls + "." + name] = row
+                refused.add(row["hostKind"])
     cases = []
     version = platform["xmlVersion"]
     for key, row in selected.items():
@@ -1201,53 +1266,99 @@ def reference_cases(platform):
     return selected, cases
 
 
-def compare_reference(session, reference):
+def comparable(row, noise):
+    # Raw body hashes include calibrated volatility. Retain every stable
+    # difference, including changes outside the matched record.
+    ignored = {"message", "noise"}
+    if noise:
+        ignored.update(("bodySha256", "controlBodySha256"))
+    if isinstance(row, list):
+        return [comparable(item, noise) for item in row]
+    if isinstance(row, dict):
+        return {k: comparable(v, noise) for k, v in row.items() if k not in ignored}
+    return row
+
+
+def difference_kind(case, expected, actual):
+    for field in ("status", "reasonClass"):
+        if expected.get(field) != actual.get(field):
+            return field
+    if expected.get("diffs") != actual.get("diffs"):
+        if case.kind in ("Command", "AbstractDataPath", "FormItem", "FunctionalOption",
+                         "FormTypeLink", "FormChoiceParameterLink", "TypeDescription") or any(
+                fo.UUID_RE.fullmatch(d[k]) for row in (expected, actual)
+                for d in row.get("diffs", []) for k in ("control", "probe")):
+            return "reference_representation"
+        return "storage"
+    return "observation"
+
+
+def reference_difference(case, expected, actual):
+    status = {"no_storage_change": "unchanged", "refused": "rejected_by_platform"}
+    prior = dict(expected)
+    current = dict(status=status.get(actual["status"], actual["status"]))
+    if "error" in prior:
+        prior.setdefault("reasonClass", reason_class(prior.pop("error")))
+    if "reasonClass" in actual:
+        current["reasonClass"] = actual["reasonClass"]
+    if "diffs" in actual:
+        value = next(iter(actual["xmlValues"]), None)
+        if value and value.startswith("<"):
+            node = ET.fromstring(value)
+            if (node.text or "").strip():
+                value = node.text.strip()
+        current.update(xmlExport=actual["xmlExport"], xmlValue=value, diffs=actual["diffs"])
+    if actual.get("outsideRecord"):
+        current["outsideRecord"] = actual["outsideRecord"]
+    if current == prior:
+        return None
+    return dict(feature=case.key, hostKind=case.host, label=case.label,
+                kind=difference_kind(case, prior, current), expected=prior, observed=current)
+
+
+def compare_reference(session, reference, directory):
     selected, cases = reference_cases(reference)
     differences = []
-    for case in cases:
+    for case, actual in zip(cases, collect(session, cases, directory, 1), strict=True):
         expected = selected[case.key]["probes"][case.label]
-        actual, = paired(session, [case])
-        prior = dict(expected)
-        status = {"no_storage_change": "unchanged", "refused": "rejected_by_platform"}
-        current = dict(status=status.get(actual["status"], actual["status"]))
-        if "diffs" in actual:
-            current.update(xmlExport=actual["xmlExport"],
-                           xmlValue=next(iter(actual["xmlValues"]), None), diffs=actual["diffs"])
-        else:
-            current["error"] = actual.get("message", actual.get("reason"))
-        if current != prior:
-            differences.append(dict(feature=case.key, hostKind=case.host, label=case.label,
-                                    expected=prior, observed=current))
+        delta = reference_difference(case, expected, actual)
+        if delta:
+            differences.append(delta)
     return dict(features=sorted(selected), probes=len(cases), differences=differences)
 
 
 def verify(args, meta, plan):
-    report = read(result_file(args.work, meta))
     reference = read(MATRIX)["platforms"][0]
     checks = []
     failed = False
-    for info, platform in zip(meta["platforms"], report["platforms"], strict=True):
+    for info in meta["platforms"]:
+        file = result_file(args.work, info)
+        platform, = read(file)["platforms"]
+        if any(platform[k] != v for k, v in info.items()):
+            raise ValueError("verification build mismatch")
+        directory = args.work / info["platform"] / ("verify-" + fo.sha256_file(file))
+        directory.mkdir(exist_ok=True)
         session = open_session(args, info)
         try:
+            session.noise = platform["noise"]
             chosen = sample(platform["records"])
             records = {(r["hostKind"], r["feature"]): r for r in platform["records"]}
             differences = []
-            count = 0
-            for case in generate(plan, info["xmlVersion"], meta["enums"]):
-                pair = (case.host, case.key)
-                if pair not in chosen:
-                    continue
-                expected = records[pair]["probes"][case.label]
-                actual, = paired(session, [case])
-                count += 1
-                if expected != actual:
+            cases = [c for c in generate(plan, info["xmlVersion"], meta["enums"])
+                     if (c.host, c.key) in chosen]
+            rows = collect(session, cases, directory / "sample", 1)
+            for case, actual in zip(cases, rows, strict=True):
+                expected = records[case.host, case.key]["probes"][case.label]
+                paths = session.noise[case.host]["paths"]
+                if comparable(expected, paths) != comparable(actual, paths):
                     differences.append(dict(feature=case.key, hostKind=case.host, label=case.label,
+                                            kind=difference_kind(case, expected, actual),
                                             expected=expected, observed=actual))
-            result = dict(platform=info["platform"], sample=sorted(chosen), probes=count,
+            result = dict(platform=info["platform"], sample=sorted(chosen), probes=len(cases),
                           differences=differences)
             failed |= bool(differences)
             if info["platform"] == reference["platform"]:
-                result["phase0"] = compare_reference(session, reference)
+                result["phase0"] = compare_reference(session, reference, directory / "phase0")
                 failed |= bool(result["phase0"]["differences"])
             checks.append(result)
         finally:
@@ -1279,12 +1390,13 @@ def main(argv=None):
         parser.error("invalid size, space or timeout")
     plan = inventory()
     if args.action == "plan":
-        cases = generate(plan, "2.20", domains(args.edt_plugins_dir))
+        enums = domains(args.edt_plugins_dir)
+        cases = generate(plan, "2.20", enums)
         batches = (len(cases) + args.batch_size - 1) // args.batch_size
         print(json.dumps(dict(groups=Counter(r["group"] for r in plan.values()),
                               accounts=Counter(r["account"] for r in plan.values()),
                               probes=len(cases), callsWithoutRetriesPerBuild=batches * 6,
-                              features=plan), indent=2))
+                              enumSources=enums.sources, literalSources=enums.extra, features=plan), indent=2))
         return 0
     args.work = args.work.absolute()
     prepare(args.work, getattr(args, "min_free_gb", 0))

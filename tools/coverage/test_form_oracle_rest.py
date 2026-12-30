@@ -240,6 +240,45 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(props["Button", "Button.representation"]["slotPaths"], ["[2][5]"])
         self.assertEqual(rest.main(["verify", *self.native]), 0)
 
+    def test_per_build_controls(self):
+        other = "8.5.4." + "8888"
+        root = Path(self.native[self.native.index("--ibcmd-root") + 1])
+        exe = root / other / "bin/ibcmd.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"writer")
+        rest.main(["run", *self.native, "--platforms", self.spec, other + ":2.22"])
+        rest.main(["build", *self.common])
+        files = sorted(self.work.glob("form-oracle-rest-*.json"))
+        self.assertEqual(len(files), 2)
+        for file in files:
+            report = rest.read(file)
+            platform, = report["platforms"]
+            self.assertEqual(file.name, "form-oracle-rest-" + platform["platform"] + ".json")
+            self.assertIn("ButtonRepresentation", report["enumSources"])
+            for record in platform["records"]:
+                for row in record["probes"].values():
+                    self.assertNotIn("context", row)
+                    digest = row["controlSha256"]
+                    self.assertEqual(rest.fo.sha256_text(report["controls"][digest]), digest)
+            self.assertEqual(file.read_bytes().count(b"<?xml"), len(report["controls"]))
+
+    def test_verify_resume(self):
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        rest.main(["build", *self.common])
+        original = rest.paired
+        done = []
+        def interrupted(session, cases):
+            if len(done) == 2:
+                raise InterruptedError()
+            done.append(cases[0].name)
+            yield from original(session, cases)
+        with patch.object(rest, "paired", interrupted), self.assertRaises(InterruptedError):
+            rest.main(["verify", *self.native])
+        with patch.object(rest, "paired", wraps=original) as replay:
+            self.assertEqual(rest.main(["verify", *self.native]), 0)
+            self.assertTrue(replay.called)
+            self.assertFalse(set(done) & {call.args[1][0].name for call in replay.call_args_list})
+
     def test_interference(self):
         with patch.object(FakeIbcmd, "interference", True):
             rest.main(["run", *self.native, "--platforms", self.spec])
@@ -252,7 +291,8 @@ class ReplayTests(unittest.TestCase):
     def test_stratification(self):
         ref = rest.read(rest.MATRIX)["platforms"][0]
         selected, cases = rest.reference_cases(ref)
-        self.assertGreaterEqual(len(selected), 60)
+        self.assertGreaterEqual(sum(r["summary"] != "rejected_by_platform" for r in selected.values()), 60)
+        self.assertTrue(any(r["summary"] == "rejected_by_platform" for r in selected.values()))
         self.assertEqual({case.host for case in cases},
                          {r["hostKind"] for fs in ref["properties"].values()
                           for r in fs.values() if "probes" in r})
@@ -582,3 +622,48 @@ class ProcessTests(unittest.TestCase):
         row = rest.measure(case, a, b, None, ["[1][0]", "[1][1]"])
         self.assertEqual(row["status"], "no_storage_change")
         self.assertEqual(len(row["noise"]), 2)
+
+
+class ProvenanceTests(unittest.TestCase):
+    def test_domains(self):
+        import zipfile
+        enums = rest.domains()
+        self.assertEqual(enums.sources["AutofillHint"], "matrix, possibly cut at 12")
+        self.assertEqual(enums.sources["ButtonRepresentation"], "candidate")
+        self.assertEqual(enums.sources["CurrentRowUse"], "matrix")
+        with tempfile.TemporaryDirectory() as tmp:
+            plugins = Path(tmp) / "1c-edt-2026.1.2+7" / "plugins"
+            plugins.mkdir(parents=True)
+            jar = plugins / "com._1c.g5.v8.dt.form.model_1.2.3.jar"
+            with zipfile.ZipFile(jar, "w") as archive:
+                archive.writestr("model/Form.xcore", 'enum AutofillHint {\n^One as "First" = 1,\n'
+                                 + ",\n".join("Value" + str(i) for i in range(16)) + "\n}")
+            enums = rest.domains(plugins)
+            self.assertEqual(enums.sources["AutofillHint"], "Form.xcore 2026.1.2+7")
+            self.assertEqual(len(enums["AutofillHint"]), 17)
+            self.assertEqual(enums["AutofillHint"][0], "First")
+
+    def test_reference_comparison(self):
+        c = rest.Case("Button.commandName", "Button", "Command", "CommandName", "link", "", "", "")
+        expected = dict(status="rejected_by_platform", error="unknown property in form A")
+        actual = dict(status="refused", message="unknown property in form B", reasonClass="unknown property")
+        self.assertIsNone(rest.reference_difference(c, expected, actual))
+        actual.update(reasonClass="bad value")
+        self.assertEqual(rest.reference_difference(c, expected, actual)["kind"], "reasonClass")
+        actual.update(status="control_refused")
+        self.assertEqual(rest.reference_difference(c, expected, actual)["kind"], "status")
+        expected = dict(status="measured", xmlExport="present", xmlValue="Form.Command.Run",
+                        diffs=[dict(path="[x]", control="0", probe="43")])
+        actual = dict(status="measured", xmlExport="present", xmlValues=["Form.Command.Run"],
+                      diffs=[dict(path="[x]", control="0", probe=str(rest.uuid.uuid4()))])
+        difference = rest.reference_difference(c, expected, actual)
+        self.assertEqual(difference["kind"], "reference_representation")
+        self.assertNotEqual(difference["expected"], difference["observed"])
+
+    def test_replay_ignores_only_noise(self):
+        a = dict(status="measured", diffs=[dict(path="[x]", control="0", probe="43")],
+                 bodySha256="a", noise=[dict(path="[y]", probe="one")])
+        b = dict(a, bodySha256="b", noise=[dict(path="[y]", probe="two")])
+        self.assertEqual(rest.comparable(a, ["[y]"]), rest.comparable(b, ["[y]"]))
+        b["diffs"] = []
+        self.assertNotEqual(rest.comparable(a, ["[y]"]), rest.comparable(b, ["[y]"]))
