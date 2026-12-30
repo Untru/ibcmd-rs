@@ -544,8 +544,9 @@ def subtree(node):
 #   behind it -- a table's properties and a form root's.
 #
 # A pair value is always a typed value: a list led by one of the quoted type
-# letters. Only the count, the keys and the values decide that a list is a
-# bag; the feature that stores it never does.
+# letters. A version and an ordered list can look just like count and pairs.
+# Only read bags at the declared (record path, count member) for each host.
+BAG_PLACES = {"Form": ("", 18), "Table": ("", 54), "Attribute": ("[14]", 1)}
 
 #: The quoted first members a stored typed value can begin with.
 VALUE_TYPES = frozenset({"S", "N", "B", "#", "U", "D", "R", "L"})
@@ -580,7 +581,7 @@ def bag_entries(node, start, count, *, named):
         if not typed_value(value):
             return None
         if named:
-            if not isinstance(key, fo.BraceString):
+            if not isinstance(key, fo.BraceString) or not key.value:
                 return None
         else:
             if not isinstance(key, str) or not key.isdigit():
@@ -612,7 +613,7 @@ def named_bag(node):
     return bag_entries(node, 1, int(count), named=True)
 
 
-def bag_starts(node):
+def bag_starts(node, start=None):
     """Every member index at which `node` declares a numbered bag.
 
     A count of zero is a start too, so an empty bag on one side can meet the
@@ -620,7 +621,10 @@ def bag_starts(node):
     anything but ascending integer keys and typed values is not a start.
     """
     starts = {}
-    for index, member in enumerate(node):
+    for index in range(len(node)) if start is None else (start,):
+        if index >= len(node):
+            continue
+        member = node[index]
         if not isinstance(member, str) or not member.isdigit():
             continue
         pairs = bag_entries(node, index, int(member), named=False)
@@ -629,7 +633,7 @@ def bag_starts(node):
     return starts
 
 
-def inline_bag(before, after):
+def inline_bag(before, after, start=None):
     """The one numbered bag both records declare at the same start, with a change.
 
     The start must be the same member on both sides: a number that only one
@@ -637,7 +641,7 @@ def inline_bag(before, after):
     explains no change and is skipped. Two starts that both explain one change
     are not a guess, so the walk refuses them.
     """
-    left, right = bag_starts(before), bag_starts(after)
+    left, right = bag_starts(before, start), bag_starts(after, start)
     found = []
     for start in sorted(set(left) & set(right)):
         if not left[start] and not right[start]:
@@ -669,7 +673,7 @@ def names_wire(names):
     return "{" + ",".join(json.dumps(name, ensure_ascii=False) for name in names) + "}"
 
 
-def bag_diff(control, probe, path=""):
+def bag_diff(control, probe, path="", *, host=None):
     """Positional changes outside a bag; inside one, one change per bag key.
 
     An inserted pair shifts every later position, so a positional comparison
@@ -678,6 +682,14 @@ def bag_diff(control, probe, path=""):
     the record behind the bag is compared at its own place, without the shift.
     """
     positional, bags = [], []
+    # A standalone inline bag can be compared without a host. Measurements
+    # always supply the host, including hosts with no bag.
+    local = HOST_TAG.get(host, host)
+    if host in ("CommandInterfaceForm", "ConditionalAppearanceForm"):
+        local = host
+    if host is not None and local not in BAG_PLACES:
+        return diff(control, probe, path), []
+    bag_path, count = BAG_PLACES.get(local, ("", None))
 
     def visit(before, after, path):
         if before == after:
@@ -685,12 +697,16 @@ def bag_diff(control, probe, path=""):
         if not isinstance(before, list) or not isinstance(after, list):
             positional.extend(diff(before, after, path))
             return
-        named_before, named_after = named_bag(before), named_bag(after)
-        if named_before is not None and named_after is not None:
-            visit(before[0], after[0], f"{path}[0]")
-            bags.extend(bag_changes(path, 1, named_before, named_after))
-            return
-        found = inline_bag(before, after)
+        found = None
+        if path == bag_path:
+            if local == "Attribute":
+                named_before, named_after = named_bag(before), named_bag(after)
+                if named_before is not None and named_after is not None:
+                    visit(before[0], after[0], f"{path}[0]")
+                    bags.extend(bag_changes(path, count, named_before, named_after))
+                    return
+            else:
+                found = inline_bag(before, after, count)
         if found is None:
             if len(before) != len(after):
                 positional.extend(diff(before, after, path))
@@ -935,9 +951,21 @@ def measure(case, control, variant, error, noise=()):
             raise Uncertain("record moved")
         outside = [d for d in whole if not d["path"].startswith(left)]
         ignored = {d["path"] for d in result["noise"] if d not in whole}
-        positional, bags = bag_diff(a, b) if case.bags else (diff(a, b), [])
+        positional, bags = bag_diff(a, b, host=case.host) if case.bags else (diff(a, b), [])
         changes = [d for d in positional if left + d["path"] not in ignored]
         bags = [d for d in bags if left + d["path"] not in ignored]
+        # A positional region can still contain an encoded document. Keep
+        # its digest out of the bag index and its bytes out of the report.
+        document_region = False
+        for change in changes:
+            if case.bags and change.get("kind") == "region":
+                for side in ("control", "probe"):
+                    members = fo.parse_brace_ast(change[side])
+                    for i, member in enumerate(members):
+                        if value_document(member):
+                            members[i] = fo.BraceString("sha256:" + fo.sha256_text(wire(member)))
+                            document_region = True
+                    change[side] = wire(members)
         result.update(outsideRecord=outside, diffs=changes)
         if bags:
             result["bagDiffs"] = bags
@@ -951,7 +979,7 @@ def measure(case, control, variant, error, noise=()):
             witness = marker(case, before, after, left, region)
             if witness:
                 region["marker"] = witness
-        if not outside and not any(d["kind"] == "bagDocument" for d in bags):
+        if not outside and not document_region and not any(d["kind"] == "bagDocument" for d in bags):
             # Checkpoint only. A later region can require the original list
             # even from a probe that left every value unchanged. A container
             # around a document would publish the original base64 again.
@@ -1029,6 +1057,24 @@ def classify_refusal(row, domain):
     return row
 
 
+def dropped_check_state(row):
+    return (row["feature"] == "ValueListItem.checkState" and row["hostKind"] == "MobileCommandBarForm"
+            and row["status"] == "no_storage_change")
+
+
+def reciprocal_command_types(rows):
+    """Type is required. Each literal must be the other's exact control."""
+    if (len(rows) != 2 or {r["label"] for r in rows} != {"enum_Auto", "enum_Added"}
+            or not all(r["feature"] == "FormCommandInterfaceItem.type" and r["xmlTag"] == "Type"
+                       and r["status"] == "measured" and not r.get("bagDiffs")
+                       and len(r["diffs"]) == 1 for r in rows)):
+        return False
+    a, b = rows
+    change, = a["diffs"]
+    return (a["controlSha256"] == b["inputSha256"] and b["controlSha256"] == a["inputSha256"]
+            and b["diffs"] == [dict(path=change["path"], control=change["probe"], probe=change["control"])])
+
+
 def summarize(rows):
     first = rows[0]
     rows = [classify_refusal(r, rows) for r in rows]
@@ -1051,6 +1097,8 @@ def summarize(rows):
     for field in ("repetitionCount", "typeChanges", "hungSide"):
         if details := {r["label"]: r[field] for r in rows if field in r}:
             result[field] = details
+    if all(map(dropped_check_state, rows)) and all(t["status"] == "no_storage_change" for t in trials):
+        return dict(result, status="no_storage_change", reason="accepted, not stored in this host")
     if first["label"].startswith("enum_") and all(r["status"] in ("refused", "not_probed") for r in rows):
         for key in ("message", "reasonClass"):
             if details := sorted({r[key] for r in [*rows, *trials] if r.get(key)}):
@@ -1096,13 +1144,16 @@ def summarize(rows):
         if len({d["control"] for d in edits}) == 1 and len({d["probe"] for d in edits}) > 1:
             return dict(result, status="ambiguous", reason="varying probe on calibration noise " + path)
     shapes = {(r["xmlTag"], r.get("controlSha256")) for r in accepted}
-    # Different singleton names require different controls. Only the same
-    # handler transition may be combined across their independently matched pairs.
+    # Different singleton names require the same handler transition.
     if len(shapes) > 1 and not all(
             r["feature"] == EVENT_HANDLER and len(r.get("eventNames", [])) == 1 and
             r.get("eventBindings") == [[[r["eventNames"][0], h]] for h in ("HandleA", "HandleB")]
             for r in accepted):
-        return dict(result, status="ambiguous", reason="different shapes or controls")
+        if not reciprocal_command_types(accepted):
+            return dict(result, status="ambiguous", reason="different shapes or controls")
+        # Map both literals relative to Auto, keeping both original pairs in probes.
+        added, auto = sorted(accepted, key=lambda r: r["label"])
+        accepted = [added, dict(auto, diffs=[])]
     if accepted:
         result["xmlTag"] = accepted[0]["xmlTag"]
     control, values, markers = {}, {}, {}
@@ -2002,7 +2053,7 @@ def attempt_details(row):
 
 
 def finish_shape(row, attempts, decided):
-    if (not decided and "controlBodySha256" in row and
+    if (not decided and "controlBodySha256" in row and not dropped_check_state(row) and
             not (row["status"] == "no_storage_change" and row.get("xmlExport") == "omitted"
                  and not any(v.get("xmlExport") == "present" for v in attempts))):
         row.update(status="not_probed", reason="no accepted XML shape")
@@ -3220,6 +3271,36 @@ def event_evidence(rows):
     return events
 
 
+def apply_place(record, spec):
+    places = spec["place"].get(record["hostKind"], [])
+    record.update(place=places, note=spec["note"])
+    regions = {}
+    for label, row in record["probes"].items():
+        for trial in (row, *row.get("attempts", [])):
+            paths = [bag_key(d) for d in trial.get("bagDiffs", [])]
+            for edit in trial.get("diffs", []):
+                path = edit["path"]
+                # An inline region is reported against its parent list.
+                if spec.get("regionStart") and edit.get("kind") == "region":
+                    if edit["slide"] == [edit["start"]] * 2:
+                        path += f"[{edit['start']}]"
+                        if trial is row:
+                            regions[label] = edit
+                paths.append(path)
+            for path in paths:
+                if not any(path == p or path.startswith((p + "[", p + ".")) for p in places):
+                    return f"{label}: change outside declared place at {path or 'record root'}"
+            if trial.get("outsideRecord"):
+                return f"{label}: change outside record at " + trial["outsideRecord"][0]["path"]
+    if record["status"] in ("measured", "multi_slot", "measured_container"):
+        record["status"] = record["summary"] = "measured_container"
+        if len(places) == 1:
+            record["containerSlot"], = places
+        if regions:
+            record["containerControl"] = next(iter(regions.values()))["control"]
+            record["containerValues"] = {k: d["probe"] for k, d in regions.items()}
+
+
 def assemble(info, rows, plan=None, scene=None):
     groups, orders = {}, {}
     missing = {r["hostKind"]: r for r in rows if r.get("hostCheck") or r["status"] == "host_not_stored"}
@@ -3254,6 +3335,11 @@ def assemble(info, rows, plan=None, scene=None):
                 raise ValueError("observation outside inventory")
             continue
         rec = summarize(group)
+        if plan and "place" in plan[key]:
+            if conflict := apply_place(rec, plan[key]):
+                rec.update(status="ambiguous", reason=conflict)
+                rec.pop("summary", None)
+                rec.pop("bagKeyFeatures", None)
         if key != "Decoration.formatted" or rec["xmlTag"] == "Title":
             rec["xmlTag"] += FACETS.get(key, "")
         rec["features"] = dict.fromkeys(aliases.get((host, key), [key]), "alias")
@@ -3472,7 +3558,10 @@ def build(work, meta, out, additional=()):
             if version in reports:
                 raise ValueError("duplicate build")
             rows, noise, controls = reconstruct(source / version)
-            platform = assemble(info, rows, inputs["inventory"], inputs.get("scene"))
+            inventory = inputs["inventory"]
+            if inputs.get("scene"):
+                inventory = scene_module().with_places(inventory)
+            platform = assemble(info, rows, inventory, inputs.get("scene"))
             event_index = source / version / "events" / "index.json"
             if event_index.exists():
                 platform["eventSources"] = read(event_index)["sources"]
@@ -3484,7 +3573,7 @@ def build(work, meta, out, additional=()):
                     record["enumSource"] = enum_sources[kind]
                     if kind in inputs["literalSources"]:
                         record["literalSources"] = inputs["literalSources"][kind]
-            reports[version] = dict(schemaVersion=5, features=inputs["inventory"], platforms=[platform],
+            reports[version] = dict(schemaVersion=5, features=inventory, platforms=[platform],
                                     provenance=inputs["sources"], builder=builder, controls=controls,
                                     enumSources=enum_sources, enumDomains=inputs["enums"],
                                     literalSources=inputs["literalSources"])

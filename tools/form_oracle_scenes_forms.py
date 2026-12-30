@@ -57,20 +57,58 @@ COMMANDS = {
 }
 
 MOBILE = "MobileDeviceCommandBarContent"
+ITEM_CONTAINERS = {"InputField": "ChoiceList/Item", "MobileCommandBarForm": MOBILE + "/Item"}
 VALUES = {
     "ValueListExtInfo.itemValueType": ("ValueListAttribute", "Settings"),
     "Form.mobileDeviceCommandBarContent": ("MobileCommandBarForm", MOBILE),
     "ValueListItem.value": ("MobileCommandBarForm", "Value", MOBILE + "/Item"),
-    "ValueListItem.presentation": ("MobileCommandBarForm", "Presentation", MOBILE + "/Item"),
-    "ValueListItem.checkState": ("MobileCommandBarForm", "CheckState", MOBILE + "/Item"),
     "InputFieldExtInfo.choiceForm": ("InputField", "ChoiceForm"),
     "AccountTypeValue.value": ("InputField", "Value", "ChoiceList/Item/Value"),
     "Form.conditionalAppearance": ("ConditionalAppearanceForm", "ConditionalAppearance", "Attributes"),
     GEO + "borderColor": ("GeographicalSchemaField", "BorderColor"),
     GEO + "output": ("GeographicalSchemaField", "Output"),
+    # Try the potentially hanging localized presentation last on each host.
+    "ValueListItem.checkState": (tuple(ITEM_CONTAINERS), "CheckState", ITEM_CONTAINERS),
+    "ValueListItem.presentation": (tuple(ITEM_CONTAINERS), "Presentation", ITEM_CONTAINERS),
 }
 
 FEATURES = {"forms": FORMS, "commands": COMMANDS, "values": VALUES}
+
+ROOT_SHIFT = " Root positions are for this control and shift with bag size and child count."
+PLACES = {
+    "Form.commandInterface": dict(place={"CommandInterfaceForm": ["[6]", "[7]"]},
+                                  note="Navigation panel and command bar. This probe fills only the panel."),
+    "FormCommandInterface.navigationPanel": dict(place={"CommandInterfaceForm": ["[6]"]},
+                                                 note="Navigation panel with its items."),
+    "FormCommandInterface.commandBar": dict(place={"CommandInterfaceForm": ["[7]"]},
+                                            note="Command bar with its items."),
+    "FormCommandInterfaceItems.cmiFragmentRecord": dict(place={"CommandInterfaceForm": ["[6][2]"]},
+                                                       note="First item record in the navigation panel."),
+    INTERFACE + "command": dict(place={"CommandInterfaceForm": ["[6][2][2]"]},
+                                note="Command id and UUID pair in the first panel item."),
+    EXCLUDED: dict(place={"Form": ["[32]"], "Table": ["[60]"]},
+                   note="Entire list of excluded commands." + ROOT_SHIFT),
+    "Form.mobileDeviceCommandBarContent": dict(place={"MobileCommandBarForm": ["[52]"]},
+                                               note="Ordered list of mobile bar items." + ROOT_SHIFT),
+    "ValueListItem.value": dict(place={"MobileCommandBarForm": ["[52][3]"]},
+                                note="Typed value of the first mobile bar item." + ROOT_SHIFT),
+    GEO + "borderColor": dict(place={"GeographicalSchemaField": ["[39][7]"]},
+                              note="Complete border colour record."),
+    "Form.conditionalAppearance": dict(place={"ConditionalAppearanceForm": ["[3][4]"]}, regionStart=True,
+                                       note="Start of conditional appearance after the attributes in this probe."),
+}
+
+
+def with_places(inventory):
+    """Supply declarations for archived scenes without replacing their probe definitions."""
+    result = dict(inventory)
+    for key, declaration in PLACES.items():
+        row = inventory.get(key, {})
+        if row.get("account") == "scene" and "place" not in row:
+            result[key] = dict(row, **declaration)
+    return result
+
+
 # Only Auto is witnessed for application mode, and mobile items in the
 # writer's census always have an empty presentation and check state zero.
 CANDIDATES = {APPLICATION, "ValueListItem.presentation", "ValueListItem.checkState",
@@ -171,7 +209,7 @@ def plan(inventory, scene):
                                    measuredHost="GeographicalSchemaField")
             else:
                 result[key] = dict(row, account=status, status=status, reason=reason)
-    return result
+    return with_places(result)
 
 
 def path_base(scene):
@@ -185,6 +223,7 @@ def path_base(scene):
 # chart-of-characteristic-types and dcs-form-list-settings-server-state.
 # SettingsStorage has just the Manager type (format-schema/settings_storage).
 CHART = "ChartOfCharacteristicTypes"
+OWNED = "OwnedProbe"
 CHOICE = "ChoiceCatalog"
 CHOICE_FORMS = ("SelectA", "SelectB")
 STORES = ("StoreA", "StoreB")
@@ -247,6 +286,9 @@ def write_metadata(src_dir, version, scene):
         add("Catalog", lists.CATALOG, lists.catalog_xml(version, lists.CATALOG))
         add("Document", "PostingProbe",
             object_xml(version, "Document", "PostingProbe", OBJECT_TYPES, DOCUMENT_PROPERTIES))
+    if scene in ("commands", "all"):
+        owners = f'<Owners><xr:Item xsi:type="xr:MDObjectRef">Catalog.{lists.CATALOG}</xr:Item></Owners>'
+        add("Catalog", OWNED, lists.catalog_xml(version, OWNED).replace("<Owners/>", owners))
     if scene == "all":
         add("Catalog", lists.OTHER_CATALOG, lists.catalog_xml(version, lists.OTHER_CATALOG))
     if scene in ("forms", "all"):
@@ -382,9 +424,11 @@ def interface_form(version, tag):
         item = HOLE
         if tag != "Item":
             parts = dict(Command="Form.Command.DoC", Type="Added", Attribute=None,
-                         CommandGroup=None, Index=None, Visible=None)
+                         CommandGroup=None, Index=None, DefaultVisible=None, Visible=None)
             if tag == "Attribute":
-                parts["Command"] = f"Catalog.{lists.CATALOG}.StandardCommand.OpenByValue"
+                parts["Command"] = f"Catalog.{OWNED}.StandardCommand.OpenByValue"
+            if tag == "Visible":
+                parts["DefaultVisible"] = "false"
             item = element("Item", "".join(HOLE if k == tag else element(k, value)
                                            for k, value in parts.items() if k == tag or value))
         tail = element("CommandInterface", element("NavigationPanel", item))
@@ -438,6 +482,8 @@ def command_cases(version, row, emit, literals):
         label = "enum_" + value if tag == "Type" else value
         text = element("xr:Common", value) if tag == "Visible" else value
         control = element("Command", "Form.Command.DoC") if tag == "Command" else ""
+        if tag == "Type":
+            control = element(tag, {"Added": "Auto", "Auto": "Added"}[value])
         emit(host, template, label, element(tag, text), control=control)
 
 
@@ -466,10 +512,15 @@ def mobile_cases(version, host, tag, emit):
         for name in BUTTONS:
             emit(host, template, name, f'<xr:Value xsi:type="xs:string">{name}</xr:Value>',
                  control='<xr:Value xsi:type="xs:string">CloseControl</xr:Value>')
-    elif tag == "Presentation":
+    else:
+        item_cases(host, template, tag, emit)
+
+
+def item_cases(host, template, tag, emit):
+    if tag == "Presentation":
         for title in ("First", "Second"):
-            emit(host, template, title, element("xr:Presentation", rest.localized(title)),
-                 control="<xr:Presentation/>", alternative=element("xr:Presentation", title))
+            emit(host, template, title, element("xr:Presentation", title),
+                 control="<xr:Presentation/>", alternative=element("xr:Presentation", rest.localized(title)))
     else:
         for state in ("1", "2"):
             emit(host, template, state, element("xr:CheckState", state),
@@ -494,8 +545,20 @@ def appearance(value):
 
 
 def value_cases(version, row, emit, literals):
-    host, = row["hosts"]
     tag = row["xmlTag"]
+    if tag in ("CheckState", "Presentation"):
+        body = ('<ChoiceList><xr:Item>'
+                + (HOLE if tag == "Presentation" else "<xr:Presentation/>")
+                + (HOLE if tag == "CheckState" else "<xr:CheckState>0</xr:CheckState>")
+                + '<xr:Value xsi:type="FormChoiceListDesTimeValue"><Presentation/>'
+                  '<Value xsi:type="xs:string">A</Value></xr:Value></xr:Item></ChoiceList>')
+        item = rest.TEMPLATES["InputField"].replace(
+            "<ContextMenu", "<DataPath>Data</DataPath>" + body + "<ContextMenu")
+        template = fo.wrap_form_xml(version, child_items=item, attributes=rest.attr("Data", 41, "xs:string"))
+        item_cases("InputField", template, tag, emit)
+        mobile_cases(version, "MobileCommandBarForm", tag, emit)
+        return
+    host, = row["hosts"]
     if host == "MobileCommandBarForm":
         mobile_cases(version, host, tag, emit)
     elif host == "ValueListAttribute":
@@ -540,9 +603,12 @@ def cases(plan, version, literals, scene):
     def emit(host, template, label, fragment, *, control="", alternative=None):
         if template.count(HOLE) != 1 or host not in row["hosts"]:
             raise ValueError("invalid scene template: " + key)
+        container = row.get("container", "")
+        if isinstance(container, dict):
+            container = container[host]
         case = rest.Case(key, host, row["modelType"], row["xmlTag"], label, fragment,
                          template.replace(HOLE, control), template.replace(HOLE, fragment),
-                         evidence=row["shapeEvidence"], container=row.get("container", ""), bags=True)
+                         evidence=row["shapeEvidence"], container=container, bags=True)
         if case.evidence == "candidate":
             if not alternative or alternative == fragment:
                 raise ValueError("missing candidate alternative: " + key)

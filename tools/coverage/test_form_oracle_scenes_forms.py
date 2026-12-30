@@ -102,7 +102,8 @@ class SceneTests(unittest.TestCase):
             "Form.mobileDeviceCommandBarContent", "ValueListItem.value",
             "ValueListItem.presentation", "ValueListItem.checkState"))
         pairs.update({("Form.settingsStorage", "Form"), ("Form.conditionalAppearance", "ConditionalAppearanceForm"),
-                      ("InputFieldExtInfo.choiceForm", "InputField"), ("AccountTypeValue.value", "InputField")})
+                      ("InputFieldExtInfo.choiceForm", "InputField"), ("AccountTypeValue.value", "InputField"),
+                      ("ValueListItem.presentation", "InputField"), ("ValueListItem.checkState", "InputField")})
         self.assertEqual(pairs, {(c.key, c.host) for c in planned("all", "2.20") if c.key not in lists.FEATURES})
 
     def test_one_property_per_probe(self):
@@ -138,7 +139,9 @@ class SceneTests(unittest.TestCase):
             self.assertEqual(cases, [c for group in rest.families(cases) for c in group])
             for group in rest.families(cases):
                 first = group[0]
-                self.assertEqual(len({c.control for c in group}), 1, first.key)
+                # A required element has no neutral control: each value is the other's.
+                controls = 2 if first.key == "FormCommandInterfaceItem.type" else 1
+                self.assertEqual(len({c.control for c in group}), controls, first.key)
                 self.assertGreaterEqual(len({c.fragment for c in group}), 2, first.key)
                 if first.kind in domains:
                     self.assertEqual({c.label for c in group},
