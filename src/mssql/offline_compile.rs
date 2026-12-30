@@ -666,6 +666,12 @@ fn patch_child_headers(
         let mut row = brace::parse_row(&crate::module_blob::inflate_raw(packed)?)?;
         patch(&mut row, &headers);
         if main_configuration
+            && object.name == ibcmd_restructure::service_cache::CATALOG_KIND
+            && !is_adopted(object)
+        {
+            crate::metadata_model::attribute::patch_catalog_attribute_types(&mut row, xml)?;
+        }
+        if main_configuration
             && object.name == ibcmd_restructure::service_cache::ENUM_KIND
             && !is_adopted(object)
             && children.children.len() > 1
