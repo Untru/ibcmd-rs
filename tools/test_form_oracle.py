@@ -451,9 +451,9 @@ class TestSettingsScene(unittest.TestCase):
         accounts = {}
         for row in plan.values():
             accounts[row["account"]] = accounts.get(row["account"], 0) + 1
-        self.assertEqual(accounts, {"phase0": 587, "supplement": 186, "scene": 84,
-                                    "not_stored": 28, "transient": 12, "not_probed": 13,
-                                    "stage1": 9})
+        self.assertEqual(accounts, {"phase0": 587, "supplement": 181, "scene": 84,
+                                    "not_stored": 43, "derived": 2, "no_xml": 3,
+                                    "not_probed": 10, "stage1": 9})
         # The 326 features of the stage 1 remainder keep their total: the ten
         # of this scene and the eleven of the cells scene move between accounts,
         # they do not leave the set.

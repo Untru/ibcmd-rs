@@ -4026,17 +4026,28 @@ def build(work, meta, out, additional=()):
     (out / "summary.md").write_bytes("\n".join(summary).encode())
 
 
+def build_verdict(row, version):
+    """Apply a verdict that differs by build family to one plan row."""
+    verdicts = row.get("verdicts")
+    if verdicts is None:
+        return row
+    family = ".".join(version.split(".")[:2])
+    verdict = verdicts.get(family)
+    if verdict is None:
+        raise ValueError(f"no verdict for build {version}")
+    return dict({k: v for k, v in row.items() if k != "verdicts"}, **verdict)
+
+
 def merge_scenes(folders, out):
     files = [{p.name for p in folder.glob("slim-*.json")} for folder in folders]
     if not files[0] or any(names != files[0] for names in files):
         raise ValueError("expected the same nonempty set of builds in every results directory")
     catalogue = inventory()
     plan = scene_module().plan(catalogue, "all")
-    # The stage 2 reason marks the phase 2 features; a feature probed by a scene
-    # keeps no reason, whatever account it came from, so the scene selects it.
-    original = {k: plan[k] for k, row in catalogue.items()
-                if plan[k]["account"] != "stage1"
-                and (plan[k].get("scene") or row.get("reason") == "stage 2")}
+    # A scene row and a row with a verdict are the stage 2 features. A row the
+    # extension scene declares joins them when that scene is merged.
+    published = ("scene", *scene_module().VERDICTS)
+    original = {k: plan[k] for k in catalogue if plan[k]["account"] in published}
     allowed = set(scene_module().SCENES) - {"all"}
     required = allowed - {"extension"}
     stored = ("measured", "measured_export", "measured_place", "measured_bag",
@@ -4044,8 +4055,8 @@ def merge_scenes(folders, out):
     fields = ("platform", "xmlVersion", "ibcmdSha256", "compatibilityMode")
     reports = {}
     for filename in sorted(files[0]):
-        stage2 = original.copy()
         version = filename[len("slim-"):-len(".json")]
+        stage2 = {k: build_verdict(row, version) for k, row in original.items()}
         inputs = [read(folder / filename) for folder in folders]
         first = inputs[0]
         source = first["source"]

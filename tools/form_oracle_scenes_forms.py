@@ -170,20 +170,107 @@ HOLDERS = {
 EXTENSIONS = {"CommandHandlerExtension", "EventHandlerExtension",
               "FormExtensionCommandHandlerContainer", "ExtensionUserChangedPropertyEntry"}
 
+#: The three verdicts for a property without a measured XML value. `not_stored`
+#: has no place in the body; `derived` is computed by the platform from other
+#: data and XML cannot set it (a place may be published); `no_xml` is ignored
+#: by the import and never written by the export.
+VERDICTS = ("not_stored", "derived", "no_xml")
+
+#: Every account the plan may publish. An account outside this set is an error.
+KNOWN_ACCOUNTS = {"supplement", "phase0", "transient", "not_probed", "stage1", "scene", *VERDICTS}
+
+#: The four features whose type is the name of the host element.
+ELEMENT_TYPES = {cls + ".type" for cls in ("Addition", "Decoration", "FormField", "FormGroup")}
+
+#: Rows the extension scene declares. The combined plan leaves them without a
+#: verdict until the extension results are merged.
+EXTENSION_ROWS = set(extension.FEATURES) | {
+    "ExtensionUserChangedPropertyEntry.key", "ExtensionUserChangedPropertyEntry.value"}
+
+#: Features stage 1 probed without a result. Their verdict is published in the
+#: scenes report; the stage 1 files stay untouched.
+STAGE1_UNRESOLVED = {"Form.interfaceType", "FormAttribute.comment", "FormCommand.comment",
+                     "FormParameter.comment", "Table.complexSettingsViewMode"}
+
+#: A verdict that differs by build family: 8.3.27.2214 never exports the tag,
+#: 8.5.1.1621 and 8.5.4.2145 derive it.
+BUILD_VERDICTS = {
+    "Table.complexSettingsViewMode": {
+        "8.3": ("not_stored", "The tag leaves the body and the export the same; 8.3.27.2214 never exports it."),
+        "8.5": ("derived", "8.5.1.1621 and 8.5.4.2145 export Show for a table on Composer.UserSettings and for "
+                           "no other path; Show, DontShow and a nonsense XML value give the same body, and no "
+                           "other cell of the table and attribute records changes it (8.5.4)."),
+    },
+}
+
+#: Places of derived rows, in the format the measured rows use.
+PLACE_VERDICTS = {
+    "FormItem.origin": {"place": {"FormItem": ["[2]"]}},
+}
+
 
 def disposition(key):
     cls, prop = key.split(".")
     if cls == "FormStandardCommand":
-        return "not_stored", "The writer emits only excluded command names in CommandSet (FormXmlExcludedCommand)."
-    if cls == "DataPathReferredObject":
-        return "not_stored", "EDT feature semantics marks AbstractDataPath.objects transient."
+        return "not_stored", (
+            "The form keeps an excluded standard command as a bare GUID. An attribute on ExcludedCommand is "
+            "refused; a neighbouring Command element with properties leaves the body the same (8.3.27, 8.5.1, 8.5.4). Tried "
+            "for userVisible, text, shortcut, representation and defaultCommand; the other nine follow from "
+            "the record being one GUID.")
+    if key == "FormStandardCommandSource.commands":
+        return "not_stored", "The record holds only the count and the GUIDs of the excluded commands (8.3.27, 8.5.1, 8.5.4)."
+    if cls == "DataPathReferredObject" or key in ("AbstractDataPath.objects", "AbstractDataPath.extraPaths"):
+        return "not_stored", (
+            "The body keeps a data path as a list of member ids and XML as one text; neither has a place for "
+            "resolved objects or extra paths (8.3.27, 8.5.1, 8.5.4).")
     if cls == "MultiLanguageDataPath":
-        return "not_probed", "EDT resolves language paths within AbstractDataPath and no independent XML shape is proven."
+        return "not_stored", (
+            "The body has one path per item; EDT exports only the active path. The class is obsolete: EDT "
+            "replaced it with an ordinary data path in 2021.3 (press report, not measured).")
     if key == "Form.commandPanelGlobalCommandSource":
-        return "not_stored", "EDT marks this containment transient and native_command_source writes FormCommandPanelGlobalCommands on the item."
+        return "not_stored", (
+            "The reference is stored on the item as CommandSource FormCommandPanelGlobalCommands; no cell of "
+            "the form record answers with a tag (8.3.27, 8.5.4).")
+    if key == "Form.extensionForm":
+        return "not_stored", "Back reference: the BaseForm record stays the same when the extension form changes (8.3.27, 8.5.1, 8.5.4)."
     if prop == "extInfo" and cls in HOLDERS:
-        return "not_stored", "form_xml_order lists the members directly, including " + HOLDERS[cls] + "."
-    if cls in EXTENSIONS or key in ("Form.baseForm", "Form.extensionForm"):
+        return "not_stored", "No element of its own: form_xml_order writes the members directly into the item, including " + HOLDERS[cls] + "."
+    if cls == "ExtensionAdoptedProperty" or key == "FormVisualEntity.userChangedProperties":
+        return "not_stored", (
+            "Changing the title, ReadOnly, Visible or an event of an adopted item changes only the cells of "
+            "the changed properties; the platform compares with BaseForm (8.3.27, 8.5.1, 8.5.4).")
+    if key == "FormItem.positionChanged":
+        return "not_stored", "Moving an adopted item changes only the order of the records (8.3.27, 8.5.1, 8.5.4)."
+    if key == "FormItem.origin":
+        return "derived", (
+            "3 for an item that BaseForm has, 0 for the extension's own item; written at import, no tag. The "
+            "name origin is inferred (8.3.27, 8.5.1, 8.5.4).")
+    if key == "Group.degeneratable":
+        return "not_stored", (
+            "No cell of seven kinds of groups answers with the tag (8.3.27, 8.5.4); no such tag in 65 470 usual groups "
+            "of a real configuration. Some cells refuse every tried value.")
+    if key in ("CommandBarHolder.topCommandBar", "CommandBarHolder.bottomCommandBar",
+               "CommandBarHolder.fABCommandBar"):
+        return "no_xml", (
+            "The tags leave the body and the export the same (8.3.27, 8.5.1, 8.5.4). On 8.5.4 six optional places of the form "
+            "record ([28], [33], [34], [52], [53], [59]) accept a panel record of kind 12, 13 or 14 and the "
+            "export stays the same; which place belongs to which bar is not known. All six are 0 in a form "
+            "made from XML; in 16 581 real 8.3 forms [28], [33] and [34] are 0.")
+    if key == "Form.interfaceType":
+        return "not_stored", (
+            "The tag leaves the body the same (8.3.27, 8.5.1, 8.5.4); the body is the same under the four interface "
+            "compatibility modes, and no cell of the form record answers with the tag (8.3.27, 8.5.4).")
+    if key in ("FormAttribute.comment", "FormCommand.comment", "FormParameter.comment"):
+        return "not_stored", (
+            "The tag leaves the body the same (8.3.27, 8.5.1, 8.5.4). In 213 956 attribute, parameter and command records of "
+            "a real configuration made in Designer every string cell belongs to a known property (8.3 "
+            "records; the 8.5 command record adds two numbers, no string).")
+    if key == "Table.complexSettingsViewMode":
+        return "derived", (
+            "8.5.1.1621 and 8.5.4.2145 export Show for a table on Composer.UserSettings and for no other path; "
+            "Show, DontShow and a nonsense XML value give the same body, and no other cell of the table and "
+            "attribute records changes it (8.5.4).")
+    if cls in EXTENSIONS or key == "Form.baseForm":
         return "not_probed", "Extension forms require a separate .cfe configuration and base form."
     if key.startswith(GEO) and prop in ("autoMaxHeight", "autoMaxWidth", "height", "horizontalStretch",
                                         "maxHeight", "maxWidth", "minWidth", "verticalStretch", "width"):
@@ -191,18 +278,26 @@ def disposition(key):
     raise ValueError("unaccounted stage 2 feature: " + key)
 
 
+def checked(result):
+    """Refuse an account the plan does not know how to publish."""
+    for key, row in result.items():
+        if row.get("account") not in KNOWN_ACCOUNTS:
+            raise ValueError("unknown account for feature %s: %r" % (key, row.get("account")))
+    return result
+
+
 def plan(inventory, scene):
     if scene not in SCENES:
         raise ValueError("unknown scene: " + scene)
     if scene == "extension":
-        return with_places({**inventory, **extension.declarations(inventory)})
+        return checked(with_places({**inventory, **extension.declarations(inventory)}))
     if scene == "settings":
-        return with_places({**inventory, **settings.declarations(inventory)})
+        return checked(with_places({**inventory, **settings.declarations(inventory)}))
     if scene == "cells":
-        return with_places({**inventory, **cells.declarations(inventory)})
+        return checked(with_places({**inventory, **cells.declarations(inventory)}))
     result = lists.plan(inventory) if scene in (lists.SCENE, "all") else dict(inventory)
     if scene == lists.SCENE:
-        return result
+        return checked(result)
     for name, features in FEATURES.items():
         if scene not in (name, "all"):
             continue
@@ -215,19 +310,30 @@ def plan(inventory, scene):
             if path:
                 row["container"], = path
             result[key] = row
+    if scene == "all":
+        result.update(settings.declarations(result))
+        result.update(cells.declarations(result))
+    scene_features = set(lists.FEATURES)
+    scene_features.update(settings.FEATURES, cells.FEATURES, cells.HOLDERS)
+    for features in FEATURES.values():
+        scene_features.update(features)
     for key, row in result.items():
-        if row.get("reason") == "stage 2" and key not in lists.FEATURES and key not in settings.FEATURES \
-                and not any(key in features for features in FEATURES.values()):
+        if key in scene_features:
+            continue
+        if (row.get("account") == "transient" or row.get("reason") == "stage 2"
+                or key in STAGE1_UNRESOLVED):
             status, reason = disposition(key)
             if status == "stage1":
                 result[key] = dict(row, account=status, status="measured", reason=reason,
                                    measuredHost="GeographicalSchemaField")
             else:
-                result[key] = dict(row, account=status, status=status, reason=reason)
-    if scene == "all":
-        result.update(settings.declarations(result))
-        result.update(cells.declarations(result))
-    return with_places(result)
+                result[key] = dict(row, account=status, status=status, reason=reason,
+                                   **PLACE_VERDICTS.get(key, {}))
+                if key in BUILD_VERDICTS:
+                    result[key]["verdicts"] = {
+                        family: dict(account=account, status=account, reason=text)
+                        for family, (account, text) in BUILD_VERDICTS[key].items()}
+    return checked(with_places(result))
 
 
 def run_cells(session, directory, plan, info, args):

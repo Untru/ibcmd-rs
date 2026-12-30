@@ -38,9 +38,8 @@ def only_width_changed(row):
 def declarations(inventory, probes=None):
     back = "Form.extensionForm"
     rows = {back: dict(inventory[back], account="not_stored", status="not_stored",
-                       reason="Back reference of Form.baseForm in the EDT model (Form.xcore, "
-                              "edt-2025.2.3-feature-semantics.json). No XML element known. "
-                              "Storage disposition inferred, not measured.")}
+                       reason="Back reference: the BaseForm record stays the same when the extension "
+                              "form changes (8.3.27, 8.5.1, 8.5.4).")}
     status = "not_probed"
     reason = "No XML element known for userChangedProperties. No adopted width measurements available."
     if probes:
@@ -58,8 +57,7 @@ def declarations(inventory, probes=None):
         row.pop("status", None)
         row.pop("reason", None)
     rows[HANDLERS]["note"] = ("Plain second Action normalized on all three builds. The second replaces the first "
-                              "at [5][2][8], exporting one Before action. Only the repository writer "
-                              "(ibcmd-form-native/src/lib.rs format_form_command) assumes code 1 for that input.")
+                              "at [5][2][8], exporting one Before action.")
     return rows
 
 

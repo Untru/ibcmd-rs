@@ -73,9 +73,25 @@ class SceneTests(unittest.TestCase):
         # One of the forty left the remainder for the cells scene.
         self.assertEqual(len(remaining - prior), 37)
         for key in remaining - prior:
-            self.assertIn(plan[key]["status"], ("not_probed", "not_stored"))
+            self.assertIn(plan[key]["status"], ("not_probed", "not_stored", "derived", "no_xml"))
             self.assertTrue(plan[key]["reason"], key)
             self.assertFalse(plan[key]["hosts"], key)
+
+    def test_every_row_has_a_verdict_or_a_scene(self):
+        scenes = rest.scene_module()
+        inventory = rest.inventory()
+        plan = scenes.plan(inventory, "all")
+        self.assertFalse({k for k, row in plan.items() if row["account"] == "transient"})
+        self.assertEqual({k for k, row in plan.items() if row["account"] == "not_probed"},
+                         scenes.ELEMENT_TYPES | scenes.EXTENSION_ROWS)
+        self.assertFalse({k for k, row in plan.items() if row["account"] not in scenes.KNOWN_ACCOUNTS})
+        self.assertFalse({k for k, row in plan.items() if not row.get("reason") and row["account"] == "not_probed"})
+
+    def test_unknown_account_is_an_error(self):
+        scenes = rest.scene_module()
+        with patch.object(scenes, "disposition", return_value=("bogus", "not a verdict")):
+            with self.assertRaisesRegex(ValueError, "unknown account"):
+                scenes.plan(rest.inventory(), "all")
 
     def test_expected_hosts(self):
         expected = {
@@ -370,7 +386,7 @@ class MergeTests(unittest.TestCase):
         platform, = result["platforms"]
         self.assertEqual(platform["platform"], self.build)
         features = result["features"]
-        self.assertEqual(len(features), 121)
+        self.assertEqual(len(features), 132)
         self.assertEqual(features[first["records"][0]["feature"]]["reason"], "no accepted shape")
         self.assertEqual(features[first["records"][1]["feature"]]["reason"], "2 ignored")
         for key, row in features.items():
@@ -389,6 +405,34 @@ class MergeTests(unittest.TestCase):
         self.inputs = dict(reversed(self.inputs.items()))
         self.merge()
         self.assertEqual(file.read_bytes(), data)
+
+    def test_three_verdicts_are_published(self):
+        self.merge()
+        features = rest.read(self.out / f"form-oracle-scenes-{self.build}.json")["features"]
+        self.assertTrue({"not_stored", "derived", "no_xml"} <= {row["account"] for row in features.values()})
+        self.assertEqual(features["FormItem.origin"]["place"], {"FormItem": ["[2]"]})
+        self.assertEqual(features["FormItem.origin"]["status"], "derived")
+        self.assertEqual(features["CommandBarHolder.topCommandBar"]["status"], "no_xml")
+
+    def test_verdict_differs_by_build(self):
+        other = "8.5.4.9999"
+        for folder, report in self.inputs.items():
+            folder.mkdir(exist_ok=True)
+            rest.save(folder / f"slim-{self.build}.json", report)
+            twin = json.loads(json.dumps(report))
+            twin["platforms"][0].update(platform=other, xmlVersion="2.22",
+                                        compatibilityMode="Version8_5_4")
+            twin["source"] = dict(twin["source"], release=other)
+            rest.save(folder / f"slim-{other}.json", twin)
+        rest.main(["merge-scenes", "--in", *map(str, self.inputs), "--out", str(self.out)])
+        old = rest.read(self.out / f"form-oracle-scenes-{self.build}.json")["features"]
+        new = rest.read(self.out / f"form-oracle-scenes-{other}.json")["features"]
+        self.assertEqual((old["Table.complexSettingsViewMode"]["account"],
+                          old["Table.complexSettingsViewMode"]["status"]), ("not_stored", "not_stored"))
+        self.assertEqual((new["Table.complexSettingsViewMode"]["account"],
+                          new["Table.complexSettingsViewMode"]["status"]), ("derived", "derived"))
+        self.assertNotEqual(old["Table.complexSettingsViewMode"]["reason"],
+                            new["Table.complexSettingsViewMode"]["reason"])
 
     def test_one_measured_host_is_enough(self):
         key = "ValueListItem.checkState"

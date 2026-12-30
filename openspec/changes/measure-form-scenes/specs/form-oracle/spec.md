@@ -172,3 +172,31 @@ be optional.
 - **GIVEN** a work directory collected with a scene
 - **WHEN** verification or event extension is requested
 - **THEN** the collector refuses before running a native process
+
+### Requirement: Verdict for an unmeasured property
+
+The plan SHALL give every Form.xcore feature either a scene or one of three
+verdicts, and SHALL use the verdict name for both `account` and `status`:
+`not_stored` (the body has no place for the property), `derived` (the platform
+computes the value from other data of the form; XML cannot set it, and a place
+may be published) and `no_xml` (the native import ignores the tag and the
+native export never writes it, so XML cannot carry the property). A row whose
+verdict differs by build SHALL be published with that build's verdict. An
+account outside the known set SHALL fail the plan.
+
+The only features without a verdict are the four `*.type` features, whose type
+is the name of the host element, and the rows the `extension` scene declares.
+
+#### Scenario: Combined plan
+
+- **GIVEN** the plan of every scene together
+- **WHEN** it is generated
+- **THEN** no feature has the account `transient` or `not_probed`, except the four `*.type` features and the rows the `extension` scene declares
+- **AND** an account outside the known set fails the plan
+
+#### Scenario: Verdict differs by build
+
+- **GIVEN** a feature measured differently on two supported builds
+- **WHEN** the scene reports are merged
+- **THEN** each build's report carries that build's verdict
+- **AND** a `derived` row may carry the place of the value it is computed from

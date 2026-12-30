@@ -72,7 +72,7 @@ class ExtensionTests(unittest.TestCase):
         cases = self.scenes.cases(self.plan, "2.20", {}, "extension")
         widths = {c.key: c for c in cases if c.key in WIDTHS}
         self.assertEqual(widths.keys(), WIDTHS.keys())
-        self.assertIn("inferred", self.plan["Form.extensionForm"]["reason"])
+        self.assertIn("BaseForm record stays the same", self.plan["Form.extensionForm"]["reason"])
         for key in ENTRIES:
             self.assertEqual(self.plan[key]["status"], "not_probed")
         probes = {}
@@ -133,6 +133,19 @@ class ExtensionTests(unittest.TestCase):
             self.assertEqual(result["status"], "ambiguous")
             self.assertIn("varying probe on calibration noise [1][0]", result["reason"])
             self.assertEqual(result["probes"]["enum_Before"]["noise"][0]["control"], "32")
+
+    def merged_features(self, version, plan, published):
+        """The features a merge publishes for one build."""
+        features = dict(published["features"])
+        for key, row in plan.items():
+            if row["account"] in self.scenes.VERDICTS:
+                features[key] = rest.build_verdict(row, version)
+        probes = published["platforms"][0]["scenes"]["extension"]["adoptedPropertyProbes"]
+        extension = self.scenes.extension.declarations(rest.inventory(), probes)
+        for key in ("Form.extensionForm", "ExtensionUserChangedPropertyEntry.key",
+                    "ExtensionUserChangedPropertyEntry.value"):
+            features[key] = extension[key]
+        return features
 
     def collect(self, specs, reject=False):
         for spec in specs:
@@ -200,7 +213,7 @@ class ExtensionTests(unittest.TestCase):
                     insertionPoints={}, bagKeyFeatures={}, stats={"not_probed": len(features)},
                     records=[dict(feature=k, status="not_probed", reason="offline")
                              for k in features])
-            expected[version] = rest.encode(published)
+            expected[version] = self.merged_features(version, plan, published)
             for name, scene in platform.pop("scenes").items():
                 folder = self.root / name
                 folder.mkdir(exist_ok=True)
@@ -216,7 +229,7 @@ class ExtensionTests(unittest.TestCase):
         for spec in BUILDS:
             version = spec.split(":")[0]
             filename = f"form-oracle-scenes-{version}.json"
-            self.assertEqual((out / filename).read_bytes(), expected[version])
+            self.assertEqual(rest.read(out / filename)["features"], expected[version])
             # Match the fake executable's digest for the seven-way merge.
             for folder in older:
                 path = folder / f"slim-{version}.json"
