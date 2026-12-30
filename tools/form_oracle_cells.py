@@ -335,12 +335,15 @@ def case_of(unit, label, expected, anchor, absent):
 # Collection
 # ---------------------------------------------------------------------------
 
-def batch(session, directory, source, member, form, items):
-    """Load a .cf with the members replaced and export it; bisect a refusal."""
+def answer(session, directory, source, member, form, text):
+    """Load a .cf whose one form body is `text` and export it.
+
+    One load holds one body: the probes of a cell patch the same form, so two
+    of them in one file would answer for each other.
+    """
     name = "p" + uuid.uuid4().hex[:12]
-    patched = directory / (name + ".cf")
-    export = directory / name
-    patched_cf(source, patched, {member: text for _, text in items})
+    patched, export = directory / (name + ".cf"), directory / name
+    patched_cf(source, patched, {member: text})
     stage = "load"
     result = session.invoke(["config", "load"], patched)
     if not result.returncode:
@@ -348,15 +351,9 @@ def batch(session, directory, source, member, form, items):
         stage = "export"
         result = session.invoke(["config", "export"], export)
     if result.returncode:
-        message = (result.stderr + "\n" + result.stdout).strip()[-400:]
-        if len(items) == 1:
-            return {items[0][0]: dict(error=(stage, message))}
-        half = len(items) // 2
-        return {**batch(session, directory, source, member, form, items[:half]),
-                **batch(session, directory, source, member, form, items[half:])}
+        return dict(error=(stage, (result.stderr + "\n" + result.stdout).strip()[-400:]))
     xml = export / "CommonForms" / form / "Ext/Form.xml"
-    text = xml.read_text(encoding="utf-8-sig")
-    return {label: dict(exported_xml=text) for label, _ in items}
+    return dict(exported_xml=xml.read_text(encoding="utf-8-sig"))
 
 
 def measure_unit(session, work, unit):
@@ -390,7 +387,8 @@ def measure_unit(session, work, unit):
             continue
         cells[label] = edited(body, path, value)
         items.append((label, cells[label]))
-    answers = batch(session, directory, cf, uid + ".0", unit["form"], items)
+    answers = {label: answer(session, directory, cf, uid + ".0", unit["form"], text)
+               for label, text in items}
     control = answers["control"]
     for label, _, expected in unit["probes"]:
         case = case_of(unit, label, expected, path_text(path) if path is not None else "", absent)
