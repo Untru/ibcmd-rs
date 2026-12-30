@@ -25,34 +25,48 @@ CALL_TYPES = ["Before", "After", "Override", "ChangeAndValidate"]
 SOURCE = ("ibcmd-form-body/src/form_extension.rs CALL_TYPES. ibcmd-edt/src/borrowed_form_calls.rs "
           "prepare_element and insert admit all four on extension handlers. "
           "ibcmd-form-writer/src/adopted_form.rs without_adoption allows them on Event and Action with BaseForm.")
-TRANSIENT = {
-    "Form.extensionForm": "Form.extensionForm is a transient reference. Only the forward BaseForm is serialized.",
-    **{"ExtensionUserChangedPropertyEntry." + member:
-       "FormVisualEntity.userChangedProperties is transient. Its entries have no XML or body map. "
-       "An edited item property belongs to the form itself, with its original in BaseForm."
-       for member in ("key", "value")},
-}
+WIDTHS = {"Form.width": "", "InputFieldExtInfo.width": "ChildItems/InputField"}
 
 
-def declarations(inventory):
-    rows = {}
-    for key, reason in TRANSIENT.items():
-        rows[key] = dict(inventory[key], account="not_stored", status="not_stored",
-                         reason="EDT Form.xcore (edt-2025.2.3-feature-semantics.json). " + reason +
-                         " See ibcmd-form-writer/src/adopted_form.rs compile_adopted_form_body_with_inherited.")
+def only_width_changed(row):
+    edits = row.get("diffs", [])
+    return (row["status"] == "measured" and not row.get("noise") and not row.get("normalized")
+            and len(edits) == 1 and row["control"]["xmlValues"] == [edits[0]["control"]]
+            and row["xmlValues"] == [edits[0]["probe"]])
+
+
+def declarations(inventory, probes=None):
+    back = "Form.extensionForm"
+    rows = {back: dict(inventory[back], account="not_stored", status="not_stored",
+                       reason="Back reference of Form.baseForm in the EDT model (Form.xcore, "
+                              "edt-2025.2.3-feature-semantics.json). No XML element known. "
+                              "Storage disposition inferred, not measured.")}
+    status = "not_probed"
+    reason = "No XML element known for userChangedProperties. No adopted width measurements available."
+    if probes:
+        reason = "Cannot tie the adopted width changes to userChangedProperties. See adoptedPropertyProbes."
+        if probes.keys() == WIDTHS.keys() and all(map(only_width_changed, probes.values())):
+            status = "not_stored"
+            reason = ("Changing an adopted property changed only its own slot. No separate mark in the body "
+                      "(see adoptedPropertyProbes for Form.width and InputFieldExtInfo.width).")
+    for member in ("key", "value"):
+        key = "ExtensionUserChangedPropertyEntry." + member
+        rows[key] = dict(inventory[key], account=status, status=status, reason=reason)
     for key, (host, tag, container) in FEATURES.items():
         row = rows[key] = dict(inventory[key], account="scene", scene="extension", hosts=[host],
                                xmlTag=tag, container=container, shapeEvidence="repository")
-        del row["status"], row["reason"]
-    rows[HANDLERS]["note"] = ("ibcmd-form-writer/src/lib.rs rejects an explicit second callType=After. "
-                              "ibcmd-form-native/src/lib.rs format_form_command assigns code 1 (After) "
-                              "to the second plain Action following Before.")
+        row.pop("status", None)
+        row.pop("reason", None)
+    rows[HANDLERS]["note"] = ("Plain second Action normalized on all three builds. The second replaces the first "
+                              "at [5][2][8], exporting one Before action. Only the repository writer "
+                              "(ibcmd-form-native/src/lib.rs format_form_command) assumes code 1 for that input.")
     return rows
 
 
-def contents(version, event, action, width=42):
+def contents(version, event, action, width=42, field_width=23):
     defaults = "" if version == "2.20" else "<WindowOpeningMode>DontBlock</WindowOpeningMode><Group>Vertical</Group>"
-    field = rest.TEMPLATES["InputField"].replace("<ContextMenu", "<DataPath>Data</DataPath><ContextMenu")
+    field = rest.TEMPLATES["InputField"].replace(
+        "<ContextMenu", f"<DataPath>Data</DataPath><Width>{field_width}</Width><ContextMenu")
     return (f'<Width>{width}</Width>{defaults}<AutoCommandBar name="FormCommandBar" id="-1"/>'
             f'<Events>{event}</Events><ChildItems>{field}</ChildItems>'
             f'<Attributes>{rest.attr("Data", 1, "xs:string")}</Attributes>'
@@ -70,10 +84,10 @@ def base_contents(version, width=42, *, snapshot=False):
 
 
 def cases(plan, version):
-    def adopted(event="Before", action="Before", extra="", width=42):
+    def adopted(event="Before", action="Before", extra="", base_width=42, **widths):
         own = contents(version, f'<Event name="OnOpen" callType="{event}">OracleExtension_Open</Event>',
-                       f'<Action callType="{action}">OracleExtension_Run</Action>' + extra)
-        snapshot = base_contents(version, width, snapshot=True)
+                       f'<Action callType="{action}">OracleExtension_Run</Action>' + extra, **widths)
+        snapshot = base_contents(version, base_width, snapshot=True)
         return form(version, own + f'<BaseForm version="{version}">{snapshot}</BaseForm>')
 
     def probe(key, label, fragment, variant, control):
@@ -87,11 +101,14 @@ def cases(plan, version):
             other = "Override" if mode == "Before" else "Before"
             yield probe(key, "enum_" + mode, f'callType="{mode}"',
                         adopted(**{arg: mode}), adopted(**{arg: other}))
-    # ibcmd-form-body's XML writer emits extra_actions without callType.
-    extra = "<Action>OracleExtension_After</Action>"
+    extra = '<Action callType="After">OracleExtension_After</Action>'
     yield probe(HANDLERS, "BeforeAfter", extra, adopted(extra=extra), control)
-    variant = adopted(width=64)
+    variant = adopted(base_width=64)
     yield probe(BASE, "width64", variant[variant.index("<BaseForm"):variant.index("</Form>")], variant, control)
+    for key, container in WIDTHS.items():
+        variant = adopted(field_width=37) if container else adopted(width=37)
+        yield rest.Case(key, "AdoptedForm", plan[key]["modelType"], "Width", "width37",
+                        "<Width>37</Width>", control, variant, container=container)
 
 
 def module(folder, handlers):

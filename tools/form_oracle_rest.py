@@ -1140,6 +1140,13 @@ def summarize(rows):
             result["hungHost"] = first["hungHost"]
         return dict(result, status="not_probed", reason=first["reason"])
 
+    # Before is itself a probe against Override. Use its observed output as
+    # the common baseline, including the wires at calibrated paths.
+    call_type = first["hostKind"] in ADOPTED and first["xmlTag"] == "@callType"
+    if call_type and len(accepted) > 1:
+        accepted = [dict(r, controlSha256=r["inputSha256"], diffs=[], containers=r["containers"][-1:],
+                         noise=[dict(d, control=d["probe"]) for d in r.get("noise", [])])
+                    if r["label"] == "enum_Before" else r for r in accepted]
     # An encoded value need not spell the literal. A stable control and
     # distinct wires across probes make discarding that path unsafe.
     by_path = {}
@@ -1149,12 +1156,6 @@ def summarize(rows):
     for path, edits in by_path.items():
         if len({d["control"] for d in edits}) == 1 and len({d["probe"] for d in edits}) > 1:
             return dict(result, status="ambiguous", reason="varying probe on calibration noise " + path)
-    # Before is itself a probe against Override. Use its observed output as
-    # the common baseline only when the other controls have that exact XML.
-    call_type = first["hostKind"] in ADOPTED and first["xmlTag"] == "@callType"
-    if call_type and len(accepted) > 1:
-        accepted = [dict(r, controlSha256=r["inputSha256"], diffs=[], containers=r["containers"][-1:])
-                    if r["label"] == "enum_Before" else r for r in accepted]
     shapes = {(r["xmlTag"], r.get("controlSha256")) for r in accepted}
     # Different singleton names require the same handler transition.
     if len(shapes) > 1 and not all(
@@ -1350,15 +1351,18 @@ def reason_class(text):
 
 
 def diagnostic(text, root=None, *, multiline=False):
-    start = r"(?i)(?:file:/{0,3}|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
-    end = r"""[^:\r\n"'<>]*?(?:\.(?:xml|bsl|1cd|cf|exe|log)\b|(?=:\s))"""
+    text = re.sub(r"(?im)^(?:[^\r\n]*?\[INFO\])?[ \t]*(?:(?:user|host|computer|machine)[ _-]*name|"
+                  r"user|host|computer|machine|(?:имя )?(?:пользовател[ья]|компьютера?|хоста?))"
+                  r"[ \t]*[:=][^\r\n]*(?:\r?\n|$)", "", text)
+    start = r"(?i)(?:\bfile:(?=/|[a-z]:)/{0,3}(?:[a-z]:)?|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
+    end = r"""[^:\r\n"'<>]*?(?:\.(?:xml|bsl|1cd|cfe?|exe|log)\b(?![\\/])|(?=[:\r\n"'<>]|$))"""
     text = re.sub(start + end, "<path>", text)
     if root:
         text = re.sub(re.escape(str(root)), "<path>", text, flags=re.I)
-    text = re.sub(start + r"""[^\s"'<>]*""", "<path>", text)
     for key in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
         if os.environ.get(key):
             text = re.sub(re.escape(os.environ[key]), "<private>", text, flags=re.I)
+    text = re.sub(r"(?im)^(?:[^\r\n]*?\[INFO\])?[ \t]*<private>[ \t]*(?:\r?\n|$)", "", text)
     if multiline:
         return text
     return " | ".join(line.strip() for line in text.splitlines() if line.strip())
@@ -1393,12 +1397,12 @@ def crashed(code, message):
             bool(re.search(r"unexpected termination|crash", message, re.I)))
 
 
-def import_failure(code, message):
+def import_failure(code, message, full=None):
     if crashed(code, message) or (reason_class(message) == "other" and not re.search(
             r"XDTO|simple type|xml (?:error|parse)|элемент|свойств|недопустим|неверное значение|"
             r"не найдена ссылка|ошибка (?:разбора|чтения|преобразования)", message, re.I)):
-        raise NativeError("import", message or f"exit {code}")
-    return message
+        raise NativeError("import", full or message or f"exit {code}")
+    return full or message
 
 
 def export_suspects(message, pending, cases):
@@ -1746,13 +1750,9 @@ class Native(fo.IbcmdBatchSession):
         else:
             result = self.invoke(["create"], "--import", src)
         if result.returncode:
-            if selector:
-                message = (result.stderr + "\n" + result.stdout).strip()
-                if crashed(result.returncode, message):
-                    raise NativeError("import", message or f"exit {result.returncode}")
-                return {}, message
-            message = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
-            return {}, import_failure(result.returncode, message)
+            text = result.stderr + "\n" + result.stdout
+            message = "\n".join(error_entries(text))
+            return {}, import_failure(result.returncode, message, full=text.strip() if selector else None)
         self.initialized = True
         export.mkdir()
         def perform(operation, path):
@@ -1862,11 +1862,13 @@ class Native(fo.IbcmdBatchSession):
             # A single import can emit one form path, then unrelated context
             # on either stream. Isolate before attributing the entire message.
             extension_import = self.scene == "extension" and stage in (None, "import", "create")
-            entries = [error] if extension_import else error_entries(error) or ["empty diagnostic"]
+            entries = error_entries(error) or ["empty diagnostic"]
             if re.search(r"access (?:is )?denied|permission denied|disk (?:is )?full|no space left|"
                          r"not enough space|licen[sc]e|отказано в доступе|недостаточно места|лицензи",
                          "\n".join(entries), re.I):
                 raise RuntimeError("native environment failure: " + diagnostic("\n".join(entries), self.root))
+            if extension_import:
+                entries = [error]
             if stage == "timeout":
                 self.reset_after_timeout()
             else:
@@ -3609,6 +3611,16 @@ def build(work, meta, out, additional=()):
                 raise ValueError("duplicate build")
             rows, noise, controls = reconstruct(source / version)
             inventory = inputs["inventory"]
+            count = sum("feature" in r for r in rows)
+            if inputs.get("scene") == "extension":
+                # Widths test for an additional mark across the entire envelope.
+                # Keep this evidence separate from the ordinary width records.
+                extension = scene_module().extension
+                probes = {r["feature"]: {k: v for k, v in r.items() if k not in ("containers", "containerNoise")}
+                          for r in rows if r["feature"] in extension.WIDTHS}
+                rows = [r for r in rows if r["feature"] not in extension.WIDTHS]
+                inventory = {**inventory, **extension.declarations(inventory, probes)}
+                info = dict(info, adoptedPropertyProbes=probes)
             if inputs.get("scene"):
                 inventory = scene_module().with_places(inventory)
             platform = assemble(info, rows, inventory, inputs.get("scene"))
@@ -3616,7 +3628,7 @@ def build(work, meta, out, additional=()):
             if event_index.exists():
                 platform["eventSources"] = read(event_index)["sources"]
             platform["noise"] = noise
-            platform["probeCount"] = sum("feature" in r for r in rows)
+            platform["probeCount"] = count
             for record in platform["records"]:
                 kind = record.get("modelType")
                 if kind in enum_sources:
@@ -3682,9 +3694,10 @@ def merge_scenes(folders, out):
             if len(names) != 1 or not names <= allowed or names & scenes.keys():
                 raise ValueError(f"expected one distinct scene per directory for {version}")
             name, = names
-            if name == "extension":
-                stage2.update(scene_module().with_places(scene_module().extension.declarations(catalogue)))
             scene = {k: platform[k] for k in ("pathBase", "insertionPoints", "bagKeyFeatures", "stats", "records")}
+            if name == "extension":
+                probes = scene["adoptedPropertyProbes"] = platform.get("adoptedPropertyProbes", {})
+                stage2.update(scene_module().with_places(scene_module().extension.declarations(catalogue, probes)))
             scenes[name] = dict(scene, provenance=report["provenance"])
             for record in scene["records"]:
                 key, status = record["feature"], record["status"]

@@ -344,10 +344,12 @@ def adopted_record(root):
     first, *extra = root.findall("{*}Commands/{*}Command/{*}Action")
     action = binding(first)
     if extra:
+        assert extra[0].get("callType") == "After"
         action[1] = "2"
         action.extend([json.dumps(extra[0].text), "1"])
     width = root.findtext("{*}BaseForm/{*}Width")
-    return record(["4", record([record(event)]), '""', "{0}", "{0}", record([record(action)]),
+    form = record([record(event), root.findtext("{*}Width"), root.findtext("{*}ChildItems/{*}InputField/{*}Width")])
+    return record(["4", form, '""', "{0}", "{0}", record([record(action)]),
                    "{0}", "{0}", "1", record(["4", record([width])]), "0"])
 
 
