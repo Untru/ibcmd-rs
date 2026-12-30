@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import uuid
 import zipfile
 import xml.etree.ElementTree as ET
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import form_oracle as fo
@@ -25,6 +26,7 @@ DATA = ROOT / "crates/ibcmd-schema/data"
 SEMANTICS = DATA / "edt-2025.2.3-feature-semantics.json"
 MATRIX = DATA / "form-oracle-matrix-8.3.27-8.5.1-8.5.4.json"
 TEMPLATES = {kind: snippet for kind, _, snippet in fo.CONTROL_KIND_TEMPLATES}
+HOST_GROUP = {kind: group for kind, group, _ in fo.CONTROL_KIND_TEMPLATES}
 HOSTS = ["Form", *TEMPLATES]
 SHARED = {
     "FormField", "FormGroup", "Decoration", "Addition", "Group", "DataItem",
@@ -335,6 +337,8 @@ def measure(case, control, variant, error, noise=()):
     if variant:
         result["bodySha256"] = fo.sha256_text(variant["raw_body"])
     if error:
+        if isinstance(error, HangGuard):
+            return dict(result, status="not_probed", reason=str(error), hungHost=error.host)
         if isinstance(error, CallLimit):
             return dict(result, status="not_probed", reason=str(error))
         if isinstance(error, NativeError):
@@ -539,7 +543,8 @@ def reason_class(text):
 
 def diagnostic(text, root=None):
     start = r"(?i)(?:file:/{0,3}|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
-    text = re.sub(start + r"""[^\r\n"'<>]*?\.(?:xml|bsl|1cd|cf|exe|log)\b""", "<path>", text)
+    text = re.sub(start + r"""[^:\r\n"'<>]*?(?=:\s)""", "<path>", text)
+    text = re.sub(start + r"""[^:\r\n"'<>]*?\.(?:xml|bsl|1cd|cf|exe|log)\b""", "<path>", text)
     if root:
         text = re.sub(re.escape(str(root)), "<path>", text, flags=re.I)
     text = re.sub(start + r"""[^\s"'<>]*""", "<path>", text)
@@ -610,6 +615,20 @@ class CallLimit(RuntimeError):
     """A pilot must stop before launching another child."""
 
 
+class VerificationLimit(RuntimeError):
+    """Stop at a batch boundary and keep completed comparisons."""
+
+
+class HangGuard(CallLimit):
+    def __init__(self, host):
+        self.host = host
+        super().__init__("hang guard")
+
+
+def guard_key(key, host):
+    return key, HOST_GROUP.get(host, host)
+
+
 class NativeError(RuntimeError):
     def __init__(self, stage, detail):
         self.stage = stage
@@ -636,6 +655,9 @@ class Native(fo.IbcmdBatchSession):
         self.crashes = 0
         self.evidence = self.counter = None
         self.form_types = {}
+        self.form_cases = {}
+        self.hangs = {}
+        self.archive = None
 
     def meter(self, path, maximum=None):
         self.counter = path
@@ -655,7 +677,7 @@ class Native(fo.IbcmdBatchSession):
     def check_budget(self):
         if self.limit is not None and self.calls >= self.limit:
             if self.counter:
-                raise RuntimeError("verification exceeds collection call count")
+                raise VerificationLimit("verification exceeds collection call count")
             self.exhausted = True
             raise CallLimit("native call budget exhausted")
 
@@ -690,12 +712,15 @@ class Native(fo.IbcmdBatchSession):
         finally:
             elapsed = time.monotonic() - started
             self.seconds += elapsed
-            if self.evidence and result is not None:
+            if (self.evidence or self.archive) and result is not None:
                 def output(data):
                     return data.decode(errors="replace") if isinstance(data, bytes) else data or ""
-                save(self.evidence / f"call-{self.calls:05}.json",
-                     dict(command=command, seconds=elapsed, exit=getattr(result, "returncode", "timeout"),
-                          stdout=output(result.stdout), stderr=output(result.stderr)))
+                trace = dict(command=command, seconds=elapsed, exit=getattr(result, "returncode", "timeout"),
+                             stdout=output(result.stdout), stderr=output(result.stderr))
+                if self.archive:
+                    self.archive.index("call", self.previous + self.calls, self.archive.put(trace))
+                if self.evidence:
+                    save(self.evidence / f"call-{self.calls:05}.json", trace)
 
     def _write_config_tree(self, src_dir, forms):
         super()._write_config_tree(src_dir, forms)
@@ -720,6 +745,11 @@ class Native(fo.IbcmdBatchSession):
                  for name, xml in forms.items()}
         if self.evidence:
             save(self.evidence / f"input-{self.calls + 1:05}.json", forms)
+        if self.archive:
+            start = self.previous + self.calls + 1
+            attempt = self.archive.directory / f"attempt-{start:08}-{uuid.uuid4().hex}.json"
+            entry = dict(inputs={n: self.archive.store(x) for n, x in forms.items()}, outputs={})
+            save(attempt, entry)
         self._write_config_tree(src, named)
         if self.initialized:
             result = self.invoke(directory, ["config", "import"], src)
@@ -759,6 +789,15 @@ class Native(fo.IbcmdBatchSession):
         except (ValueError, KeyError, IndexError, FileNotFoundError, ET.ParseError) as exc:
             raise NativeError("output", type(exc).__name__) from exc
         finally:
+            if self.archive:
+                for name in named:
+                    xml = export / "CommonForms" / name / "Ext/Form.xml"
+                    if "exported_xml" not in output.get(name, {}) and xml.is_file():
+                        output.setdefault(name, {})["exported_xml"] = xml.read_text(
+                            encoding="utf-8-sig", errors="replace")
+                entry.update(outputs={n: self.archive.item(x) for n, x in output.items()},
+                             lastCall=self.previous + self.calls)
+                save(attempt, entry)
             if self.evidence:
                 save(self.evidence / f"output-{self.calls:05}.json", output)
         return output, None
@@ -791,6 +830,13 @@ class Native(fo.IbcmdBatchSession):
     def _batch(self, forms):
         pending, refused = forms.copy(), {}
         while pending:
+            for name in list(pending):
+                case = self.form_cases.get(name)
+                if case and (host := self.hangs.get(guard_key(case.key, case.host))):
+                    refused[name] = HangGuard(host)
+                    del pending[name]
+            if not pending:
+                break
             stage = None
             try:
                 if self.counter is None:
@@ -804,6 +850,8 @@ class Native(fo.IbcmdBatchSession):
                 return {}, refused
             except subprocess.TimeoutExpired:
                 stage, error = "timeout", f"exceeded {self.timeout}s"
+                if len(pending) == 1 and (case := self.form_cases.get(next(iter(pending)))):
+                    self.hangs[guard_key(case.key, case.host)] = case.host
             except NativeError as exc:
                 stage, error = exc.stage, str(exc).removeprefix(exc.stage + ": ")
             entries = error_entries(error) or ["empty diagnostic"]
@@ -815,7 +863,7 @@ class Native(fo.IbcmdBatchSession):
             if self.crashes >= 5:
                 self.check_baseline()
                 self.baseline_checked = True
-            bad, group = {}, None
+            bad, group, hints = {}, None, set()
             for entry in entries:
                 hits = suspects(entry, pending, self.form_types)
                 if 1 < len(hits) < len(pending) and (not group or len(hits) < len(group)):
@@ -823,7 +871,19 @@ class Native(fo.IbcmdBatchSession):
                 if len(pending) == 1:
                     hits = set(pending)
                 if len(hits) == 1:
-                    bad.setdefault(next(iter(hits)), []).append(entry)
+                    name, = hits
+                    if len(pending) > 1 and not re.search(r"CommonForms[\\/]\w+[\\/]Ext[\\/]Form\.xml", entry, re.I):
+                        hints.add(name)
+                    else:
+                        bad.setdefault(name, []).append(entry)
+            if hints and not bad:
+                accepted = {}
+                for name in sorted(hints):
+                    ok, failed = self._batch({name: pending.pop(name)})
+                    accepted.update(ok)
+                    refused.update(failed)
+                ok, failed = self._batch(pending)
+                return {**accepted, **ok}, {**refused, **failed}
             if not bad:
                 # Multiple forms can contain the same literal. Test that subset
                 # separately before assigning a refusal to any of its members.
@@ -900,15 +960,22 @@ def calibrate_controls(session, controls):
                                paths=[])
             continue
         raw = [item["raw_body"] for item in (first[a], first[b], second[a])]
-        base, alias, other = map(fo.parse_brace_ast, raw)
-        names, databases = diff(base, alias), diff(base, other)
-        edits = names + databases
-        unstable = {d["path"] for d in edits if
-                    any(d[key].startswith("{") for key in ("control", "probe"))}
-        paths = {d["path"] for d in edits if not any(d["path"].startswith(p) for p in unstable)}
-        noise[host] = dict(status="accepted", paths=sorted(paths), unstable=sorted(unstable),
-                           byName=names, byDatabase=databases, bodySha256=list(map(fo.sha256_text, raw)))
+        if archive := vars(session).get("archive"):
+            for body in raw:
+                archive.store(body)
+        noise[host] = noise_observation(raw)
     return noise
+
+
+def noise_observation(raw):
+    base, alias, other = map(fo.parse_brace_ast, raw)
+    names, databases = diff(base, alias), diff(base, other)
+    edits = names + databases
+    unstable = {d["path"] for d in edits if
+                any(d[key].startswith("{") for key in ("control", "probe"))}
+    paths = {d["path"] for d in edits if not any(d["path"].startswith(p) for p in unstable)}
+    return dict(status="accepted", paths=sorted(paths), unstable=sorted(unstable),
+                       byName=names, byDatabase=databases, bodySha256=list(map(fo.sha256_text, raw)))
 
 
 def encode(data):
@@ -921,12 +988,108 @@ def save(path, data):
     temp.replace(path)
 
 
+class Archive:
+    """Private evidence. Indexes refer to the SHA-256 of uncompressed UTF-8."""
+
+    def __init__(self, directory):
+        self.directory = directory
+
+    def index(self, kind, number, data):
+        save(self.directory / f"{kind}-{number:08}.json", data)
+
+    def blob(self, digest):
+        if not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("invalid evidence digest")
+        return self.directory / "objects" / digest[:2] / (digest + ".gz")
+
+    def store(self, text):
+        digest = fo.sha256_text(text)
+        path = self.blob(digest)
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix(".partial")
+            temp.write_bytes(gzip.compress(text.encode(), mtime=0))
+            temp.replace(path)
+        return digest
+
+    def text(self, digest):
+        text = gzip.decompress(self.blob(digest).read_bytes()).decode()
+        if fo.sha256_text(text) != digest:
+            raise ValueError("evidence digest mismatch")
+        return text
+
+    def put(self, data):
+        return self.store(encode(data).decode())
+
+    def load(self, digest):
+        return json.loads(self.text(digest))
+
+    def item(self, data):
+        return {k: self.store(v) for k, v in data.items()} if data else None
+
+    def restore(self, item):
+        return {k: self.text(v) for k, v in item.items()} if item else None
+
+    def pair(self, case, control, variant, error):
+        inputs = asdict(replace(case, alternatives=()))
+        for key in ("control", "variant"):
+            inputs[key] = self.store(inputs[key])
+        entry = dict(case=inputs, control=self.item(control), variant=self.item(variant))
+        if error:
+            entry["error"] = dict(message=str(error), stage=getattr(error, "stage", None),
+                                  skip=isinstance(error, CallLimit), host=getattr(error, "host", None))
+        return entry
+
+    def unpack(self, entry):
+        inputs = dict(entry["case"])
+        for key in ("control", "variant"):
+            inputs[key] = self.text(inputs[key])
+        error = None
+        if fault := entry.get("error"):
+            error, stage = fault["message"], fault["stage"]
+            if stage:
+                error = NativeError(stage, error.removeprefix(stage + ": "))
+            elif fault["skip"]:
+                error = HangGuard(fault["host"]) if fault["host"] else CallLimit(error)
+        return Case(**inputs), self.restore(entry["control"]), self.restore(entry["variant"]), error
+
+
+def evaluate(noise, case, control, variant, error):
+    cal = calibration_for(noise, case.host, fo.sha256_text(case.control))
+    row = measure(case, control, variant, error, cal)
+    if not error and cal.get("status", "accepted") != "accepted":
+        status = cal["status"] if cal["status"] != "control_refused" else "ambiguous"
+        row.update(status=status, reason="control calibration failed: " + cal.get("reason", ""),
+                   message=cal.get("message", ""), reasonClass=cal.get("reasonClass", "other"))
+    return row
+
+
+def shape_state(rows):
+    kept = any(r.get("xmlValues") and r["xmlValues"] != r["control"]["xmlValues"] for r in rows)
+    blocked = any(r["status"] in ("native_error", "not_probed", "ambiguous") for r in rows)
+    return kept or blocked
+
+
+def attempt_details(row):
+    return {k: v for k, v in row.items() if k not in
+            ("containers", "control", "feature", "modelType", "hostKind", "evidence")}
+
+
+def finish_shape(row, attempts, decided):
+    if not decided and "controlBodySha256" in row:
+        row.update(status="not_probed", reason="no accepted XML shape")
+    row["attempts"] = attempts
+
+
 def paired(session, cases):
     # Keep options metadata out of unrelated configurations.
     rows, groups = {}, {False: [], True: []}
     for c in cases:
         if c.host == "InputField" and c.kind in ("Addition", "AutoCommandBar"):
-            rows[c.name] = measure(c, None, None, CallLimit("known native hang for nested input field"))
+            error = CallLimit("known native hang for nested input field")
+            rows[c.name] = measure(c, None, None, error)
+            if archive := vars(session).get("archive"):
+                rows[c.name]["evidence"] = archive.put([archive.pair(c, None, None, error)])
         else:
             groups[c.kind == "FunctionalOption"].append(c)
     for group in groups.values():
@@ -938,8 +1101,11 @@ def paired(session, cases):
 
 def try_shapes(session, pending):
     controls, rows = {}, {}
+    session.form_cases = {c.name: c for c in pending}
     session.form_types = {c.name: c.kind for c in pending}
     attempts = {c.name: [] for c in pending}
+    history = {c.name: [] for c in pending}
+    archive = vars(session).get("archive")
     while pending:
         missing = {c.name: c.control for c in pending if c.name not in controls}
         accepted, failures = session.run_batch(missing) if missing else ({}, {})
@@ -948,37 +1114,29 @@ def try_shapes(session, pending):
         variants, rejected = session.run_batch(inputs) if inputs else ({}, {})
         for c in pending:
             name = c.name
-            cal = calibration_for(getattr(session, "noise", {}), c.host, fo.sha256_text(c.control))
-            error = failures.get(name) or rejected.get(name)
-            row = measure(c, controls.get(name), variants.get(name), error, cal)
-            if not error and cal.get("status", "accepted") != "accepted":
-                status = cal["status"] if cal["status"] != "control_refused" else "ambiguous"
-                row.update(status=status, reason="control calibration failed: " + cal.get("reason", ""),
-                           message=cal.get("message", ""), reasonClass=cal.get("reasonClass", "other"))
-            rows[name] = row
+            pair = c, controls.get(name), variants.get(name), failures.get(name) or rejected.get(name)
+            rows[name] = evaluate(getattr(session, "noise", {}), *pair)
+            if archive:
+                history[name].append(archive.pair(*pair))
+                rows[name]["evidence"] = archive.put(history[name])
         retry = []
         for group in families(pending):
             if group[0].evidence != "candidate" or group[0].selected:
                 continue
             current = [rows[c.name] for c in group]
-            kept = any(r.get("xmlValues") and r["xmlValues"] != r["control"]["xmlValues"]
-                       for r in current)
-            blocked = any(r["status"] in ("native_error", "not_probed", "ambiguous") for r in current)
-            fallback = not (kept or blocked) and all(
+            decided = shape_state(current)
+            fallback = not decided and all(
                 c.alternatives and (c.name in controls or c.alternatives[0].control != c.control)
                 for c in group)
             for c, row in zip(group, current, strict=True):
-                attempts[c.name].append({k: v for k, v in row.items() if k not in
-                                         ("containers", "control", "feature", "modelType", "hostKind")})
+                attempts[c.name].append(attempt_details(row))
                 if fallback:
                     alt = c.alternatives[0]
                     retry.append(alt)
                     if alt.control != c.control:
                         controls.pop(c.name, None)
                     continue
-                if not (kept or blocked) and c.name in controls:
-                    row.update(status="not_probed", reason="no accepted XML shape")
-                row["attempts"] = attempts[c.name]
+                finish_shape(row, attempts[c.name], decided)
         pending = retry
     return rows
 
@@ -1034,6 +1192,11 @@ def collect(session, cases, path, size, progress=False, retry_errors=False):
                 eta = mean * calls * remaining / completed
                 print(f"{session.profile.version} {done}/{len(cases)} probes, {session.calls} calls, "
                       f"{mean:.2f} s/call, ETA {eta:.0f}s", flush=True)
+        if session is not None and "hangs" in vars(session):
+            for row in rows:
+                if row.get("stage") == "timeout":
+                    host = row["hostKind"]
+                    session.hangs.setdefault(guard_key(row["feature"], host), host)
         result.extend(rows)
     return result
 
@@ -1486,6 +1649,10 @@ def profile(spec, root):
     return fo.PlatformProfile(build, str(exe), xml, f"Version{major}_{minor}_{patch}",
                               (major, minor) >= (8, 5))
 
+def sources():
+    return {p.name: fo.sha256_file(p) for p in (SEMANTICS, MATRIX, Path(fo.__file__), Path(__file__))}
+
+
 def manifest(args):
     profiles = [profile(item, args.ibcmd_root) for item in args.platforms]
     if len({p.version for p in profiles}) != len(profiles):
@@ -1496,8 +1663,7 @@ def manifest(args):
                 platforms=[dict(platform=p.version, xmlVersion=p.xml_version,
                                 compatibilityMode=p.compat_mode, ibcmdSha256=fo.sha256_file(p.ibcmd_path))
                            for p in profiles],
-                sources={p.name: fo.sha256_file(p) for p in (SEMANTICS, MATRIX, Path(fo.__file__),
-                                                             Path(__file__))})
+                sources=sources())
 
 
 def open_session(args, info):
@@ -1525,6 +1691,7 @@ def has_native_error(value):
 
 
 def run(args, meta, plan):
+    meta = dict(meta, inventory=plan, evidenceVersion=1)
     file = args.work / "manifest.json"
     if file.exists() and read(file) != meta:
         raise ValueError("different inputs, use a new work directory")
@@ -1536,8 +1703,14 @@ def run(args, meta, plan):
             directory = args.work / info["platform"]
             directory.mkdir(exist_ok=True)
             session.meter(directory / "calls.json")
+            session.archive = Archive(directory)
+            save(directory / "names.json", {c.name: [c.key, c.host, c.label] for c in cases})
             load_calibration(session, cases, directory, args.retry_errors)
-            collect(session, cases, directory, meta["batchSize"], progress=True, retry_errors=args.retry_errors)
+            rows = collect(session, cases, directory, meta["batchSize"], progress=True,
+                           retry_errors=args.retry_errors)
+            save(directory / "index.json", dict(noise=session.archive.put(session.noise),
+                                                pairs={c.name: row["evidence"]
+                                                       for c, row in zip(cases, rows, strict=True)}))
         finally:
             session.close()
             print(info["platform"], session.calls, "native calls this invocation")
@@ -1560,29 +1733,70 @@ def result_file(work, info):
     return work / f"form-oracle-rest-{info['platform']}.json"
 
 
-def build(work, meta, plan):
+def reconstruct(directory):
+    archive = Archive(directory)
+    index = read(directory / "index.json")
+    names = read(directory / "names.json")
+    if not names or names.keys() != index["pairs"].keys():
+        raise ValueError("incomplete evidence index")
+    noise = archive.load(index["noise"])
+    for base in noise.values():
+        for cal in (base, *base["byControl"].values()):
+            if cal["status"] == "accepted":
+                cal.update(noise_observation([archive.text(d) for d in cal["bodySha256"]]))
+    groups, controls = {}, {}
+    for name, digest in index["pairs"].items():
+        history = []
+        for entry in archive.load(digest):
+            case, control, variant, error = archive.unpack(entry)
+            if names[name] != [case.key, case.host, case.label] or name != case.name:
+                raise ValueError("mismatched evidence index")
+            controls[fo.sha256_text(case.control)] = case.control
+            history.append(evaluate(noise, case, control, variant, error))
+        if not history:
+            raise ValueError("empty evidence")
+        groups.setdefault((case.host, case.key), []).append(history)
+    rows = []
+    for histories in groups.values():
+        # Every attempted shape is measured again. An untried fallback
+        # cannot be inferred when the reader changes.
+        chosen = [h[-1] for h in histories]
+        if chosen[0]["shapeEvidence"] == "candidate":
+            decided = shape_state(chosen)
+            for row, history in zip(chosen, histories, strict=True):
+                finish_shape(row, [attempt_details(r) for r in history], decided)
+        rows.extend(chosen)
+    return rows, noise, controls
+
+
+def build(work, meta, out):
+    if meta.get("evidenceVersion") != 1:
+        raise ValueError("collection lacks portable evidence")
+    plan = meta["inventory"]
+    builder = sources()
+    out.mkdir(parents=True, exist_ok=True)
     summary = ["# Managed form measurements", "", f"Catalogue features: {len(plan)}", ""]
     for info in meta["platforms"]:
-        cases = generate(plan, info["xmlVersion"], meta["enums"])
-        rows = collect(None, cases, work / info["platform"], meta["batchSize"])
+        profile(info["platform"] + ":" + info["xmlVersion"], work)
+        rows, noise, controls = reconstruct(work / info["platform"])
         platform = assemble(info, rows)
-        platform["noise"] = read(work / info["platform"] / "noise.json")
+        platform["noise"] = noise
         for record in platform["records"]:
             kind = record["modelType"]
             if kind in meta["enumSources"]:
                 record["enumSource"] = meta["enumSources"][kind]
                 if kind in meta["literalSources"]:
                     record["literalSources"] = meta["literalSources"][kind]
-        controls = {fo.sha256_text(v.control): v.control
-                    for c in cases for v in (c, *c.alternatives)}
-        report = dict(schemaVersion=3, features=plan, platforms=[platform], provenance=meta["sources"],
-                      controls=controls, enumSources=meta["enumSources"], enumDomains=meta["enums"],
-                      literalSources=meta["literalSources"])
-        save(result_file(work, info), report)
+        report = dict(schemaVersion=4, features=plan, platforms=[platform], provenance=meta["sources"],
+                      builder=builder, controls=controls, enumSources=meta["enumSources"],
+                      enumDomains=meta["enums"], literalSources=meta["literalSources"])
+        save(result_file(out, info), report)
         summary.extend(["## " + info["platform"], "", f"Probes: {len(rows)}", ""])
         summary.extend(f"- {k}: {n}" for k, n in sorted(platform["stats"].items()))
         summary.append("")
-    (work / "summary.md").write_bytes("\n".join(summary).encode())
+    manifest_file = "build-manifest.json" if out.resolve() == work.resolve() else "manifest.json"
+    save(out / manifest_file, dict(meta, builder=builder))
+    (out / "summary.md").write_bytes("\n".join(summary).encode())
 
 
 def sample(records):
@@ -1728,21 +1942,36 @@ def replay_batches(cases, isolated):
 def replay(session, cases, directory, isolated, retry_errors):
     directory.mkdir(exist_ok=True)
     for i, batch in enumerate(replay_batches(cases, isolated)):
-        rows = collect(session, batch, directory / str(i), len(batch), retry_errors=retry_errors)
+        try:
+            rows = collect(session, batch, directory / str(i), len(batch), retry_errors=retry_errors)
+        except VerificationLimit:
+            # Later batches can already be complete on a resumed run.
+            continue
         yield from zip(batch, rows, strict=True)
+
+
+def coverage(cases, completed):
+    skipped = [dict(feature=c.key, hostKind=c.host, label=c.label) for c in cases if c.name not in completed]
+    return dict(planned=len(cases), probes=len(completed), skipped=skipped)
 
 
 def compare_reference(session, reference, directory, retry_errors=False):
     selected, cases = reference_cases(reference)
     differences = []
     directory.mkdir(exist_ok=True)
-    load_calibration(session, cases, directory, retry_errors)
+    completed = set()
+    try:
+        load_calibration(session, cases, directory, retry_errors)
+    except VerificationLimit:
+        return dict(features=[], differences=[], **coverage(cases, completed))
     for case, actual in replay(session, cases, directory, 0, retry_errors):
+        completed.add(case.name)
         expected = selected[case.key]["probes"][case.label]
         delta = reference_difference(case, expected, actual)
         if delta:
             differences.append(delta)
-    return dict(features=sorted(selected), probes=len(cases), differences=differences)
+    remaining = {c.key for c in cases if c.name not in completed}
+    return dict(features=sorted(selected.keys() - remaining), differences=differences, **coverage(cases, completed))
 
 
 def verify(args, meta, plan):
@@ -1766,19 +1995,22 @@ def verify(args, meta, plan):
             differences = []
             cases = [replay_case(c, records[c.host, c.key]["probes"][c.label])
                      for c in generate(plan, info["xmlVersion"], meta["enums"]) if (c.host, c.key) in chosen]
+            completed = set()
             for case, actual in replay(session, cases, directory / "sample", 30, args.retry_errors):
+                completed.add(case.name)
                 expected = records[case.host, case.key]["probes"][case.label]
                 paths = calibration_for(session.noise, case.host, actual["controlSha256"])["paths"]
                 if comparable(expected, paths) != comparable(actual, paths):
                     differences.append(dict(feature=case.key, hostKind=case.host, label=case.label,
                                             kind=difference_kind(case, expected, actual),
                                             expected=expected, observed=actual))
-            result = dict(platform=info["platform"], sample=sorted(chosen), probes=len(cases),
-                          differences=differences)
-            failed |= bool(differences)
+            remaining = {(c.host, c.key) for c in cases if c.name not in completed}
+            result = dict(platform=info["platform"], sample=sorted(chosen - remaining),
+                          differences=differences, **coverage(cases, completed))
+            failed |= bool(differences or result["skipped"])
             if info["platform"] == reference["platform"]:
                 result["phase0"] = compare_reference(session, reference, directory / "phase0", args.retry_errors)
-                failed |= bool(result["phase0"]["differences"])
+                failed |= bool(result["phase0"]["differences"] or result["phase0"]["skipped"])
             checks.append(result)
         finally:
             session.close()
@@ -1871,6 +2103,8 @@ def main(argv=None):
             cmd.add_argument("--ibcmd-root", type=Path, required=True)
             cmd.add_argument("--min-free-gb", type=int, default=5)
             cmd.add_argument("--timeout", type=int, default=60)
+        if action == "build":
+            cmd.add_argument("--out", type=Path)
         if action == "pilot":
             cmd.add_argument("--max-calls", type=int, default=150)
         if action in ("run", "verify"):
@@ -1886,7 +2120,7 @@ def main(argv=None):
     if (getattr(args, "min_free_gb", 0) < 0 or getattr(args, "timeout", 1) < 1
             or getattr(args, "batch_size", 1) < 1 or getattr(args, "max_calls", 1) < 1):
         parser.error("invalid size, space or timeout")
-    plan = inventory()
+    plan = inventory() if args.action != "build" else None
     if args.action == "plan":
         enums = domains(args.edt_plugins_dir)
         cases = generate(plan, "2.20", enums)
@@ -1907,7 +2141,7 @@ def main(argv=None):
         meta = read(args.work / "manifest.json")
         if args.action == "verify":
             return verify(args, meta, plan)
-        build(args.work, meta, plan)
+        build(args.work, meta, args.out or args.work)
     return 0
 
 

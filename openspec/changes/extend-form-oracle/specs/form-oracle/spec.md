@@ -141,3 +141,29 @@ Verification SHALL stay within the number of native launches used for collection
 - **GIVEN** verification has used its allowance
 - **WHEN** another configuration is needed
 - **THEN** verification fails before launching a process or saving an incomplete batch
+- **AND** the report compares completed probes and lists each outstanding probe
+
+### Requirement: Portable observations
+
+Collection SHALL retain compressed, content-addressed inputs, outputs and
+diagnostics locally, including failed attempts. Assembly SHALL evaluate the
+recorded experiments with the current reader and identify both tool versions.
+
+#### Scenario: Offline reconstruction
+
+- **GIVEN** a copy of a finished collection and an updated reader
+- **WHEN** the operator requests assembly into a separate directory
+- **THEN** the reader measures the saved pairs without generating new inputs or launching the platform
+- **AND** corruption of a referenced body prevents publication of that build
+
+#### Scenario: Isolated timeout
+
+- **GIVEN** a single form timed out on a property
+- **WHEN** another host of the same kind would exercise that property
+- **THEN** the collector records the exclusion and identifies the original host
+
+#### Scenario: Indirect diagnostic
+
+- **GIVEN** a diagnostic identifies a value without identifying its form
+- **WHEN** only one input contains that value
+- **THEN** the collector tests that input separately before assigning a failure

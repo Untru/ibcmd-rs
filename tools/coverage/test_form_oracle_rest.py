@@ -200,6 +200,62 @@ class PipelineTests(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_portable_build(self):
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        copy = self.work.parent / "copy"
+        out = self.work.parent / "out"
+        rest.shutil.copytree(self.work, copy)
+        directory = copy / self.spec.split(":")[0]
+        file = directory / "0.json"
+        rows = rest.read(file)
+        for row in rows:
+            row["status"] = "poisoned"
+        rest.save(file, rows)
+        args = ["build", "--work", str(copy), "--out", str(out)]
+        with patch.object(rest, "generate", side_effect=AssertionError), \
+                patch.object(rest, "measure", wraps=rest.measure) as measure, \
+                patch.object(rest, "sources", return_value={"reader": "updated"}):
+            self.assertEqual(rest.main(args), 0)
+            self.assertGreaterEqual(measure.call_count, len(rows))
+            rebuilt = rest.read(out / "manifest.json")
+            self.assertEqual(rebuilt["builder"], {"reader": "updated"})
+            self.assertEqual(rebuilt["sources"], rest.read(copy / "manifest.json")["sources"])
+            file, = out.glob("form-oracle-rest-*.json")
+            self.assertNotIn("poisoned", file.read_text())
+            self.assertFalse((copy / "summary.md").exists())
+            before = file.read_bytes()
+            rest.main(args)
+            self.assertEqual(before, file.read_bytes())
+        evidence = rest.Archive(directory)
+        entry = evidence.load(rows[0]["evidence"])[-1]
+        digest = entry["control"]["raw_body"]
+        self.assertEqual(digest, rows[0]["controlBodySha256"])
+        evidence.blob(digest).write_bytes(rest.gzip.compress(b"altered", mtime=0))
+        with self.assertRaisesRegex(ValueError, "digest"):
+            rest.main(args)
+
+    def test_verify_partial(self):
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        rest.main(["build", *self.common])
+        original = FakeIbcmd.attempt
+        def counted(session, directory, forms):
+            session.check_budget()
+            session.calls += 1
+            rest.save(session.counter, session.previous + session.calls)
+            return original(session, directory, forms)
+        counter = self.work / self.spec.split(":")[0] / "calls.json"
+        rest.save(counter, 3)
+        with patch.object(FakeIbcmd, "attempt", counted):
+            for _ in range(2):
+                self.assertEqual(rest.main(["verify", *self.native]), 1)
+                check, = rest.read(self.work / "verify.json")
+                self.assertEqual(check["probes"], 1)
+                self.assertTrue(check["skipped"])
+                self.assertEqual(check["differences"], [])
+                self.assertEqual(check["planned"], 1 + len(check["skipped"]))
+            rest.save(counter, 200)
+            self.assertEqual(rest.main(["verify", *self.native]), 0)
+
     def test_roundtrip(self):
         rest.main(["run", *self.native, "--platforms", self.spec])
         rest.main(["build", *self.common])
@@ -642,6 +698,26 @@ class ProcessTests(unittest.TestCase):
         outputs = [rest.read(f) for f in self.session.evidence.glob("output-*.json")]
         self.assertTrue(any("Bad" in output and output["Bad"]["raw_body"] for output in outputs))
 
+    def test_archive_resume(self):
+        directory = self.session.root / "evidence"
+        directory.mkdir()
+        for i in range(2):
+            if i:
+                self.new_session()
+            self.session.meter(directory / "calls.json")
+            self.session.archive = rest.Archive(directory)
+            self.session.run_batch({"Bad": self.fault("reject")})
+            self.session.run_batch({"Broken": self.fault("export")})
+        store = rest.Archive(directory)
+        calls = sorted(directory.glob("call-*.json"))
+        self.assertEqual(len(calls), rest.read(directory / "calls.json"))
+        self.assertIn("Form.xml", store.load(rest.read(calls[0]))["stderr"])
+        attempts = [rest.read(f) for f in directory.glob("attempt-*.json")]
+        self.assertEqual(sum("Bad" in a["inputs"] for a in attempts), 2)
+        bodies = [a["outputs"]["Broken"]["raw_body"] for a in attempts if "Broken" in a["outputs"]]
+        self.assertEqual(len(bodies), 2)
+        self.assertTrue(all(store.text(d).startswith("{") for d in bodies))
+
     def test_unfiltered_native_trace(self):
         self.session.evidence = self.session.root / "pilot"
         self.session.evidence.mkdir()
@@ -1013,12 +1089,75 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(rest.reason_class(errors["B"]), "bad value")
         self.assertEqual(rest.reason_class("XDTO data does not match a simple type"), "bad value")
 
+    def test_directory_before_message(self):
+        path = "Q:" + r"\odd folder\source"
+        self.assertEqual(rest.diagnostic(path + ": unknown property Widget in Form.xml"),
+                         "<path>: unknown property Widget in Form.xml")
+
+    def test_unique_hint_can_be_wrong(self):
+        forms = {"A": "<Field>Owner</Field>", "B": "<Bad/>", "C": "<Ok/>"}
+        def attempt(directory, batch):
+            if "B" in batch:
+                return {}, "[ERROR] unresolved reference 'Owner'"
+            return batch, None
+        self.session.attempt = Mock(side_effect=attempt)
+        ok, failed = self.session.run_batch(forms)
+        self.assertEqual(set(ok), {"A", "C"})
+        self.assertEqual(set(failed), {"B"})
+        self.assertEqual(self.session.attempt.call_args_list[1].args[1], {"A": forms["A"]})
+
+    def test_timeout_blocks_family_even_inside_batch(self):
+        cases = [rest.replace(self.case, host=h, key="Shared.size",
+                              control=rest.render("", h, "2.22", "Size", "int", ""),
+                              variant=rest.render("", h, "2.22", "Size", "int", self.case.fragment))
+                 for h in ("CalendarField", "LabelField", "Button", "ChartField")]
+        tried = []
+        def attempt(directory, batch):
+            if any("<Size>" in x for x in batch.values()):
+                tried.append(set(batch))
+                if any(c.name in batch for c in cases if c.host.endswith("Field")):
+                    raise rest.subprocess.TimeoutExpired([], 1)
+            return {n: dict(raw_body='{r,{{41,"ProbeTarget",x}}}', exported_xml=x)
+                    for n, x in batch.items()}, None
+        self.session.attempt = Mock(side_effect=attempt)
+        rows = rest.collect(self.session, cases, self.path, 3)
+        self.assertEqual([r["status"] for r in rows],
+                         ["native_error", "not_probed", "no_storage_change", "not_probed"])
+        for row in (rows[1], rows[3]):
+            self.assertEqual((row["reason"], row["hungHost"]), ("hang guard", "CalendarField"))
+        self.assertEqual(sum(len(b) == 1 and cases[1].name in b for b in tried), 0)
+        fresh = rest.Native(None, self.path, 0, 1)
+        self.addCleanup(fresh.close)
+        fresh.attempt = Mock(side_effect=AssertionError)
+        resumed = self.path / "resume"
+        resumed.mkdir()
+        rest.save(resumed / "0.json", rows[:3])
+        self.assertEqual(rest.collect(fresh, cases, resumed, 3), rows)
+        fresh.attempt.assert_not_called()
+
+    def test_reference_budget(self):
+        self.session.limit = 0
+        self.session.counter = self.path / "calls.json"
+        result = rest.compare_reference(self.session, rest.read(rest.MATRIX)["platforms"][0], self.path)
+        self.assertGreaterEqual(len(result["skipped"]), 60)
+        self.assertEqual(result["probes"], 0)
+        self.assertEqual(result["features"], [])
+        self.assertFalse((self.path / "noise.json").exists())
+
+    def test_cached_calibration(self):
+        rest.save(self.path / "noise.json", {"Form": dict(status="accepted", paths=["[1][0]"])})
+        rest.load_calibration(self.session, [self.case], self.path, False)
+        self.assertEqual(self.session.noise["Form"]["paths"], ["[1][0]"])
+
     def test_unnamed(self):
         forms = {"First": "<Mode>Normal</Mode>", "Second": "<Mode>NormalPlus</Mode>",
                  "Third": "<Ref>Data.Cell</Ref>", "Fourth": '<Field name="FieldX"/>'}
         self.session.attempt = Mock(side_effect=[
             ({}, "[ERROR] Отображение лексического значения 'Normal' в значение типа Mode\n"
              "[ERROR] Неверный путь к полю - Data.Cell\n[ERROR] unresolved reference 'FieldX'"),
+            ({}, "[ERROR] Отображение лексического значения 'Normal' в значение типа Mode"),
+            ({}, "[ERROR] unresolved reference 'FieldX'"),
+            ({}, "[ERROR] Неверный путь к полю - Data.Cell"),
             ({"Second": "ok"}, None)])
         ok, errors = self.session.run_batch(forms)
         self.assertEqual(self.session.attempt.call_args.args[1], {"Second": forms["Second"]})
@@ -1032,11 +1171,12 @@ class RecoveryTests(unittest.TestCase):
         forms = {"Bad": "<Mode>Normal</Mode>", "Good": "<View>Normal</View>"}
         message = "[ERROR] Отображение лексического значения 'Normal' в значение типа 'ModeKind'"
         self.session.form_types = {"Bad": "ModeKind", "Good": "ViewKind"}
-        self.session.attempt = Mock(side_effect=[({}, message), ({"Good": "ok"}, None)])
+        self.session.attempt = Mock(side_effect=[({}, message), ({}, message), ({"Good": "ok"}, None)])
         ok, failed = self.session.run_batch(forms)
         self.assertEqual(set(ok), {"Good"})
         self.assertEqual(set(failed), {"Bad"})
-        self.assertEqual(self.session.attempt.call_count, 2)
+        self.assertEqual(self.session.attempt.call_count, 3)
+        self.assertEqual(self.session.attempt.call_args_list[1].args[1], {"Bad": forms["Bad"]})
 
     def test_native_semantic_error(self):
         for text in ("Неверный путь к полю - Data.Cell",

@@ -19,7 +19,7 @@ directory on Windows and one writer per directory.
 python tools/form_oracle_rest.py plan
 python tools/form_oracle_rest.py pilot --platforms BUILD:XML --ibcmd-root ROOT --work PILOT --max-calls 150
 python tools/form_oracle_rest.py run --platforms BUILD:XML [BUILD:XML ...] --ibcmd-root ROOT --work WORK --min-free-gb 5 --timeout 60
-python tools/form_oracle_rest.py build --work WORK
+python tools/form_oracle_rest.py build --work WORK [--out OUT]
 python tools/form_oracle_rest.py verify --ibcmd-root ROOT --work WORK
 ```
 
@@ -51,7 +51,20 @@ Candidate values stay together even when a domain exceeds the target batch
 size. A shape must produce a different export from the matching control
 for at least one value. A refused literal remains visible alongside valid ones.
 
-Build needs no installation. Read the inventory once per catalogue key and
+Build needs no installation. Copy the marked directory intact for offline
+analysis. Each platform has a name index, per-attempt input and output
+references, numbered process logs and a completed pair index. Keep this
+directory private. The objects directory stores gzip streams keyed by the
+SHA-256 of their uncompressed content. A new reader can recompute measurements
+without regenerating cases or trusting checkpoint conclusions. With a separate
+output directory, manifest.json records the collector sources and builder
+sources. In place, build-manifest.json preserves the original run manifest.
+
+An isolated timeout excludes the same feature in the same host group for
+the rest of collection. Resumed runs restore those decisions from completed
+batches. Indirect diagnostic matches require a separate trial.
+
+ Read the inventory once per catalogue key and
 the records once per feature and host within each build. Paths are relative
 to the matched record, with zero-based half-open ranges for list edits.
 Each build has its own JSON report. Look up controlSha256 in the controls
@@ -64,7 +77,8 @@ Verify isolates all values for thirty distinct features (or all if fewer
 are available). Other batches contain at most one probe per host and per
 feature. Replays use the selected shape, including for omitted defaults.
 The calls.json counters charge each launch and persist across restarts.
-Verification stops if another launch would exceed the collection total.
+At the limit, verification reports completed comparisons and lists outstanding
+probes under skipped for both samples. Incomplete coverage returns a failure.
 Repeat the same command to reuse completed samples for an unchanged report. Include the first reference
 build in the collection to also check the phase 0 sample. Inspect verify.json
 for each difference. Verification returns a failing exit code on differences.
