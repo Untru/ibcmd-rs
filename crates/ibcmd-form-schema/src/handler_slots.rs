@@ -157,7 +157,7 @@ impl<S> FormHandlerSlots<S> {
 
     /// Whether the last `<After>` element of a command cleared a named one.
     pub fn after_is_cleared(&self) -> bool {
-        self.after == AfterSlot::Cleared
+        matches!(self.after, AfterSlot::Cleared)
     }
 
     /// Neither slot names a handler.
