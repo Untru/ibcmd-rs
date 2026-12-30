@@ -506,6 +506,39 @@ class ReplayTests(unittest.TestCase):
 
 
 class NestedTests(unittest.TestCase):
+    def test_host_events(self):
+        plan = {k: v for k, v in rest.inventory().items() if v["xmlTag"] == "Events"}
+        cases = rest.generate(plan, "2.21", {})
+        for host, expected in {
+            "Pages": {"OnCurrentPageChange"}, "UsualGroup": {"Click"},
+            "CheckBoxField": {"OnChange"}, "Table": {"OnChange", "OnActivateRow"},
+            "CalendarField": {"OnChange", "Selection"}, "LabelDecoration": {"Click", "URLProcessing"},
+            "PictureDecoration": {"Click", "Drag"}, "HTMLDocumentField": {"OnChange", "DocumentComplete"},
+            "ChartField": {"OnActivate", "Selection"}, "InputField": {"OnChange", "StartChoice"},
+        }.items():
+            for key in plan:
+                names = set()
+                for case in cases:
+                    if (case.host, case.key) != (host, key):
+                        continue
+                    for xml in (case.control, case.variant):
+                        events = [e.get("name") for e in rest.ET.fromstring(xml).iter() if e.tag.endswith("}Event")]
+                        self.assertEqual(len(events), len(set(events)))
+                        names.update(events)
+                self.assertEqual(names, expected, (host, key))
+
+    def test_unknown_host_event_reason(self):
+        plan = rest.inventory()
+        key = "EventHandler.event"
+        cases = rest.generate({key: dict(plan[key], hosts=["Popup"])}, "2.21", {})
+        rows = [dict(hostKind=c.host, feature=c.key, label=c.label, xml=c.fragment,
+                     modelType=c.kind, xmlTag=c.tag, status="no_storage_change", xmlExport="omitted",
+                     eventNames=rest.event_inputs(c)) for c in cases]
+        record = rest.summarize(rows)
+        self.assertIn("event names tried", record["reason"])
+        for name in ("OnChange", "StartChoice", "Click", "Selection"):
+            self.assertIn(name, record["reason"])
+
     def test_isolate_nested_choice_and_handler(self):
         keys = ("FormChoiceListDesTimeValue.presentation", "FormChoiceListDesTimeValue.picture",
                 "FormChoiceListDesTimeValue.value", "EventHandler.event", "EventHandler.name")

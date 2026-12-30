@@ -492,6 +492,8 @@ def measure(case, control, variant, error, noise=()):
                   xmlTag=case.tag, label=case.label, xml=case.fragment,
                   shapeEvidence=case.evidence, inputSha256=fo.sha256_text(case.variant),
                   controlSha256=fo.sha256_text(case.control))
+    if case.tag == "Events":
+        result["eventNames"] = event_inputs(case)
     if control:
         result["controlBodySha256"] = fo.sha256_text(control["raw_body"])
     if variant:
@@ -643,6 +645,11 @@ def summarize(rows):
     accepted = [r for r in rows if not r.get("normalized") and r["status"] in SUCCESSFUL]
     trials = [v for r in rows for v in r.get("attempts", [r])]
     result["shapesTried"] = sorted({v["xmlTag"] for v in trials})
+    if first["xmlTag"] == "Events":
+        names = sorted({n for r in rows for n in r.get("eventNames", ())})
+        result["eventNamesTried"] = names
+        if first["hostKind"] not in HOST_EVENTS:
+            result["reason"] = "event names tried: " + ", ".join(names)
     for field in ("repetitionCount", "typeChanges", "hungSide"):
         if details := {r["label"]: r[field] for r in rows if field in r}:
             result[field] = details
@@ -1862,12 +1869,55 @@ def localized(text):
     return f"<v8:item><v8:lang>en</v8:lang><v8:content>{text}</v8:content></v8:item>"
 
 
+# Representative pairs from ibcmd-format-schema/src/form_events.rs
+# (FORM_EVENT_UUIDS), plus UsualGroup in form-writer's load_8_5_1.rs.
+HOST_EVENTS = {
+    "Form": ("OnOpen", "OnClose", "OnCreateAtServer"),
+    "InputField": ("OnChange", "StartChoice"),
+    "LabelField": ("OnChange", "Click"),
+    "PictureField": ("OnChange", "Click"),
+    "CalendarField": ("OnChange", "Selection"),
+    "ChartField": ("OnActivate", "Selection"),
+    "GanttChartField": ("OnChange", "Selection"),
+    "SpreadSheetDocumentField": ("OnChange", "Selection"),
+    "HTMLDocumentField": ("OnChange", "DocumentComplete"),
+    "GraphicalSchemaField": ("OnChange", "Selection"),
+    "PlannerField": ("OnActivate", "Selection"),
+    "Table": ("OnChange", "OnActivateRow"),
+    "LabelDecoration": ("Click", "URLProcessing"),
+    "PictureDecoration": ("Click", "Drag"),
+    "Pages": ("OnCurrentPageChange",),
+    "UsualGroup": ("Click",),
+    # Both 2.20 and 2.21 control exports also retain these field events.
+    "PeriodField": ("OnChange", "Selection"),
+    "DendrogramField": ("OnChange", "Selection"),
+    **dict.fromkeys(("CheckBoxField", "RadioButtonField", "TrackBarField", "FormattedDocumentField",
+                     "TextDocumentField", "ProgressBarField", "GeographicalSchemaField",
+                     "PDFDocumentField"), ("OnChange",)),
+}
+
+
 def event_names(host):
-    if host == "Form":
-        return ["OnOpen", "OnClose", "OnCreateAtServer"]
     if host == "Button":
-        return ["Click", "BeforeExecution", "AfterExecution"]
-    return ["OnChange", "StartChoice", "Click", "Selection"]
+        return ("Click", "BeforeExecution", "AfterExecution")
+    return HOST_EVENTS.get(host, ("OnChange", "StartChoice", "Click", "Selection"))
+
+
+def event_inputs(case):
+    # Read the actual pair, including archives from earlier generators.
+    return sorted({e.attrib["name"] for xml in (case.control, case.variant)
+                   for e in target(ET.fromstring(xml), case.host).findall("{*}Events/{*}Event")})
+
+
+def event_xml(name, handler):
+    return f'<Event name="{name}">{handler}</Event>'
+
+
+def handler_sample(host, change=None):
+    # Keep both bindings fixed and vary only one handler at a time.
+    names = event_names(host)[:2] if host in HOST_EVENTS else event_names(host)[:1]
+    return "".join(event_xml(name, change[1] if change and i == change[0] else "ProbeHandler")
+                   for i, name in enumerate(names))
 
 
 def choice_item(value, title, picture=""):
@@ -1884,9 +1934,10 @@ def baseline(key, host):
         return "<FunctionalOptions/>"
     if key.startswith("FormChoiceListDesTimeValue."):
         return "<ChoiceList>" + choice_item("Item", "Label") + "</ChoiceList>"
-    if key.startswith("EventHandler."):
-        event = event_names(host)[0]
-        return f'<Events><Event name="{event}">ProbeHandler</Event></Events>'
+    if key == "EventHandler.name":
+        return "<Events>" + handler_sample(host) + "</Events>"
+    if key == "EventHandler.event":
+        return "<Events>" + event_xml(event_names(host)[0], "ProbeHandler") + "</Events>"
     if key == "FormChoiceParameterLink.datapath":
         return ("<ChoiceParameterLinks><xr:Link><xr:Name>Filter.Owner</xr:Name>"
                 '<xr:DataPath xsi:type="xs:string">DataControl</xr:DataPath>'
@@ -1916,11 +1967,14 @@ def structured(key, host, tag, kind, enums):
         return wrapped((n, f'<AdditionalColumns table="ProbeTarget.{n}"/>') for n in ("FieldA", "FieldB"))
     if tag == "Events":
         names = event_names(host)
-        handlers = ("HandleA", "HandleB") if key == "EventHandler.name" else ("EntryA", "EntryB")
-        variants = ([(n, n, "ProbeHandler") for n in names[1:]] if key == "EventHandler.event"
-                    else [(n, names[0], n) for n in handlers])
-        return wrapped((label, f'<Event name="{event}">{handler}</Event>')
-                       for label, event, handler in variants)
+        if key == "EventHandler.event":
+            # With one known event only a removal experiment is possible.
+            return wrapped([(n, event_xml(n, "ProbeHandler")) for n in names[1:]] or [("empty", "")])
+        if key == "EventHandler.name":
+            second = int(host in HOST_EVENTS and len(names) > 1)
+            return wrapped((label, handler_sample(host, (i, label)))
+                           for i, label in ((0, "HandleA"), (second, "HandleB")))
+        return wrapped((label, event_xml(names[0], label)) for label in ("EntryA", "EntryB"))
     if tag == "Action":
         return wrapped((n, n) for n in ("ActionA", "ActionB"))
     if tag == "@id":
@@ -2120,6 +2174,8 @@ def collection_samples(key, host, tag, kind, samples):
     if kind == "LocalStringMapEntry":
         b = b.replace(">en<", ">de<")
     if kind == "EventHandler":
+        if len(event_names(host)) == 1:
+            return samples
         before, after = event_names(host)[:2]
         b = b.replace(f'name="{before}"', f'name="{after}"')
     b = b.replace('id="71"', 'id="72"').replace('id="81"', 'id="82"')
@@ -2823,7 +2879,7 @@ def pilot_cases(cases):
         family = case.key.split(".")[0]
         preferred = ("Table" if family in ("AdditionContainer", "CommandBarHolder")
                      else fo.XCORE_CLASS_TO_HOST.get(family, "InputField"))
-        rank = (case.host != preferred, case.evidence != "repository", case.key)
+        rank = (len(group) < 2, case.host != preferred, case.evidence != "repository", case.key)
         key = family, case.kind
         if key not in chosen or rank < chosen[key][0]:
             chosen[key] = rank, group[:2]

@@ -266,3 +266,20 @@ require existing work directories.
 - **GIVEN** a separate output directory carrying a work marker or a missing directory
 - **WHEN** assembly is requested
 - **THEN** it refuses without creating a directory or modifying its contents
+
+### Requirement: Host event trials
+
+The planner SHALL use host-specific names for the event, handler text
+and handler collection, using at least two distinct names when known.
+
+#### Scenario: One known event
+
+- **GIVEN** Pages has only OnCurrentPageChange
+- **WHEN** the planner constructs controls and variants
+- **THEN** no other event or duplicate binding is submitted
+
+#### Scenario: Unknown event vocabulary
+
+- **GIVEN** no event is known for the element
+- **WHEN** the existing candidate names produce no evidence
+- **THEN** the report lists the event names tried
