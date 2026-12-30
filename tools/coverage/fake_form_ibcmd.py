@@ -50,6 +50,56 @@ def event_record(root):
             '},' + encode(groups[1]) + '}}')
 
 
+#: Item children of a table: the bag holds the table's own properties only.
+TABLE_CHILDREN = {"ChildItems", "ContextMenu", "AutoCommandBar", "ExtendedTooltip",
+                  "SearchStringAddition", "ViewStatusAddition", "SearchControlAddition",
+                  "Events"}
+
+#: Root children that are collections, not properties.
+ROOT_CHILDREN = {"AutoCommandBar", "ChildItems", "Attributes", "Commands", "Events", "Parameters"}
+
+
+def dynamic_list_parts(root):
+    """The list attribute, its settings block and the table bound to it."""
+    attribute = next((x for x in root.iter()
+                      if x.tag.split("}")[-1] == "Attribute"
+                      and any(t.text == "cfg:DynamicList" for t in x.iter()
+                              if t.tag.split("}")[-1] == "Type")), None)
+    if attribute is None:
+        return None
+    settings = next((x for x in attribute if x.tag.split("}")[-1] == "Settings"), None)
+    table = next((x for x in root.iter() if x.tag.split("}")[-1] == "Table"
+                  and x.get("name") == "ProbeTarget"), None)
+    if settings is None or table is None:
+        return None
+    return attribute, settings, table
+
+
+def pairs(element, skip=()):
+    """One pair per property, so any change of a value reaches the body."""
+    out = []
+    for child in element:
+        name = child.tag.split("}")[-1]
+        if name in skip:
+            continue
+        text = " ".join(ET.tostring(child, encoding="unicode").split())
+        out.append('"%s",{"S","%s"}' % (name, text.replace('"', '""')))
+    return ",".join(out)
+
+
+def dynamic_list_record(root, instance):
+    """A body whose list settings and table properties follow the form XML."""
+    parts = dynamic_list_parts(root)
+    if parts is None:
+        return None
+    attribute, settings, table = parts
+    return ('{revision,{bag,"' + root.get("name", "Form") + '",' + instance +
+            pairs(root, ROOT_CHILDREN) + '},module,'
+            '{attrs,{9,{' + attribute.get("id") + '},0,"ProbeTarget",{' + pairs(settings) + '}}},'
+            '{items,{' + table.get("id") + ',"ProbeTarget",{' + pairs(table, TABLE_CHILDREN) + '}}},'
+            '{parameters},{commands}}')
+
+
 def main():
     db = Path(sys.argv[sys.argv.index("--db-path") + 1])
     data = Path(sys.argv[sys.argv.index("--data") + 1])
@@ -96,7 +146,10 @@ def main():
         if action == fault:
             (db / "broken").touch()
             return 3
-        body = event_record(root)
+        # A scene form keeps its list settings and table properties in the
+        # body; every other form keeps the event or the plain attribute record.
+        dynamic = dynamic_list_parts(root) is not None
+        body = None if dynamic else event_record(root)
         if body:
             xml = ET.tostring(root, encoding="unicode")
         if action == "export":
@@ -108,9 +161,10 @@ def main():
                 continue
             instance = (db / "instance").read_text()
             value = root.findtext(".//{*}Comment", "blank")
-            members[uid + ".0"] = body or ('{revision,{bag,"' + name + '",' + instance +
-                                   '},module,{attrs,{rev,{41},0,"ProbeTarget",{nested,"' +
-                                   value + '"}}},{parameters},{commands}}')
+            members[uid + ".0"] = dynamic_list_record(root, instance) or body or (
+                '{revision,{bag,"' + name + '",' + instance +
+                '},module,{attrs,{rev,{41},0,"ProbeTarget",{nested,"' +
+                value + '"}}},{parameters},{commands}}')
     if action == "save":
         destination.write_bytes(container(members))
     return 0

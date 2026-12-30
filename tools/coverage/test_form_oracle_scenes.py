@@ -1,0 +1,364 @@
+"""Offline tests for the synthetic scenes of the managed form oracle."""
+
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fake_form_ibcmd as fake
+import form_oracle_rest as rest
+import form_oracle_scenes as scenes
+
+#: XML version the stage 1 digest is taken for.
+STAGE1_VERSION = "2.20"
+
+#: Digest of the stage 1 plan and inputs: case names, control and variant
+#: hashes of `rest.generate` for `STAGE1_VERSION` (8822 cases). Taken on the
+#: merge base; a scene must not change it.
+EXPECTED_STAGE1_DIGEST = "90d64c84051ab9a85f5f4af71426e85be84693e95b4e13433a574da6eb2ba95d"
+
+
+def stage1_digest(version=STAGE1_VERSION):
+    cases = rest.generate(rest.inventory(), version, rest.domains(None))
+    lines = [f"{c.name}\t{rest.fo.sha256_text(c.control)}\t{rest.fo.sha256_text(c.variant)}"
+             for c in cases]
+    return rest.fo.sha256_text("\n".join(lines))
+
+
+def scene_plan():
+    return scenes.plan(rest.inventory())
+
+
+def scene_cases(version=STAGE1_VERSION):
+    return scenes.cases(scene_plan(), version, scenes.declare_domains(rest.domains(None)))
+
+
+def without_property(xml, case):
+    """The form with every element of the measured property removed."""
+    root = ET.fromstring(xml)
+    node = rest.host_node(rest.target(root, case.host), case.container)
+    for child in list(node):
+        if child.tag.split("}")[-1] == case.tag:
+            node.remove(child)
+    return ET.tostring(root)
+
+
+class PlanTests(unittest.TestCase):
+    def test_scene_replaces_only_its_own_rows(self):
+        inventory = rest.inventory()
+        plan = scene_plan()
+        self.assertEqual(len(plan), len(inventory))
+        self.assertEqual(set(scenes.FEATURES),
+                         {key for key, row in plan.items() if row["account"] == "scene"})
+        self.assertEqual(len(scenes.FEATURES), 24)
+        for feature, (host, tag, evidence) in scenes.FEATURES.items():
+            row, stage1 = plan[feature], inventory[feature]
+            self.assertEqual(row["hosts"], [host])
+            self.assertEqual(row["xmlTag"], tag)
+            self.assertEqual(row["shapeEvidence"], evidence)
+            self.assertEqual(row["scene"], scenes.SCENE)
+            self.assertEqual(row["modelType"], stage1["modelType"])
+            self.assertEqual(row["collection"], stage1["collection"])
+            self.assertEqual(row["group"], stage1["group"])
+            self.assertNotIn("reason", row)
+            self.assertNotIn("status", row)
+            # Stage 1 accounting is untouched: only a scene run replaces it.
+            self.assertEqual(stage1["account"], "not_probed")
+            self.assertEqual(stage1["reason"], "stage 2")
+
+    def test_hosts_follow_the_declaration(self):
+        expected = {
+            scenes.ATTRIBUTE: {
+                "DynamicListExtInfo.autoFillAvailableFields",
+                "DynamicListExtInfo.autoSaveUserSettings",
+                "DynamicListExtInfo.calculatedFields",
+                "DynamicListExtInfo.customQuery",
+                "DynamicListExtInfo.dynamicDataRead",
+                "DynamicListExtInfo.fields",
+                "DynamicListExtInfo.getInvisibleFieldPresentations",
+                "DynamicListExtInfo.keyField",
+                "DynamicListExtInfo.keyType",
+                "DynamicListExtInfo.mainTable",
+                "DynamicListExtInfo.parameters",
+                "DynamicListExtInfo.queryText"},
+            scenes.TABLE: {
+                "DynamicListTableExtInfo.allowGettingCurrentRowURL",
+                "DynamicListTableExtInfo.allowRootChoice",
+                "DynamicListTableExtInfo.autoRefresh",
+                "DynamicListTableExtInfo.autoRefreshPeriod",
+                "DynamicListTableExtInfo.choiceFoldersAndItems",
+                "DynamicListTableExtInfo.period",
+                "DynamicListTableExtInfo.restoreCurrentRow",
+                "DynamicListTableExtInfo.showRoot",
+                "DynamicListTableExtInfo.topLevelParent",
+                "DynamicListTableExtInfo.updateOnDataChange",
+                "DynamicListTableExtInfo.userSettingsGroup"},
+            scenes.FORM: {"DynamicListFormExtInfo.groupList"},
+        }
+        self.assertEqual({k: {f for f, v in scenes.FEATURES.items() if v[0] == k} for k in expected},
+                         expected)
+        for host, features in expected.items():
+            self.assertEqual(rest.HOST_TAG[host], {"DynamicListAttribute": "Attribute",
+                                                   "DynamicListTable": "Table",
+                                                   "DynamicListForm": "Form"}[host])
+            for feature in features:
+                self.assertEqual(scene_plan()[feature]["hosts"], [host])
+
+    def test_scene_domains_keep_installed_literals(self):
+        before = rest.domains(None)
+        literals = scenes.declare_domains(rest.domains(None))
+        for name, (labels, source) in scenes.FALLBACK_DOMAINS.items():
+            self.assertIn(name, literals)
+            if name in before:
+                # An installed or previously measured domain wins.
+                self.assertEqual(literals[name], before[name], name)
+                self.assertEqual(literals.sources[name], before.sources[name], name)
+            else:
+                self.assertEqual(literals[name], list(labels), name)
+                self.assertEqual(literals.sources[name], source, name)
+        # The collector's domains are built per call: declaring scene literals
+        # must not change the dictionary another call returns.
+        self.assertEqual(rest.domains(None), before)
+        self.assertEqual(rest.domains(None).sources, before.sources)
+        literals.declare("DynamicListKeyType", ["Installed"], "installed")
+        self.assertEqual(scenes.declare_domains(literals)["DynamicListKeyType"], ["Installed"])
+        self.assertEqual(scenes.declare_domains(literals).sources["DynamicListKeyType"], "installed")
+
+
+class ProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.cases = scene_cases()
+
+    def test_every_feature_has_at_least_two_probes(self):
+        counts = {}
+        for case in self.cases:
+            counts.setdefault(case.key, set()).add(case.label)
+        self.assertEqual(set(counts), set(scenes.FEATURES))
+        for feature, labels in counts.items():
+            self.assertGreaterEqual(len(labels), 2, feature)
+            self.assertEqual(labels, {c.label for c in self.cases if c.key == feature})
+
+    def test_probe_differs_only_in_the_property(self):
+        for case in self.cases:
+            self.assertEqual(without_property(case.variant, case),
+                             without_property(case.control, case), case.key)
+            self.assertEqual(case.container, "Settings" if case.host == scenes.ATTRIBUTE else "")
+
+    def test_booleans_try_both_literals(self):
+        for feature in ("DynamicListExtInfo.autoFillAvailableFields",
+                        "DynamicListExtInfo.autoSaveUserSettings",
+                        "DynamicListExtInfo.customQuery",
+                        "DynamicListExtInfo.dynamicDataRead",
+                        "DynamicListExtInfo.getInvisibleFieldPresentations",
+                        "DynamicListTableExtInfo.allowGettingCurrentRowURL",
+                        "DynamicListTableExtInfo.allowRootChoice",
+                        "DynamicListTableExtInfo.autoRefresh",
+                        "DynamicListTableExtInfo.restoreCurrentRow",
+                        "DynamicListTableExtInfo.showRoot"):
+            values = {c.fragment for c in self.cases if c.key == feature}
+            tag = scenes.FEATURES[feature][1]
+            self.assertEqual(values, {f"<{tag}>true</{tag}>", f"<{tag}>false</{tag}>"}, feature)
+
+    def test_integers_try_two_and_seven(self):
+        periods = {c.fragment for c in self.cases
+                   if c.key == "DynamicListTableExtInfo.autoRefreshPeriod"}
+        self.assertEqual(periods, {"<AutoRefreshPeriod>2</AutoRefreshPeriod>",
+                                   "<AutoRefreshPeriod>7</AutoRefreshPeriod>"})
+
+    def test_enums_try_every_loaded_literal(self):
+        literals = scenes.declare_domains(rest.domains(None))
+        for feature, domain, tag in (
+                ("DynamicListExtInfo.keyType", "DynamicListKeyType", "KeyType"),
+                ("DynamicListTableExtInfo.choiceFoldersAndItems", "FoldersAndItemsUse",
+                 "ChoiceFoldersAndItems"),
+                ("DynamicListTableExtInfo.updateOnDataChange", "UpdateOnDataChange",
+                 "UpdateOnDataChange")):
+            labels = {c.label for c in self.cases if c.key == feature}
+            self.assertEqual(labels, {"enum_" + v for v in literals[domain]}, feature)
+            for case in (c for c in self.cases if c.key == feature):
+                self.assertIn(f"<{tag}>{case.label[5:]}</{tag}>", case.variant)
+
+    def test_period_tries_every_variant(self):
+        cases = [c for c in self.cases if c.key == "DynamicListTableExtInfo.period"]
+        self.assertEqual({c.label for c in cases}, {"enum_Custom", "enum_LastMonth"})
+        for case in cases:
+            value = case.label[5:]
+            self.assertIn(f'<v8:variant xsi:type="v8:StandardPeriodVariant">{value}'
+                          '</v8:variant>', case.variant)
+
+    def test_query_texts_are_two_valid_queries(self):
+        cases = [c for c in self.cases if c.key == "DynamicListExtInfo.queryText"]
+        texts = {c.fragment for c in cases}
+        self.assertEqual(len(texts), 2)
+        for text in texts:
+            self.assertIn("Catalog.FilterProbe", text)
+            self.assertIn("<ManualQuery>true</ManualQuery>", next(
+                c.variant for c in cases if c.fragment == text))
+
+    def test_main_table_tries_two_catalogues(self):
+        cases = [c for c in self.cases if c.key == "DynamicListExtInfo.mainTable"]
+        self.assertEqual({c.fragment for c in cases},
+                         {f"<MainTable>Catalog.{scenes.CATALOG}</MainTable>",
+                          f"<MainTable>Catalog.{scenes.OTHER_CATALOG}</MainTable>"})
+        # Both values are inserted, so neither repeats the control.
+        for case in cases:
+            self.assertNotIn("<MainTable", case.control)
+
+    def test_structured_features_pair_a_removal_with_a_change(self):
+        for feature, tag in (("DynamicListExtInfo.fields", "Field"),
+                             ("DynamicListExtInfo.calculatedFields", "CalculatedField"),
+                             ("DynamicListExtInfo.parameters", "Parameter")):
+            cases = {c.label: c for c in self.cases if c.key == feature}
+            self.assertEqual(set(cases), {"removed", "changed"}, feature)
+            self.assertNotIn(f"<{tag}", cases["removed"].variant)
+            self.assertIn(f"<{tag}", cases["removed"].control)
+            self.assertIn(f"<{tag}", cases["changed"].control)
+            # The changed element is not the one the control already holds.
+            self.assertNotIn(cases["changed"].fragment, cases["changed"].control)
+
+    def test_candidates_carry_an_alternative(self):
+        candidates = [c for c in self.cases if c.evidence == "candidate"]
+        self.assertEqual({c.key for c in candidates},
+                         {"DynamicListTableExtInfo.topLevelParent"})
+        for case in candidates:
+            self.assertEqual(len(case.alternatives), 1)
+            alternative = case.alternatives[0]
+            self.assertEqual(alternative.name, case.name)
+            self.assertNotEqual(alternative.variant, case.variant)
+            self.assertNotEqual(alternative.fragment, case.fragment)
+
+    def test_case_names_are_unique(self):
+        self.assertEqual(len({c.name for c in self.cases}), len(self.cases))
+
+
+class MetadataTests(unittest.TestCase):
+    def test_two_catalogues_are_declared(self):
+        files = scenes.metadata("2.20")
+        self.assertEqual(set(files), {f"Catalogs/{scenes.CATALOG}.xml",
+                                      f"Catalogs/{scenes.OTHER_CATALOG}.xml"})
+        for name, text in files.items():
+            root = ET.fromstring(text.encode("utf-8"))
+            self.assertEqual(root.get("version"), "2.20")
+            catalog, = [x for x in root if x.tag.split("}")[-1] == "Catalog"]
+            self.assertEqual(catalog.get("uuid"), scenes._uuid(name.split("/")[1][:-4]))
+            properties = catalog.find("{*}Properties")
+            self.assertEqual(properties.findtext("{*}Name"), name.split("/")[1][:-4])
+            self.assertEqual(properties.findtext("{*}Hierarchical"), "true")
+            attributes = [x.findtext("{*}Properties/{*}Name")
+                          for x in catalog.find("{*}ChildObjects")]
+            self.assertEqual(attributes, list(scenes.CATALOG_ATTRIBUTES))
+            self.assertEqual(len(properties.findall("{*}StandardAttributes/{*}StandardAttribute")),
+                             len(scenes.STANDARD_ATTRIBUTES))
+
+    def test_write_metadata_adds_the_references(self):
+        template = rest.ROOT / "tests/fixtures/file-infobase/default-button-xml"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            src.mkdir()
+            config = src / "Configuration.xml"
+            config.write_text(template.joinpath("Configuration.xml").read_text(encoding="utf-8-sig"),
+                              encoding="utf-8-sig")
+            scenes.write_metadata(src, "2.20")
+            self.assertTrue((src / f"Catalogs/{scenes.CATALOG}.xml").is_file())
+            text = config.read_text(encoding="utf-8-sig")
+            self.assertIn(f"<Catalog>{scenes.CATALOG}</Catalog><Catalog>{scenes.OTHER_CATALOG}"
+                          "</Catalog>", text)
+            with self.assertRaisesRegex(ValueError, "unexpected probe configuration"):
+                scenes.write_metadata(src, "2.20")
+
+
+class RunTests(unittest.TestCase):
+    """A whole scene run and build against the process fixture."""
+
+    BUILD = "8.5.4.9999"
+
+    def test_run_and_build(self):
+        fake = Path(__file__).with_name("fake_form_ibcmd.py").resolve()
+        with tempfile.TemporaryDirectory(prefix="scene test ") as tmp:
+            root = Path(tmp)
+            exe = root / self.BUILD / "bin/ibcmd.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_text("")
+            work = root / "work"
+            spec = f"{self.BUILD}:2.22"
+            args = ["--work", str(work), "--min-free-gb", "0", "--ibcmd-root", str(root)]
+
+            def session(*_):
+                obj = rest.Native(rest.replace(rest.profile(spec, root), ibcmd_path=sys.executable),
+                                  work, 0, 30)
+                obj.executable = [sys.executable, str(fake)]
+                obj.scene = scenes.SCENE
+                return obj
+
+            with patch.object(rest, "open_session", session):
+                rest.main(["run", *args, "--platforms", spec, "--scene", scenes.SCENE])
+            rest.main(["build", "--work", str(work)])
+
+            report = rest.read(work / f"form-oracle-rest-{self.BUILD}.json")
+            platform, = report["platforms"]
+            self.assertTrue(platform["pathBase"].startswith("Scene dynamic-list."))
+            records = {r["feature"]: r for r in platform["records"] if "feature" in r}
+            self.assertEqual(set(records), set(scenes.FEATURES))
+            for feature, record in records.items():
+                self.assertEqual(record["hostKind"], scenes.FEATURES[feature][0], feature)
+                self.assertIn(record["status"],
+                              ("measured", "multi_slot", "region", "measured_container",
+                               "no_storage_change", "shape_unproven"), feature)
+            self.assertTrue((work / f"slim-{self.BUILD}.json").is_file())
+            self.assertTrue((work / "manifest.json").is_file())
+            manifest = rest.read(work / "manifest.json")
+            self.assertEqual(manifest["scene"], scenes.SCENE)
+            self.assertIn("DynamicListKeyType", manifest["enumSources"])
+            self.assertIn("StandardPeriod", manifest["enumSources"])
+
+    def test_scene_collection_refuses_verify(self):
+        with tempfile.TemporaryDirectory(prefix="scene test ") as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            (work / rest.MARKER).write_bytes(rest.SIGNATURE)
+            rest.save(work / "manifest.json", dict(scene=scenes.SCENE))
+            with self.assertRaisesRegex(ValueError, "a scene collection supports"):
+                rest.main(["verify", "--work", str(work), "--ibcmd-root", str(work)])
+
+
+class ExportTests(unittest.TestCase):
+    """The exported value is read inside the element that carries it."""
+
+    def test_rewritten_value_in_the_settings_container_is_normalized(self):
+        case = next(c for c in scene_cases()
+                    if c.key == "DynamicListExtInfo.autoFillAvailableFields" and c.label == "true")
+        rewritten = case.variant.replace("<AutoFillAvailableFields>true</AutoFillAvailableFields>",
+                                         "<AutoFillAvailableFields>false</AutoFillAvailableFields>")
+        self.assertNotEqual(rewritten, case.variant)
+
+        def body(xml):
+            return fake.dynamic_list_record(ET.fromstring(xml), "instance")
+
+        row = rest.measure(case,
+                           dict(raw_body=body(case.control), exported_xml=case.control),
+                           dict(raw_body=body(case.variant), exported_xml=rewritten), None)
+        # A value the writer rewrote must be reported, not silently accepted.
+        # The supplied value lives inside the container: read from the form root
+        # it would be empty and the rewrite would go unnoticed.
+        self.assertEqual(row["normalized"], {"true": "false"})
+        self.assertIn(row["status"], ("measured", "region"))
+
+
+class Stage1Tests(unittest.TestCase):
+    def test_stage1_plan_is_unchanged(self):
+        self.assertEqual(stage1_digest(), EXPECTED_STAGE1_DIGEST)
+
+    def test_scene_plan_leaves_stage1_cases_alone(self):
+        plan = scene_plan()
+        stage1 = [c for c in rest.generate(rest.inventory(), STAGE1_VERSION, rest.domains(None))]
+        self.assertFalse({c.key for c in stage1} & set(scenes.FEATURES))
+        self.assertEqual({key for key in plan if key.startswith("DynamicList")} - set(scenes.FEATURES),
+                         {"DynamicListExtInfo.listSettings"})
+
+
+if __name__ == "__main__":
+    unittest.main()

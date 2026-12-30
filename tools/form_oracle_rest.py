@@ -51,10 +51,21 @@ SPECIAL = {
     "ContextMenu": "ContextMenu", "AutoCommandBar": "AutoCommandBar",
     "AbstractDataPath": "InputField",
 }
+# A scene host names the declaration it measures; the element that carries it
+# is shared with another host. Only the locators read this map, so a scene host
+# stays a separate coordinate in the report.
+HOST_TAG = {"DynamicListAttribute": "Attribute", "DynamicListTable": "Table",
+            "DynamicListForm": "Form"}
 
 
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def scene_module():
+    """The scene definitions, imported on first use: they import this module."""
+    import form_oracle_scenes
+    return form_oracle_scenes
 
 
 def xml_tag(key, name):
@@ -204,7 +215,8 @@ def walk(tree, path=""):
 
 
 def record(tree, host, identifier):
-    if host == "Form":
+    local = HOST_TAG.get(host, host)
+    if local == "Form":
         if isinstance(tree, list) and tree:
             revision, *contents = tree
             if isinstance(revision, str) and contents:
@@ -216,14 +228,14 @@ def record(tree, host, identifier):
     def matches(node):
         if not isinstance(node, list) or fo.BraceString("ProbeTarget") not in node:
             return False
-        if host == "Parameter":
+        if local == "Parameter":
             return identifier is None and any(isinstance(x, list) and x
                                                and x[0] == fo.BraceString("Pattern") for x in node)
         if not identifier:
             return False
-        if host == "Attribute":
+        if local == "Attribute":
             return [identifier] in node
-        if host == "Column":
+        if local == "Column":
             return identifier in node
         return any(x == identifier or
                    (isinstance(x, list) and len(x) == 2 and x[0] == identifier
@@ -255,6 +267,9 @@ class Case:
     evidence: str = "repository"
     alternatives: tuple = ()
     selected: bool = False
+    #: The one element between the host and the property, when a scene nests
+    #: the property inside a settings block.
+    container: str = ""
 
     @property
     def name(self):
@@ -262,12 +277,23 @@ class Case:
 
 
 def target(root, host):
-    if host == "Form":
+    tag = HOST_TAG.get(host, host)
+    if tag == "Form":
         return root
     hits = [x for x in root.iter() if x.get("name") == "ProbeTarget"
-            and x.tag.split("}")[-1] == host]
+            and x.tag.split("}")[-1] == tag]
     if len(hits) != 1:
         raise Uncertain("XML target missing or duplicated")
+    return hits[0]
+
+
+def host_node(element, container):
+    """The element that carries the property: the host or its single container."""
+    if not container:
+        return element
+    hits = [x for x in element if x.tag.split("}")[-1] == container]
+    if len(hits) != 1:
+        raise Uncertain("property container missing or duplicated")
     return hits[0]
 
 
@@ -339,7 +365,7 @@ def omitted_children(source, exported, tag):
             and subset(left[0], right[0]))
 
 
-def expanded_types(xml, host):
+def expanded_types(xml, host, container=""):
     """Resolve QName text in type descriptions with the declarations in scope."""
     namespaces = {}
     stream = ET.iterparse(io.StringIO(xml), events=("start-ns", "end-ns", "end"))
@@ -363,7 +389,7 @@ def expanded_types(xml, host):
                 item.text = resolve(item.text)
             if XSI_TYPE in item.attrib:
                 item.set(XSI_TYPE, resolve(item.get(XSI_TYPE)))
-    return target(stream.root, host)
+    return host_node(target(stream.root, host), container)
 
 
 def bindings(node):
@@ -409,8 +435,8 @@ def export_delta(case, source, exported, supplied, values, export_xml, control_x
     if "repetitionCount" in delta:
         right = right[:1]
     if any(XSI_TYPE in y.attrib or y.tag.split("}")[-1] == "Type" for x in left for y in x.iter()):
-        a = elements(expanded_types(case.variant, case.host))
-        b = elements(expanded_types(export_xml, case.host))[:len(right)]
+        a = elements(expanded_types(case.variant, case.host, case.container))
+        b = elements(expanded_types(export_xml, case.host, case.container))[:len(right)]
 
         def types(nodes, parent=""):
             seen = Counter()
@@ -449,7 +475,7 @@ def export_delta(case, source, exported, supplied, values, export_xml, control_x
 
 
 def observe(item, case):
-    exported = target(ET.fromstring(item["exported_xml"]), case.host)
+    exported = host_node(target(ET.fromstring(item["exported_xml"]), case.host), case.container)
     order = [x.tag.split("}")[-1] for x in exported]
     values = property_values(exported, case.tag)
     result = dict(bodySha256=fo.sha256_text(item["raw_body"]), tagOrder=order,
@@ -545,9 +571,9 @@ def measure(case, control, variant, error, noise=()):
     try:
         before = fo.parse_brace_ast(control["raw_body"])
         after = fo.parse_brace_ast(variant["raw_body"])
-        left_id = target(ET.fromstring(case.control), case.host).get("id")
-        supplied_node = target(ET.fromstring(case.variant), case.host)
-        right_id = supplied_node.get("id")
+        left_root, right_root = ET.fromstring(case.control), ET.fromstring(case.variant)
+        left_id, right_id = (target(root, case.host).get("id") for root in (left_root, right_root))
+        supplied_node = host_node(target(right_root, case.host), case.container)
         # An export can omit the target even when its body was written.
         # Preserve the body observations independently in either direction.
         export_error = None
@@ -557,7 +583,8 @@ def measure(case, control, variant, error, noise=()):
             result.update(observation)
             supplied = property_values(supplied_node, case.tag)
             exported = observation["xmlValues"]
-            exported_node = target(ET.fromstring(variant["exported_xml"]), case.host)
+            exported_node = host_node(target(ET.fromstring(variant["exported_xml"]), case.host),
+                                      case.container)
             result.update(export_delta(case, supplied_node, exported_node, supplied, exported,
                                        variant["exported_xml"], control["exported_xml"]))
             if (exported and exported == result["control"]["xmlValues"] and
@@ -1071,6 +1098,7 @@ class Native(fo.IbcmdBatchSession):
         self.export_failures = set()
         self.archive = None
         self.cleanup_limit = 60
+        self.scene = None
 
     def remove(self, path):
         if remove_scratch(path, self.cleanup_limit):
@@ -1240,6 +1268,8 @@ class Native(fo.IbcmdBatchSession):
             refs = option_metadata(src_dir, self.profile.xml_version)
             xml = xml.replace("</ChildObjects>", refs + "</ChildObjects>")
         config.write_text(xml, encoding="utf-8-sig")
+        if self.scene:
+            scene_module().write_metadata(src_dir, self.profile.xml_version)
 
     def attempt(self, directory, forms):
         src, cf, export = directory / "src", directory / "out.cf", directory / "export"
@@ -2386,12 +2416,20 @@ def manifest(args):
     if len({p.version for p in profiles}) != len(profiles):
         raise ValueError("duplicate build")
     enums = domains(args.edt_plugins_dir)
-    return dict(batchSize=args.batch_size, enums=enums, enumSources=enums.sources,
+    scene = getattr(args, "scene", None)
+    if scene:
+        enums = scene_module().declare_domains(enums)
+    info = dict(batchSize=args.batch_size, enums=enums, enumSources=enums.sources,
                 literalSources=enums.extra,
                 platforms=[dict(platform=p.version, xmlVersion=p.xml_version,
                                 compatibilityMode=p.compat_mode, ibcmdSha256=fo.sha256_file(p.ibcmd_path))
                            for p in profiles],
                 sources=sources())
+    if scene:
+        # A stage 1 manifest has no scene key, so a resumed stage 1 collection
+        # keeps comparing equal.
+        info["scene"] = scene
+    return info
 
 
 def open_session(args, info):
@@ -2400,6 +2438,7 @@ def open_session(args, info):
         raise ValueError("native executable changed")
     session = Native(p, args.work, args.min_free_gb, args.timeout)
     session.cleanup_limit = getattr(args, "cleanup_limit", 60)
+    session.scene = getattr(args, "scene", None)
     return session
 
 
@@ -2503,7 +2542,8 @@ def run(args, meta, plan):
     for info in meta["platforms"]:
         session = open_session(args, info)
         try:
-            cases = generate(plan, info["xmlVersion"], meta["enums"])
+            cases = (scene_module().cases(plan, info["xmlVersion"], meta["enums"])
+                     if meta.get("scene") else generate(plan, info["xmlVersion"], meta["enums"]))
             directory = args.work / info["platform"]
             directory.mkdir(exist_ok=True)
             session.meter(directory / "calls.json")
@@ -2805,7 +2845,7 @@ def event_evidence(rows):
     return events
 
 
-def assemble(info, rows, plan=None):
+def assemble(info, rows, plan=None, scene=None):
     groups, orders = {}, {}
     missing = {r["hostKind"]: r for r in rows if r.get("hostCheck") or r["status"] == "host_not_stored"}
     for row in rows:
@@ -2853,8 +2893,7 @@ def assemble(info, rows, plan=None):
                                     features={EVENT_COLLECTION: "owner"}))
         records.append(rec)
     return dict(info, records=records, stats=Counter(r["status"] for r in records),
-                pathBase="Zero-based paths in the minimal control record. insertionPoints covers root level only. "
-                         "See afterInsertion for later members and nestedShift for variable nested lists.",
+                pathBase=scene_module().path_base(scene),
                 insertionPoints=insertion_points(records),
                 canonicalTagOrders={h: fo.merge_tag_orders(seq) for h, seq in orders.items()})
 
@@ -3036,7 +3075,7 @@ def build(work, meta, out, additional=()):
             if version in reports:
                 raise ValueError("duplicate build")
             rows, noise, controls = reconstruct(source / version)
-            platform = assemble(info, rows, inputs["inventory"])
+            platform = assemble(info, rows, inputs["inventory"], inputs.get("scene"))
             event_index = source / version / "events" / "index.json"
             if event_index.exists():
                 platform["eventSources"] = read(event_index)["sources"]
@@ -3413,6 +3452,9 @@ def main(argv=None):
             cmd.add_argument("--edt-plugins-dir", type=Path)
         if action in ("run", "pilot"):
             cmd.add_argument("--platforms", nargs="+", required=True, metavar="BUILD:XML")
+        if action in ("plan", "run"):
+            cmd.add_argument("--scene", choices=scene_module().SCENES,
+                             help="collect the probes of one scene into their own work directory")
     args = parser.parse_args(argv)
     if args.action == "pilot" and len(args.platforms) != 1:
         parser.error("pilot requires exactly one build")
@@ -3422,9 +3464,15 @@ def main(argv=None):
     if args.action == "events" and not (args.plan_only or args.ibcmd_root):
         parser.error("events requires --ibcmd-root or --plan-only")
     plan = inventory() if args.action not in ("build", "events") else None
+    if getattr(args, "scene", None):
+        plan = scene_module().plan(plan)
     if args.action == "plan":
         enums = domains(args.edt_plugins_dir)
-        all_cases = generate(plan, "2.20", enums)
+        if args.scene:
+            enums = scene_module().declare_domains(enums)
+            all_cases = scene_module().cases(plan, "2.20", enums)
+        else:
+            all_cases = generate(plan, "2.20", enums)
         cases = [c for c in all_cases if c.host not in CHECK_HOSTS]
         calls, fallback = call_estimate(cases, args.batch_size)
         print(json.dumps(dict(groups=Counter(r["group"] for r in plan.values()),
@@ -3447,6 +3495,8 @@ def main(argv=None):
         run(args, manifest(args), plan)
     else:
         meta = read(args.work / "manifest.json")
+        if meta.get("scene") and args.action in ("events", "verify"):
+            raise ValueError("a scene collection supports run, plan and build only")
         if args.action == "events":
             extend_events(args, meta)
             return 0
