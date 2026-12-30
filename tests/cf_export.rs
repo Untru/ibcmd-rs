@@ -427,17 +427,19 @@ fn retained_configuration_xml_matches_native_byte_for_byte_across_the_evidenced_
     }
 }
 
-// Synthetic Catalog.Items from #1604. Only the stored FillValue pair changes.
+// Synthetic Catalog.Items from #1604 and #1588. Only the stored FillValue pair changes.
 #[test]
 fn catalog_fill_value_reports_the_unresolved_endpoint() {
     let catalog = "f9c81679-fe0f-428b-a0d5-5137e68c2913";
     let known = "c8cd9b87-5541-4dc4-9452-05e7ae8b48a5";
+    let unknown = "cab00000-0000-4000-8000-000000000001";
     let missing = "cab00000-0000-4000-8000-000000000002";
     let nil = "00000000-0000-0000-0000-000000000000";
     for (ty, value, reason) in [
         (known, nil, None),
         (known, missing, Some("unresolved_design_time_value")),
-        (missing, nil, Some("unknown_design_time_type")),
+        (unknown, nil, Some("unknown_design_time_type")),
+        (unknown, missing, Some("unknown_design_time_type")),
     ] {
         let temp = TempDirectory::new();
         let input = temp.path().join("input.cf");
