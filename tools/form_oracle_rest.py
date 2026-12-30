@@ -4,6 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import uuid
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+
 import json
 from collections import Counter
 from pathlib import Path
@@ -82,6 +91,344 @@ def inventory():
         raise ValueError("unexpected Form.xcore catalogue")
     return plan
 
+
+class Uncertain(ValueError):
+    """The native outputs cannot establish a unique measurement."""
+
+
+def wire(value):
+    if isinstance(value, list):
+        return "{" + ",".join(map(wire, value)) + "}"
+    return value.to_compact() if isinstance(value, fo.BraceString) else value
+
+
+def align(left, right):
+    """Minimum edit alignment. Backtrack only if the whole optimum is unique."""
+    costs = [list(range(len(right) + 1))]
+    for i, a in enumerate(left, 1):
+        row = [i]
+        for j, b in enumerate(right, 1):
+            row.append(min(row[-1] + 1, costs[-1][j] + 1,
+                           costs[-1][j - 1] + (a != b)))
+        costs.append(row)
+    i, j = len(left), len(right)
+    pairs = []
+    while i or j:
+        steps = []
+        if i and j and costs[i-1][j-1] + (left[i-1] != right[j-1]) == costs[i][j]:
+            steps.append((1, 1))
+        if i and costs[i-1][j] + 1 == costs[i][j]:
+            steps.append((1, 0))
+        if j and costs[i][j-1] + 1 == costs[i][j]:
+            steps.append((0, 1))
+        if len(steps) != 1:
+            raise Uncertain("multiple optimal list alignments")
+        di, dj = steps[0]
+        i, j = i - di, j - dj
+        pairs.append((i if di else None, j if dj else None))
+    return reversed(pairs)
+
+
+def diff(left, right, path=""):
+    if left == right:
+        return []
+    if not isinstance(left, list) or not isinstance(right, list):
+        return [dict(path=path, control=wire(left), probe=wire(right))]
+    if len(left) == len(right):
+        return [d for i, (a, b) in enumerate(zip(left, right))
+                for d in diff(a, b, f"{path}[{i}]")]
+    length = dict(path=path + ".len", control=str(len(left)), probe=str(len(right)))
+    changes = [length]
+    for i, j in align(left, right):
+        if i is None or j is None:
+            index = j if i is None else i
+            spans = length.setdefault("inserted" if i is None else "deleted", [])
+            if spans and spans[-1][-1] == index:
+                spans[-1][-1] += 1
+            else:
+                spans.append([index, index + 1])
+            changes.append(dict(path=f"{path}[{index}]",
+                                control="<absent>" if i is None else wire(left[i]),
+                                probe="<absent>" if j is None else wire(right[j])))
+        else:
+            changes.extend(diff(left[i], right[j], f"{path}[{j}]"))
+    return changes
+
+
+def locate(tree, host, identifier):
+    """Match a direct name with a direct id or a composite (id, GUID)."""
+    if host == "Form":
+        if isinstance(tree, list) and tree:
+            revision, *contents = tree
+            if isinstance(revision, str) and contents and isinstance(contents[0], list):
+                return contents[0]
+        raise Uncertain("unknown form envelope")
+
+    def candidates(node):
+        if not isinstance(node, list):
+            return
+        if fo.BraceString("ProbeTarget") in node and any(
+            x == identifier or (isinstance(x, list) and len(x) == 2 and x[0] == identifier
+                                and isinstance(x[1], str) and fo.UUID_RE.fullmatch(x[1]))
+            for x in node
+        ):
+            yield node
+        for child in node:
+            yield from candidates(child)
+
+    matches = list(candidates(tree))
+    if len(matches) != 1:
+        raise Uncertain(f"{len(matches)} records with matching name and id")
+    return matches[0]
+
+
+@dataclass(frozen=True)
+class Case:
+    key: str
+    host: str
+    kind: str
+    tag: str
+    label: str
+    fragment: str
+    control: str
+    variant: str
+
+    @property
+    def name(self):
+        return "Probe" + fo.sha256_text(json.dumps([self.key, self.host, self.label]))[:20]
+
+
+def target(root, host):
+    if host == "Form":
+        return root
+    hits = [x for x in root.iter() if x.get("name") == "ProbeTarget"
+            and x.tag.split("}")[-1] == host]
+    if len(hits) != 1:
+        raise Uncertain("XML target missing or duplicated")
+    return hits[0]
+
+
+def observe(item, case, source):
+    raw = item["raw_body"]
+    if not raw.strip().endswith("}") or "\ufffd" in raw:
+        raise RuntimeError("missing or damaged form body")
+    identifier = target(ET.fromstring(source), case.host).get("id")
+    node = locate(fo.parse_brace_ast(raw), case.host, identifier)
+    exported = target(ET.fromstring(item["exported_xml"]), case.host)
+    order = [x.tag.split("}")[-1] for x in exported]
+    values = [ET.tostring(x, encoding="unicode").strip() if len(x) or x.attrib
+              else (x.text or "") for x in exported if x.tag.split("}")[-1] == case.tag]
+    if case.tag.startswith("@") and case.tag[1:] in exported.attrib:
+        values = [exported.get(case.tag[1:])]
+    return node, dict(bodySha256=fo.sha256_text(raw), tagOrder=order,
+                      xmlExport="present" if values else "omitted", xmlValues=values)
+
+
+def measure(case, control, variant, error):
+    result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
+                  xmlTag=case.tag, label=case.label, xml=case.fragment,
+                  context=case.control, inputSha256=fo.sha256_text(case.variant),
+                  controlSha256=fo.sha256_text(case.control))
+    if error:
+        return dict(result, status="refused", message=error)
+    try:
+        before, result["control"] = observe(control, case, case.control)
+        after, observation = observe(variant, case, case.variant)
+        result.update(observation)
+        try:
+            changes = diff(before, after)
+        except Uncertain:
+            result.update(controlRecord=wire(before), probeRecord=wire(after))
+            raise
+    except Uncertain as exc:
+        return dict(result, status="ambiguous", reason=str(exc))
+    return dict(result, status="measured" if changes else "no_storage_change", diffs=changes)
+
+
+def summarize(rows):
+    first = rows[0]
+    result = {k: first[k] for k in ("hostKind", "modelType", "xmlTag", "feature")}
+    result["probes"] = {r["label"]: r for r in rows}
+    control, values, defaults = {}, {}, []
+    errors = set()
+    reason = None
+    for row in rows:
+        if row["status"] == "ambiguous":
+            reason = row["reason"]
+        elif row["status"] == "refused":
+            errors.add(row["message"])
+        elif row["status"] == "no_storage_change" and row["xmlExport"] == "omitted":
+            defaults.append(row["label"])
+        for change in row.get("diffs", []):
+            path = change["path"]
+            if control.setdefault(path, change["control"]) != change["control"]:
+                reason = "inconsistent control wires"
+            values.setdefault(path, {})[row["label"]] = change["probe"]
+    if reason:
+        return dict(result, status="ambiguous", reason=reason)
+    if all(r["status"] == "refused" for r in rows):
+        return dict(result, status="refused", message=sorted(errors))
+    status = "no_storage_change"
+    if values:
+        status = "multi_slot" if len(values) > 1 else "measured"
+        result["summary"] = "measured_slot"
+    result.update(status=status, slotPaths=sorted(values), controlWireByPath=control,
+                  wireValuesByPath=values, observedDefaults=sorted(defaults))
+    return result
+
+MARKER = ".managed-form-oracle"
+SIGNATURE = b"managed-form-oracle-v1\n"
+
+
+def space(path, minimum):
+    if shutil.disk_usage(path).free < minimum * 2**30:
+        raise OSError("insufficient free space for form measurements")
+
+
+def prepare(path, minimum):
+    if path.is_symlink():
+        raise ValueError("work directory must be local")
+    path.mkdir(parents=True, exist_ok=True)
+    space(path, minimum)
+    marker = path / MARKER
+    if not any(path.iterdir()):
+        with marker.open("xb") as stream:
+            stream.write(SIGNATURE)
+    if marker.is_symlink() or not marker.is_file() or marker.read_bytes() != SIGNATURE:
+        raise ValueError("unmarked work directory")
+
+
+def diagnostic(text):
+    # Remove paths before folding lines, including spaces and network shares.
+    text = re.sub(r"(?i)(file:|[a-z]:[\\/]|\\\\|(?<!\w)/)[^\r\n]*", "<path>", text)
+    for key in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
+        if os.environ.get(key):
+            text = re.sub(re.escape(os.environ[key]), "<private>", text, flags=re.I)
+    return " | ".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+class Native(fo.IbcmdBatchSession):
+    """Reuse phase 0 configuration writing, but own the scratch root and calls."""
+
+    def __init__(self, profile, work, minimum, timeout):
+        self.profile = profile
+        self.template_dir = ROOT / "tests/fixtures/file-infobase/default-button-xml"
+        self.tmp_obj = tempfile.TemporaryDirectory(dir=work, prefix="native-")
+        self.root = Path(self.tmp_obj.name)
+        self.minimum = minimum
+        self.timeout = timeout
+        self.calls = 0
+        self.initialized = False
+
+    def invoke(self, directory, command, *args):
+        space(self.root, self.minimum)
+        self.calls += 1
+        cmd = [self.profile.ibcmd_path, "infobase", *command,
+               "--db-path", self.root / "db", "--data", self.root / "data", *args]
+        # subprocess.run kills and waits for this child on timeout.
+        return subprocess.run(cmd, cwd=directory, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace",
+                              env=dict(os.environ, TEMP=str(self.root), TMP=str(self.root)),
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                              timeout=self.timeout)
+
+    def attempt(self, directory, forms):
+        src, cf, export = directory / "src", directory / "out.cf", directory / "export"
+        named = {name: (str(uuid.uuid5(uuid.NAMESPACE_URL, "form-oracle/" + name)), xml)
+                 for name, xml in forms.items()}
+        self._write_config_tree(src, named)
+        if self.initialized:
+            result = self.invoke(directory, ["config", "import"], src)
+        else:
+            result = self.invoke(directory, ["create"], "--import", src)
+        if result.returncode:
+            if not self.initialized:
+                for sub in ("db", "data"):
+                    if (self.root / sub).is_dir():
+                        shutil.rmtree(self.root / sub)
+            return {}, result.stderr + "\n" + result.stdout
+        self.initialized = True
+        export.mkdir()
+        for operation, path in (("save", cf), ("export", export)):
+            result = self.invoke(directory, ["config", operation], path)
+            if result.returncode:
+                raise RuntimeError(operation + " failed: " + diagnostic(result.stderr))
+        members = {k.lower(): v for k, v in fo.read_cf_members(cf).items()}
+        output = {}
+        for name, (uid, _) in named.items():
+            xml = export / "CommonForms" / name / "Ext/Form.xml"
+            output[name] = dict(raw_body=fo.decode_cf_text_member(members[uid + ".0"]),
+                                exported_xml=xml.read_text(encoding="utf-8-sig"))
+        return output, None
+
+    def run_batch(self, forms):
+        pending, refused = forms.copy(), {}
+        while pending:
+            with tempfile.TemporaryDirectory(dir=self.root) as temp:
+                accepted, error = self.attempt(Path(temp), pending)
+            if error is None:
+                return accepted, refused
+            message = diagnostic(error)
+            names = re.findall(r"CommonForms[\\/]([a-zA-Z0-9_]+)[\\/]Ext[\\/]Form\.xml", error)
+            bad = pending.keys() & set(names)
+            if not bad:
+                if not re.search(r"xml|unexpected element|элемент|свойств", error, re.I):
+                    raise RuntimeError("native import failed: " + message)
+                if len(pending) == 1:
+                    bad = set(pending)
+                else:
+                    keys = list(pending)
+                    mid = len(keys) // 2
+                    for half in (keys[:mid], keys[mid:]):
+                        ok, failed = self.run_batch({n: pending[n] for n in half})
+                        accepted.update(ok)
+                        refused.update(failed)
+                    return accepted, refused
+            for name in bad:
+                refused[name] = message
+                del pending[name]
+        return {}, refused
+
+
+def encode(data):
+    return (json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def save(path, data):
+    temp = path.with_suffix(".partial")
+    temp.write_bytes(encode(data))
+    temp.replace(path)
+
+
+def paired(session, cases):
+    controls, failures = session.run_batch({c.name: c.control for c in cases})
+    variants, rejected = session.run_batch({c.name: c.variant for c in cases if c.name in controls})
+    for case in cases:
+        name = case.name
+        error = "control: " + failures[name] if name in failures else rejected.get(name)
+        yield measure(case, controls.get(name), variants.get(name), error)
+
+
+def collect(session, cases, path, size):
+    """Checkpoint whole batches so interrupted pairs are never mixed."""
+    path.mkdir(exist_ok=True)
+    result = []
+    for start in range(0, len(cases), size):
+        chunk = cases[start:start + size]
+        checkpoint = path / f"{start}.json"
+        if checkpoint.exists():
+            rows = read(checkpoint)
+        else:
+            rows = list(paired(session, chunk))
+            save(checkpoint, rows)
+        if len(rows) != len(chunk) or any(
+            (r["feature"], r["hostKind"], r["label"], r["inputSha256"], r["controlSha256"])
+            != (c.key, c.host, c.label, fo.sha256_text(c.variant), fo.sha256_text(c.control))
+            for r, c in zip(rows, chunk)
+        ):
+            raise ValueError("checkpoint inputs changed")
+        result.extend(rows)
+    return result
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
