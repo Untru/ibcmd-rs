@@ -181,6 +181,8 @@ class AcceptanceTests(unittest.TestCase):
                 ledger["sql_pending"] = True
             remove.assert_not_called()
         self.assertEqual(ledger["status"], "blocked")
+        # The SQL guard's own invariant name is what the ledger records.
+        self.assertEqual(ledger["error"], "SQL cleanup unverified")
         self.assertIn("after", ledger)
 
     def test_extension_validates_catalog_links_before_opening_a_database(self):
