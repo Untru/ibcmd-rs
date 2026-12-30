@@ -20,9 +20,7 @@ use crate::sql::{ScriptVariables, SqlLogin, SqlParam, SqlRow, SqlTarget, SqlValu
 
 type TdsClient = Client<Compat<TcpStream>>;
 
-/// Attempts at opening a connection before a transient failure (a refused or
-/// timed-out TCP connect, a stalled login handshake on a busy machine) is
-/// reported. sqlcmd runs were retried the same way.
+/// Attempts for transient failures such as a stalled login handshake.
 const CONNECT_ATTEMPTS: u32 = 6;
 /// A TCP connect that neither succeeds nor fails is abandoned after this.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -373,7 +371,22 @@ fn authentication(login: &SqlLogin) -> tiberius::Result<AuthMethod> {
 /// refused login, a missing database or a protocol mismatch.
 fn connect_error_is_transient(error: &tiberius::error::Error) -> bool {
     match error {
-        tiberius::error::Error::Io { .. } | tiberius::error::Error::Tls(_) => true,
+        // Resolver errors do not have a portable ErrorKind. Retry only
+        // known transient I/O failures, never localized message text.
+        tiberius::error::Error::Io { kind, .. } => {
+            use std::io::ErrorKind;
+            matches!(
+                kind,
+                ErrorKind::TimedOut
+                    | ErrorKind::Interrupted
+                    | ErrorKind::WouldBlock
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            )
+        }
+        tiberius::error::Error::Tls(_) => true,
         tiberius::error::Error::Server(token) => !matches!(
             token.code(),
             // Login failed, password expired or must change, database
@@ -616,6 +629,29 @@ mod tests {
 
     use super::{mentions_use, sql_value};
     use crate::sql::SqlValue;
+
+    #[test]
+    fn connect_retry_requires_a_transient_io_failure() {
+        use std::io::{Error, ErrorKind::*};
+
+        for (kind, retry) in [
+            (ConnectionRefused, false),
+            (NotFound, false),
+            (InvalidInput, false),
+            (PermissionDenied, false),
+            (Other, false),
+            (Interrupted, true),
+            (TimedOut, true),
+            (ConnectionReset, true),
+            (ConnectionAborted, true),
+            (WouldBlock, true),
+            (BrokenPipe, true),
+            (UnexpectedEof, true),
+        ] {
+            let error = Error::new(kind, "connect").into();
+            assert_eq!(super::connect_error_is_transient(&error), retry, "{kind:?}");
+        }
+    }
 
     #[test]
     fn use_statements_are_spotted_in_any_spelling() {
