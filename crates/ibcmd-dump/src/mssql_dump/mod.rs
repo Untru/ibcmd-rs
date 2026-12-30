@@ -10244,8 +10244,6 @@ fn metadata_header_for_code(
     code: u32,
     accepts_end: impl Fn(usize) -> bool,
 ) -> Option<MetadataHeader> {
-    use ibcmd_1c_text::CURRENT_HEADER_PREFIX;
-
     let code_marker = format!("{{{code},");
     let mut search_end = offset;
     while let Some(start) = text[..search_end].rfind(&code_marker) {
@@ -10256,18 +10254,12 @@ fn metadata_header_for_code(
         if !accepts_end(end) {
             continue;
         }
-        let Some(marker_relative) = text[start..end].find(CURRENT_HEADER_PREFIX) else {
+        let Some((identity, uuid)) = metadata_header_identities(&text[start..end]).next() else {
             continue;
         };
-        let uuid_start = start + marker_relative + CURRENT_HEADER_PREFIX.len();
-        let uuid_end = uuid_start + 36;
-        let Some(uuid) = text.get(uuid_start..uuid_end) else {
-            continue;
-        };
-        if !is_uuid_text(uuid) || !is_metadata_header_marker(text, uuid_end) {
-            continue;
-        }
-        if let Some(header) = parse_metadata_header_from_text(text, uuid) {
+        if let Some(header) =
+            parse_metadata_header_after_identity(&text[start..end], uuid, identity.end)
+        {
             return Some(header);
         }
     }
