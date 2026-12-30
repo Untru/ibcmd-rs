@@ -2,7 +2,7 @@
 
 The 101 features that stage 1 (`form-oracle-rest-20261230.md`) left for later, measured through native `ibcmd.exe` inside small synthetic configurations ("scenes").
 
-- **Tools:** `tools/form_oracle_scenes.py`, `tools/form_oracle_scenes_forms.py`, run through `tools/form_oracle_rest.py` (offline tests: `tools/coverage/test_form_oracle_scenes*.py`; design: `openspec/changes/measure-form-scenes/`)
+- **Tools:** `tools/form_oracle_scenes.py`, `tools/form_oracle_scenes_forms.py`, `tools/form_oracle_extension.py`, run through `tools/form_oracle_rest.py` (offline tests: `tools/coverage/test_form_oracle_scenes*.py`, `test_form_oracle_extension.py`; design: `openspec/changes/measure-form-scenes/`)
 - **Data:** `crates/ibcmd-schema/data/form-oracle-scenes-<build>.json`, one merged report per build, one block per scene under `platforms[0].scenes`.
 
 **Read this first:** most of these properties have no slot number. They live in property bags and must be found by key (section 3).
@@ -11,9 +11,9 @@ The 101 features that stage 1 (`form-oracle-rest-20261230.md`) left for later, m
 
 | Platform | XML | `ibcmd.exe` SHA-256 (prefix) | Records |
 |---|---|---|---:|
-| `8.3.27.2214` | `2.20` | `11c77778927faef8` | 66 |
-| `8.5.1.1621` | `2.21` | `067a263a70f23dee` | 66 |
-| `8.5.4.2145` | `2.22` | `a42c998bcae0afa5` | 66 |
+| `8.3.27.2214` | `2.20` | `11c77778927faef8` | 70 |
+| `8.5.1.1621` | `2.21` | `067a263a70f23dee` | 70 |
+| `8.5.4.2145` | `2.22` | `a42c998bcae0afa5` | 70 |
 
 A record is one property on one host, so there are more records than measured features.
 
@@ -28,16 +28,16 @@ A record is one property on one host, so there are more records than measured fe
 | Outcome | Features |
 |---|---:|
 | Measured: a key in a property bag (`measured_bag`) | 39 |
-| Measured: only the enclosing record or list is named (`measured_container`) | 16 |
+| Measured: only the enclosing record or list is named (`measured_container`) | 20 |
 | Measured: a slot (`measured`) | 8 |
-| Not stored in the form | 29 |
-| Not probed | 9 |
+| Not stored in the form | 32 |
+| Not probed | 2 |
 | **Total** | **101** |
 
-The 63 measured features by scene: `dynamic-list` 24, `forms` 15, `commands` 14, `values` 10.
+The 67 measured features by scene: `dynamic-list` 24, `forms` 15, `commands` 14, `values` 10, `extension` 4.
 
-- **Not stored (29):** 14 `FormStandardCommand` properties, 6 `DataPathReferredObject` properties, 7 `extInfo` holders, `Addition.source`, `Form.commandPanelGlobalCommandSource`. These are **not platform measurements**: the reason comes from the EDT model (transient features) or from the XML the form writer emits. Each reason is in `features`.
-- **Not probed (9):** 7 need an extension configuration (`.cfe`) with a base form; `MultiLanguageDataPath.activeLanguage` and `.paths` have no proven XML shape.
+- **Not stored (32):** 14 `FormStandardCommand` properties, 6 `DataPathReferredObject` properties, 7 `extInfo` holders, `Addition.source`, `Form.commandPanelGlobalCommandSource`, `Form.extensionForm`, `ExtensionUserChangedPropertyEntry.key` and `.value`. The last two rest on a measurement (section 5). The other 30 are **not platform measurements**: the reason comes from the EDT model or from the XML the form writer emits. Each reason is in `features`.
+- **Not probed (2):** `MultiLanguageDataPath.activeLanguage` and `.paths` have no proven XML shape.
 
 ## 3. Property Bags
 
@@ -142,7 +142,29 @@ Every pair in an inline bag adds two members, so everything behind the bag moves
 
 **Command interface item record:** `{3,id,command,parameter,type,group,index,default visible,visible}`. `default visible` (member `[7]`) is taken from the form writer and was not measured here.
 
-## 5. Limits
+## 5. Extension Forms
+
+An adopted common form in an extension, imported and saved with `--extension`. Paths are in the whole body of the `.cfe` form.
+
+| Property | Path | Meaning |
+|---|---|---|
+| `Form.baseForm` | `[9]` | the whole base form snapshot |
+| `EventHandlerExtension.callType` | `[1][19]` in the probe | event record `{count,event,name,1,0,event,code,...}` |
+| `CommandHandlerExtension.callType` | `[5][2]` | command record, tail `...,count,code,...` |
+| `FormExtensionCommandHandlerContainer.handlers` | `[5][2]` | list of handlers in the same record |
+
+| Call type | Stored as |
+|---|---|
+| `Before` | primary name, code 0 |
+| `Override` | primary name, code 2 |
+| `ChangeAndValidate` | primary name, code 3 |
+| `After` | count 2, **empty** primary name with code 0, then a second pair: name, code 1 |
+
+- **Both handlers of a command:** `Before` and an explicit `callType="After"` give the primary name with code 0 and a second pair `name,1`.
+- **A plain second `<Action>` is not `After`.** The platform replaces the first handler with it and exports one `Before` action. The form writer in this repository assumes `After` for a plain second action and refuses an explicit second `callType="After"`, so here it differs from the platform.
+- **`ExtensionUserChangedPropertyEntry`:** `Width` of the adopted form and of its input field, changed against the base form, moved only their own slots (`[1][3]` and `[1][25][39][2]`). There was no other mark in the body.
+
+## 6. Limits
 
 - `ValueListItem.checkState` is accepted but not stored in the mobile command bar. A `presentation` there makes the platform hang (60 s timeout).
 - `FormCommandInterfaceItem.command`: every probe used a form command, so the uuid half stayed constant.
@@ -150,13 +172,13 @@ Every pair in an inline bag adds two members, so everything behind the bag moves
 - Enum literals come from several sources, named per record in `enumSource`: `Form.xcore` of an installed EDT, `Common.xcore` inventory in the repository, the repository's form writer (`choiceFoldersAndItems`, `useForFoldersAndItems`) and test fixtures (`period`, one literal).
 - `verify` does not support scene collections, so there is no repeat run on the platform.
 
-## 6. Checks
+## 7. Checks
 
 A separate parser recomputed the `dynamic-list`, `forms`, `commands` and `values` records from the raw form bodies. It found the bytes right, but nine properties described at the wrong place: a record version read as a bag counter, an ordered list read as a bag, a leaf reported instead of its record. The tool was corrected and the `commands` and `values` scenes were collected again. The five properties added in that second run (command parameter, type and user visibility; choice item check state and presentation) were then recomputed from the raw bodies with a separate parser in all three builds, with no difference.
 
-## 7. Reproducing
+## 8. Reproducing
 
-Python 3.10+ from the checkout root, and `ROOT/<build>/bin/ibcmd.exe` for each build. Collect each scene into its own short work directory, for `SCENE` = `dynamic-list`, `forms`, `commands`, `values`:
+Python 3.10+ from the checkout root, and `ROOT/<build>/bin/ibcmd.exe` for each build. Collect each scene into its own short work directory, for `SCENE` = `dynamic-list`, `forms`, `commands`, `values`, `extension`:
 
 ```text
 python tools/form_oracle_rest.py run --scene SCENE --work WORK_SCENE --ibcmd-root ROOT \
@@ -164,10 +186,10 @@ python tools/form_oracle_rest.py run --scene SCENE --work WORK_SCENE --ibcmd-roo
 python tools/form_oracle_rest.py build --work WORK_SCENE --out OUT_SCENE
 ```
 
-Then merge the four results into one file per build:
+Then merge the results into one file per build:
 
 ```text
-python tools/form_oracle_rest.py merge-scenes --in OUT_dynamic-list OUT_forms OUT_commands OUT_values --out OUT
+python tools/form_oracle_rest.py merge-scenes --in OUT_dynamic-list OUT_forms OUT_commands OUT_values OUT_extension --out OUT
 ```
 
-`merge-scenes` requires all four scenes, one per directory, with the same builds.
+`merge-scenes` requires the first four scenes, one per directory, with the same builds. `extension` is optional.
