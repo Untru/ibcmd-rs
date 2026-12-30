@@ -2778,7 +2778,8 @@ def profile(spec, root):
 def sources(scene=None):
     paths = [SEMANTICS, MATRIX, EVENT_REGISTRY, Path(fo.__file__), Path(__file__)]
     if scene:
-        paths.append(Path(scene_module().__file__))
+        # The later scenes build on the dynamic list module.
+        paths += [Path(scene_module().__file__), Path(scene_module().lists.__file__)]
     return {p.name: fo.sha256_file(p) for p in paths}
 
 
@@ -3229,6 +3230,9 @@ def assemble(info, rows, plan=None, scene=None):
         groups.setdefault((host, row["feature"]), []).append(row)
         if "tagOrder" in row:
             orders.setdefault(host, []).append(row["tagOrder"])
+            if scene and row.get("control", {}).get("tagOrder"):
+                # A removal probe lacks the tag that only its control carries.
+                orders[host].append(row["control"]["tagOrder"])
     aliases = {(h, k): keys for h, k, keys in measurements(plan)} if plan else {}
     # A declaration may have no direct trial, including in earlier archives.
     concrete = {}

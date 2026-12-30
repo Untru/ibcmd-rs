@@ -15,11 +15,11 @@ import form_oracle_rest as rest
 import form_oracle_scenes as lists
 
 
-# Case names and both XML hashes at 7de15ffd1, before adding the other scenes.
+# Case names and both XML hashes of the dynamic list at 52c342954.
 DIGESTS = {
-    "2.20": "1e6cd971e4f1f2cd7925f7770a6241c7f1fac70b3e33560bb61264ce5631ec9b",
-    "2.21": "a56fa7d18d57083f6a7f079179bfcbd2ad35155fae6f88119ae6844602a336e7",
-    "2.22": "212bd53f607d96a7a73b72db3f3c715e4c82e0a9b80feab959afd67ed5134e1c",
+    "2.20": "f285f5d5e6571fc789090f11b12a80cc39a43ed5e931bb79e0c0fea1eb2de2a1",
+    "2.21": "4ff2830b6be6287630ad8716f29291b28095cc99107a2b9f6207c9d5486a3580",
+    "2.22": "b3dfad4949983dcd660f9ac3172906314b27070dcb0aa1c5c2bb330f5d11ca98",
 }
 
 
