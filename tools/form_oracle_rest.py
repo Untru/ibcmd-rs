@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -842,6 +843,27 @@ class NativeError(RuntimeError):
         super().__init__(f"{stage}: {detail}")
 
 
+def remove_scratch(path):
+    """A native helper can keep inherited file handles open after ibcmd exits."""
+    deadline = None
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) and not path.exists():
+                return
+            if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (32, 33, 145):
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + 60
+                if now < deadline:
+                    time.sleep(min(0.5, deadline - now))
+                    continue
+            print(f"warning: could not remove {path}: {exc}", file=sys.stderr)
+            return
+
+
 class Native(fo.IbcmdBatchSession):
     """Reuse phase 0 configuration writing, but own the scratch root and calls."""
 
@@ -849,8 +871,7 @@ class Native(fo.IbcmdBatchSession):
         self.profile = profile
         self.executable = [profile.ibcmd_path] if profile else []
         self.template_dir = ROOT / "tests/fixtures/file-infobase/default-button-xml"
-        self.tmp_obj = tempfile.TemporaryDirectory(dir=work, prefix="native-")
-        self.root = Path(self.tmp_obj.name)
+        self.root = Path(tempfile.mkdtemp(dir=work.absolute(), prefix="native-"))
         self.minimum = minimum
         self.timeout = timeout
         self.calls = 0
@@ -872,6 +893,16 @@ class Native(fo.IbcmdBatchSession):
         self.screen_timeouts = {}
         self.export_failures = set()
         self.archive = None
+
+    def close(self):
+        remove_scratch(self.root)
+
+    def run_attempt(self, forms):
+        directory = Path(tempfile.mkdtemp(dir=self.root))
+        try:
+            return self.attempt(directory, forms)
+        finally:
+            remove_scratch(directory)
 
     def meter(self, path, maximum=None):
         self.counter = path
@@ -927,12 +958,13 @@ class Native(fo.IbcmdBatchSession):
             self.exhausted = True
             raise CallLimit("native call budget exhausted")
 
-    def launch(self, directory, cmd):
+    def launch(self, cmd):
         # File-backed streams keep diagnostics without a blocking pipe drain
         # if another process has inherited a handle from the killed child.
         with tempfile.TemporaryFile("w+", dir=self.root, errors="replace") as stdout, \
                 tempfile.TemporaryFile("w+", dir=self.root, errors="replace") as stderr:
-            child = subprocess.Popen(cmd, cwd=directory, stdin=subprocess.DEVNULL,
+            # The 8.5.4 licence manager inherits cwd and can outlive the session.
+            child = subprocess.Popen(cmd, cwd=self.root.parent, stdin=subprocess.DEVNULL,
                                      stdout=stdout, stderr=stderr,
                                      env=dict(os.environ, TEMP=str(self.root), TMP=str(self.root)),
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -956,7 +988,7 @@ class Native(fo.IbcmdBatchSession):
                 raise expired
             return subprocess.CompletedProcess(cmd, child.returncode, stdout.read(), stderr.read())
 
-    def invoke(self, directory, command, *args):
+    def invoke(self, command, *args):
         self.check_budget()
         space(self.root, self.minimum)
         self.calls += 1
@@ -968,7 +1000,7 @@ class Native(fo.IbcmdBatchSession):
         started = time.monotonic()
         result = None
         try:
-            result = self.launch(directory, cmd)
+            result = self.launch(cmd)
             message = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
             if crashed(result.returncode, message):
                 self.crashes += 1
@@ -1025,16 +1057,16 @@ class Native(fo.IbcmdBatchSession):
             save(attempt, entry)
         self._write_config_tree(src, named)
         if self.initialized:
-            result = self.invoke(directory, ["config", "import"], src)
+            result = self.invoke(["config", "import"], src)
         else:
-            result = self.invoke(directory, ["create"], "--import", src)
+            result = self.invoke(["create"], "--import", src)
         if result.returncode:
             message = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
             return {}, import_failure(result.returncode, message)
         self.initialized = True
         export.mkdir()
         def perform(operation, path):
-            result = self.invoke(directory, ["config", operation], path)
+            result = self.invoke(["config", operation], path)
             if result.returncode:
                 detail = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
                 raise NativeError(operation, detail or f"exit {result.returncode}")
@@ -1073,8 +1105,7 @@ class Native(fo.IbcmdBatchSession):
     def check_baseline(self):
         self.reset()
         try:
-            with tempfile.TemporaryDirectory(dir=self.root) as temp:
-                _, error = self.attempt(Path(temp), {})
+            _, error = self.run_attempt({})
             if error:
                 raise NativeError("import", error)
         except (subprocess.TimeoutExpired, NativeError) as exc:
@@ -1118,8 +1149,7 @@ class Native(fo.IbcmdBatchSession):
             try:
                 if self.counter is None:
                     self.check_budget()
-                with tempfile.TemporaryDirectory(dir=self.root) as temp:
-                    accepted, error = self.attempt(Path(temp), pending.copy())
+                accepted, error = self.run_attempt(pending.copy())
                 if error is None:
                     for name in accepted:
                         case = self.form_cases.get(name)
@@ -2060,6 +2090,13 @@ def isolation_hints(source, plan):
     return dict(sha256=sorted(hashes), pairs=[list(pair) for pair in sorted(pairs)])
 
 
+# 5d3e28a95 collected the same evidence before the cwd fix (LF and CRLF).
+PRE_CWD_FIX_COLLECTORS = (
+    "aabd917516f8450da8540d524e7aaa3f9880b76bb29d2a795313b049b77e98ea",
+    "1ff9079da5c19726dca5979ed4bc4ba05678788e21b236685a8b1b615c8f094f",
+)
+
+
 def run(args, meta, plan):
     meta = dict(meta, inventory=plan, evidenceVersion=1)
     file = args.work / "manifest.json"
@@ -2068,6 +2105,10 @@ def run(args, meta, plan):
         # Freeze the original schedule even if the source collection is still running.
         if "isolationHints" in previous:
             meta["isolationHints"] = previous["isolationHints"]
+        collector = Path(__file__).name
+        digest = previous.get("sources", {}).get(collector)
+        if digest in PRE_CWD_FIX_COLLECTORS:
+            meta["sources"] = {**meta["sources"], collector: digest}
         if previous != meta:
             raise ValueError("different inputs, use a new work directory")
     else:

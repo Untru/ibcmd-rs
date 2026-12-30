@@ -30,7 +30,12 @@ def container(members):
 
 def main():
     db = Path(sys.argv[sys.argv.index("--db-path") + 1])
+    data = Path(sys.argv[sys.argv.index("--data") + 1])
     destination = Path(sys.argv[-1])
+    if not all(path.is_absolute() for path in (db, data, destination)):
+        raise SystemExit("relative native path")
+    if not Path.cwd().samefile(db.parent.parent):
+        raise SystemExit("child cwd differs from work folder")
     action = sys.argv[2] if sys.argv[2] == "create" else sys.argv[3]
     with (db.parent / "calls").open("a") as log:
         print(action, file=log)

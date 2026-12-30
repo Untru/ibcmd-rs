@@ -200,6 +200,26 @@ class PipelineTests(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_resume_before_cwd_fix(self):
+        args = ["run", *self.native, "--platforms", self.spec]
+        rest.main(args)
+        file = self.work / "manifest.json"
+        meta = rest.read(file)
+        # Collector at 5d3e28a95 on LF and CRLF checkouts.
+        for digest in ("aabd917516f8450da8540d524e7aaa3f9880b76bb29d2a795313b049b77e98ea",
+                       "1ff9079da5c19726dca5979ed4bc4ba05678788e21b236685a8b1b615c8f094f"):
+            meta["sources"]["form_oracle_rest.py"] = digest
+            rest.save(file, meta)
+            with patch.object(FakeIbcmd, "attempt", side_effect=AssertionError):
+                self.assertEqual(rest.main(args), 0)
+            self.assertEqual(rest.read(file), meta)
+        rest.main(["build", *self.common])
+        self.assertEqual(rest.main(["verify", *self.native]), 0)
+        for source in ("form_oracle.py", "form_oracle_rest.py"):
+            rest.save(file, dict(meta, sources={**meta["sources"], source: "0" * 64}))
+            with self.assertRaisesRegex(ValueError, "different inputs"):
+                rest.main(args)
+
     def test_portable_build(self):
         rest.main(["run", *self.native, "--platforms", self.spec])
         copy = self.work.parent / "copy"
@@ -646,6 +666,21 @@ class ProcessTests(unittest.TestCase):
         script = Path(__file__).with_name("fake_form_ibcmd.py").resolve()
         self.session.executable = [sys.executable, script]
         self.xml = rest.fo.wrap_form_xml("2.22")
+
+    def test_child_cwd_and_paths_with_relative_work(self):
+        work = self.session.root.parent
+        original = Path.cwd()
+        try:
+            rest.os.chdir(work)
+            session = rest.Native(self.session.profile, Path("."), 0, 3)
+            self.addCleanup(session.close)
+        finally:
+            rest.os.chdir(original)
+        session.executable = self.session.executable
+        for _ in range(2):
+            ok, errors = session.run_batch({"Good": self.xml})
+            self.assertIn("Good", ok, errors)
+        self.assertTrue(session.root.parent.samefile(work))
 
     def test_process_pipeline(self):
         plan = rest.inventory()
@@ -1452,6 +1487,54 @@ class RecoveryTests(unittest.TestCase):
         self.assertLessEqual(child.wait.call_args.kwargs["timeout"], 10)
         self.assertEqual(self.session.calls, 1)
 
+    def test_batch_cleanup_retries_until_released(self):
+        remove = rest.shutil.rmtree
+        attempts = []
+        def release(path, *args, **kwargs):
+            attempts.append(path)
+            if len(attempts) <= 3:
+                raise PermissionError("in use")
+            return remove(path, *args, **kwargs)
+        self.session.attempt = Mock(return_value=({"Good": {}}, None))
+        with patch.object(rest.shutil, "rmtree", side_effect=release), \
+                patch.object(rest.time, "sleep") as sleep, \
+                patch.object(sys, "stderr", rest.io.StringIO()) as err:
+            self.assertEqual(self.session.run_batch({"Good": ""}), ({"Good": {}}, {}))
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(attempts, [self.session.attempt.call_args.args[0]] * 4)
+        self.assertFalse(attempts[0].exists())
+        self.assertEqual(err.getvalue(), "")
+
+    def test_busy_batch_and_close_warn_and_return(self):
+        self.session.attempt = Mock(return_value=({"Good": {}}, None))
+        for close in (False, True):
+            with self.subTest(close=close), patch.object(rest, "time") as clock, \
+                    patch.object(rest.shutil, "rmtree", side_effect=PermissionError("in use")), \
+                    patch.object(sys, "stderr", rest.io.StringIO()) as err:
+                clock.monotonic.side_effect = lambda: sum(c.args[0] for c in clock.sleep.call_args_list)
+                if close:
+                    self.session.close()
+                    path = self.session.root
+                else:
+                    self.assertEqual(self.session.run_batch({"Good": ""}), ({"Good": {}}, {}))
+                    path = self.session.attempt.call_args.args[0]
+                self.assertTrue(path.exists())
+                self.assertEqual(clock.monotonic(), 60)
+                self.assertTrue(all(0 < c.args[0] <= 1 for c in clock.sleep.call_args_list))
+                line, = err.getvalue().splitlines()
+                self.assertIn("warning", line.lower())
+                self.assertIn(str(path), line)
+
+    def test_cleanup_preserves_original_exception(self):
+        self.session.attempt = Mock(side_effect=ValueError("original"))
+        with patch.object(rest.shutil, "rmtree", side_effect=OSError("cleanup failed")), \
+                patch.object(sys, "stderr", rest.io.StringIO()), \
+                self.assertRaisesRegex(ValueError, "original"):
+            try:
+                self.session.run_batch({"Bad": ""})
+            finally:
+                self.session.close()
+
     def test_timeout_cleanup_retries_and_stops(self):
         db = self.session.root / "db"
         db.mkdir()
@@ -1986,8 +2069,8 @@ class ReplayBudgetTests(unittest.TestCase):
                 with patch.object(rest.Native, "launch", return_value=rest.subprocess.CompletedProcess([], 0, "", "")) as run:
                     if i:
                         with self.assertRaisesRegex(RuntimeError, "verification"):
-                            session.invoke(work, ["create"])
+                            session.invoke(["create"])
                         run.assert_not_called()
                     else:
-                        session.invoke(work, ["create"])
+                        session.invoke(["create"])
                         run.assert_called_once()
