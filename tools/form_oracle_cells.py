@@ -22,6 +22,7 @@ stage. The control's own value is published with what its export shows for it.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import struct
 import tempfile
@@ -586,8 +587,12 @@ def collect(session, work, units):
                    if "exported_xml" in mine else None)
         if unit["witness"] and control and "exported_xml" in answers.get(unit["witness"], {}):
             # The untouched form still shows the title that every written body drops.
-            if answers[unit["witness"]]["exported_xml"].replace(SLACK, "x") != mine["exported_xml"]:
-                raise ValueError("writing a body changed the export of " + unit["name"])
+            untouched = answers[unit["witness"]]["exported_xml"].replace(SLACK, "x")
+            if untouched != mine["exported_xml"]:
+                lines = [line.strip() for line in difflib.unified_diff(
+                    untouched.splitlines(), mine["exported_xml"].splitlines(), lineterm="", n=0)]
+                raise ValueError(f"writing a body changed the export of {unit['name']}: "
+                                 + " | ".join(lines[2:10]))
         for key, cell in unit["cells"]:
             found = cells.get(unit["name"], {}).get(key)
             if found is None:
