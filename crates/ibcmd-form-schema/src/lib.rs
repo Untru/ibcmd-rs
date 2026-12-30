@@ -2130,6 +2130,7 @@ pub struct FormCommandSchema<'a> {
 
 impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
+    pub const PRIMARY_ACTION_SLOT: usize = 8;
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
     pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
 
@@ -2138,6 +2139,15 @@ impl<'a> FormCommandSchema<'a> {
     pub const TOOLTIP_SLOT: usize = 4;
     pub const USE_RIGHTS_SLOT: usize = 5;
 
+    /// Handler/code pairs between the primary code and the two closing
+    /// members of a command after any revision tail has been split off.
+    pub fn later_action_members(fields: &'a [&'a str]) -> Option<&'a [&'a str]> {
+        let [bindings @ .., _, _] = fields.get(Self::PRIMARY_ACTION_CALL_TYPE_SLOT + 1..)? else {
+            return None;
+        };
+        Some(bindings)
+    }
+
     /// Full tokens for the initial command, before projection to the export
     /// model can discard a malformed handler or an unknown call type.
     pub fn initial_strings_are_valid(
@@ -2145,15 +2155,11 @@ impl<'a> FormCommandSchema<'a> {
         mut string: impl FnMut(&str, bool) -> bool,
     ) -> bool {
         const NAME: usize = 2;
-        const PRIMARY: usize = 8;
-        let Some(extra) = fields.get(Self::PRIMARY_ACTION_CALL_TYPE_SLOT + 1..) else {
-            return false;
-        };
-        let [bindings @ .., _, _] = extra else {
+        let Some(bindings) = FormCommandSchema::later_action_members(fields) else {
             return false;
         };
         string(fields[NAME], false)
-            && string(fields[PRIMARY], true)
+            && string(fields[Self::PRIMARY_ACTION_SLOT], true)
             && bindings.len().is_multiple_of(2)
             && bindings.chunks_exact(2).all(|binding| {
                 let cleared =

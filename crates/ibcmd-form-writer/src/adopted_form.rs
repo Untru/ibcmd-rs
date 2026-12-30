@@ -51,12 +51,22 @@ fn has_event_interceptors(root: &XmlElement) -> bool {
 }
 
 /// The template stores event names and handlers with a fixed Before code.
-pub(super) fn validate_template_handlers(xml: &[u8]) -> Result<()> {
+pub(super) fn parse_template_form(xml: &[u8]) -> Result<crate::FormXmlBodyProperties> {
     let document = ibcmd_xml::XmlReader::from_slice(xml)?;
     if has_event_interceptors(document.root()) {
         bail!("the form template cannot store an event interceptor");
     }
-    Ok(())
+    let properties = crate::parse_writable_form(xml)?;
+    if crate::form::load_8_5_1::is_xml_2_22_form(xml)
+        && properties
+            .commands
+            .iter()
+            .flat_map(|command| &command.actions)
+            .any(|(mode, _)| *mode == Some(FormCommandActionCallType::ChangeAndValidate))
+    {
+        bail!("the form template cannot prove a 2.22 command's stored call type");
+    }
+    Ok(properties)
 }
 
 /// Split a direct BaseForm into a complete Form document of its own. Byte
@@ -216,7 +226,7 @@ pub(super) fn compile_adopted_form_body_with_inherited(
         }
     };
     let own = compile(&own_xml, module_text)?;
-    let own = with_call_type_blocks(&own, &call_types);
+    let own = with_call_type_blocks(&own, &call_types)?;
     let Some((_, base_xml)) = split else {
         ibcmd_form_body::parse_form_body_plain(&own)
             .context("source-built adopted form does not parse back")?;
@@ -224,7 +234,7 @@ pub(super) fn compile_adopted_form_body_with_inherited(
     };
     let base = if inherited_form.is_some() {
         let (base_xml, base_call_types) = without_adoption(&base_xml)?;
-        with_call_type_blocks(&compile(&base_xml, None)?, &base_call_types)
+        with_call_type_blocks(&compile(&base_xml, None)?, &base_call_types)?
     } else {
         crate::compile_native_form_body_with_defaults(
             base_xml.as_bytes(),
@@ -269,7 +279,7 @@ pub fn adopted_form_body(
             .context("the compiled form body is not UTF-8")
     };
     let plain = compile(&own)?;
-    let plain = with_call_type_blocks(&plain, &call_types);
+    let plain = with_call_type_blocks(&plain, &call_types)?;
     let base_plain = String::from_utf8(ibcmd_module_blob::inflate_raw(base_body)?)
         .context("the base form body is not UTF-8")?;
     let parsed = ibcmd_form_body::parse_form_body_plain(&base_plain)?;
@@ -559,7 +569,8 @@ fn folded_events(
 pub fn with_call_type_blocks(
     plain: &str,
     stand_ins: &std::collections::BTreeMap<String, Bindings>,
-) -> String {
+) -> Result<String> {
+    let mut pending: BTreeSet<_> = stand_ins.keys().map(String::as_str).collect();
     let mut out = String::with_capacity(plain.len() + 256);
     let mut copied = 0;
     let mut at = 0;
@@ -589,14 +600,25 @@ pub fn with_call_type_blocks(
         if !configuration_style {
             continue;
         }
+        if !events
+            .iter()
+            .any(|(_, name)| stand_ins.contains_key(name.trim_matches('"')))
+        {
+            continue;
+        }
         let mut first = Vec::new();
         let mut tails = Vec::new();
+        let mut expected = Vec::new();
         for (event, quoted) in &events {
-            let Some(bindings) = stand_ins.get(quoted.trim_matches('"')) else {
+            let placeholder = quoted.trim_matches('"');
+            let Some(bindings) = stand_ins.get(placeholder) else {
+                let slots = FormHandlerSlots::from_event_actions([(None, placeholder)]);
+                expected.push((*event, slots));
                 first.push(format!("{event},{quoted}"));
                 tails.push(format!("{event},0,1"));
                 continue;
             };
+            pending.remove(placeholder);
             let slots = FormHandlerSlots::from_event_actions(bindings.iter().map(
                 |(handler, call_type)| {
                     (
@@ -609,6 +631,7 @@ pub fn with_call_type_blocks(
             if slots.is_empty() {
                 continue;
             }
+            expected.push((*event, slots));
             let (primary_code, primary_handler) = match slots.primary() {
                 Some((call_type, handler)) => (call_type.primary_code(), *handler),
                 None => (FormCommandActionCallType::Before.primary_code(), ""),
@@ -624,6 +647,7 @@ pub fn with_call_type_blocks(
             tails.push(tail);
         }
         out.push_str(&plain[copied..start]);
+        let block_start = out.len();
         if first.is_empty() {
             // Every event of the block named no handler: the native empty
             // collection, as the writer stores a form without events.
@@ -636,11 +660,13 @@ pub fn with_call_type_blocks(
                 tails.join(",")
             ));
         }
+        crate::source_handler_slots::verify_event_slots(&out[block_start..], &expected)?;
         copied = end;
         at = end;
     }
+    anyhow::ensure!(pending.is_empty(), "compiled form omitted an event binding");
     out.push_str(&plain[copied..]);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -971,11 +997,12 @@ mod tests {
         assert!(normalized.contains(&format!(">{open}</Event>")));
         assert!(normalized.contains(&format!(">{create}</Event>")));
         assert_eq!(stand_ins.keys().collect::<Vec<_>>(), [&open, &create]);
+        assert!(super::with_call_type_blocks("{0,1,0}", &stand_ins).is_err());
         let block = format!(
             r#"{{2,OnOpen,"{open}",OnCreateAtServer,"{create}",1,0,OnOpen,0,1,OnCreateAtServer,0,1}}"#
         );
         assert_eq!(
-            super::with_call_type_blocks(&block, &stand_ins),
+            super::with_call_type_blocks(&block, &stand_ins).unwrap(),
             format!(
                 r#"{{2,OnOpen,"{original}",OnCreateAtServer,"",1,0,OnOpen,0,1,OnCreateAtServer,0,2,"ProbeAfter",1}}"#
             )
@@ -994,6 +1021,17 @@ mod tests {
             super::without_adoption(&xml.replace("  Run  ", "Run"))
                 .unwrap()
                 .1
+        );
+    }
+
+    #[test]
+    fn ordinary_2_22_template_must_not_store_a_typed_command_code() {
+        let action = r#"<Action callType="ChangeAndValidate">Run</Action>"#;
+        let source = standalone_command_form("2.22", "", action);
+        assert!(super::parse_template_form(source.as_bytes()).is_err());
+        assert!(
+            super::parse_template_form(standalone_command_form("2.21", "", action).as_bytes())
+                .is_ok()
         );
     }
 

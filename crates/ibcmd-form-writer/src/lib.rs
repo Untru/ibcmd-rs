@@ -1199,8 +1199,7 @@ pub fn pack_form_body_blob_from_form_xml_through(
     let mut plain =
         String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
     if !form_xml.is_empty() {
-        adopted_form::validate_template_handlers(form_xml)?;
-        let properties = parse_writable_form(form_xml)?;
+        let properties = adopted_form::parse_template_form(form_xml)?;
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
         // returned a refusal. Raw older layouts keep their measured path.
@@ -7837,8 +7836,8 @@ fn format_native_form_body_with_bindings(
         } else {
             ibcmd_form_schema::FormHandlerSlots::from_command_actions(actions)
         };
-        commands.push_str(
-            &ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {
+        let record =
+            ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {
                 id: &command.id,
                 name: &command.name,
                 title: &title,
@@ -7856,8 +7855,9 @@ fn format_native_form_body_with_bindings(
                 picture_index: &command_shortcut,
                 fourteenth: &command_associated,
             })
-            .ok_or_else(|| anyhow!("a command names something the writer cannot place"))?,
-        );
+            .ok_or_else(|| anyhow!("a command names something the writer cannot place"))?;
+        source_handler_slots::verify_command_slots(&record, actions)?;
+        commands.push_str(&record);
     }
 
     // Frame members 6 and 7 are the two command interface panels, each
@@ -8308,8 +8308,7 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     source: Option<&dyn MetadataSource>,
 ) -> Result<PackedRawDeflatedBlob> {
     validate_form_xml_document(form_xml)?;
-    adopted_form::validate_template_handlers(form_xml)?;
-    let properties = parse_writable_form(form_xml)?;
+    let properties = adopted_form::parse_template_form(form_xml)?;
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
     if !blockers.is_empty() {
         return Err(anyhow!(

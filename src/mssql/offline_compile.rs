@@ -1236,7 +1236,10 @@ mod tests {
         let block = format!(
             "{{1,3ccc650e-f631-4cae-8e33-3eaac610b5f9,\"{stand_in}\",1,0,3ccc650e-f631-4cae-8e33-3eaac610b5f9,0,1}}"
         );
-        assert_eq!(super::with_call_type_blocks(&block, &call_types), "{0,1,0}");
+        assert_eq!(
+            super::with_call_type_blocks(&block, &call_types).unwrap(),
+            "{0,1,0}"
+        );
     }
 
     /// The lines of one event are its elements in document order, and each
@@ -1261,7 +1264,7 @@ mod tests {
         );
         let block = format!("{{2,a,\"{first}\",b,\"{second}\",1,0,a,0,1,b,0,1}}");
         assert_eq!(
-            super::with_call_type_blocks(&block, &stand_ins),
+            super::with_call_type_blocks(&block, &stand_ins).unwrap(),
             "{2,a,\"Перед\",b,\"\",1,0,a,0,1,b,0,2,\"После\",1}"
         );
     }
@@ -1273,7 +1276,7 @@ mod tests {
         let stand_in = format!("{}0", super::STAND_IN);
         let block = format!("{{1,e,\"{stand_in}\",1,0,e,0,1}}");
         assert_eq!(
-            super::with_call_type_blocks(&block, &stand_ins),
+            super::with_call_type_blocks(&block, &stand_ins).unwrap(),
             r#"{1,e,"Validate",1,0,e,3,2,"Finish",1}"#
         );
         // The same two elements with the second one `Before` are the table's
@@ -1286,7 +1289,8 @@ mod tests {
             super::with_call_type_blocks(
                 &format!("{{1,e,\"{stand_in}\",1,0,e,0,1}}"),
                 &before_stand_ins
-            ),
+            )
+            .unwrap(),
             r#"{1,e,"Finish",1,0,e,0,1}"#
         );
     }
