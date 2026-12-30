@@ -9619,10 +9619,8 @@ fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
     }
     assert!(parse_form_command(&format!("{prefix}}}"), &refs).is_some());
     let command = parse_initial_form_command(&modern, &refs).unwrap();
-    assert_eq!(
-        command.slots.after().map(String::as_str),
-        Some("AfterHandler")
-    );
+    assert!(command.slots.after().is_none());
+    assert_eq!(command.trailing_actions, ["AfterHandler"]);
     assert!(command.current_row_use.is_none());
     for suffix in ["", ",1", ",1,0,0", ",1,3", ",3,1", ",1,{0}"] {
         assert!(!admitted(&format!("{prefix}{suffix}}}")), "{suffix}");
