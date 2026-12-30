@@ -17,11 +17,12 @@ The 101 features that stage 1 (`form-oracle-rest-20261230.md`) left for later, m
 
 A record is one property on one host, so there are more records than measured features.
 
-**Do the builds agree?** Feature statuses and bag keys are the same in all three. The `8.5.1` and `8.5.4` records are identical. `8.3.27` differs from them in three records:
+**Do the builds agree?** Feature statuses and bag keys are the same in all three. The `8.5.1` and `8.5.4` records are identical. `8.3.27` differs from them in five records:
 
 - `GeographicalMapFieldExtInfo.borderColor`: one more changed member on `8.5.x`, `[39][7][3]`.
 - `Form.mobileDeviceCommandBarContent`: the leading number of the record is `50` on `8.3.27` and `59` on `8.5.x`.
 - `Form.conditionalAppearance`: the XML document stored inside the value differs.
+- `CommandHandlerExtension.callType` and `FormExtensionCommandHandlerContainer.handlers`: the command record `[5][2]` starts with `9` on `8.3.27` and with `11` on `8.5.x`, which also adds two members `0,0` at its end. Handlers and codes are at the same places.
 
 ## 2. Outcomes
 
@@ -162,7 +163,7 @@ An adopted common form in an extension, imported and saved with `--extension`. P
 
 - **Both handlers of a command:** `Before` and an explicit `callType="After"` give the primary name with code 0 and a second pair `name,1`.
 - **A plain second `<Action>` is not `After`.** The platform replaces the first handler with it and exports one `Before` action. The form writer in this repository assumes `After` for a plain second action and refuses an explicit second `callType="After"`, so here it differs from the platform.
-- **`ExtensionUserChangedPropertyEntry`:** `Width` of the adopted form and of its input field, changed against the base form, moved only their own slots (`[1][3]` and `[1][25][39][2]`). There was no other mark in the body.
+- **`ExtensionUserChangedPropertyEntry`:** `Width` of the adopted form and of its input field, changed against the base form, moved only their own slots (`[1][3]` and `[1][25][39][2]`). There was no other mark in the body. This rests on two integer properties; the metadata of the `.cfe` outside the form body was not examined.
 
 ## 6. Limits
 
@@ -174,7 +175,7 @@ An adopted common form in an extension, imported and saved with `--extension`. P
 
 ## 7. Checks
 
-A separate parser recomputed the `dynamic-list`, `forms`, `commands` and `values` records from the raw form bodies. It found the bytes right, but nine properties described at the wrong place: a record version read as a bag counter, an ordered list read as a bag, a leaf reported instead of its record. The tool was corrected and the `commands` and `values` scenes were collected again. The five properties added in that second run (command parameter, type and user visibility; choice item check state and presentation) were then recomputed from the raw bodies with a separate parser in all three builds, with no difference.
+A separate parser recomputed the `dynamic-list`, `forms`, `commands` and `values` records from the raw form bodies. It found the bytes right, but nine properties described at the wrong place: a record version read as a bag counter, an ordered list read as a bag, a leaf reported instead of its record. The tool was corrected and the `commands` and `values` scenes were collected again. The five properties added in that second run (command parameter, type and user visibility; choice item check state and presentation) were then recomputed from the raw bodies with a separate parser in all three builds, with no difference. The `extension` scene was checked the same way.
 
 ## 8. Reproducing
 
