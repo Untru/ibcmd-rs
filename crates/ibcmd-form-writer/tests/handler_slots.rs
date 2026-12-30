@@ -175,22 +175,40 @@ fn command_record(body: &ParsedFormBodyBlob) -> &str {
     records[0]
 }
 
-/// The event block of the form's own layout, if it stores one: any member of
-/// it, at any depth, that reads as a stored event.
-fn event_member(body: &ParsedFormBodyBlob) -> Option<&str> {
-    for (start, _) in body.layout.match_indices('{') {
-        let Some((_, end)) = ibcmd_1c_text::brace_list::fields(&body.layout, start) else {
-            continue;
-        };
-        let block = &body.layout[start..end];
-        if parse_form_event_block(block).is_some() {
-            return Some(block);
-        }
+/// The fixture has a root command bar and at most one field. Check the
+/// actual event slot, including the split between field and input payload.
+fn event_member<'a>(body: &'a ParsedFormBodyBlob, name: &str) -> &'a str {
+    use ibcmd_1c_text::brace_list::fields;
+    use ibcmd_form_schema::FormRootPropertyBagSchema as Bag;
+    let (root, _) = fields(&body.layout, 0).unwrap();
+    let events = Bag::FIRST_ENTRY_SLOT + 2 * root[Bag::COUNT_SLOT].parse::<usize>().unwrap();
+    if name == FORM_EVENT {
+        return root[events];
     }
-    None
+    assert_eq!(root[events + 4], "1");
+    let (field, _) = fields(root[events + 6], 0).unwrap();
+    assert_eq!(field[6], quoted(FIELD));
+    let (payload, _) = fields(field[39], 0).unwrap();
+    let (member, unused) = match name {
+        "OnChange" => (field[40], payload[36]),
+        "StartChoice" => (payload[36], field[40]),
+        other => panic!("unexpected field event {other}"),
+    };
+    for empty in [root[events], unused] {
+        assert_eq!(fields(empty, 0).unwrap().0, ["0", "1", "0"]);
+    }
+    member
 }
 
 fn export(body: &ParsedFormBodyBlob, adoption: Option<&FormAdoption>, context: &str) -> String {
+    use ibcmd_form_body::layout_8_5_1::{down_convert_form_body_8_5_1, is_form_body_8_5_1};
+    let converted;
+    let body = if is_form_body_8_5_1(body) {
+        (converted, _) = down_convert_form_body_8_5_1(body).unwrap();
+        &converted
+    } else {
+        body
+    };
     let names = BTreeMap::new();
     let collisions = BTreeSet::new();
     let dcs = Default::default();
@@ -376,30 +394,59 @@ fn every_event_row_is_stored_as_measured() {
                 );
                 let xml = form_xml(version, &cell, &row["input"]);
                 let body = compile(&xml, &context);
-                let member = event_member(&body);
-                let bindings = member.map_or_else(Vec::new, |member| {
-                    parse_form_event_block(member).expect("a parsed event block")
-                });
+                let member = event_member(&body, name);
+                let blocks = body
+                    .layout
+                    .match_indices('{')
+                    .filter(|(at, _)| {
+                        ibcmd_1c_text::brace_list::fields(&body.layout, *at).is_some_and(
+                            |(_, end)| parse_form_event_block(&body.layout[*at..end]).is_some(),
+                        )
+                    })
+                    .count();
+                assert_eq!(blocks, usize::from(!row["stored"].is_null()), "{context}");
+                let bindings = parse_form_event_block(member);
+                let fields = ibcmd_1c_text::brace_list::fields(member, 0).unwrap().0;
                 let stored = &row["stored"];
                 if stored.is_null() {
                     assert!(
-                        member.is_none() && bindings.is_empty(),
+                        fields == ["0", "1", "0"] && bindings.is_none(),
                         "{context}: an event that fills neither slot is not stored\n{}",
                         body.layout
                     );
                     walked += 1;
                     continue;
                 }
+                let bindings = bindings.expect("a stored event block");
+                let owner = if name == FORM_EVENT {
+                    "Form"
+                } else {
+                    "InputField"
+                };
+                let id =
+                    ibcmd_format_schema::form_events::form_event_uuid(owner, "", name).unwrap();
                 let handler = stored["handler"].as_str().expect("a stored handler");
                 let code = u8::try_from(stored["code"].as_u64().expect("a primary code"))
                     .expect("a code in range");
                 let later = stored["later"].as_array().expect("later is a list");
+                let mut block = vec![
+                    "1".to_owned(),
+                    id.to_owned(),
+                    quoted(handler),
+                    "1".to_owned(),
+                    "0".to_owned(),
+                    id.to_owned(),
+                    code.to_string(),
+                    (1 + later.len()).to_string(),
+                ];
                 let mut expected = Vec::new();
                 if !handler.is_empty() {
                     expected.push((handler.to_owned(), code));
                 }
                 for pair in later {
                     let pair = pair.as_array().expect("a later binding is a pair");
+                    block.push(quoted(pair[0].as_str().unwrap()));
+                    block.push(pair[1].to_string());
                     expected.push((
                         pair[0].as_str().expect("a later handler").to_owned(),
                         u8::try_from(pair[1].as_u64().expect("a later code"))
@@ -412,15 +459,10 @@ fn every_event_row_is_stored_as_measured() {
                     .collect::<Vec<_>>();
                 assert_eq!(actual, expected, "{context}: the stored event handlers");
                 assert!(
-                    bindings.iter().all(|binding| binding.event == name),
+                    bindings.iter().all(|binding| binding.event == id),
                     "{context}: every binding names {name}"
                 );
-                assert!(
-                    member
-                        .expect("a stored event block")
-                        .contains(&format!(",{code},{}", 1 + later.len())),
-                    "{context}: the stored primary code and binding count"
-                );
+                assert_eq!(fields, block, "{context}: complete stored event block");
                 walked += 1;
             }
         }
@@ -443,17 +485,59 @@ fn every_row_is_exported_as_measured() {
             "Action"
         };
         for version in &cell.versions {
+            // Obtain the writer's unrelated defaults once. Insert each
+            // fixture answer at the owner's position in that empty document.
+            let readback = |input: &Value, context: &str| {
+                let body = compile(&form_xml(version, &cell, input), context);
+                let adoption = cell.extension().then(|| extension_adoption(&body, context));
+                export(&body, adoption.as_ref(), context)
+            };
+            let blank = readback(&serde_json::json!([]), "empty holder");
+            assert!(!blank.contains("<Events"), "{blank}");
             for row in cell.rows {
                 let context = format!(
                     "{} {}/{} export {}",
                     version, cell.form, cell.holder, row["input"]
                 );
-                let xml = form_xml(version, &cell, &row["input"]);
-                let body = compile(&xml, &context);
-                let adoption = cell
-                    .extension()
-                    .then(|| extension_adoption(&body, &context));
-                let xml = export(&body, adoption.as_ref(), &context);
+                let xml = readback(&row["input"], &context);
+                let mut document = blank.clone();
+                if !row["export"].as_array().unwrap().is_empty() {
+                    if let Some(name) = cell.event_name() {
+                        let events =
+                            elements("Event", &format!(" name=\"{name}\""), &row["export"]);
+                        let at = if name == FORM_EVENT {
+                            let bar = document.find("<AutoCommandBar ").unwrap();
+                            bar + document[bar..].find("/>").unwrap() + 2
+                        } else {
+                            document.find("</InputField>").unwrap()
+                        };
+                        document.insert_str(at, &format!("<Events>{events}</Events>"));
+                    } else {
+                        let actions = elements("Action", "", &row["export"]);
+                        let start = document.find("<Command ").unwrap();
+                        let end = start + document[start..].find('>').unwrap();
+                        if document[..end].ends_with('/') {
+                            document.replace_range(end - 1..=end, &format!(">{actions}</Command>"));
+                        } else {
+                            document.insert_str(document.find("</Command>").unwrap(), &actions);
+                        }
+                    }
+                }
+                assert!(
+                    ibcmd_xml::equal_ignoring_source_formatting(
+                        document.as_bytes(),
+                        xml.as_bytes()
+                    ),
+                    "{context}: expected {document}\n{xml}"
+                );
+                if cell.event_name().is_none() {
+                    assert_eq!(
+                        xml.matches(&format!(r#"<Command name="{COMMAND}" "#))
+                            .count(),
+                        1,
+                        "{context}: {xml}"
+                    );
+                }
                 assert_eq!(
                     exported(&xml, element, &context),
                     expected_export(row),
@@ -464,31 +548,6 @@ fn every_row_is_exported_as_measured() {
         }
     }
     assert_eq!(walked, 720, "the rows of the table, on every build");
-}
-
-/// The document with every `element` of its handler lists removed, so the rest
-/// of a source and of its projection can be compared.
-fn without_handlers(xml: &str, element: &str, context: &str) -> String {
-    fn strip(node: &ibcmd_xml::XmlElement, element: &str) -> ibcmd_xml::XmlElement {
-        let children = node
-            .children()
-            .iter()
-            .filter_map(|child| match child {
-                ibcmd_xml::XmlNode::Element(child) if child.name().local() == element => None,
-                ibcmd_xml::XmlNode::Element(child) => {
-                    Some(ibcmd_xml::XmlNode::Element(strip(child, element)))
-                }
-                other => Some(other.clone()),
-            })
-            .collect();
-        node.with_children(children)
-    }
-    let document = ibcmd_xml::XmlReader::from_slice(xml.as_bytes())
-        .unwrap_or_else(|error| panic!("{context} XML does not parse: {error:#}"));
-    let stripped = document.with_root(strip(document.root(), element));
-    let bytes = ibcmd_xml::XmlWriter::to_vec(&stripped, ibcmd_xml::LexicalPolicy::Preserve)
-        .unwrap_or_else(|error| panic!("{context} cannot be written: {error:#}"));
-    String::from_utf8(bytes).unwrap_or_else(|error| panic!("{context}: not UTF-8: {error}"))
 }
 
 #[test]
@@ -510,35 +569,24 @@ fn every_source_handler_list_is_projected_onto_the_exported_one() {
                 );
                 let source = form_xml(version, &cell, &row["input"]);
                 let expected = expected_export(row);
-                let Some(projected) =
-                    ibcmd_form_writer::project_form_handler_slots(source.as_bytes())
-                else {
-                    // Nothing to project: the source already holds the list the
-                    // platform writes back.
-                    assert_eq!(
-                        exported(&source, element, &context),
-                        expected,
-                        "{context}: nothing to project, so the source holds the \
-                         exported list\n{source}"
-                    );
-                    walked += 1;
-                    continue;
-                };
-                let projected = String::from_utf8(projected).unwrap_or_else(|error| {
-                    panic!("{context}: the projection is not UTF-8: {error}")
-                });
+                let projected = ibcmd_form_writer::project_form_handler_slots(source.as_bytes());
+                projected_rows += usize::from(projected.is_some());
+                let projected = projected.as_deref().unwrap_or(source.as_bytes());
+                let projected = std::str::from_utf8(projected).unwrap();
                 assert_eq!(
-                    exported(&projected, element, &context),
+                    exported(projected, element, &context),
                     expected,
-                    "{context}: the projected list\n{projected}"
+                    "{context}: {projected}"
                 );
-                // The projection rewrites the handler list and nothing else.
-                assert_eq!(
-                    without_handlers(&projected, element, &context),
-                    without_handlers(&source, element, &context),
-                    "{context}: the projection changed more than the handler list\n{projected}"
+                let document =
+                    form_xml(version, &cell, &row["export"]).replace("<Events></Events>", "");
+                assert!(
+                    ibcmd_xml::equal_ignoring_source_formatting(
+                        projected.as_bytes(),
+                        document.as_bytes()
+                    ),
+                    "{context}: complete expected export {document}\n{projected}"
                 );
-                projected_rows += 1;
                 walked += 1;
             }
         }
@@ -605,5 +653,36 @@ fn the_projection_accepts_only_the_exported_shape_of_a_handler_list() {
             !ibcmd_xml::equal_ignoring_source_formatting(accepted.as_bytes(), changed.as_bytes()),
             "{what}: the projected source accepts it\n{changed}"
         );
+    }
+}
+
+#[test]
+fn projection_keeps_unknown_nodes_and_groups_events_at_first_appearance() {
+    let form = |body: &str| {
+        format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{body}</Form>"#)
+    };
+    let project = |body: &str| {
+        let source = form(body);
+        let projected = ibcmd_form_writer::project_form_handler_slots(source.as_bytes()).unwrap();
+        String::from_utf8(projected).unwrap()
+    };
+    let source = r#"<Events><Event name="OnOpen" callType="After">A</Event><Other/><Event name="BeforeClose" callType="Before">B</Event><Event name="OnOpen" callType="Override">C</Event></Events>"#;
+    let output = project(source);
+    assert!(output.contains(r#"<Event name="OnOpen">C</Event><Event name="OnOpen">A</Event><Other/><Event name="BeforeClose">B</Event>"#), "{output}");
+    let output = project("<Commands><Command>\n <Action/>\n</Command></Commands>");
+    assert!(ibcmd_xml::equal_ignoring_source_formatting(
+        output.as_bytes(),
+        form("<Commands><Command/></Commands>").as_bytes()
+    ));
+    for unknown in [
+        r#"<Events custom="1"><Event name="OnOpen"/></Events>"#,
+        r#"<Events><Event name="OnOpen"/><Unknown/></Events>"#,
+    ] {
+        let output = project(unknown);
+        assert!(output.contains(if unknown.contains("custom") {
+            "custom="
+        } else {
+            "<Unknown"
+        }));
     }
 }

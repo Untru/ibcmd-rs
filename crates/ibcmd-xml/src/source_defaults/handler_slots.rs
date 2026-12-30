@@ -120,10 +120,21 @@ fn project_element(
             for child in node.children() {
                 children.push(match child {
                     XmlNode::Element(element) => {
-                        XmlNode::Element(project_element(element, tag, rules, changed)?)
+                        let projected = project_element(element, tag, rules, changed)?;
+                        if projected.name().raw() == "Events"
+                            && projected.attributes().is_empty()
+                            && projected.children().iter().all(blank)
+                        {
+                            *changed = true;
+                            continue;
+                        }
+                        XmlNode::Element(projected)
                     }
                     other => other.clone(),
                 });
+            }
+            if children.len() != node.children().len() && children.iter().all(blank) {
+                children.clear();
             }
             children
         }
@@ -190,8 +201,6 @@ struct HandlerGroup<'a> {
     name: &'a str,
     /// The child index the group's first element stands at.
     start: usize,
-    /// The child index its last element stands at.
-    end: usize,
     /// The child index of each of its elements, in document order.
     positions: Vec<usize>,
     handlers: Vec<SourceHandler<'a>>,
@@ -223,12 +232,11 @@ fn project_handler_list(
     if handlers.is_empty() {
         return Some(node.children().to_vec());
     }
-    let Some(groups) = group_handlers(node.children(), handlers, list) else {
-        return Some(node.children().to_vec());
-    };
-    // The elements the platform writes back, per group that differs from the
-    // document, with the child range it replaces.
-    let mut replacements = Vec::new();
+    let groups = group_handlers(handlers, list);
+    let mut replacements = std::collections::BTreeMap::new();
+    let interleaved = groups
+        .windows(2)
+        .any(|pair| pair[0].positions.last() > Some(&pair[1].start));
     for group in &groups {
         let original: Vec<_> = group.handlers.iter().map(SourceHandler::binding).collect();
         let slots = match list {
@@ -240,64 +248,42 @@ fn project_handler_list(
         };
         let exported = slots.exported_actions(rules.spell_call_types);
         let held: Vec<_> = group.handlers.iter().map(SourceHandler::binding).collect();
-        if exported == held {
+        if !interleaved && exported == held {
             continue;
         }
         *changed = true;
-        let mut elements = Vec::with_capacity(exported.len());
+        // Insert the complete group at its first occurrence. Only remove
+        // its own remaining elements, never intervening siblings or comments.
+        let mut elements = Vec::new();
         for binding in exported {
             elements.push(handler_element(list, group.name, binding)?);
         }
-        replacements.push((group.start, group.end, elements));
-    }
-    if replacements.is_empty() {
-        return Some(node.children().to_vec());
-    }
-    // The whitespace between two elements of a group separates the elements
-    // written in its place, so the list keeps its indentation.
-    let mut children = Vec::with_capacity(node.children().len());
-    let mut index = 0;
-    while index < node.children().len() {
-        let Some(replacement) = replacements
-            .iter()
-            .find(|replacement| replacement.0 == index)
-        else {
-            children.push(node.children()[index].clone());
-            index += 1;
-            continue;
-        };
-        let (start, end, elements) = replacement;
-        let separator = groups
-            .iter()
-            .find(|group| group.start == *start)
-            .and_then(|group| group.positions.get(1))
-            .and_then(|second| second.checked_sub(1))
-            .map(|at| &node.children()[at])
-            .filter(|node| blank(node))
-            .cloned();
-        for (at, element) in elements.iter().enumerate() {
-            if at > 0
-                && let Some(separator) = separator.as_ref()
-            {
-                children.push(separator.clone());
-            }
-            children.push(element.clone());
+        replacements.insert(group.start, elements);
+        for &position in group.positions.iter().skip(1) {
+            replacements.insert(position, Vec::new());
         }
-        index = *end + 1;
+    }
+    let mut children = Vec::with_capacity(node.children().len());
+    for (index, child) in node.children().iter().enumerate() {
+        if let Some(elements) = replacements.remove(&index) {
+            children.extend(elements);
+        } else {
+            children.push(child.clone());
+        }
+    }
+    if children.iter().all(blank) {
+        children.clear();
     }
     Some(children)
 }
 
 /// The handler elements of one list split into the groups the rule resolves:
 /// a command's actions are one group, an event's are one group per name in the
-/// order the names first appear. `None` when another element stands between
-/// the elements of a group, so the list is not one this rule rewrites in
-/// place.
+/// order the names first appear.
 fn group_handlers<'a>(
-    children: &[XmlNode],
     handlers: Vec<(usize, SourceHandler<'a>)>,
     list: HandlerList,
-) -> Option<Vec<HandlerGroup<'a>>> {
+) -> Vec<HandlerGroup<'a>> {
     let mut groups: Vec<HandlerGroup<'a>> = Vec::new();
     for (index, handler) in handlers {
         let group = match list {
@@ -306,25 +292,18 @@ fn group_handlers<'a>(
         };
         match group {
             Some(group) => {
-                group.end = index;
                 group.positions.push(index);
                 group.handlers.push(handler);
             }
             None => groups.push(HandlerGroup {
                 name: handler.name,
                 start: index,
-                end: index,
                 positions: vec![index],
                 handlers: vec![handler],
             }),
         }
     }
-    let consecutive = groups.iter().all(|group| {
-        (group.start..=group.end)
-            .filter(|at| matches!(children[*at], XmlNode::Element(_)))
-            .all(|at| group.positions.contains(&at))
-    });
-    consecutive.then_some(groups)
+    groups
 }
 
 /// The element the platform writes back for one handler of a list.
