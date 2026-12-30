@@ -1,4 +1,4 @@
-//! All 720 native answers: stored slots, exported document and source projection.
+//! All 1080 native answers: stored slots, exported document and source projection.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,6 +50,9 @@ struct Cell {
     holder: String,
     #[serde(rename = "xmlVersions")]
     versions: Vec<String>,
+    // The two-event probes share this second event across all Click rows.
+    #[serde(rename = "URLProcessing")]
+    url_processing: Option<Row>,
     rows: Vec<Row>,
 }
 
@@ -58,12 +61,21 @@ impl Cell {
         self.form == "extension"
     }
 
-    fn event_name(&self) -> Option<&str> {
+    fn url_input(&self) -> &[Binding] {
+        self.url_processing.as_ref().map_or(&[], |r| &r.input)
+    }
+
+    fn url_export(&self) -> &[Binding] {
+        self.url_processing.as_ref().map_or(&[], |r| &r.export)
+    }
+
+    fn event_name(&self) -> Option<&'static str> {
         match self.holder.as_str() {
             "command" => None,
             "form OnOpen" => Some(FORM_EVENT),
             "field OnChange" => Some("OnChange"),
             "field StartChoice" => Some("StartChoice"),
+            "tooltip Click" => Some("Click"),
             other => panic!("unknown holder {other}"),
         }
     }
@@ -105,25 +117,40 @@ fn elements(tag: &str, attributes: &str, input: &[Binding]) -> String {
     out
 }
 
+fn event_elements(name: &str, input: &[Binding], url: &[Binding]) -> String {
+    let mut events = elements("Event", &format!(" name=\"{name}\""), input);
+    events.push_str(&elements("Event", r#" name="URLProcessing""#, url));
+    events
+}
+
 /// The form one row was measured on: the holder's elements, in a form of the
 /// cell's kind and the given dialect.
-fn form_xml(version: &str, cell: &Cell, input: &[Binding]) -> String {
+fn form_xml(version: &str, cell: &Cell, input: &[Binding], url: &[Binding]) -> String {
     let events = match cell.event_name() {
         None => String::new(),
         Some(name) => {
-            let elements = elements("Event", &format!(" name=\"{name}\""), input);
-            match cell.holder.as_str() {
-                "form OnOpen" => format!("<Events>{elements}</Events>"),
-                _ => format!(
+            let events = format!("<Events>{}</Events>", event_elements(name, input, url));
+            if name == FORM_EVENT {
+                events
+            } else {
+                let tooltip = format!(r#"<ExtendedTooltip name="{FIELD}ExtendedTooltip" id="3""#);
+                let content = if name == "Click" {
+                    format!(
+                        "{tooltip}><Title><v8:item><v8:lang>en</v8:lang>\
+                             <v8:content>Tip</v8:content></v8:item></Title>{events}</ExtendedTooltip>"
+                    )
+                } else {
+                    format!("{tooltip}/>{events}")
+                };
+                format!(
                     "<ChildItems><InputField name=\"{FIELD}\" id=\"1\">\
                      <DataPath>{FIELD_ATTRIBUTE}</DataPath>\
                      <ContextMenu name=\"{FIELD}ContextMenu\" id=\"2\"/>\
-                     <ExtendedTooltip name=\"{FIELD}ExtendedTooltip\" id=\"3\"/>\
-                     <Events>{elements}</Events>\
+                     {content}\
                      </InputField></ChildItems>\
                      <Attributes><Attribute name=\"{FIELD_ATTRIBUTE}\" id=\"1\">\
                      <Type><v8:Type>xs:string</v8:Type></Type></Attribute></Attributes>"
-                ),
+                )
             }
         }
     };
@@ -146,7 +173,20 @@ fn form_xml(version: &str, cell: &Cell, input: &[Binding]) -> String {
     )
 }
 
-fn compile(xml: &str, context: &str) -> ParsedFormBodyBlob {
+fn compile(cell: &Cell, xml: &str, context: &str) -> ParsedFormBodyBlob {
+    if cell.form == "nobase" {
+        let packed = ibcmd_form_writer::pack_native_form_body_blob_options(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap_or_else(|error| panic!("{context} cannot be compiled: {error:#}\n{xml}"));
+        return ibcmd_form_writer::parse_form_body_blob(&packed.blob)
+            .unwrap_or_else(|error| panic!("{context} does not parse: {error:#}"));
+    }
     let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)
         .unwrap_or_else(|error| panic!("{context} cannot be compiled: {error:#}\n{xml}"));
     parse_form_body_plain(&body)
@@ -177,6 +217,16 @@ fn event_member<'a>(body: &'a ParsedFormBodyBlob, name: &str) -> &'a str {
     let (field, _) = fields(root[events + 6], 0).unwrap();
     assert_eq!(field[6], quoted(FIELD));
     let (payload, _) = fields(field[39], 0).unwrap();
+    if name == "Click" {
+        use ibcmd_form_schema::FormExtendedTooltipSchema as Tip;
+        for empty in [root[events], field[40], payload[36]] {
+            assert_eq!(fields(empty, 0).unwrap().0, ["0", "1", "0"]);
+        }
+        let (tip, _) = fields(field[52], 0).unwrap();
+        assert_eq!(tip[6], quoted(&format!("{FIELD}ExtendedTooltip")));
+        let (options, _) = fields(tip[Tip::OPTIONS_SLOT], 0).unwrap();
+        return options[Tip::EVENT_OPTION_SLOT];
+    }
     let (member, unused) = match name {
         "OnChange" => (field[40], payload[36]),
         "StartChoice" => (payload[36], field[40]),
@@ -273,13 +323,19 @@ fn each_row(mut check: impl FnMut(&Cell, &str, &Row, &str)) {
     for cell in cells() {
         for version in &cell.versions {
             for row in &cell.rows {
-                let context = format!("{version} {}/{} {:?}", cell.form, cell.holder, row.input);
+                let context = format!(
+                    "{version} {}/{} {:?} URLProcessing {:?}",
+                    cell.form,
+                    cell.holder,
+                    row.input,
+                    cell.url_input()
+                );
                 check(&cell, version, row, &context);
                 walked += 1;
             }
         }
     }
-    assert_eq!(walked, 720);
+    assert_eq!(walked, 1080);
 }
 
 #[test]
@@ -289,7 +345,8 @@ fn every_command_row_is_stored_as_measured() {
         if cell.event_name().is_some() {
             return;
         }
-        let body = compile(&form_xml(version, cell, &row.input), context);
+        let source = form_xml(version, cell, &row.input, cell.url_input());
+        let body = compile(cell, &source, context);
         let (members, _) = fields(command_record(&body), 0).unwrap();
         let stored = row.stored.as_ref().expect("a command record always exists");
         let code = FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT;
@@ -323,7 +380,8 @@ fn every_event_row_is_stored_as_measured() {
             return;
         };
         walked += 1;
-        let body = compile(&form_xml(version, cell, &row.input), context);
+        let source = form_xml(version, cell, &row.input, cell.url_input());
+        let body = compile(cell, &source, context);
         let member = event_member(&body, name);
         let blocks = body
             .layout
@@ -333,47 +391,58 @@ fn every_event_row_is_stored_as_measured() {
                 parse_form_event_block(&body.layout[at..end])
             })
             .count();
-        assert_eq!(blocks, usize::from(row.stored.is_some()), "{context}");
+        let owner = match name {
+            FORM_EVENT => "Form",
+            "Click" => "ExtendedTooltip",
+            _ => "InputField",
+        };
+        let mut records = Vec::new();
+        let id = |name: &'static str| {
+            ibcmd_format_schema::form_events::form_event_uuid(owner, "", name).unwrap()
+        };
+        if let Some(stored) = &row.stored {
+            records.push((id(name), stored));
+        }
+        if let Some(url) = &cell.url_processing {
+            records.push((id("URLProcessing"), url.stored.as_ref().unwrap()));
+        }
+        assert_eq!(blocks, usize::from(!records.is_empty()), "{context}");
         let bindings = parse_form_event_block(member);
         let members = fields(member, 0).unwrap().0;
-        let Some(stored) = &row.stored else {
+        if records.is_empty() {
             assert_eq!(members, ["0", "1", "0"], "{context}");
             assert!(bindings.is_none(), "{context}");
             return;
-        };
-        let owner = if name == FORM_EVENT {
-            "Form"
-        } else {
-            "InputField"
-        };
-        let id = ibcmd_format_schema::form_events::form_event_uuid(owner, "", name).unwrap();
-        let mut block = vec![
-            "1".into(),
-            id.into(),
-            quoted(&stored.handler),
-            "1".into(),
-            "0".into(),
-            id.into(),
-            stored.code.to_string(),
-            (1 + stored.later.len()).to_string(),
-        ];
-        for (handler, code) in &stored.later {
-            block.extend([quoted(handler), code.to_string()]);
+        }
+        let mut block = vec![records.len().to_string()];
+        for &(id, stored) in &records {
+            block.extend([id.to_owned(), quoted(&stored.handler)]);
+        }
+        block.extend(["1".to_owned(), "0".to_owned()]);
+        let mut expected = Vec::new();
+        for (id, stored) in records {
+            block.extend([
+                id.to_owned(),
+                stored.code.to_string(),
+                (1 + stored.later.len()).to_string(),
+            ]);
+            for (handler, code) in &stored.later {
+                block.extend([quoted(handler), code.to_string()]);
+            }
+            let primary =
+                (!stored.handler.is_empty()).then_some((stored.handler.clone(), stored.code));
+            expected.extend(primary.into_iter().chain(stored.later.iter().cloned()).map(
+                |(handler, code)| FormEventBinding {
+                    event: id.to_owned(),
+                    handler,
+                    code,
+                },
+            ));
         }
         assert_eq!(members, block, "{context}: complete stored event block");
-        let primary = (!stored.handler.is_empty()).then_some((stored.handler.clone(), stored.code));
-        let expected = primary
-            .into_iter()
-            .chain(stored.later.iter().cloned())
-            .map(|(handler, code)| FormEventBinding {
-                event: id.to_owned(),
-                handler,
-                code,
-            })
-            .collect::<Vec<_>>();
         assert_eq!(bindings.unwrap(), expected, "{context}");
     });
-    assert_eq!(walked, 480);
+    assert_eq!(walked, 840);
 }
 
 #[test]
@@ -381,7 +450,12 @@ fn shared_handler_keeps_each_fields_call_type() {
     let cell = cells()
         .find(|c| c.extension() && c.event_name() == Some("OnChange"))
         .unwrap();
-    let source = form_xml("2.20", &cell, &[(Some("Before".into()), "Shared".into())]);
+    let source = form_xml(
+        "2.20",
+        &cell,
+        &[(Some("Before".into()), "Shared".into())],
+        &[],
+    );
     let field =
         &source[source.find("<InputField ").unwrap()..source.find("</ChildItems>").unwrap()];
     let second = field
@@ -391,7 +465,7 @@ fn shared_handler_keeps_each_fields_call_type() {
         .replace(r#"id="2""#, r#"id="5""#)
         .replace(r#"id="3""#, r#"id="6""#);
     let source = source.replace(field, &format!("{field}{second}"));
-    let body = compile(&source, "two fields");
+    let body = compile(&cell, &source, "two fields");
     let mut adoption = adoption_without_base_form(&body.layout).unwrap();
     adoption.base_form = Some(ibcmd_form_body::FormBaseForm {
         version: "2.20",
@@ -414,25 +488,29 @@ fn shared_handler_keeps_each_fields_call_type() {
 fn every_row_is_exported_as_measured() {
     let mut blanks = BTreeMap::new();
     each_row(|cell, version, row, context| {
-        let readback = |input: &[Binding]| {
-            let body = compile(&form_xml(version, cell, input), context);
-            let adoption = cell
-                .extension()
+        let readback = |input: &[Binding], url: &[Binding]| {
+            let body = compile(cell, &form_xml(version, cell, input, url), context);
+            let adoption = (cell.extension() || cell.form == "nobase")
                 .then(|| adoption_without_base_form(&body.layout).unwrap());
             export(&body, adoption.as_ref(), context)
         };
         let key = (cell.form.clone(), cell.holder.clone(), version.to_owned());
-        let mut document = blanks.entry(key).or_insert_with(|| readback(&[])).clone();
+        let mut document = blanks
+            .entry(key)
+            .or_insert_with(|| readback(&[], &[]))
+            .clone();
         assert!(!document.contains("<Events"), "{document}");
-        let xml = readback(&row.input);
-        if !row.export.is_empty() {
+        let xml = readback(&row.input, cell.url_input());
+        if !row.export.is_empty() || !cell.url_export().is_empty() {
             if let Some(name) = cell.event_name() {
-                let events = elements("Event", &format!(" name=\"{name}\""), &row.export);
-                let at = if name == FORM_EVENT {
-                    let bar = document.find("<AutoCommandBar ").unwrap();
-                    bar + document[bar..].find("/>").unwrap() + 2
-                } else {
-                    document.find("</InputField>").unwrap()
+                let events = event_elements(name, &row.export, cell.url_export());
+                let at = match name {
+                    FORM_EVENT => {
+                        let bar = document.find("<AutoCommandBar ").unwrap();
+                        bar + document[bar..].find("/>").unwrap() + 2
+                    }
+                    "Click" => document.find("</ExtendedTooltip>").unwrap(),
+                    _ => document.find("</InputField>").unwrap(),
                 };
                 document.insert_str(at, &format!("<Events>{events}</Events>"));
             } else {
@@ -460,7 +538,7 @@ fn every_row_is_exported_as_measured() {
         }
         assert_eq!(
             exported(&xml, cell.tag(), context),
-            row.export,
+            [row.export.as_slice(), cell.url_export()].concat(),
             "{context}: the exported elements\n{xml}"
         );
     });
@@ -470,16 +548,20 @@ fn every_row_is_exported_as_measured() {
 fn every_source_handler_list_is_projected_onto_the_exported_one() {
     let mut projected_rows = 0;
     each_row(|cell, version, row, context| {
-        let source = form_xml(version, cell, &row.input);
-        let projected = ibcmd_form_writer::project_form_handler_slots(source.as_bytes());
+        let source = form_xml(version, cell, &row.input, cell.url_input());
+        let projected = ibcmd_form_writer::project_form_handler_slots_with_adoption(
+            source.as_bytes(),
+            cell.form == "nobase",
+        );
         projected_rows += usize::from(projected.is_some());
         let projected = projected.as_deref().unwrap_or(source.as_bytes());
         assert_eq!(
             exported(std::str::from_utf8(projected).unwrap(), cell.tag(), context),
-            row.export,
+            [row.export.as_slice(), cell.url_export()].concat(),
             "{context}"
         );
-        let document = form_xml(version, cell, &row.export).replace("<Events></Events>", "");
+        let document = form_xml(version, cell, &row.export, cell.url_export())
+            .replace("<Events></Events>", "");
         assert!(
             ibcmd_xml::equal_ignoring_source_formatting(projected, document.as_bytes()),
             "{context}: expected {document}, got {}",
@@ -507,7 +589,7 @@ fn the_projection_accepts_only_the_exported_shape_of_a_handler_list() {
         .iter()
         .find(|row| row.input == input)
         .expect("the row whose slots the platform reorders");
-    let source = form_xml("2.20", &cell, &input);
+    let source = form_xml("2.20", &cell, &input, &[]);
     let accepted = ibcmd_form_writer::project_form_handler_slots(source.as_bytes())
         .expect("the source's list is not the exported one");
     let accepted = String::from_utf8(accepted).expect("the projection is UTF-8");

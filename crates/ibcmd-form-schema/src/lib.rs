@@ -2779,18 +2779,7 @@ impl FormExtendedTooltipSchema {
     }
 
     fn event_fields_are_exact(fields: &[&str]) -> bool {
-        (fields.len() == 3
-            && fields.first().map(|field| field.trim()) == Some("0")
-            && fields.get(1).map(|field| field.trim()) == Some("1")
-            && fields.get(2).map(|field| field.trim()) == Some("0"))
-            || (fields.len() == 8
-                && fields.first().map(|field| field.trim()) == Some("1")
-                && fields.get(3).map(|field| field.trim()) == Some("1")
-                && fields.get(4).map(|field| field.trim()) == Some("0")
-                && fields.get(6).map(|field| field.trim()) == Some("0")
-                && fields.get(7).map(|field| field.trim()) == Some("1")
-                && fields.get(1).map(|field| field.trim())
-                    == fields.get(5).map(|field| field.trim()))
+        FormEventCollectionSchema::native(fields, 4).is_some()
     }
 
     pub const fn width_slot(self) -> usize {

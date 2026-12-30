@@ -15134,6 +15134,32 @@ fn picture_decoration_carries_the_scale_ignoring_sizes_and_the_unselected_captio
 }
 
 #[test]
+fn extended_tooltip_keeps_title_color_and_typed_click() {
+    let click = "11707a99-4eb9-4373-bc8c-84891483a034";
+    for (mode, slots) in [
+        ("After", format!(r#"{click},"",1,0,{click},0,2,"Open",1"#)),
+        ("Override", format!(r#"{click},"Open",1,0,{click},2,1"#)),
+    ] {
+        let record = format!(
+            r#"{{12,{{3,02023637-7868-4a5f-8576-835a76e0c9ba}},0,0,0,0,"Hint",{{1,1,{{"en","Tip"}}}},{{1,0}},1,0,0,2,2,{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,0,0}},1,{{5,0,0,3,0,{{1,{slots}}},{{3,0,{{255}}}},{{3,4,{{0}}}},{{3,0,{{0}},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}}}},0,1,2,{{1,{{1,1,{{"en","Tip"}}}},0}},0,0,1,0,0,1,0,3,3,0,0}}"#
+        );
+        let mut tip = parse_form_child_item_extended_tooltip(&[&record], &BTreeMap::new()).unwrap();
+        crate::adoption_without_base_form(&record)
+            .unwrap()
+            .mark_events(&tip.name, &mut tip.events);
+        let xml = format_form_extended_tooltip_xml(&tip, 0);
+        assert!(xml.contains("<v8:content>Tip</v8:content>"), "{xml}");
+        assert!(xml.contains("<BackColor>#FF0000</BackColor>"), "{xml}");
+        assert!(
+            xml.contains(&format!(
+                r#"<Event name="Click" callType="{mode}">Open</Event>"#
+            )),
+            "{xml}"
+        );
+    }
+}
+
+#[test]
 fn extended_tooltip_hyperlink_reads_its_option_slot_and_follows_the_title() {
     // The tooltip option tuple is `{5,<hyperlink>,0,<vertical align>,...}`; slot 1
     // is the hyperlink flag.  Native writes it after `Title` and before `Events`.
