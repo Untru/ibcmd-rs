@@ -707,6 +707,11 @@ fn check_pinned_form_trees(sets: &[(&str, &str, &str)]) {
 }
 
 #[test]
+fn unbound_table_change_is_named_while_row_event_keeps_its_id() {
+    check_pinned_form_trees(&[("8.5.1.1529", "2.21", "corpus-unbound-table-events")]);
+}
+
+#[test]
 fn legacy_table42_service_items_match_complete_native_trees() {
     check_pinned_form_trees(&[
         ("8.3.27.2214", "2.20", "corpus-legacy-dynamic-table42"),
