@@ -35,7 +35,8 @@
 | `infobase config apply` | — | `--extension`, `-e` · `--force`, `-F` · `--dynamic` · `--session-terminate`, `--session-terminate-message` | `--exclusivity`, `--recovery-backup`, `--i-have-a-backup` |
 | `infobase config save` | `<файл.cf\|.cfe>` | `--db` · `--extension`, `-e` | — |
 | `infobase config load` | `<файл.cf\|.cfe>` | `--extension`, `-e` · `--force`, `-F` | — |
-| `infobase config check` / `reset` / `repair` / `generation-id` | — | `--commit`, `--rollback`, `--fix-metadata` (для `repair`) | — |
+| `infobase config generation-id` | — | `--user`, `-u` · `--password`, `-P` | Только для совместимости. Команда читает таблицы напрямую и предупреждает в stderr, что вход в информационную базу не проверяется. |
+| `infobase config check` / `reset` / `repair` | — | `--commit`, `--rollback`, `--fix-metadata` (для `repair`) | — |
 | `infobase config data-separation list` | — | — | — |
 | `infobase config extension list` / `info` / `update` / `delete` | — | `--name`, `--active`, `--safe-mode`, `--unsafe-action-protection`, `--security-profile-name`, `--used-in-distributed-infobase`, `--scope` | — |
 
