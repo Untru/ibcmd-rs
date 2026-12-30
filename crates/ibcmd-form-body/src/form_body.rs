@@ -62,17 +62,17 @@ use ibcmd_form_schema::{
     FormChildItemAlignment, FormChildItemDisplayImportanceSchema,
     FormChildItemEventCollectionSchema, FormChildItemShowTitleSchema,
     FormChildItemUserVisibleSchema, FormChildItemVisibleSchema, FormColumnGroupSchema,
-    FormCommandBarSchema, FormCommandCurrentRowUse, FormCommandInterfaceContainerOwner,
-    FormCommandInterfaceContainerSchema, FormCommandInterfaceItemSchema,
-    FormCommandInterfaceVisibilitySchema, FormCommandSchema, FormConditionalGroupSchema,
-    FormConditionalTableSchema, FormContainerReadOnlySchema, FormControlBorder,
-    FormControlBorderSchema, FormControlBorderStyle, FormDecorationHeaderSchema,
+    FormCommandActionCallType, FormCommandBarSchema, FormCommandCurrentRowUse,
+    FormCommandInterfaceContainerOwner, FormCommandInterfaceContainerSchema,
+    FormCommandInterfaceItemSchema, FormCommandInterfaceVisibilitySchema, FormCommandSchema,
+    FormConditionalGroupSchema, FormConditionalTableSchema, FormContainerReadOnlySchema,
+    FormControlBorder, FormControlBorderSchema, FormControlBorderStyle, FormDecorationHeaderSchema,
     FormDecorationHeaderXmlProperty, FormExtendedTooltipSchema, FormExtendedTooltipXmlProperty,
     FormFieldGroupHorizontalAlign, FormFieldHeaderPictureSchema, FormFieldHeaderPictureXmlProperty,
     FormFieldSchema, FormFieldTitleLocationSchema, FormFieldTopLevelSlot as FieldSlot,
     FormFieldVerticalAlign, FormFixingInTable, FormGroupAssociatedTableElementSchema,
-    FormInputFieldExtendedOptionSlot as InputFieldSlot, FormInputFieldTailXmlProperty,
-    FormInputFieldXmlProperty, FormLabelDecorationAlignment,
+    FormHandlerSlots, FormInputFieldExtendedOptionSlot as InputFieldSlot,
+    FormInputFieldTailXmlProperty, FormInputFieldXmlProperty, FormLabelDecorationAlignment,
     FormLabelDecorationAlignmentTailXmlProperty, FormLabelDecorationGeometry,
     FormLabelDecorationGeometryXmlProperty, FormLabelDecorationSchema,
     FormLabelDecorationVisualTail, FormLabelDecorationVisualTailXmlProperty,
@@ -1954,16 +1954,23 @@ pub struct FormCommand {
     pub(super) picture_transparent_pixel: Option<(i64, i64)>,
     pub(super) shortcut: Option<String>,
     pub(super) use_rights: Option<FormRightsSetting>,
-    pub(super) action: String,
-    pub(super) extra_actions: Vec<String>,
-    pub(super) stored_action_call_type: Option<&'static str>,
+    /// `<Action>`: the handlers the record stores, in the two slots the
+    /// platform gives them -- the primary one with its call type and the
+    /// `After` one.
+    pub(super) slots: FormHandlerSlots<String>,
+    /// Handlers the record carries beyond the two slots. The platform writes
+    /// none -- its binding count is `1 + number of After handlers` -- but a
+    /// record that has them keeps them, published as they were: plain
+    /// `<Action>` elements behind the slots.
+    pub(super) trailing_actions: Vec<String>,
     pub(super) representation: Option<&'static str>,
     pub(super) functional_options: Vec<String>,
     pub(super) modifies_saved_data: Option<bool>,
     pub(super) current_row_use: Option<FormCommandCurrentRowProperties>,
-    /// The call type of the handler on an adopted form, `None` where the
-    /// writer spells no `callType` (`form_extension::FormAdoption::mark`).
-    pub(super) call_type: Option<&'static str>,
+    /// Whether the XML spells each action's `callType`: set on an adopted
+    /// form (`form_extension::FormAdoption::mark`), whose every action carries
+    /// the call type its slot stores; an ordinary form spells none.
+    pub(super) spells_call_types: bool,
 }
 
 impl FormCommand {
@@ -1979,15 +1986,42 @@ impl FormCommand {
             picture_transparent_pixel: None,
             shortcut: None,
             use_rights: None,
-            action: String::new(),
-            extra_actions: Vec::new(),
-            stored_action_call_type: None,
+            slots: FormHandlerSlots::default(),
+            trailing_actions: Vec::new(),
             representation: None,
             functional_options: Vec::new(),
             modifies_saved_data: None,
             current_row_use: None,
-            call_type: None,
+            spells_call_types: false,
         }
+    }
+
+    /// The `<Action>` elements the form's XML spells, in the record's order:
+    /// the primary slot first, then `After`, each with the call type its slot
+    /// stores -- spelled only on an adopted form (`spells_call_types`).
+    fn action_elements(&self) -> Vec<(Option<&'static str>, &str)> {
+        let mut elements = Vec::with_capacity(2);
+        if let Some((call_type, handler)) = self.slots.primary() {
+            elements.push((
+                self.spells_call_types.then(|| call_type.xml_name()),
+                handler.as_str(),
+            ));
+        }
+        if let Some(handler) = self.slots.after() {
+            elements.push((
+                self.spells_call_types
+                    .then_some(FormCommandActionCallType::After.xml_name()),
+                handler.as_str(),
+            ));
+        }
+        // Handlers beyond the slots keep the shape they were published in:
+        // plain `<Action>` elements, with no call type.
+        elements.extend(
+            self.trailing_actions
+                .iter()
+                .map(|handler| (None, handler.as_str())),
+        );
+        elements
     }
 }
 
@@ -11185,30 +11219,35 @@ fn parse_form_command_members(
         .ok();
     let measured_layout =
         fields.first()?.trim().parse::<u8>() == Ok(9) && action_bytes == action_token.len();
-    let stored_action_call_type = match (primary_code, action.is_empty(), count) {
-        (Some(crate::form_extension::CHANGE_AND_VALIDATE), false, 0) => Some(crate::CALL_TYPES[3]),
-        (Some(2), false, 0) if measured_layout => Some(crate::CALL_TYPES[2]),
-        (Some(0), true, 1) if measured_layout => {
-            // The schema has verified that the sole later binding ends with
-            // code 1. Its handler must consume the entire quoted token.
-            let token = fields.get(start)?.trim();
-            let (handler, bytes) = parse_1c_quoted_string_with_len(token)?;
-            (!handler.is_empty() && bytes == token.len()).then_some(crate::CALL_TYPES[1])
-        }
-        _ => None,
+    // The code the primary slot stores. `Override` (2) is only read out of the
+    // native `{9,…}` record; the template layout writes `ChangeAndValidate`
+    // alone and keeps `0` otherwise. Any other code is read as `Before`, the
+    // call type an action without one has, so no record is dropped here.
+    let primary_call_type = match primary_code {
+        Some(3) => FormCommandActionCallType::ChangeAndValidate,
+        Some(2) if measured_layout => FormCommandActionCallType::Override,
+        _ => FormCommandActionCallType::Before,
     };
-    let mut extra_actions = (0..count)
+    // The schema has verified that every later binding ends with code 1
+    // (`After`). The platform stores one such handler; a record that carries
+    // more keeps the first in the After slot and the rest as they were
+    // published, as plain `<Action>` elements behind the slots.
+    let mut later = (0..count)
         .filter_map(|index| fields.get(start + index * 2))
         .filter_map(|field| parse_1c_quoted_string_with_len(field.trim()))
         .map(|(handler, _)| handler)
         .filter(|handler| !handler.is_empty())
         .collect::<Vec<_>>();
-    // The platform publishes the first extra binding when the primary slot is empty.
-    let action = if action.is_empty() && !extra_actions.is_empty() {
-        extra_actions.remove(0)
+    let after = if later.is_empty() {
+        None
     } else {
-        action
+        Some(later.remove(0))
     };
+    let trailing_actions = later;
+    let slots = FormHandlerSlots::new(
+        (!action.is_empty()).then_some((primary_call_type, action)),
+        after,
+    );
     if id.is_empty() || name.is_empty() {
         return None;
     }
@@ -11267,10 +11306,9 @@ fn parse_form_command_members(
             .get(FormCommandSchema::USE_RIGHTS_SLOT)
             .and_then(|field| parse_form_rights_setting(field, object_refs))
             .flatten(),
-        action,
-        extra_actions,
-        stored_action_call_type,
-        call_type: None,
+        slots,
+        trailing_actions,
+        spells_call_types: false,
         representation: parse_form_command_representation(fields.get(9).copied()),
         functional_options: fields
             .get(12)
@@ -32845,18 +32883,13 @@ fn format_form_body_open_xml_with_dcs_profiles(
                 }
                 xml.push_str("\t\t\t</Picture>\r\n");
             }
-            if !command.action.is_empty() {
+            // The primary slot first, then `After`, each with the call type the
+            // adopted form spells for its slot; an ordinary form spells none.
+            for (call_type, handler) in command.action_elements() {
                 ibcmd_form_schema::append_form_command_action_xml(
                     &mut xml,
-                    &format_form_call_type_attribute(command.call_type),
-                    &escape_xml_text(&command.action),
-                );
-            }
-            for action in &command.extra_actions {
-                ibcmd_form_schema::append_form_command_action_xml(
-                    &mut xml,
-                    "",
-                    &escape_xml_text(action),
+                    &format_form_call_type_attribute(call_type),
+                    &escape_xml_text(handler),
                 );
             }
             if !command.functional_options.is_empty() {

@@ -220,9 +220,9 @@ impl FormAdoption {
         }
         self.mark_items(child_items);
         for command in commands {
-            command.call_type = self
-                .command_call_type
-                .map(|default| command.stored_action_call_type.unwrap_or(default));
+            // The call type of each action is the one its slot stores; the
+            // adoption only decides whether the XML spells it at all.
+            command.spells_call_types = self.command_call_type.is_some();
         }
     }
 

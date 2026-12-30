@@ -20,6 +20,10 @@ pub use control_frame::{
 };
 mod event_collection;
 pub use event_collection::{FormEventCollectionSchema, FormEventHandlerSlots};
+mod handler_slots;
+pub use handler_slots::{
+    CHANGE_AND_VALIDATE_ACTION_CODE, FormCommandActionCallType, FormHandlerSlots,
+};
 mod body_envelope;
 pub mod embedded_spreadsheet;
 mod root_records;

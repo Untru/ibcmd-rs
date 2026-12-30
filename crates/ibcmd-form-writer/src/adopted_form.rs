@@ -15,12 +15,12 @@ use anyhow::{Context, Result, bail};
 
 use ibcmd_form_native::FormCommandActionCallType;
 use ibcmd_form_schema::embedded_spreadsheet::FORM_NAMESPACE;
-use ibcmd_form_schema::{FORM_EVENT_CALL_TYPE_ATTRIBUTE, FORM_EVENT_ELEMENT, FormCommandSchema};
+use ibcmd_form_schema::{
+    FORM_EVENT_CALL_TYPE_ATTRIBUTE, FORM_EVENT_ELEMENT, FormCommandSchema, FormHandlerSlots,
+};
 use ibcmd_metadata_source::MetadataSource;
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode};
 
-const FORM_VERSION_ATTRIBUTE: &str = "version";
-const FORM_VERSION_8_3: &str = "2.20";
 const STANDALONE_COMMAND_ACTION_PATH: [&[u8]; 4] = [
     b"Form",
     b"Commands",
@@ -176,6 +176,10 @@ pub(super) fn compile_adopted_form_body_with_inherited(
     }
     let (own_xml, call_types) = without_adoption(xml)?;
     let anonymous_skeleton_services = anonymous_skeleton_services && split.is_none();
+    // `split` still holds the base form here, so this is whether the source
+    // carried one: an adopted form keeps the two command action slots, an
+    // ordinary form with event interceptors the single slot 8.5.4 gives it.
+    let adopted = split.is_some();
     let compile = |xml: &str, module| {
         if inherited_form.is_some() && !crate::form::load_8_5_1::is_xml_2_21_form(xml.as_bytes()) {
             crate::compile_native_form_body_8_3_with_bindings(
@@ -187,7 +191,13 @@ pub(super) fn compile_adopted_form_body_with_inherited(
                 anonymous_skeleton_services,
             )
         } else {
-            crate::compile_native_form_body_ordinary(xml.as_bytes(), module, source, items_root)
+            crate::compile_native_form_body_ordinary(
+                xml.as_bytes(),
+                module,
+                source,
+                items_root,
+                adopted,
+            )
         }
     };
     let own = compile(&own_xml, module_text)?;
@@ -238,12 +248,8 @@ pub fn adopted_form_body(
     let xml = String::from_utf8(form_xml.to_vec()).context("Form.xml is not UTF-8")?;
     let (own, call_types) = without_adoption(&xml)?;
     let compile = |xml: &str| -> Result<String> {
-        let packed = crate::pack_native_form_body_blob_through(
-            xml.as_bytes(),
-            module_text,
-            source,
-            items_root,
-        )?;
+        let packed =
+            crate::pack_native_adopted_part_blob(xml.as_bytes(), module_text, source, items_root)?;
         String::from_utf8(ibcmd_module_blob::inflate_raw(&packed.blob)?)
             .context("the compiled form body is not UTF-8")
     };
@@ -314,12 +320,6 @@ pub fn without_adoption(
         .collect();
     let split = split_form_base_xml(xml)?;
     let has_base = split.is_some();
-    let standalone_8_3 = !has_base
-        && !crate::form::load_8_5_1::is_xml_2_21_form(xml.as_bytes())
-        && document.root().attributes().iter().any(|attribute| {
-            matches!(attribute.kind(), AttributeKind::Ordinary(name)
-                if name.raw() == FORM_VERSION_ATTRIBUTE && attribute.value() == FORM_VERSION_8_3)
-        });
     let mut reader = quick_xml::NsReader::from_str(xml);
     let mut depth = 0usize;
     let mut matched_path_depth = 0usize;
@@ -328,13 +328,15 @@ pub fn without_adoption(
         use quick_xml::events::Event;
         let event = reader.read_event()?;
         if standalone_interceptor && !matches!(&event, Event::Text(_) | Event::End(_)) {
-            bail!("a standalone command interceptor requires a plain-text handler");
+            bail!("a command action interceptor requires a plain-text handler");
         }
         let empty = matches!(&event, Event::Empty(_));
         match event {
             Event::Start(node) | Event::Empty(node) => {
-                let matches_action_path = standalone_8_3
-                    && matched_path_depth == depth
+                // A command's `<Action>` of a form without `<BaseForm>`: every
+                // dialect compiles it through the native writer, which reads
+                // the slot from the element's `callType`.
+                let matches_action_path = matched_path_depth == depth
                     && STANDALONE_COMMAND_ACTION_PATH.get(depth) == Some(&node.name().as_ref())
                     && matches!(reader.resolve_element(node.name()).0,
                         quick_xml::name::ResolveResult::Bound(namespace)
@@ -361,21 +363,18 @@ pub fn without_adoption(
                         && FormCommandActionCallType::from_xml(&call_type)
                             != Some(FormCommandActionCallType::Before)
                     {
+                        // An `<Action>` of a form without `<BaseForm>` carries
+                        // nothing but its `callType`, and a handler that is not
+                        // plain text is unmeasured. An empty element is fine: it
+                        // empties its slot (`handler-slots` row
+                        // `[["After",""]]`).
                         if !matches_action_path
                             || depth + 1 != STANDALONE_COMMAND_ACTION_PATH.len()
                             || node.attributes().count() != 1
-                            || empty
-                            || !matches!(
-                                FormCommandActionCallType::from_xml(&call_type),
-                                Some(
-                                    FormCommandActionCallType::After
-                                        | FormCommandActionCallType::Override
-                                )
-                            )
                         {
-                            bail!("unsupported standalone command interceptor {call_type:?}");
+                            bail!("unsupported command action interceptor {call_type:?}");
                         }
-                        standalone_interceptor = true;
+                        standalone_interceptor = !empty;
                     }
                 }
                 if !empty {
@@ -519,16 +518,13 @@ fn folded_events(
             folded.extend(group.iter().map(|(_, _, line)| line.clone()));
             continue;
         }
-        if group
-            .iter()
-            .any(|(call_type, _, _)| call_type.as_deref() == Some("ChangeAndValidate"))
-            && (group[0].0.as_deref() != Some("ChangeAndValidate")
-                || group[0].1.is_empty()
-                || group.len() > 2
-                || group
-                    .get(1)
-                    .is_some_and(|(call_type, _, _)| call_type.as_deref() != Some("After")))
-        {
+        // Every element writes the slot of its own call type, and the last one
+        // of a slot wins (`FormHandlerSlots::from_actions`); a
+        // `ChangeAndValidate` element that names no handler would be stored as
+        // nothing at all, so it stays refused instead of silently lost.
+        if group.iter().any(|(call_type, handler, _)| {
+            call_type.as_deref() == Some("ChangeAndValidate") && handler.is_empty()
+        }) {
             bail!("unsupported ChangeAndValidate bindings for event {name}");
         }
         let stand_in = allocate_handler();
@@ -555,21 +551,16 @@ fn folded_events(
 }
 
 /// The configuration-style event blocks of `plain`
-/// (`{N,(event,"handler")xN,1,0,(event,0,1)xN}`), each stand-in's event
-/// stored as the platform stores an adopted form's: a `Before`/`Override`
-/// binding with a handler first (code 0/2/3), else an empty first handler;
-/// every other binding after it with its code (`Before` 0, `After` 1,
-/// `Override` 2).
+/// (`{N,(event,"handler")xN,1,0,(event,0,1)xN`), each stand-in's event stored
+/// as the platform stores an adopted form's: the primary slot (its
+/// `Before`/`Override`/`ChangeAndValidate` handler with code 0/2/3) first,
+/// then the `After` one as a `"<handler>",1` pair, with the binding count
+/// raised to two. An event whose elements fill neither slot is not stored at
+/// all, and one whose stand-in names nothing stays as it was.
 pub fn with_call_type_blocks(
     plain: &str,
     stand_ins: &std::collections::BTreeMap<String, Bindings>,
 ) -> String {
-    let code = |call_type: &str| match call_type {
-        "After" => 1,
-        "Override" => 2,
-        "ChangeAndValidate" => 3,
-        _ => 0,
-    };
     let mut out = String::with_capacity(plain.len() + 256);
     let mut copied = 0;
     let mut at = 0;
@@ -607,38 +598,43 @@ pub fn with_call_type_blocks(
                 tails.push(format!("{event},0,1"));
                 continue;
             };
-            let (first_handler, first_code, extras) = match bindings.first() {
-                Some((handler, call_type))
-                    if !handler.is_empty()
-                        && matches!(
-                            call_type.as_str(),
-                            "Before" | "Override" | "ChangeAndValidate"
-                        ) =>
-                {
-                    (handler.as_str(), code(call_type), &bindings[1..])
-                }
-                _ => ("", 0, &bindings[..]),
+            let slots =
+                FormHandlerSlots::from_actions(bindings.iter().map(|(handler, call_type)| {
+                    (
+                        FormCommandActionCallType::from_xml(call_type),
+                        handler.as_str(),
+                    )
+                }));
+            // Neither slot filled: the platform stores no event record at all.
+            if slots.is_empty() {
+                continue;
+            }
+            let (primary_code, primary_handler) = match slots.primary() {
+                Some((call_type, handler)) => (call_type.primary_code(), *handler),
+                None => (FormCommandActionCallType::Before.primary_code(), ""),
             };
             first.push(format!(
                 "{event},\"{}\"",
-                first_handler.replace('"', "\"\"")
+                primary_handler.replace('"', "\"\"")
             ));
-            let mut tail = format!("{event},{first_code},{}", 1 + extras.len());
-            for (handler, call_type) in extras {
-                tail.push_str(&format!(
-                    ",\"{}\",{}",
-                    handler.replace('"', "\"\""),
-                    code(call_type)
-                ));
+            let mut tail = format!("{event},{primary_code},{}", slots.stored_binding_count());
+            if let Some(handler) = slots.after() {
+                tail.push_str(&format!(",\"{}\",1", handler.replace('"', "\"\"")));
             }
             tails.push(tail);
         }
         out.push_str(&plain[copied..start]);
-        out.push_str(&format!(
-            "{{{count},{},1,0,{}}}",
-            first.join(","),
-            tails.join(",")
-        ));
+        if first.is_empty() {
+            // Every event of the block filled neither slot.
+            out.push_str("{0}");
+        } else {
+            out.push_str(&format!(
+                "{{{},{},1,0,{}}}",
+                first.len(),
+                first.join(","),
+                tails.join(",")
+            ));
+        }
         copied = end;
         at = end;
     }
@@ -881,23 +877,42 @@ mod tests {
     }
 
     #[test]
-    fn standalone_adopted_command_rejects_unmeasured_action_shapes() {
+    fn standalone_adopted_command_refuses_malformed_actions() -> anyhow::Result<()> {
         let compile =
             |xml: &str| crate::compile_native_form_body_through(xml.as_bytes(), None, None, None);
-        for events in ["", STANDALONE_COMMAND_EVENTS] {
-            for action in [
+        // The `handler-slots` table's shapes, on a form that carries no
+        // `<BaseForm>`: every `<Action>` writes the slot of its own call type,
+        // an empty one empties that slot (2.20 ordinary rows
+        // `[["After",""]]` and `[["Before","First"],["After",""]]`), a
+        // `ChangeAndValidate` handler is the primary slot's code 3 (row
+        // `[["ChangeAndValidate","First"]]`) and a plain action behind an
+        // `After` one keeps both slots (row `[[null,"First"],["After","Second"]]`).
+        for (action, slot, bindings) in [
+            (
                 r#"<Action callType="After"/>"#,
-                r#"<Action callType="Override">Probe</Action><Action>Extra</Action>"#,
+                r#","",3,0,0,"#,
+                ",1,0,0,2}",
+            ),
+            (
                 r#"<Action>Probe</Action><Action callType="After">Extra</Action>"#,
-            ] {
-                assert!(compile(&standalone_command_form("2.20", events, action)).is_err());
+                r#","Probe",3,0,0,"#,
+                r#",2,0,"Extra",1,0,2}"#,
+            ),
+            (
+                r#"<Action callType="ChangeAndValidate">Probe</Action>"#,
+                r#","Probe",3,0,0,"#,
+                ",1,3,0,2}",
+            ),
+        ] {
+            for events in ["", STANDALONE_COMMAND_EVENTS] {
+                let raw = compile(&standalone_command_form("2.20", events, action))?;
+                let body = ibcmd_form_body::parse_form_body_plain(&raw)?;
+                let commands = &body.trailing[2];
+                assert!(commands.contains(slot), "{action}: {commands}");
+                assert!(commands.contains(bindings), "{action}: {commands}");
             }
         }
         for (dialect, action) in [
-            (
-                "2.20",
-                r#"<Action callType="ChangeAndValidate">Probe</Action>"#,
-            ),
             (
                 "2.20",
                 r#"<Action callType="After" xmlns="urn:other">Probe</Action>"#,
@@ -906,7 +921,8 @@ mod tests {
                 "2.20",
                 r#"<Action callType="Override">Probe<Unexpected/></Action>"#,
             ),
-            ("2.21", r#"<Action callType="After">Probe</Action>"#),
+            ("2.20", r#"<Action callType="Validate">Probe</Action>"#),
+            ("2.21", r#"<Action callType="Validate">Probe</Action>"#),
         ] {
             assert!(
                 compile(&standalone_command_form(
@@ -914,9 +930,11 @@ mod tests {
                     STANDALONE_COMMAND_EVENTS,
                     action
                 ))
-                .is_err()
+                .is_err(),
+                "{dialect} {action}"
             );
         }
+        Ok(())
     }
 
     #[test]

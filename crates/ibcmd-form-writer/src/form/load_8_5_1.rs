@@ -55,13 +55,23 @@ const DEFAULT_BORDER: &str = form_schema::DEFAULT_BORDER_8_3_BRACE;
 
 /// Whether a `Form.xml` is written in dialect 2.21 (platform 8.5).
 pub fn is_xml_2_21_form(xml: &[u8]) -> bool {
+    form_root_declares_version(xml, "2.21")
+}
+
+/// Whether a `Form.xml` is written in dialect 2.22 (platform 8.5.4).
+pub fn is_xml_2_22_form(xml: &[u8]) -> bool {
+    form_root_declares_version(xml, "2.22")
+}
+
+/// Whether the `<Form>` root of `xml` declares the Designer XML `version`.
+fn form_root_declares_version(xml: &[u8], version: &str) -> bool {
     let head = &xml[..xml.len().min(8192)];
     let text = String::from_utf8_lossy(head);
     let Some(at) = text.find("<Form") else {
         return false;
     };
     let end = text[at..].find('>').map_or(text.len(), |end| at + end);
-    text[at..end].contains("version=\"2.21\"")
+    text[at..end].contains(&format!("version=\"{version}\""))
 }
 
 /// What a 2.21 `Form.xml` says that only the members 8.5 appends hold.

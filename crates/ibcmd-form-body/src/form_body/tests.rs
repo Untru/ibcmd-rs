@@ -4646,7 +4646,7 @@ fn formatter_spells_the_call_type_the_model_carries() {
     // `adopted/form_events`); a handler without one is written as before.
     let command = FormCommand {
         use_rights: None,
-        call_type: Some("Before"),
+        spells_call_types: true,
         id: "1".to_string(),
         reference_uuid: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa".to_string(),
         name: "Команда".to_string(),
@@ -4656,9 +4656,14 @@ fn formatter_spells_the_call_type_the_model_carries() {
         picture_load_transparent: false,
         picture_transparent_pixel: None,
         shortcut: None,
-        action: "КомандаВыполнить".to_string(),
-        extra_actions: Vec::new(),
-        stored_action_call_type: None,
+        slots: FormHandlerSlots::new(
+            Some((
+                FormCommandActionCallType::Before,
+                "КомандаВыполнить".to_string(),
+            )),
+            None,
+        ),
+        trailing_actions: Vec::new(),
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,
@@ -4712,11 +4717,18 @@ fn adopted_primary_command_action_uses_call_type_from_slot_sixteen() {
         command_call_type: Some("Before"),
         base_form: None,
     };
-    for (suffix, expected) in [("3,0,1}", "ChangeAndValidate"), ("0,0,1}", "Before")] {
+    for (suffix, expected) in [
+        ("3,0,1}", FormCommandActionCallType::ChangeAndValidate),
+        ("0,0,1}", FormCommandActionCallType::Before),
+    ] {
         let command = parse_form_command(&format!("{prefix}{suffix}"), &BTreeMap::new()).unwrap();
         let mut commands = [command];
         adoption.mark(&mut [], None, &mut [], &mut commands);
-        assert_eq!(commands[0].call_type, Some(expected));
+        assert_eq!(
+            commands[0].slots.primary().map(|(call_type, _)| *call_type),
+            Some(expected)
+        );
+        assert!(commands[0].spells_call_types);
         assert_eq!(commands[0].representation, None);
     }
 }
@@ -4725,7 +4737,7 @@ fn adopted_primary_command_action_uses_call_type_from_slot_sixteen() {
 fn formatter_emits_form_command_children_in_native_order() {
     let commands = [FormCommand {
         use_rights: None,
-        call_type: None,
+        spells_call_types: false,
         id: "1".to_string(),
         reference_uuid: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa".to_string(),
         name: "ЗаписатьИЗакрыть".to_string(),
@@ -4735,9 +4747,14 @@ fn formatter_emits_form_command_children_in_native_order() {
         picture_load_transparent: false,
         picture_transparent_pixel: None,
         shortcut: None,
-        action: "ЗаписатьИЗакрытьВыполнить".to_string(),
-        extra_actions: Vec::new(),
-        stored_action_call_type: None,
+        slots: FormHandlerSlots::new(
+            Some((
+                FormCommandActionCallType::Before,
+                "ЗаписатьИЗакрытьВыполнить".to_string(),
+            )),
+            None,
+        ),
+        trailing_actions: Vec::new(),
         representation: Some("TextPicture"),
         functional_options: vec!["FunctionalOption.ИспользоватьФункцию".to_string()],
         modifies_saved_data: Some(true),
@@ -9580,7 +9597,11 @@ fn extracts_a_form_command_whose_only_action_is_a_later_binding() {
 
     assert_eq!(command.id, "5");
     assert_eq!(command.name, "ЗаполнитьОтборПоДокументу");
-    assert_eq!(command.action, "Расш1_ЗаполнитьОтборПоДокументуПосле");
+    assert!(command.slots.primary().is_none());
+    assert_eq!(
+        command.slots.after().map(String::as_str),
+        Some("Расш1_ЗаполнитьОтборПоДокументуПосле")
+    );
     assert!(command.picture_ref.is_none());
 }
 
@@ -9604,7 +9625,10 @@ fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
     }
     assert!(parse_form_command(&format!("{prefix}}}"), &refs).is_some());
     let command = parse_initial_form_command(&modern, &refs).unwrap();
-    assert_eq!(command.extra_actions, ["AfterHandler"]);
+    assert_eq!(
+        command.slots.after().map(String::as_str),
+        Some("AfterHandler")
+    );
     assert!(command.current_row_use.is_none());
     for suffix in ["", ",1", ",1,0,0", ",1,3", ",3,1", ",1,{0}"] {
         assert!(!admitted(&format!("{prefix}{suffix}}}")), "{suffix}");
@@ -9620,8 +9644,18 @@ fn extracts_primary_and_later_form_command_actions() {
         &BTreeMap::new(),
     )
     .expect("primary and later action bindings");
-    assert_eq!(command.action, "RunHandler");
-    assert_eq!(command.extra_actions, ["AfterHandler"]);
+    assert_eq!(
+        command
+            .slots
+            .primary()
+            .map(|(call_type, handler)| (*call_type, handler.as_str())),
+        Some((FormCommandActionCallType::Before, "RunHandler"))
+    );
+    assert_eq!(
+        command.slots.after().map(String::as_str),
+        Some("AfterHandler")
+    );
+    assert!(command.trailing_actions.is_empty());
 }
 
 #[test]
@@ -9631,8 +9665,12 @@ fn promotes_the_first_later_action_and_keeps_the_remaining_bindings() {
         &BTreeMap::new(),
     )
     .expect("later action bindings");
-    assert_eq!(command.action, "FirstHandler");
-    assert_eq!(command.extra_actions, ["SecondHandler"]);
+    assert!(command.slots.primary().is_none());
+    assert_eq!(
+        command.slots.after().map(String::as_str),
+        Some("FirstHandler")
+    );
+    assert_eq!(command.trailing_actions, ["SecondHandler"]);
 }
 
 #[test]
@@ -9658,17 +9696,31 @@ fn adopted_command_actions_restore_after_and_override_from_native_bindings() {
     ];
     for (record, handler, expected) in records {
         let command = parse_form_command(record, &BTreeMap::new()).unwrap();
-        assert_eq!(command.action, handler);
-        assert!(command.extra_actions.is_empty());
-        assert_eq!(command.call_type, None);
+        assert!(!command.spells_call_types);
+        assert_eq!(command.action_elements(), [(None, handler)]);
+        let primary_filled = command.slots.primary().is_some();
         let mut commands = [command];
         adoption.mark(&mut [], None, &mut [], &mut commands);
-        assert_eq!(commands[0].call_type, Some(expected));
+        assert!(commands[0].spells_call_types);
+        // Each slot spells its own call type: the record's code for the
+        // primary slot, `After` for the second one (fixture
+        // `handler-slots/native.json`, any extension command with an `After`
+        // handler: `export` spells it `After` even when the form's own
+        // command call type is `Before`).
+        assert_eq!(commands[0].action_elements(), [(Some(expected), handler)]);
 
         let template_record = record.replacen("{9,", "{11,", 1);
         let mut template = [parse_form_command(&template_record, &BTreeMap::new()).unwrap()];
         adoption.mark(&mut [], None, &mut [], &mut template);
-        assert_eq!(template[0].call_type, Some("Before"));
+        // The template layout stores no `Override`: a filled primary slot
+        // spells the form's own default, `Before`, as it did before the record
+        // carried a call type per slot.
+        let template_expected: Vec<(Option<&'static str>, &str)> = if primary_filled {
+            vec![(Some("Before"), handler)]
+        } else {
+            vec![(Some("After"), handler)]
+        };
+        assert_eq!(template[0].action_elements(), template_expected);
     }
 }
 
@@ -12732,7 +12784,7 @@ fn extracts_table_service_child_items_from_layout_fields() {
     let command_uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
     let commands = vec![FormCommand {
         use_rights: None,
-        call_type: None,
+        spells_call_types: false,
         id: "15".to_string(),
         reference_uuid: command_uuid.to_string(),
         name: "Run".to_string(),
@@ -12742,9 +12794,8 @@ fn extracts_table_service_child_items_from_layout_fields() {
         picture_load_transparent: false,
         picture_transparent_pixel: None,
         shortcut: None,
-        action: String::new(),
-        extra_actions: Vec::new(),
-        stored_action_call_type: None,
+        slots: FormHandlerSlots::default(),
+        trailing_actions: Vec::new(),
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,

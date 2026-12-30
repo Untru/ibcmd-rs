@@ -49,7 +49,11 @@ impl FormEventCollectionSchema {
             at = at.checked_add(Self::TAIL_WIDTH)?;
             let end = at.checked_add(count.checked_mul(Self::EXTRA_WIDTH)?)?;
             let change_and_validate = primary == Self::CHANGE_AND_VALIDATE;
-            if end > fields.len() || (change_and_validate && count > 1) {
+            // `ChangeAndValidate` takes the primary slot and the After handler
+            // the one behind it (`handler-slots` rows
+            // `[["ChangeAndValidate","First"],["After","Second"]]`); only the
+            // later slots themselves are limited to codes below it.
+            if end > fields.len() {
                 return None;
             }
             bindings.push(FormEventHandlerSlots {

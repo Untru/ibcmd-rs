@@ -3970,37 +3970,10 @@ pub fn format_form_value_list_element_type(type_pattern: &str) -> String {
 }
 
 /// The stored call type of a primary `ChangeAndValidate` command action.
-pub const CHANGE_AND_VALIDATE_ACTION_CODE: &str = "3";
-
-/// The adopted callback of a command with one explicit action.
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-pub enum FormCommandActionCallType {
-    #[default]
-    Before,
-    After,
-    Override,
-    ChangeAndValidate,
-}
-
-impl FormCommandActionCallType {
-    pub fn from_xml(value: &str) -> Option<Self> {
-        Some(match value {
-            "Before" => Self::Before,
-            "After" => Self::After,
-            "Override" => Self::Override,
-            "ChangeAndValidate" => Self::ChangeAndValidate,
-            _ => return None,
-        })
-    }
-
-    pub const fn primary_code(self) -> &'static str {
-        match self {
-            Self::Before | Self::After => "0",
-            Self::Override => "2",
-            Self::ChangeAndValidate => CHANGE_AND_VALIDATE_ACTION_CODE,
-        }
-    }
-}
+pub use ibcmd_form_schema::CHANGE_AND_VALIDATE_ACTION_CODE;
+/// The call type an `<Action>` element's `callType` names, and the two slots
+/// the record stores its handlers in ([`ibcmd_form_schema::FormHandlerSlots`]).
+pub use ibcmd_form_schema::{FormCommandActionCallType, FormHandlerSlots};
 
 /// A form command, as the body stores it.
 ///
@@ -4029,10 +4002,9 @@ pub struct NativeFormCommand<'a> {
     /// The picture's index tuple and the picture itself.
     pub picture_index: &'a str,
     pub picture: &'a str,
-    /// `<Action>`: the procedure the command runs.
-    pub action: &'a str,
-    pub extra_actions: &'a [String],
-    pub action_call_type: FormCommandActionCallType,
+    /// `<Action>`: the procedures the command runs, in the two slots the
+    /// record stores (primary with its call type, then `After`).
+    pub actions: FormHandlerSlots<&'a str>,
     /// `<Representation>`: `Text`, `Picture`, `TextPicture` or `Auto`.
     pub representation: Option<&'a str>,
     pub modifies_saved_data: bool,
@@ -4054,9 +4026,7 @@ impl Default for NativeFormCommand<'_> {
             use_always: "{0,{0,{\"B\",1},0}}",
             picture_index: "{0,0,0}",
             picture: "{4,0,{0},\"\",-1,-1,1,0,\"\"}",
-            action: "",
-            extra_actions: &[],
-            action_call_type: FormCommandActionCallType::Before,
+            actions: FormHandlerSlots::default(),
             representation: None,
             modifies_saved_data: false,
             functional_options: "{0,0}",
@@ -4088,32 +4058,23 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         &[("Use", "0"), ("DontUse", "1"), ("Auto", "2")],
         "2",
     )?;
-    let call_type = command.action_call_type;
-    if call_type != FormCommandActionCallType::Before
-        && (command.action.is_empty() || !command.extra_actions.is_empty())
-    {
-        return None;
-    }
-    // Native 8.3.27 BER710 places an After-only command in the second
-    // binding, leaving the ordinary primary slot empty. Override uses the
-    // primary slot with code 2.
-    let (action, bindings, extra_actions) = if call_type == FormCommandActionCallType::After {
-        ("", 2, format!(",{},1", quoted(command.action)))
-    } else {
-        (
-            command.action,
-            command.extra_actions.len() + 1,
-            command
-                .extra_actions
-                .iter()
-                .map(|handler| format!(",{},1", quoted(handler)))
-                .collect(),
-        )
-    };
-    let primary_action_call_type = call_type.primary_code();
+    // The primary slot keeps the empty handler of a command whose only
+    // handler is `After`, and an After handler follows the primary code as a
+    // `"<handler>",1` pair that raises the binding count to two. Override and
+    // ChangeAndValidate stay in the primary slot with codes 2 and 3.
+    let primary_handler = command
+        .actions
+        .primary()
+        .map_or("", |(_, handler)| *handler);
+    let after_bindings = command
+        .actions
+        .after()
+        .map_or_else(String::new, |handler| format!(",{},1", quoted(handler)));
+    let bindings = command.actions.stored_binding_count();
+    let primary_action_call_type = command.actions.primary_code();
     Some(format!(
         "{{9,{{{id},{ns}}},{name},{title},{tooltip},{use_always},{picture_index},{picture},\
-         {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},{bindings},{primary_action_call_type}{extra_actions},0,\
+         {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},{bindings},{primary_action_call_type}{after_bindings},0,\
          {row_use_late}}}",
         id = command.id,
         ns = FORM_COMMAND_NAMESPACE_UUID,
@@ -4123,7 +4084,7 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         use_always = command.use_always,
         picture_index = command.picture_index,
         picture = command.picture,
-        action = quoted(action),
+        action = quoted(primary_handler),
         modifies = u8::from(command.modifies_saved_data),
         options = command.functional_options,
         fourteenth = command.fourteenth,
@@ -4132,14 +4093,28 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
 
 #[cfg(test)]
 #[test]
-fn writes_the_primary_and_later_form_command_actions() {
+fn writes_the_primary_and_after_form_command_actions() {
     let record = format_form_command(&NativeFormCommand {
-        action: "RunHandler",
-        extra_actions: &["AfterHandler".to_owned()],
+        actions: FormHandlerSlots::new(
+            Some((FormCommandActionCallType::Before, "RunHandler")),
+            Some("AfterHandler"),
+        ),
         ..NativeFormCommand::default()
     })
-    .expect("primary and later action bindings");
+    .expect("primary and after action slots");
     assert!(record.contains(r#""RunHandler",3,0,0,"#));
+    assert!(record.ends_with(r#",2,0,"AfterHandler",1,0,2}"#));
+}
+
+#[cfg(test)]
+#[test]
+fn writes_an_after_only_action_in_the_second_binding() {
+    let record = format_form_command(&NativeFormCommand {
+        actions: FormHandlerSlots::new(None, Some("AfterHandler")),
+        ..NativeFormCommand::default()
+    })
+    .expect("an after-only action");
+    assert!(record.contains(r#"},"",3,0,0,"#));
     assert!(record.ends_with(r#",2,0,"AfterHandler",1,0,2}"#));
 }
 
@@ -4147,21 +4122,24 @@ fn writes_the_primary_and_later_form_command_actions() {
 #[test]
 fn writes_change_and_validate_in_the_primary_call_type_slot() {
     let command = NativeFormCommand {
-        action: "RunHandler",
+        actions: FormHandlerSlots::new(
+            Some((FormCommandActionCallType::ChangeAndValidate, "RunHandler")),
+            None,
+        ),
         representation: Some("Text"),
-        action_call_type: FormCommandActionCallType::ChangeAndValidate,
         ..NativeFormCommand::default()
     };
     let record = format_form_command(&command).unwrap();
     assert!(record.contains(r#""RunHandler",0,0,0,"#));
     assert!(record.ends_with(",{0,0},1,0,1,3,0,2}"));
-    assert!(
-        format_form_command(&NativeFormCommand {
-            action: "",
-            ..command
-        })
-        .is_none()
-    );
+    // An empty handler leaves the primary slot empty, and its code with it:
+    // the record is still a command, with nothing to run.
+    let empty = format_form_command(&NativeFormCommand {
+        actions: FormHandlerSlots::new(None, None),
+        ..command
+    })
+    .unwrap();
+    assert!(empty.ends_with(",{0,0},1,0,1,0,0,2}"), "{empty}");
 }
 
 /// The `{0,…}` record of a form parameter.
