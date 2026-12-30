@@ -28,6 +28,28 @@ def container(members):
     return bytes(16) + block(index) + payload
 
 
+def event_record(root):
+    node = next((x for x in root.iter() if x.get("name") == "ProbeTarget"
+                 and x.tag.split("}")[-1] in ("ChartField", "Table")), None)
+    if node is None:
+        return None
+    events = node.find("{*}Events")
+    groups = [[], []]
+    if events is not None:
+        events[:] = [x for x in reversed(events) if x.get("name") != "OnActivateRow"]
+        if not len(events):
+            node.remove(events)
+        for event in events:
+            name = event.get("name")
+            groups[name == "OnChange"].append(f'{name},"{event.text}"')
+
+    def encode(entries):
+        return "{" + ",".join([str(len(entries)), *entries, "1", "0"]) + "}"
+
+    return ('{revision,{' + node.get("id") + ',"ProbeTarget",{' + encode(groups[0]) +
+            '},' + encode(groups[1]) + '}}')
+
+
 def main():
     db = Path(sys.argv[sys.argv.index("--db-path") + 1])
     data = Path(sys.argv[sys.argv.index("--data") + 1])
@@ -74,6 +96,9 @@ def main():
         if action == fault:
             (db / "broken").touch()
             return 3
+        body = event_record(root)
+        if body:
+            xml = ET.tostring(root, encoding="unicode")
         if action == "export":
             out = destination / "CommonForms" / name / "Ext"
             out.mkdir(parents=True)
@@ -83,7 +108,7 @@ def main():
                 continue
             instance = (db / "instance").read_text()
             value = root.findtext(".//{*}Comment", "blank")
-            members[uid + ".0"] = ('{revision,{bag,"' + name + '",' + instance +
+            members[uid + ".0"] = body or ('{revision,{bag,"' + name + '",' + instance +
                                    '},module,{attrs,{rev,{41},0,"ProbeTarget",{nested,"' +
                                    value + '"}}},{parameters},{commands}}')
     if action == "save":

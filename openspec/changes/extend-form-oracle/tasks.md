@@ -23,3 +23,6 @@
 - [x] 21. Compare compact and full reports with both archived builds (#1622).
 - [x] 22. Test host events, per-host errors, retry and event omission evidence (#1622).
 - [x] 23. Check compact regions, nested shifts, child identities, owners, attempts and output creation (#1622).
+- [x] 24. Test singleton event pairs, registered names and incremental collection (#1622).
+- [x] 25. Verify per-name lists, omissions, export order and handler slots (#1622).
+- [x] 26. Check compact coordinates and host-specific labels on three archives (#1622).

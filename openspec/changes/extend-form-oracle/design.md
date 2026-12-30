@@ -77,14 +77,36 @@ or native_error and its diagnostic. Other hosts continue after recovery.
 An explicit retry can admit a previously stalled host. Separate checkpoints
 for conditional hosts keep the other batches reusable.
 
-Choose representative events from FORM_EVENT_UUIDS, the group writer
-and observed field exports. Use distinct names for paired bindings and
-vary one handler at a time. With one known name, compare presence with
-removal and skip duplicate bindings. Unknown hosts keep the candidate set.
-The builder reads eventNamesTried from both sides of the original pairs.
-It requires confirmation of each name in an export on that host and build
-before using cross-host evidence for silent omissions. Otherwise the record
-remains shape_unproven and lists the names tried.
+The planner combines HOST_EVENTS, FORM_EVENT_UUIDS and field OnChange.
+For each name, compare an empty host with one binding using EntryA, then
+compare HandleA with HandleB on that binding. The name and collection
+features share the presence trial. The two comparisons separate list growth
+from the scalar handler change. Two bindings can be reordered or partly
+dropped, and one host can have several independent lists.
+
+On a writable copy of a completed collection run the following commands.
+The first counts missing pairs offline. The second checks the recorded
+executable digest and checkpoints only the missing event pairs. The last
+assembles the supplemented collection.
+
+```text
+python tools/form_oracle_rest.py events --work WORK --plan-only
+python tools/form_oracle_rest.py events --work WORK --ibcmd-root ROOT
+python tools/form_oracle_rest.py build --work WORK --out OUT
+```
+
+The event index reuses original non-event observations and exact matches
+of both XML inputs. Keep the original index and the supplementary collector
+hashes. A partial extension blocks assembly until the same command resumes
+and completes the event index. Old collections remain readable. For archived mixed bindings compare
+(name, handler) pairs independently of export order. Retain a handler change
+when the changed binding survives intact and a sibling disappears on both
+sides. Report the layout actually observed, including multi-binding slots.
+Each entry in events has a status. A stored binding carries listPath and
+wire. handlerSlot and handlerWires require an observed handler change.
+handlerContext identifies the names in older mixed trials. An ignored
+binding has no event wire. Raw edits can include the empty list on either
+side of a comparison. Failed trials can leave a name unproven.
 
 After calibration the collector tests one representative per host group for
 each property that embeds a form element. Each control and its first variant
@@ -176,11 +198,12 @@ corresponding tag sets exportOmitted and noRoundTrip ("no round trip"). Check
 incomplete for failed labels when at least two accepted values survive a
 native failure. A measured_container summary identifies the nearest stable
 parent member in containerSlot. Read its complete values from containerControl
-and containerValues. For region records the compact report groups edits
-by probe label in regions, including the record or envelope base, path,
-start, both lengths and both wire values. The full report retains the original
-edits under probes. outsideRecord
-groups envelope edits by probe label. Exports that rewrite a literal appear
+and containerValues. For region and normalized records the compact report
+groups edits by probe label in regions. Structural edits include the record
+or envelope base, path, start, both lengths and both wire values. Rewritten
+scalar edits retain their path and both values. The full report retains
+the original edits under probes. outsideRecord groups envelope edits by
+probe label. Exports that rewrite a literal appear
 under normalized and do not contribute to wire maps. observedDefaults can hold
 several omitted values. Dropped event names never establish defaults. Control
 calibration is indexed by host and by the hash of each additional control in
@@ -198,9 +221,11 @@ feature from unrelated work. An import diagnostic can describe a value error
 even when it mentions the property. A successful sibling with the same XML
 structure distinguishes those cases.
 
-An unchanged, omitted property is not_applicable_to_host when the same
-feature and tag have storage evidence elsewhere on this build. Evidence
-only on another supplied build gives absent_in_build. The rest remain
+An unchanged, omitted property is not_applicable_to_host when only other
+hosts store the feature and tag across the supplied builds. Storage on this
+host in another supplied build gives absent_in_build. Check every attempted
+shape, including an element tried before a fallback attribute. Event validity requires
+evidence for the name on the same host across these builds. The rest remain
 shape_unproven, including possible build differences in a single-build file.
 The probes retain individual attempts. Compact records count attempts by
 outcome in attemptCounts and by refusal class in refusalClasses. An omitted

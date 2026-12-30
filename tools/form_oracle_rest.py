@@ -19,6 +19,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
+from functools import cache
 from pathlib import Path
 
 import form_oracle as fo
@@ -365,7 +366,28 @@ def expanded_types(xml, host):
     return target(stream.root, host)
 
 
-def export_delta(case, source, exported, supplied, values, export_xml):
+def bindings(node):
+    return [(e.attrib["name"], e.text or "") for e in node.findall("{*}Events/{*}Event")]
+
+
+def event_delta(case, source, exported, control_xml):
+    before, after = bindings(source), bindings(exported)
+    if before and sorted(before) == sorted(after):
+        return {"exportReordered": True} if before != after else {}
+    # An older handler pair can lose an unchanged sibling on both sides.
+    # Retain only an intact, independently varied binding.
+    if case.key == EVENT_HANDLER and after:
+        control = bindings(target(ET.fromstring(case.control), case.host))
+        previous = bindings(target(ET.fromstring(control_xml), case.host))
+        changed = set(before) - set(control)
+        dropped = set(before) - set(after)
+        if (len(changed) == 1 and changed <= set(after) < set(before)
+                and set(control) - set(previous) == dropped and set(previous) < set(control)):
+            return {"droppedEvents": sorted(name for name, _ in dropped)}
+    return None
+
+
+def export_delta(case, source, exported, supplied, values, export_xml, control_xml):
     delta = {}
     if len(supplied) == 1 and len(values) > 1 and len(set(values)) == 1:
         delta["repetitionCount"] = len(values)
@@ -379,6 +401,10 @@ def export_delta(case, source, exported, supplied, values, export_xml):
     def elements(node):
         return [x for x in node if x.tag.split("}")[-1] == case.tag]
 
+    if case.tag == "Events":
+        comparison = event_delta(case, source, exported, control_xml)
+        if comparison is not None:
+            return dict(delta, **comparison)
     left, right = elements(source), elements(exported)
     if "repetitionCount" in delta:
         right = right[:1]
@@ -496,7 +522,8 @@ def measure(case, control, variant, error, noise=()):
                   shapeEvidence=case.evidence, inputSha256=fo.sha256_text(case.variant),
                   controlSha256=fo.sha256_text(case.control))
     if case.tag == "Events":
-        result["eventNames"] = event_inputs(case)
+        result["eventBindings"] = event_bindings(case)
+        result["eventNames"] = event_inputs(case, result["eventBindings"])
     if control:
         result["controlBodySha256"] = fo.sha256_text(control["raw_body"])
     if variant:
@@ -532,7 +559,7 @@ def measure(case, control, variant, error, noise=()):
             exported = observation["xmlValues"]
             exported_node = target(ET.fromstring(variant["exported_xml"]), case.host)
             result.update(export_delta(case, supplied_node, exported_node, supplied, exported,
-                                       variant["exported_xml"]))
+                                       variant["exported_xml"], control["exported_xml"]))
             if (exported and exported == result["control"]["xmlValues"] and
                     omitted_children(supplied_node, exported_node, case.tag)):
                 result.update(xmlExport="omitted", omittedChild=True)
@@ -653,6 +680,8 @@ def summarize(rows):
         result["eventNamesTried"] = names
         if first["hostKind"] not in HOST_EVENTS:
             result["reason"] = "event names tried: " + ", ".join(names)
+        if any(r.get("exportReordered") for r in rows):
+            result["exportReordered"] = True
     for field in ("repetitionCount", "typeChanges", "hungSide"):
         if details := {r["label"]: r[field] for r in rows if field in r}:
             result[field] = details
@@ -697,7 +726,12 @@ def summarize(rows):
         if len({d["control"] for d in edits}) == 1 and len({d["probe"] for d in edits}) > 1:
             return dict(result, status="ambiguous", reason="varying probe on calibration noise " + path)
     shapes = {(r["xmlTag"], r.get("controlSha256")) for r in accepted}
-    if len(shapes) > 1:
+    # Different singleton names require different controls. Only the same
+    # handler transition may be combined across their independently matched pairs.
+    if len(shapes) > 1 and not all(
+            r["feature"] == EVENT_HANDLER and len(r.get("eventNames", [])) == 1 and
+            r.get("eventBindings") == [[[r["eventNames"][0], h]] for h in ("HandleA", "HandleB")]
+            for r in accepted):
         return dict(result, status="ambiguous", reason="different shapes or controls")
     if accepted:
         result["xmlTag"] = accepted[0]["xmlTag"]
@@ -723,6 +757,11 @@ def summarize(rows):
         status = "region"
         if not result["outsideRecord"]:
             result.update(common_container(accepted))
+            if "eventNamesTried" in result and "containerValues" in result:
+                # An archived removal can leave only the empty list.
+                result["containerValues"] = {
+                    label: value for label, value in result["containerValues"].items()
+                    if value != "{0,1,0}" and value != result["containerControl"]}
             if "containerSlot" in result:
                 status = result["summary"] = "measured_container"
     elif result["outsideRecord"]:
@@ -745,7 +784,7 @@ def summarize(rows):
                      and r["xmlExport"] == "omitted")
     result["omittedLiterals"] = omitted
     defaults = omitted if ((values or "containerSlot" in result) and
-                           first["feature"] != "EventHandler.event" and
+                           first["xmlTag"] != "Events" and first["feature"] != EVENT_NAME and
                            first["modelType"] not in ("Picture", "LocalStringMapEntry")) else []
     if first["modelType"] in ("boolean", "Boolean"):
         result["xorByPath"] = {
@@ -1873,8 +1912,11 @@ def localized(text):
     return f"<v8:item><v8:lang>en</v8:lang><v8:content>{text}</v8:content></v8:item>"
 
 
-# Representative pairs from ibcmd-format-schema/src/form_events.rs
-# (FORM_EVENT_UUIDS), plus UsualGroup in form-writer's load_8_5_1.rs.
+# Keep previously tried names first so the original presence pairs are reusable.
+EVENT_REGISTRY = ROOT / "crates/ibcmd-format-schema/src/form_events.rs"
+EVENT_NAME = "EventHandler.event"
+EVENT_HANDLER = "EventHandler.name"
+EVENT_COLLECTION = "EventHandlerContainer.handlers"
 HOST_EVENTS = {
     "Form": ("OnOpen", "OnClose", "OnCreateAtServer"),
     "InputField": ("OnChange", "StartChoice"),
@@ -1901,27 +1943,49 @@ HOST_EVENTS = {
 }
 
 
+@cache
+def registered_events():
+    text = EVENT_REGISTRY.read_text(encoding="utf-8")
+    registry = re.search(r"pub const FORM_EVENT_UUIDS:[^=]+=\s*&\[(.*?)\];", text, re.S)
+    if not registry:
+        raise ValueError("missing FORM_EVENT_UUIDS")
+    table = registry[1].rstrip()
+    entry = re.compile(r'\s*\(\s*"(\w+)",\s*"[^"]*",\s*"([\w-]+)",\s*'
+                       r'(?:"[0-9a-f-]+"|FIELD_ON_CHANGE_EVENT_UUID),?\s*\),')
+    result = {}
+    offset = 0
+    while offset < len(table):
+        match = entry.match(table, offset)
+        if not match:
+            raise ValueError("unrecognized FORM_EVENT_UUIDS entry")
+        host, name = match.groups()
+        result.setdefault(host, []).append(name)
+        offset = match.end()
+    return result
+
+
 def event_names(host):
-    if host == "Button":
-        return ("Click", "BeforeExecution", "AfterExecution")
-    return HOST_EVENTS.get(host, ("OnChange", "StartChoice", "Click", "Selection"))
+    fallback = ("Click", "BeforeExecution", "AfterExecution") if host == "Button" else (
+        "OnChange", "StartChoice", "Click", "Selection")
+    names = list(HOST_EVENTS.get(host, fallback))
+    if HOST_GROUP.get(host) == "Field":
+        names.append("OnChange")
+    names.extend(registered_events().get(host, ()))
+    return tuple(dict.fromkeys(names))
 
 
-def event_inputs(case):
+def event_bindings(case):
     # Read the actual pair, including archives from earlier generators.
-    return sorted({e.attrib["name"] for xml in (case.control, case.variant)
-                   for e in target(ET.fromstring(xml), case.host).findall("{*}Events/{*}Event")})
+    return [[list(pair) for pair in bindings(target(ET.fromstring(xml), case.host))]
+            for xml in (case.control, case.variant)]
+
+
+def event_inputs(case, sides=None):
+    return sorted({name for side in sides or event_bindings(case) for name, _ in side})
 
 
 def event_xml(name, handler):
     return f'<Event name="{name}">{handler}</Event>'
-
-
-def handler_sample(host, change=None):
-    # Keep both bindings fixed and vary only one handler at a time.
-    names = event_names(host)[:2] if host in HOST_EVENTS else event_names(host)[:1]
-    return "".join(event_xml(name, change[1] if change and i == change[0] else "ProbeHandler")
-                   for i, name in enumerate(names))
 
 
 def choice_item(value, title, picture=""):
@@ -1938,10 +2002,6 @@ def baseline(key, host):
         return "<FunctionalOptions/>"
     if key.startswith("FormChoiceListDesTimeValue."):
         return "<ChoiceList>" + choice_item("Item", "Label") + "</ChoiceList>"
-    if key == "EventHandler.name":
-        return "<Events>" + handler_sample(host) + "</Events>"
-    if key == "EventHandler.event":
-        return "<Events>" + event_xml(event_names(host)[0], "ProbeHandler") + "</Events>"
     if key == "FormChoiceParameterLink.datapath":
         return ("<ChoiceParameterLinks><xr:Link><xr:Name>Filter.Owner</xr:Name>"
                 '<xr:DataPath xsi:type="xs:string">DataControl</xr:DataPath>'
@@ -1969,16 +2029,6 @@ def structured(key, host, tag, kind, enums):
         return wrapped((n, f"<Field>ProbeTarget.{n}</Field>") for n in ("FieldA", "FieldB"))
     if key in ("FormAttributeAdditionalColumns.tablePath", "FormAttribute.additionalColumns"):
         return wrapped((n, f'<AdditionalColumns table="ProbeTarget.{n}"/>') for n in ("FieldA", "FieldB"))
-    if tag == "Events":
-        names = event_names(host)
-        if key == "EventHandler.event":
-            # With one known event only a removal experiment is possible.
-            return wrapped([(n, event_xml(n, "ProbeHandler")) for n in names[1:]] or [("empty", "")])
-        if key == "EventHandler.name":
-            second = int(host in HOST_EVENTS and len(names) > 1)
-            return wrapped((label, handler_sample(host, (i, label)))
-                           for i, label in ((0, "HandleA"), (second, "HandleB")))
-        return wrapped((label, event_xml(names[0], label)) for label in ("EntryA", "EntryB"))
     if tag == "Action":
         return wrapped((n, n) for n in ("ActionA", "ActionB"))
     if tag == "@id":
@@ -2177,11 +2227,6 @@ def collection_samples(key, host, tag, kind, samples):
     b = second.removeprefix(opening).removesuffix(closing)
     if kind == "LocalStringMapEntry":
         b = b.replace(">en<", ">de<")
-    if kind == "EventHandler":
-        if len(event_names(host)) == 1:
-            return samples
-        before, after = event_names(host)[:2]
-        b = b.replace(f'name="{before}"', f'name="{after}"')
     b = b.replace('id="71"', 'id="72"').replace('id="81"', 'id="82"')
     b = b.replace("Filter.Owner", "Filter.Other")
     label = "Source" if tag == "ChoiceParameterLinks" else "pair"
@@ -2274,6 +2319,20 @@ def generate(plan, version, enums):
         row = plan[key]
         tag, kind = row["xmlTag"], row["modelType"]
         args = key, host, version, tag, kind
+        if tag == "Events":
+            # Inserting a single binding measures both membership and the collection.
+            if key == EVENT_COLLECTION and host in plan.get(EVENT_NAME, {}).get("hosts", ()):
+                continue
+            for name in event_names(host):
+                control = ""
+                handler = "EntryA"
+                if key == EVENT_HANDLER:
+                    control = "<Events>" + event_xml(name, "HandleA") + "</Events>"
+                    handler = "HandleB"
+                xml = "<Events>" + event_xml(name, handler) + "</Events>"
+                cases.append(Case(key, host, kind, tag, name, xml,
+                                  render(*args, control), render(*args, xml)))
+            continue
         control = render(*args, baseline(key, host))
         samples = structured(key, host, tag, kind, enums)
         if row.get("collection"):
@@ -2300,7 +2359,7 @@ def profile(spec, root):
                               (major, minor) >= (8, 5))
 
 def sources():
-    return {p.name: fo.sha256_file(p) for p in (SEMANTICS, MATRIX, Path(fo.__file__), Path(__file__))}
+    return {p.name: fo.sha256_file(p) for p in (SEMANTICS, MATRIX, EVENT_REGISTRY, Path(fo.__file__), Path(__file__))}
 
 
 def manifest(args):
@@ -2459,6 +2518,118 @@ def run(args, meta, plan):
             print(info["platform"], session.calls, "native calls this invocation")
 
 
+def collection_index(directory, *, resuming=False):
+    index = read(directory / "index.json")
+    names = read(directory / "names.json")
+    if (not names and not index.get("hostChecks")) or names.keys() != index["pairs"].keys():
+        raise ValueError("incomplete evidence index")
+    extra = directory / "events" / "index.json"
+    if not resuming and extra.with_name("schedule.json").exists() and not extra.exists():
+        raise ValueError("incomplete event collection")
+    if extra.exists():
+        extension = read(extra)
+        if extension["base"] != fo.sha256_file(directory / "index.json"):
+            raise ValueError("event collection base changed")
+        for name, (key, _, _) in list(names.items()):
+            if key in (EVENT_NAME, EVENT_HANDLER, EVENT_COLLECTION):
+                del names[name], index["pairs"][name]
+        if (not extension["pairs"] or extension["names"].keys() != extension["pairs"].keys()
+                or names.keys() & extension["pairs"].keys()
+                or any(k not in (EVENT_NAME, EVENT_HANDLER, EVENT_COLLECTION)
+                       for k, _, _ in extension["names"].values())):
+            raise ValueError("invalid event index")
+        names.update(extension["names"])
+        index["pairs"].update(extension["pairs"])
+        index["noise"] = extension["noise"]
+    return index, names
+
+
+def event_calibration(session, pending, path, index):
+    cached = path / "noise.json"
+    if cached.exists():
+        return read(cached)
+    noise = session.archive.load(index["noise"])
+    controls = {}
+    for case in pending:
+        digest = fo.sha256_text(case.control)
+        base = noise[case.host]
+        if digest != base["controlSha256"] and digest not in base["byControl"]:
+            controls[digest] = case.control
+    if controls:
+        additions = calibrate_controls(session, controls)
+        for case in pending:
+            digest = fo.sha256_text(case.control)
+            if digest in additions:
+                noise[case.host]["byControl"][digest] = additions[digest]
+    save(cached, noise)
+    return noise
+
+
+def extend_events(args, meta):
+    """Checkpoint a replacement event schedule beside an immutable base index."""
+    if meta.get("evidenceVersion") != 1:
+        raise ValueError("collection lacks portable evidence")
+    plan = {k: v for k, v in meta["inventory"].items() if v["xmlTag"] == "Events"}
+    for info in meta["platforms"]:
+        directory = args.work / info["platform"]
+        archive = Archive(directory)
+        index, names = collection_index(directory, resuming=True)
+        saved = {}
+        hosts = set()
+        for name, (key, host, label) in names.items():
+            if key not in plan:
+                continue
+            hosts.add(host)
+            for entry in archive.load(index["pairs"][name]):
+                case = entry["case"]
+                if [case["key"], case["host"], case["label"]] != [key, host, label]:
+                    raise ValueError("mismatched event evidence")
+                saved[host, case["control"], case["variant"]] = entry
+        cases = [c for c in generate(plan, info["xmlVersion"], {}) if c.host in hosts]
+        reuse, pending = {}, []
+        for case in cases:
+            pair = case.host, fo.sha256_text(case.control), fo.sha256_text(case.variant)
+            if pair in saved:
+                reuse[case.name] = saved[pair]
+            else:
+                pending.append(case)
+        path = directory / "events"
+        if path.is_symlink():
+            raise ValueError("event directory must be local")
+        schedule = dict(base=fo.sha256_file(directory / "index.json"), sources=sources(),
+                        inputs=[c.name for c in pending])
+        schedule_file = path / "schedule.json"
+        if pending and schedule_file.exists() and read(schedule_file) != schedule:
+            raise ValueError("event schedule changed")
+        completed = 0
+        for group in batches(pending, meta["batchSize"]):
+            if not (path / f"{completed}.json").exists():
+                break
+            completed += len(group)
+        print(info["platform"], len(pending) - completed, "new event probes,",
+              len(reuse) + completed, "reused", flush=True)
+        if args.plan_only or not pending:
+            continue
+        session = open_session(args, info)
+        try:
+            path.mkdir(exist_ok=True)
+            save(schedule_file, schedule)
+            session.archive = archive
+            session.meter(directory / "calls.json")
+            session.noise = event_calibration(session, pending, path, index)
+            rows = collect(session, pending, path, meta["batchSize"], progress=True)
+            pairs = {c.name: row["evidence"] for c, row in zip(pending, rows, strict=True)}
+            for case in cases:
+                if case.name in reuse:
+                    # Preserve the archived observations under the new trial key.
+                    _, control, variant, error = archive.unpack(reuse[case.name])
+                    pairs[case.name] = archive.put([archive.pair(case, control, variant, error)])
+            save(path / "index.json", dict(schedule, pairs=pairs, noise=archive.put(session.noise),
+                                           names={c.name: [c.key, c.host, c.label] for c in cases}))
+        finally:
+            session.close()
+
+
 def insertion_points(records):
     points = {}
     nested = {}
@@ -2490,17 +2661,69 @@ def insertion_points(records):
     for host in points.values():
         host.sort(key=lambda p: (p["start"], p["feature"], p["controlLength"], p["probeLength"]))
     for rec in records:
-        paths = list(rec.get("controlWireByPath", {}))
+        paths = set(rec.get("controlWireByPath", {}))
         if "containerSlot" in rec:
-            paths.append(rec["containerSlot"])
-        coordinates = {d["path"] for row in rec.get("probes", {}).values() for d in row.get("diffs", [])}
+            paths.add(rec["containerSlot"])
+        for event in rec.get("events", {}).values():
+            paths.update(event[key] for key in ("listPath", "handlerSlot") if event.get(key))
+        for row in rec.get("probes", {}).values():
+            for edit in row.get("diffs", []):
+                paths.add(edit["path"] or f"[{edit['start']}]")
         if any(path.startswith(parent + "[") for parent, feature in nested[rec["hostKind"]]
-               if feature != rec.get("feature") for path in coordinates.union(paths)):
+               if feature != rec.get("feature") for path in paths):
             rec["nestedShift"] = True
         if any(int(path[1:path.index("]")]) >= p["start"] + p["controlLength"]
                for p in points[rec["hostKind"]] if p["feature"] != rec.get("feature") for path in paths):
             rec["afterInsertion"] = True
     return points
+
+
+def event_evidence(rows):
+    """Join presence and handler trials only within the same host and build."""
+    events = {name: dict(status="unproven") for row in rows for name in row["eventNames"]}
+    usable = [r for r in rows if r["status"] in SUCCESSFUL and r.get("containers")]
+    # Prefer direct presence trials. Older archives also compare one singleton
+    # to another or remove the last binding, so check both sides against the
+    # empty record observed for this host.
+    presence = [r for r in usable if r["feature"] != EVENT_HANDLER]
+    empty = {body for row in presence for side, body in zip(
+        row["eventBindings"], (row["containers"][0], row["containers"][-1])) if not side}
+    for row in sorted(presence, key=lambda r: bool(r["eventBindings"][0])):
+        before, after = row["eventBindings"]
+        bodies = row["containers"]
+        for side, body in ((before, bodies[0]), (after, bodies[-1])):
+            if len(side) != 1 or not empty:
+                continue
+            (name, handler), = side
+            if events[name]["status"] != "unproven":
+                continue
+            if body in empty or (not before and row["status"] == "no_storage_change"):
+                events[name] = dict(status="ignored")
+                continue
+            tree = fo.parse_brace_ast(body)
+            hits = [(path, node) for path, node in walk(tree)
+                    if isinstance(node, list) and fo.BraceString(handler) in node]
+            if len(hits) == 1:
+                (path, node), = hits
+                events[name] = dict(status="stored", listPath=path, wire=subtree(node))
+
+    for row in usable:
+        if row["feature"] != EVENT_HANDLER or row.get("normalized"):
+            continue
+        before, after = row["eventBindings"]
+        changed = [(name, old, new) for name, old in before for key, new in after
+                   if key == name and old != new]
+        if len(changed) != 1:
+            continue
+        name, old, new = changed[0]
+        event = events[name]
+        wires = [subtree(fo.BraceString(v)) for v in (old, new)]
+        paths = [d["path"] for d in row["diffs"] if [d["control"], d["probe"]] == wires]
+        if len(paths) == 1 and paths[0].rsplit("[", 1)[0] == event.get("listPath"):
+            event.update(handlerSlot=paths[0], handlerWires=wires)
+            if len(before) > 1:
+                event["handlerContext"] = [key for key, _ in before]
+    return events
 
 
 def assemble(info, rows, plan=None):
@@ -2522,6 +2745,11 @@ def assemble(info, rows, plan=None):
             concrete["GeographicalSchemaField", spec["xmlTag"]] = k
         elif cls not in SHARED and spec["account"] == "phase0" and not spec["hosts"]:
             concrete[fo.XCORE_CLASS_TO_HOST.get(cls), spec["xmlTag"]] = k
+    event_rows = {}
+    for row in rows:
+        if "eventBindings" in row:
+            event_rows.setdefault(row["hostKind"], []).append(row)
+    events = {host: event_evidence(group) for host, group in event_rows.items()}
     records = list(missing.values())
     for (host, key), group in sorted(groups.items()):
         if plan and (host, key) not in aliases:
@@ -2537,6 +2765,13 @@ def assemble(info, rows, plan=None):
             rec["features"][owner or key] = "owner"
         if owner and owner != key:
             rec.update(feature=owner, modelType=plan[owner]["modelType"], trialFeature=key)
+        if "eventNamesTried" in rec and host in events:
+            rec["events"] = {name: events[host][name] for name in rec["eventNamesTried"]}
+            if (key == EVENT_NAME and (host, EVENT_COLLECTION) in aliases
+                    and (host, EVENT_COLLECTION) not in groups):
+                records.append(dict(rec, feature=EVENT_COLLECTION, trialFeature=key,
+                                    modelType=plan[EVENT_COLLECTION]["modelType"], xmlTag="Events",
+                                    features={EVENT_COLLECTION: "owner"}))
         records.append(rec)
     return dict(info, records=records, stats=Counter(r["status"] for r in records),
                 pathBase="Zero-based paths in the minimal control record. insertionPoints covers root level only. "
@@ -2551,14 +2786,20 @@ def classify_omissions(platforms):
         return {(key, shape + FACETS.get(key, "")) for key in owners or rec["features"]
                 for shape in rec["shapesTried"]}
 
-    stored = [{(k, r["xmlTag"]) for r in p["records"]
-               if any(row.get("diffs") for row in r.get("probes", {}).values())
-               for k, role in r["features"].items() if role == "owner"} for p in platforms]
-    anywhere = set().union(*stored)
-    for platform, here in zip(platforms, stored, strict=True):
-        exported = {(r["hostKind"], name) for r in platform["records"] if "eventNamesTried" in r
-                    for row in r["probes"].values() for side in (row, row.get("control", {}))
-                    for name in side.get("exportedEvents", [])}
+    stored = {}
+    exported = set()
+    for build_id, platform in enumerate(platforms):
+        for rec in platform["records"]:
+            host = rec["hostKind"]
+            probes = rec.get("probes", {}).values()
+            for row in probes:
+                for side in (row, row.get("control", {})):
+                    exported.update((host, n) for n in side.get("exportedEvents", ()))
+            if any(row.get("diffs") for row in probes):
+                for key, role in rec["features"].items():
+                    if role == "owner":
+                        stored.setdefault((key, rec["xmlTag"]), set()).add((host, build_id))
+    for build_id, platform in enumerate(platforms):
         platform["comparisonBuilds"] = [p.get("platform") for p in platforms if p is not platform]
         if not platform["comparisonBuilds"]:
             platform["comparisonNote"] = "Single build: absent_in_build remains shape_unproven."
@@ -2569,11 +2810,11 @@ def classify_omissions(platforms):
                     if not names or any((rec["hostKind"], n) not in exported for n in names):
                         rec["reason"] = "event names tried: " + ", ".join(names)
                         continue
-                evidence = tags(rec)
-                if evidence & here:
-                    rec["status"] = "not_applicable_to_host"
-                elif evidence & anywhere:
+                witnesses = {pair for tag in tags(rec) for pair in stored.get(tag, ())}
+                if any(h == rec["hostKind"] and b != build_id for h, b in witnesses):
                     rec["status"] = "absent_in_build"
+                elif any(h != rec["hostKind"] for h, _ in witnesses):
+                    rec["status"] = "not_applicable_to_host"
         platform["stats"] = Counter(r["status"] for r in platform["records"])
 
 
@@ -2583,10 +2824,7 @@ def result_file(work, info):
 
 def reconstruct(directory):
     archive = Archive(directory)
-    index = read(directory / "index.json")
-    names = read(directory / "names.json")
-    if (not names and not index.get("hostChecks")) or names.keys() != index["pairs"].keys():
-        raise ValueError("incomplete evidence index")
+    index, names = collection_index(directory)
     noise = archive.load(index["noise"])
     for base in noise.values():
         for cal in (base, *base["byControl"].values()):
@@ -2653,13 +2891,13 @@ def slim_record(record):
             counts[status] += 1
             if status in ("refused", "control_refused"):
                 refusals[trial["reasonClass"]] += 1
-        if record["status"] == "region":
+        if record["status"] in ("region", "normalized"):
             for field, base in (("diffs", "record"), ("outsideRecord", "envelope")):
                 for edit in row.get(field, []):
-                    if "kind" not in edit:
+                    if "kind" not in edit and record["status"] != "normalized":
                         continue
                     region = dict(edit, base=base)
-                    if edit["kind"] == "replacement":
+                    if edit.get("kind") == "replacement":
                         parent, index = edit["path"].rsplit("[", 1)
                         region.update(path=parent, start=int(index[:-1]), controlLength=1, probeLength=1)
                     compact.setdefault("regions", {}).setdefault(label, []).append(region)
@@ -2693,6 +2931,9 @@ def build(work, meta, out, additional=()):
                 raise ValueError("duplicate build")
             rows, noise, controls = reconstruct(source / version)
             platform = assemble(info, rows, inputs["inventory"])
+            event_index = source / version / "events" / "index.json"
+            if event_index.exists():
+                platform["eventSources"] = read(event_index)["sources"]
             platform["noise"] = noise
             platform["probeCount"] = sum("feature" in r for r in rows)
             for record in platform["records"]:
@@ -2905,7 +3146,8 @@ def verify(args, meta, plan):
     failed = False
     for info in meta["platforms"]:
         file = result_file(args.work, info)
-        platform, = read(file)["platforms"]
+        report = read(file)
+        platform, = report["platforms"]
         if any(platform[k] != v for k, v in info.items()):
             raise ValueError("verification build mismatch")
         directory = args.work / info["platform"] / ("verify-" + fo.sha256_file(file))
@@ -2922,7 +3164,19 @@ def verify(args, meta, plan):
                        for r in platform["records"] if "feature" in r}
             differences = []
             cases = [replay_case(c, records[c.host, c.key]["probes"][c.label])
-                     for c in generate(plan, info["xmlVersion"], meta["enums"]) if (c.host, c.key) in chosen]
+                     for c in generate(plan, info["xmlVersion"], meta["enums"])
+                     if c.tag != "Events" and (c.host, c.key) in chosen]
+            # Earlier event schedules used different labels and mixed bindings.
+            # Replay the recorded XML after checking both digests.
+            for host, key in sorted(chosen):
+                rec = records[host, key]
+                if "eventNamesTried" not in rec:
+                    continue
+                for label, row in rec["probes"].items():
+                    variant = render(key, host, info["xmlVersion"], "Events", row["modelType"], row["xml"])
+                    case = Case(key, host, row["modelType"], "Events", label, row["xml"],
+                                report["controls"][row["controlSha256"]], variant)
+                    cases.append(replay_case(case, row))
             completed = set()
             for case, actual in replay(session, cases, directory / "sample", 30, args.retry_errors):
                 completed.add(case.name)
@@ -3027,12 +3281,14 @@ def call_estimate(cases, size):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True, dest="action")
-    for action in ("plan", "pilot", "run", "build", "verify"):
+    for action in ("plan", "pilot", "run", "build", "verify", "events"):
         cmd = commands.add_parser(action)
         if action != "plan":
             cmd.add_argument("--work", type=Path, required=True, nargs="+" if action == "build" else None)
-        if action in ("run", "verify", "pilot"):
-            cmd.add_argument("--ibcmd-root", type=Path, required=True)
+        if action == "events":
+            cmd.add_argument("--plan-only", action="store_true")
+        if action in ("run", "verify", "pilot", "events"):
+            cmd.add_argument("--ibcmd-root", type=Path, required=action != "events")
             cmd.add_argument("--min-free-gb", type=int, default=5)
             cmd.add_argument("--timeout", type=int, default=60)
         if action == "build":
@@ -3054,7 +3310,9 @@ def main(argv=None):
     if (getattr(args, "min_free_gb", 0) < 0 or getattr(args, "timeout", 1) < 1
             or getattr(args, "batch_size", 1) < 1 or getattr(args, "max_calls", 1) < 1):
         parser.error("invalid size, space or timeout")
-    plan = inventory() if args.action != "build" else None
+    if args.action == "events" and not (args.plan_only or args.ibcmd_root):
+        parser.error("events requires --ibcmd-root or --plan-only")
+    plan = inventory() if args.action not in ("build", "events") else None
     if args.action == "plan":
         enums = domains(args.edt_plugins_dir)
         all_cases = generate(plan, "2.20", enums)
@@ -3080,6 +3338,9 @@ def main(argv=None):
         run(args, manifest(args), plan)
     else:
         meta = read(args.work / "manifest.json")
+        if args.action == "events":
+            extend_events(args, meta)
+            return 0
         if args.action == "verify":
             return verify(args, meta, plan)
         build(args.work, meta, args.out or args.work, additional)

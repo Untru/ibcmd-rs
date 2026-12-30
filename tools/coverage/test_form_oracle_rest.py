@@ -1,5 +1,6 @@
 """Offline tests for the supplementary managed form measurements."""
 
+import re
 import sys
 import tempfile
 import unittest
@@ -565,23 +566,40 @@ class NestedTests(unittest.TestCase):
     def test_host_events(self):
         plan = {k: v for k, v in rest.inventory().items() if v["xmlTag"] == "Events"}
         cases = rest.generate(plan, "2.21", {})
-        for host, expected in {
+        registry = rest.ROOT / "crates/ibcmd-format-schema/src/form_events.rs"
+        table = registry.read_text().split("pub const FORM_EVENT_UUIDS:")[1].split("];")[0]
+        registered = re.findall(r'\(\s*"(\w+)",\s*"[^"]*",\s*"([\w-]+)"', table)
+        self.assertGreater(len(registered), 150)
+        original = {
             "Pages": {"OnCurrentPageChange"}, "UsualGroup": {"Click"},
             "CheckBoxField": {"OnChange"}, "Table": {"OnChange", "OnActivateRow"},
             "CalendarField": {"OnChange", "Selection"}, "LabelDecoration": {"Click", "URLProcessing"},
             "PictureDecoration": {"Click", "Drag"}, "HTMLDocumentField": {"OnChange", "DocumentComplete"},
             "ChartField": {"OnActivate", "Selection"}, "InputField": {"OnChange", "StartChoice"},
-        }.items():
-            for key in plan:
-                names = set()
-                for case in cases:
-                    if (case.host, case.key) != (host, key):
-                        continue
-                    for xml in (case.control, case.variant):
-                        events = [e.get("name") for e in rest.ET.fromstring(xml).iter() if e.tag.endswith("}Event")]
-                        self.assertEqual(len(events), len(set(events)))
-                        names.update(events)
-                self.assertEqual(names, expected, (host, key))
+        }
+        for host in rest.HOSTS:
+            expected = set(rest.HOST_EVENTS.get(host, ("OnChange", "StartChoice", "Click", "Selection")))
+            expected.update(original.get(host, ()))
+            if host == "Button":
+                expected = {"Click", "BeforeExecution", "AfterExecution"}
+            if rest.HOST_GROUP.get(host) == "Field":
+                expected.add("OnChange")
+            expected.update(n for h, n in registered if h == host)
+            pairs = []
+            for case in cases:
+                if case.host != host:
+                    continue
+                def bindings(xml):
+                    node = rest.target(rest.ET.fromstring(xml), host)
+                    return [(x.get("name"), x.text) for x in node.findall("{*}Events/{*}Event")]
+                before, after = bindings(case.control), bindings(case.variant)
+                self.assertEqual(len(after), 1)
+                name, value = after[0]
+                if before:
+                    self.assertEqual(before, [(name, "HandleA")])
+                    self.assertEqual(value, "HandleB")
+                pairs.append((name, bool(before)))
+            self.assertCountEqual(pairs, [(n, change) for n in expected for change in (False, True)], host)
 
     def test_unknown_host_event_reason(self):
         plan = rest.inventory()
@@ -607,7 +625,8 @@ class NestedTests(unittest.TestCase):
                 else:
                     self.assertIn('type="xs:string">Item</Value>', c.control)
             elif c.key == "EventHandler.event":
-                self.assertIn(">ProbeHandler</Event>", c.control)
+                self.assertNotIn("<Event", c.control)
+                self.assertIn("<Event name=", c.variant)
             else:
                 self.assertIn("<Event name=", c.control)
             self.assertNotEqual(c.control, c.variant)
@@ -708,7 +727,7 @@ class BodyTests(unittest.TestCase):
                 def count(xml):
                     return sum(x.tag.split("}")[-1] == node for x in rest.ET.fromstring(xml).iter())
                 sizes = {count(xml) for c in cases if c.key == key for xml in (c.control, c.variant)}
-                self.assertEqual(sizes, {0, 1, 2})
+                self.assertEqual(sizes, {0, 1} if node == "Event" else {0, 1, 2})
 
 
 class XmlTests(unittest.TestCase):
@@ -859,6 +878,102 @@ class ProcessTests(unittest.TestCase):
             ok, errors = session.run_batch({"Good": self.xml})
             self.assertIn("Good", ok, errors)
         self.assertTrue(session.root.parent.samefile(work))
+
+    def test_singleton_event_lists(self):
+        plan = {k: dict(v, hosts=["ChartField", "Table"]) for k, v in rest.inventory().items()
+                if v["xmlTag"] == "Events"}
+        cases = rest.generate(plan, "2.22", {})
+        rows = list(rest.paired(self.session, cases))
+        platform = rest.assemble({}, rows, plan)
+        self.assertEqual(len(platform["records"]), 6)
+        for record in platform["records"]:
+            for result in (record, rest.slim_record(record)):
+                events = result["events"]
+                self.assertEqual(set(events), set(rest.event_names(record["hostKind"])))
+                self.assertFalse(result.get("observedDefaults"))
+                self.assertNotIn("{0,1,0}", result.get("containerValues", {}).values())
+                self.assertEqual(events["OnChange"]["listPath"], "[3]")
+                if record["hostKind"] == "Table":
+                    self.assertEqual(events["OnActivateRow"], {"status": "ignored"})
+                else:
+                    self.assertEqual(events["Selection"]["listPath"], "[2][0]")
+                for name, event in events.items():
+                    if name == "OnActivateRow":
+                        continue
+                    self.assertEqual(event["status"], "stored")
+                    self.assertIn(name, event["wire"])
+                    self.assertIn('"EntryA"', event["wire"])
+                    self.assertEqual(event["handlerSlot"], event["listPath"] + "[2]")
+                    self.assertEqual(event["handlerWires"], ['"HandleA"', '"HandleB"'])
+            if record["feature"] == "EventHandler.name":
+                self.assertEqual(record["slotPaths"], ["[2][0][2]", "[3][2]"])
+
+    def test_archived_mixed_events(self):
+        cases = []
+        for host, names in (("ChartField", ["OnActivate", "Selection"]), ("Table", ["OnChange", "OnActivateRow"])):
+            def xml(handler):
+                return "<Events>" + rest.event_xml(names[0], handler) + rest.event_xml(names[1], "Other") + "</Events>"
+            args = "EventHandler.name", host, "2.22", "Events", "String"
+            cases.append(rest.Case(args[0], host, "String", "Events", "HandleA", xml("HandleA"),
+                                   rest.render(*args, xml("Old")), rest.render(*args, xml("HandleA"))))
+        chart, table = rest.paired(self.session, cases)
+        self.assertTrue(chart["exportReordered"])
+        self.assertNotIn("exportReordered", table)
+        for row, path in ((chart, "[2][0][4]"), (table, "[3][2]")):
+            self.assertNotIn("normalized", row)
+            self.assertEqual(rest.summarize([row])["slotPaths"], [path])
+
+    def test_event_continuation(self):
+        work = self.session.root.parent / "work"
+        plan = {k: dict(v, hosts=["ChartField"]) for k, v in rest.inventory().items()
+                if v["xmlTag"] == "Events"}
+        plan["FormAttribute.comment"] = rest.inventory()["FormAttribute.comment"]
+        spec = self.session.profile.version + ":2.22"
+        args = ["--work", str(work), "--min-free-gb", "0", "--ibcmd-root", str(work.parent)]
+        info = dict(platform=self.session.profile.version, xmlVersion="2.22")
+        meta = dict(platforms=[info], batchSize=5, enums={}, enumSources={}, literalSources={}, sources={})
+        first = next(c for c in rest.generate(plan, "2.22", {}) if c.tag == "Events" and "<Event" not in c.control)
+        previous = rest.replace(first, key="EventHandlerContainer.handlers", label="EntryA", kind="EventHandler")
+        original = [previous, *rest.generate({"FormAttribute.comment": plan["FormAttribute.comment"]}, "2.22", {})]
+        def session(*_):
+            obj = rest.Native(self.session.profile, work.parent, 0, 5)
+            obj.executable = self.session.executable
+            return obj
+        with patch.object(rest, "inventory", return_value=plan), patch.object(rest, "open_session", session), \
+                patch.object(rest, "manifest", return_value=meta):
+            with patch.object(rest, "generate", return_value=original):
+                rest.main(["run", *args, "--platforms", spec])
+            rest.main(["build", "--work", str(work)])
+            with patch.object(rest, "replay", return_value=[]) as replay:
+                rest.main(["verify", *args])
+                self.assertIn(previous, [rest.replace(c, selected=False) for c in replay.call_args.args[1]])
+            with patch.object(rest, "open_session", side_effect=AssertionError("offline only")):
+                rest.main(["events", "--work", str(work), "--plan-only"])
+            save = rest.save
+            def interrupt(path, value):
+                save(path, value)
+                if path.parent.name == "events" and path.name == "0.json":
+                    raise InterruptedError
+            with patch.object(rest, "save", interrupt), self.assertRaises(InterruptedError):
+                rest.main(["events", *args])
+            with self.assertRaisesRegex(ValueError, "incomplete event"):
+                rest.main(["build", "--work", str(work)])
+            with patch.object(rest, "collect", wraps=rest.collect) as collect, \
+                    patch.object(rest, "paired", wraps=rest.paired) as paired:
+                rest.main(["events", *args])
+                self.assertEqual(paired.call_count, 1)
+                self.assertEqual(len(paired.call_args.args[1]), 2)
+                new = collect.call_args.args[1]
+                self.assertEqual(len(new), 2 * len(rest.event_names("ChartField")) - 1)
+                self.assertTrue(all(c.tag == "Events" and c.variant != first.variant for c in new))
+            with patch.object(rest, "open_session", side_effect=AssertionError("unexpected launch")):
+                rest.main(["events", *args])
+                rest.main(["build", "--work", str(work)])
+            platform, = rest.read(next(work.glob("slim-*.json")))["platforms"]
+            self.assertEqual(len(platform["records"]), 4)
+            self.assertEqual(platform["probeCount"], len(new) + len(original))
+            self.assertTrue(all(r["events"]["OnChange"]["listPath"] == "[3]"
+                                for r in platform["records"] if "eventNamesTried" in r))
 
     def test_process_pipeline(self):
         plan = rest.inventory()
@@ -1295,6 +1410,68 @@ class EvidenceTests(unittest.TestCase):
         event = dict(later, feature="EventHandler.event")
         dropped = dict(event, label="Selection", diffs=[], status="no_storage_change", xmlExport="omitted")
         self.assertEqual(rest.summarize([event, dropped])["observedDefaults"], [])
+
+    def test_all_coordinates_after_insertion(self):
+        insert = self.mode("A", "{r,{0,x}}", "{r,{1,y,x}}")
+        rows = [insert]
+        for key, before, after in (
+                ("region", "{r,{0,{0},{0}}}", "{r,{0,{1,a},{1,b}}}"),
+                ("scalar", "{r,{0,x}}", "{r,{0,y}}"),
+                ("root", "{r,{0,x}}", "{r,{0,x,y}}"),
+                ("rewrite", "{r,{0,{a,{0}}}}", "{r,{0,{b,{1,z}}}}")):
+            row = dict(self.mode("B", before, after), feature="Form." + key)
+            if key == "rewrite":
+                row["normalized"] = {"B": "C"}
+            rows.append(row)
+        platform = rest.assemble({}, rows)
+        for rec in platform["records"]:
+            edits = [d for row in rec["probes"].values() for d in row["diffs"]]
+            indexes = [int(d["path"].split("]")[0][1:]) if d["path"] else d["start"] for d in edits]
+            expected = any(i >= point["start"] + point["controlLength"] for i in indexes
+                           for point in platform["insertionPoints"]["Form"] if point["feature"] != rec["feature"])
+            self.assertEqual(bool(rec.get("afterInsertion")), expected, rec["feature"])
+
+    def test_slim_normalized_coordinates(self):
+        row = dict(self.mode("A", "{r,{{a,{0}}}}", "{r,{{b,{1,z}}}}"), normalized={"A": "C"})
+        result = rest.slim_record(rest.summarize([row]))
+        self.assertEqual(result["status"], "normalized")
+        self.assertEqual(result["wireValuesByPath"], {})
+        edits = result["regions"][row["label"]]
+        self.assertEqual([d["path"] for d in edits], ["[0][0]", "[0][1]"])
+        self.assertTrue(all(d["base"] == "record" for d in edits))
+
+    def test_host_proof_across_builds(self):
+        missing = self.mode("A", "{r,{0}}", "{r,{0}}", "omitted")
+        stored = self.mode("A", "{r,{0}}", "{r,{1}}")
+        event = dict(feature="EventHandler.name", xmlTag="Events", eventNames=["Click"], hostKind="UsualGroup")
+        old = rest.assemble({}, [dict(missing, hostKind="Button"), dict(missing, **event)])
+        new = rest.assemble({}, [stored, dict(stored, exportedEvents=["Click"], **event)])
+        rest.classify_omissions([old, new])
+        self.assertEqual({r["hostKind"]: r["status"] for r in old["records"]},
+                         {"Button": "not_applicable_to_host", "UsualGroup": "absent_in_build"})
+
+    def test_shape_proof_includes_tried_element_before_attribute(self):
+        missing = dict(self.mode("A", "{r,{0}}", "{r,{0}}", "omitted"), xmlTag="@Value",
+                       attempts=[dict(xmlTag="Value"), dict(xmlTag="@Value")])
+        old = rest.assemble({}, [missing, dict(missing, hostKind="Button")])
+        new = rest.assemble({}, [self.mode("A", "{r,{0}}", "{r,{1}}")])
+        rest.classify_omissions([old, new])
+        self.assertEqual({r["hostKind"]: r["status"] for r in old["records"]},
+                         {"Button": "not_applicable_to_host", "Form": "absent_in_build"})
+
+    def test_archived_removal_and_changed_handler(self):
+        event = rest.event_xml("OnOpen", "Alpha")
+        xml = "<Form><Events>" + event + "</Events></Form>"
+        old = dict(raw_body='{r,{{1,id,"Alpha",1,0}}}', exported_xml=xml)
+        empty = dict(raw_body="{r,{{0,1,0}}}", exported_xml="<Form/>")
+        case = rest.Case("EventHandler.event", "Form", "Event", "Events", "empty", "<Events/>",
+                         xml, "<Form><Events/></Form>")
+        row = rest.measure(case, old, empty, None)
+        record, = rest.assemble({}, [row])["records"]
+        self.assertNotIn("{0,1,0}", record["containerValues"].values())
+        self.assertIn("Alpha", record["events"]["OnOpen"]["wire"])
+        changed = rest.replace(case, key="EventHandler.name", variant=xml.replace("Alpha", "Beta"))
+        self.assertIn("normalized", rest.measure(changed, old, old, None))
 
     def test_scalar_slot_invariant(self):
         row = dict(self.mode("A", "{r,{1,2}}", '{r,{81,"NestedA"}}'), modelType="ContextMenu",

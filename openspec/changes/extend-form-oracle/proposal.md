@@ -21,3 +21,8 @@ recovery and allow the operator to retry guarded probes.
 Choose events by host, isolate failed host checks and keep region coordinates,
 nested shift warnings and refusal counts in compact output. Identify owners
 separately from replay keys and distinguish child identities from property slots.
+
+Measure event presence and handler text separately for each host and name.
+Reuse completed pairs when extending a collection. Preserve per-name wires,
+list coordinates and handler slots in both reports. Compare omissions by
+host across the supplied builds and keep the coordinates of rewritten inputs.

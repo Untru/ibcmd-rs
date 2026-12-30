@@ -246,7 +246,7 @@ a full local report and a compact report without probe histories.
 #### Scenario: Silent acceptance
 
 - **GIVEN** a property disappears without changing storage
-- **WHEN** the same feature and XML tag have storage evidence on another host or only in another supplied build
+- **WHEN** only another host stores the feature and tag or this host stores them in another supplied build
 - **THEN** the result is respectively not_applicable_to_host or absent_in_build
 - **AND** without such evidence it remains shape_unproven
 
@@ -303,7 +303,9 @@ require existing work directories.
 ### Requirement: Host event trials
 
 The planner SHALL use host-specific names for the event, handler text
-and handler collection, using at least two distinct names when known.
+and handler collection. It SHALL try each known name individually, including
+OnChange on every field and every registered event for the host. Both
+reports SHALL retain per-name storage outcomes and measured coordinates.
 
 #### Scenario: One known event
 
@@ -316,3 +318,44 @@ and handler collection, using at least two distinct names when known.
 - **GIVEN** no event is known for the element
 - **WHEN** the existing candidate names produce no evidence
 - **THEN** the report lists the event names tried
+
+#### Scenario: Two lists and an ignored binding
+
+- **GIVEN** a host with two event lists and a name the writer silently drops
+- **WHEN** the collector compares no binding to one and HandleA to HandleB for that name
+- **THEN** both reports retain each stored name's list path, wires and handler slot
+- **AND** the dropped name is ignored without an empty list encoding
+
+#### Scenario: Archived bindings
+
+- **GIVEN** an earlier pair with two bindings
+- **WHEN** export changes only their order
+- **THEN** exportReordered records the permutation and the handler keeps its scalar slot
+- **AND** a sibling dropped on both sides cannot erase the surviving handler change
+
+#### Scenario: Incremental collection
+
+- **GIVEN** a completed portable collection
+- **WHEN** the operator extends its event coverage
+- **THEN** only missing event pairs require collection and the count is printed per build
+- **AND** a changed native executable prevents collection before any launch
+
+#### Scenario: Interrupted event collection
+
+- **GIVEN** a supplementary schedule with incomplete batches
+- **WHEN** the operator requests assembly
+- **THEN** assembly refuses before writing any report
+- **AND** resuming the schedule reuses completed batches
+
+#### Scenario: Shared proof
+
+- **GIVEN** an event exported and stored on a host in one supplied build
+- **WHEN** another supplied build omits it on that host without a storage change
+- **THEN** the omitted feature is absent_in_build even when other hosts store it locally
+
+#### Scenario: Coordinates after insertion
+
+- **GIVEN** a root insertion before a later edit on the same host
+- **WHEN** either report is assembled
+- **THEN** afterInsertion covers every status including region and normalized
+- **AND** the compact report retains rewritten edit coordinates separately from confirmed wires
