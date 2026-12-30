@@ -222,13 +222,15 @@ def object_xml(version, kind, name, categories, properties):
             f'<xr:TypeId>{lists._uuid(key + "/type")}</xr:TypeId>'
             f'<xr:ValueId>{lists._uuid(key + "/value")}</xr:ValueId></xr:GeneratedType>')
     internal = f"<InternalInfo>{generated}</InternalInfo>" if generated else ""
+    # Every object with members declares them, also when it has none.
+    children = "" if kind == "Form" else "<ChildObjects/>"
     return (
         f'<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{version}" '
         'xmlns:app="http://v8.1c.ru/8.2/managed-application/core" '
         'xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" '
         'xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
         f'<{kind} uuid="{lists._uuid(name)}">{internal}<Properties><Name>{name}</Name>'
-        f'<Synonym/><Comment/>{properties}</Properties></{kind}></MetaDataObject>')
+        f'<Synonym/><Comment/>{properties}</Properties>{children}</{kind}></MetaDataObject>')
 
 
 def write_metadata(src_dir, version, scene):
