@@ -9,3 +9,40 @@ Compare pairs of synthetic configurations with matching identifiers and
 dependencies. Preserve reference changes and report uncertain alignments.
 Use isolated replay to detect interference between forms. Keep raw material
 in temporary storage and checkpoint observations for offline assembly.
+
+## Operating the collector
+
+Run Python 3.10+ from the checkout root. Use a short, dedicated local
+directory on Windows and one writer per directory.
+
+```text
+python tools/form_oracle_rest.py plan
+python tools/form_oracle_rest.py run --platforms BUILD:XML [BUILD:XML ...] --ibcmd-root ROOT --work WORK --min-free-gb 5 --timeout 180
+python tools/form_oracle_rest.py build --work WORK
+python tools/form_oracle_rest.py verify --ibcmd-root ROOT --work WORK
+```
+
+ROOT contains one directory per full build number, each with bin/ibcmd.exe.
+For enum declarations, supply the supported EDT installation's plugins
+directory with --edt-plugins-dir on both plan and run. Without EDT the plan
+uses previously exercised literals and synthetic candidates. Treat external
+domains as open. Only native results establish how a literal is handled.
+
+The initial directory must be empty. Resume collection with the same
+arguments. Each batch uses separate control and variant configurations.
+Each successful configuration takes three calls. Failed imports add retries
+and may split batches. The space threshold is a reserve checked before each
+call. Allow extra space for a scratch database, a single export, checkpoints
+and the assembled report. A hard interruption can leave scratch data.
+
+Build needs no installation. Read the inventory once per catalogue key and
+the records once per feature and host within each build. Paths are relative
+to the matched record, with zero-based half-open ranges for list edits.
+The probe context is the control XML. The probe XML fragment replaces or
+adds the target property. The wire maps use probe labels as in phase 0.
+Inspect refused literals alongside successful ones. An omitted tag alone
+cannot establish a default.
+
+Verify runs each selected value in isolation. Include the first reference
+build in the collection to also check the phase 0 sample. Inspect verify.json
+for each difference. Verification returns a failing exit code on differences.

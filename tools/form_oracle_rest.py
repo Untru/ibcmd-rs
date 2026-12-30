@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -11,10 +12,8 @@ import subprocess
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
-
-import json
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 import form_oracle as fo
@@ -177,8 +176,10 @@ def locate(tree, host, identifier):
     if host == "Form":
         if isinstance(tree, list) and tree:
             revision, *contents = tree
-            if isinstance(revision, str) and contents and isinstance(contents[0], list):
-                return contents[0]
+            if isinstance(revision, str) and contents:
+                form, *_ = contents
+                if isinstance(form, list):
+                    return form
         raise Uncertain("unknown form envelope")
 
     def candidates(node):
@@ -246,6 +247,10 @@ def measure(case, control, variant, error):
                   xmlTag=case.tag, label=case.label, xml=case.fragment,
                   context=case.control, inputSha256=fo.sha256_text(case.variant),
                   controlSha256=fo.sha256_text(case.control))
+    if control:
+        result["controlBodySha256"] = fo.sha256_text(control["raw_body"])
+    if variant:
+        result["bodySha256"] = fo.sha256_text(variant["raw_body"])
     if error:
         return dict(result, status="refused", message=error)
     try:
@@ -289,9 +294,25 @@ def summarize(rows):
     if values:
         status = "multi_slot" if len(values) > 1 else "measured"
         result["summary"] = "measured_slot"
+    # Uniform omission can also mean that the host ignores the tag entirely.
+    if not values or len(defaults) != 1:
+        defaults = []
+    if first["modelType"] in ("boolean", "Boolean"):
+        result["xorByPath"] = {
+            path: {label: int(control[path]) ^ int(token) for label, token in mapping.items()}
+            for path, mapping in values.items() if not path.endswith(".len")
+            and control[path].isdigit() and all(v.isdigit() for v in mapping.values())
+        }
+    if first["label"].startswith("enum_"):
+        result["enumMap"] = {
+            row["label"][5:]: {path: mapping.get(row["label"], control[path])
+                               for path, mapping in values.items()}
+            for row in rows if row["status"] == "measured" or row["label"] in defaults
+        }
     result.update(status=status, slotPaths=sorted(values), controlWireByPath=control,
                   wireValuesByPath=values, observedDefaults=sorted(defaults))
     return result
+
 
 MARKER = ".managed-form-oracle"
 SIGNATURE = b"managed-form-oracle-v1\n"
@@ -386,6 +407,9 @@ class Native(fo.IbcmdBatchSession):
             if error is None:
                 return accepted, refused
             message = diagnostic(error)
+            if re.search(r"access denied|permission denied|disk full|not enough space|licen[sc]e|"
+                         r"отказано в доступе|недостаточно места|лицензи", error, re.I):
+                raise RuntimeError("native environment failure: " + message)
             names = re.findall(r"CommonForms[\\/]([a-zA-Z0-9_]+)[\\/]Ext[\\/]Form\.xml", error)
             bad = pending.keys() & set(names)
             if not bad:
@@ -448,6 +472,7 @@ def collect(session, cases, path, size):
             raise ValueError("checkpoint inputs changed")
         result.extend(rows)
     return result
+
 
 # These are XML inputs to try, never evidence of acceptance or wire values.
 CANDIDATES = {
@@ -652,6 +677,7 @@ def render(key, host, version, tag, kind, fragment):
         # Edit the unqualified template before wrapping it in Designer namespaces.
         item = ET.fromstring(template)
         node = target(item, host)
+        node.set("id", "41")
         if tag == "@id":
             if fragment:
                 node.set("id", fragment.split('"')[1])
@@ -784,7 +810,7 @@ def reference_cases(platform):
     by_host = {}
     for cls, features in sorted(platform["properties"].items()):
         for name, row in sorted(features.items()):
-            if row.get("summary") == "measured_slot":
+            if row.get("summary") in ("measured_slot", "unchanged_or_default"):
                 by_host.setdefault(row["hostKind"], []).append((cls + "." + name, row))
     selected = {}
     while len(selected) < 60:

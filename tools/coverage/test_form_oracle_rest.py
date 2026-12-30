@@ -1,9 +1,11 @@
 """Offline tests for the supplementary managed form measurements."""
 
 import sys
+import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import form_oracle_rest as rest
@@ -52,10 +54,6 @@ class DiffTests(unittest.TestCase):
         self.assertIs(rest.locate(tree, "InputField", "87"), wanted)
         with self.assertRaises(rest.Uncertain):
             rest.locate(tree + [wanted], "InputField", "87")
-
-
-import tempfile
-from unittest.mock import Mock
 
 
 class CollectionTests(unittest.TestCase):
@@ -149,9 +147,6 @@ class ContextTests(unittest.TestCase):
             self.assertGreaterEqual(len({c.label for c in cases if c.key == key}), 2)
 
 
-from unittest.mock import patch
-
-
 class FakeIbcmd(rest.Native):
     """A synthetic writer with its own storage convention."""
 
@@ -223,6 +218,8 @@ class PipelineTests(unittest.TestCase):
             return next(iter(row["wireValuesByPath"].values()))
 
         self.assertEqual(mapping("Button", "Visible.visible"), {"true": "72"})
+        self.assertEqual(list(props["Button", "Visible.visible"]["xorByPath"].values()),
+                         [{"true": 8}])
         self.assertEqual(mapping("InputField", "InputFieldExtInfo.choiceButton"),
                          {"false": "off", "true": "on"})
         self.assertEqual(set(props["InputField", "InputFieldExtInfo.choiceButton"]
@@ -242,3 +239,37 @@ class PipelineTests(unittest.TestCase):
             rest.main(["build", *self.common])
             self.assertEqual(rest.main(["verify", *self.native]), 1)
             self.assertIn("Button.representation", (self.work / "verify.json").read_text())
+
+
+class ReplayTests(unittest.TestCase):
+    def test_stratification(self):
+        ref = rest.read(rest.MATRIX)["platforms"][0]
+        selected, cases = rest.reference_cases(ref)
+        self.assertGreaterEqual(len(selected), 60)
+        self.assertEqual({case.host for case in cases},
+                         {r["hostKind"] for fs in ref["properties"].values()
+                          for r in fs.values() if "probes" in r})
+        self.assertEqual({(case.key, case.label) for case in cases},
+                         {(key, label) for key, row in selected.items() for label in row["probes"]})
+        records = [dict(hostKind=h, feature=str(n), status="measured")
+                   for h in rest.HOSTS for n in range(80)]
+        pairs = rest.sample(records)
+        self.assertEqual(pairs, rest.sample(records[::-1]))
+        self.assertEqual(set(rest.HOSTS), {h for h, _ in pairs})
+        self.assertGreaterEqual(len(pairs) * 20, len(records))
+
+    def test_ignored_properties_are_not_defaults(self):
+        rows = [dict(hostKind="Form", feature="Fake.toggle", label=v, xmlTag="Toggle",
+                     modelType="Boolean", status="no_storage_change", xmlExport="omitted")
+                for v in ("true", "false")]
+        self.assertEqual(rest.summarize(rows)["observedDefaults"], [])
+
+    def test_refuse_environment_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = rest.Native(None, Path(tmp), 0, 2)
+            try:
+                session.attempt = Mock(return_value=({}, "Access denied CommonForms/P/Ext/Form.xml"))
+                with self.assertRaises(RuntimeError):
+                    session.run_batch({"P": "<Form/>"})
+            finally:
+                session.close()
