@@ -85,7 +85,7 @@ pub(super) fn form_adoption(
             Ok(None)
         };
     };
-    let base_call_types = form_event_call_types(&base.layout);
+    let base_call_types = form_event_call_types(&base.layout).checked()?;
     let v85 = source_version == InfobaseConfigSourceVersion::V2_21;
     let (base, facts) = if super::form::layout_8_5_1::is_form_body_8_5_1(&base) {
         let (converted, facts) = super::form::layout_8_5_1::down_convert_form_body_8_5_1(&base)
@@ -137,7 +137,7 @@ pub(super) fn form_adoption(
         (true, None) => super::form::xml_2_21_writer::apply_xml_2_21_upgrade_defaults(base_xml)?,
     };
     Ok(Some(FormAdoption {
-        call_types: form_event_call_types(&body.layout),
+        call_types: form_event_call_types(&body.layout).checked()?,
         // `Before`.
         command_call_type: Some(CALL_TYPES[0]),
         base_form: Some(FormBaseForm::from_document(source_version, &base_xml)?),

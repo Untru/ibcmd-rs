@@ -9607,6 +9607,19 @@ fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
     let refs = BTreeMap::new();
     let admitted = |raw: &str| parse_initial_form_command(raw, &refs).is_some();
     assert!(admitted(classic));
+    for raw in [classic, &modern] {
+        let with = |pair: &str| raw.replace(r#""AfterHandler",1"#, pair);
+        assert!(admitted(&with(r#""",0"#)));
+        for pair in [
+            r#""",1"#,
+            r#""",2"#,
+            r#"" " ,0"#,
+            r#""" "extra",0"#,
+            r#""Named",0"#,
+        ] {
+            assert!(!admitted(&with(pair)), "{pair}");
+        }
+    }
     for (from, to) in [
         (r#",2,0,"AfterHandler""#, r#",2,999,"AfterHandler""#),
         (r#""AfterHandler""#, r#""AfterHandler" "extra""#),
@@ -9627,6 +9640,32 @@ fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
     }
     assert!(!admitted(&modern.replacen("{11,", "{9,", 1)));
     assert!(!admitted(&modern.replacen("{11,", "{12,", 1)));
+}
+
+#[test]
+fn unmeasured_command_bindings_keep_the_default_call_type() {
+    let classic = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,3,"Later",1,0,2}"#;
+    for raw in [
+        classic.replacen("{9,", "{11,", 1),
+        classic.replace(r#"2,3,"Later""#, r#"3,2,"Extra",1,"Later""#),
+        classic.replace(r#"2,3,"Later""#, r#"3,3,"Extra",1,"Later""#),
+        classic.replace(r#"2,3,"Later""#, r#"2,0,"Later" "suffix""#),
+    ] {
+        for record in [raw.replace("RunHandler", ""), raw] {
+            let mut command = parse_form_command(&record, &BTreeMap::new()).unwrap();
+            command.spells_call_types = true;
+            assert_eq!(command.action_elements()[0].0, Some("Before"), "{record}");
+            assert!(command.slots.after().is_none());
+        }
+    }
+    let single = classic
+        .replacen("{9,", "{11,", 1)
+        .replace(r#"2,3,"Later",1"#, "1,3");
+    let command = parse_form_command(&single, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        command.slots.primary().unwrap().0,
+        FormCommandActionCallType::ChangeAndValidate
+    );
 }
 
 #[test]

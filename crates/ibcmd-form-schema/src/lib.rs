@@ -2155,9 +2155,11 @@ impl<'a> FormCommandSchema<'a> {
         string(fields[NAME], false)
             && string(fields[PRIMARY], true)
             && bindings.len().is_multiple_of(2)
-            && bindings
-                .chunks_exact(2)
-                .all(|binding| string(binding[0], false))
+            && bindings.chunks_exact(2).all(|binding| {
+                let cleared =
+                    bindings.len() == 2 && binding[0].trim() == r#""""# && binding[1].trim() == "0";
+                string(binding[0], cleared)
+            })
     }
 
     /// Number of members in an 8.3.27 command with the given action-binding count.

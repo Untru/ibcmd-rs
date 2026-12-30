@@ -11224,38 +11224,39 @@ fn parse_form_command_members(
         .trim()
         .parse::<u8>()
         .ok();
-    let measured_layout =
-        fields.first()?.trim().parse::<u8>() == Ok(9) && action_bytes == action_token.len();
-    // The code the primary slot stores. `Override` (2) is only read out of the
-    // native `{9,…}` record; the template layout writes `ChangeAndValidate`
-    // alone and keeps `0` otherwise. Any other code is read as `Before`, the
-    // call type an action without one has, so no record is dropped here.
+    let mut measured_layout = fields.first()?.trim().parse::<u8>() == Ok(9)
+        && action_bytes == action_token.len()
+        && count <= 1
+        && matches!(primary_code, Some(0 | 2 | 3))
+        && (!action.is_empty() || primary_code == Some(0));
+    let mut later = (0..count)
+        .filter_map(|index| {
+            let token = fields.get(start + index * 2)?.trim();
+            let (handler, bytes) = parse_1c_quoted_string_with_len(token)?;
+            measured_layout &= bytes == token.len();
+            Some(handler)
+        })
+        .collect::<Vec<_>>();
+    measured_layout &= later.len() == count;
     let primary_call_type = match primary_code {
-        Some(3) => FormCommandActionCallType::ChangeAndValidate,
+        Some(3) if measured_layout || (count == 0 && !action.is_empty()) => {
+            FormCommandActionCallType::ChangeAndValidate
+        }
         Some(2) if measured_layout => FormCommandActionCallType::Override,
         _ => FormCommandActionCallType::Before,
     };
-    // The record's later bindings, each a quoted handler and its code.
-    let mut later = (0..count)
-        .filter_map(|index| {
-            let handler = fields.get(start + index * 2)?;
-            let code = fields.get(start + index * 2 + 1)?.trim();
-            let (handler, _) = parse_1c_quoted_string_with_len(handler.trim())?;
-            Some((handler, code.to_owned()))
-        })
-        .collect::<Vec<_>>();
     // The two slots are read out of the shapes the platform was measured to
     // write: a primary handler (or none) and at most one later binding. A
     // record that carries more bindings, and the `{11,…}` template layout,
     // are published as they were before the slots were read: the first later
     // handler fills an empty primary slot and the rest follow as plain
     // `<Action>` elements, with the form's own default call type.
-    let (slots, trailing_actions) = if measured_layout && later.len() <= 1 {
+    let (slots, trailing_actions) = if measured_layout {
         let after = match later.pop() {
             None => AfterSlot::Absent,
             // The `"",0` pair of a cleared `After` slot.
-            Some((handler, _)) if handler.is_empty() => AfterSlot::Cleared,
-            Some((handler, _)) => AfterSlot::Handler(handler),
+            Some(handler) if handler.is_empty() => AfterSlot::Cleared,
+            Some(handler) => AfterSlot::Handler(handler),
         };
         (
             FormHandlerSlots::from_record(
@@ -11265,11 +11266,7 @@ fn parse_form_command_members(
             Vec::new(),
         )
     } else {
-        let mut later = later
-            .into_iter()
-            .map(|(handler, _)| handler)
-            .filter(|handler| !handler.is_empty())
-            .collect::<Vec<_>>();
+        later.retain(|handler| !handler.is_empty());
         let primary = if action.is_empty() && !later.is_empty() {
             later.remove(0)
         } else {

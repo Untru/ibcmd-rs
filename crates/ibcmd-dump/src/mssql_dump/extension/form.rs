@@ -27,14 +27,21 @@ pub(crate) fn check_call_types(xml: &str, layout: &str) -> anyhow::Result<()> {
     if document.root().children().iter().any(|node| matches!(node, ibcmd_xml::XmlNode::Element(element) if element.name().local() == "BaseForm")) {
         return Ok(());
     }
-    form_extension::adoption_without_base_form(layout)?;
-    let call_types = form_extension::form_event_call_types(layout);
-    let mut pending = vec![document.root()];
-    while let Some(node) = pending.pop() {
-        pending.extend(node.children().iter().filter_map(|child| match child {
-            ibcmd_xml::XmlNode::Element(element) => Some(element),
-            _ => None,
-        }));
+    let call_types = form_extension::adoption_without_base_form(layout)?.call_types;
+    let mut written = BTreeMap::new();
+    let mut pending = vec![(0, document.root())];
+    let mut owner = 0;
+    while let Some((parent, node)) = pending.pop() {
+        owner += 1;
+        pending.extend(
+            node.children()
+                .iter()
+                .rev()
+                .filter_map(|child| match child {
+                    ibcmd_xml::XmlNode::Element(element) => Some((owner, element)),
+                    _ => None,
+                }),
+        );
         let attr = |name: &str| {
             node.attributes().iter().find_map(|attr| match attr.kind() {
                 ibcmd_xml::AttributeKind::Ordinary(key) if key.raw() == name => Some(attr.value()),
@@ -56,18 +63,16 @@ pub(crate) fn check_call_types(xml: &str, layout: &str) -> anyhow::Result<()> {
         }
         let event = attr("name").context("form event has no name")?;
         let handler = handler();
-        // The platform binds one handler to one event twice, in both slots,
-        // and writes both elements, each with the call type of its own slot
-        // (`handler-slots` rows `[["Before","First"],["After","First"]]`), so
-        // every call type the body stores for the handler is accepted here.
+        written
+            .entry((parent, event, handler))
+            .or_insert_with(Vec::new)
+            .push(attr("callType").context("form event has no call type")?);
+    }
+    for ((_, event, handler), types) in written {
         let stored = call_types.occurrences(event, &handler);
-        if stored.is_empty() {
-            bail!("adopted form event {event}/{handler} has no stored call type");
-        }
-        if attr("callType").is_none_or(|call_type| !stored.contains(&call_type)) {
+        if stored != types {
             bail!(
-                "adopted form event {event}/{handler} is not written with its stored call type ({})",
-                stored.join(", ")
+                "adopted form event {event}/{handler} has call types {types:?}, expected {stored:?}"
             );
         }
     }
@@ -690,6 +695,35 @@ mod tests {
         let xml = xml.replace(" callType=\"After\"", "");
         let ambiguous = format!("{block}{{1,{EVENT},\"Handler\",1,0,{EVENT},2,1}}");
         assert!(check_call_types(&xml, &ambiguous).is_err());
+    }
+
+    #[test]
+    fn repeated_handlers_must_match_one_blocks_ordered_slots() {
+        let before = r#"<Event name="OnChange" callType="Before">Shared</Event>"#;
+        let after = before.replace("Before", "After");
+        let xml = |events: &str| format!("<Form><Events>{events}</Events></Form>");
+        let both = r#"{1,OnChange,"Shared",1,0,OnChange,0,2,"Shared",1}"#;
+        check_call_types(&xml(&format!("{before}{after}")), both).unwrap();
+        for bad in [
+            before.to_owned(),
+            format!("{before}{before}"),
+            format!("{after}{before}"),
+        ] {
+            assert!(check_call_types(&xml(&bad), both).is_err());
+        }
+        let separate =
+            r#"{1,OnChange,"Shared",1,0,OnChange,0,1}{1,OnChange,"",1,0,OnChange,0,2,"Shared",1}"#;
+        let fields = format!(
+            "<Form><InputField><Events>{before}</Events></InputField><InputField><Events>{before}</Events></InputField></Form>"
+        );
+        assert!(check_call_types(&fields, separate).is_err());
+        assert!(ibcmd_form_body::adoption_without_base_form(separate).is_err());
+        let cleared = r#"{1,OnChange,"Shared",1,0,OnChange,0,2,"",0}"#;
+        check_call_types(&xml(before), cleared).unwrap();
+        assert_eq!(
+            ibcmd_form_body::parse_form_event_block(cleared).unwrap()[1].code,
+            0
+        );
     }
 
     #[test]

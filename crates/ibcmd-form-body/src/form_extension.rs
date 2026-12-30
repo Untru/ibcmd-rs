@@ -117,20 +117,21 @@ pub fn adopted_base_record_slot(body: &ParsedFormBodyBlob) -> Option<usize> {
 /// two elements, `Before` first).
 #[derive(Debug, Default)]
 pub struct EventCallTypes {
+    conflict: Option<(String, String)>,
     by_event: BTreeMap<(String, String), Vec<&'static str>>,
     by_handler: BTreeMap<String, Vec<&'static str>>,
 }
 
 impl EventCallTypes {
-    fn insert(&mut self, event: String, handler: String, call_type: &'static str) {
-        self.by_handler
-            .entry(handler.clone())
-            .or_default()
-            .push(call_type);
-        self.by_event
-            .entry((event, handler))
-            .or_default()
-            .push(call_type);
+    /// An event lookup has no control identity. It is safe only when every
+    /// block with the same key has the same ordered sequence of call types.
+    pub fn checked(self) -> Result<Self> {
+        if let Some((event, handler)) = &self.conflict {
+            anyhow::bail!(
+                "conflicting stored call types for {event}/{handler} across event blocks"
+            );
+        }
+        Ok(self)
     }
 
     /// Every call type the body stores for `handler` bound to the event
@@ -138,7 +139,11 @@ impl EventCallTypes {
     pub fn occurrences(&self, event: &str, handler: &str) -> &[&'static str] {
         self.by_event
             .get(&(event.to_owned(), handler.to_owned()))
-            .or_else(|| self.by_handler.get(handler))
+            .or_else(|| {
+                self.by_handler
+                    .get(handler)
+                    .filter(|types| types.windows(2).all(|pair| pair[0] == pair[1]))
+            })
             .map_or(&[], Vec::as_slice)
     }
 
@@ -194,14 +199,29 @@ pub fn form_event_call_types(text: &str) -> EventCallTypes {
         let Some(bindings) = parse_form_event_block(&text[start..end]) else {
             continue;
         };
+        let mut block = BTreeMap::<_, Vec<_>>::new();
         for binding in bindings {
             let identifier = binding.event.trim().trim_matches('"').to_owned();
             let event = adoption_event_name(&identifier).map_or(identifier, str::to_owned);
-            found.insert(
-                event,
-                binding.handler,
-                CALL_TYPES[usize::from(binding.code)],
-            );
+            let call_type = CALL_TYPES[usize::from(binding.code)];
+            block
+                .entry((event, binding.handler))
+                .or_default()
+                .push(call_type);
+        }
+        for (key, types) in block {
+            if let Some(previous) = found.by_event.get(&key) {
+                if previous != &types {
+                    found.conflict = Some(key);
+                }
+                continue;
+            }
+            found
+                .by_handler
+                .entry(key.1.clone())
+                .or_default()
+                .extend(&types);
+            found.by_event.insert(key, types);
         }
     }
     found
@@ -327,7 +347,7 @@ pub fn adoption_without_base_form(layout: &str) -> Result<FormAdoption> {
         }
     }
     Ok(FormAdoption {
-        call_types: form_event_call_types(layout),
+        call_types: form_event_call_types(layout).checked()?,
         // `Before`.
         command_call_type: Some(CALL_TYPES[0]),
         base_form: None,
