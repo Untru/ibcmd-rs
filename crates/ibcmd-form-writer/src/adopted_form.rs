@@ -70,7 +70,12 @@ pub(super) fn parse_template_form(xml: &[u8]) -> Result<crate::FormXmlBodyProper
                     bail!("the form template cannot store this event interceptor");
                 }
                 if key.raw() == "name" && !names.insert(attribute.value()) {
-                    bail!("the form template cannot store a repeated event");
+                    // Several events share one UUID, so a repeated UUID may
+                    // still spell different ones.
+                    anyhow::ensure!(
+                        uuid::Uuid::parse_str(attribute.value()).is_ok(),
+                        "the form template cannot store a repeated event"
+                    );
                 }
             }
         }
