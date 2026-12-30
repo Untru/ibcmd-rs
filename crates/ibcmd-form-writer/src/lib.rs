@@ -32,6 +32,8 @@ pub mod form {
 }
 
 pub mod adopted_form;
+mod source_handler_slots;
+pub use source_handler_slots::project_form_handler_slots;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -3391,6 +3393,17 @@ fn format_native_table_record(
     ))
 }
 
+/// Whether a command of this form keeps a single `<Action>` slot.
+///
+/// An 8.5.4 (Designer XML 2.22) ordinary form does: the last element wins
+/// whatever its call type says, with code 0 and one binding. Every other form
+/// keeps the two slots the platform stores, the extension's adopted form
+/// included. `adopted` is whether the source carried a `<BaseForm>`, which the
+/// adopted-form adapter has already stripped.
+pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
+    !adopted && crate::form::load_8_5_1::is_xml_2_22_form(form_xml)
+}
+
 /// The keyed property bag of the form's `{50,…}` root record.
 ///
 /// Which keys a form carries is decided by the class of its main attribute,
@@ -3450,7 +3463,7 @@ impl RootPatchDefaults {
     /// adopted form included. `adopted` is whether the source carried a
     /// `<BaseForm>`, which the adopted-form adapter has already stripped.
     fn with_command_slots(mut self, form_xml: &[u8], adopted: bool) -> Self {
-        self.one_slot_commands = !adopted && crate::form::load_8_5_1::is_xml_2_22_form(form_xml);
+        self.one_slot_commands = commands_keep_one_slot(form_xml, adopted);
         self
     }
 

@@ -1315,6 +1315,7 @@ name = "ibcmd-xml"
 version = "0.1.0"
 dependencies = [
  "ibcmd-core",
+ "ibcmd-form-schema",
  "ibcmd-schema",
  "quick-xml 0.38.4",
  "renamore",

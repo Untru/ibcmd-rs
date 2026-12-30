@@ -9,9 +9,11 @@
 //! the body stores (`handler`, `code` and `later`, or `null` for an event that
 //! fills neither slot) and `export`, what the platform writes back.
 //!
-//! Every row of every cell is walked twice: the writer's XML -> body record,
-//! and the reader's body -> XML elements. The rows are data; the only thing
-//! this test knows about them is the shape of the fixture.
+//! Every row of every cell is walked three times: the writer's XML -> body
+//! record, the reader's body -> XML elements, and the source's handler list
+//! projected onto the list the platform writes back (the shape an extension's
+//! readback is compared with). The rows are data; the only thing this test
+//! knows about them is the shape of the fixture.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -462,4 +464,146 @@ fn every_row_is_exported_as_measured() {
         }
     }
     assert_eq!(walked, 720, "the rows of the table, on every build");
+}
+
+/// The document with every `element` of its handler lists removed, so the rest
+/// of a source and of its projection can be compared.
+fn without_handlers(xml: &str, element: &str, context: &str) -> String {
+    fn strip(node: &ibcmd_xml::XmlElement, element: &str) -> ibcmd_xml::XmlElement {
+        let children = node
+            .children()
+            .iter()
+            .filter_map(|child| match child {
+                ibcmd_xml::XmlNode::Element(child) if child.name().local() == element => None,
+                ibcmd_xml::XmlNode::Element(child) => {
+                    Some(ibcmd_xml::XmlNode::Element(strip(child, element)))
+                }
+                other => Some(other.clone()),
+            })
+            .collect();
+        node.with_children(children)
+    }
+    let document = ibcmd_xml::XmlReader::from_slice(xml.as_bytes())
+        .unwrap_or_else(|error| panic!("{context} XML does not parse: {error:#}"));
+    let stripped = document.with_root(strip(document.root(), element));
+    let bytes = ibcmd_xml::XmlWriter::to_vec(&stripped, ibcmd_xml::LexicalPolicy::Preserve)
+        .unwrap_or_else(|error| panic!("{context} cannot be written: {error:#}"));
+    String::from_utf8(bytes).unwrap_or_else(|error| panic!("{context}: not UTF-8: {error}"))
+}
+
+#[test]
+fn every_source_handler_list_is_projected_onto_the_exported_one() {
+    let table = table();
+    let mut walked = 0_usize;
+    let mut projected_rows = 0_usize;
+    for cell in cells(&table) {
+        let element = if cell.event_name().is_some() {
+            "Event"
+        } else {
+            "Action"
+        };
+        for version in &cell.versions {
+            for row in cell.rows {
+                let context = format!(
+                    "{} {}/{} projection {}",
+                    version, cell.form, cell.holder, row["input"]
+                );
+                let source = form_xml(version, &cell, &row["input"]);
+                let expected = expected_export(row);
+                let Some(projected) =
+                    ibcmd_form_writer::project_form_handler_slots(source.as_bytes())
+                else {
+                    // Nothing to project: the source already holds the list the
+                    // platform writes back.
+                    assert_eq!(
+                        exported(&source, element, &context),
+                        expected,
+                        "{context}: nothing to project, so the source holds the \
+                         exported list\n{source}"
+                    );
+                    walked += 1;
+                    continue;
+                };
+                let projected = String::from_utf8(projected).unwrap_or_else(|error| {
+                    panic!("{context}: the projection is not UTF-8: {error}")
+                });
+                assert_eq!(
+                    exported(&projected, element, &context),
+                    expected,
+                    "{context}: the projected list\n{projected}"
+                );
+                // The projection rewrites the handler list and nothing else.
+                assert_eq!(
+                    without_handlers(&projected, element, &context),
+                    without_handlers(&source, element, &context),
+                    "{context}: the projection changed more than the handler list\n{projected}"
+                );
+                projected_rows += 1;
+                walked += 1;
+            }
+        }
+    }
+    assert_eq!(walked, 720, "the rows of the table, on every build");
+    assert!(
+        projected_rows > 0,
+        "the table has sources whose list is not the exported one"
+    );
+}
+
+/// The projection accepts one shape only: the list the platform writes back.
+/// A real change -- another handler, another slot, a lost or an added one, or
+/// a property beside the list -- keeps the documents different, which is what
+/// the extension's readback gate compares.
+#[test]
+fn the_projection_accepts_only_the_exported_shape_of_a_handler_list() {
+    let table = table();
+    let cell = cells(&table)
+        .into_iter()
+        .find(|cell| {
+            cell.extension() && cell.event_name().is_none() && cell.versions.contains(&"2.20")
+        })
+        .expect("the extension's command cell");
+    // The platform writes the primary slot first, so a source that spells its
+    // `After` element first is not the exported one.
+    let input = serde_json::json!([["After", "First"], ["Before", "Second"]]);
+    let row = cell
+        .rows
+        .iter()
+        .find(|row| row["input"] == input)
+        .expect("the row whose slots the platform reorders");
+    let source = form_xml("2.20", &cell, &input);
+    let accepted = ibcmd_form_writer::project_form_handler_slots(source.as_bytes())
+        .expect("the source's list is not the exported one");
+    let accepted = String::from_utf8(accepted).expect("the projection is UTF-8");
+    assert_eq!(
+        exported(&accepted, "Action", "the projected source"),
+        expected_export(row)
+    );
+    let after = "<Action callType=\"After\">First</Action>";
+    let tampered = [
+        ("another handler", accepted.replace(">Second<", ">Other<")),
+        (
+            "another slot",
+            accepted.replace("callType=\"After\"", "callType=\"Override\""),
+        ),
+        ("a lost After", accepted.replace(after, "")),
+        (
+            "an added handler",
+            accepted.replace(
+                after,
+                &format!("{after}<Action callType=\"Before\">Extra</Action>"),
+            ),
+        ),
+        (
+            "a changed property",
+            accepted.replace("name=\"Run\"", "name=\"Other\""),
+        ),
+    ];
+    for (what, changed) in tampered {
+        assert_ne!(changed, accepted, "{what}: the change did not apply");
+        assert!(
+            !ibcmd_xml::equal_ignoring_source_formatting(accepted.as_bytes(), changed.as_bytes()),
+            "{what}: the projected source accepts it\n{changed}"
+        );
+    }
 }

@@ -1435,7 +1435,16 @@ fn form_source_roundtrip_matches(
     };
     Ok(exact_form(&expected)
         || source_defaults::project_implicit_form_control_services(&expected)
-            .is_some_and(|projected| exact_form(&projected)))
+            .is_some_and(|projected| exact_form(&projected))
+        // The platform writes a handler list back in its stored shape: the
+        // primary slot and then `After`, each with its own call type. Only the
+        // expected side is projected, and only now, after the plain comparison
+        // has failed.
+        || ibcmd_form_writer::project_form_handler_slots(&expected).is_some_and(|projected| {
+            exact_form(&projected)
+                || source_defaults::project_implicit_form_control_services(&projected)
+                    .is_some_and(|services| exact_form(&services))
+        }))
 }
 
 fn form_readback_diagnostic(
@@ -1446,6 +1455,9 @@ fn form_readback_diagnostic(
     descriptors: &DescriptorContext,
 ) -> Option<String> {
     let projected = project_form_readback(root, relative, expected, actual, descriptors).ok()?;
+    let projected = ibcmd_form_writer::project_form_handler_slots(&projected)
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(projected);
     let projected = ibcmd_xml::source_defaults::project_implicit_form_control_services(&projected)
         .map(std::borrow::Cow::Owned)
         .unwrap_or(projected);
@@ -1738,6 +1750,55 @@ mod tests {
         assert!(!compare(&native.replace("HandleWrite", "DifferentHandler")));
         assert!(!compare(&native.replace(">0<", ">1<")));
         assert!(!compare(&native.replace("name='Confirm'", "name='Wrong'")));
+    }
+
+    #[test]
+    fn cfe_readback_projects_a_command_handler_list_onto_the_exported_shape() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.20").unwrap();
+        let form = |actions: &str| {
+            format!(
+                concat!(
+                    "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' version='2.20'>",
+                    "<Commands><Command name='Run' id='1000001'>{}</Command></Commands>",
+                    "</Form>"
+                ),
+                actions
+            )
+        };
+        // The source names the primary handler second. The platform stores it
+        // in the primary slot and writes that slot first and then `After`; this
+        // form carries no `<BaseForm>`, so it spells no call type.
+        let source = form(
+            "<Action callType='After'>HandleRun</Action>\
+             <Action callType='Override'>CheckRun</Action>",
+        );
+        let exported = form("<Action>CheckRun</Action><Action>HandleRun</Action>");
+        let compare = |actual: &str| {
+            form_source_roundtrip_matches(
+                &root.0,
+                "CommonForms/Example/Ext/Form.xml",
+                source.as_bytes(),
+                actual.as_bytes(),
+                &context,
+            )
+            .unwrap()
+        };
+        assert!(compare(&exported));
+        assert!(!compare(&exported.replace("HandleRun", "OtherRun")));
+        // A call type this form does not spell is another document.
+        assert!(!compare(&exported.replace(
+            "<Action>HandleRun</Action>",
+            "<Action callType='After'>HandleRun</Action>"
+        )));
+        assert!(!compare(
+            &exported.replace("<Action>HandleRun</Action>", "")
+        ));
+        assert!(!compare(&exported.replace(
+            "<Action>HandleRun</Action>",
+            "<Action>HandleRun</Action><Action>Extra</Action>"
+        )));
+        assert!(!compare(&exported.replace("name='Run'", "name='Other'")));
     }
 
     #[test]

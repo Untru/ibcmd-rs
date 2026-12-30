@@ -1025,6 +1025,24 @@ fn descriptor_readback(
     ibcmd_xml::source_defaults::extension_readback_equal(source, output, verified)
 }
 
+/// Whether the exported form is the source one: as it stands, or with the
+/// handler lists projected onto the shape the platform writes back (the
+/// primary slot and then `After`, each with its own call type). Only the
+/// source side is projected, and only after the plain comparison failed.
+fn exported_form_matches(source: &[u8], output: &[u8], document: bool, active: &Path) -> bool {
+    let equal = |expected: &[u8]| {
+        ibcmd_xml::source_defaults::extension_form_equal(expected, output, document)
+            || std::fs::read(active).is_ok_and(|active| {
+                ibcmd_xml::source_defaults::extension_form_with_active_equal(
+                    expected, output, document, &active,
+                )
+            })
+    };
+    equal(source)
+        || ibcmd_form_writer::project_form_handler_slots(source)
+            .is_some_and(|projected| equal(&projected))
+}
+
 /// The proposed image exported back must be the tree, file for file.
 fn verify_export(
     image: &StorageImage,
@@ -1078,20 +1096,12 @@ fn verify_export(
                         source_version,
                     )
                     || (path.ends_with("/Ext/Form.xml")
-                        && (ibcmd_xml::source_defaults::extension_form_equal(
+                        && exported_form_matches(
                             &left,
                             &right,
                             path.starts_with("Documents/"),
-                        ) || std::fs::read(expected.active_export.join(path)).is_ok_and(
-                            |active| {
-                                ibcmd_xml::source_defaults::extension_form_with_active_equal(
-                                    &left,
-                                    &right,
-                                    path.starts_with("Documents/"),
-                                    &active,
-                                )
-                            },
-                        )))
+                            &expected.active_export.join(path),
+                        ))
                     || expected.preserves_common_form_state(path, &left, &right, &back)
                     || (path.ends_with(".xml")
                         && descriptor_readback(path, &left, &right, expected, &back))

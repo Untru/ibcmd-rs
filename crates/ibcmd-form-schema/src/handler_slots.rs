@@ -220,6 +220,28 @@ impl<S: AsRef<str>> FormHandlerSlots<S> {
         Self::from_record(primary, AfterSlot::Handler(handler))
     }
 
+    /// The elements the platform writes back for these slots: the primary one
+    /// first and then `After`, each spelling its call type when the form
+    /// spells them (`spell_call_types`). An empty primary slot and a cleared
+    /// `After` write nothing, so an event that names no handler writes no
+    /// element at all.
+    pub fn exported_actions(
+        &self,
+        spell_call_types: bool,
+    ) -> Vec<(Option<FormCommandActionCallType>, &str)> {
+        let mut exported = Vec::with_capacity(self.stored_binding_count());
+        if let Some((call_type, handler)) = self.primary() {
+            exported.push((spell_call_types.then_some(call_type), handler.as_ref()));
+        }
+        if let Some(handler) = self.after() {
+            exported.push((
+                spell_call_types.then_some(FormCommandActionCallType::After),
+                handler.as_ref(),
+            ));
+        }
+        exported
+    }
+
     /// The record's later binding -- the handler and its code -- `("", "0")`
     /// for a cleared `After` slot, which the form does not write back.
     pub fn after_binding(&self) -> Option<(&str, &'static str)> {
@@ -383,6 +405,37 @@ mod tests {
         );
         assert_eq!(slots.after(), Some(&"Same"));
         assert_eq!(slots.stored_binding_count(), 2);
+    }
+
+    #[test]
+    fn the_exported_elements_are_the_primary_one_and_then_after() {
+        let slots = FormHandlerSlots::from_event_actions([
+            (Some(FormCommandActionCallType::After), "Later"),
+            (Some(FormCommandActionCallType::ChangeAndValidate), "First"),
+        ]);
+        assert_eq!(
+            slots.exported_actions(true),
+            [
+                (Some(FormCommandActionCallType::ChangeAndValidate), "First"),
+                (Some(FormCommandActionCallType::After), "Later"),
+            ]
+        );
+        assert_eq!(
+            slots.exported_actions(false),
+            [(None, "First"), (None, "Later")]
+        );
+
+        // A cleared `After` and an event that names no handler write nothing.
+        let cleared = FormHandlerSlots::from_command_actions([
+            (Some(FormCommandActionCallType::After), "First"),
+            (Some(FormCommandActionCallType::After), ""),
+        ]);
+        assert!(cleared.exported_actions(true).is_empty());
+        assert!(
+            FormHandlerSlots::<&str>::default()
+                .exported_actions(true)
+                .is_empty()
+        );
     }
 
     #[test]
