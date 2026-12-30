@@ -1197,6 +1197,7 @@ pub fn pack_form_body_blob_from_form_xml_through(
     let mut plain =
         String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
     if !form_xml.is_empty() {
+        adopted_form::validate_template_handlers(form_xml)?;
         let properties = parse_writable_form(form_xml)?;
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
@@ -8307,6 +8308,7 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     source: Option<&dyn MetadataSource>,
 ) -> Result<PackedRawDeflatedBlob> {
     validate_form_xml_document(form_xml)?;
+    adopted_form::validate_template_handlers(form_xml)?;
     let properties = parse_writable_form(form_xml)?;
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
     if !blockers.is_empty() {

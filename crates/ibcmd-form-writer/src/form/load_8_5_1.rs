@@ -65,42 +65,42 @@ pub fn is_xml_2_22_form(xml: &[u8]) -> bool {
 
 /// Whether the `<Form>` root of `xml` declares the Designer XML `version`.
 fn form_root_declares_version(xml: &[u8], version: &str) -> bool {
-    let head = &xml[..xml.len().min(8192)];
-    let text = String::from_utf8_lossy(head);
-    let Some(at) = text.find("<Form") else {
-        return false;
-    };
-    let tag = &text[at..];
-    let end = tag.find('>').unwrap_or(tag.len());
-    form_root_version(&tag[..end]) == Some(version)
+    form_root_version(xml).is_some_and(|(value, _)| value == version)
 }
 
-/// The `version` attribute of the root's start tag, however the tag spells it:
-/// this writer's own XML writes double quotes and no spaces, an editor or
-/// another tool may write single quotes and spaces around the `=`.
-fn form_root_version(tag: &str) -> Option<&str> {
-    let mut rest = tag;
-    while let Some(at) = rest.find("version") {
-        let after_name = &rest[at + "version".len()..];
-        let preceded_by_space = rest[..at]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace);
-        rest = after_name;
-        if !preceded_by_space {
-            continue;
+/// The slice reader borrows the actual attribute value from the input.
+/// Keep its span so the 2.21 pass changes only that value, in either quote style.
+fn form_root_version(xml: &[u8]) -> Option<(String, std::ops::Range<usize>)> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(root) | Event::Empty(root) => {
+                if root.name().as_ref() != b"Form" {
+                    return None;
+                }
+                for attr in root.attributes() {
+                    let attr = attr.ok()?;
+                    if attr.key.as_ref() == b"version" {
+                        let value = attr
+                            .decode_and_unescape_value(reader.decoder())
+                            .ok()?
+                            .into_owned();
+                        let std::borrow::Cow::Borrowed(raw) = attr.value else {
+                            return None;
+                        };
+                        let start = raw.as_ptr().addr().checked_sub(xml.as_ptr().addr())?;
+                        let span = start..start.checked_add(raw.len())?;
+                        return (xml.get(span.clone()) == Some(raw)).then_some((value, span));
+                    }
+                }
+                return None;
+            }
+            Event::Decl(_) | Event::PI(_) | Event::Comment(_) | Event::DocType(_) => {}
+            Event::Text(text) if text.as_ref().iter().all(u8::is_ascii_whitespace) => {}
+            _ => return None,
         }
-        let Some(after_equals) = after_name.trim_start().strip_prefix('=') else {
-            continue;
-        };
-        let value = after_equals.trim_start();
-        let Some(quote @ ('"' | '\'')) = value.chars().next() else {
-            continue;
-        };
-        let quoted = &value[quote.len_utf8()..];
-        return quoted.find(quote).map(|end| &quoted[..end]);
     }
-    None
 }
 
 /// What a 2.21 `Form.xml` says that only the members 8.5 appends hold.
@@ -442,18 +442,10 @@ fn down_convert_xml_2_21_form_as(
     // The reading is 8.3.27's: its root says 2.20, so nothing takes it for a
     // 2.21 form again.
     let mut xml20 = super::xml_2_21_writer::finish_xml_2_21_edits(edits)?;
-    let at = xml20
-        .find("<Form")
-        .ok_or_else(|| anyhow!("2.21 form XML has no <Form> root"))?;
-    let end = xml20[at..].find('>').map_or(xml20.len(), |end| at + end);
-    let version = xml20[at..end]
-        .find("version=\"2.21\"")
-        .map(|offset| at + offset)
-        .ok_or_else(|| anyhow!("the 2.21 <Form> root does not declare version 2.21"))?;
-    xml20.replace_range(
-        version..version + "version=\"2.21\"".len(),
-        "version=\"2.20\"",
-    );
+    let (_, version) = form_root_version(xml20.as_bytes())
+        .filter(|(value, _)| value == "2.21")
+        .context("the 2.21 <Form> root does not declare version 2.21")?;
+    xml20.replace_range(version, "2.20");
     Ok((xml20, facts))
 }
 
@@ -1970,6 +1962,24 @@ pub(crate) fn compile_xml_2_21_form_body_with_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialect_comes_from_the_real_form_root() {
+        let prologue = format!("<!-- <Form version='2.22'> {} -->", "x".repeat(9000));
+        let source = format!(
+            r#"{prologue}<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version = '2.21'><Attributes/></Form>"#
+        );
+        assert!(is_xml_2_21_form(source.as_bytes()));
+        assert!(!is_xml_2_22_form(source.as_bytes()));
+        let (converted, _) = down_convert_xml_2_21_form(&source, None, None).unwrap();
+        assert!(converted.starts_with(&prologue));
+        assert!(converted.contains("version = '2.20'"));
+        let modern = format!("{}<Form version='2.22'/>", " ".repeat(9000));
+        assert!(is_xml_2_22_form(modern.as_bytes()));
+        assert!(!is_xml_2_21_form(
+            b"<!-- <Form version='2.21'> --><Form version='2.20'/>"
+        ));
+    }
 
     #[test]
     fn conversion_preserves_inline_table_and_data_path() {

@@ -50,6 +50,15 @@ fn has_event_interceptors(root: &XmlElement) -> bool {
     })
 }
 
+/// The template stores event names and handlers with a fixed Before code.
+pub(super) fn validate_template_handlers(xml: &[u8]) -> Result<()> {
+    let document = ibcmd_xml::XmlReader::from_slice(xml)?;
+    if has_event_interceptors(document.root()) {
+        bail!("the form template cannot store an event interceptor");
+    }
+    Ok(())
+}
+
 /// Split a direct BaseForm into a complete Form document of its own. Byte
 /// spans keep every inherited namespace and source string intact; the base's
 /// controls must never enter the ordinary parser for the extension's root.
@@ -429,8 +438,7 @@ pub fn without_adoption(
     Ok((out, stand_ins))
 }
 
-/// An `<Events>` body with each event's interceptor lines (`callType`)
-/// folded into one line under a stand-in; lines without one stay.
+/// Fold each event name into one line under a distinct stand-in.
 fn folded_events(
     body: &str,
     stand_ins: &mut std::collections::BTreeMap<String, Bindings>,
@@ -488,7 +496,7 @@ fn folded_events(
                 _ => None,
             })
             .collect::<String>();
-        lines.push((name, call_type, handler));
+        lines.push((name, call_type, handler.trim().to_owned()));
         last_end = end;
     }
     let Some(first_start) = first_start else {
@@ -951,10 +959,49 @@ mod tests {
             super::STAND_IN
         );
         let (normalized, stand_ins) = super::without_adoption(&source).unwrap();
-        assert!(normalized.contains(&format!("name=\"OnOpen\">{0}0</Event>", super::STAND_IN)));
-        assert_eq!(
-            stand_ins.keys().collect::<Vec<_>>(),
-            [&format!("{}1", super::STAND_IN)]
+        let original = format!("{}0", super::STAND_IN);
+        let open = format!("{}1", super::STAND_IN);
+        let create = format!("{}2", super::STAND_IN);
+        assert!(normalized.contains(&format!(">{open}</Event>")));
+        assert!(normalized.contains(&format!(">{create}</Event>")));
+        assert_eq!(stand_ins.keys().collect::<Vec<_>>(), [&open, &create]);
+        let block = format!(
+            r#"{{2,OnOpen,"{open}",OnCreateAtServer,"{create}",1,0,OnOpen,0,1,OnCreateAtServer,0,1}}"#
         );
+        assert_eq!(
+            super::with_call_type_blocks(&block, &stand_ins),
+            format!(
+                r#"{{2,OnOpen,"{original}",OnCreateAtServer,"",1,0,OnOpen,0,1,OnCreateAtServer,0,2,"ProbeAfter",1}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn adopted_event_padding_does_not_enter_storage() {
+        let xml =
+            r#"<Form><Events><Event name="OnOpen">  Run  </Event></Events><BaseForm/></Form>"#;
+        let (own, bindings) = super::without_adoption(&format!("\u{feff}{xml}")).unwrap();
+        assert!(own.starts_with('\u{feff}'));
+        assert_eq!(bindings.values().next().unwrap()[0].0, "Run");
+        assert_eq!(
+            bindings,
+            super::without_adoption(&xml.replace("  Run  ", "Run"))
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
+    fn template_refuses_an_interceptor_after_native_refusal() {
+        let xml = standalone_command_form(
+            "2.20",
+            &STANDALONE_COMMAND_EVENTS.replace("<Events>", "<Events >"),
+            "",
+        );
+        assert!(crate::compile_native_form_body_through(xml.as_bytes(), None, None, None).is_err());
+        let error =
+            crate::pack_form_body_blob_from_form_xml_base_free_through(xml.as_bytes(), None, None)
+                .unwrap_err();
+        assert!(error.to_string().contains("event interceptor"), "{error:#}");
     }
 }
