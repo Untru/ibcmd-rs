@@ -7882,7 +7882,10 @@ mod tests {
                 id: "10",
                 name: "Команда9",
                 picture_index: "{0,57,0}",
-                action: "Команда9",
+                actions: FormHandlerSlots::without_after(Some((
+                    ibcmd_form_schema::FormCommandActionCallType::Before,
+                    "Команда9",
+                ))),
                 current_row_use: Some("DontUse"),
                 ..NativeFormCommand::default()
             })

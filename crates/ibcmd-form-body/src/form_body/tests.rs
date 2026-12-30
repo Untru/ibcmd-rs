@@ -9642,7 +9642,7 @@ fn extracts_primary_and_later_form_command_actions() {
         command
             .slots
             .primary()
-            .map(|(call_type, handler)| (*call_type, handler.as_str())),
+            .map(|(call_type, handler)| (call_type, handler.as_str())),
         Some((FormCommandActionCallType::Before, "RunHandler"))
     );
     assert_eq!(
