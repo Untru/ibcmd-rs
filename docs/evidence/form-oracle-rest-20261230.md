@@ -56,7 +56,7 @@ A record is one property on one host, so these numbers are not feature coverage.
 
 ## 4. Slot Numbers Are Relative to the Minimal Control Form
 
-`UserVisible`, child elements, `Table.viewMode`, `Table.rowFilter` and attribute columns insert members and shift everything after them on real forms. **Do not apply a slot number to a real form as it is.** The same holds for the slots in the phase 0 matrix, and so for any schema generated from it (`#1626`).
+`UserVisible`, child elements and attribute columns insert members and shift everything after them on real forms. So do `Table.viewMode` and `Table.rowFilter`, but they are not members with a place of their own: each is a `key,value` pair in the table's property bag (count at `[54]`; keys 3 and 13), so find them by key. **Do not apply a slot number to a real form as it is.** The same holds for the slots in the phase 0 matrix, and so for any schema generated from it (`#1626`).
 
 Example, all three builds: on a minimal button `Visible.visible` is at `[26]`. With `UserVisible` set, the one member at `[3]` becomes two (`insertionPoints.Button`: `start` 3, `controlLength` 1, `probeLength` 2), so the same value is at `[27]`.
 
