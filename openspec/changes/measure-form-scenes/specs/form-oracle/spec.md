@@ -148,7 +148,9 @@ the documents as trees and SHALL publish the changed elements as structures.
 ### Requirement: Scene evidence
 
 A scene SHALL reuse the stage 1 collection, archive, reconstruction and report,
-and its report SHALL name the scene it belongs to.
+and its report SHALL name the scene it belongs to. `merge-scenes` SHALL join
+the scene reports into one report per build and SHALL refuse a missing or
+repeated scene.
 
 #### Scenario: Export rewrites the value
 

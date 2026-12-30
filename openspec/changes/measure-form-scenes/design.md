@@ -134,7 +134,10 @@ result, so a report says which literals a scene tried and why.
 into its own work directory; the manifest records the scene, and `build`
 reads it from there and prints the scene in `pathBase`. A scene collection
 supports `plan`, `run` and `build` only. Without `--scene` the plan, the
-inputs and the report are the stage 1 ones.
+inputs and the report are the stage 1 ones. `merge-scenes` joins the built
+reports of the separate scene directories into one
+`form-oracle-scenes-<build>.json` per build and refuses a missing or repeated
+scene.
 
 ## Known limits
 
@@ -150,6 +153,5 @@ attribute record must carry the attribute id for the stage 1 locator to find
 it. A control with `ManualQuery=true` carries no `MainTable` — the proven
 manual shape — so the `customQuery=false` probe may regenerate or drop
 `QueryText`; the measurement reports that as an omission rather than a slot.
-A scene collection has not yet been read back on the platform since the bags
-and the documents were introduced: the fixture follows the layout the
-collection reported, and the next native run is what confirms it.
+`verify` does not support scene collections, so no scene has a repeat run on
+the platform.
