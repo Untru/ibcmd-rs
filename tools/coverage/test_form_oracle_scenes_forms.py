@@ -1,0 +1,287 @@
+"""Offline checks for stage 2 form probes and the combined collection."""
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import form_oracle_rest as rest
+import form_oracle_scenes as lists
+
+
+# Case names and both XML hashes at 7de15ffd1, before adding the other scenes.
+DIGESTS = {
+    "2.20": "1e6cd971e4f1f2cd7925f7770a6241c7f1fac70b3e33560bb61264ce5631ec9b",
+    "2.21": "a56fa7d18d57083f6a7f079179bfcbd2ad35155fae6f88119ae6844602a336e7",
+    "2.22": "212bd53f607d96a7a73b72db3f3c715e4c82e0a9b80feab959afd67ed5134e1c",
+}
+
+
+def planned(scene, version):
+    scenes = rest.scene_module()
+    plan = scenes.plan(rest.inventory(), scene)
+    domains = scenes.declare_domains(rest.domains(), scene)
+    return scenes.cases(plan, version, domains, scene)
+
+
+class SceneTests(unittest.TestCase):
+    def test_all_includes_unchanged_dynamic_list(self):
+        for version, digest in DIGESTS.items():
+            cases = planned("dynamic-list", version)
+            sha = rest.fo.sha256_text
+            self.assertEqual(sha("\n".join(f"{c.name}\t{sha(c.control)}\t{sha(c.variant)}"
+                                           for c in cases)), digest)
+            combined = planned("all", version)
+            self.assertEqual([c for c in combined if c.key in lists.FEATURES], cases)
+            self.assertEqual(combined, cases + planned("forms", version)
+                             + planned("commands", version) + planned("values", version))
+            self.assertEqual(len({c.name for c in combined}), len(combined))
+
+    def test_plan_accounts_for_stage_two(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rest.main(["plan", "--scene", "all"])
+        plan = json.loads(out.getvalue())["features"]
+        self.assertFalse([k for k, row in plan.items() if row.get("reason") == "stage 2"])
+        pairs = {(c.key, c.host) for c in planned("all", "2.20")}
+        self.assertEqual(pairs, {(k, h) for k, row in plan.items() if row["account"] == "scene"
+                                 for h in row["hosts"]})
+        self.assertEqual(plan["FormStandardCommandSource.excludedCommands"]["hosts"], ["Form", "Table"])
+        self.assertEqual({k for k, h in pairs if h == "GeographicalSchemaField"},
+                         {"GeographicalMapFieldExtInfo." + name for name in ("borderColor", "output")})
+
+    def test_unprobed_rows_and_prior_measurements(self):
+        inventory = rest.inventory()
+        plan = rest.scene_module().plan(inventory, "all")
+        remaining = {k for k, row in inventory.items() if row.get("reason") == "stage 2"
+                     and plan[k]["account"] != "scene"}
+        prior = {k for k in remaining if plan[k]["account"] == "stage1"}
+        for build in ("8.3.27.2214", "8.5.1.1621", "8.5.4.2145"):
+            data = rest.read(rest.DATA / f"form-oracle-rest-{build}.json")
+            self.assertEqual(prior, {r["feature"] for r in data["platforms"][0]["records"]
+                                     if r["hostKind"] == "GeographicalSchemaField"
+                                     and r["status"] == "measured"
+                                     and r.get("feature", "").startswith("GeographicalMapFieldExtInfo.")})
+        self.assertEqual(len(prior), 9)
+        self.assertEqual(len(remaining - prior), 38)
+        for key in remaining - prior:
+            self.assertIn(plan[key]["status"], ("not_probed", "not_stored"))
+            self.assertTrue(plan[key]["reason"], key)
+            self.assertFalse(plan[key]["hosts"], key)
+
+    def test_expected_hosts(self):
+        expected = {
+            "CatalogForm": ("CatalogFormExtInfo", "useForFoldersAndItems"),
+            "ChartOfCharacteristicTypesForm": ("ChartOfCharacteristicTypesFormExtInfo", "useForFoldersAndItems"),
+            "DocumentForm": ("DocumentFormExtInfo", "autoTime repostOnWrite usePostingMode"),
+            "ReportForm": ("ReportFormExtInfo", "reportResult detailsInformation settingsForm "
+                           "currentVariantPresentationField showState userSettingsGroup "
+                           "reportResultViewMode viewModeApplicationOnSetReportResult"),
+            "SettingsComposerForm": ("SettingsComposerFormExtInfo", "userSettingsGroup"),
+            "ButtonGroup": ("ButtonGroupExtInfo", "commandSource"),
+            "CommandBar": ("CommandBarExtInfo", "commandSource"),
+            "Popup": ("PopupGroupExtInfo", "commandSource"),
+            "ValueListAttribute": ("ValueListExtInfo", "itemValueType"),
+            "GeographicalSchemaField": ("GeographicalMapFieldExtInfo", "borderColor output"),
+        }
+        pairs = {(cls + "." + name, host) for host, (cls, names) in expected.items()
+                 for name in names.split()}
+        pairs.update(("FormStandardCommandSource.excludedCommands", h) for h in ("Table", "Form"))
+        pairs.update((k, "CommandInterfaceForm") for k in (
+            "Form.commandInterface", "FormCommandInterface.navigationPanel", "FormCommandInterface.commandBar",
+            "FormCommandInterfaceItems.cmiFragmentRecord", "FormCommandInterfaceItem.command",
+            "FormCommandInterfaceItem.commandParameter", "FormCommandInterfaceItem.group",
+            "FormCommandInterfaceItem.index", "FormCommandInterfaceItem.type", "FormCommandInterfaceItem.userVisible"))
+        pairs.update((k, "MobileCommandBarForm") for k in (
+            "Form.mobileDeviceCommandBarContent", "ValueListItem.value",
+            "ValueListItem.presentation", "ValueListItem.checkState"))
+        pairs.update({("Form.settingsStorage", "Form"), ("Form.conditionalAppearance", "ConditionalAppearanceForm"),
+                      ("InputFieldExtInfo.choiceForm", "InputField"), ("AccountTypeValue.value", "InputField")})
+        self.assertEqual(pairs, {(c.key, c.host) for c in planned("all", "2.20") if c.key not in lists.FEATURES})
+
+    def test_one_property_per_probe(self):
+        for version in DIGESTS:
+            for case in planned("all", version):
+                if case.key in lists.FEATURES:
+                    continue
+                self.assertTrue(case.bags)
+                self.assertEqual(bool(case.alternatives), case.evidence == "candidate", case.key)
+                for probe in (case, *case.alternatives):
+                    def split(xml):
+                        root = ET.fromstring(xml)
+                        self.assertEqual(root.get("version"), version)
+                        node = rest.host_node(rest.target(root, probe.host), probe.container)
+                        children = [x for x in node if x.tag.split("}")[-1] == probe.tag]
+                        for child in children:
+                            node.remove(child)
+                        ET.indent(root)
+                        return ET.tostring(root), [ET.tostring(x) for x in children]
+
+                    before, old = split(probe.control)
+                    after, new = split(probe.variant)
+                    self.assertEqual(before, after, case.key)
+                    self.assertEqual(len(new), 1, case.key)
+                    self.assertNotEqual(old, new, case.key)
+                    self.assertIn(probe.fragment, probe.variant)
+
+    def test_families_and_domains(self):
+        scenes = rest.scene_module()
+        domains = scenes.declare_domains(rest.domains(), "all")
+        for scene in ("forms", "commands", "values"):
+            cases = planned(scene, "2.20")
+            self.assertEqual(cases, [c for group in rest.families(cases) for c in group])
+            for group in rest.families(cases):
+                first = group[0]
+                self.assertEqual(len({c.control for c in group}), 1, first.key)
+                self.assertGreaterEqual(len({c.fragment for c in group}), 2, first.key)
+                if first.kind in domains:
+                    self.assertEqual({c.label for c in group},
+                                     {"enum_" + v for v in domains[first.kind]}, first.key)
+                if first.kind in ("boolean", "AdjustableBoolean"):
+                    self.assertEqual({c.label for c in group}, {"true", "false"})
+        self.assertEqual(set(domains["AutoTimeMode"]),
+                         {"DontUse", "CurrentOrFirst", "First", "CurrentOrLast", "Last"})
+        self.assertEqual(set(domains["PostingModeUse"]), {"Auto", "Ask", "Regular", "RealTime"})
+        self.assertEqual(set(domains["AutoShowStateMode"]), {"Auto", "Show", "DontShow", "ShowOnComposition"})
+        domains.declare("CommandKind", ["One", "Two", "Three"], "installed")
+        scenes.declare_domains(domains, "commands")
+        self.assertEqual(domains["CommandKind"], ["One", "Two", "Three"])
+
+    def test_hosts_and_metadata(self):
+        scenes = rest.scene_module()
+        template = rest.ROOT / "tests/fixtures/file-infobase/default-button-xml/Configuration.xml"
+        for scene in ("forms", "commands", "values", "all"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                config = root / "Configuration.xml"
+                config.write_bytes(template.read_bytes())
+                scenes.write_metadata(root, "2.21", scene)
+                with self.assertRaisesRegex(ValueError, "unexpected probe configuration"):
+                    scenes.write_metadata(root, "2.21", scene)
+                children = ET.parse(config).find(".//{*}ChildObjects")
+                types = set()
+                for path in root.rglob("*.xml"):
+                    if path == config:
+                        continue
+                    doc = ET.parse(path).getroot()
+                    self.assertEqual(doc.get("version"), "2.21")
+                    if path.parent.parent == root:
+                        kind = doc[0].tag.split("}")[-1]
+                        self.assertIn(path.stem, [x.text for x in children.findall("{*}" + kind)])
+                        types.update("cfg:" + x.get("name") for x in doc.iterfind(".//{*}GeneratedType"))
+                for case in planned(scene, "2.21"):
+                    form = ET.fromstring(case.variant)
+                    if case.host in scenes.MAIN_TYPES:
+                        main = form.find("{*}Attributes/{*}Attribute[{*}MainAttribute='true']")
+                        self.assertEqual(main.findtext("{*}Type/{*}Type"), scenes.MAIN_TYPES[case.host])
+                    for node in form.findall("{*}Attributes/{*}Attribute/{*}Type/{*}Type"):
+                        if node.text.startswith("cfg:") and node.text != "cfg:DynamicList":
+                            self.assertIn(node.text, types)
+                    if case.tag == "ChoiceForm":
+                        _, owner, _, name = form.findtext(".//{*}ChoiceForm").split(".")
+                        self.assertTrue((root / "Catalogs" / owner / "Forms" / name / "Ext/Form.xml").is_file())
+                    if case.tag == "SettingsStorage":
+                        _, store = form.findtext("{*}SettingsStorage").split(".")
+                        self.assertTrue((root / "SettingsStorages" / (store + ".xml")).is_file())
+                    if case.host == "ReportForm" and case.tag in scenes.REFERENCES:
+                        ref = form.findtext("{*}" + case.tag)
+                        self.assertIn(ref, {x.get("name") for x in form.iter()})
+
+    def test_item_records_and_nested_values(self):
+        # The process fixture only models list, attribute and event records.
+        # Exercise the other item locators independently of that projection.
+        for case in planned("all", "2.20"):
+            if case.host not in ("ButtonGroup", "CommandBar", "Popup", "GeographicalSchemaField",
+                                 "InputField", "Table"):
+                continue
+
+            def item(xml, token):
+                node = rest.target(ET.fromstring(xml), case.host)
+                body = '{4,{root,{' + node.get("id") + ',"ProbeTarget",' + token + '}},module}'
+                return dict(raw_body=body, exported_xml=xml)
+
+            row = rest.measure(case, item(case.control, "before"), item(case.variant, "after"), None)
+            self.assertEqual(row["status"], "measured", case.key)
+            self.assertEqual(row["xmlExport"], "present", case.key)
+            self.assertNotIn("normalized", row)
+            self.assertEqual(row["diffs"][0]["path"], "[2]")
+
+    def test_document_root_bag(self):
+        # FormRootPropertyBagSchema::COUNT_SLOT and DOCUMENT_REPOST_ON_WRITE_KEY.
+        case = next(c for c in planned("forms", "2.20") if c.tag == "RepostOnWrite" and c.label == "false")
+
+        def item(xml, value):
+            root = "0," * 18 + '1,4,{"B",' + value + '},{0,1,0}'
+            return dict(raw_body="{4,{" + root + "},module}", exported_xml=xml)
+
+        row = rest.measure(case, item(case.control, "1"), item(case.variant, "0"), None)
+        self.assertEqual(row["status"], "measured")
+        self.assertFalse(row["diffs"])
+        change, = row["bagDiffs"]
+        self.assertEqual((change["bagStart"], change["bagKey"]), (18, "4"))
+
+    def test_frame_changes_are_inside_the_measured_record(self):
+        for case in planned("all", "2.20"):
+            if case.key not in ("FormCommandInterfaceItem.index", "Form.conditionalAppearance"):
+                continue
+            panel = case.host == "CommandInterfaceForm"
+
+            def item(xml, value):
+                attrs, index = ("0", value) if panel else (value, "0")
+                body = "{4,{root},module,{attrs," + attrs + "},0,0,{0,1,{" + index + "}},{0,0},0,0}"
+                return dict(raw_body=body, exported_xml=xml)
+
+            row = rest.measure(case, item(case.control, "1"), item(case.variant, "2"), None)
+            self.assertEqual(row["status"], "measured", case.key)
+            self.assertFalse(row["outsideRecord"])
+            self.assertEqual(row["diffs"][0]["path"], "[6][2][0]" if panel else "[3][1]")
+
+    def test_run_and_build(self):
+        for scene, spec in (("forms", "8.3.27.9999:2.20"), ("commands", "8.5.1.9999:2.21"),
+                            ("values", "8.5.4.9999:2.22"), ("all", "8.5.4.9999:2.22")):
+            with self.subTest(scene=scene):
+                self.run_scene(scene, spec)
+
+    def run_scene(self, scene, spec):
+        script = Path(__file__).with_name("fake_form_ibcmd.py").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = rest.profile(spec, root)
+            exe = Path(profile.ibcmd_path)
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            work = root / "work"
+
+            def session(args, info):
+                obj = rest.Native(rest.replace(profile, ibcmd_path=sys.executable), work, 0, 30)
+                obj.executable = [sys.executable, str(script)]
+                obj.scene = args.scene
+                return obj
+
+            with patch.object(rest, "open_session", session):
+                rest.main(["run", "--work", str(work), "--ibcmd-root", str(root),
+                           "--min-free-gb", "0", "--scene", scene, "--platforms", spec])
+            rest.main(["build", "--work", str(work)])
+            manifest = rest.read(work / "manifest.json")
+            self.assertEqual(manifest["scene"], scene)
+            self.assertIn("form_oracle_scenes_forms.py", manifest["sources"])
+            report = rest.read(work / f"slim-{profile.version}.json")
+            platform, = report["platforms"]
+            cases = planned(scene, profile.xml_version)
+            self.assertEqual(platform["probeCount"], len(cases))
+            self.assertEqual({(case.key, case.host) for case in cases},
+                             {(r["feature"], r["hostKind"]) for r in platform["records"]})
+            self.assertTrue(platform["pathBase"].startswith(f"Scene {scene}."))
+            self.assertNotIn("native_error", platform["stats"])
+            for record in platform["records"]:
+                self.assertEqual(record["features"][record["feature"]], "owner", record["feature"])
+
+
+if __name__ == "__main__":
+    unittest.main()

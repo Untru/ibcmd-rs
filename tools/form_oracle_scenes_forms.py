@@ -1,0 +1,556 @@
+"""Remaining managed form scenes for #1622. All probes are common forms.
+
+Element order follows ibcmd-format-schema/src/form_xml_order.rs. The root
+properties follow native_root_property_bag in ibcmd-form-writer/src/lib.rs.
+The scene inventory describes XML inputs, never a claim of native acceptance.
+"""
+
+import form_oracle as fo
+import form_oracle_rest as rest
+import form_oracle_scenes as lists
+
+SCENES = (lists.SCENE, "forms", "commands", "values", "all")
+GROUPS = (lists.GROUP, lists.OTHER_GROUP)
+FOLDERS = "useForFoldersAndItems"
+EXCLUDED = "FormStandardCommandSource.excludedCommands"
+APPLICATION = "ReportFormExtInfo.viewModeApplicationOnSetReportResult"
+GEO = "GeographicalMapFieldExtInfo."
+INTERFACE = "FormCommandInterfaceItem."
+
+# Declaration, XML element and any intermediate children. A panel item has no
+# independent name/id. Its containing form has exactly one such item.
+FORMS = {
+    "CatalogFormExtInfo." + FOLDERS: ("CatalogForm", "UseForFoldersAndItems"),
+    "ChartOfCharacteristicTypesFormExtInfo." + FOLDERS:
+        ("ChartOfCharacteristicTypesForm", "UseForFoldersAndItems"),
+    "DocumentFormExtInfo.autoTime": ("DocumentForm", "AutoTime"),
+    "DocumentFormExtInfo.usePostingMode": ("DocumentForm", "UsePostingMode"),
+    "DocumentFormExtInfo.repostOnWrite": ("DocumentForm", "RepostOnWrite"),
+    "ReportFormExtInfo.reportResult": ("ReportForm", "ReportResult"),
+    "ReportFormExtInfo.detailsInformation": ("ReportForm", "DetailsData"),
+    "ReportFormExtInfo.settingsForm": ("ReportForm", "ReportFormType"),
+    "ReportFormExtInfo.currentVariantPresentationField": ("ReportForm", "VariantAppearance"),
+    "ReportFormExtInfo.showState": ("ReportForm", "AutoShowState"),
+    "ReportFormExtInfo.userSettingsGroup": ("ReportForm", "CustomSettingsFolder"),
+    "ReportFormExtInfo.reportResultViewMode": ("ReportForm", "ReportResultViewMode"),
+    APPLICATION: ("ReportForm", "ViewModeApplicationOnSetReportResult"),
+    "SettingsComposerFormExtInfo.userSettingsGroup": ("SettingsComposerForm", "CustomSettingsFolder"),
+    "Form.settingsStorage": ("Form", "SettingsStorage"),
+}
+
+PANEL = "CommandInterface/NavigationPanel"
+COMMANDS = {
+    "Form.commandInterface": ("CommandInterfaceForm", "CommandInterface"),
+    "FormCommandInterface.navigationPanel": ("CommandInterfaceForm", "NavigationPanel", "CommandInterface"),
+    "FormCommandInterface.commandBar": ("CommandInterfaceForm", "CommandBar", "CommandInterface"),
+    "FormCommandInterfaceItems.cmiFragmentRecord": ("CommandInterfaceForm", "Item", PANEL),
+    INTERFACE + "command": ("CommandInterfaceForm", "Command", PANEL + "/Item"),
+    INTERFACE + "type": ("CommandInterfaceForm", "Type", PANEL + "/Item"),
+    INTERFACE + "commandParameter": ("CommandInterfaceForm", "Attribute", PANEL + "/Item"),
+    INTERFACE + "group": ("CommandInterfaceForm", "CommandGroup", PANEL + "/Item"),
+    INTERFACE + "index": ("CommandInterfaceForm", "Index", PANEL + "/Item"),
+    INTERFACE + "userVisible": ("CommandInterfaceForm", "Visible", PANEL + "/Item"),
+    "ButtonGroupExtInfo.commandSource": ("ButtonGroup", "CommandSource"),
+    "CommandBarExtInfo.commandSource": ("CommandBar", "CommandSource"),
+    "PopupGroupExtInfo.commandSource": ("Popup", "CommandSource"),
+    EXCLUDED: (("Form", "Table"), "ExcludedCommand", "CommandSet"),
+}
+
+MOBILE = "MobileDeviceCommandBarContent"
+VALUES = {
+    "ValueListExtInfo.itemValueType": ("ValueListAttribute", "Settings"),
+    "Form.mobileDeviceCommandBarContent": ("MobileCommandBarForm", MOBILE),
+    "ValueListItem.value": ("MobileCommandBarForm", "Value", MOBILE + "/Item"),
+    "ValueListItem.presentation": ("MobileCommandBarForm", "Presentation", MOBILE + "/Item"),
+    "ValueListItem.checkState": ("MobileCommandBarForm", "CheckState", MOBILE + "/Item"),
+    "InputFieldExtInfo.choiceForm": ("InputField", "ChoiceForm"),
+    "AccountTypeValue.value": ("InputField", "Value", "ChoiceList/Item/Value"),
+    "Form.conditionalAppearance": ("ConditionalAppearanceForm", "ConditionalAppearance", "Attributes"),
+    GEO + "borderColor": ("GeographicalSchemaField", "BorderColor"),
+    GEO + "output": ("GeographicalSchemaField", "Output"),
+}
+
+FEATURES = {"forms": FORMS, "commands": COMMANDS, "values": VALUES}
+# Only Auto is witnessed for application mode, and mobile items in the
+# writer's census always have an empty presentation and check state zero.
+CANDIDATES = {APPLICATION, "ValueListItem.presentation", "ValueListItem.checkState",
+              GEO + "borderColor", GEO + "output"}
+
+COMMON = "Common.xcore: crates/ibcmd-edt/vendor/morph1c/inventory/enums.jsonl"
+DOMAINS = {
+    "FoldersAndItemsUse": lists.FALLBACK_DOMAINS["FoldersAndItemsUse"],
+    "AutoTimeMode": (["CurrentOrLast", "DontUse", "Last", "First", "CurrentOrFirst"], COMMON),
+    "PostingModeUse": (["Auto", "Regular", "RealTime", "Ask"], COMMON),
+    "AutoShowStateMode": (["Auto", "DontShow", "Show", "ShowOnComposition"], COMMON),
+    "ReportResultViewMode": (["Auto", "Default", "Compact"], COMMON),
+    "ReportFormType": (["Main", "Settings", "Variant"], "form-schema: REPORT_FORM_TYPE_VALUES"),
+    "ViewModeApplicationOnSetReportResult": (["Auto", "Apply", "DontApply"],
+                                             "candidate: EDT 2026.2.2 Form.xcore"),
+    "CommandKind": (["Auto", "Added"], "form-writer: native_command_interface_item"),
+    "AccountType": (["Active", "Passive", "ActivePassive"], COMMON),
+}
+SCENE_DOMAINS = {"forms": ("FoldersAndItemsUse", "AutoTimeMode", "PostingModeUse",
+                           "AutoShowStateMode", "ReportResultViewMode", "ReportFormType",
+                           "ViewModeApplicationOnSetReportResult"),
+                 "commands": ("CommandKind",), "values": ("AccountType",)}
+
+
+def declare_domains(literals, scene):
+    if scene in (lists.SCENE, "all"):
+        lists.declare_domains(literals)
+    for name, domains in SCENE_DOMAINS.items():
+        if scene in (name, "all"):
+            for kind in domains:
+                if kind not in literals:
+                    labels, source = DOMAINS[kind]
+                    literals.declare(kind, list(labels), source)
+    return literals
+
+
+# Form.xcore holders do not have independent XML values. Name concrete
+# members so that a reader can follow the measurements of the contents.
+HOLDERS = {
+    "Form": "DocumentFormExtInfo.autoTime and ReportFormExtInfo.reportResult",
+    "FormAttribute": "DynamicListExtInfo.mainTable and ValueListExtInfo.itemValueType",
+    "Table": "DynamicListTableExtInfo.autoRefresh and userSettingsGroup",
+    "FormField": "InputFieldExtInfo.choiceForm and GeographicalMapFieldExtInfo.output",
+    "FormGroup": "CommandBarExtInfo.commandSource and PopupGroupExtInfo.commandSource",
+    "Decoration": "PictureDecorationExtInfo.picture and pictureSize",
+    "Addition": "SearchStringAdditionExtInfo.width and autoMaxWidth",
+}
+EXTENSIONS = {"CommandHandlerExtension", "EventHandlerExtension",
+              "FormExtensionCommandHandlerContainer", "ExtensionUserChangedPropertyEntry"}
+
+
+def disposition(key):
+    cls, prop = key.split(".")
+    if cls == "FormStandardCommand":
+        return "not_stored", "The writer emits only excluded command names in CommandSet (FormXmlExcludedCommand)."
+    if cls == "DataPathReferredObject":
+        return "not_stored", "EDT feature semantics marks AbstractDataPath.objects transient."
+    if cls == "MultiLanguageDataPath":
+        return "not_probed", "EDT resolves language paths within AbstractDataPath and no independent XML shape is proven."
+    if key == "Form.commandPanelGlobalCommandSource":
+        return "not_stored", "EDT marks this containment transient and native_command_source writes FormCommandPanelGlobalCommands on the item."
+    if prop == "extInfo" and cls in HOLDERS:
+        return "not_stored", "form_xml_order lists the members directly, including " + HOLDERS[cls] + "."
+    if key == "Addition.source":
+        return "not_stored", "form_xml_order gives AdditionSource only Item and Type, supplied by the table additions."
+    if cls in EXTENSIONS or key in ("Form.baseForm", "Form.extensionForm"):
+        return "not_probed", "Extension forms require a separate .cfe configuration and base form."
+    if key.startswith(GEO) and prop in ("autoMaxHeight", "autoMaxWidth", "height", "horizontalStretch",
+                                        "maxHeight", "maxWidth", "minWidth", "verticalStretch", "width"):
+        return "stage1", "Measured on GeographicalSchemaField in all three form-oracle-rest reference files."
+    raise ValueError("unaccounted stage 2 feature: " + key)
+
+
+def plan(inventory, scene):
+    if scene not in SCENES:
+        raise ValueError("unknown scene: " + scene)
+    result = lists.plan(inventory) if scene in (lists.SCENE, "all") else dict(inventory)
+    if scene == lists.SCENE:
+        return result
+    for name, features in FEATURES.items():
+        if scene not in (name, "all"):
+            continue
+        for key, (host, tag, *path) in features.items():
+            row = dict(inventory[key])
+            del row["status"], row["reason"]
+            row.update(account="scene", scene=name, xmlTag=tag,
+                       hosts=[host] if isinstance(host, str) else list(host),
+                       shapeEvidence="candidate" if key in CANDIDATES else "repository")
+            if path:
+                row["container"], = path
+            result[key] = row
+    for key, row in result.items():
+        if row.get("reason") == "stage 2" and key not in lists.FEATURES and not any(
+                key in features for features in FEATURES.values()):
+            status, reason = disposition(key)
+            if status == "stage1":
+                result[key] = dict(row, account=status, status="measured", reason=reason,
+                                   measuredHost="GeographicalSchemaField")
+            else:
+                result[key] = dict(row, account=status, status=status, reason=reason)
+    return result
+
+
+def path_base(scene):
+    note = lists.path_base(scene)
+    if scene in ("commands", "values", "all"):
+        note += " CommandInterfaceForm and ConditionalAppearanceForm use the full form envelope."
+    return note
+
+
+# Metadata follows tests/fixtures/eds-matrix/Documents and native-evidence
+# chart-of-characteristic-types and dcs-form-list-settings-server-state.
+# SettingsStorage has just the Manager type (format-schema/settings_storage).
+CHART = "ChartOfCharacteristicTypes"
+CHOICE = "ChoiceCatalog"
+CHOICE_FORMS = ("SelectA", "SelectB")
+STORES = ("StoreA", "StoreB")
+OBJECT_TYPES = ("Object", "Ref", "Selection", "List", "Manager")
+DOCUMENT_PROPERTIES = (
+    "<UseStandardCommands>true</UseStandardCommands><Numerator/>"
+    "<NumberType>String</NumberType><NumberLength>9</NumberLength>"
+    "<NumberAllowedLength>Variable</NumberAllowedLength><NumberPeriodicity>Nonperiodical</NumberPeriodicity>"
+    "<CheckUnique>true</CheckUnique><Autonumbering>true</Autonumbering>"
+    "<Posting>Allow</Posting><RealTimePosting>Allow</RealTimePosting>"
+    "<RegisterRecordsDeletion>AutoDeleteOnUnpost</RegisterRecordsDeletion>"
+    "<RegisterRecordsWritingOnPost>WriteSelected</RegisterRecordsWritingOnPost>"
+    "<SequenceFilling>AutoFill</SequenceFilling><RegisterRecords/>")
+CHART_PROPERTIES = (
+    "<UseStandardCommands>true</UseStandardCommands><IncludeHelpInContents>false</IncludeHelpInContents>"
+    "<CharacteristicExtValues/><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers>"
+    "<v8:Length>100</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>"
+    "<Hierarchical>true</Hierarchical><FoldersOnTop>true</FoldersOnTop><CodeLength>9</CodeLength>"
+    "<CodeAllowedLength>Variable</CodeAllowedLength><DescriptionLength>25</DescriptionLength>"
+    "<CodeSeries>WholeCharacteristicKind</CodeSeries><CheckUnique>false</CheckUnique>"
+    "<Autonumbering>true</Autonumbering><DefaultPresentation>AsDescription</DefaultPresentation>")
+CHOICE_PROPERTIES = (
+    '<FormType>Managed</FormType><IncludeHelpInContents>false</IncludeHelpInContents>'
+    '<UsePurposes><v8:Value xsi:type="app:ApplicationUsePurpose">PlatformApplication</v8:Value>'
+    '</UsePurposes>')
+
+
+def object_xml(version, kind, name, categories, properties):
+    generated = ""
+    for category in categories:
+        prefix = category if category == "Characteristic" else kind + category
+        key = name + "/" + category
+        generated += (
+            f'<xr:GeneratedType name="{prefix}.{name}" category="{category}">'
+            f'<xr:TypeId>{lists._uuid(key + "/type")}</xr:TypeId>'
+            f'<xr:ValueId>{lists._uuid(key + "/value")}</xr:ValueId></xr:GeneratedType>')
+    internal = f"<InternalInfo>{generated}</InternalInfo>" if generated else ""
+    return (
+        f'<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{version}" '
+        'xmlns:app="http://v8.1c.ru/8.2/managed-application/core" '
+        'xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" '
+        'xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+        f'<{kind} uuid="{lists._uuid(name)}">{internal}<Properties><Name>{name}</Name>'
+        f'<Synonym/><Comment/>{properties}</Properties></{kind}></MetaDataObject>')
+
+
+def write_metadata(src_dir, version, scene):
+    if scene == lists.SCENE:
+        return lists.write_metadata(src_dir, version)
+    files, refs = {}, []
+
+    def add(kind, name, xml):
+        folder = "ChartsOfCharacteristicTypes" if kind == CHART else kind + "s"
+        files[f"{folder}/{name}.xml"] = xml
+        refs.append(f"<{kind}>{name}</{kind}>")
+
+    if scene in ("forms", "commands", "all"):
+        add("Catalog", lists.CATALOG, lists.catalog_xml(version, lists.CATALOG))
+        add("Document", "PostingProbe",
+            object_xml(version, "Document", "PostingProbe", OBJECT_TYPES, DOCUMENT_PROPERTIES))
+    if scene == "all":
+        add("Catalog", lists.OTHER_CATALOG, lists.catalog_xml(version, lists.OTHER_CATALOG))
+    if scene in ("forms", "all"):
+        categories = (*OBJECT_TYPES[:-1], "Characteristic", "Manager")
+        add(CHART, "Traits", object_xml(version, CHART, "Traits", categories, CHART_PROPERTIES))
+        add("Report", "SummaryProbe", object_xml(
+            version, "Report", "SummaryProbe", ("Object", "Manager"),
+            "<UseStandardCommands>true</UseStandardCommands><DefaultForm/><AuxiliaryForm/>"
+            "<MainDataCompositionSchema/><DefaultSettingsForm/><AuxiliarySettingsForm/>"
+            "<DefaultVariantForm/><VariantsStorage/><SettingsStorage/>"))
+        for store in STORES:
+            add("SettingsStorage", store, object_xml(
+                version, "SettingsStorage", store, ("Manager",),
+                "<DefaultSaveForm/><DefaultLoadForm/><AuxiliarySaveForm/><AuxiliaryLoadForm/>"))
+    if scene in ("values", "all"):
+        forms = "".join(f"<Form>{name}</Form>" for name in CHOICE_FORMS)
+        add("Catalog", CHOICE, lists.catalog_xml(version, CHOICE).replace(
+            "</ChildObjects>", forms + "</ChildObjects>"))
+        for name in CHOICE_FORMS:
+            path = f"Catalogs/{CHOICE}/Forms/{name}"
+            files[path + ".xml"] = object_xml(version, "Form", name, (), CHOICE_PROPERTIES)
+            files[path + "/Ext/Form.xml"] = choice_list_form(version)
+
+    config = src_dir / "Configuration.xml"
+    xml = config.read_text(encoding="utf-8-sig")
+    if (not refs or xml.count("<ChildObjects>") != 1 or xml.count("</ChildObjects>") != 1
+            or any(ref in xml for ref in refs)
+            or any((src_dir / path).exists() for path in files)):
+        raise ValueError("unexpected probe configuration")
+    for name, text in files.items():
+        path = src_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8-sig")
+    config.write_text(xml.replace("</ChildObjects>", "".join(refs) + "</ChildObjects>"),
+                      encoding="utf-8-sig")
+
+
+def choice_list_form(version):
+    settings = dict(lists.SETTINGS_AUTOMATIC, MainTable=f"<MainTable>Catalog.{CHOICE}</MainTable>")
+    return lists.form_xml(version, settings, lists.TABLE)
+
+
+# A single hole in each complete form keeps every sibling fixed across a family.
+HOLE = "<ProbeProperty/>"
+
+
+def element(tag, text):
+    return f"<{tag}>{text}</{tag}>"
+
+
+def main_attribute(kind):
+    return rest.attr("Source", 1, kind).replace(
+        "</Attribute>", "<MainAttribute>true</MainAttribute></Attribute>")
+
+
+MAIN_TYPES = {
+    "CatalogForm": "cfg:CatalogObject." + lists.CATALOG,
+    "ChartOfCharacteristicTypesForm": "cfg:ChartOfCharacteristicTypesObject.Traits",
+    "DocumentForm": "cfg:DocumentObject.PostingProbe",
+    "ReportForm": "cfg:ReportObject.SummaryProbe",
+    "SettingsComposerForm": "dcsset:SettingsComposer",
+}
+REFERENCES = {
+    "ReportResult": ("SheetA", "SheetB"),
+    "DetailsData": ("DetailsA", "DetailsB"),
+    "VariantAppearance": ("CaptionA", "CaptionB"),
+    "CustomSettingsFolder": GROUPS,
+    "SettingsStorage": tuple("SettingsStorage." + s for s in STORES),
+}
+DEFAULTS = {
+    "AutoTime": "CurrentOrLast", "UsePostingMode": "Auto", "RepostOnWrite": "true",
+    "ReportFormType": "Main", "AutoShowState": "Auto", "ReportResultViewMode": "Auto",
+    "ViewModeApplicationOnSetReportResult": "Auto",
+}
+
+
+def root_form(version, host, tag):
+    attrs = main_attribute(MAIN_TYPES[host]) if host in MAIN_TYPES else ""
+    items = ""
+    if host in ("ReportForm", "SettingsComposerForm"):
+        items = "".join(lists.GROUP_ITEMS)
+    if host == "ReportForm":
+        for i, (field, kind) in enumerate((("ReportResult", "mxl:SpreadsheetDocument"),
+                                           ("DetailsData", "xs:string"),
+                                           ("VariantAppearance", "xs:string"))):
+            for j, name in enumerate(REFERENCES[field]):
+                attrs += rest.attr(name, 2 + i * 2 + j, kind)
+    props = HOLE
+    if host in ("DocumentForm", "ReportForm"):
+        props = "".join(HOLE if field == tag else element(field, DEFAULTS[field])
+                        for owner, field in FORMS.values() if owner == host
+                        and (field == tag or field in DEFAULTS))
+    xml = fo.wrap_form_xml(version, props, items, attrs)
+    if host == "ReportForm":
+        xml = xml.replace("<Form ", '<Form xmlns:mxl="http://v8.1c.ru/8.2/data/spreadsheet" ', 1)
+    return xml
+
+
+def root_cases(version, row, emit, literals):
+    host, = row["hosts"]
+    tag, kind = row["xmlTag"], row["modelType"]
+    template = root_form(version, host, tag)
+    if tag in REFERENCES:
+        values = REFERENCES[tag]
+    elif kind == "boolean":
+        values = ("true", "false")
+    else:
+        values = literals[kind]
+    for value in values:
+        label = "enum_" + value if kind in literals else value
+        alternative = None
+        if kind == "ViewModeApplicationOnSetReportResult":
+            alternative = f'<{tag} xsi:type="lf:{kind}">{value}</{tag}>'
+        emit(host, template, label, element(tag, value), alternative=alternative)
+
+
+# native_command_interface_item, native_command_interface_command and
+# format-schema/form_commands.rs. The command parameter is a data path.
+COMMAND_NAMES = ("Form.Command.DoA", "Form.Command.DoB")
+NAV_GROUPS = ("FormNavigationPanelGoTo", "FormNavigationPanelSeeAlso")
+
+
+def interface_form(version, tag):
+    attrs = "".join(rest.attr("Ref" + suffix, i, "cfg:CatalogRef." + lists.CATALOG)
+                    for i, suffix in enumerate("AB", 1))
+    commands = "".join(f'<Command name="Do{x}" id="{i}"><Action>Handle{x}</Action></Command>'
+                       for i, x in enumerate("ABC", 1))
+    if tag == "CommandInterface":
+        tail = HOLE
+    elif tag in ("NavigationPanel", "CommandBar"):
+        tail = element("CommandInterface", HOLE)
+    else:
+        item = HOLE
+        if tag != "Item":
+            parts = dict(Command="Form.Command.DoC", Type="Added", Attribute=None,
+                         CommandGroup=None, Index=None, Visible=None)
+            if tag == "Attribute":
+                parts["Command"] = f"Catalog.{lists.CATALOG}.StandardCommand.OpenByValue"
+            item = element("Item", "".join(HOLE if k == tag else element(k, value)
+                                           for k, value in parts.items() if k == tag or value))
+        tail = element("CommandInterface", element("NavigationPanel", item))
+    return fo.wrap_form_xml(version, attributes=attrs, commands=commands, extra_tail=tail)
+
+
+def command_cases(version, row, emit, literals):
+    tag = row["xmlTag"]
+    if tag == "ExcludedCommand":
+        commands = element("CommandSet", HOLE)
+        doc = fo.wrap_form_xml(version, root_props=commands,
+                               attributes=main_attribute(MAIN_TYPES["DocumentForm"]))
+        # Both selection commands belong to the table itself on a flat
+        # collection with the default selection mode (form_body.rs).
+        rows = ('<Attribute name="Rows" id="41"><Type><v8:Type>v8:ValueTable</v8:Type></Type>'
+                '<Columns><Column name="Cell" id="42"><Type><v8:Type>xs:string</v8:Type>'
+                '</Type></Column></Columns></Attribute>')
+        item = ('<Table name="ProbeTarget" id="1"><DataPath>Rows</DataPath>' + commands
+                + "".join(lists._additions("ProbeTarget")) + '</Table>')
+        table = fo.wrap_form_xml(version, child_items=item, attributes=rows)
+        # Keep the container on export even when the writer drops empty sets.
+        for host, template, baseline, names in (
+                ("Form", doc, "SetDeletionMark", ("Post", "UndoPosting")),
+                ("Table", table, "Add", ("SelectAll", "ShowMultipleSelection"))):
+            for name in names:
+                emit(host, template, name, element(tag, name), control=element(tag, baseline))
+        return
+    host, = row["hosts"]
+    if tag == "CommandSource":
+        template = rest.render("", host, version, tag, "", HOLE)
+        for source in ("Form", "FormCommandPanelGlobalCommands"):
+            emit(host, template, source, element(tag, source))
+        return
+    template = interface_form(version, tag)
+    if tag in ("CommandInterface", "NavigationPanel", "CommandBar", "Item"):
+        for command in COMMAND_NAMES:
+            fragment = element("Item", element("Command", command) + "<Type>Added</Type>")
+            if tag != "Item":
+                fragment = element("CommandBar" if tag == "CommandBar" else "NavigationPanel", fragment)
+            if tag == "CommandInterface":
+                fragment = element(tag, fragment)
+            # Keep one complete item in controls of nested probes. An empty
+            # panel disappears on export, taking the XML locator with it.
+            control = "" if tag == "CommandInterface" else fragment.replace(command, "Form.Command.DoC")
+            emit(host, template, command, fragment, control=control)
+        return
+    options = {"Command": COMMAND_NAMES, "Type": literals["CommandKind"],
+               "Attribute": ("RefA", "RefB"), "CommandGroup": NAV_GROUPS,
+               "Index": ("2", "7"), "Visible": ("true", "false")}
+    for value in options[tag]:
+        label = "enum_" + value if tag == "Type" else value
+        text = element("xr:Common", value) if tag == "Visible" else value
+        control = element("Command", "Form.Command.DoC") if tag == "Command" else ""
+        emit(host, template, label, element(tag, text), control=control)
+
+
+# The root trailer stores item ids. The spelling, including the namespace
+# of the three children, follows format_form_mobile_device_command_bar_content_xml.
+BUTTONS = ("CloseA", "CloseB")
+
+
+def mobile_item(tag="", name="CloseControl"):
+    fields = {"Presentation": "<xr:Presentation/>", "CheckState": "<xr:CheckState>0</xr:CheckState>",
+              "Value": f'<xr:Value xsi:type="xs:string">{name}</xr:Value>'}
+    return element("xr:Item", "".join(HOLE if field == tag else xml for field, xml in fields.items()))
+
+
+def mobile_cases(version, host, tag, emit):
+    items = "".join(f'<Button name="{name}" id="{i}"><Type>UsualButton</Type>'
+                    '<CommandName>Form.StandardCommand.Close</CommandName>'
+                    f'<ExtendedTooltip name="{name}Tip" id="{i + 3}"/></Button>'
+                    for i, name in enumerate((*BUTTONS, "CloseControl"), 1))
+    root = HOLE if tag == MOBILE else element(MOBILE, mobile_item(tag))
+    template = fo.wrap_form_xml(version, root, items)
+    if tag == MOBILE:
+        for name in BUTTONS:
+            emit(host, template, name, element(tag, mobile_item(name=name)))
+    elif tag == "Value":
+        for name in BUTTONS:
+            emit(host, template, name, f'<xr:Value xsi:type="xs:string">{name}</xr:Value>',
+                 control='<xr:Value xsi:type="xs:string">CloseControl</xr:Value>')
+    elif tag == "Presentation":
+        for title in ("First", "Second"):
+            emit(host, template, title, element("xr:Presentation", rest.localized(title)),
+                 control="<xr:Presentation/>", alternative=element("xr:Presentation", title))
+    else:
+        for state in ("1", "2"):
+            emit(host, template, state, element("xr:CheckState", state),
+                 control="<xr:CheckState>0</xr:CheckState>",
+                 alternative=f'<xr:CheckState xsi:type="xs:int">{state}</xr:CheckState>')
+
+
+def appearance(value):
+    # native-evidence/.../dcs-form-list-settings-server-state/.../ListForm/Ext/Form.xml
+    field = lists.LIST_SOURCE + ".SortKey"
+    return (
+        '<ConditionalAppearance><dcsset:item><dcsset:selection><dcsset:item>'
+        f'<dcsset:field>{field}</dcsset:field></dcsset:item></dcsset:selection>'
+        '<dcsset:filter><dcsset:item xsi:type="dcsset:FilterItemComparison">'
+        f'<dcsset:left xsi:type="dcscor:Field">{field}</dcsset:left>'
+        '<dcsset:comparisonType>Equal</dcsset:comparisonType>'
+        f'<dcsset:right xsi:type="xs:string">{value}</dcsset:right></dcsset:item></dcsset:filter>'
+        '<dcsset:appearance><dcscor:item xsi:type="dcsset:SettingsParameterValue">'
+        '<dcscor:parameter>ЦветТекста</dcscor:parameter>'
+        '<dcscor:value xsi:type="v8ui:Color">web:Red</dcscor:value></dcscor:item>'
+        '</dcsset:appearance></dcsset:item></ConditionalAppearance>')
+
+
+def value_cases(version, row, emit, literals):
+    host, = row["hosts"]
+    tag = row["xmlTag"]
+    if host == "MobileCommandBarForm":
+        mobile_cases(version, host, tag, emit)
+    elif host == "ValueListAttribute":
+        attr = rest.attr("ProbeTarget", 41, "v8:ValueListType")
+        template = fo.wrap_form_xml(version, attributes=attr.replace("</Attribute>", HOLE + "</Attribute>"))
+        for kind in ("xs:string", "xs:boolean"):
+            emit(host, template, kind, f'<Settings xsi:type="v8:TypeDescription">'
+                 f'<v8:Type>{kind}</v8:Type></Settings>')
+    elif host == "InputField":
+        choice = tag == "ChoiceForm"
+        kind = "cfg:CatalogRef." + CHOICE if choice else "ent:AccountType"
+        body = HOLE if choice else (
+            '<ChoiceList><xr:Item><xr:Presentation/><xr:CheckState>0</xr:CheckState>'
+            '<xr:Value xsi:type="FormChoiceListDesTimeValue"><Presentation/>'
+            + HOLE + '</xr:Value></xr:Item></ChoiceList>')
+        item = rest.TEMPLATES[host].replace("<ContextMenu", "<DataPath>Data</DataPath>" + body + "<ContextMenu")
+        template = fo.wrap_form_xml(version, child_items=item, attributes=rest.attr("Data", 41, kind))
+        if choice:
+            for name in CHOICE_FORMS:
+                emit(host, template, name, element(tag, f"Catalog.{CHOICE}.Form.{name}"))
+        else:
+            for value in literals["AccountType"]:
+                emit(host, template, "enum_" + value, f'<Value xsi:type="ent:AccountType">{value}</Value>',
+                     control='<Value xsi:nil="true"/>')
+    elif host == "ConditionalAppearanceForm":
+        template = choice_list_form(version).replace("</Attributes>", HOLE + "</Attributes>")
+        for value in ("A", "B"):
+            emit(host, template, value, appearance(value))
+    elif host == "GeographicalSchemaField":
+        template = rest.render("", host, version, tag, "", HOLE)
+        for label, fragment in rest.scalar(tag, row["modelType"], literals):
+            alternative = (fragment.replace(' xsi:type="v8ui:Color"', "") if tag == "BorderColor"
+                           else fragment.replace("<Output>", '<Output xsi:type="lf:UseOutput">'))
+            emit(host, template, label, fragment, alternative=alternative)
+    else:
+        raise ValueError("unknown value host: " + host)
+
+
+def cases(plan, version, literals, scene):
+    out = lists.cases(plan, version, literals) if scene in (lists.SCENE, "all") else []
+
+    def emit(host, template, label, fragment, *, control="", alternative=None):
+        if template.count(HOLE) != 1 or host not in row["hosts"]:
+            raise ValueError("invalid scene template: " + key)
+        case = rest.Case(key, host, row["modelType"], row["xmlTag"], label, fragment,
+                         template.replace(HOLE, control), template.replace(HOLE, fragment),
+                         evidence=row["shapeEvidence"], container=row.get("container", ""), bags=True)
+        if case.evidence == "candidate":
+            if not alternative or alternative == fragment:
+                raise ValueError("missing candidate alternative: " + key)
+            alt = rest.replace(case, fragment=alternative, variant=template.replace(HOLE, alternative))
+            case = rest.replace(case, alternatives=(alt,))
+        out.append(case)
+
+    for name, generate in (("forms", root_cases), ("commands", command_cases), ("values", value_cases)):
+        if scene in (name, "all"):
+            for key in FEATURES[name]:
+                row = plan[key]
+                generate(version, row, emit, literals)
+    return out

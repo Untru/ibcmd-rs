@@ -56,7 +56,11 @@ SPECIAL = {
 # is shared with another host. Only the locators read this map, so a scene host
 # stays a separate coordinate in the report.
 HOST_TAG = {"DynamicListAttribute": "Attribute", "DynamicListTable": "Table",
-            "DynamicListForm": "Form"}
+            "DynamicListForm": "Form", "CatalogForm": "Form",
+            "ChartOfCharacteristicTypesForm": "Form", "DocumentForm": "Form",
+            "ReportForm": "Form", "SettingsComposerForm": "Form",
+            "CommandInterfaceForm": "Form", "ConditionalAppearanceForm": "Form",
+            "ValueListAttribute": "Attribute", "MobileCommandBarForm": "Form"}
 
 
 def read(path):
@@ -65,8 +69,8 @@ def read(path):
 
 def scene_module():
     """The scene definitions, imported on first use: they import this module."""
-    import form_oracle_scenes
-    return form_oracle_scenes
+    import form_oracle_scenes_forms
+    return form_oracle_scenes_forms
 
 
 def xml_tag(key, name):
@@ -223,6 +227,10 @@ def record(tree, host, identifier):
             if isinstance(revision, str) and contents:
                 form, *_ = contents
                 if isinstance(form, list):
+                    # The panels and the attributes' settings are siblings of
+                    # the root record (form-writer: format_native_form_body).
+                    if host in ("CommandInterfaceForm", "ConditionalAppearanceForm"):
+                        return "", tree
                     return next((p, node) for p, node in walk(tree) if node is form)
         raise Uncertain("unknown form envelope")
 
@@ -268,8 +276,7 @@ class Case:
     evidence: str = "repository"
     alternatives: tuple = ()
     selected: bool = False
-    #: The one element between the host and the property, when a scene nests
-    #: the property inside a settings block.
+    #: Slash-separated child names between the host and the property.
     container: str = ""
     #: Read a property bag by its pair keys instead of by the position of its
     #: pairs. Stage 1 cases keep their archived positional records.
@@ -292,13 +299,15 @@ def target(root, host):
 
 
 def host_node(element, container):
-    """The element that carries the property: the host or its single container."""
+    """The element that carries the property: each path component must be unique."""
     if not container:
         return element
-    hits = [x for x in element if x.tag.split("}")[-1] == container]
-    if len(hits) != 1:
-        raise Uncertain("property container missing or duplicated")
-    return hits[0]
+    for name in container.split("/"):
+        hits = [x for x in element if x.tag.split("}")[-1] == name]
+        if len(hits) != 1:
+            raise Uncertain("property container missing or duplicated")
+        element = hits[0]
+    return element
 
 
 def property_values(node, tag):
@@ -1616,7 +1625,7 @@ class Native(fo.IbcmdBatchSession):
             xml = xml.replace("</ChildObjects>", refs + "</ChildObjects>")
         config.write_text(xml, encoding="utf-8-sig")
         if self.scene:
-            scene_module().write_metadata(src_dir, self.profile.xml_version)
+            scene_module().write_metadata(src_dir, self.profile.xml_version, self.scene)
 
     def attempt(self, directory, forms):
         src, cf, export = directory / "src", directory / "out.cf", directory / "export"
@@ -2693,7 +2702,7 @@ def ownership(key, host):
         return 1 if HOST_GROUP.get(host) in OWNER_GROUPS[cls] else 3
     if cls in SHARED or (cls not in SPECIAL and cls not in fo.XCORE_CLASS_TO_HOST):
         return 2
-    return 0 if host in (SPECIAL.get(cls), fo.XCORE_CLASS_TO_HOST.get(cls)) else 3
+    return 0 if HOST_TAG.get(host, host) in (SPECIAL.get(cls), fo.XCORE_CLASS_TO_HOST.get(cls)) else 3
 
 
 def measurements(plan):
@@ -2765,7 +2774,7 @@ def manifest(args):
     enums = domains(args.edt_plugins_dir)
     scene = getattr(args, "scene", None)
     if scene:
-        enums = scene_module().declare_domains(enums)
+        enums = scene_module().declare_domains(enums, scene)
     info = dict(batchSize=args.batch_size, enums=enums, enumSources=enums.sources,
                 literalSources=enums.extra,
                 platforms=[dict(platform=p.version, xmlVersion=p.xml_version,
@@ -2776,6 +2785,9 @@ def manifest(args):
         # A stage 1 manifest has no scene key, so a resumed stage 1 collection
         # keeps comparing equal.
         info["scene"] = scene
+        for module in (scene_module(), scene_module().lists):
+            path = Path(module.__file__)
+            info["sources"][path.name] = fo.sha256_file(path)
     return info
 
 
@@ -2889,7 +2901,7 @@ def run(args, meta, plan):
     for info in meta["platforms"]:
         session = open_session(args, info)
         try:
-            cases = (scene_module().cases(plan, info["xmlVersion"], meta["enums"])
+            cases = (scene_module().cases(plan, info["xmlVersion"], meta["enums"], meta["scene"])
                      if meta.get("scene") else generate(plan, info["xmlVersion"], meta["enums"]))
             directory = args.work / info["platform"]
             directory.mkdir(exist_ok=True)
@@ -3812,7 +3824,7 @@ def main(argv=None):
             cmd.add_argument("--platforms", nargs="+", required=True, metavar="BUILD:XML")
         if action in ("plan", "run"):
             cmd.add_argument("--scene", choices=scene_module().SCENES,
-                             help="collect the probes of one scene into their own work directory")
+                             help="collect one scene or all scenes in one work directory")
     args = parser.parse_args(argv)
     if args.action == "pilot" and len(args.platforms) != 1:
         parser.error("pilot requires exactly one build")
@@ -3823,12 +3835,12 @@ def main(argv=None):
         parser.error("events requires --ibcmd-root or --plan-only")
     plan = inventory() if args.action not in ("build", "events") else None
     if getattr(args, "scene", None):
-        plan = scene_module().plan(plan)
+        plan = scene_module().plan(plan, args.scene)
     if args.action == "plan":
         enums = domains(args.edt_plugins_dir)
         if args.scene:
-            enums = scene_module().declare_domains(enums)
-            all_cases = scene_module().cases(plan, "2.20", enums)
+            enums = scene_module().declare_domains(enums, args.scene)
+            all_cases = scene_module().cases(plan, "2.20", enums, args.scene)
         else:
             all_cases = generate(plan, "2.20", enums)
         cases = [c for c in all_cases if c.host not in CHECK_HOSTS]
