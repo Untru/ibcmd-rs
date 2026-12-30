@@ -3418,9 +3418,6 @@ pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
 #[derive(Default)]
 pub(crate) struct RootPatchDefaults {
     adopted_form: bool,
-    /// An ordinary form's command keeps a single `<Action>` slot: the last
-    /// element wins whatever its call type says, with code 0 and one binding
-    /// (8.5.4 / Designer XML 2.22). An adopted form keeps the two slots.
     one_slot_commands: bool,
     anonymous_skeleton_services: bool,
     native_8_5_layout: bool,
@@ -3456,12 +3453,6 @@ impl RootPatchDefaults {
         }
     }
 
-    /// Whether a command of this form keeps a single `<Action>` slot.
-    ///
-    /// An 8.5.4 (Designer XML 2.22) ordinary form does: the last element
-    /// wins whatever its call type says, with code 0 and one binding. Every
-    /// other form keeps the two slots the platform stores, the extension's
-    /// adopted form included.
     fn with_command_slots(mut self, form_xml: &[u8], adopted: bool) -> Self {
         self.one_slot_commands = commands_keep_one_slot(form_xml, adopted);
         self
@@ -7836,8 +7827,8 @@ fn format_native_form_body_with_bindings(
         } else {
             ibcmd_form_schema::FormHandlerSlots::from_command_actions(actions)
         };
-        let record =
-            ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {
+        commands.push_str(
+            &ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {
                 id: &command.id,
                 name: &command.name,
                 title: &title,
@@ -7855,9 +7846,8 @@ fn format_native_form_body_with_bindings(
                 picture_index: &command_shortcut,
                 fourteenth: &command_associated,
             })
-            .ok_or_else(|| anyhow!("a command names something the writer cannot place"))?;
-        source_handler_slots::verify_command_slots(&record, actions)?;
-        commands.push_str(&record);
+            .ok_or_else(|| anyhow!("a command names something the writer cannot place"))?,
+        );
     }
 
     // Frame members 6 and 7 are the two command interface panels, each

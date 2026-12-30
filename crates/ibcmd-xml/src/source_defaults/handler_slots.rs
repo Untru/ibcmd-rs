@@ -241,14 +241,15 @@ fn project_handler_list(
         let original: Vec<_> = group.handlers.iter().map(SourceHandler::binding).collect();
         let slots = match list {
             HandlerList::Command if rules.one_slot_commands => {
-                FormHandlerSlots::from_last_action(original)
+                FormHandlerSlots::from_last_action(original.iter().copied())
             }
-            HandlerList::Command => FormHandlerSlots::from_command_actions(original),
-            HandlerList::Events => FormHandlerSlots::from_event_actions(original),
+            HandlerList::Command => {
+                FormHandlerSlots::from_command_actions(original.iter().copied())
+            }
+            HandlerList::Events => FormHandlerSlots::from_event_actions(original.iter().copied()),
         };
         let exported = slots.exported_actions(rules.spell_call_types);
-        let held: Vec<_> = group.handlers.iter().map(SourceHandler::binding).collect();
-        if !interleaved && exported == held {
+        if !interleaved && exported == original {
             continue;
         }
         *changed = true;
