@@ -80,3 +80,20 @@ A variable-length member MAY be reported separately with complete subtree values
 - **GIVEN** an export with a different literal
 - **WHEN** the builder derives value maps
 - **THEN** it records the rewrite separately and excludes that input from every map
+
+### Requirement: Native failure recovery
+
+The collector SHALL attribute diagnostics separately and test an empty configuration
+after a batch of native failures or five consecutive process failures.
+
+#### Scenario: Broken environment
+
+- **GIVEN** the recovery check also fails
+- **WHEN** a batch is being collected
+- **THEN** collection stops without committing that batch
+
+#### Scenario: Selective retry
+
+- **GIVEN** saved successful and failed batches
+- **WHEN** the operator requests a retry with identical inputs
+- **THEN** the runner reuses successful batches and replaces failed ones only after completion

@@ -712,8 +712,15 @@ class PilotTests(unittest.TestCase):
         self.assertTrue(all(float(r[-1]) >= 0 for r in rows if r[0] != "family"))
         self.assertFalse((self.work / "manifest.json").exists())
 
-    def test_budget_includes_failures(self):
+    def test_broken_platform_stops_pilot(self):
         result = rest.subprocess.CompletedProcess([], 17, "", "")
+        with patch.object(rest.subprocess, "run", return_value=result) as calls:
+            with self.assertRaisesRegex(RuntimeError, "environment"):
+                rest.main(["pilot", *self.args])
+            self.assertEqual(calls.call_count, 6)
+
+    def test_budget_includes_failures(self):
+        result = rest.subprocess.CompletedProcess([], 17, "", "unknown property")
         with patch.object(rest.subprocess, "run", return_value=result) as calls:
             self.assertNotEqual(rest.main(["pilot", *self.args]), 0)
             self.assertEqual(calls.call_count, 40)
@@ -891,3 +898,99 @@ class EvidenceTests(unittest.TestCase):
         native = dict(row, status="native_error", message="failure", reasonClass="save")
         for prior in ("control_refused", "ambiguous", "refused", "measured"):
             self.assertEqual(rest.summarize([dict(other, status=prior), native])["status"], "native_error")
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        self.session = rest.Native(rest.profile("8.5.4." + "9999:2.22", self.path), self.path, 0, 1)
+        self.addCleanup(self.session.close)
+        self.case = rest.Case("Form.size", "Form", "int", "Size", "7", "<Size>7</Size>",
+                              "<Form/>", "<Form><Size>7</Size></Form>")
+
+    def test_split_before_cleaning(self):
+        message = ("[WARN] unknown property Configuration\n"
+                   "[ERROR] CommonForms/A/Ext/Form.xml:7:12 unknown property Widget\n"
+                   "[INFO] access denied in another context\n"
+                   "[ERROR] CommonForms/B/Ext/Form.xml:8:1 XDTO\n"
+                   "Данные не соответствуют простому типу http://example.test/ns Field")
+        self.session.attempt = Mock(return_value=({}, message))
+        _, errors = self.session.run_batch({"A": "", "B": ""})
+        self.assertIn("7:12 unknown property Widget", errors["A"])
+        self.assertNotIn("XDTO", errors["A"])
+        self.assertNotIn("Widget", errors["B"])
+        self.assertIn("http://example.test/ns Field", errors["B"])
+        self.assertNotIn("Configuration", str(errors))
+        self.assertEqual(rest.reason_class(errors["B"]), "bad value")
+        self.assertEqual(rest.reason_class("XDTO data does not match a simple type"), "bad value")
+
+    def test_unnamed(self):
+        forms = {"First": "<Mode>Normal</Mode>", "Second": "<Mode>NormalPlus</Mode>",
+                 "Third": "<Ref>Data.Cell</Ref>", "Fourth": '<Field name="FieldX"/>'}
+        self.session.attempt = Mock(side_effect=[
+            ({}, "[ERROR] Отображение лексического значения 'Normal' в значение типа Mode\n"
+             "[ERROR] Неверный путь к полю - Data.Cell\n[ERROR] unresolved reference 'FieldX'"),
+            ({"Second": "ok"}, None)])
+        ok, errors = self.session.run_batch(forms)
+        self.assertEqual(self.session.attempt.call_args.args[1], {"Second": forms["Second"]})
+        self.assertEqual(ok, {"Second": "ok"})
+        self.assertEqual(rest.reason_class(errors["First"]), "bad value")
+        self.assertEqual(rest.reason_class(errors["Third"]), "unresolved reference")
+        self.assertNotIn("FieldX", errors["Third"])
+        self.assertEqual(set(errors), {"First", "Third", "Fourth"})
+
+    def test_native_semantic_error(self):
+        for text in ("Неверный путь к полю - Data.Cell",
+                     "Отображение лексического значения 'Normal' в значение типа Mode"):
+            with self.subTest(text=text):
+                self.session.invoke = Mock(return_value=rest.subprocess.CompletedProcess([], 1, "", "[ERROR] " + text))
+                _, errors = self.session.run_batch({"P": self.case.control})
+                self.assertIsInstance(errors["P"], str)
+
+    def test_baseline_no_checkpoint(self):
+        self.session.attempt = Mock(side_effect=rest.NativeError("export", "exit 17"))
+        with self.assertRaisesRegex(RuntimeError, "environment"):
+            rest.collect(self.session, [self.case], self.path, 1)
+        self.assertEqual(self.session.attempt.call_count, 2)
+        self.assertEqual(self.session.attempt.call_args.args[1], {})
+        self.assertFalse((self.path / "0.json").exists())
+
+    def test_consecutive_crashes(self):
+        for error in (rest.subprocess.TimeoutExpired([], 1), rest.subprocess.CompletedProcess([], 17, "", "")):
+            with self.subTest(error=error):
+                self.session.calls = 0
+                with patch.object(rest.subprocess, "run", side_effect=[error] * 7):
+                    with self.assertRaisesRegex(RuntimeError, "environment"):
+                        self.session.run_batch({f"F{i}": self.case.control for i in range(32)})
+                self.assertEqual(self.session.calls, 6)
+
+    def test_healthy_baseline_once(self):
+        def attempt(directory, forms):
+            if forms:
+                raise rest.NativeError("export", "failed")
+            return {}, None
+        self.session.attempt = Mock(side_effect=attempt)
+        _, errors = self.session.run_batch({"A": "", "B": ""})
+        self.assertEqual([e.stage for e in errors.values()], ["export", "export"])
+        self.assertEqual(sum(not call.args[1] for call in self.session.attempt.call_args_list), 1)
+
+    def test_retry_and_hash(self):
+        cases = [self.case, rest.replace(self.case, key="Form.other")]
+        def ok(forms):
+            return {n: dict(raw_body="{r,{bag}}", exported_xml=x) for n, x in forms.items()}, {}
+        session = Mock()
+        session.run_batch.side_effect = ok
+        rows = rest.collect(session, cases, self.path, 1)
+        file = self.path / "1.json"
+        rest.save(file, [dict(rows[1], inputSha256="invalid")])
+        with self.assertRaisesRegex(ValueError, "inputs changed"):
+            rest.collect(session, cases, self.path, 1)
+        rest.save(file, [dict(rows[1], status="native_error")])
+        session.run_batch.reset_mock()
+        fresh = rest.collect(session, cases, self.path, 1, retry_errors=True)
+        self.assertEqual(fresh, rows)
+        self.assertEqual(len(session.run_batch.call_args_list), 2)
+        self.assertEqual(set(session.run_batch.call_args.args[0]), {cases[1].name})
+        self.assertEqual(rest.read(file), [rows[1]])

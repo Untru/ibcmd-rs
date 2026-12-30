@@ -478,8 +478,9 @@ def prepare(path, minimum):
 def reason_class(text):
     for pattern, reason in (
         (r"unknown (?:property|element|attribute)|unexpected element|несоответствие свойства и элемента|неизвестн\w* (?:свойство|элемент)|свойство не обнаружено", "unknown property"),
-        (r"unresolved|reference not found|cannot resolve|не найдена ссылка|неизвестная ссылка", "unresolved reference"),
-        (r"invalid|bad value|недопустим|неверное значение|ошибка преобразования", "bad value"),
+        (r"unresolved|reference not found|cannot resolve|не найдена ссылка|неизвестная ссылка|неверный путь к полю", "unresolved reference"),
+        (r"invalid|bad value|недопустим|неверное значение|ошибка преобразования|"
+         r"лексического значения|не соответству\w* простому типу|does not match (?:a |the )?simple type", "bad value"),
     ):
         if re.search(pattern, text, re.I):
             return reason
@@ -487,7 +488,7 @@ def reason_class(text):
 
 
 def diagnostic(text, root=None):
-    start = r"(?i)(?:file:/{0,3}|[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
+    start = r"(?i)(?:file:/{0,3}|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
     text = re.sub(start + r"""[^\r\n"'<>]*?\.(?:xml|bsl|1cd|cf|exe|log)\b""", "<path>", text)
     if root:
         text = re.sub(re.escape(str(root)), "<path>", text, flags=re.I)
@@ -496,6 +497,34 @@ def diagnostic(text, root=None):
         if os.environ.get(key):
             text = re.sub(re.escape(os.environ[key]), "<private>", text, flags=re.I)
     return " | ".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def error_entries(text):
+    """Keep continuation lines with their entry, even across a path or URI."""
+    parts = re.split(r"(?im)^(?=[^\r\n]*?\[(?:WARN|INFO|ERROR|FATAL)\])", text)
+    entries = []
+    for part in parts:
+        level = re.search(r"(?i)\[(WARN|INFO|ERROR|FATAL)\]", part)
+        if level and level[1].upper() in ("WARN", "INFO"):
+            continue
+        if part.strip():
+            entries.extend(re.split(r"(?im)\n(?=[^\n]*CommonForms[\\/]\w+[\\/]Ext[\\/]Form\.xml)",
+                                    part.strip()) if not level else [part.strip()])
+    return entries
+
+
+def suspects(entry, forms):
+    named = re.findall(r"CommonForms[\\/](\w+)[\\/]Ext[\\/]Form\.xml", entry, re.I)
+    if named:
+        return forms.keys() & set(named)
+    tokens = re.findall(r"""['"]([^'"\r\n]+)['"]""", entry)
+    tokens.extend(re.findall(r"(?:путь к полю\s*-\s*|unresolved reference\s+)([\w.]+)", entry, re.I))
+    for token in tokens:
+        pattern = r"""(?:>|["'])""" + re.escape(token) + r"""(?:<|["'])"""
+        hits = {name for name, xml in forms.items() if re.search(pattern, xml)}
+        if hits:
+            return hits
+    return set()
 
 
 def option_metadata(src, version):
@@ -552,6 +581,7 @@ class Native(fo.IbcmdBatchSession):
         self.seconds = 0.0
         self.initialized = False
         self.noise = {}
+        self.crashes = 0
 
     def reset(self):
         self.initialized = False
@@ -574,11 +604,21 @@ class Native(fo.IbcmdBatchSession):
         # subprocess.run kills and waits for this child on timeout.
         started = time.monotonic()
         try:
-            return subprocess.run(cmd, cwd=directory, stdin=subprocess.DEVNULL,
+            result = subprocess.run(cmd, cwd=directory, stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, errors="replace",
                                   env=dict(os.environ, TEMP=str(self.root), TMP=str(self.root)),
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                   timeout=self.timeout)
+            message = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
+            if result.returncode and (result.returncode < 0 or result.returncode >= 2**31 or
+                                      not message or re.search(r"unexpected termination|crash", message, re.I)):
+                self.crashes += 1
+            else:
+                self.crashes = 0
+            return result
+        except subprocess.TimeoutExpired:
+            self.crashes += 1
+            raise
         finally:
             self.seconds += time.monotonic() - started
 
@@ -609,9 +649,9 @@ class Native(fo.IbcmdBatchSession):
         else:
             result = self.invoke(directory, ["create"], "--import", src)
         if result.returncode:
-            message = (result.stderr + "\n" + result.stdout).strip()
-            if result.returncode < 0 or not re.search(
-                             r"unknown (?:property|element|attribute)|bad value|invalid|unresolved|unexpected element|"
+            message = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
+            if result.returncode < 0 or result.returncode >= 2**31 or reason_class(message) == "other" and not re.search(
+                             r"XDTO|simple type|"
                              r"xml (?:error|parse)|элемент|свойств|недопустим|неверное значение|"
                              r"не найдена ссылка|ошибка (?:разбора|чтения|преобразования)", message, re.I):
                 raise NativeError("import", message or f"exit {result.returncode}")
@@ -621,7 +661,7 @@ class Native(fo.IbcmdBatchSession):
         for operation, path in (("save", cf), ("export", export)):
             result = self.invoke(directory, ["config", operation], path)
             if result.returncode:
-                detail = (result.stderr + "\n" + result.stdout).strip()
+                detail = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
                 raise NativeError(operation, detail or f"exit {result.returncode}")
         output = {}
         try:
@@ -638,14 +678,39 @@ class Native(fo.IbcmdBatchSession):
             raise NativeError("output", type(exc).__name__) from exc
         return output, None
 
+    def check_baseline(self):
+        self.reset()
+        try:
+            with tempfile.TemporaryDirectory(dir=self.root) as temp:
+                _, error = self.attempt(Path(temp), {})
+            if error:
+                raise NativeError("import", error)
+        except (subprocess.TimeoutExpired, NativeError) as exc:
+            raise RuntimeError("native environment failure: baseline " +
+                               diagnostic(str(exc), self.root)) from exc
+        finally:
+            self.reset()
+            self.crashes = 0
+
     def run_batch(self, forms):
+        self.baseline_checked = False
+        try:
+            accepted, failed = self._batch(forms)
+            if (not self.baseline_checked and failed and not accepted and
+                    all(isinstance(e, NativeError) for e in failed.values())):
+                self.check_baseline()
+            return accepted, failed
+        except CallLimit as exc:
+            return {}, dict.fromkeys(forms, exc)
+
+    def _batch(self, forms):
         pending, refused = forms.copy(), {}
         while pending:
             stage = None
             try:
                 self.check_budget()
                 with tempfile.TemporaryDirectory(dir=self.root) as temp:
-                    accepted, error = self.attempt(Path(temp), pending)
+                    accepted, error = self.attempt(Path(temp), pending.copy())
                 if error is None:
                     return accepted, refused
             except CallLimit as exc:
@@ -655,26 +720,38 @@ class Native(fo.IbcmdBatchSession):
                 stage, error = "timeout", f"exceeded {self.timeout}s"
             except NativeError as exc:
                 stage, error = exc.stage, str(exc).removeprefix(exc.stage + ": ")
-            message = diagnostic(error, self.root)
+            entries = error_entries(error) or ["empty diagnostic"]
             if re.search(r"access (?:is )?denied|permission denied|disk (?:is )?full|no space left|"
                          r"not enough space|licen[sc]e|отказано в доступе|недостаточно места|лицензи",
-                         error, re.I):
-                raise RuntimeError("native environment failure: " + message)
+                         "\n".join(entries), re.I):
+                raise RuntimeError("native environment failure: " + diagnostic("\n".join(entries), self.root))
             self.reset()
-            names = re.findall(r"CommonForms[\\/]([a-zA-Z0-9_]+)[\\/]Ext[\\/]Form\.xml", error)
-            bad = pending.keys() & set(names) if not stage else set()
-            if len(pending) == 1:
-                bad = set(pending)
+            if self.crashes >= 5:
+                self.check_baseline()
+                self.baseline_checked = True
+            bad = {}
+            for entry in entries:
+                hits = suspects(entry, pending)
+                if len(pending) == 1:
+                    hits = set(pending)
+                if len(hits) == 1:
+                    bad.setdefault(next(iter(hits)), []).append(entry)
             if not bad:
+                # Multiple forms can contain the same literal. Test that subset
+                # separately before assigning a refusal to any of its members.
                 keys = list(pending)
-                mid = len(keys) // 2
+                group = next((hits for entry in entries if 1 < len(hits := suspects(entry, pending)) < len(keys)), None)
+                if group:
+                    keys.sort(key=lambda name: name not in group)
+                mid = len(group) if group else len(keys) // 2
                 accepted = {}
                 for half in (keys[:mid], keys[mid:]):
-                    ok, failed = self.run_batch({n: pending[n] for n in half})
+                    ok, failed = self._batch({n: pending[n] for n in half})
                     accepted.update(ok)
                     refused.update(failed)
                 return accepted, refused
-            for name in bad:
+            for name, messages in bad.items():
+                message = diagnostic("\n".join(messages), self.root)
                 refused[name] = NativeError(stage, message) if stage else message
                 del pending[name]
         return {}, refused
@@ -778,7 +855,7 @@ def paired(session, cases):
         yield rows[c.name]
 
 
-def collect(session, cases, path, size, progress=False):
+def collect(session, cases, path, size, progress=False, retry_errors=False):
     """Checkpoint whole batches so interrupted pairs are never mixed."""
     path.mkdir(exist_ok=True)
     result = []
@@ -786,9 +863,16 @@ def collect(session, cases, path, size, progress=False):
     for start in range(0, len(cases), size):
         chunk = cases[start:start + size]
         checkpoint = path / f"{start}.json"
-        if checkpoint.exists():
-            rows = read(checkpoint)
-        else:
+        rows = read(checkpoint) if checkpoint.exists() else None
+        if rows is not None:
+            if len(rows) != len(chunk) or any(
+                (r["feature"], r["hostKind"], r["label"]) != (c.key, c.host, c.label)
+                or (r["controlSha256"], r["inputSha256"]) not in {
+                    (fo.sha256_text(v.control), fo.sha256_text(v.variant)) for v in (c, *c.alternatives)}
+                for r, c in zip(rows, chunk)
+            ):
+                raise ValueError("checkpoint inputs changed")
+        if rows is None or retry_errors and has_native_error(rows):
             if session is None:
                 raise ValueError("incomplete run")
             initial = session.calls if progress else 0
@@ -803,13 +887,6 @@ def collect(session, cases, path, size, progress=False):
                 eta = mean * calls * remaining / completed
                 print(f"{session.profile.version} {done}/{len(cases)} probes, {session.calls} calls, "
                       f"{mean:.2f} s/call, ETA {eta:.0f}s", flush=True)
-        if len(rows) != len(chunk) or any(
-            (r["feature"], r["hostKind"], r["label"]) != (c.key, c.host, c.label)
-            or (r["controlSha256"], r["inputSha256"]) not in {
-                (fo.sha256_text(v.control), fo.sha256_text(v.variant)) for v in (c, *c.alternatives)}
-            for r, c in zip(rows, chunk)
-        ):
-            raise ValueError("checkpoint inputs changed")
         result.extend(rows)
     return result
 
@@ -1257,6 +1334,14 @@ def open_session(args, info):
     return Native(p, args.work, args.min_free_gb, args.timeout)
 
 
+def has_native_error(value):
+    if isinstance(value, dict):
+        return value.get("status") == "native_error" or any(map(has_native_error, value.values()))
+    if isinstance(value, list):
+        return any(map(has_native_error, value))
+    return False
+
+
 def run(args, meta, plan):
     file = args.work / "manifest.json"
     if file.exists() and read(file) != meta:
@@ -1269,11 +1354,11 @@ def run(args, meta, plan):
             directory = args.work / info["platform"]
             directory.mkdir(exist_ok=True)
             calibration = directory / "noise.json"
-            if calibration.exists():
+            if calibration.exists() and not (args.retry_errors and has_native_error(read(calibration))):
                 session.noise = read(calibration)
             else:
                 save(calibration, calibrate(session, cases))
-            collect(session, cases, directory, meta["batchSize"], progress=True)
+            collect(session, cases, directory, meta["batchSize"], progress=True, retry_errors=args.retry_errors)
         finally:
             session.close()
             print(info["platform"], session.calls, "native calls this invocation")
@@ -1426,10 +1511,10 @@ def reference_difference(case, expected, actual):
                 kind=difference_kind(case, prior, current), expected=prior, observed=current)
 
 
-def compare_reference(session, reference, directory):
+def compare_reference(session, reference, directory, retry_errors=False):
     selected, cases = reference_cases(reference)
     differences = []
-    for case, actual in zip(cases, collect(session, cases, directory, 1), strict=True):
+    for case, actual in zip(cases, collect(session, cases, directory, 1, retry_errors=retry_errors), strict=True):
         expected = selected[case.key]["probes"][case.label]
         delta = reference_difference(case, expected, actual)
         if delta:
@@ -1456,7 +1541,7 @@ def verify(args, meta, plan):
             differences = []
             cases = [c for c in generate(plan, info["xmlVersion"], meta["enums"])
                      if (c.host, c.key) in chosen]
-            rows = collect(session, cases, directory / "sample", 1)
+            rows = collect(session, cases, directory / "sample", 1, retry_errors=args.retry_errors)
             for case, actual in zip(cases, rows, strict=True):
                 expected = records[case.host, case.key]["probes"][case.label]
                 paths = session.noise[case.host]["paths"]
@@ -1468,7 +1553,7 @@ def verify(args, meta, plan):
                           differences=differences)
             failed |= bool(differences)
             if info["platform"] == reference["platform"]:
-                result["phase0"] = compare_reference(session, reference, directory / "phase0")
+                result["phase0"] = compare_reference(session, reference, directory / "phase0", args.retry_errors)
                 failed |= bool(result["phase0"]["differences"])
             checks.append(result)
         finally:
@@ -1549,6 +1634,8 @@ def main(argv=None):
             cmd.add_argument("--ibcmd-root", type=Path, required=True)
             cmd.add_argument("--min-free-gb", type=int, default=5)
             cmd.add_argument("--timeout", type=int, default=180)
+        if action in ("run", "verify"):
+            cmd.add_argument("--retry-errors", action="store_true")
         if action in ("plan", "run", "pilot"):
             cmd.add_argument("--batch-size", type=int, default=300 if action == "pilot" else 75)
             cmd.add_argument("--edt-plugins-dir", type=Path)
