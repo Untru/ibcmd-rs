@@ -286,5 +286,110 @@ class SceneTests(unittest.TestCase):
                 self.assertEqual(record["features"][record["feature"]], "owner", record["feature"])
 
 
+class MergeTests(unittest.TestCase):
+    build = "8.3.27.9999"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.out = root / "out"
+        self.inputs = {}
+        plan = rest.scene_module().plan(rest.inventory(), "all")
+        for scene in ("dynamic-list", "forms", "commands", "values"):
+            features = {k: v for k, v in plan.items() if v.get("scene") == scene}
+            records = [dict(feature=k, hostKind=h, status="measured")
+                       for k, row in features.items() for h in row["hosts"]]
+            platform = dict(platform=self.build, xmlVersion="2.20", compatibilityMode="Version8_3_27",
+                            ibcmdSha256="a" * 64, pathBase=f"Scene {scene}.", insertionPoints={},
+                            bagKeyFeatures={}, stats={"measured": len(records)}, records=records)
+            self.inputs[root / scene] = dict(schemaVersion=5, features=features, platforms=[platform],
+                                             provenance={"probe": scene}, source=dict(
+                                                 product="test", release=self.build, derivation="synthetic"))
+
+    def merge(self):
+        for folder, report in self.inputs.items():
+            folder.mkdir(exist_ok=True)
+            rest.save(folder / f"slim-{self.build}.json", report)
+        rest.main(["merge-scenes", "--in", *map(str, self.inputs), "--out", str(self.out)])
+
+    def test_merge_and_repeat(self):
+        first = next(iter(self.inputs.values()))["platforms"][0]
+        first["records"][0].update(status="not_probed", reason="no accepted shape")
+        first["records"][1].update(status="shape_unproven", attemptCounts={"ignored": 2})
+        first["stats"].update(measured=len(first["records"]) - 2, not_probed=1, shape_unproven=1)
+        self.merge()
+        file = self.out / f"form-oracle-scenes-{self.build}.json"
+        data = file.read_bytes()
+        result = json.loads(data)
+        self.assertEqual(result["source"]["release"], self.build)
+        platform, = result["platforms"]
+        self.assertEqual(platform["platform"], self.build)
+        features = result["features"]
+        self.assertEqual(len(features), 101)
+        self.assertEqual(features[first["records"][0]["feature"]]["reason"], "no accepted shape")
+        self.assertEqual(features[first["records"][1]["feature"]]["reason"], "2 ignored")
+        for key, row in features.items():
+            self.assertNotEqual(row["account"], "stage1")
+            if row["status"] != "measured":
+                self.assertTrue(row["reason"], key)
+                self.assertNotEqual(row["reason"], "stage 2")
+        for folder, report in self.inputs.items():
+            scene = platform["scenes"][folder.name]
+            self.assertEqual(scene["provenance"], report["provenance"])
+            records = report["platforms"][0]["records"]
+            self.assertEqual(scene["records"], records)
+            self.assertIn(rest.encode(records).strip(), data)
+            for record in records:
+                self.assertEqual(features[record["feature"]]["status"], record["status"])
+        self.inputs = dict(reversed(self.inputs.items()))
+        self.merge()
+        self.assertEqual(file.read_bytes(), data)
+
+    def test_one_measured_host_is_enough(self):
+        key = "ValueListItem.checkState"
+        values = next(r for f, r in self.inputs.items() if f.name == "values")["platforms"][0]
+        hosts = [r for r in values["records"] if r["feature"] == key]
+        self.assertEqual(len(hosts), 2)
+        for lost in hosts:
+            for record in hosts:
+                record.update(status="measured")
+                record.pop("reason", None)
+            lost.update(status="no_storage_change", reason="accepted, not stored in this host")
+            self.merge()
+            row = rest.read(self.out / f"form-oracle-scenes-{self.build}.json")["features"][key]
+            self.assertEqual(row["status"], "measured")
+            self.assertNotIn("reason", row)
+
+    def test_duplicate_feature_across_scenes(self):
+        a, b, *_ = self.inputs.values()
+        b["platforms"][0]["records"].append(a["platforms"][0]["records"][0])
+        with self.assertRaisesRegex(ValueError, "feature"):
+            self.merge()
+
+    def test_missing_scene(self):
+        self.inputs.popitem()
+        with self.assertRaisesRegex(ValueError, "scene"):
+            self.merge()
+
+    def test_missing_record(self):
+        next(iter(self.inputs.values()))["platforms"][0]["records"].pop()
+        with self.assertRaisesRegex(ValueError, "missing record"):
+            self.merge()
+
+    def test_extra_build(self):
+        folder = next(iter(self.inputs))
+        folder.mkdir()
+        rest.save(folder / "slim-8.3.27.9998.json", {})
+        with self.assertRaisesRegex(ValueError, "build"):
+            self.merge()
+        self.assertFalse(self.out.exists())
+
+    def test_mismatched_build_facts(self):
+        next(iter(self.inputs.values()))["platforms"][0]["ibcmdSha256"] = "b" * 64
+        with self.assertRaisesRegex(ValueError, "build"):
+            self.merge()
+
+
 if __name__ == "__main__":
     unittest.main()

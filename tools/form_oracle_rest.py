@@ -3599,6 +3599,67 @@ def build(work, meta, out, additional=()):
     (out / "summary.md").write_bytes("\n".join(summary).encode())
 
 
+def merge_scenes(folders, out):
+    files = [{p.name for p in folder.glob("slim-*.json")} for folder in folders]
+    if not files[0] or any(names != files[0] for names in files):
+        raise ValueError("expected the same nonempty set of builds in every results directory")
+    catalogue = inventory()
+    plan = scene_module().plan(catalogue, "all")
+    stage2 = {k: plan[k] for k, row in catalogue.items()
+              if row.get("reason") == "stage 2" and plan[k]["account"] != "stage1"}
+    required = set(scene_module().SCENES) - {"all"}
+    stored = ("measured", "measured_bag", "measured_container", "multi_slot")
+    fields = ("platform", "xmlVersion", "ibcmdSha256", "compatibilityMode")
+    reports = {}
+    for filename in sorted(files[0]):
+        version = filename[len("slim-"):-len(".json")]
+        inputs = [read(folder / filename) for folder in folders]
+        first = inputs[0]
+        source = first["source"]
+        if source["release"] != version or not all(source[k].strip() for k in ("product", "derivation")):
+            raise ValueError(f"invalid source for build {version}")
+        facts = {k: first["platforms"][0][k] for k in fields}
+        profile(version + ":" + facts["xmlVersion"], folders[0])
+        scenes, features = {}, {}
+        for report in inputs:
+            platform, = report["platforms"]
+            if (platform["platform"] != version or any(platform[k] != facts[k] for k in fields)
+                    or report["schemaVersion"] != first["schemaVersion"] or report["source"] != source):
+                raise ValueError(f"inconsistent build facts for {version}")
+            names = {row["scene"] for row in report["features"].values() if row["account"] == "scene"}
+            if len(names) != 1 or not names <= required or names & scenes.keys():
+                raise ValueError(f"expected one distinct scene per directory for {version}")
+            name, = names
+            scene = {k: platform[k] for k in ("pathBase", "insertionPoints", "bagKeyFeatures", "stats", "records")}
+            scenes[name] = dict(scene, provenance=report["provenance"])
+            for record in scene["records"]:
+                key, status = record["feature"], record["status"]
+                if stage2.get(key, {}).get("scene") != name:
+                    raise ValueError(f"feature {key} outside its scene in {version}: {name}")
+                # A feature counts as measured when one of its hosts stores it.
+                # The records keep the status of every host.
+                if key in features and (status not in stored or features[key]["status"] in stored):
+                    continue
+                row = features[key] = dict(stage2[key], status=status)
+                if status not in stored:
+                    row["reason"] = (record.get("reason") or " | ".join(record.get("message", []))
+                                     or ", ".join(f"{n} {s}" for s, n in record.get("attemptCounts", {}).items()))
+                    if not row["reason"]:
+                        raise ValueError(f"missing reason for feature {key} in {version}")
+        if scenes.keys() != required:
+            raise ValueError(f"missing scenes for {version}: {sorted(required - scenes.keys())}")
+        for key, row in stage2.items():
+            if key not in features:
+                if not row.get("reason") or row["reason"] == "stage 2":
+                    raise ValueError(f"missing record for feature {key} in {version}")
+                features[key] = row
+        reports[version] = dict(schemaVersion=first["schemaVersion"], source=source, features=features,
+                                platforms=[dict(facts, scenes=scenes)])
+    out.mkdir(parents=True, exist_ok=True)
+    for version, report in reports.items():
+        save(out / f"form-oracle-scenes-{version}.json", report)
+
+
 def sample(records):
     """Select at least one twentieth of both host pairs and distinct features."""
     measured = [(r["hostKind"], r.get("trialFeature", r["feature"])) for r in records
@@ -3941,7 +4002,13 @@ def main(argv=None):
         if action in ("plan", "run"):
             cmd.add_argument("--scene", choices=scene_module().SCENES,
                              help="collect one scene or all scenes in one work directory")
+    cmd = commands.add_parser("merge-scenes")
+    cmd.add_argument("--in", dest="folders", type=Path, nargs="+", required=True)
+    cmd.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.action == "merge-scenes":
+        merge_scenes(args.folders, args.out)
+        return 0
     if args.action == "pilot" and len(args.platforms) != 1:
         parser.error("pilot requires exactly one build")
     if (getattr(args, "min_free_gb", 0) < 0 or getattr(args, "timeout", 1) < 1
