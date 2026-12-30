@@ -167,3 +167,22 @@ recorded experiments with the current reader and identify both tool versions.
 - **GIVEN** a diagnostic identifies a value without identifying its form
 - **WHEN** only one input contains that value
 - **THEN** the collector tests that input separately before assigning a failure
+
+#### Scenario: Repeated export failure
+
+- **GIVEN** an isolated property has prevented export
+- **WHEN** the collector schedules further values of that property
+- **THEN** unrelated probes run in a separate configuration
+
+#### Scenario: Omitted input
+
+- **GIVEN** the platform accepted the inputs and omitted the property on export
+- **WHEN** the builder compares the stored pairs
+- **THEN** unchanged storage is reported separately from a refusal
+- **AND** measurements with changed storage disclose the omission
+
+#### Scenario: Incomplete domain
+
+- **GIVEN** two accepted values establish a slot and another invocation times out
+- **WHEN** the builder assembles the property
+- **THEN** the measurement retains the two observed values and identifies the missing literal

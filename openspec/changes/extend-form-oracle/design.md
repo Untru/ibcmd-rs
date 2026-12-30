@@ -61,8 +61,8 @@ output directory, manifest.json records the collector sources and builder
 sources. In place, build-manifest.json preserves the original run manifest.
 
 An isolated timeout excludes the same feature in the same host group for
-the rest of collection. Resumed runs restore those decisions from completed
-batches. Indirect diagnostic matches require a separate trial.
+the rest of collection. Isolation decisions are saved before the next
+health check and restored on resume. Indirect diagnostic matches require a separate trial.
 
 Read the inventory once per catalogue key and
 the records once per feature and host within each build. Paths are relative
@@ -113,3 +113,14 @@ every attempt, including retries, to the same budget. A pilot can run out
 of calls when many inputs fail. Report unfinished checks explicitly and
 keep pilot results separate from the collection. Calibrate volatile paths
 with identical inputs across databases and names before measuring changes.
+
+An export failure without a form name triggers a separate trial of matching
+hosts and properties. After a confirmed failure the collector separates that
+feature from unrelated work. An import diagnostic can describe a value error
+even when it mentions the property. A successful sibling with the same XML
+structure distinguishes those cases.
+
+When all accepted inputs are omitted and storage is unchanged, inspect
+accepted_not_exported and shapesTried. The probes retain individual attempts.
+A domain with only rewritten literals has status normalized. Refused enum
+inputs without any positive representation leave the shape unconfirmed.

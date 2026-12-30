@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import json
 import os
 import re
@@ -299,8 +300,48 @@ def compare_export(source, exported, path, additions):
         for i, (a, b) in enumerate(zip(source, children)))
 
 
-def export_delta(case, source, exported, supplied, values):
-    if not values or not supplied or supplied == values:
+def omitted_children(source, exported, tag):
+    """Recognize deletion of a nested input when the parent reverts to the control."""
+    def subset(a, b):
+        if a.tag != b.tag or a.attrib != b.attrib or (a.text or "").strip() != (b.text or "").strip():
+            return False
+        children = iter(a)
+        return all(any(subset(x, y) for x in children) for y in b)
+
+    left = [x for x in source if x.tag.split("}")[-1] == tag]
+    right = [x for x in exported if x.tag.split("}")[-1] == tag]
+    return (len(left) == len(right) == 1 and len(list(left[0].iter())) > len(list(right[0].iter()))
+            and subset(left[0], right[0]))
+
+
+def expanded_types(xml, host):
+    """Resolve QName text in type descriptions with the declarations in scope."""
+    namespaces = {}
+    stream = ET.iterparse(io.StringIO(xml), events=("start-ns", "end-ns", "end"))
+    stack = []
+    for event, item in stream:
+        if event == "start-ns":
+            prefix, uri = item
+            stack.append((prefix, namespaces.get(prefix)))
+            namespaces[prefix] = uri
+        elif event == "end-ns":
+            prefix, previous = stack.pop()
+            namespaces[prefix] = previous
+        elif item.tag.split("}")[-1] == "Type" and item.text and ":" in item.text:
+            prefix, literal = item.text.split(":", 1)
+            if uri := namespaces.get(prefix):
+                item.text = "{" + uri + "}" + literal
+    return target(stream.root, host)
+
+
+def export_delta(case, source, exported, supplied, values, export_xml):
+    if not values or not supplied:
+        return {}
+    if any(y.tag.split("}")[-1] == "Type" for x in source
+           if x.tag.split("}")[-1] == case.tag for y in x.iter()):
+        source = expanded_types(case.variant, case.host)
+        exported = expanded_types(export_xml, case.host)
+    elif supplied == values:
         return {}
     additions = []
     if not case.tag.startswith("@"):
@@ -414,7 +455,13 @@ def measure(case, control, variant, error, noise=()):
             supplied = property_values(supplied_node, case.tag)
             exported = observation["xmlValues"]
             exported_node = target(ET.fromstring(variant["exported_xml"]), case.host)
-            result.update(export_delta(case, supplied_node, exported_node, supplied, exported))
+            if (exported and exported == result["control"]["xmlValues"] and
+                    omitted_children(supplied_node, exported_node, case.tag)):
+                result["xmlExport"] = "omitted"
+                result["omittedChild"] = True
+            else:
+                result.update(export_delta(case, supplied_node, exported_node, supplied, exported,
+                                           variant["exported_xml"]))
         except Uncertain as exc:
             export_error = exc
         full = diff(before, after)
@@ -495,16 +542,41 @@ def common_container(rows):
                 containerValues={k: subtree(v) for k, v in probes.items()})
 
 
+def xml_shape(row):
+    fragment = row.get("xml", "")
+    # Preserve structure and declared value types, discard literal content.
+    shape = re.sub(r">[^<]*<", "><", fragment)
+    shape = re.sub(r'(?<!xsi:type)="[^"]*"', '=""', shape)
+    return row["xmlTag"], row.get("controlSha256"), shape
+
+
+SUCCESSFUL = ("measured", "region", "no_storage_change")
+
+
+def classify_refusal(row, domain):
+    if (row.get("reasonClass") == "XDTO mismatch" and row["status"] == "refused"
+            and any(r["status"] in SUCCESSFUL and xml_shape(r) == xml_shape(row) for r in domain)):
+        return dict(row, reasonClass="bad value")
+    return row
+
+
 def summarize(rows):
     first = rows[0]
+    rows = [classify_refusal(r, rows) for r in rows]
     result = {k: first[k] for k in ("hostKind", "modelType", "xmlTag", "feature")}
     result["probes"] = {r["label"]: {k: v for k, v in r.items() if k not in ("containers", "containerNoise")}
                         for r in rows}
     result["shapeEvidence"] = first.get("shapeEvidence", "repository")
     result["outsideRecord"] = {r["label"]: r["outsideRecord"] for r in rows if r.get("outsideRecord")}
     result["normalized"] = {k: v for r in rows for k, v in r.get("normalized", {}).items()}
-    accepted = [r for r in rows if not r.get("normalized") and
-                r["status"] in ("measured", "region", "no_storage_change")]
+    accepted = [r for r in rows if not r.get("normalized") and r["status"] in SUCCESSFUL]
+    trials = [v for r in rows for v in r.get("attempts", [r])]
+    result["shapesTried"] = sorted({v["xmlTag"] for v in trials})
+    if (first["label"].startswith("enum_")
+            and any(r["status"] == "refused" for r in rows)
+            and all(r["status"] == "refused" or
+                    (r["status"] == "no_storage_change" and r.get("xmlExport") == "omitted") for r in rows)):
+        return dict(result, status="not_probed", reason="no accepted XML shape")
     incomplete = sorted(r["label"] for r in rows if r["status"] in
                         ("native_error", "control_refused", "refused", "not_probed"))
     if incomplete and accepted:
@@ -523,6 +595,8 @@ def summarize(rows):
         if row["status"] == "ambiguous":
             return dict(result, status="ambiguous", reason=row["reason"])
     if all(r["status"] == "not_probed" for r in rows):
+        if "hungHost" in first:
+            result["hungHost"] = first["hungHost"]
         return dict(result, status="not_probed", reason=first["reason"])
 
     # An encoded value need not spell the literal. A stable control and
@@ -568,9 +642,13 @@ def summarize(rows):
     elif values:
         status = "multi_slot" if len(values) > 1 else "measured"
         result["summary"] = "measured_slot"
+    elif not accepted and result["normalized"]:
+        status = "normalized"
     elif not accepted:
         status = "ambiguous"
         result["reason"] = "no unchanged input literal"
+    elif len(accepted) == len(rows) and all(r.get("xmlExport") == "omitted" for r in accepted):
+        status = "accepted_not_exported"
 
     # Omission needs independent evidence that this property is stored.
     omitted = sorted(r["label"] for r in accepted if r["status"] == "no_storage_change"
@@ -622,7 +700,8 @@ def prepare(path, minimum):
 
 def reason_class(text):
     for pattern, reason in (
-        (r"unknown (?:property|element|attribute)|unexpected element|несоответствие свойства и элемента|неизвестн\w* (?:свойство|элемент)|свойство не обнаружено", "unknown property"),
+        (r"несоответствие свойства и элемента данных XDTO", "XDTO mismatch"),
+        (r"unknown (?:property|element|attribute)|unexpected element|неизвестн\w* (?:свойство|элемент)|свойство не обнаружено", "unknown property"),
         (r"unresolved|reference not found|cannot resolve|не найдена ссылка|неизвестная ссылка|неверный путь к полю", "unresolved reference"),
         (r"invalid|bad value|недопустим|неверное значение|ошибка преобразования|"
          r"лексического значения|не соответству\w* простому типу|does not match (?:a |the )?simple type", "bad value"),
@@ -634,8 +713,8 @@ def reason_class(text):
 
 def diagnostic(text, root=None):
     start = r"(?i)(?:file:/{0,3}|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
-    text = re.sub(start + r"""[^:\r\n"'<>]*?(?=:\s)""", "<path>", text)
-    text = re.sub(start + r"""[^:\r\n"'<>]*?\.(?:xml|bsl|1cd|cf|exe|log)\b""", "<path>", text)
+    end = r"""[^:\r\n"'<>]*?(?:\.(?:xml|bsl|1cd|cf|exe|log)\b|(?=:\s))"""
+    text = re.sub(start + end, "<path>", text)
     if root:
         text = re.sub(re.escape(str(root)), "<path>", text, flags=re.I)
     text = re.sub(start + r"""[^\s"'<>]*""", "<path>", text)
@@ -656,7 +735,44 @@ def error_entries(text):
         if part.strip():
             entries.extend(re.split(r"(?im)\n(?=[^\n]*CommonForms[\\/]\w+[\\/]Ext[\\/]Form\.xml)",
                                     part.strip()) if not level else [part.strip()])
-    return entries
+    unique = []
+    for entry in entries:
+        body = re.split(r"(?i)\[ERROR\]\s*", entry, maxsplit=1)[-1]
+        summary = re.match(r"Импорт конфигурации из XML заверш[её]н с ошибкой", body, re.I)
+        if summary and any(re.split(r"(?i)\[ERROR\]\s*", e, maxsplit=1)[-1] in body for e in unique):
+            continue
+        if entry not in unique:
+            unique.append(entry)
+    return unique
+
+
+def crashed(code, message):
+    if not code or re.search(r"\[ERROR\]\s*[^\s\ufffd]", message, re.I):
+        return False
+    return (code < 0 or code >= 2**31 or not message or
+            bool(re.search(r"unexpected termination|crash", message, re.I)))
+
+
+def import_failure(code, message):
+    if crashed(code, message) or (reason_class(message) == "other" and not re.search(
+            r"XDTO|simple type|xml (?:error|parse)|элемент|свойств|недопустим|неверное значение|"
+            r"не найдена ссылка|ошибка (?:разбора|чтения|преобразования)", message, re.I)):
+        raise NativeError("import", message or f"exit {code}")
+    return message
+
+
+def export_suspects(message, pending, cases):
+    words = re.findall(r"\w+", message.casefold())
+    adjacent = set(zip(words, words[1:]))
+    scores = {}
+    for name in pending:
+        if case := cases.get(name):
+            host = case.host.casefold()
+            terms = {case.kind.casefold(), case.tag.lstrip("@").casefold(), case.key.split(".")[-1].casefold()}
+            phrase = any((host, term) in adjacent for term in terms)
+            scores[name] = (phrase, host in words, len(terms.intersection(words)))
+    best = max(scores.values(), default=(False, False, 0))
+    return {n for n, score in scores.items() if any(best) and score == best}
 
 
 def suspects(entry, forms, form_types):
@@ -748,15 +864,28 @@ class Native(fo.IbcmdBatchSession):
         self.form_types = {}
         self.form_cases = {}
         self.hangs = {}
+        self.export_failures = set()
         self.archive = None
 
     def meter(self, path, maximum=None):
         self.counter = path
+        guards = path.with_name("isolation.json")
+        if guards.exists():
+            state = read(guards)
+            self.hangs = {(key, group): host for key, group, host in state["timeouts"]}
+            self.export_failures = set(state["exports"])
         self.previous = read(path) if path.exists() else 0
         if maximum is not None:
             self.limit = maximum - self.previous
         elif not path.exists():
             save(path, 0)
+
+    def save_isolation(self):
+        # Isolation can succeed just before an interrupted health check.
+        if self.counter:
+            save(self.counter.with_name("isolation.json"),
+                 dict(timeouts=sorted((k, g, h) for (k, g), h in self.hangs.items()),
+                      exports=sorted(self.export_failures)))
 
     def reset(self):
         self.initialized = False
@@ -790,8 +919,7 @@ class Native(fo.IbcmdBatchSession):
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                   timeout=self.timeout)
             message = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
-            if result.returncode and (result.returncode < 0 or result.returncode >= 2**31 or
-                                      not message or re.search(r"unexpected termination|crash", message, re.I)):
+            if crashed(result.returncode, message):
                 self.crashes += 1
             else:
                 self.crashes = 0
@@ -848,12 +976,7 @@ class Native(fo.IbcmdBatchSession):
             result = self.invoke(directory, ["create"], "--import", src)
         if result.returncode:
             message = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
-            if result.returncode < 0 or result.returncode >= 2**31 or reason_class(message) == "other" and not re.search(
-                             r"XDTO|simple type|"
-                             r"xml (?:error|parse)|элемент|свойств|недопустим|неверное значение|"
-                             r"не найдена ссылка|ошибка (?:разбора|чтения|преобразования)", message, re.I):
-                raise NativeError("import", message or f"exit {result.returncode}")
-            return {}, message
+            return {}, import_failure(result.returncode, message)
         self.initialized = True
         export.mkdir()
         def perform(operation, path):
@@ -910,7 +1033,16 @@ class Native(fo.IbcmdBatchSession):
     def run_batch(self, forms):
         self.baseline_checked = False
         try:
-            accepted, failed = self._batch(forms)
+            groups = {}
+            for name, xml in forms.items():
+                case = self.form_cases.get(name)
+                key = case.key if case and case.key in self.export_failures else None
+                groups.setdefault(key, {})[name] = xml
+            accepted, failed = {}, {}
+            for group in groups.values():
+                ok, errors = self._batch(group)
+                accepted.update(ok)
+                failed.update(errors)
             if (not self.baseline_checked and failed and not accepted and
                     all(isinstance(e, NativeError) for e in failed.values())):
                 self.check_baseline()
@@ -943,6 +1075,7 @@ class Native(fo.IbcmdBatchSession):
                 stage, error = "timeout", f"exceeded {self.timeout}s"
                 if len(pending) == 1 and (case := self.form_cases.get(next(iter(pending)))):
                     self.hangs[guard_key(case.key, case.host)] = case.host
+                    self.save_isolation()
             except NativeError as exc:
                 stage, error = exc.stage, str(exc).removeprefix(exc.stage + ": ")
             entries = error_entries(error) or ["empty diagnostic"]
@@ -967,6 +1100,10 @@ class Native(fo.IbcmdBatchSession):
                         hints.add(name)
                     else:
                         bad.setdefault(name, []).append(entry)
+            if stage == "export" and not bad and not hints:
+                suspects_by_word = export_suspects(error, pending, self.form_cases)
+                if 0 < len(suspects_by_word) < len(pending):
+                    hints = suspects_by_word
             if hints and not bad:
                 accepted = {}
                 for name in sorted(hints):
@@ -990,6 +1127,9 @@ class Native(fo.IbcmdBatchSession):
                 return accepted, refused
             for name, messages in bad.items():
                 message = diagnostic("\n".join(messages), self.root)
+                if stage == "export" and (case := self.form_cases.get(name)):
+                    self.export_failures.add(case.key)
+                    self.save_isolation()
                 refused[name] = NativeError(stage, message) if stage else message
                 del pending[name]
         return {}, refused
@@ -1167,7 +1307,9 @@ def attempt_details(row):
 
 
 def finish_shape(row, attempts, decided):
-    if not decided and "controlBodySha256" in row:
+    if (not decided and "controlBodySha256" in row and
+            not (row["status"] == "no_storage_change" and row.get("xmlExport") == "omitted"
+                 and not any(v.get("xmlExport") == "present" for v in attempts))):
         row.update(status="not_probed", reason="no accepted XML shape")
     row["attempts"] = attempts
 
@@ -1285,6 +1427,8 @@ def collect(session, cases, path, size, progress=False, retry_errors=False):
                       f"{mean:.2f} s/call, ETA {eta:.0f}s", flush=True)
         if session is not None and "hangs" in vars(session):
             for row in rows:
+                if row.get("stage") == "export":
+                    session.export_failures.add(row["feature"])
                 if row.get("stage") == "timeout":
                     host = row["hostKind"]
                     session.hangs.setdefault(guard_key(row["feature"], host), host)
@@ -1296,7 +1440,7 @@ def collect(session, cases, path, size, progress=False, retry_errors=False):
 CANDIDATES = {
     "ButtonRepresentation": "Auto Text Picture PictureAndText TextAndPicture",
     "PictureBackgroundShowMode": "Auto DontShow Always Show Never OnHover",
-    "PictureSize": "Auto RealSize Stretch Proportionally Fit Tile Center Normal",
+    "PictureSize": "Stretch Proportionally RealSize AutoSize Tile",
     "OnMainServerUnavalableBehavior": "Auto MakeDisable DontChange Disable Hide Show Enable",
     "FillChecking": "DontCheck ShowError Auto",
     "FormElementCommandBarLocation": "Auto None Top Bottom Left Right",
@@ -1308,7 +1452,7 @@ CANDIDATES = {
     "DefaultRepresentation": "Auto Text Picture PictureAndText",
     "InterfaceType": "Any Taxi Standard",
     "DataCompositionComplexSettingsViewMode": "Auto Normal Usual Extended Quick Simple",
-    "DataCompositionSettingsViewMode": "Auto Normal Usual Extended Quick Simple",
+    "DataCompositionSettingsViewMode": "All QuickAccess",
 }
 
 
@@ -1388,7 +1532,7 @@ def scalar(tag, kind, enums):
         "Date": ["2028-02-16T00:00:00", "2030-04-18T00:00:00"],
         "Shortcut": ["Ctrl+F6", "Shift+F7"],
         "int": ["7", "13", "0"],
-        "double": ["7.5", "13.25"],
+        "double": ["7", "13"],
         "String": ["OracleProbeStr", "OtherProbeStr"],
     }
     if kind in values:
@@ -1396,7 +1540,7 @@ def scalar(tag, kind, enums):
     alternatives = {
         "Color": ("#123456", "#654321"),
         "Font": ('height="12"', 'height="16"'),
-        "Picture": ("StdPicture.Refresh", "StdPicture.Add"),
+        "Picture": ("StdPicture.Refresh", "StdPicture.Print"),
     }
     if kind == "Border":
         return [("border", f'<{tag} ref="style:ControlBorder"/>'), ("border2", f'<{tag} ref="0"/>')]
@@ -1480,7 +1624,7 @@ def structured(key, host, tag, kind, enums):
             picture = ""
             title = "Label" + suffix if key.endswith(".presentation") else "Label"
             if key.endswith(".picture"):
-                ref = "Refresh" if suffix == "A" else "Add"
+                ref = "Refresh" if suffix == "A" else "Print"
                 picture = f"<Picture><xr:Ref>StdPicture.{ref}</xr:Ref></Picture>"
             entries.append((suffix, choice_item(value, title, picture)))
         return wrapped(entries)
@@ -2091,7 +2235,9 @@ def verify(args, meta, plan):
             completed = set()
             for case, actual in replay(session, cases, directory / "sample", 30, args.retry_errors):
                 completed.add(case.name)
-                expected = records[case.host, case.key]["probes"][case.label]
+                domain = records[case.host, case.key]["probes"]
+                expected = domain[case.label]
+                actual = classify_refusal(actual, domain.values())
                 paths = calibration_for(session.noise, case.host, actual["controlSha256"])["paths"]
                 if comparable(expected, paths) != comparable(actual, paths):
                     differences.append(dict(feature=case.key, hostKind=case.host, label=case.label,
