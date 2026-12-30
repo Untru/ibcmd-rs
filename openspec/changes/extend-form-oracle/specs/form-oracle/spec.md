@@ -19,7 +19,7 @@ unambiguous measurements as wire mappings.
 
 - **GIVEN** multiple equally good alignments after insertion
 - **WHEN** the evidence is assembled
-- **THEN** the result is ambiguous and no wire mapping is published
+- **THEN** the region retains its range of possible starts and no unconfirmed slot is published
 
 #### Scenario: Unsafe work directory
 
@@ -38,3 +38,21 @@ and matching reference data.
 - **GIVEN** a sampled value that changes in isolation
 - **WHEN** verification runs
 - **THEN** the difference identifies the affected feature and verification fails
+
+### Requirement: Pilot
+
+The pilot SHALL exercise controls and representative properties on one
+build within forty native invocations, counting failures and retries.
+
+#### Scenario: Preliminary measurement
+
+- **GIVEN** a supported build and a writable marked directory
+- **WHEN** a pilot runs
+- **THEN** the table reports outcomes, diagnostic details and call timing
+- **AND** no pilot observation enters the full collection
+
+#### Scenario: Multiple builds
+
+- **GIVEN** two requested builds
+- **WHEN** a pilot starts
+- **THEN** argument validation fails before writing files or invoking the platform

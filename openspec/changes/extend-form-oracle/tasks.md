@@ -5,3 +5,8 @@
 - [x] 3. Generate scalar and structured probes across hosts (#1622).
 - [x] 4. Check reproducible assembly and replay with a synthetic writer (#1622).
 - [ ] 5. Collect native evidence and review replay differences (#1622).
+- [x] 6. Check record identity, surrounding changes and region evidence (#1622).
+- [ ] 7. Exercise XML variants, refusals and normalization (#1622).
+- [ ] 8. Exercise native failures and control calibration (#1622).
+- [ ] 9. Check replay checkpoints, provenance and per-build output (#1622).
+- [ ] 10. Exercise pilot coverage and the process limit (#1622).

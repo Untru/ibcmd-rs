@@ -83,7 +83,7 @@ def inventory():
             old = prior.get(cls, {}).get(name)
             group = "C" if old is None else "phase0" if "probes" in old else groups[old["status"]]
             row = plan[key] = dict(group=group, modelType=kind, hosts=[], account="supplement",
-                                   xmlTag=xml_tag(key, name))
+                                   xmlTag=xml_tag(key, name), collection=feature["upperBound"] is None)
             if group == "phase0":
                 row["account"] = "phase0"
                 # Repeat sparse domains and lists at the original generator's cap.
@@ -118,33 +118,6 @@ def wire(value):
     return value.to_compact() if isinstance(value, fo.BraceString) else value
 
 
-def align(left, right):
-    """Minimum edit alignment. Backtrack only if the whole optimum is unique."""
-    costs = [list(range(len(right) + 1))]
-    for i, a in enumerate(left, 1):
-        row = [i]
-        for j, b in enumerate(right, 1):
-            row.append(min(row[-1] + 1, costs[-1][j] + 1,
-                           costs[-1][j - 1] + (a != b)))
-        costs.append(row)
-    i, j = len(left), len(right)
-    pairs = []
-    while i or j:
-        steps = []
-        if i and j and costs[i-1][j-1] + (left[i-1] != right[j-1]) == costs[i][j]:
-            steps.append((1, 1))
-        if i and costs[i-1][j] + 1 == costs[i][j]:
-            steps.append((1, 0))
-        if j and costs[i][j-1] + 1 == costs[i][j]:
-            steps.append((0, 1))
-        if len(steps) != 1:
-            raise Uncertain("multiple optimal list alignments")
-        di, dj = steps[0]
-        i, j = i - di, j - dj
-        pairs.append((i if di else None, j if dj else None))
-    return reversed(pairs)
-
-
 def diff(left, right, path=""):
     if left == right:
         return []
@@ -153,51 +126,60 @@ def diff(left, right, path=""):
     if len(left) == len(right):
         return [d for i, (a, b) in enumerate(zip(left, right))
                 for d in diff(a, b, f"{path}[{i}]")]
-    length = dict(path=path + ".len", control=str(len(left)), probe=str(len(right)))
-    changes = [length]
-    for i, j in align(left, right):
-        if i is None or j is None:
-            index = j if i is None else i
-            spans = length.setdefault("inserted" if i is None else "deleted", [])
-            if spans and spans[-1][-1] == index:
-                spans[-1][-1] += 1
-            else:
-                spans.append([index, index + 1])
-            changes.append(dict(path=f"{path}[{index}]",
-                                control="<absent>" if i is None else wire(left[i]),
-                                probe="<absent>" if j is None else wire(right[j])))
-        else:
-            changes.extend(diff(left[i], right[j], f"{path}[{j}]"))
-    return changes
+    # Count both edges independently. An overlap admits several placements.
+    limit = min(len(left), len(right))
+    prefix = next((i for i in range(limit) if left[i] != right[i]), limit)
+    suffix = next((i for i in range(limit) if left[-1-i] != right[-1-i]), limit)
+    start = min(prefix, limit - suffix)
+    a, b = left[start:len(left)-suffix], right[start:len(right)-suffix]
+    return [dict(kind="region", path=path, start=start, slide=[start, prefix],
+                 controlLength=len(a), probeLength=len(b), control=wire(a), probe=wire(b))]
 
 
-def locate(tree, host, identifier):
-    """Match a direct name with a direct id or a composite (id, GUID)."""
+def walk(tree, path=""):
+    yield path, tree
+    if isinstance(tree, list):
+        for i, child in enumerate(tree):
+            yield from walk(child, f"{path}[{i}]")
+
+
+def record(tree, host, identifier):
     if host == "Form":
         if isinstance(tree, list) and tree:
             revision, *contents = tree
             if isinstance(revision, str) and contents:
                 form, *_ = contents
                 if isinstance(form, list):
-                    return form
+                    return next((p, node) for p, node in walk(tree) if node is form)
         raise Uncertain("unknown form envelope")
 
-    def candidates(node):
-        if not isinstance(node, list):
-            return
-        if fo.BraceString("ProbeTarget") in node and any(
-            x == identifier or (isinstance(x, list) and len(x) == 2 and x[0] == identifier
-                                and isinstance(x[1], str) and fo.UUID_RE.fullmatch(x[1]))
-            for x in node
-        ):
-            yield node
-        for child in node:
-            yield from candidates(child)
+    def matches(node):
+        if not isinstance(node, list) or fo.BraceString("ProbeTarget") not in node:
+            return False
+        if host == "Parameter":
+            return identifier is None and any(isinstance(x, list) and x
+                                               and x[0] == fo.BraceString("Pattern") for x in node)
+        if not identifier:
+            return False
+        if host == "Attribute":
+            return [identifier] in node
+        if host == "Column":
+            return identifier in node
+        return any(x == identifier or
+                   (isinstance(x, list) and len(x) == 2 and x[0] == identifier
+                    and isinstance(x[1], str) and fo.UUID_RE.fullmatch(x[1]))
+                   for x in node)
 
-    matches = list(candidates(tree))
-    if len(matches) != 1:
-        raise Uncertain(f"{len(matches)} records with matching name and id")
-    return matches[0]
+    hits = [(path, node) for path, node in walk(tree) if matches(node)]
+    if not hits:
+        raise Uncertain("record not found")
+    if len(hits) != 1:
+        raise Uncertain("multiple matching records")
+    return hits[0]
+
+
+def locate(tree, host, identifier):
+    return record(tree, host, identifier)[1]
 
 
 @dataclass(frozen=True)
@@ -231,15 +213,36 @@ def observe(item, case, source):
     if not raw.strip().endswith("}") or "\ufffd" in raw:
         raise RuntimeError("missing or damaged form body")
     identifier = target(ET.fromstring(source), case.host).get("id")
-    node = locate(fo.parse_brace_ast(raw), case.host, identifier)
+    tree = fo.parse_brace_ast(raw)
     exported = target(ET.fromstring(item["exported_xml"]), case.host)
     order = [x.tag.split("}")[-1] for x in exported]
     values = [ET.tostring(x, encoding="unicode").strip() if len(x) or x.attrib
               else (x.text or "") for x in exported if x.tag.split("}")[-1] == case.tag]
     if case.tag.startswith("@") and case.tag[1:] in exported.attrib:
         values = [exported.get(case.tag[1:])]
-    return node, dict(bodySha256=fo.sha256_text(raw), tagOrder=order,
+    return tree, identifier, dict(bodySha256=fo.sha256_text(raw), tagOrder=order,
                       xmlExport="present" if values else "omitted", xmlValues=values)
+
+
+def marker(case, before, after, prefix, change):
+    """Only a literal from the changed input can witness a newly added value."""
+    if len(set(change["slide"])) != 1:
+        return None
+    literal = case.label.removeprefix("enum_")
+    if not literal or not re.search(r'(?:>|")' + re.escape(literal) + r'(?:<|")', case.fragment) or literal in ("true", "false"):
+        return None
+    def matches(tree):
+        return [(p, wire(x)) for p, x in walk(tree)
+                if x == literal or x == fo.BraceString(literal)]
+    hits = matches(after)
+    if len(hits) != 1 or matches(before):
+        return None
+    path, value = hits[0]
+    start = change["start"]
+    if any(path.startswith(prefix + change["path"] + f"[{i}]")
+           for i in range(start + change["controlLength"], start + change["probeLength"])):
+        return dict(path=path[len(prefix):], probe=value, control="<absent>")
+    return None
 
 
 def measure(case, control, variant, error):
@@ -254,17 +257,30 @@ def measure(case, control, variant, error):
     if error:
         return dict(result, status="refused", message=error)
     try:
-        before, result["control"] = observe(control, case, case.control)
-        after, observation = observe(variant, case, case.variant)
+        before, left_id, result["control"] = observe(control, case, case.control)
+        after, right_id, observation = observe(variant, case, case.variant)
         result.update(observation)
-        try:
-            changes = diff(before, after)
-        except Uncertain:
-            result.update(controlRecord=wire(before), probeRecord=wire(after))
-            raise
+        whole = diff(before, after)
+        result["outsideRecord"] = whole
+        left, a = record(before, case.host, left_id)
+        right, b = record(after, case.host, right_id)
+        if left != right:
+            raise Uncertain("record moved")
+        outside = [d for d in whole if not d["path"].startswith(left)]
+        changes = diff(a, b)
+        result.update(outsideRecord=outside, diffs=changes)
+        regions = [d for d in changes if d.get("kind") == "region"]
+        for region in regions:
+            witness = marker(case, before, after, left, region)
+            if witness:
+                region["marker"] = witness
+        if regions or any(d.get("kind") == "region" for d in outside):
+            return dict(result, status="region")
+        if outside and not changes:
+            raise Uncertain("only outside record changed")
     except Uncertain as exc:
         return dict(result, status="ambiguous", reason=str(exc))
-    return dict(result, status="measured" if changes else "no_storage_change", diffs=changes)
+    return dict(result, status="measured" if changes else "no_storage_change")
 
 
 def summarize(rows):
@@ -272,6 +288,7 @@ def summarize(rows):
     result = {k: first[k] for k in ("hostKind", "modelType", "xmlTag", "feature")}
     result["probes"] = {r["label"]: r for r in rows}
     control, values, defaults = {}, {}, []
+    markers = {}
     errors = set()
     reason = None
     for row in rows:
@@ -282,10 +299,18 @@ def summarize(rows):
         elif row["status"] == "no_storage_change" and row["xmlExport"] == "omitted":
             defaults.append(row["label"])
         for change in row.get("diffs", []):
+            if change.get("kind") == "region":
+                token = change.get("marker")
+                if token:
+                    markers.setdefault(token["path"], {})[row["label"]] = token["probe"]
+                continue
             path = change["path"]
             if control.setdefault(path, change["control"]) != change["control"]:
                 reason = "inconsistent control wires"
             values.setdefault(path, {})[row["label"]] = change["probe"]
+    for path, tokens in markers.items():
+        if len(set(tokens.values())) >= 2 and path not in values:
+            control[path], values[path] = "<absent>", tokens
     if reason:
         return dict(result, status="ambiguous", reason=reason)
     if all(r["status"] == "refused" for r in rows):
@@ -295,6 +320,8 @@ def summarize(rows):
         status = "multi_slot" if len(values) > 1 else "measured"
         result["summary"] = "measured_slot"
     # Uniform omission can also mean that the host ignores the tag entirely.
+    if any(row["status"] == "region" for row in rows):
+        status = "region"
     if not values or len(defaults) != 1:
         defaults = []
     if first["modelType"] in ("boolean", "Boolean"):
@@ -369,6 +396,20 @@ class Native(fo.IbcmdBatchSession):
                               env=dict(os.environ, TEMP=str(self.root), TMP=str(self.root)),
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                               timeout=self.timeout)
+
+    def _write_config_tree(self, src_dir, forms):
+        super()._write_config_tree(src_dir, forms)
+        # Keep the second language in controls as well as multilingual variants.
+        languages = src_dir / "Languages"
+        english = (languages / "English.xml").read_text(encoding="utf-8-sig")
+        uid = uuid.uuid5(uuid.NAMESPACE_URL, "form-oracle/German")
+        german = re.sub(r'uuid="[^"]+"', f'uuid="{uid}"', english)
+        (languages / "German.xml").write_text(
+            german.replace(">English<", ">German<").replace(">en<", ">de<"), encoding="utf-8-sig")
+        config = src_dir / "Configuration.xml"
+        xml = config.read_text(encoding="utf-8-sig")
+        xml = xml.replace("<ChildObjects>", "<ChildObjects><Language>German</Language>")
+        config.write_text(xml, encoding="utf-8-sig")
 
     def attempt(self, directory, forms):
         src, cf, export = directory / "src", directory / "out.cf", directory / "export"
@@ -665,6 +706,10 @@ def context(key, host, tag, kind):
     if key in ("FormChoiceParameterLink.datapath", "FormTypeLink.datapath"):
         attrs += attr("DataControl", 53, "xs:string")
         siblings += '<InputField name="SourceControl" id="63"><DataPath>DataControl</DataPath></InputField>'
+    if key == "AbstractDataPath.segments":
+        attrs += ('<Attribute name="DataRows" id="54"><Type><v8:Type>v8:ValueTable</v8:Type></Type>'
+                  '<Columns><Column name="Cell" id="55"><Type><v8:Type>xs:string</v8:Type></Type>'
+                  '</Column></Columns></Attribute>')
     return attrs, commands, siblings
 
 
@@ -719,6 +764,28 @@ def render(key, host, version, tag, kind, fragment):
         "INSERT_HERE", fragment)
 
 
+def collection_samples(key, host, tag, kind, samples):
+    # Two singleton alternatives keep value and cardinality independent.
+    (_, first), (_, second) = samples[:2]
+    opening, closing = f"<{tag}>", f"</{tag}>"
+    if key == "AbstractDataPath.segments":
+        return samples + [("nested", "<DataPath>DataRows.Cell</DataPath>")]
+    if key == "FormChoiceListDesTimeValue.presentation":
+        extra = localized("Bravo").replace(">en<", ">de<")
+        return samples + [("pair", first.replace("</xr:Presentation>", extra + "</xr:Presentation>"))]
+    a = first.removeprefix(opening).removesuffix(closing)
+    b = second.removeprefix(opening).removesuffix(closing)
+    if kind == "LocalStringMapEntry":
+        b = b.replace(">en<", ">de<")
+    if kind == "EventHandler":
+        before, after = event_names(host)[:2]
+        b = b.replace(f'name="{before}"', f'name="{after}"')
+    b = b.replace('id="71"', 'id="72"').replace('id="81"', 'id="82"')
+    b = b.replace("Filter.Owner", "Filter.Other")
+    label = "Source" if tag == "ChoiceParameterLinks" else "pair"
+    return samples + [(label, opening + a + b + closing)]
+
+
 def generate(plan, version, enums):
     cases = []
     for key, row in sorted(plan.items()):
@@ -726,7 +793,10 @@ def generate(plan, version, enums):
         for host in row["hosts"]:
             args = key, host, version, tag, kind
             control = render(*args, baseline(key, host))
-            for label, xml in structured(key, host, tag, kind, enums):
+            samples = structured(key, host, tag, kind, enums)
+            if row.get("collection"):
+                samples = collection_samples(key, host, tag, kind, samples)
+            for label, xml in samples:
                 variant = render(*args, xml)
                 cases.append(Case(key, host, kind, tag, label, xml, control, variant))
     if len({c.name for c in cases}) != len(cases):

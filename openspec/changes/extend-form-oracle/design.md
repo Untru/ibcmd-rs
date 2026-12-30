@@ -46,3 +46,17 @@ cannot establish a default.
 Verify runs each selected value in isolation. Include the first reference
 build in the collection to also check the phase 0 sample. Inspect verify.json
 for each difference. Verification returns a failing exit code on differences.
+
+## Evidence boundaries
+
+Keep the matched record's coordinate system for consumers. Record other
+changes from the envelope root. Edit distance can align a counter with an
+inserted value, so keep the complete changed interval and its possible
+placements. Only a unique probe token that moves with a second value can
+identify an entry within it.
+
+A pilot groups representative inputs to limit process launches. Charge
+every attempt, including retries, to the same budget. A pilot can run out
+of calls when many inputs fail. Report unfinished checks explicitly and
+keep pilot results separate from the collection. Calibrate volatile paths
+with identical inputs across databases and names before measuring changes.

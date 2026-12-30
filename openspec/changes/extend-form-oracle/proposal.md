@@ -9,3 +9,7 @@ A single control cannot establish where a shared property works.
 
 Add an independent Python planner, native measurement runner, evidence
 builder and replay check. Keep the published matrix immutable.
+
+Run a bounded diagnostic sample before collecting a matrix. Preserve
+structural changes, distinguish unstable controls from probe effects, and
+allow replay to resume after a failed native invocation.

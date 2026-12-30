@@ -35,10 +35,11 @@ class PlanTests(unittest.TestCase):
 class DiffTests(unittest.TestCase):
     def test_middle_and_ambiguous(self):
         changes = rest.diff(["a", "b", "c"], ["a", "x", "y", "b", "c"])
-        self.assertEqual([d["probe"] for d in changes], ["5", "x", "y"])
-        self.assertEqual(changes[0]["inserted"], [[1, 3]])
-        with self.assertRaises(rest.Uncertain):
-            rest.diff(["a"], ["a", "a"])
+        self.assertEqual(changes, [dict(path="", start=1, controlLength=0, probeLength=2,
+                                       control="{}", probe="{x,y}", slide=[1, 1], kind="region")])
+        repeated, = rest.diff(["a"], ["a", "a"])
+        self.assertEqual(repeated["slide"], [0, 1])
+        self.assertEqual(repeated["probe"], "{a}")
 
     def test_full_diff_and_guid(self):
         before = ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"] * 40
@@ -229,8 +230,14 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(rest.fo.UUID_RE.fullmatch(v)
                             for v in mapping("Button", "Button.commandName").values()))
         width = props["Button", "Group.width"]
-        self.assertEqual(width["status"], "multi_slot")
-        self.assertEqual(len(width["slotPaths"]), 2)
+        self.assertEqual(width["status"], "region")
+        self.assertEqual(width["slotPaths"], [])
+        self.assertEqual(width["probes"]["7"]["diffs"], [
+            dict(path="[2][1]", start=1, controlLength=0, probeLength=1,
+                 control="{}", probe="{extra}", slide=[1, 1], kind="region")])
+        self.assertEqual(props["Button", "Visible.visible"]["slotPaths"], ["[2][4]"])
+        self.assertEqual(props["Button", "Button.commandName"]["slotPaths"], ["[2][3]"])
+        self.assertEqual(props["Button", "Button.representation"]["slotPaths"], ["[2][5]"])
         self.assertEqual(rest.main(["verify", *self.native]), 0)
 
     def test_interference(self):
@@ -292,3 +299,100 @@ class NestedTests(unittest.TestCase):
             else:
                 self.assertIn("<Event name=", c.control)
             self.assertNotEqual(c.control, c.variant)
+
+
+class BodyTests(unittest.TestCase):
+    def row(self, before, after, host="Form", label="Alpha"):
+        xml = rest.render("Fake.value", host, "2.22", "Value", "String", "")
+        case = rest.Case("Fake.value", host, "String", "Value", label,
+                         f"<Value>{label}</Value>", xml, xml)
+        def output(body):
+            return dict(raw_body=body, exported_xml=xml)
+        return rest.measure(case, output(before), output(after), None)
+
+    def test_whole_body(self):
+        a = '{rev,{bag,{41,"ProbeTarget",a}},module,{tail}}'
+        b = a.replace("tail", "other")
+        for host in ("Form", "InputField"):
+            row = self.row(a, b, host)
+            self.assertEqual(row["status"], "ambiguous")
+            self.assertEqual(row["outsideRecord"], [dict(path="[3][0]", control="tail", probe="other")])
+            self.assertEqual(row["diffs"], [])
+            self.assertEqual(rest.summarize([row])["status"], "ambiguous")
+            both = self.row(a, b.replace(",a}", ",b}"), host)
+            self.assertEqual(both["outsideRecord"], row["outsideRecord"])
+            self.assertEqual(both["diffs"][0]["path"], "[1][2]" if host == "Form" else "[2]")
+
+    def test_record_shapes(self):
+        guid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        for host, prefix in (("Attribute", "r,{41},0"), ("Column", "r,41,0"),
+                             ("Command", "r,{41," + guid + "}"), ("Parameter", "r"),
+                             ("InputField", "r,{41," + guid + "},0")):
+            ident = None if host == "Parameter" else "41"
+            raw = '{' + prefix + ',"ProbeTarget",{"Pattern",{"S"}},0}'
+            record = rest.fo.parse_brace_ast(raw)
+            self.assertIs(rest.locate([[rest.fo.BraceString("ProbeTarget")], record], host, ident), record)
+            with self.assertRaisesRegex(rest.Uncertain, "not found"):
+                rest.locate([], host, ident)
+            with self.assertRaisesRegex(rest.Uncertain, "multiple"):
+                rest.locate([record, record], host, ident)
+        with self.assertRaises(rest.Uncertain):
+            rest.locate(rest.fo.parse_brace_ast('{9,{99},41,"ProbeTarget"}'), "Attribute", "41")
+
+    def test_no_alignment_guess(self):
+        for before, after, start in (("1,0", '1,1,{"en","Alpha"}', 1),
+                                     ("0", "1,g,h", 0), ("0", '1,0,"x"', 0)):
+            row = self.row("{r,{{" + before + "},fixed}}", "{r,{{" + after + "},fixed}}")
+            self.assertEqual(row["status"], "region")
+            change, = row["diffs"]
+            self.assertEqual((change["path"], change["start"], change["controlLength"],
+                              change["probeLength"]), ("[0]", start, 1, 3 if not start else 2))
+            self.assertEqual(rest.summarize([row])["slotPaths"], [])
+
+    def test_marker_requires_unique_confirmation(self):
+        rows = [self.row("{r,{a,{l,r},z}}", '{r,{a,{l,{x,"' + label + '"},r},z}}', label=label)
+                for label in ("Alpha", "Bravo")]
+        self.assertEqual(rest.summarize(rows[:1])["slotPaths"], [])
+        summary = rest.summarize(rows)
+        self.assertEqual(summary["slotPaths"], ["[1][1][1]"])
+        self.assertEqual(summary["wireValuesByPath"]["[1][1][1]"],
+                         {"Alpha": '"Alpha"', "Bravo": '"Bravo"'})
+        duplicate = self.row("{r,{a,{l,r},z}}", '{r,{a,{l,{"Bravo","Bravo"},r},z}}', label="Bravo")
+        self.assertEqual(rest.summarize([rows[0], duplicate])["slotPaths"], [])
+
+    def test_long_paths_after_insertion(self):
+        a = "{r,{{l,r},{" + ",".join(["a"] * 40) + "}}}"
+        b = "{r,{{l,x,r},{" + ",".join(["b"] * 40) + "}}}"
+        row = self.row(a, b)
+        self.assertEqual([d["path"] for d in row["diffs"]],
+                         ["[0]"] + [f"[1][{i}]" for i in range(40)])
+        self.assertEqual(rest.summarize([row])["slotPaths"], sorted(
+            f"[1][{i}]" for i in range(40)))
+
+    def test_ambiguous_never_published(self):
+        row = self.row('{r,{{41,"ProbeTarget",a}}}', '{r,{{41,"ProbeTarget",b},{41,"ProbeTarget",c}}}',
+                       "InputField")
+        self.assertEqual(row["status"], "ambiguous")
+        summary = rest.summarize([row])
+        self.assertEqual(summary["status"], "ambiguous")
+        self.assertNotIn("summary", summary)
+
+    def test_counter_and_marker(self):
+        for literals in (("73", "91"), (str(rest.uuid.uuid4()), str(rest.uuid.uuid4()))):
+            rows = [self.row("{r,{{0}}}", "{r,{{1," + token + "}}}", label=token)
+                    for token in literals]
+            self.assertEqual(rest.summarize(rows)["slotPaths"], ["[0][1]"])
+
+    def test_collections(self):
+        keys = {"Form.attributes": "Attribute", "Form.parameters": "Parameter",
+                "Form.formCommands": "Command", "InputFieldExtInfo.choiceList": "Item",
+                "InputFieldExtInfo.choiceParameterLinks": "Link", "FormAttribute.columns": "Column",
+                "EventHandlerContainer.handlers": "Event", "Titled.title": "item"}
+        plan = {k: dict(v, hosts=v["hosts"][:1]) for k, v in rest.inventory().items() if k in keys}
+        cases = rest.generate(plan, "2.22", rest.domains())
+        for key, node in keys.items():
+            with self.subTest(key=key):
+                def count(xml):
+                    return sum(x.tag.split("}")[-1] == node for x in rest.ET.fromstring(xml).iter())
+                sizes = {count(xml) for c in cases if c.key == key for xml in (c.control, c.variant)}
+                self.assertEqual(sizes, {0, 1, 2})
