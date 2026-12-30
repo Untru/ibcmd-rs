@@ -22,11 +22,12 @@ stage. The control's own value is published with what its export shows for it.
 
 from __future__ import annotations
 
-import difflib
 import hashlib
+import re
 import struct
 import tempfile
 import uuid
+import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 
@@ -49,16 +50,16 @@ FEATURES = {
                                           cell=("20", 12), values=("0", "1")),
     "ColumnGroupExtInfo.fixInCard": dict(host="ColumnGroup", tag="FixInCard",
                                          cell=("20", 13), values=("0", "1", "2", "3")),
-    "RowActionsPanel.fillStdCommands": dict(host="RowActionsPanel", tag="FillStdCommands",
+    "RowActionsPanel.fillStdCommands": dict(host="RowActionsPanel", owner="AutoCommandBar", tag="FillStdCommands",
                                             cell=("20", 1), values=("0", "1", "2")),
     "SelectedItemsActionsPanel.fillStdCommands": dict(
-        host="SelectedItemsActionsPanel", tag="FillStdCommands",
+        host="SelectedItemsActionsPanel", owner="AutoCommandBar", tag="FillStdCommands",
         cell=("20", 1), values=("0", "1", "2")),
     "SelectedItemsActionsPanel.horizontalAlign": dict(
-        host="SelectedItemsActionsPanel", tag="HorizontalAlign",
+        host="SelectedItemsActionsPanel", owner="AutoCommandBar", tag="HorizontalAlign", exportTag="HAlign",
         cell=("20", 2), values=("0", "1", "2")),
     "SelectedItemsActionsPanel.appearanceMode": dict(
-        host="SelectedItemsActionsPanel", tag="AppearanceMode",
+        host="SelectedItemsActionsPanel", owner="AutoCommandBar", tag="AppearanceMode",
         cell=("20", 3), values=("0", "1", "2")),
 }
 
@@ -199,17 +200,19 @@ def node_at(tree, path):
     return tree
 
 
-def record_path(tree, name, path=()):
-    """The path of the record whose direct member is the quoted name."""
-    if isinstance(tree, list):
-        if len(tree) > 5 and any(not isinstance(x, list) and leaf(x).strip('"') == name
-                                 for x in tree):
-            return path
-        for index, child in enumerate(tree):
-            found = record_path(child, name, path + (index,))
-            if found is not None:
-                return found
-    return None
+def record_path(tree, name):
+    """A name must identify exactly one record, even before a transplant."""
+    def matches(node, path):
+        if isinstance(node, list):
+            for i, child in enumerate(node):
+                if isinstance(child, fo.BraceString) and child.value == name and len(node) > 5:
+                    yield path
+                yield from matches(child, path + (i,))
+
+    paths = list(matches(tree, ()))
+    if len(paths) != 1 or not paths[0]:
+        raise ValueError(f"expected one record of {name}, found {len(paths)}")
+    return paths[0]
 
 
 def holds_kind(tree, index, kind):
@@ -224,16 +227,10 @@ def holds_kind(tree, index, kind):
             and len(child) > 20 and not isinstance(child[5], list) and leaf(child[5]) == kind)
 
 
-def kind_path(tree, kind, path=()):
-    """The first record of one kind that its owner's flag announces."""
-    if isinstance(tree, list):
-        for index, child in enumerate(tree):
-            if holds_kind(tree, index, kind):
-                return path + (index,)
-            found = kind_path(child, kind, path + (index,))
-            if found is not None:
-                return found
-    return None
+def has_panel(tree, kind):
+    """A panel elsewhere contradicts a claim of absence at its declared place."""
+    return isinstance(tree, list) and any(
+        holds_kind(tree, i, kind) or has_panel(child, kind) for i, child in enumerate(tree))
 
 
 def path_text(path):
@@ -243,17 +240,18 @@ def path_text(path):
 def cell_path(tree, group, index):
     """The cell of the probe record, or None when the body does not hold it."""
     found = record_path(tree, PROBE_NAME)
-    if found is None:
-        return None
+    record = node_at(tree, found)
     if group:
-        record = node_at(tree, found)
-        if len(record) <= int(group) or not isinstance(record[int(group)], list):
+        if len(record) <= int(group):
             return None
-        if len(record[int(group)]) <= index:
-            return None
-        return found + (int(group), index)
-    if len(node_at(tree, found)) <= index:
+        found += (int(group),)
+        record = record[int(group)]
+        if not isinstance(record, list):
+            raise ValueError("malformed group at " + path_text(found))
+    if len(record) <= index:
         return None
+    if isinstance(record[index], list):
+        raise ValueError("expected scalar at " + path_text(found + (index,)))
     return found + (index,)
 
 
@@ -274,11 +272,15 @@ def transplant(body, kind):
     the record as the command bar of the table.
     """
     tree = fo.parse_brace_ast(body)
-    bar, panel = record_path(tree, PROBE_NAME), kind_path(tree, kind)
-    if bar is None:
-        raise ValueError("no record of " + PROBE_NAME)
-    if panel is None:
-        raise ValueError("no record of kind " + kind + " with the flag 1")
+    key, = [k for k, row in HOLDERS.items() if row["kind"] == kind]
+    parent, reason = panel_parent(tree, key)
+    if reason:
+        raise ValueError(reason)
+    panel = parent + (HOLDERS[key]["index"],)
+    bar = record_path(tree, PROBE_NAME)
+    if (bar != parent + (60,) or leaf(node_at(tree, bar + (5,))) != "9"
+            or leaf(node_at(tree, bar + (6,))) != '"' + PROBE_NAME + '"'):
+        raise ValueError("expected the named table command bar at [60]")
     where = {path: (start, end) for path, start, end in spans(body)}
     text = body[where[panel][0]:where[panel][1]]
     for member in (1, 6):
@@ -289,20 +291,46 @@ def transplant(body, kind):
     return body[:where[bar][0]] + text + body[where[bar][1]:]
 
 
-def holder_place(body, key):
-    """(parent path text, cell path text, reason) of a holder record."""
+def panel_parent(tree, key):
     row = HOLDERS[key]
-    tree = fo.parse_brace_ast(body)
     parent = record_path(tree, row["parent"])
-    if parent is None:
-        return "", "", "no record of " + row["parent"] + " in the body"
-    if holds_kind(node_at(tree, parent), row["index"], row["kind"]):
-        return path_text(parent), path_text((row["index"],)), ""
-    found = kind_path(tree, row["kind"])
-    if found is None:
-        return "", "", "no record of kind " + row["kind"] + " with the flag 1 before it"
-    return "", "", ("the record of kind " + row["kind"] + " is at " + path_text(found)
-                    + ", not at the declared " + path_text(parent + (row["index"],)))
+    table = node_at(tree, parent)
+    index, kind = row["index"], row["kind"]
+    if holds_kind(table, index, kind):
+        return parent, ""
+    if has_panel(tree, kind):
+        raise ValueError(f"panel of kind {kind} outside {row['parent']}[{index}]")
+    if len(table) < index:
+        return parent, f"{row['parent']} length {len(table)} has no flag for [{index}]"
+    if leaf(table[index - 1]) == "0":
+        return parent, f"{row['parent']} flag [{index - 1}] is 0"
+    raise ValueError(f"malformed panel at {row['parent']}[{index}]")
+
+
+def holder_place(body, key):
+    parent, reason = panel_parent(fo.parse_brace_ast(body), key)
+    return path_text(parent), path_text((HOLDERS[key]["index"],)), reason
+
+
+def absence(body, key):
+    """Recheck the archived record boundary independently of the saved reason."""
+    tree = fo.parse_brace_ast(body)
+    if key in HOLDERS:
+        return panel_parent(tree, key)[1]
+    spec = FEATURES[key]
+    record = record_path(tree, PROBE_NAME)
+    if spec["host"].endswith("Panel"):
+        holder, = [k for k, row in HOLDERS.items() if row["tag"] == spec["host"]]
+        _, reason = panel_parent(tree, holder)
+        if reason:
+            return reason
+    group, index = spec["cell"]
+    if cell_path(tree, group, index) is None:
+        node = node_at(tree, record)
+        if group and len(node) > int(group):
+            node = node[int(group)]
+        return f"{PROBE_NAME} length {len(node)} has no cell " + PLACES[key]["place"][spec["host"]][0]
+    return ""
 
 
 def patched_cf(source, target, bodies):
@@ -497,31 +525,69 @@ def cases(plan, version):
 class Refused(Exception):
     """The platform refused the load or the export of a patched file."""
 
-    def __init__(self, stage, message):
-        super().__init__(stage + ": " + message)
-        self.stage, self.message = stage, message
+    def __init__(self, stage, message, code):
+        # Windows ibcmd reports a diagnostic refusal as unsigned -1.
+        normal_exit = 0 < code < 2**31 or (code == 0xffffffff and "[ERROR]" in message)
+        if (stage not in ("load", "export") or not normal_exit or not rest.error_entries(message)
+                or re.search(r"crash|unexpected termination|timed? ?out", message, re.I)):
+            raise rest.NativeError(stage, message or f"exit {code}")
+        super().__init__(message)
+        self.stage, self.code = stage, code
 
 
-def patched(bodies, load, untouched=()):
-    """The answers of every patched form, bisecting a refused file.
+def patched(bodies, load, untouched=(), fixed=None):
+    """Bisect only probes. Each successful file must repeat the same controls and twins."""
+    fixed = fixed or {}
+    witnesses = set(untouched) | fixed.keys()
+    answers = {}
 
-    `load` takes {form: body} and returns {form: answer} for EVERY form of the
-    configuration; it raises `Refused` when the platform rejects the file. A
-    bisected file holds only part of the bodies, and the other forms answer
-    with the body the platform saved. So only the forms written into a file are
-    answered by it, besides the `untouched` ones that no file ever writes.
-    """
-    try:
-        return {form: answer for form, answer in load(bodies).items()
-                if form in bodies or form in untouched}
-    except Refused as exc:
-        if len(bodies) == 1:
-            form, = bodies
-            return {form: dict(error=(exc.stage, exc.message))}
-        keys = sorted(bodies)
-        half = len(keys) // 2
-        return {**patched({k: bodies[k] for k in keys[:half]}, load, untouched),
-                **patched({k: bodies[k] for k in keys[half:]}, load, untouched)}
+    def visit(batch):
+        try:
+            exported = load({**fixed, **batch})
+        except Refused as exc:
+            if not batch:
+                raise
+            if len(batch) == 1:
+                form, = batch
+                answers[form] = dict(error=exc)
+                return
+            keys = sorted(batch)
+            half = len(keys) // 2
+            for part in (keys[:half], keys[half:]):
+                visit({k: batch[k] for k in part})
+            return
+        for form in sorted(witnesses):
+            if not exported.get(form, {}).get("exported_xml"):
+                raise ValueError("missing witness export: " + form)
+            if answers.setdefault(form, exported[form]) != exported[form]:
+                raise ValueError("inconsistent witness export: " + form)
+        for form in batch:
+            if not exported.get(form, {}).get("exported_xml"):
+                raise ValueError("missing probe export: " + form)
+            answers[form] = exported[form]
+
+    visit(bodies)
+    if fixed and not witnesses <= answers.keys():
+        visit({})
+    return answers
+
+
+def check_witness(control):
+    """The duplicate agrees, and transplanting a panel changes only the named bar."""
+    if control["witness_xml"] != control["exported_xml"]:
+        if changes := rest.export_changes(ET.fromstring(control["witness_xml"]),
+                                          ET.fromstring(control["exported_xml"])):
+            raise ValueError("writing a body changed the witness export at " + changes[0]["path"])
+    if "untouched_xml" in control:
+        roots = [ET.fromstring(control[key]) for key in ("untouched_xml", "exported_xml")]
+        for root in roots:
+            bar, = [node for node in root.iter() if node.get("name") == PROBE_NAME]
+            if bar.tag.split("}")[-1] != "AutoCommandBar":
+                raise ValueError("expected the named command bar")
+            bar.text = None
+            del bar[:]
+        if changes := rest.export_changes(*roots):
+            raise ValueError("transplant changed the export outside the bar: " + changes[0]["path"])
 
 
 def load_with(session, directory, cf):
@@ -537,7 +603,7 @@ def load_with(session, directory, cf):
             stage = "export"
             result = session.invoke(["config", "export"], export)
         if result.returncode:
-            raise Refused(stage, (result.stderr + "\n" + result.stdout).strip()[-400:])
+            raise Refused(stage, (result.stderr + "\n" + result.stdout).strip(), result.returncode)
         return {path.parent.parent.name: dict(exported_xml=path.read_text(encoding="utf-8-sig"))
                 for path in sorted(export.glob("CommonForms/*/Ext/Form.xml"))}
     return load
@@ -549,10 +615,11 @@ def collect(session, work, units):
     src, cf = directory / "src", directory / "base.cf"
     forms = {}
     for unit in units:
-        unit["witness"] = form_name(unit["name"], "witness") if unit["kind"] is None else ""
-        for role in [unit["form"], unit["witness"], *(form_name(unit["name"], key, value)
-                                                      for key, _ in unit["cells"]
-                                                      for value in FEATURES[key]["values"])]:
+        unit["witness"] = form_name(unit["name"], "witness")
+        unit["untouched"] = form_name(unit["name"], "untouched") if unit["kind"] else ""
+        probes = [form_name(unit["name"], key, value)
+                  for key, _ in unit["cells"] for value in FEATURES[key]["values"]]
+        for role in [unit["form"], unit["witness"], unit["untouched"], *probes]:
             if role:
                 forms[role] = (uid_of(role), unit["xml"])
     session.reset()
@@ -569,82 +636,68 @@ def collect(session, work, units):
         return
     session.initialized = True
     members = {k.lower(): v for k, v in fo.read_cf_members(cf).items()}
-    bodies, cells, holders, failures = {}, {}, {}, {}
+    bodies, fixed, untouched = {}, {}, set()
     for unit in units:
         base = fo.decode_cf_text_member(members[uid_of(unit["form"]) + ".0"]).replace(SLACK, "x")
-        try:
-            unit["control"] = transplant(base, unit["kind"]) if unit["kind"] else base
-        except ValueError as exc:
-            failures[unit["name"]] = "the panel record cannot take the bar's place: " + str(exc)
+        unit["base"] = base
+        record_path(fo.parse_brace_ast(base), PROBE_NAME)
+        unit["places"] = {key: holder_place(base, key) for key in unit["holders"]}
+        unit["missing"] = any(reason for _, _, reason in unit["places"].values())
+        if unit["missing"]:
             continue
-        tree = fo.parse_brace_ast(unit["control"])
-        record = record_path(tree, PROBE_NAME) or ()
+        control = transplant(base, unit["kind"]) if unit["kind"] else base
+        fixed[unit["form"]] = control
+        if unit["kind"]:
+            fixed[unit["witness"]] = control
+            untouched.add(unit["untouched"])
+        else:
+            untouched.add(unit["witness"])
+        tree = fo.parse_brace_ast(control)
+        record = record_path(tree, PROBE_NAME)
+        unit["found"] = {}
         for key, cell in unit["cells"]:
             path = cell_path(tree, *cell)
             if path is None:
                 continue
             value = leaf(node_at(tree, path))
-            cells.setdefault(unit["name"], {})[key] = (
-                path_text(path[len(record):]), path_text(record), value)
+            if value not in FEATURES[key]["values"]:
+                raise ValueError("unexpected control value for " + key)
+            unit["found"][key] = (path_text(path[len(record):]), path_text(record), value)
             for probe in probes_for(value, key):
-                form = form_name(unit["name"], key, probe)
-                bodies[form] = edited(unit["control"], path, probe)
-        for key in unit["holders"]:
-            holders.setdefault(unit["name"], {})[key] = holder_place(unit["control"], key)
-    bodies = {**{unit["form"]: unit["control"] for unit in units if "control" in unit}, **bodies}
-    untouched = {unit["witness"] for unit in units if unit["witness"]}
-    answers = patched(bodies, load_with(session, directory, cf), untouched) if bodies else {}
+                bodies[form_name(unit["name"], key, probe)] = edited(control, path, probe)
+    answers = patched(bodies, load_with(session, directory, cf), untouched, fixed) if fixed else {}
     for unit in units:
-        if unit["name"] in failures:
+        base = dict(raw_body=unit["base"])
+        if unit["missing"]:
             for key, label, flags in entries(unit):
-                yield case_of(unit, key, label, "", failures[unit["name"]], **flags), None, None, None
+                reason = absence(unit["base"], key)
+                yield case_of(unit, key, label, "", reason, **flags), base, None, None
             continue
-        mine = answers.get(unit["form"], {})
-        control = (dict(raw_body=unit["control"], exported_xml=mine["exported_xml"])
-                   if "exported_xml" in mine else None)
-        if unit["witness"] and control and "exported_xml" in answers.get(unit["witness"], {}):
-            # The untouched form still shows the title that every written body drops.
-            witness = answers[unit["witness"]]["exported_xml"].replace(SLACK, "x")
-            if witness != mine["exported_xml"]:
-                lines = [line.strip() for line in difflib.unified_diff(
-                    witness.splitlines(), mine["exported_xml"].splitlines(), lineterm="", n=0)]
-                raise ValueError(f"writing a body changed the export of {unit['name']}: "
-                                 + " | ".join(lines[2:10]))
-        for key, cell in unit["cells"]:
-            found = cells.get(unit["name"], {}).get(key)
-            if found is None:
-                reason = ("the record of " + PROBE_NAME + " has no cell "
-                          + (path_text([int(cell[0])]) if cell[0] else "") + f"[{cell[1]}]")
-                for label, flags in ((l, f) for k, l, f in entries(unit) if k == key):
-                    yield case_of(unit, key, label, "", reason, **flags), None, None, None
+        control = dict(raw_body=fixed[unit["form"]], **answers[unit["form"]],
+                       witness_xml=answers[unit["witness"]]["exported_xml"].replace(SLACK, "x"))
+        if unit["kind"]:
+            control["untouched_xml"] = answers[unit["untouched"]]["exported_xml"].replace(SLACK, "x")
+        check_witness(control)
+        for key, label, flags in entries(unit):
+            if key in unit["places"]:
+                record, place, reason = unit["places"][key]
+                yield case_of(unit, key, label, place, reason, record, **flags), base, control, None
                 continue
-            anchor, record, value = found
-            if control is None:
-                error = rest.NativeError(*mine["error"]) if "error" in mine else None
-                for label, flags in ((l, f) for k, l, f in entries(unit) if k == key):
-                    yield case_of(unit, key, label, anchor, "", record, **flags), None, None, error
+            if key not in unit["found"]:
+                reason = absence(control["raw_body"], key)
+                yield case_of(unit, key, label, "", reason, **flags), control, None, None
                 continue
-            yield (case_of(unit, key, "control", anchor, "", record, controlValue=True),
-                   control, control, None)
-            for label, flags in ((l, f) for k, l, f in entries(unit) if k == key):
-                if label in ("control", value):
-                    # The control holds this value: the control row publishes it.
-                    continue
+            anchor, record, value = unit["found"][key]
+            case = case_of(unit, key, label, anchor, "", record, **flags)
+            if label == "control":
+                yield case, control, control, None
+            elif label != value:
                 form = form_name(unit["name"], key, label)
-                answer = answers.get(form, {})
+                answer = answers[form]
                 if "error" in answer:
-                    yield (case_of(unit, key, label, anchor, "", record, **flags), control, None,
-                           rest.NativeError(*answer["error"]))
-                elif "exported_xml" not in answer:
-                    yield (case_of(unit, key, label, anchor, "", record, **flags), control, None,
-                           rest.NativeError("output", "no export for " + form))
+                    yield case, control, None, answer["error"]
                 else:
-                    yield (case_of(unit, key, label, anchor, "", record, **flags), control,
-                           dict(raw_body=bodies[form], exported_xml=answer["exported_xml"]), None)
-        for key in unit["holders"]:
-            record, place, reason = holders.get(unit["name"], {}).get(key, ("", "", "no body"))
-            yield (case_of(unit, key, "place", place, reason, record, placeOnly=True),
-                   None, None, None)
+                    yield case, control, dict(raw_body=bodies[form], **answer), None
 
 
 def run(session, directory, plan, info, args):

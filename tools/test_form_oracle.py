@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -540,10 +542,13 @@ class TestCellsScene(unittest.TestCase):
         return dict(raw_body="{4,{" + record + "},module,{1}}")
 
     @staticmethod
-    def export(element):
-        body = "" if element is None else element
-        return ('<Form xmlns="http://v8.1c.ru/8.3/xcf/logform">'
-                '<AutoCommandBar name="ProbeTarget" id="-1">' + body + "</AutoCommandBar></Form>")
+    def export(element, owner="AutoCommandBar"):
+        return (f'<Form><{owner} name="ProbeTarget" id="-1">'
+                f'{element or ""}</{owner}></Form>')
+
+    def test_all_refuses_ordinary_import(self):
+        with self.assertRaisesRegex(ValueError, "cells"):
+            rest.run(None, {"scene": "all"}, self.plan)
 
     def published(self, case, place, control, variant, exported, answered):
         """One row through the tool's own classification to its record.
@@ -552,8 +557,12 @@ class TestCellsScene(unittest.TestCase):
         path comes back from `apply_place` as a conflict.
         """
         case = rest.replace(case, anchor=place, record=self.RECORD)
-        row = rest.measure(case, dict(control, exported_xml=self.export(exported)),
-                           dict(variant, exported_xml=self.export(answered)), None)
+        owner = "AutoCommandBar" if case.host.endswith("Panel") else case.host
+        xml = self.export(exported, owner)
+        baseline = dict(control, exported_xml=xml, witness_xml=xml)
+        if case.host.endswith("Panel"):
+            baseline["untouched_xml"] = self.export("")
+        row = rest.measure(case, baseline, dict(variant, exported_xml=self.export(answered, owner)), None)
         platform = rest.assemble({}, [row], self.plan, "cells")
         record, = platform["records"]
         return row, record
@@ -564,6 +573,8 @@ class TestCellsScene(unittest.TestCase):
             control, value = feature["values"][0], feature["values"][1]
             case = self.case(key, value)
             place, tag = self.place(key), feature["tag"]
+            if tag == "HorizontalAlign":
+                tag = "HAlign"
             self.assertEqual(self.plan[key]["place"], {case.host: [place]}, key)
             row, record = self.published(
                 case, place, self.body(control, index, group or None),
@@ -580,7 +591,7 @@ class TestCellsScene(unittest.TestCase):
                                                probe=self.wire_of(value)), key)
             # The export's answer is published by name and value, not by text.
             self.assertEqual([c["path"] for c in row["exportChanges"]],
-                             ["Form.AutoCommandBar." + tag], key)
+                             ["Form." + ("AutoCommandBar" if case.host.endswith("Panel") else case.host) + "." + tag], key)
 
     def test_control_publishes_its_own_value(self):
         """The control's row is not a slot: it shows what the platform itself wrote."""
@@ -591,7 +602,7 @@ class TestCellsScene(unittest.TestCase):
         body = self.body("2", 1, "20")
         exported = self.export("<FillStdCommands>Auto</FillStdCommands>")
         row = rest.measure(rest.replace(case, anchor=place, record=self.RECORD),
-                           dict(body, exported_xml=exported),
+                           dict(body, exported_xml=exported, witness_xml=exported, untouched_xml=self.export("")),
                            dict(body, exported_xml=exported), None)
         self.assertEqual(row["status"], "measured_control")
         self.assertEqual(row["cell"], dict(path=place, control=self.wire_of("2"), probe=""))
@@ -608,7 +619,7 @@ class TestCellsScene(unittest.TestCase):
         """Each probe answers from its own form, and a refused form keeps its error."""
         def load(bodies):
             if "bad" in bodies:
-                raise cells_scene.Refused("load", "refused")
+                raise cells_scene.Refused("load", "refused", 1)
             # The platform exports every form: the ones a file leaves alone
             # answer with the body it saved.
             saved = dict.fromkeys(("one", "bad", "two", "witness", "other"), "saved")
@@ -617,51 +628,102 @@ class TestCellsScene(unittest.TestCase):
         answers = cells_scene.patched({"one": "1", "bad": "2", "two": "3"}, load, {"witness"})
         self.assertEqual(set(answers), {"one", "bad", "two", "witness"})
         self.assertIn(">saved<", answers["witness"]["exported_xml"])
-        self.assertEqual(answers["bad"], dict(error=("load", "refused")))
+        self.assertEqual((answers["bad"]["error"].stage, str(answers["bad"]["error"])), ("load", "refused"))
         self.assertIn(">1<", answers["one"]["exported_xml"])
         self.assertIn(">3<", answers["two"]["exported_xml"])
 
+    def test_every_bisection_needs_the_same_witness(self):
+        def load(bodies):
+            if len(bodies) > 1:
+                raise cells_scene.Refused("load", "bad", 1)
+            return {**{name: dict(exported_xml=name) for name in bodies},
+                    "twin": dict(exported_xml=next(iter(bodies)))}
+        with self.assertRaisesRegex(ValueError, "twin"):
+            cells_scene.patched({"a": "a", "b": "b"}, load, {"twin"})
+        with self.assertRaisesRegex(ValueError, "twin"):
+            cells_scene.patched({"a": "a"}, lambda _: {}, {"twin"})
+
+    @staticmethod
+    def panel_body(length=114, flag="1", index=113):
+        bar = '{37,{1,uuid-bar},0,0,1,9,"ProbeTarget",0,{"1","2"}}'
+        panel = '{22,{1,uuid-panel},1,0,0,11,"Panel",' + ",".join(["0"] * 13 + ["{0,1}"]) + "}"
+        members = ["0"] * 114
+        members[5] = '"TableTarget"'
+        members[59:61] = ["1", bar]
+        members[index-1:index+1] = [flag, panel]
+        return "{4,{{" + ",".join(members[:length]) + "}},module,{1}}"
+
     def test_transplant_keeps_the_bar_identity(self):
-        """The panel's record takes the bar's place and keeps the bar's id and name."""
-        # Member 1 is the element's id, member 6 its name.
-        bar = '{37,{1,uuid-bar},0,0,1,8,"ProbeTarget",0,{"1","2"}}'
-        # The owner's flag 1 announces the panel's record.
-        panel = '{22,{1,uuid-panel},1,0,0,11,"Panel",' + ",".join(["0"] * 22) + "}"
-        body = "{4,{" + bar + ",1," + panel + "},module,{1}}"
+        body = self.panel_body()
         moved = cells_scene.transplant(body, "11")
         tree = fo.parse_brace_ast(moved)
-        record = cells_scene.node_at(tree, cells_scene.record_path(
-            tree, cells_scene.PROBE_NAME))
+        record = cells_scene.node_at(tree, cells_scene.record_path(tree, cells_scene.PROBE_NAME))
         self.assertEqual(cells_scene.leaf(record[5]), "11")
         self.assertEqual(cells_scene.leaf(record[6]), '"ProbeTarget"')
-        # The bar's id moved with it; the panel's own id stayed in its own record.
         self.assertEqual(cells_scene.leaf(record[1][1]), "uuid-bar")
         self.assertEqual(moved.count("uuid-bar"), 1)
         self.assertEqual(moved.count("uuid-panel"), 1)
-        # The bar's record is gone and the panel's own record is still there.
         self.assertEqual(moved.count("{22,"), 2)
         self.assertEqual(moved.count("{37,"), 0)
         with self.assertRaises(ValueError):
-            cells_scene.transplant("{4,{" + bar + "},module,{1}}", "11")
+            cells_scene.transplant(self.panel_body(index=102), "11")
+        with self.assertRaises(ValueError):
+            cells_scene.transplant(body.replace('"TableTarget"', '"Other"'), "11")
 
     def test_holder_place(self):
-        """A holder has no cell: its own place in the parent record is the evidence."""
         key = "RowActionsPanelHolder.rowActionsPanel"
-        # Members 6..112 are the record's own; the panel sits at 113.
-        table = ('{37,{1,uuid-t},"TableTarget",0,1,8,'
-                 + ",".join(["0"] * 106) + ",1")
-        panel = '{22,{1,uuid-p},1,0,0,11,"Panel",' + ",".join(["0"] * 22) + "}"
-        parent, place, reason = cells_scene.holder_place(
-            "{4,{" + table + "," + panel + "}},module,{1}}", key)
-        self.assertEqual((parent, place, reason), ("[1][0]", "[113]", ""))
+        body = self.panel_body()
+        self.assertEqual(cells_scene.holder_place(body, key), ("[1][0]", "[113]", ""))
         self.assertEqual(self.plan[key]["place"], {"Table": ["[113]"]})
-        # A record that sits elsewhere is published as absent with the reason.
-        short = ('{37,{1,uuid-t},"TableTarget",0,"1","8",'
-                 + ",".join(["0"] * 110) + "},1")
-        parent, place, reason = cells_scene.holder_place(
-            "{4,{" + short + "," + panel + "}},module,{1}}", key)
-        self.assertEqual((parent, place), ("", ""))
-        self.assertIn("[113]", reason)
+        for wrong in (self.panel_body(index=102), self.panel_body(flag="2"),
+                      self.panel_body(length=113), body.replace(",11,", ",10,"),
+                      body.replace('"TableTarget"', '"Other"')):
+            with self.assertRaises(ValueError):
+                cells_scene.holder_place(wrong, key)
+        case = self.case(key, "place")
+        for error in (None, rest.NativeError("create", "failed")):
+            self.assertNotEqual(rest.measure(case, None, None, error)["status"], "measured_place")
+
+    def collect_row(self, body, change=""):
+        unit = next(u for u in cells_scene.units(self.plan, "2.21") if u["name"] == "row")
+        forms = {}
+        session = SimpleNamespace(reset=lambda: None, _write_config_tree=lambda _, f: forms.update(f),
+                                  invoke=lambda *_: SimpleNamespace(returncode=0))
+        def load(written):
+            if len(fo.parse_brace_ast(body)[1][0]) == 114:
+                self.assertEqual(list(written.values()).count(cells_scene.transplant(body, "11")), 2)
+            exports = {}
+            for form in forms:
+                xml = self.export("<FillStdCommands>true</FillStdCommands>" if form in written else "")
+                if form not in written and change == "outside":
+                    xml = xml.replace("</Form>", "<Other/></Form>")
+                if form == unit["witness"] and change == "missing":
+                    continue
+                if form == unit["witness"] and change == "different":
+                    xml = xml.replace("true", "false")
+                exports[form] = dict(exported_xml=xml)
+            return exports
+        members = {cells_scene.uid_of(unit["form"]) + ".0": body}
+        with tempfile.TemporaryDirectory() as work, patch.object(fo, "read_cf_members", return_value=members), \
+                patch.object(fo, "decode_cf_text_member", side_effect=lambda b: b), \
+                patch.object(cells_scene, "load_with", return_value=load):
+            archive = rest.Archive(Path(work))
+            return [rest.measure(*archive.unpack(archive.pair(*pair)))
+                    for pair in cells_scene.collect(session, work, [unit])]
+
+    def test_panel_witness_and_archived_boundary(self):
+        for change in ("outside", "missing", "different"):
+            with self.assertRaises(ValueError):
+                self.collect_row(self.panel_body(), change)
+        rows = self.collect_row(self.panel_body())
+        self.assertEqual(rows[-1]["status"], "measured_place")
+        for short in (self.panel_body(length=98), self.panel_body(length=113, flag="0")):
+            rows = self.collect_row(short)
+            self.assertEqual({r["status"] for r in rows}, {"absent"})
+            self.assertTrue(all("TableTarget" in r["reason"] for r in rows))
+        for bad in (self.panel_body(index=102), self.panel_body().replace("ProbeTarget", "Other")):
+            with self.assertRaises(ValueError):
+                self.collect_row(bad)
 
     def test_export_changes_align_siblings(self):
         """An element the export adds does not make its shifted siblings differ."""
@@ -674,16 +736,82 @@ class TestCellsScene(unittest.TestCase):
             rest.ET.fromstring(form.format("").replace(">x<", ">y<")))
         self.assertEqual(changes, [dict(path="F.B.C", control="x", probe="y")])
 
+    def test_only_the_named_owner_and_property_answer(self):
+        case = rest.replace(self.case("FormField.fixInCard", "1"), anchor="[70]", record=self.RECORD)
+        xml = '<Form><InputField name="Other">{}</InputField><InputField name="ProbeTarget">{}</InputField></Form>'
+        pin = "<FixInCard>true</FixInCard>"
+        control = dict(self.body("0"), exported_xml=xml.format("", ""))
+        control["witness_xml"] = control["exported_xml"]
+        for wrong in (xml.format(pin, ""), xml.format("", "<SomethingElse>true</SomethingElse>"),
+                      xml.format("", '<FixInCard n="1"/>'), self.export(pin)):
+            row = rest.measure(case, control, dict(self.body("1"), exported_xml=wrong), None)
+            self.assertEqual(row["status"], "unproven", wrong)
+        body = dict(self.body("0"), exported_xml=xml.format(pin, "<FixInCard>false</FixInCard>"))
+        body["witness_xml"] = body["exported_xml"]
+        row = rest.measure(rest.replace(case, controlValue=True), body, body, None)
+        self.assertEqual(row["shows"], "false")
+
+    def test_export_preserves_attributes_text_tails_and_sibling_positions(self):
+        def changes(left, right):
+            return rest.export_changes(ET.fromstring("<F>" + left + "</F>"),
+                                       ET.fromstring("<F>" + right + "</F>"))
+        for a, b in (('<A n="1"/>', '<A n="2"/>'), ("<A/>x", "<A/>y"),
+                     ("<A> x </A>", "<A>x</A>")):
+            change, = changes(a, b)
+            self.assertNotEqual(change["control"], change["probe"])
+        self.assertFalse(changes("<A/>\n  <B/>", "<A/><B/>"))
+        self.assertEqual(len({x["path"] for x in changes("<A/><A/>", "")}), 2)
+
     def test_a_refused_value_keeps_the_other_answers(self):
-        rows = [dict(label="c", status="measured_control", cellPath="[70]",
-                     cell=dict(control="2"), shows="", exportProbe=True),
-                dict(label="1", status="measured_export", exportChanges=[dict(path="F.Pin")],
-                     diffs=[dict(path="[70]", control="2", probe="1")]),
-                dict(label="3", status="native_error", reasonClass="load", message="no")]
-        record = rest.export_summary({}, rows)
+        case = rest.replace(self.case("FormField.fixInCard", "1"), anchor="[70]", record=self.RECORD)
+        control = dict(self.body("2"), exported_xml=self.export("", "InputField"))
+        control["witness_xml"] = control["exported_xml"]
+        probe = dict(self.body("1"), exported_xml=self.export("<FixInCard>true</FixInCard>", "InputField"))
+        rows = [rest.measure(rest.replace(case, label="field:control", controlValue=True),
+                             control, control, None), rest.measure(case, control, probe, None)]
+        failed = rest.replace(case, label="field:3")
+        for stage in ("timeout", "output", "create", "load", "export"):
+            fault = rest.measure(failed, control, None, rest.NativeError(stage, "no"))
+            summary = rest.export_summary({}, [*rows, fault])
+            self.assertEqual(summary["status"], "native_error")
+            self.assertNotIn("refusedValues", summary)
+        with tempfile.TemporaryDirectory() as directory:
+            archive = rest.Archive(Path(directory))
+            entry = archive.pair(failed, control, None, cells_scene.Refused("load", "no", 1))
+            refused = rest.measure(*archive.unpack(entry))
+        record = rest.export_summary({}, [*rows, refused])
         self.assertEqual(record["status"], "measured_export")
-        self.assertEqual(record["refusedValues"], {"3": "load"})
-        self.assertEqual(rest.export_summary({}, [rows[0], rows[2]])["status"], "native_error")
+        self.assertEqual(record["refusedValues"], {"field:3": "load"})
+        self.assertEqual(rest.export_summary({}, [rows[0], refused])["status"], "refused")
+        # Windows ibcmd returns unsigned -1 with a platform diagnostic.
+        cells_scene.Refused("export", "[ERROR] bad value", 0xffffffff)
+        for code, message in ((-9, "[ERROR] killed"), (2**31, "fatal"), (1, ""), (1, "crash"),
+                              (0xc0000005, "[ERROR] fault"), (1, "[INFO] exporting")):
+            with self.assertRaises(rest.NativeError):
+                cells_scene.Refused("load", message, code)
+
+    def test_two_forms_must_agree(self):
+        key = "AutoCommandBar.appearanceMode"
+        case = rest.replace(self.case(key, "1"), anchor=self.place(key), record=self.RECORD)
+        def pair(name, before, after):
+            control = dict(self.body("0", 3, 20), exported_xml=self.export(
+                "<AppearanceMode>" + before + "</AppearanceMode>"))
+            control["witness_xml"] = control["exported_xml"]
+            variant = dict(self.body("1", 3, 20), exported_xml=self.export(
+                "<AppearanceMode>" + after + "</AppearanceMode>"))
+            return [rest.measure(rest.replace(case, label=name + ":control", controlValue=True),
+                                 control, control, None),
+                    rest.measure(rest.replace(case, label=name + ":1"), control, variant, None)]
+        rows = pair("bar-form", "Auto", "CommandBar")
+        for values in (("Auto", "Other"), ("Other", "CommandBar"), ("Auto", "Auto")):
+            self.assertEqual(rest.export_summary({}, rows + pair("bar-table", *values))["status"],
+                             "ambiguous")
+        other = pair("bar-table", "Auto", "CommandBar")
+        other[1] = dict(label="bar-table:1", cellPath=self.place(key), status="refused",
+                        message="bad value", reasonClass="load")
+        self.assertEqual(rest.export_summary({}, rows + other)["status"], "ambiguous")
+        same = pair("bar-form", "Auto", "Auto")
+        self.assertEqual(rest.export_summary({}, same)["observedDefaults"], ["bar-form:1"])
 
     def test_no_change_and_unproven(self):
         case = self.case("FormField.fixInCard", "1")
@@ -693,14 +821,11 @@ class TestCellsScene(unittest.TestCase):
                                      "<FixInCard>true</FixInCard>", "<FixInCard>true</FixInCard>")
         self.assertEqual(row["status"], "no_storage_change")
         self.assertEqual(record["status"], "no_storage_change")
-        self.assertEqual(record["observedDefaults"], [case.label])
+        self.assertEqual(record["observedDefaults"], [])
         # Two elements differ: the cell cannot be tied to one property.
-        two = ('<Form xmlns="http://v8.1c.ru/8.3/xcf/logform">'
-               '<AutoCommandBar name="ProbeTarget" id="-1"><FixInCard>false</FixInCard>'
-               '<AppearanceMode>Auto</AppearanceMode></AutoCommandBar></Form>')
-        row = rest.measure(rest.replace(case, anchor=place, record=self.RECORD),
-                           dict(self.body("0"), exported_xml=self.export("<FixInCard>true</FixInCard>")),
-                           dict(self.body("1"), exported_xml=two), None)
+        row, _ = self.published(case, place, self.body("0"), self.body("1"),
+                                "<FixInCard>true</FixInCard>",
+                                "<FixInCard>false</FixInCard><AppearanceMode>Auto</AppearanceMode>")
         self.assertEqual(row["status"], "unproven")
         self.assertIn("more than one element", row["reason"])
         # A body whose cell did not move proves nothing either.
@@ -712,9 +837,17 @@ class TestCellsScene(unittest.TestCase):
         """A build whose record has no such cell publishes the absence, not a guess."""
         case = self.case("FormField.fixInCard", "1")
         place = self.place("FormField.fixInCard")
-        reason = "the record of ProbeTarget has no cell [70] on this build"
-        row = rest.measure(rest.replace(case, anchor=place, record=self.RECORD,
-                                        absent=reason), None, None, None)
+        body = self.body("0", 69)
+        tree = fo.parse_brace_ast(body["raw_body"])
+        self.assertIsNone(cells_scene.cell_path(tree, "", 70))
+        with self.assertRaises(ValueError):
+            cells_scene.cell_path(fo.parse_brace_ast(body["raw_body"].replace("ProbeTarget", "Other")), "", 70)
+        with self.assertRaises(ValueError):
+            cells_scene.cell_path(tree, "20", 3)
+        case = rest.replace(case, anchor=place, record=self.RECORD, absent="check boundary")
+        for unsupported in (None, self.body("1", 70)):
+            self.assertNotEqual(rest.measure(case, unsupported, None, None)["status"], "absent")
+        row = rest.measure(case, body, None, None)
         self.assertEqual(row["status"], "absent")
         self.assertIn("[70]", row["reason"])
         platform = rest.assemble({}, [row], self.plan, "cells")

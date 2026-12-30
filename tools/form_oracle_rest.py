@@ -936,51 +936,88 @@ def cell_tree(body, case):
     return nested(tree, [int(x) for x in re.findall(r"\[(\d+)\]", case.anchor)])
 
 
-def shows(exported_xml, tag):
-    """The text of the first element of that name in an export, or ""."""
-    try:
-        root = ET.fromstring(exported_xml)
-    except ET.ParseError:
-        return ""
-    for element in root.iter():
-        if element.tag.split("}")[-1] == tag:
-            return (element.text or "").strip()
-    return ""
+def shows(root, case):
+    """Read only a direct scalar property of the unique named probe."""
+    cells = scene_module().cells
+    spec = cells.FEATURES[case.key]
+    owner = spec.get("owner", spec["host"])
+    tag = spec.get("exportTag", spec["tag"])
+    namespace = root.tag[:-len("Form")]
+    nodes = [node for node in root.iter() if node.get("name") == cells.PROBE_NAME]
+    if len(nodes) != 1 or nodes[0].tag != namespace + owner:
+        raise Uncertain("expected one named " + owner)
+    values = nodes[0].findall(namespace + tag)
+    if not values:
+        return None
+    if len(values) != 1 or values[0].attrib or len(values[0]):
+        raise Uncertain("expected one scalar " + tag)
+    return values[0].text or ""
 
 
 def export_changes(before, after, path=""):
-    """The elements that differ between two exports, siblings aligned.
-
-    An element the export adds shifts the ones behind it, so siblings are
-    matched by content and not by position. White space between them is not a
-    difference.
-    """
+    """Align siblings by content and retain significant text and attributes."""
     def name(node):
         return node.tag.split("}")[-1]
 
+    def text(value):
+        return value if value and value.strip() else ""
+
     def shape(node):
-        return (node.tag, tuple(sorted(node.attrib.items())), (node.text or "").strip(),
+        return (node.tag, tuple(sorted(node.attrib.items())), text(node.text), text(node.tail),
                 tuple(shape(child) for child in node))
 
-    here = path + ("." if path else "") + name(before)
-    old, new = [shape(child) for child in before], [shape(child) for child in after]
+    def value(node):
+        if node.attrib or len(node) or text(node.tail):
+            return ET.tostring(node, encoding="unicode")
+        return text(node.text)
+
+    here = path or name(before)
+    old, new = shape(before), shape(after)
     changes = []
-    if shape(before)[:3] != shape(after)[:3]:
-        changes.append(dict(path=here, control=(before.text or "").strip(),
-                            probe=(after.text or "").strip()))
-    for kind, a, b, c, d in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+    if old[0] != new[0]:
+        changes.append(dict(path=here, control=old[0], probe=new[0]))
+    for key in sorted(before.attrib.keys() | after.attrib.keys()):
+        if before.get(key) != after.get(key):
+            changes.append(dict(path=here + ".@" + key, control=before.get(key), probe=after.get(key)))
+    for index, suffix in ((2, ""), (3, ".tail")):
+        if old[index] != new[index]:
+            changes.append(dict(path=here + suffix, control=old[index], probe=new[index]))
+
+    repeated = Counter(map(name, before)) | Counter(map(name, after))
+
+    def child_path(node, index):
+        tag = name(node)
+        return here + "." + tag + (f"[{index}]" if repeated[tag] > 1 else "")
+
+    for kind, a, b, c, d in difflib.SequenceMatcher(None, old[4], new[4], autojunk=False).get_opcodes():
         if kind == "equal":
             continue
-        gone, come = list(before)[a:b], list(after)[c:d]
-        if [name(node) for node in gone] == [name(node) for node in come]:
-            for left, right in zip(gone, come):
-                changes += export_changes(left, right, here)
+        gone, come = before[a:b], after[c:d]
+        if [node.tag for node in gone] == [node.tag for node in come]:
+            for i, (left, right) in enumerate(zip(gone, come), a):
+                changes += export_changes(left, right, child_path(left, i))
             continue
-        changes += [dict(path=here + "." + name(node), control=(node.text or "").strip(),
-                         probe=None) for node in gone]
-        changes += [dict(path=here + "." + name(node), control=None,
-                         probe=(node.text or "").strip()) for node in come]
+        changes += [dict(path=child_path(node, i), control=value(node), probe=None)
+                    for i, node in enumerate(gone, a)]
+        changes += [dict(path=child_path(node, i), control=None, probe=value(node))
+                    for i, node in enumerate(come, c)]
     return changes
+
+
+def absent_result(result, case, control):
+    if control and control.get("raw_body"):
+        reason = scene_module().cells.absence(control["raw_body"], case.key)
+        if reason:
+            return dict(result, status="absent", reason=reason,
+                        controlBodySha256=fo.sha256_text(control["raw_body"]))
+    return dict(result, status="unproven", reason="no verified record boundary")
+
+
+def witnessed(control, panel):
+    if not control.get("witness_xml") or (panel and not control.get("untouched_xml")):
+        return False
+    scene_module().cells.check_witness(control)
+    return True
 
 
 def measure_place(case, control, variant, error):
@@ -990,8 +1027,18 @@ def measure_place(case, control, variant, error):
                   shapeEvidence=case.evidence, cellPath=case.anchor, exportProbe=True,
                   placeOnly=True, inputSha256=fo.sha256_text(case.variant),
                   controlSha256=fo.sha256_text(case.control))
+    if error:
+        return dict(result, status="not_probed", reason=str(error))
     if case.absent:
-        return dict(result, status="absent", reason=case.absent)
+        return absent_result(result, case, control)
+    if not control or not variant or not case.anchor or not case.record:
+        return dict(result, status="unproven", reason="missing original table or panel evidence")
+    cells = scene_module().cells
+    record, anchor, reason = cells.holder_place(control["raw_body"], case.key)
+    if (record, anchor, reason) != (case.record, case.anchor, "") or not witnessed(variant, True):
+        return dict(result, status="unproven", reason="unverified table panel")
+    if cells.transplant(control["raw_body"], cells.HOLDERS[case.key]["kind"]) != variant["raw_body"]:
+        return dict(result, status="unproven", reason="unexpected transplanted body")
     result["cell"] = dict(path=case.anchor, control=case.fragment, probe="")
     return dict(result, status="measured_place")
 
@@ -1008,14 +1055,22 @@ def measure_export(case, control, variant, error):
                   shapeEvidence=case.evidence, cellPath=case.anchor, exportProbe=True,
                   inputSha256=fo.sha256_text(case.variant),
                   controlSha256=fo.sha256_text(case.control))
-    if case.absent:
-        return dict(result, status="absent", reason=case.absent)
+    if case.absent and not error:
+        return absent_result(result, case, control)
+    if not error and (not case.anchor or not case.record):
+        return dict(result, status="unproven", reason="missing cell coordinates")
+    panel = case.host.endswith("Panel")
     if case.controlValue:
         if not control or not variant or error:
             return dict(result, status="not_probed", reason="the control has no export")
         result["cell"] = dict(path=case.anchor,
                               control=wire(nested(cell_tree(control, case), [])), probe="")
-        result["shows"] = shows(variant["exported_xml"], case.tag)
+        try:
+            result["shows"] = shows(ET.fromstring(control["exported_xml"]), case)
+        except (ET.ParseError, Uncertain) as exc:
+            return dict(result, status="unproven", reason=str(exc))
+        if not witnessed(control, panel):
+            return dict(result, status="unproven", reason="missing control witness")
         return dict(result, status="measured_control")
     if control:
         result["controlBodySha256"] = fo.sha256_text(control["raw_body"])
@@ -1027,8 +1082,9 @@ def measure_export(case, control, variant, error):
         if isinstance(error, NativeError):
             return dict(result, status="native_error", stage=error.stage,
                         reasonClass=error.stage, message=str(error))
-        status = "refused" if control else "control_refused"
-        return dict(result, status=status, reasonClass=reason_class(error), message=error)
+        if control and isinstance(error, scene_module().cells.Refused):
+            return dict(result, status="refused", reasonClass=error.stage, message=str(error))
+        return dict(result, status="unproven", reason=str(error))
     if not control or not variant:
         return dict(result, status="ambiguous", reason="no stored body")
     before, after = cell_tree(control, case), cell_tree(variant, case)
@@ -1038,11 +1094,16 @@ def measure_export(case, control, variant, error):
     result["cell"] = dict(path=case.anchor, control=old, probe=new)
     diffs = [dict(path=case.anchor, control=old, probe=new)]
     try:
-        changes = export_changes(ET.fromstring(control["exported_xml"]),
-                                 ET.fromstring(variant["exported_xml"]))
+        left, right = ET.fromstring(control["exported_xml"]), ET.fromstring(variant["exported_xml"])
+        changes = export_changes(left, right)
+        result["controlShows"], result["shows"] = shows(left, case), shows(right, case)
+    except Uncertain as exc:
+        return dict(result, diffs=diffs, status="unproven", reason=str(exc))
     except ET.ParseError:
         return dict(result, diffs=diffs, status="ambiguous", reason="unreadable export")
     result["exportChanges"] = changes
+    if not witnessed(control, panel):
+        return dict(result, status="unproven", reason="missing control witness")
     if not changes:
         # The body moved and the export did not: no slot is published for it,
         # the same way a supplied value that is not stored has no diff.
@@ -1051,6 +1112,9 @@ def measure_export(case, control, variant, error):
         return dict(result, diffs=diffs, status="unproven",
                     reason="more than one element differs: "
                            + ", ".join(c["path"] for c in changes[:3]))
+    if (result["controlShows"] == result["shows"] or
+            (changes[0]["control"], changes[0]["probe"]) != (result["controlShows"], result["shows"])):
+        return dict(result, diffs=diffs, status="unproven", reason="unexpected change at " + changes[0]["path"])
     return dict(result, diffs=diffs, status="measured_export")
 
 
@@ -1258,6 +1322,18 @@ def export_summary(result, rows):
     result["exportChanges"] = {r["label"]: r.get("exportChanges", []) for r in rows
                                if "exportChanges" in r}
     controls = [r for r in rows if r["status"] == "measured_control"]
+    answers = {}
+    for row in rows:
+        if "shows" not in row:
+            continue
+        cell = row["cell"]
+        for token, literal in ((cell["control"], row.get("controlShows", row["shows"])),
+                               (cell["probe"], row["shows"])):
+            if token and answers.setdefault((row["cellPath"], token), literal) != literal:
+                return dict(result, status="ambiguous", reason="conflicting exports for " + token)
+    for row in rows:
+        if row["status"] == "refused" and (row["cellPath"], row["label"].split(":")[-1]) in answers:
+            return dict(result, status="ambiguous", reason="conflicting refusal for " + row["label"])
     if controls:
         # The control's own value is not a slot: it is what the export shows
         # for a record the platform itself wrote. Two forms holding the same
@@ -1279,10 +1355,12 @@ def export_summary(result, rows):
                     slotPaths=[r["cellPath"] for r in places])
     if all(r["status"] == "absent" for r in rows):
         return dict(result, status="absent", reason=rows[0]["reason"])
+    if any(r["status"] == "absent" for r in rows):
+        return dict(result, status="ambiguous", reason="inconsistent cell presence")
     failures = [r for r in rows if r["status"] in ("native_error", "refused", "control_refused",
                                                    "not_probed")]
     answered = any(r["status"] == "measured_export" for r in rows)
-    if controls and answered and all(r["status"] == "native_error" for r in failures):
+    if controls and answered and failures and all(r["status"] == "refused" for r in failures):
         # The platform refuses a value outside the range of the cell; the other
         # values keep their answers.
         result["refusedValues"] = {r["label"]: r.get("reasonClass", "other") for r in failures}
@@ -1306,8 +1384,11 @@ def export_summary(result, rows):
     result["controlWireByPath"] = control
     result["wireValuesByPath"] = values
     result["slotPaths"] = sorted(values)
-    result["observedDefaults"] = sorted(r["label"] for r in rows
-                                        if r["status"] == "no_storage_change")
+    baseline = {(r["label"].split(":")[0], r["cellPath"], r["cell"]["control"], r["shows"])
+                for r in controls}
+    result["observedDefaults"] = sorted(
+        r["label"] for r in rows if r["status"] == "no_storage_change" and r["shows"] and
+        (r["label"].split(":")[0], r["cellPath"], r["cell"]["control"], r["shows"]) in baseline)
     if not values:
         return dict(result, status="no_storage_change", reason="accepted, not exported in this host")
     return dict(result, status="measured_export", summary="measured_slot")
@@ -2319,6 +2400,8 @@ class Archive:
             entry["error"] = dict(message=str(error), stage=getattr(error, "stage", None),
                                   skip=isinstance(error, CallLimit), host=getattr(error, "host", None),
                                   side=getattr(error, "side", None))
+            if case.cells and isinstance(error, scene_module().cells.Refused):
+                entry["error"]["exit"] = error.code
         return entry
 
     def unpack(self, entry):
@@ -2328,7 +2411,9 @@ class Archive:
         error = None
         if fault := entry.get("error"):
             error, stage = fault["message"], fault["stage"]
-            if stage:
+            if inputs.get("cells") and "exit" in fault:
+                error = scene_module().cells.Refused(stage, error, fault["exit"])
+            elif stage:
                 error = NativeError(stage, error.removeprefix(stage + ": "), fault.get("side"))
             elif fault["skip"]:
                 error = HangGuard(fault["host"], fault.get("side")) if fault["host"] else CallLimit(error)
@@ -3270,7 +3355,12 @@ def check_hosts(session, cases, directory, retry=False):
     return checks, [c for c in cases if c.host not in dropped]
 
 
+SEPARATE_SCENES = "run each scene separately: cells requires its own collector"
+
+
 def run(args, meta, plan):
+    if meta.get("scene") == "all":
+        raise ValueError(SEPARATE_SCENES)
     meta = dict(meta, inventory=plan, evidenceVersion=1)
     file = args.work / "manifest.json"
     if file.exists():
@@ -4346,11 +4436,13 @@ def main(argv=None):
             cmd.add_argument("--platforms", nargs="+", required=True, metavar="BUILD:XML")
         if action in ("plan", "run"):
             cmd.add_argument("--scene", choices=scene_module().SCENES,
-                             help="all combines the four configuration scenes. Run extension separately.")
+                             help="all is for planning only. Run each scene separately.")
     cmd = commands.add_parser("merge-scenes")
     cmd.add_argument("--in", dest="folders", type=Path, nargs="+", required=True)
     cmd.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.action == "run" and args.scene == "all":
+        parser.error(SEPARATE_SCENES)
     if args.action == "merge-scenes":
         merge_scenes(args.folders, args.out)
         return 0

@@ -284,7 +284,16 @@ class SceneTests(unittest.TestCase):
         for scene, spec in (("forms", "8.3.27.9999:2.20"), ("commands", "8.5.1.9999:2.21"),
                             ("values", "8.5.4.9999:2.22"), ("all", "8.5.4.9999:2.22")):
             with self.subTest(scene=scene):
-                self.run_scene(scene, spec)
+                if scene == "all":
+                    error = io.StringIO()
+                    with contextlib.redirect_stderr(error), self.assertRaises(SystemExit):
+                        self.run_scene(scene, spec)
+                    self.assertIn("cells", error.getvalue())
+                    # Exercise every XML scene of the combined plan on this build.
+                    for part in ("dynamic-list", "forms", "commands", "values", "settings"):
+                        self.run_scene(part, spec)
+                else:
+                    self.run_scene(scene, spec)
 
     def run_scene(self, scene, spec):
         script = Path(__file__).with_name("fake_form_ibcmd.py").resolve()
