@@ -200,7 +200,7 @@ SETTINGS_FILES = {
     "PlannerExtInfo.plannerSettings": ("Planner", "displayTimeScaleWrapHeaders>true",
                                        "displayTimeScaleWrapHeaders>false"),
     "GeographicalSchemaExtInfo.geographicalSchema": ("GeographicalSchema",
-                                                     '<d4p1:legend show="true"', '<d4p1:legend show="false"'),
+                                                     'scale="true" left="75"', 'scale="true" left="60"'),
     "GraphicalSchemeExtInfo.graphicalScheme": ("FlowchartContextType",
                                                "gridHorizontalStep>20", "gridHorizontalStep>30"),
 }

@@ -324,8 +324,8 @@ class TestSettingsScene(unittest.TestCase):
                 self.assertEqual(failed["records"][0]["status"], "unproven")
                 self.assertFalse(failed["bagKeyFeatures"])
             if bag_key == "GeographicalMap":
-                self.assertIn('<d4p1:legend show="true"', first.fragment)
-                self.assertIn('<d4p1:legend show="false"', second.fragment)
+                self.assertIn('scale="true" left="75"', first.fragment)
+                self.assertIn('scale="true" left="60"', second.fragment)
 
     #: The standard pairs of a dynamic list's bag; the control the platform
     #: stores for a list that holds only the standard `ListSettings` parts.
