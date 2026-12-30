@@ -48,8 +48,8 @@ and the assembled report. A hard interruption can leave scratch data.
 Use --retry-errors on run or verify to repeat batches containing native
 failures. Failed health checks stop collection before the batch checkpoint.
 Candidate values stay together even when a domain exceeds the target batch
-size. A shape must produce a different export from the matching control
-for at least one value. A refused literal remains visible alongside valid ones.
+size. A different export or a storage change on an omitted property can
+establish the representation for a domain. A refused literal remains visible alongside valid ones.
 
 Build needs no installation. Copy the marked directory intact for offline
 analysis. Each platform has a name index, per-attempt input and output
@@ -64,7 +64,7 @@ An isolated timeout excludes the same feature in the same host group for
 the rest of collection. Resumed runs restore those decisions from completed
 batches. Indirect diagnostic matches require a separate trial.
 
- Read the inventory once per catalogue key and
+Read the inventory once per catalogue key and
 the records once per feature and host within each build. Paths are relative
 to the matched record, with zero-based half-open ranges for list edits.
 Each build has its own JSON report. Look up controlSha256 in the controls
@@ -91,7 +91,15 @@ inserted value, so keep the complete changed interval and its possible
 placements. Only a unique probe token that moves with a second value can
 identify an entry within it. Contradictory probes invalidate that inference.
 
-In report version 3 a measured_slot summary is reserved for scalar results.
+In report version 4 a measured_slot summary is reserved for scalar results.
+Structural edits expose any internal paths as regionPaths. Only scalar
+measurements publish slotPaths with confirmed wires. A change from an atom
+to a list also requires a stable container. Calibration can exclude volatile
+siblings, but any overlap with the candidate value blocks that inference.
+
+Writer-supplied facets appear in exportAdditions. A storage change without
+a corresponding tag sets exportOmitted. Check incomplete for failed labels
+when at least two accepted values survive a native failure.
 A measured_container summary identifies the nearest stable parent member in
 containerSlot. Read its complete values from containerControl and
 containerValues. The original region remains under probes. outsideRecord

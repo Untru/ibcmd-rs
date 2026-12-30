@@ -15,5 +15,5 @@
 - [x] 13. Check representative XML and host selection (#1622).
 - [x] 14. Exercise per-control calibration, shape selection and bounded replays (#1622).
 - [x] 15. Test portable evidence, isolated recovery and partial verification (#1622).
-- [ ] 16. Test structured exports, noise and incomplete domains (#1622).
+- [x] 16. Test structured exports, noise and incomplete domains (#1622).
 - [ ] 17. Check native diagnostics and replay saved observations (#1622).

@@ -291,7 +291,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(width["containerControl"], "{left,right}")
         self.assertEqual(width["containerValues"]["7"], "{left,extra,right}")
         self.assertEqual(width["probes"]["7"]["status"], "region")
-        self.assertEqual(width["slotPaths"], [])
+        self.assertNotIn("slotPaths", width)
+        self.assertEqual(width["regionPaths"], [])
         self.assertEqual(width["probes"]["7"]["diffs"], [
             dict(path="[2][1]", start=1, controlLength=0, probeLength=1,
                  control="{}", probe="{extra}", slide=[1, 1], kind="region")])
@@ -447,19 +448,19 @@ class BodyTests(unittest.TestCase):
             change, = row["diffs"]
             self.assertEqual((change["path"], change["start"], change["controlLength"],
                               change["probeLength"]), ("[0]", start, 1, 3 if not start else 2))
-            self.assertEqual(rest.summarize([row])["slotPaths"], [])
+            self.assertEqual(rest.summarize([row])["regionPaths"], [])
 
     def test_marker_requires_unique_confirmation(self):
         rows = [self.row("{r,{a,{l,r},z}}", '{r,{a,{l,{x,"' + label + '"},r},z}}', label=label)
                 for label in ("Alpha", "Bravo")]
-        self.assertEqual(rest.summarize(rows[:1])["slotPaths"], [])
+        self.assertEqual(rest.summarize(rows[:1])["regionPaths"], [])
         summary = rest.summarize(rows)
-        self.assertEqual(summary["slotPaths"], ["[1][1][1]"])
+        self.assertEqual(summary["regionPaths"], ["[1][1][1]"])
         self.assertEqual(summary["wireValuesByPath"]["[1][1][1]"],
                          {"Alpha": '"Alpha"', "Bravo": '"Bravo"'})
         duplicate = self.row("{r,{a,{l,r},z}}", '{r,{a,{l,{"Bravo","Bravo"},r},z}}', label="Bravo")
         self.assertNotIn("marker", duplicate["diffs"][0])
-        self.assertEqual(rest.summarize([rows[0], duplicate])["slotPaths"], [])
+        self.assertEqual(rest.summarize([rows[0], duplicate])["regionPaths"], [])
 
     def test_long_paths_after_insertion(self):
         a = "{r,{{l,r},{" + ",".join(["a"] * 40) + "}}}"
@@ -467,7 +468,7 @@ class BodyTests(unittest.TestCase):
         row = self.row(a, b)
         self.assertEqual([d["path"] for d in row["diffs"]],
                          ["[0]"] + [f"[1][{i}]" for i in range(40)])
-        self.assertEqual(rest.summarize([row])["slotPaths"], sorted(
+        self.assertEqual(rest.summarize([row])["regionPaths"], sorted(
             f"[1][{i}]" for i in range(40)))
 
     def test_ambiguous_never_published(self):
@@ -482,7 +483,7 @@ class BodyTests(unittest.TestCase):
         for literals in (("73", "91"), (str(rest.uuid.uuid4()), str(rest.uuid.uuid4()))):
             rows = [self.row("{r,{{0}}}", "{r,{{1," + token + "}}}", label=token)
                     for token in literals]
-            self.assertEqual(rest.summarize(rows)["slotPaths"], ["[0][1]"])
+            self.assertEqual(rest.summarize(rows)["regionPaths"], ["[0][1]"])
 
     def test_collections(self):
         keys = {"Form.attributes": "Attribute", "Form.parameters": "Parameter",
@@ -644,6 +645,18 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.session.calls, 6)
         self.assertEqual((self.session.root / "calls").read_text().split(),
                          ["create", "save", "export", "import", "save", "export"])
+
+    def test_invalid_body_never_exported(self):
+        self.session.invoke = Mock(return_value=rest.subprocess.CompletedProcess([], 0, "", ""))
+        uid = str(rest.uuid.uuid5(rest.uuid.NAMESPACE_URL, "form-oracle/Bad"))
+        for body in ("truncated}", "{partial", "{bad\ufffd}"):
+            with self.subTest(body=body), tempfile.TemporaryDirectory(dir=self.session.root) as tmp, \
+                    patch.object(rest.fo, "read_cf_members", return_value={uid + ".0": b""}), \
+                    patch.object(rest.fo, "decode_cf_text_member", return_value=body):
+                self.session.invoke.reset_mock()
+                with self.assertRaisesRegex(rest.NativeError, "output: ValueError"):
+                    self.session.attempt(Path(tmp), {"Bad": self.xml})
+                self.assertEqual(self.session.invoke.call_count, 2)
 
     def test_process_refusal(self):
         ok, failed = self.session.run_batch({"Good": self.xml, "Bad": self.fault("reject")})
@@ -940,6 +953,97 @@ class EvidenceTests(unittest.TestCase):
         row = BodyTests().row(before, after, label=label)
         return dict(row, modelType="Mode", label="enum_" + label, xmlExport=export)
 
+    def test_export_facets_and_rewrites(self):
+        def compare(source, export):
+            tag = source.split(">")[0].split()[0][1:]
+            root = ('<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+                    'xmlns:a="urn:data" xmlns:b="urn:data">')
+            c = rest.Case("Fake.tag", "Form", "Value", tag, "value", source, "<Form/>",
+                          root + source + "</Form>")
+            return rest.measure(c, dict(raw_body="{r,{z}}", exported_xml=c.control),
+                                dict(raw_body="{r,{x}}", exported_xml=root + export + "</Form>"), None)
+        for source, exported, facet in (
+                ("<Type><a:Type>xs:decimal</a:Type></Type>",
+                 "<Type><b:Type>xs:decimal</b:Type><b:NumberQualifiers/></Type>", "NumberQualifiers"),
+                ("<Title><Text>T</Text></Title>", '<Title formatted="false"><Text>T</Text></Title>', "formatted"),
+                ('<Color xsi:type="a:Color">#123456</Color>', "<Color>#123456</Color>", None),
+                ("<AssociatedTableElementId>9</AssociatedTableElementId>",
+                 '<AssociatedTableElementId xsi:type="xs:string">9:' + str(rest.uuid.uuid4()) +
+                 "</AssociatedTableElementId>", "9:")):
+            with self.subTest(source=source):
+                row = compare(source, exported)
+                self.assertNotIn("normalized", row)
+                if facet:
+                    self.assertIn(facet, str(row["exportAdditions"]))
+        for source, export in (("<Size>9.5</Size>", "<Size>9</Size>"),
+                               ("<Title><Text>T</Text></Title>", '<Title formatted="false"><Text>X</Text></Title>'),
+                               ("<Type><Item>A</Item></Type>", "<Type><Item>A</Item><Item>B</Item></Type>"),
+                               ("<Type><Item>A</Item></Type>", "<Type/>"),
+                               ("<Size>9</Size>", "<Size>9:" + str(rest.uuid.uuid4()) + "</Size>")):
+            self.assertTrue(compare(source, export)["normalized"])
+
+    def test_noise_paths(self):
+        for paths in (["[1]"], ["[1][0][0]"]):
+            noise, changes, conflict = rest.split_noise(
+                [dict(path="[1][0]", control="a", probe="b")], paths, Mock(fragment="", label="x"))
+            self.assertTrue(conflict)
+            self.assertEqual(noise, changes)
+        cases = [rest.Case("Form.mode", "Form", "Mode", "Mode", "enum_" + label,
+                           f"<Mode>{label}</Mode>", "<Form/>", f"<Form><Mode>{label}</Mode></Form>")
+                 for label in ("Low", "High")]
+        rows = [rest.measure(c, dict(raw_body="{r,{0}}", exported_xml=c.control),
+                             dict(raw_body="{r,{" + wire + "}}", exported_xml=c.variant), None,
+                             ["[1][0]"]) for c, wire in zip(cases, ("12", "23"))]
+        result = rest.summarize(rows)
+        self.assertEqual(result["status"], "ambiguous")
+        self.assertIn("[1][0]", result["reason"])
+        self.assertIn("noise", result["reason"])
+
+    def test_atom_to_list_and_length(self):
+        for a, b in (("0", '{1,"q"}'), ("{1,q}", "0")):
+            row = self.mode("A", "{r,{s," + a + "}}", "{r,{s," + b + "}}")
+            result = rest.summarize([row])
+            self.assertEqual(result["status"], "measured_container")
+            self.assertEqual(result["containerControl"], a)
+            self.assertEqual(result["containerValues"]["enum_A"], b)
+            self.assertNotIn("slotPaths", result)
+            self.assertEqual(result["wireValuesByPath"], {})
+        grow = self.mode("A", "{r,{{a},b}}", "{r,{{a,c},b,other}}")
+        self.assertFalse(rest.common_container([grow]))
+        self.assertNotIn("slotPaths", rest.summarize([grow]))
+
+    def test_noisy_sibling(self):
+        rows = []
+        for label in ("A", "B"):
+            case = rest.Case("Form.mode", "Form", "Mode", "Mode", label, "", "<Form/>", "<Form/>")
+            a = dict(raw_body="{r,{base" + label + ",{0}}}", exported_xml=case.control)
+            b = dict(raw_body="{r,{random" + label + ",{1," + label + "}}}", exported_xml=case.variant)
+            rows.append(rest.measure(case, a, b, None, ["[1][0]"]))
+        result = rest.summarize(rows)
+        self.assertEqual(result["status"], "measured_container")
+        self.assertEqual(result["containerSlot"], "[1]")
+        self.assertEqual(result["containerValues"], {"A": "{1,A}", "B": "{1,B}"})
+
+    def test_incomplete_and_ambiguous(self):
+        rows = [self.mode(v, "{r,{x}}", "{r,{" + v + "}}") for v in "ABC"]
+        failed = dict(rows.pop(), status="native_error", stage="timeout",
+                      reasonClass="timeout", message="timed out")
+        result = rest.summarize([failed, *rows])
+        self.assertEqual(result["status"], "measured")
+        self.assertEqual(result["incomplete"], ["enum_C"])
+        self.assertEqual(result["wireValuesByPath"], {"[0]": {"enum_A": "A", "enum_B": "B"}})
+        uncertain = dict(failed, status="ambiguous", reason="unresolved")
+        self.assertEqual(rest.summarize([*rows, uncertain])["status"], "ambiguous")
+        self.assertEqual(rest.summarize([*rows[:1], failed])["status"], "native_error")
+
+    def test_changed_without_export(self):
+        row = self.mode("A", "{r,{x}}", "{r,{a}}", "omitted")
+        summary = rest.summarize([row])
+        self.assertTrue(summary["exportOmitted"])
+        self.assertEqual(summary["status"], "measured")
+        unchanged = self.mode("B", "{r,{x}}", "{r,{x}}", "omitted")
+        self.assertEqual(rest.summarize([unchanged])["enumMap"], {})
+
     def test_filtered_maps(self):
         base = "{r,{0,a}}"
         good = self.mode("A", base, "{r,{2,a}}")
@@ -1031,7 +1135,7 @@ class EvidenceTests(unittest.TestCase):
                 third = row(before, after, label="C")
                 if after != '{r,{{a,{x,"C"}},z}}':
                     self.assertNotIn("marker", third["diffs"][0])
-                self.assertNotIn("[0][1]", rest.summarize(first + [third])["slotPaths"])
+                self.assertNotIn("[0][1]", rest.summarize(first + [third])["regionPaths"])
         self.assertNotEqual(rest.summarize(first).get("summary"), "measured_slot")
 
     def test_structured_export_whitespace(self):
@@ -1427,6 +1531,42 @@ class MatchedTests(unittest.TestCase):
         for kind in ("Picture", "LocalStringMapEntry"):
             result = rest.summarize([dict(r, modelType=kind) for r in (changed, omitted)])
             self.assertEqual(result["observedDefaults"], [])
+
+    def test_omitted_change_prevents_fallback(self):
+        case = next(c for c in self.cases if c.host == "Form")
+        session = Mock()
+        session.run_batch.side_effect = lambda forms: (
+            {n: dict(raw_body="{r,{x}}" if x == case.variant else "{r,{z}}",
+                     exported_xml=case.control) for n, x in forms.items()}, {})
+        row, = rest.paired(session, [case])
+        self.assertEqual(row["status"], "measured")
+        self.assertTrue(row["exportOmitted"])
+        self.assertEqual(session.run_batch.call_count, 2)
+
+    def test_ambiguous_stops_fallback(self):
+        case = next(c for c in self.cases if c.host == "Form")
+        session = Mock()
+        session.run_batch.side_effect = lambda forms: (
+            {n: dict(raw_body="{r,{x}," + ("a" if x == case.control else "b") + "}",
+                     exported_xml=case.control) for n, x in forms.items()}, {})
+        row, = rest.paired(session, [case])
+        self.assertEqual(row["status"], "ambiguous")
+        self.assertEqual(session.run_batch.call_count, 2)
+
+    def test_fallback_replaces_successful_control(self):
+        key = "FormTypeLink.datapath"
+        case = rest.generate({key: rest.inventory()[key]}, "2.22", rest.domains())[0]
+        alt, = case.alternatives
+        session = Mock()
+        def batch(forms):
+            return {n: dict(raw_body='{r,{{41,"ProbeTarget",' + ("new" if "<LinkByType>" in x else "old") + '}}}',
+                            exported_xml=x if "<LinkByType>" in x else case.control)
+                    for n, x in forms.items()}, {}
+        session.run_batch.side_effect = batch
+        row, = rest.paired(session, [case])
+        self.assertEqual(row["diffs"], [])
+        self.assertEqual(session.run_batch.call_args_list[2].args[0][case.name], alt.control)
+        self.assertEqual(row["controlSha256"], rest.fo.sha256_text(alt.control))
 
     def test_shape_kept_on_second_attempt_for_all(self):
         cases = [c for c in self.cases if c.host == "Form"]

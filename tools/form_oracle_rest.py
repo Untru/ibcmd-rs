@@ -155,7 +155,10 @@ def diff(left, right, path=""):
     if left == right:
         return []
     if not isinstance(left, list) or not isinstance(right, list):
-        return [dict(path=path, control=wire(left), probe=wire(right))]
+        change = dict(path=path, control=wire(left), probe=wire(right))
+        if isinstance(left, list) or isinstance(right, list):
+            change.update(kind="replacement", control=subtree(left), probe=subtree(right))
+        return [change]
     if len(left) == len(right):
         return [d for i, (a, b) in enumerate(zip(left, right))
                 for d in diff(a, b, f"{path}[{i}]")]
@@ -262,6 +265,55 @@ def property_values(node, tag):
     return [value(x) for x in node if x.tag.split("}")[-1] == tag]
 
 
+XSI_TYPE = "{http://www.w3.org/2001/XMLSchema-instance}type"
+
+
+def compare_export(source, exported, path, additions):
+    """Check the supplied tree in order, retaining writer-added facets separately."""
+    if source.tag != exported.tag:
+        return False
+    for key, value in source.items():
+        if key != XSI_TYPE and exported.get(key) != value:
+            return False
+    for key, value in exported.items():
+        if key not in source.attrib:
+            additions.append(dict(path=path + "/@" + key, value=value))
+    a, b = source.text or "", exported.text or ""
+    if a != b:
+        if path == "AssociatedTableElementId" and a.isdecimal() and b.startswith(a + ":") and \
+                fo.UUID_RE.fullmatch(b[len(a)+1:]):
+            additions.append(dict(path=path, value=b))
+        elif not (len(source) and not a.strip() and not b.strip()):
+            return False
+    children = []
+    for child in exported:
+        name = child.tag.split("}")[-1]
+        if (name in ("NumberQualifiers", "StringQualifiers", "DateQualifiers", "BinaryDataQualifiers")
+                and not any(x.tag == child.tag for x in source)):
+            additions.append(dict(path=path + "/" + name, value=ET.tostring(child, encoding="unicode")))
+        else:
+            children.append(child)
+    return len(source) == len(children) and all(
+        (a.tail or "").strip() == (b.tail or "").strip() and
+        compare_export(a, b, path + f"/{a.tag.split('}')[-1]}[{i}]", additions)
+        for i, (a, b) in enumerate(zip(source, children)))
+
+
+def export_delta(case, source, exported, supplied, values):
+    if not values or not supplied or supplied == values:
+        return {}
+    additions = []
+    if not case.tag.startswith("@"):
+        left = [x for x in source if x.tag.split("}")[-1] == case.tag]
+        right = [x for x in exported if x.tag.split("}")[-1] == case.tag]
+        if len(left) == len(right) and all(compare_export(a, b, case.tag, additions)
+                                             for a, b in zip(left, right)):
+            return {"exportAdditions": additions} if additions else {}
+    if len(supplied) == len(values) == 1:
+        return {"normalized": {supplied[0]: values[0]}}
+    return {"normalized": {json.dumps(supplied): json.dumps(values)}}
+
+
 def observe(item, case):
     exported = target(ET.fromstring(item["exported_xml"]), case.host)
     order = [x.tag.split("}")[-1] for x in exported]
@@ -361,8 +413,8 @@ def measure(case, control, variant, error, noise=()):
             result.update(observation)
             supplied = property_values(supplied_node, case.tag)
             exported = observation["xmlValues"]
-            if len(supplied) == len(exported) == 1 and supplied != exported:
-                result["normalized"] = {supplied[0]: exported[0]}
+            exported_node = target(ET.fromstring(variant["exported_xml"]), case.host)
+            result.update(export_delta(case, supplied_node, exported_node, supplied, exported))
         except Uncertain as exc:
             export_error = exc
         full = diff(before, after)
@@ -377,7 +429,8 @@ def measure(case, control, variant, error, noise=()):
         changes = [d for d in diff(a, b) if left + d["path"] not in ignored]
         result.update(outsideRecord=outside, diffs=changes)
         if conflict:
-            raise Uncertain("probe overlaps calibration noise")
+            paths = sorted(d["path"] for d in result["noise"])
+            raise Uncertain("probe overlaps calibration noise " + ", ".join(paths))
         if export_error:
             raise export_error
         regions = [d for d in changes if d.get("kind") == "region"]
@@ -388,8 +441,12 @@ def measure(case, control, variant, error, noise=()):
         if not outside:
             # Checkpoint only. A later region can require the original list
             # even from a probe that left every value unchanged.
+            calibrated = set(noise.get("paths", []) if isinstance(noise, dict) else noise)
+            result["containerNoise"] = sorted(p[len(left):] for p in calibrated if p.startswith(left))
             result["containers"] = [subtree(a)] if a == b else [subtree(a), subtree(b)]
-        if regions or any(d.get("kind") == "region" for d in outside):
+        if (changes or outside) and result.get("xmlExport") == "omitted":
+            result["exportOmitted"] = True
+        if any("kind" in d for d in changes + outside):
             return dict(result, status="region")
         if outside:
             raise Uncertain("changes outside record")
@@ -402,11 +459,24 @@ def common_container(rows):
     """Descend through the sole varying member shared by all probes."""
     if not rows or not all(r.get("containers") for r in rows):
         return {}
-    controls = {r["containers"][0] for r in rows}
+    ignored = {p for r in rows for p in r.get("containerNoise", [])}
+
+    def masked(value, path=""):
+        if path in ignored:
+            return ""
+        if isinstance(value, list):
+            return [masked(x, f"{path}[{i}]") for i, x in enumerate(value)]
+        return value
+
+    def tree(raw):
+        node = fo.parse_brace_ast(raw)
+        return masked(node) if ignored else node
+
+    controls = {subtree(tree(r["containers"][0])) for r in rows}
     if len(controls) != 1:
         return {}
     base = fo.parse_brace_ast(controls.pop())
-    probes = {r["label"]: fo.parse_brace_ast(r["containers"][-1]) for r in rows}
+    probes = {r["label"]: tree(r["containers"][-1]) for r in rows}
     path = ""
     while isinstance(base, list) and all(isinstance(v, list) and len(v) == len(base)
                                          for v in probes.values()):
@@ -414,12 +484,12 @@ def common_container(rows):
         if len(changed) != 1:
             break
         i, = changed
-        if not isinstance(base[i], list) or not all(isinstance(v[i], list) for v in probes.values()):
+        if not isinstance(base[i], list) and not any(isinstance(v[i], list) for v in probes.values()):
             break
         path += f"[{i}]"
         base = base[i]
         probes = {k: v[i] for k, v in probes.items()}
-    if not path:
+    if not path or any(p.startswith(path) for p in ignored):
         return {}
     return dict(containerSlot=path, containerControl=subtree(base),
                 containerValues={k: subtree(v) for k, v in probes.items()})
@@ -428,12 +498,24 @@ def common_container(rows):
 def summarize(rows):
     first = rows[0]
     result = {k: first[k] for k in ("hostKind", "modelType", "xmlTag", "feature")}
-    result["probes"] = {r["label"]: {k: v for k, v in r.items() if k != "containers"} for r in rows}
+    result["probes"] = {r["label"]: {k: v for k, v in r.items() if k not in ("containers", "containerNoise")}
+                        for r in rows}
     result["shapeEvidence"] = first.get("shapeEvidence", "repository")
     result["outsideRecord"] = {r["label"]: r["outsideRecord"] for r in rows if r.get("outsideRecord")}
     result["normalized"] = {k: v for r in rows for k, v in r.get("normalized", {}).items()}
+    accepted = [r for r in rows if not r.get("normalized") and
+                r["status"] in ("measured", "region", "no_storage_change")]
+    incomplete = sorted(r["label"] for r in rows if r["status"] in
+                        ("native_error", "control_refused", "refused", "not_probed"))
+    if incomplete and accepted:
+        result["incomplete"] = incomplete
+    if any(r.get("exportOmitted") or (r.get("diffs") and r.get("xmlExport") == "omitted")
+           for r in accepted):
+        result["exportOmitted"] = True
     for status in ("native_error", "control_refused", "refused"):
         failures = [r for r in rows if r["status"] == status]
+        if status != "refused" and len({r["label"] for r in accepted}) >= 2:
+            continue
         if failures and (status != "refused" or len(failures) == len(rows)):
             return dict(result, status=status, message=sorted({r["message"] for r in failures}),
                         reasonClass=sorted({r["reasonClass"] for r in failures}))
@@ -443,8 +525,15 @@ def summarize(rows):
     if all(r["status"] == "not_probed" for r in rows):
         return dict(result, status="not_probed", reason=first["reason"])
 
-    accepted = [r for r in rows if not r.get("normalized") and
-                r["status"] in ("measured", "region", "no_storage_change")]
+    # An encoded value need not spell the literal. A stable control and
+    # distinct wires across probes make discarding that path unsafe.
+    by_path = {}
+    for row in accepted:
+        for change in row.get("noise", []):
+            by_path.setdefault(change["path"], []).append(change)
+    for path, edits in by_path.items():
+        if len({d["control"] for d in edits}) == 1 and len({d["probe"] for d in edits}) > 1:
+            return dict(result, status="ambiguous", reason="varying probe on calibration noise " + path)
     shapes = {(r["xmlTag"], r.get("controlSha256")) for r in accepted}
     if len(shapes) > 1:
         return dict(result, status="ambiguous", reason="different shapes or controls")
@@ -454,7 +543,7 @@ def summarize(rows):
     changed = {r["label"] for r in accepted if r.get("diffs")}
     for row in accepted:
         for change in row.get("diffs", []):
-            if change.get("kind") == "region":
+            if "kind" in change:
                 token = change.get("marker")
                 if token:
                     markers.setdefault(token["path"], {})[row["label"]] = token["probe"]
@@ -502,7 +591,9 @@ def summarize(rows):
             for row in accepted if row["status"] == "measured" or row["label"] in defaults
             or row.get("xmlExport") == "present"
         }
-    result.update(status=status, slotPaths=sorted(values), controlWireByPath=control,
+    paths_key = "regionPaths" if status in ("region", "measured_container") else "slotPaths"
+    result[paths_key] = sorted(values)
+    result.update(status=status, controlWireByPath=control,
                   wireValuesByPath=values, observedDefaults=defaults)
     return result
 
@@ -975,7 +1066,7 @@ def noise_observation(raw):
                 any(d[key].startswith("{") for key in ("control", "probe"))}
     paths = {d["path"] for d in edits if not any(d["path"].startswith(p) for p in unstable)}
     return dict(status="accepted", paths=sorted(paths), unstable=sorted(unstable),
-                       byName=names, byDatabase=databases, bodySha256=list(map(fo.sha256_text, raw)))
+                byName=names, byDatabase=databases, bodySha256=list(map(fo.sha256_text, raw)))
 
 
 def encode(data):
@@ -1067,12 +1158,12 @@ def evaluate(noise, case, control, variant, error):
 def shape_state(rows):
     kept = any(r.get("xmlValues") and r["xmlValues"] != r["control"]["xmlValues"] for r in rows)
     blocked = any(r["status"] in ("native_error", "not_probed", "ambiguous") for r in rows)
-    return kept or blocked
+    return kept or blocked or any(r.get("exportOmitted") for r in rows)
 
 
 def attempt_details(row):
     return {k: v for k, v in row.items() if k not in
-            ("containers", "control", "feature", "modelType", "hostKind", "evidence")}
+            ("containers", "containerNoise", "control", "feature", "modelType", "hostKind", "evidence")}
 
 
 def finish_shape(row, attempts, decided):
@@ -1760,9 +1851,11 @@ def reconstruct(directory):
     for histories in groups.values():
         # Every attempted shape is measured again. An untried fallback
         # cannot be inferred when the reader changes.
-        chosen = [h[-1] for h in histories]
-        if chosen[0]["shapeEvidence"] == "candidate":
+        for chosen in zip(*histories, strict=True):
             decided = shape_state(chosen)
+            if decided:
+                break
+        if chosen[0]["shapeEvidence"] == "candidate":
             for row, history in zip(chosen, histories, strict=True):
                 finish_shape(row, [attempt_details(r) for r in history], decided)
         rows.extend(chosen)
@@ -1857,7 +1950,7 @@ def reference_cases(platform):
 def comparable(row, noise):
     # Raw body hashes include calibrated volatility. Retain every stable
     # difference, including changes outside the matched record.
-    ignored = {"message", "noise", "containers", "attempts"}
+    ignored = {"message", "noise", "containers", "containerNoise", "attempts"}
     if noise:
         ignored.update(("bodySha256", "controlBodySha256"))
     if isinstance(row, list):
