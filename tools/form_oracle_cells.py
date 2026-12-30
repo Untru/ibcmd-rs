@@ -22,6 +22,7 @@ stage. The control's own value is published with what its export shows for it.
 
 from __future__ import annotations
 
+import hashlib
 import struct
 import tempfile
 import uuid
@@ -342,7 +343,7 @@ def patched_cf(source, target, bodies):
 
 #: A title the forms carry and every written body drops, so that the packed
 #: stream of a probe is smaller than the one the platform saved.
-SLACK = "".join("TitleReserve" for _ in range(70))
+SLACK = "".join(hashlib.sha256(str(part).encode()).hexdigest() for part in range(24))
 
 #: The value table behind the field and the group.
 DATA = ('<Attribute name="Data" id="51"><Type><v8:Type>v8:ValueTable</v8:Type></Type>'
@@ -584,7 +585,8 @@ def collect(session, work, units):
         control = (dict(raw_body=unit["control"], exported_xml=mine["exported_xml"])
                    if "exported_xml" in mine else None)
         if unit["witness"] and control and "exported_xml" in answers.get(unit["witness"], {}):
-            if answers[unit["witness"]]["exported_xml"] != mine["exported_xml"]:
+            # The untouched form still shows the title that every written body drops.
+            if answers[unit["witness"]]["exported_xml"].replace(SLACK, "x") != mine["exported_xml"]:
                 raise ValueError("writing a body changed the export of " + unit["name"])
         for key, cell in unit["cells"]:
             found = cells.get(unit["name"], {}).get(key)
