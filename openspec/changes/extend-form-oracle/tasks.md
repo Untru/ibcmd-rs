@@ -10,3 +10,7 @@
 - [x] 8. Exercise native failures and control calibration (#1622).
 - [x] 9. Check replay checkpoints, provenance and per-build output (#1622).
 - [x] 10. Exercise pilot coverage and the process limit (#1622).
+- [x] 11. Check scalar eligibility and enclosing lists across probes (#1622).
+- [ ] 12. Check native diagnostics, recovery and checkpoint retries (#1622).
+- [ ] 13. Check representative XML and host selection (#1622).
+- [ ] 14. Exercise per-control calibration, shape selection and bounded replays (#1622).

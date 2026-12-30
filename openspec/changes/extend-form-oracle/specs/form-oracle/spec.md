@@ -56,3 +56,27 @@ build within forty native invocations, counting failures and retries.
 - **GIVEN** two requested builds
 - **WHEN** a pilot starts
 - **THEN** argument validation fails before writing files or invoking the platform
+
+### Requirement: Storage boundaries
+
+Only confirmed scalar measurements SHALL be advertised to scalar consumers.
+A variable-length member MAY be reported separately with complete subtree values.
+
+#### Scenario: A stable parent
+
+- **GIVEN** a list member grows and its siblings remain equal across probes
+- **WHEN** the nearest stable parent lies within the identified record
+- **THEN** the report identifies the member and preserves both sides of each edit
+- **AND** the summary does not advertise a scalar slot
+
+#### Scenario: Inconclusive evidence
+
+- **GIVEN** an edit of the record length or changes beyond its boundary
+- **WHEN** the feature is assembled
+- **THEN** the report retains the edits without publishing a scalar summary
+
+#### Scenario: Rewritten input
+
+- **GIVEN** an export with a different literal
+- **WHEN** the builder derives value maps
+- **THEN** it records the rewrite separately and excludes that input from every map

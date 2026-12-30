@@ -230,7 +230,11 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(rest.fo.UUID_RE.fullmatch(v)
                             for v in mapping("Button", "Button.commandName").values()))
         width = props["Button", "Group.width"]
-        self.assertEqual(width["status"], "region")
+        self.assertEqual(width["status"], "measured_container")
+        self.assertEqual(width["containerSlot"], "[2][1]")
+        self.assertEqual(width["containerControl"], "{left,right}")
+        self.assertEqual(width["containerValues"]["7"], "{left,extra,right}")
+        self.assertEqual(width["probes"]["7"]["status"], "region")
         self.assertEqual(width["slotPaths"], [])
         self.assertEqual(width["probes"]["7"]["diffs"], [
             dict(path="[2][1]", start=1, controlLength=0, probeLength=1,
@@ -793,3 +797,97 @@ class EnvelopeTests(unittest.TestCase):
                 self.assertNotIn(f">{c.label}</Value>", alt.fragment)
                 self.assertNotEqual(c.fragment, alt.fragment)
                 rest.target(rest.ET.fromstring(alt.variant), alt.host)
+
+
+class EvidenceTests(unittest.TestCase):
+    @staticmethod
+    def mode(label, before, after, export="present"):
+        row = BodyTests().row(before, after, label=label)
+        return dict(row, modelType="Mode", label="enum_" + label, xmlExport=export)
+
+    def test_filtered_maps(self):
+        base = "{r,{0,a}}"
+        good = self.mode("A", base, "{r,{2,a}}")
+        changed = dict(self.mode("B", base, "{r,{2,b}}"), normalized={"B": "A"})
+        summary = rest.summarize([good, changed])
+        self.assertEqual(summary["wireValuesByPath"], {"[0]": {"enum_A": "2"}})
+        self.assertEqual(summary["controlWireByPath"], {"[0]": "0"})
+        self.assertEqual(summary["normalized"], {"B": "A"})
+        self.assertEqual(summary["enumMap"], {"A": {"[0]": "2"}})
+        self.assertEqual(summary["status"], "measured")
+        self.assertEqual(summary["summary"], "measured_slot")
+        boolean = rest.summarize([dict(good, modelType="Boolean", label="true"),
+                                  dict(changed, modelType="Boolean", label="false")])
+        self.assertEqual(boolean["xorByPath"], {"[0]": {"true": 2}})
+        omitted = dict(self.mode("D", base, base, "omitted"), normalized={"D": "A"})
+        self.assertEqual(rest.summarize([good, omitted])["observedDefaults"], [])
+
+    def test_explicit_and_multiple_omissions(self):
+        base = "{r,{7,9}}"
+        rows = [self.mode("A", base, "{r,{7,8}}"), self.mode("B", base, base),
+                self.mode("C", base, "{r,{6,9}}")]
+        result = rest.summarize(rows)
+        self.assertEqual(result["status"], "multi_slot")
+        self.assertEqual(result["summary"], "measured_slot")
+        self.assertEqual(result["enumMap"]["B"], {"[0]": "7", "[1]": "9"})
+        self.assertEqual(result["enumMap"]["C"], {"[0]": "6", "[1]": "9"})
+        self.assertEqual(result["observedDefaults"], [])
+        rows.extend(self.mode(label, base, base, "omitted") for label in "DE")
+        self.assertEqual(rest.summarize(rows)["observedDefaults"], ["enum_D", "enum_E"])
+
+    def test_outside(self):
+        for after, status in (("{r,{b},{y}}", "ambiguous"), ("{r,{b},{x,y}}", "region")):
+            with self.subTest(after=after):
+                row = BodyTests().row("{r,{a},{x}}", after)
+                result = rest.summarize([row])
+                self.assertEqual(result["outsideRecord"]["Alpha"], row["outsideRecord"])
+                self.assertEqual(result["status"], status)
+                self.assertNotEqual(result.get("summary"), "measured_slot")
+                self.assertNotIn("containerSlot", result)
+
+    def test_container(self):
+        base = "{r,{a,{left,{0},right},z}}"
+        rows = [self.mode("A", base, "{r,{a,{left,{1,x},right},z}}"),
+                self.mode("B", base, "{r,{a,{left,{2,y,z},right},z}}"),
+                self.mode("D", base, base, "omitted")]
+        result = rest.summarize(rows)
+        self.assertEqual(result["status"], "measured_container")
+        self.assertEqual(result["summary"], "measured_container")
+        self.assertEqual(result["containerSlot"], "[1][1]")
+        self.assertEqual(result["containerControl"], "{0}")
+        self.assertEqual(result["containerValues"],
+                         {"enum_A": "{1,x}", "enum_B": "{2,y,z}", "enum_D": "{0}"})
+        self.assertEqual(result["observedDefaults"], ["enum_D"])
+        self.assertEqual(result["probes"]["enum_A"]["diffs"], rows[0]["diffs"])
+
+    def test_no_container(self):
+        base = "{r,{{a},{b}}}"
+        for variants in (("{r,{{a},{b},c}}",), ("{r,{{a,c},{b,d}}}",),
+                         ("{r,{{a,c},{b}}}", "{r,{{a},{b,d}}}"),
+                         ("{r,{{a,c},{d}}}",)):
+            with self.subTest(variants=variants):
+                result = rest.summarize([self.mode(str(i), base, v) for i, v in enumerate(variants)])
+                self.assertEqual(result["status"], "region")
+                self.assertNotEqual(result.get("summary"), "measured_slot")
+                self.assertNotIn("containerSlot", result)
+
+    def test_marker_consensus(self):
+        row = BodyTests().row
+        base = "{r,{{a},z}}"
+        first = [row(base, '{r,{{a,"' + t + '"},z}}', label=t) for t in ("Alpha", "Bravo")]
+        for before, after in ((base, '{r,{{a,{x,"C"}},z}}'), (base, '{r,{{a,"C","C"},z}}'),
+                              ('{r,{{a},"C"}}', '{r,{{a,"C"},z}}'), (base, '{r,{{a,x},"C"}}')):
+            with self.subTest(before=before, after=after):
+                third = row(before, after, label="C")
+                self.assertNotIn("[0][1]", rest.summarize(first + [third])["slotPaths"])
+        self.assertNotEqual(rest.summarize(first).get("summary"), "measured_slot")
+
+    def test_guard_statuses(self):
+        row = BodyTests().row("{r,{a}}", "{r,{b}}")
+        other = dict(row, label="C", controlSha256="other")
+        self.assertEqual(rest.summarize([row, other])["status"], "ambiguous")
+        moved = BodyTests().row('{r,{{41,"ProbeTarget"},x}}', '{r,{x,{41,"ProbeTarget"}}}', "Button")
+        self.assertEqual((moved["status"], moved["reason"]), ("ambiguous", "record moved"))
+        native = dict(row, status="native_error", message="failure", reasonClass="save")
+        for prior in ("control_refused", "ambiguous", "refused", "measured"):
+            self.assertEqual(rest.summarize([dict(other, status=prior), native])["status"], "native_error")

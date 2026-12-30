@@ -279,6 +279,21 @@ def marker(case, before, after, prefix, change):
     return None
 
 
+def containers(a, b):
+    """Follow the sole changed branch through equal-sized lists."""
+    path, candidates = "", {}
+    while isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        changed = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        if len(changed) != 1:
+            break
+        i, = changed
+        a, b = a[i], b[i]
+        if isinstance(a, list) and isinstance(b, list):
+            path += f"[{i}]"
+            candidates[path] = [wire(a), wire(b)]
+    return candidates
+
+
 def measure(case, control, variant, error, noise=()):
     result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
                   xmlTag=case.tag, label=case.label, xml=case.fragment,
@@ -333,45 +348,60 @@ def measure(case, control, variant, error, noise=()):
             witness = marker(case, before, after, left, region)
             if witness:
                 region["marker"] = witness
+        if changes and not outside:
+            result["containers"] = containers(a, b)
         if regions or any(d.get("kind") == "region" for d in outside):
             return dict(result, status="region")
-        if outside and not changes:
-            raise Uncertain("only outside record changed")
+        if outside:
+            raise Uncertain("changes outside record")
     except Uncertain as exc:
         return dict(result, status="ambiguous", reason=str(exc))
     return dict(result, status="measured" if changes else "no_storage_change")
 
 
+def common_container(rows):
+    changed = [r.get("containers", {}) for r in rows if r["diffs"]]
+    if not changed:
+        return {}
+    common = set.intersection(*(set(paths) for paths in changed))
+    for path in sorted(common, key=len, reverse=True):
+        controls = {paths[path][0] for paths in changed}
+        if len(controls) == 1:
+            before, = controls
+            return dict(containerSlot=path, containerControl=before,
+                        containerValues={r["label"]: r["containers"][path][1] if r["diffs"] else before
+                                         for r in rows})
+    return {}
+
+
 def summarize(rows):
     first = rows[0]
     result = {k: first[k] for k in ("hostKind", "modelType", "xmlTag", "feature")}
-    result["probes"] = {r["label"]: r for r in rows}
+    result["probes"] = {r["label"]: {k: v for k, v in r.items() if k != "containers"} for r in rows}
     result["shapeEvidence"] = first.get("shapeEvidence", "repository")
-    for status in ("native_error", "control_refused"):
+    result["outsideRecord"] = {r["label"]: r["outsideRecord"] for r in rows if r.get("outsideRecord")}
+    result["normalized"] = {k: v for r in rows for k, v in r.get("normalized", {}).items()}
+    for status in ("native_error", "control_refused", "refused"):
         failures = [r for r in rows if r["status"] == status]
-        if failures:
+        if failures and (status != "refused" or len(failures) == len(rows)):
             return dict(result, status=status, message=sorted({r["message"] for r in failures}),
                         reasonClass=sorted({r["reasonClass"] for r in failures}))
-    if all(r["status"] == "not_probed" for r in rows):
-        return dict(result, status="not_probed", reason=first["reason"])
-    accepted = {(r["xmlTag"], r.get("controlSha256")) for r in rows
-                if r["status"] in ("measured", "region", "no_storage_change")}
-    if len(accepted) > 1:
-        return dict(result, status="ambiguous", reason="different shapes or controls")
-    if accepted:
-        result["xmlTag"] = next(iter(accepted))[0]
-    result["normalized"] = {k: v for r in rows for k, v in r.get("normalized", {}).items()}
-    control, values, defaults = {}, {}, []
-    markers = {}
-    errors = set()
-    reason = None
     for row in rows:
         if row["status"] == "ambiguous":
-            reason = row["reason"]
-        elif row["status"] == "refused":
-            errors.add(row["message"])
-        elif row["status"] == "no_storage_change" and row["xmlExport"] == "omitted":
-            defaults.append(row["label"])
+            return dict(result, status="ambiguous", reason=row["reason"])
+    if all(r["status"] == "not_probed" for r in rows):
+        return dict(result, status="not_probed", reason=first["reason"])
+
+    accepted = [r for r in rows if not r.get("normalized") and
+                r["status"] in ("measured", "region", "no_storage_change")]
+    shapes = {(r["xmlTag"], r.get("controlSha256")) for r in accepted}
+    if len(shapes) > 1:
+        return dict(result, status="ambiguous", reason="different shapes or controls")
+    if accepted:
+        result["xmlTag"] = accepted[0]["xmlTag"]
+    control, values, markers = {}, {}, {}
+    changed = {r["label"] for r in accepted if r.get("diffs")}
+    for row in accepted:
         for change in row.get("diffs", []):
             if change.get("kind") == "region":
                 token = change.get("marker")
@@ -380,40 +410,46 @@ def summarize(rows):
                 continue
             path = change["path"]
             if control.setdefault(path, change["control"]) != change["control"]:
-                reason = "inconsistent control wires"
+                return dict(result, status="ambiguous", reason="inconsistent control wires")
             values.setdefault(path, {})[row["label"]] = change["probe"]
     for path, tokens in markers.items():
-        if len(set(tokens.values())) >= 2 and path not in values:
+        if tokens.keys() == changed and len(set(tokens.values())) >= 2 and path not in values:
             control[path], values[path] = "<absent>", tokens
-    if reason:
-        return dict(result, status="ambiguous", reason=reason)
-    if all(r["status"] == "refused" for r in rows):
-        return dict(result, status="refused", message=sorted(errors),
-                    reasonClass=sorted({r["reasonClass"] for r in rows}))
+
     status = "no_storage_change"
-    if values:
+    if any(r["status"] == "region" for r in accepted):
+        status = "region"
+        if not result["outsideRecord"]:
+            result.update(common_container(accepted))
+            if "containerSlot" in result:
+                status = result["summary"] = "measured_container"
+    elif result["outsideRecord"]:
+        return dict(result, status="ambiguous", reason="changes outside record")
+    elif values:
         status = "multi_slot" if len(values) > 1 else "measured"
         result["summary"] = "measured_slot"
-    if any(row["status"] == "region" for row in rows):
-        status = "region"
-    # Uniform omission can also mean that the host ignores the tag entirely.
-    if not values or len(defaults) != 1:
-        defaults = []
+    elif not accepted:
+        status = "ambiguous"
+        result["reason"] = "no unchanged input literal"
+
+    # Omission needs independent evidence that this property is stored.
+    defaults = sorted(r["label"] for r in accepted if r["status"] == "no_storage_change"
+                      and r["xmlExport"] == "omitted" and (values or "containerSlot" in result))
     if first["modelType"] in ("boolean", "Boolean"):
         result["xorByPath"] = {
             path: {label: int(control[path]) ^ int(token) for label, token in mapping.items()}
-            for path, mapping in values.items() if not path.endswith(".len")
-            and control[path].isdigit() and all(v.isdigit() for v in mapping.values())
+            for path, mapping in values.items()
+            if control[path].isdigit() and all(v.isdigit() for v in mapping.values())
         }
     if first["label"].startswith("enum_"):
         result["enumMap"] = {
             row["label"][5:]: {path: mapping.get(row["label"], control[path])
                                for path, mapping in values.items()}
-            for row in rows if not row.get("normalized") and
-            (row["status"] == "measured" or row["label"] in defaults)
+            for row in accepted if row["status"] == "measured" or row["label"] in defaults
+            or row.get("xmlExport") == "present"
         }
     result.update(status=status, slotPaths=sorted(values), controlWireByPath=control,
-                  wireValuesByPath=values, observedDefaults=sorted(defaults))
+                  wireValuesByPath=values, observedDefaults=defaults)
     return result
 
 
@@ -1288,7 +1324,7 @@ def build(work, meta, plan):
 def sample(records):
     """Select at least one twentieth of both host pairs and distinct features."""
     measured = [(r["hostKind"], r["feature"]) for r in records
-                if r["status"] in ("measured", "multi_slot", "region")]
+                if r["status"] in ("measured", "multi_slot", "region", "measured_container")]
     if not measured:
         raise ValueError("no measurements to verify")
     ranked = sorted(measured, key=lambda pair: fo.sha256_text("/".join(pair)))
@@ -1343,7 +1379,7 @@ def reference_cases(platform):
 def comparable(row, noise):
     # Raw body hashes include calibrated volatility. Retain every stable
     # difference, including changes outside the matched record.
-    ignored = {"message", "noise"}
+    ignored = {"message", "noise", "containers"}
     if noise:
         ignored.update(("bodySha256", "controlBodySha256"))
     if isinstance(row, list):
