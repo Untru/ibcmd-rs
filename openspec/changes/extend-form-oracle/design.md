@@ -18,7 +18,7 @@ directory on Windows and one writer per directory.
 ```text
 python tools/form_oracle_rest.py plan
 python tools/form_oracle_rest.py pilot --platforms BUILD:XML --ibcmd-root ROOT --work PILOT --max-calls 150
-python tools/form_oracle_rest.py run --platforms BUILD:XML [BUILD:XML ...] --ibcmd-root ROOT --work WORK --min-free-gb 5 --timeout 60
+python tools/form_oracle_rest.py run --platforms BUILD:XML [BUILD:XML ...] --ibcmd-root ROOT --work WORK --min-free-gb 5 --timeout 60 [--isolation-from LOG]
 python tools/form_oracle_rest.py build --work WORK [--out OUT]
 python tools/form_oracle_rest.py verify --ibcmd-root ROOT --work WORK
 ```
@@ -60,9 +60,28 @@ without regenerating cases or trusting checkpoint conclusions. With a separate
 output directory, manifest.json records the collector sources and builder
 sources. In place, build-manifest.json preserves the original run manifest.
 
-An isolated timeout excludes the same feature in the same host group for
-the rest of collection. Isolation decisions are saved before the next
+After calibration the collector tests one representative per host group
+for each property that embeds a form element. Each control and its first
+variant run separately. Successful trials and XML refusals leave all values
+eligible for the ordinary batches, where the full domain determines the XML
+representation. A timeout preserves the failed observation and excludes
+further trials of that feature in the group. The plan includes six calls
+per successful screening pair. Isolation decisions are saved before the next
 health check and restored on resume. Indirect diagnostic matches require a separate trial.
+
+LOG can be another work directory, a build subdirectory or an isolation.json
+file. The first run records the source digests and the feature and group
+pairs in the manifest. These pairs get priority in screening, including
+additional trials for properties outside the structural set. Resume uses
+the recorded schedule even if the source log has grown. Each build maintains
+its own guards and acceptance history.
+
+If a batch times out, the collector tests features without a successful
+variant first. Recovery allows ten seconds for the child to exit and the
+scratch database to be removed. The collector stops if either step fails.
+Progress counts skipped probes across checkpoints and reports calls and
+timeouts for this invocation. ETA uses the duration and count of calls
+that returned before the deadline.
 
 Read the inventory once per catalogue key and
 the records once per feature and host within each build. Paths are relative

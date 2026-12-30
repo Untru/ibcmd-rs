@@ -857,6 +857,9 @@ class Native(fo.IbcmdBatchSession):
         self.limit = None
         self.exhausted = False
         self.seconds = 0.0
+        self.timeouts = 0
+        self.timeout_seconds = 0.0
+        self.recovery_deadline = None
         self.initialized = False
         self.noise = {}
         self.crashes = 0
@@ -864,6 +867,9 @@ class Native(fo.IbcmdBatchSession):
         self.form_types = {}
         self.form_cases = {}
         self.hangs = {}
+        self.accepted_features = set()
+        self.screened = set()
+        self.screen_timeouts = {}
         self.export_failures = set()
         self.archive = None
 
@@ -874,6 +880,9 @@ class Native(fo.IbcmdBatchSession):
             state = read(guards)
             self.hangs = {(key, group): host for key, group, host in state["timeouts"]}
             self.export_failures = set(state["exports"])
+            self.accepted_features = set(state.get("accepted", []))
+            self.screened = {tuple(pair) for pair in state.get("screened", [])}
+            self.screen_timeouts = state.get("screenTimeouts", {})
         self.previous = read(path) if path.exists() else 0
         if maximum is not None:
             self.limit = maximum - self.previous
@@ -885,14 +894,31 @@ class Native(fo.IbcmdBatchSession):
         if self.counter:
             save(self.counter.with_name("isolation.json"),
                  dict(timeouts=sorted((k, g, h) for (k, g), h in self.hangs.items()),
-                      exports=sorted(self.export_failures)))
+                      exports=sorted(self.export_failures), accepted=sorted(self.accepted_features),
+                      screened=sorted(self.screened), screenTimeouts=self.screen_timeouts))
 
     def reset(self):
         self.initialized = False
         for sub in ("db", "data"):
             path = self.root / sub
-            if path.is_dir():
+            try:
                 shutil.rmtree(path)
+            except FileNotFoundError:
+                if path.exists():
+                    raise
+
+    def reset_after_timeout(self):
+        # Windows can deny deletion while database handles are closing.
+        deadline = self.recovery_deadline or time.monotonic() + 10
+        while True:
+            try:
+                self.reset()
+                return
+            except OSError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("native environment failure: database still busy") from exc
+                time.sleep(min(0.1, remaining))
 
     def check_budget(self):
         if self.limit is not None and self.calls >= self.limit:
@@ -900,6 +926,35 @@ class Native(fo.IbcmdBatchSession):
                 raise VerificationLimit("verification exceeds collection call count")
             self.exhausted = True
             raise CallLimit("native call budget exhausted")
+
+    def launch(self, directory, cmd):
+        # File-backed streams keep diagnostics without a blocking pipe drain
+        # if another process has inherited a handle from the killed child.
+        with tempfile.TemporaryFile("w+", dir=self.root, errors="replace") as stdout, \
+                tempfile.TemporaryFile("w+", dir=self.root, errors="replace") as stderr:
+            child = subprocess.Popen(cmd, cwd=directory, stdin=subprocess.DEVNULL,
+                                     stdout=stdout, stderr=stderr,
+                                     env=dict(os.environ, TEMP=str(self.root), TMP=str(self.root)),
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            expired = None
+            try:
+                child.wait(timeout=self.timeout)
+            except subprocess.TimeoutExpired as exc:
+                expired = exc
+            finally:
+                if child.returncode is None:
+                    self.recovery_deadline = time.monotonic() + 10
+                    child.kill()
+                    try:
+                        child.wait(timeout=max(0, self.recovery_deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired as exc:
+                        raise RuntimeError("native environment failure: child did not exit") from exc
+            stdout.seek(0)
+            stderr.seek(0)
+            if expired:
+                expired.output, expired.stderr = stdout.read(), stderr.read()
+                raise expired
+            return subprocess.CompletedProcess(cmd, child.returncode, stdout.read(), stderr.read())
 
     def invoke(self, directory, command, *args):
         self.check_budget()
@@ -909,15 +964,11 @@ class Native(fo.IbcmdBatchSession):
             save(self.counter, self.previous + self.calls)
         cmd = [*self.executable, "infobase", *command,
                "--db-path", self.root / "db", "--data", self.root / "data", *args]
-        # subprocess.run kills and waits for this child on timeout.
+        self.recovery_deadline = None
         started = time.monotonic()
         result = None
         try:
-            result = subprocess.run(cmd, cwd=directory, stdin=subprocess.DEVNULL,
-                                  capture_output=True, text=True, errors="replace",
-                                  env=dict(os.environ, TEMP=str(self.root), TMP=str(self.root)),
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                                  timeout=self.timeout)
+            result = self.launch(directory, cmd)
             message = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
             if crashed(result.returncode, message):
                 self.crashes += 1
@@ -931,6 +982,9 @@ class Native(fo.IbcmdBatchSession):
         finally:
             elapsed = time.monotonic() - started
             self.seconds += elapsed
+            if isinstance(result, subprocess.TimeoutExpired):
+                self.timeouts += 1
+                self.timeout_seconds += elapsed
             if (self.evidence or self.archive) and result is not None:
                 def output(data):
                     return data.decode(errors="replace") if isinstance(data, bytes) else data or ""
@@ -1067,6 +1121,10 @@ class Native(fo.IbcmdBatchSession):
                 with tempfile.TemporaryDirectory(dir=self.root) as temp:
                     accepted, error = self.attempt(Path(temp), pending.copy())
                 if error is None:
+                    for name in accepted:
+                        case = self.form_cases.get(name)
+                        if case and pending[name] == case.variant and case.variant != case.control:
+                            self.accepted_features.add(case.key)
                     return accepted, refused
             except CallLimit as exc:
                 refused.update(dict.fromkeys(pending, exc))
@@ -1083,7 +1141,10 @@ class Native(fo.IbcmdBatchSession):
                          r"not enough space|licen[sc]e|отказано в доступе|недостаточно места|лицензи",
                          "\n".join(entries), re.I):
                 raise RuntimeError("native environment failure: " + diagnostic("\n".join(entries), self.root))
-            self.reset()
+            if stage == "timeout":
+                self.reset_after_timeout()
+            else:
+                self.reset()
             if self.crashes >= 5:
                 self.check_baseline()
                 self.baseline_checked = True
@@ -1116,6 +1177,11 @@ class Native(fo.IbcmdBatchSession):
                 # Multiple forms can contain the same literal. Test that subset
                 # separately before assigning a refusal to any of its members.
                 keys = list(pending)
+                if stage == "timeout":
+                    unseen = {n for n in keys if (case := self.form_cases.get(n))
+                              and case.key not in self.accepted_features}
+                    if 0 < len(unseen) < len(keys):
+                        group = unseen
                 if group:
                     keys.sort(key=lambda name: name not in group)
                 mid = len(group) if group else len(keys) // 2
@@ -1314,11 +1380,47 @@ def finish_shape(row, attempts, decided):
     row["attempts"] = attempts
 
 
+def representatives(cases, hints=()):
+    """Screen the embedded controls, excluding scalar properties of their holders."""
+    chosen = {}
+    for case in cases:
+        pair = guard_key(case.key, case.host)
+        nested = (case.kind in ("Addition", "AutoCommandBar", "ContextMenu", "ExtendedTooltip", "Table")
+                  or case.tag == "ChildItems")
+        if nested or pair in hints:
+            chosen.setdefault(pair, case)
+    return sorted(chosen.items(), key=lambda item: item[0] not in hints)
+
+
+def screen(session, cases, hints, progress=False):
+    trials = representatives(cases, hints)
+    for index, (pair, case) in enumerate(trials, 1):
+        if pair in session.screened or pair in session.hangs:
+            continue
+        # Shape decisions belong to the complete domain in the ordinary batch.
+        trial = replace(case, alternatives=())
+        row = try_shapes(session, [trial])[case.name]
+        if row.get("stage") == "timeout":
+            # Keep the actual failure and its archived pair distinct from
+            # subsequent exclusions, even across a restart.
+            session.screen_timeouts[case.name] = row
+        session.screened.add(pair)
+        session.save_isolation()
+        if progress:
+            print(f"{session.profile.version} screen {index}/{len(trials)} {case.key} {case.host}, "
+                  f"{session.calls} calls, {session.timeouts} timeouts", flush=True)
+
+
 def paired(session, cases):
     # Keep options metadata out of unrelated configurations.
     rows, groups = {}, {False: [], True: []}
     for c in cases:
-        if c.host == "InputField" and c.kind in ("Addition", "AutoCommandBar"):
+        pair = guard_key(c.key, c.host)
+        if c.name in vars(session).get("screen_timeouts", {}):
+            rows[c.name] = session.screen_timeouts[c.name]
+        elif (c.host == "InputField" and c.kind in ("Addition", "AutoCommandBar")
+              and pair not in vars(session).get("screened", {}) and pair not in vars(session).get("hangs", {})
+              and not c.selected):
             error = CallLimit("known native hang for nested input field")
             rows[c.name] = measure(c, None, None, error)
             if archive := vars(session).get("archive"):
@@ -1334,12 +1436,12 @@ def paired(session, cases):
 
 def try_shapes(session, pending):
     controls, rows = {}, {}
-    session.form_cases = {c.name: c for c in pending}
     session.form_types = {c.name: c.kind for c in pending}
     attempts = {c.name: [] for c in pending}
     history = {c.name: [] for c in pending}
     archive = vars(session).get("archive")
     while pending:
+        session.form_cases = {c.name: c for c in pending}
         missing = {c.name: c.control for c in pending if c.name not in controls}
         accepted, failures = session.run_batch(missing) if missing else ({}, {})
         controls.update(accepted)
@@ -1397,7 +1499,7 @@ def collect(session, cases, path, size, progress=False, retry_errors=False):
     """Checkpoint whole batches so interrupted pairs are never mixed."""
     path.mkdir(exist_ok=True)
     result = []
-    completed = calls = 0
+    completed = calls = skipped = 0
     chunks = list(batches(cases, size))
     for index, chunk in enumerate(chunks):
         checkpoint = path / f"{len(result)}.json"
@@ -1413,20 +1515,27 @@ def collect(session, cases, path, size, progress=False, retry_errors=False):
         if rows is None or retry_errors and has_native_error(rows):
             if session is None:
                 raise ValueError("incomplete run")
-            initial = session.calls if progress else 0
+            initial = session.calls - session.timeouts if progress else 0
             rows = list(paired(session, chunk))
             save(checkpoint, rows)
             if progress:
                 completed += 1
-                calls += session.calls - initial
-                mean = session.seconds / max(1, session.calls)
+                normal = session.calls - session.timeouts
+                calls += normal - initial
+                mean = (session.seconds - session.timeout_seconds) / max(1, normal)
                 done = len(result) + len(chunk)
                 remaining = len(chunks) - index - 1
                 eta = mean * calls * remaining / completed
-                print(f"{session.profile.version} {done}/{len(cases)} probes, {session.calls} calls, "
+                skipped += sum(r["status"] == "not_probed" for r in rows)
+                print(f"{session.profile.version} {done}/{len(cases)} probes, {skipped} skipped, "
+                      f"{session.calls} calls, {session.timeouts} timeouts, "
                       f"{mean:.2f} s/call, ETA {eta:.0f}s", flush=True)
+        elif progress:
+            skipped += sum(r["status"] == "not_probed" for r in rows)
         if session is not None and "hangs" in vars(session):
             for row in rows:
+                if "bodySha256" in row:
+                    session.accepted_features.add(row["feature"])
                 if row.get("stage") == "export":
                     session.export_failures.add(row["feature"])
                 if row.get("stage") == "timeout":
@@ -1925,12 +2034,47 @@ def has_native_error(value):
     return False
 
 
+def isolation_hints(source, plan):
+    if source.is_dir():
+        direct = source / "isolation.json"
+        files = [direct] if direct.is_file() else sorted(source.glob("*/isolation.json"))
+    else:
+        files = [source]
+    if not files:
+        raise ValueError("no isolation log in source directory")
+    pairs, hashes = set(), []
+    for path in files:
+        data = path.read_bytes()
+        state = json.loads(data)
+        if not isinstance(state, dict) or not isinstance(state.get("timeouts"), list):
+            raise ValueError("invalid isolation log")
+        hashes.append(fo.sha256_text(data.decode("utf-8")))
+        for entry in state["timeouts"]:
+            if not isinstance(entry, list) or len(entry) != 3 or not all(isinstance(x, str) for x in entry):
+                raise ValueError("invalid isolation entry")
+            key, group, host = entry
+            if guard_key(key, host) != (key, group):
+                raise ValueError("inconsistent isolation group")
+            if key in plan and host in plan[key]["hosts"]:
+                pairs.add((key, group))
+    return dict(sha256=sorted(hashes), pairs=[list(pair) for pair in sorted(pairs)])
+
+
 def run(args, meta, plan):
     meta = dict(meta, inventory=plan, evidenceVersion=1)
     file = args.work / "manifest.json"
-    if file.exists() and read(file) != meta:
-        raise ValueError("different inputs, use a new work directory")
-    save(file, meta)
+    if file.exists():
+        previous = read(file)
+        # Freeze the original schedule even if the source collection is still running.
+        if "isolationHints" in previous:
+            meta["isolationHints"] = previous["isolationHints"]
+        if previous != meta:
+            raise ValueError("different inputs, use a new work directory")
+    else:
+        if args.isolation_from:
+            meta["isolationHints"] = isolation_hints(args.isolation_from, plan)
+        save(file, meta)
+    hints = {tuple(pair) for pair in meta.get("isolationHints", {}).get("pairs", [])}
     for info in meta["platforms"]:
         session = open_session(args, info)
         try:
@@ -1941,6 +2085,7 @@ def run(args, meta, plan):
             session.archive = Archive(directory)
             save(directory / "names.json", {c.name: [c.key, c.host, c.label] for c in cases})
             load_calibration(session, cases, directory, args.retry_errors)
+            screen(session, cases, hints, progress=True)
             rows = collect(session, cases, directory, meta["batchSize"], progress=True,
                            retry_errors=args.retry_errors)
             save(directory / "index.json", dict(noise=session.archive.put(session.noise),
@@ -2319,10 +2464,11 @@ def pilot(args, meta, plan):
 
 
 def call_estimate(cases, size):
-    # Two calibration configurations, then one control and one variant
-    # configuration per batch and metadata context. Charge an additional
+    # Two calibration configurations, then a control and variant for each
+    # isolated trial and each batch per metadata context. Charge an additional
     # control round when a fallback changes the nested baseline.
     initial, fallback = 6 * len({c.kind == "FunctionalOption" for c in cases}), 0
+    initial += 6 * len(representatives(cases))
     for chunk in batches(cases, size):
         initial += 6 * len({c.kind == "FunctionalOption" for c in chunk})
         fallback += 3 * len({c.kind == "FunctionalOption" for c in chunk if c.alternatives})
@@ -2344,6 +2490,8 @@ def main(argv=None):
             cmd.add_argument("--timeout", type=int, default=60)
         if action == "build":
             cmd.add_argument("--out", type=Path)
+        if action == "run":
+            cmd.add_argument("--isolation-from", type=Path, help="prior work directory or isolation.json")
         if action == "pilot":
             cmd.add_argument("--max-calls", type=int, default=150)
         if action in ("run", "verify"):

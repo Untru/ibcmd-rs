@@ -186,3 +186,30 @@ recorded experiments with the current reader and identify both tool versions.
 - **GIVEN** two accepted values establish a slot and another invocation times out
 - **WHEN** the builder assembles the property
 - **THEN** the measurement retains the two observed values and identifies the missing literal
+
+### Requirement: Collection scheduling
+
+The runner SHALL screen nested form elements independently for each host group
+and build. Only observations from the active build SHALL affect its measurements.
+
+#### Scenario: Isolated import
+
+- **GIVEN** a property that embeds a form element
+- **WHEN** collection starts
+- **THEN** a representative control runs alone before its variant
+- **AND** a timeout excludes subsequent probes of the property in that group
+- **AND** ordinary import refusals leave the group eligible for collection
+
+#### Scenario: Prior timeout
+
+- **GIVEN** an optional isolation log from another collection
+- **WHEN** a listed property succeeds in the current build
+- **THEN** it remains eligible for measurement and the manifest identifies the scheduling input
+
+#### Scenario: Batch timeout
+
+- **GIVEN** accepted and untested features in a stalled configuration
+- **WHEN** the collector splits the configuration
+- **THEN** it tries the unconfirmed features first
+- **AND** a database still locked ten seconds after termination stops recovery before another create
+- **AND** progress reports exclusions and timeouts separately from the normal call rate

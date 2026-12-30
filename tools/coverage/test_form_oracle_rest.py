@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import form_oracle_rest as rest
@@ -838,7 +838,7 @@ class PilotTests(unittest.TestCase):
 
     def test_broken_platform_stops_pilot(self):
         result = rest.subprocess.CompletedProcess([], 17, "", "")
-        with patch.object(rest.subprocess, "run", return_value=result) as calls:
+        with patch.object(rest.Native, "launch", return_value=result) as calls:
             with self.assertRaisesRegex(RuntimeError, "environment"):
                 rest.main(["pilot", *self.args])
             self.assertEqual(calls.call_count, 6)
@@ -875,7 +875,7 @@ class PilotTests(unittest.TestCase):
 
     def test_budget_includes_failures(self):
         result = rest.subprocess.CompletedProcess([], 17, "", "unknown property")
-        with patch.object(rest.subprocess, "run", return_value=result) as calls:
+        with patch.object(rest.Native, "launch", return_value=result) as calls:
             self.assertNotEqual(rest.main(["pilot", *self.args, "--max-calls", "40"]), 0)
             self.assertEqual(calls.call_count, 40)
             self.assertIn("budget", self.out.getvalue())
@@ -886,6 +886,81 @@ class PilotTests(unittest.TestCase):
             rest.main(["pilot", *self.args, self.spec])
         self.assertIn("one build", self.out.getvalue())
         self.assertFalse(self.work.exists())
+
+    def test_screen_before_batch_of_75(self):
+        key = "AdditionContainer.searchControlAddition"
+        plan = {key: dict(rest.inventory()[key], hosts=["Form"])}
+        nested = rest.generate(plan, "2.22", rest.domains())
+        cases = [rest.replace(c, variant=c.variant.replace("</Form>", "<Fault>hang</Fault></Form>"))
+                 for c in nested]
+        cases.extend(rest.Case(f"Form.safe{i}", "Form", "String", "Fault", "ok", "<Fault>ok</Fault>",
+                               rest.fo.wrap_form_xml("2.22"), rest.fo.wrap_form_xml("2.22", "<Fault>ok</Fault>"))
+                     for i in range(75 - len(cases)))
+        self.session.timeout = 1
+        with patch.object(rest, "generate", return_value=cases), patch.object(rest, "inventory", return_value=plan):
+            rest.main(["run", *self.args])
+        directory = self.work / self.spec.split(":")[0]
+        archive = rest.Archive(directory)
+        traces = [archive.load(rest.read(f)) for f in directory.glob("call-*.json")]
+        count = sum(t["exit"] == "timeout" for t in traces)
+        self.assertLessEqual(count, 2)
+        self.assertEqual(count, 1)
+        attempts = [rest.read(f)["inputs"] for f in sorted(directory.glob("attempt-*.json"))]
+        probes = [a for a in attempts if any(n.startswith("Probe") for n in a)]
+        self.assertEqual(probes[:2], [{cases[0].name: rest.fo.sha256_text(xml)}
+                                      for xml in (cases[0].control, cases[0].variant)])
+        rows, _, _ = rest.reconstruct(directory)
+        self.assertEqual(len(rows), 75)
+        self.assertEqual(sum(r.get("stage") == "timeout" for r in rows), 1)
+        self.assertEqual(sum(r.get("reason") == "hang guard" for r in rows), 1)
+        self.assertEqual(sum(r["status"] == "no_storage_change" for r in rows), 73)
+        self.assertIn("screen 1/1", self.out.getvalue())
+        self.assertIn("1 skipped", self.out.getvalue())
+        self.assertIn("1 timeouts", self.out.getvalue())
+
+    def test_foreign_timeout_is_only_a_hint(self):
+        key = "FormAttribute.comment"
+        plan = {key: rest.inventory()[key]}
+        directory = self.work.parent / "prior" / "other-build"
+        directory.mkdir(parents=True)
+        source = directory / "isolation.json"
+        rest.save(source, dict(timeouts=[[key, "Attribute", "Attribute"]], exports=[key]))
+        results, counts = [], []
+        for i, hint in enumerate((None, source, directory.parent)):
+            work = self.work.parent / f"run{i}"
+            session = rest.Native(self.session.profile, work.parent, 0, 5)
+            self.addCleanup(session.close)
+            session.executable = self.session.executable
+            args = ["run", "--work", str(work), *self.args[2:]]
+            if hint:
+                args.extend(["--isolation-from", str(hint)])
+            with patch.object(rest, "open_session", return_value=session), \
+                    patch.object(rest, "inventory", return_value=plan):
+                rest.main(args)
+            root = work / self.spec.split(":")[0]
+            counts.append(rest.read(root / "calls.json"))
+            rows, _, _ = rest.reconstruct(root)
+            results.append(rest.comparable(rows, True))
+            self.assertTrue(all(r["status"] == "measured" for r in rows))
+            if hint:
+                meta = rest.read(work / "manifest.json")
+                self.assertEqual(meta["isolationHints"]["pairs"], [[key, "Attribute"]])
+                self.assertNotIn(str(directory), str(meta))
+                self.assertFalse(session.hangs)
+                self.assertFalse(session.export_failures)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0], results[2])
+        self.assertGreater(counts[1], counts[0])
+        self.assertEqual(counts[1], counts[2])
+        # A source build can discover more timeouts while this run is paused.
+        rest.save(source, dict(timeouts=[], exports=[]))
+        resumed = rest.Native(self.session.profile, work.parent, 0, 5)
+        self.addCleanup(resumed.close)
+        resumed.attempt = Mock(side_effect=AssertionError)
+        with patch.object(rest, "open_session", return_value=resumed), \
+                patch.object(rest, "inventory", return_value=plan):
+            rest.main(args)
+        self.assertEqual(meta, rest.read(work / "manifest.json"))
 
     def test_progress(self):
         plan = rest.inventory()
@@ -1314,6 +1389,116 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(rest.collect(fresh, cases, resumed, 3), rows)
         fresh.attempt.assert_not_called()
 
+    def test_screen_groups_and_resume(self):
+        plan = rest.inventory()
+        keys = ["AdditionContainer.searchStringAddition", "AdditionContainer.viewStatusAddition",
+                "CommandBarHolder.autoCommandBar", "ContextMenuHolder.contextMenu",
+                "ExtendedTooltipHolder.extendedTooltip", "TableHolder.autoTable",
+                "FormItemContainer.items"]
+        hosts = ["InputField", "LabelField", "Button"]
+        cases = rest.generate({k: dict(plan[k], hosts=hosts) for k in keys}, "2.22", rest.domains())
+        extra = dict(plan["CommandBarHolder.showCommandBar"], hosts=hosts)
+        cases.extend(rest.generate({"CommandBarHolder.showCommandBar": extra}, "2.22", rest.domains()))
+        hinted = (keys[-1], "Button")
+        calls = []
+        def attempt(directory, forms):
+            name, = forms
+            c = self.session.form_cases[name]
+            calls.append((c.key, c.host, forms[name] == c.control))
+            if forms[name] == c.variant and c.host == "Button":
+                return {}, "unknown property"
+            return {name: dict(raw_body="{r}", exported_xml=forms[name])}, None
+        self.session.meter(self.path / "calls.json")
+        self.session.attempt = attempt
+        rest.screen(self.session, cases, {hinted})
+        self.assertEqual(calls[0][:2], hinted)
+        self.assertCountEqual(calls, [(k, h, control) for k in keys for h in ("InputField", "Button")
+                                      for control in (True, False)])
+        self.assertTrue(all(control == (i % 2 == 0) for i, (_, _, control) in enumerate(calls)))
+        self.assertFalse(self.session.hangs)
+        fresh = rest.Native(None, self.path, 0, 1)
+        self.addCleanup(fresh.close)
+        fresh.meter(self.path / "calls.json")
+        fresh.attempt = Mock(side_effect=AssertionError)
+        rest.screen(fresh, cases, {hinted})
+        fresh.run_batch = Mock(side_effect=lambda forms: ({}, dict.fromkeys(forms, "unknown property")))
+        rows = list(rest.paired(fresh, cases))
+        self.assertEqual({r["status"] for r in rows}, {"control_refused"})
+
+    def test_split_prioritizes_unseen_variants(self):
+        cases = [rest.replace(self.case, key="Form." + k) for k in ("a", "b", "c", "d")]
+        self.session.form_cases = {c.name: c for c in cases}
+        calls = []
+        def attempt(directory, forms):
+            calls.append(list(forms))
+            if len(forms) == 4 and self.case.variant in forms.values():
+                raise rest.subprocess.TimeoutExpired([], 1)
+            return dict.fromkeys(forms, {}), None
+        self.session.attempt = attempt
+        self.session.run_batch({c.name: c.variant for c in cases[:3]})
+        self.session.run_batch({c.name: c.control for c in cases})
+        self.session.run_batch({c.name: c.variant for c in cases})
+        self.assertEqual(calls[3], [cases[-1].name])
+
+    def test_child_exit_deadline(self):
+        child = MagicMock(returncode=None)
+        child.__enter__.return_value = child
+        child.communicate.side_effect = child.wait.side_effect = rest.subprocess.TimeoutExpired([], 1)
+        with patch.object(rest.subprocess, "Popen", return_value=child), \
+                self.assertRaisesRegex(RuntimeError, "child"):
+            self.session.run_batch({"Bad": self.case.control})
+        child.kill.assert_called_once()
+        self.assertEqual(child.wait.call_count, 2)
+        self.assertLessEqual(child.wait.call_args.kwargs["timeout"], 10)
+        self.assertEqual(self.session.calls, 1)
+
+    def test_timeout_cleanup_retries_and_stops(self):
+        db = self.session.root / "db"
+        db.mkdir()
+        locked = PermissionError("file in use")
+        remove = rest.shutil.rmtree
+        attempts = []
+        def release(path, *args, **kwargs):
+            if path == db and db.exists():
+                attempts.append(path)
+                if len(attempts) == 1:
+                    raise locked
+            return remove(path, *args, **kwargs)
+        def expire(directory, forms):
+            if forms:
+                raise rest.subprocess.TimeoutExpired([], 1)
+            self.assertFalse(db.exists())
+            return {}, None
+        self.session.attempt = Mock(side_effect=expire)
+        with patch.object(rest.shutil, "rmtree", side_effect=release):
+            self.session.run_batch({"Bad": ""})
+        self.assertEqual(len(attempts), 2)
+        db.mkdir()
+        self.session.attempt.reset_mock()
+        def busy(path, *args, **kwargs):
+            if path == db:
+                raise locked
+            return remove(path, *args, **kwargs)
+        with patch.object(rest.shutil, "rmtree", side_effect=busy), \
+                patch.object(rest.time, "monotonic", side_effect=[0, 11]), \
+                self.assertRaisesRegex(RuntimeError, "database"):
+            self.session.run_batch({"Bad": ""})
+        self.session.attempt.assert_called_once()
+
+    def test_eta_excludes_timeouts(self):
+        def batch(forms):
+            self.session.calls += 1
+            self.session.seconds += 2
+            return {n: dict(raw_body="{r}", exported_xml=x) for n, x in forms.items()}, {}
+        self.session.run_batch = batch
+        self.session.calls = self.session.timeouts = 3
+        self.session.seconds = self.session.timeout_seconds = 180
+        cases = [self.case, rest.replace(self.case, key="Form.other")]
+        with patch.object(sys, "stdout", rest.io.StringIO()) as out:
+            rest.collect(self.session, cases, self.path, 1, progress=True)
+        self.assertIn("3 timeouts", out.getvalue())
+        self.assertIn("2.00 s/call, ETA 4s", out.getvalue())
+
     def test_interrupted_isolation(self):
         self.session.archive = rest.Archive(self.path)
         self.session.meter(self.path / "calls.json")
@@ -1380,7 +1565,7 @@ class RecoveryTests(unittest.TestCase):
                 with self.subTest(code=code, text=text), tempfile.TemporaryDirectory(dir=self.path) as tmp:
                     self.session.crashes = 0
                     result = rest.subprocess.CompletedProcess([], code, "", text)
-                    with patch.object(rest.subprocess, "run", return_value=result):
+                    with patch.object(rest.Native, "launch", return_value=result):
                         if refused:
                             _, error = self.session.attempt(Path(tmp), {"X": self.case.control})
                             self.assertIn(text, error)
@@ -1447,7 +1632,7 @@ class RecoveryTests(unittest.TestCase):
         for error in (rest.subprocess.TimeoutExpired([], 1), rest.subprocess.CompletedProcess([], 17, "", "")):
             with self.subTest(error=error):
                 self.session.calls = 0
-                with patch.object(rest.subprocess, "run", side_effect=[error] * 7):
+                with patch.object(rest.Native, "launch", side_effect=[error] * 7):
                     with self.assertRaisesRegex(RuntimeError, "environment"):
                         self.session.run_batch({f"F{i}": self.case.control for i in range(32)})
                 self.assertEqual(self.session.calls, 6)
@@ -1798,7 +1983,7 @@ class ReplayBudgetTests(unittest.TestCase):
                 session = rest.Native(None, work, 0, 1)
                 self.addCleanup(session.close)
                 session.meter(work / "count.json", 1)
-                with patch.object(rest.subprocess, "run", return_value=rest.subprocess.CompletedProcess([], 0, "", "")) as run:
+                with patch.object(rest.Native, "launch", return_value=rest.subprocess.CompletedProcess([], 0, "", "")) as run:
                     if i:
                         with self.assertRaisesRegex(RuntimeError, "verification"):
                             session.invoke(work, ["create"])
