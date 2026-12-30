@@ -238,6 +238,14 @@ a full local report and a compact report without probe histories.
 - **AND** child_identity records keep wires and measured and multi_slot records have nonempty slotPaths
 - **AND** attempt counts distinguish ignored input from classified refusals
 
+#### Scenario: Portable XML rewrites
+
+- **GIVEN** a changed XML type and a rewritten property
+- **WHEN** the builder writes compact evidence
+- **THEN** typeChanges paths omit the initial slash and normalized lists supplied and exported pairs
+- **AND** each XML side reconstructs the original element without storing XML markup
+- **AND** the serialized report and decoded keys and values pass the corpus path checks
+
 #### Scenario: Published compact evidence
 
 - **GIVEN** the three committed compact reports and the phase 0 matrix
@@ -368,6 +376,12 @@ reports SHALL retain per-name storage outcomes and measured coordinates.
 - **GIVEN** a completed event index matching its base
 - **WHEN** the builder sources change
 - **THEN** the builder can still read the observations and records the new builder hashes
+
+#### Scenario: Missing scheduled event
+
+- **GIVEN** a scheduled input missing from both names and pairs in a completed event index
+- **WHEN** the builder reads the index
+- **THEN** it refuses before writing any report
 
 #### Scenario: Interrupted event collection
 

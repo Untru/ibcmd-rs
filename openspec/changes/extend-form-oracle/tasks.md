@@ -26,3 +26,4 @@
 - [x] 24. Test singleton event pairs, registered names and incremental collection (#1622).
 - [x] 25. Verify per-name lists, omissions, export order and handler slots (#1622).
 - [x] 26. Check compact coordinates and host-specific labels on three archives (#1622).
+- [x] 27. Check all five corpus path patterns, XML reconstruction and event schedule coverage (#1622).

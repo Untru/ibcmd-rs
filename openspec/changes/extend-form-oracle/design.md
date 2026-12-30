@@ -59,7 +59,9 @@ without a marker after reading the inputs. It refuses an output marked as anothe
 collection. For multiple work roots, supply a separate unmarked OUT. The full
 form-oracle-rest-BUILD.json is local and needed by verify. The slim-BUILD.json
 retains the inventory, counts, provenance, coordinates and value summaries
-without controls, calibration or probe histories. Copy the marked directory
+without controls, calibration or probe histories. Compact JSON uses Unicode
+escapes for backslashes so a relative diagnostic retains its original text
+without a doubled separator resembling a UNC prefix. Copy the marked directory
 intact for offline analysis. Each platform has a name index, per-attempt input
 and output references, numbered process logs and a completed pair index. Keep
 this directory private. The objects directory stores gzip streams keyed by the
@@ -121,7 +123,9 @@ interruption with the same inputs, sources and options. A completed index
 remains readable when the builder changes.
 
 The event index reuses original non-event observations and exact matches
-of both XML inputs. Keep the original index and the supplementary collector
+of both XML inputs. Its names and pairs must have identical keys and cover
+every scheduled input. Reused pairs can be absent from the schedule.
+Keep the original index and the supplementary collector
 hashes. A partial extension blocks assembly until the same command resumes
 and completes the event index. Old collections remain readable. For archived mixed bindings compare
 (name, handler) pairs independently of export order. Retain a handler change
@@ -220,6 +224,9 @@ Identity-only records have status child_identity. Both measured and multi_slot
 require at least one property path.
 Equal repeated exports have a repetitionCount. A changed or dropped xsi:type
 appears under typeChanges. A different resolved type counts as a rewrite.
+In compact reports each typeChanges path starts at the first indexed
+element, without the leading slash used in the full report. A dot after
+the index separates nested elements. Namespace URIs retain their slashes.
 AutoEditMode=true together with EditMode=EnterOnInput preserves Auto in
 enumMap and distinguishes its primary wire from the compatibility mirror.
 
@@ -234,8 +241,12 @@ or envelope base, path, start, both lengths and both wire values. Rewritten
 scalar edits retain their path and both values. The full report retains
 the original edits under probes. outsideRecord groups envelope edits by
 probe label. Exports that rewrite a literal appear
-under normalized and do not contribute to wire maps. observedDefaults can hold
-several omitted values. Dropped event names never establish defaults. Control
+under normalized and do not contribute to wire maps. The full report maps
+supplied to exported values. The compact report lists supplied and exported
+pairs. Scalars remain strings. XML elements retain expanded tag and attribute
+names, text, ordered children and any tail text so the element can be rebuilt.
+observedDefaults can hold several omitted values. Dropped event names never
+establish defaults. Control
 calibration is indexed by host and by the hash of each additional control in
 byControl.
 

@@ -1509,9 +1509,14 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def save(path, data):
+def save(path, data, *, compact=False):
     temp = path.with_suffix(".partial")
-    temp.write_bytes(encode(data))
+    payload = encode(data)
+    if compact:
+        # A doubled JSON backslash looks like a UNC prefix even in relative
+        # diagnostics. Unicode escapes preserve the decoded text for validation.
+        payload = payload.replace(rb"\\", rb"\u005c")
+    temp.write_bytes(payload)
     temp.replace(path)
 
 
@@ -2558,6 +2563,7 @@ def collection_index(directory, *, resuming=False):
             if key in (EVENT_NAME, EVENT_HANDLER, EVENT_COLLECTION):
                 del names[name], index["pairs"][name]
         if (not extension["pairs"] or extension["names"].keys() != extension["pairs"].keys()
+                or not set(extension["inputs"]) <= extension["pairs"].keys()
                 or names.keys() & extension["pairs"].keys()
                 or any(k not in (EVENT_NAME, EVENT_HANDLER, EVENT_COLLECTION)
                        for k, _, _ in extension["names"].values())):
@@ -2958,8 +2964,32 @@ def reconstruct(directory):
     return rows, noise, controls
 
 
+def slim_element(element):
+    node = dict(tag=element.tag, attributes=element.attrib, text=element.text,
+                children=[slim_element(child) for child in element])
+    if element.tail is not None:
+        node["tail"] = element.tail
+    return node
+
+
+def slim_value(value):
+    if value.startswith("<"):
+        return slim_element(ET.fromstring(value))
+    return value
+
+
 def slim_record(record):
     compact = {k: v for k, v in record.items() if k not in ("probes", "attempts")}
+    if "normalized" in record:
+        compact["normalized"] = [
+            dict(supplied=slim_value(before), exported=slim_value(after))
+            for before, after in sorted(record["normalized"].items())
+        ]
+    if "typeChanges" in record:
+        compact["typeChanges"] = {
+            label: [dict(edit, path=edit["path"].removeprefix("/").replace("]/", "].")) for edit in edits]
+            for label, edits in record["typeChanges"].items()
+        }
     counts, refusals = Counter(), Counter()
     for label, row in record.get("probes", {}).items():
         for trial in row.get("attempts", [row]):
@@ -3033,7 +3063,7 @@ def build(work, meta, out, additional=()):
         slim["records"] = [slim_record(r) for r in platform["records"]]
         compact = {k: v for k, v in report.items() if k not in ("controls", "platforms")}
         save(result_file(out, platform), report)
-        save(out / f"slim-{version}.json", dict(compact, platforms=[slim]))
+        save(out / f"slim-{version}.json", dict(compact, platforms=[slim]), compact=True)
         summary.extend(["## " + version, "", f"Probes: {platform['probeCount']}", ""])
         summary.extend(f"- {k}: {n}" for k, n in sorted(platform["stats"].items()))
         summary.append("")

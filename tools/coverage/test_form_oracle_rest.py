@@ -1,6 +1,7 @@
 """Offline tests for the supplementary managed form measurements."""
 
 import io
+import json
 import re
 import sys
 import tempfile
@@ -14,6 +15,62 @@ import form_oracle_rest as rest
 
 
 class PlanTests(unittest.TestCase):
+    def assert_portable(self, text):
+        guard = (rest.ROOT / "tools/validate-edt-corpus.ps1").read_text(encoding="utf-8")
+        block = guard.split("$script:AbsolutePathPatterns = @(", 1)[1].split("\n)", 1)[0]
+        patterns = re.findall(r"'([^']+)'", block)
+        self.assertEqual(len(patterns), 5)
+        # Python's Unicode \w covers letters, numbers and underscore.
+        checks = [re.compile(p.replace(r"\p{L}\p{N}_", r"\w")) for p in patterns]
+
+        def check(value):
+            if isinstance(value, str):
+                for pattern in checks:
+                    self.assertIsNone(pattern.search(value), pattern.pattern)
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    check(key)
+                    check(item)
+            elif isinstance(value, list):
+                for item in value:
+                    check(item)
+
+        check(text)
+        report = json.loads(text)
+        check(report)
+        return report
+
+    def test_slim_rewrites(self):
+        supplied = '<V xmlns="urn:v" xmlns:t="urn:t" t:type="T"> a &amp; b <Item id="1" /> tail</V>'
+        exported = supplied.replace('id="1" />', 'id="2"> new </Item><Item />')
+        path = "/{urn:v}V[1]/{urn:v}Item[1]"
+        record = dict(status="normalized", normalized={supplied: exported, "Auto": "Show"},
+                      message=[r"relative src\module\file.h"],
+                      typeChanges={"test": [dict(path=path, supplied="T", exported=None)]})
+        slim = rest.slim_record(record)
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "slim-test.json"
+            rest.save(file, dict(platforms=[dict(records=[slim])]), compact=True)
+            text = file.read_text(encoding="utf-8")
+        saved, = self.assert_portable(text)["platforms"][0]["records"]
+        self.assertEqual(saved["message"], record["message"])
+        self.assertEqual(saved["typeChanges"]["test"][0]["path"], "{urn:v}V[1].{urn:v}Item[1]")
+        self.assertEqual(record["typeChanges"]["test"][0]["path"], path)
+        self.assertEqual(record["normalized"][supplied], exported)
+
+        def restore(node):
+            element = rest.ET.Element(node["tag"], node["attributes"])
+            element.text = node["text"]
+            element.tail = node.get("tail")
+            element.extend(restore(child) for child in node["children"])
+            return element
+
+        pairs = saved["normalized"]
+        self.assertIn(dict(supplied="Auto", exported="Show"), pairs)
+        xml, = [p for p in pairs if isinstance(p["supplied"], dict)]
+        for key, original in (("supplied", supplied), ("exported", exported)):
+            self.assertEqual(rest.ET.tostring(restore(xml[key])), rest.ET.tostring(rest.ET.fromstring(original)))
+
     def test_committed_measurements(self):
         matrix = {p["platform"].rsplit(".", 1)[0]: p for p in rest.read(rest.MATRIX)["platforms"]}
         features = set(rest.inventory())
@@ -22,10 +79,7 @@ class PlanTests(unittest.TestCase):
         for build, overlap in builds.items():
             file = rest.DATA / f"form-oracle-rest-{build}.json"
             self.assertLess(file.stat().st_size, 3_000_000)
-            # Allow XML empty tags and expanded element paths such as /{namespace}Tag.
-            absolute = r'(?i)\b[a-z]:(?:\\\\|/)|\\\\\\\\|file:/|["\s]/(?!>|\{https?://)'
-            self.assertIsNone(re.search(absolute, file.read_text(encoding="utf-8")), build)
-            report = rest.read(file)
+            report = self.assert_portable(file.read_text(encoding="utf-8"))
             self.assertEqual(set(report["features"]), features)
             platform, = report["platforms"]
             self.assertEqual(platform["platform"], build)
@@ -166,6 +220,24 @@ class DiffTests(unittest.TestCase):
 
 
 class CollectionTests(unittest.TestCase):
+    def test_event_index_missing_scheduled_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "events").mkdir()
+            rest.save(directory / "index.json", dict(pairs={"base": "original"}))
+            rest.save(directory / "names.json", {"base": ["Group.width", "Pages", "width"]})
+            path = directory / "events/index.json"
+            names = {n: [rest.EVENT_NAME, "ChartField", n] for n in ("new", "reused")}
+            pairs = {n: n for n in names}
+            index = dict(base=rest.fo.sha256_file(directory / "index.json"), inputs=["new"],
+                         names=names, pairs=pairs, noise={})
+            rest.save(path, index)
+            rest.collection_index(directory)
+            del names["new"], pairs["new"]
+            rest.save(path, index)
+            with self.assertRaisesRegex(ValueError, "invalid event index"):
+                rest.collection_index(directory)
+
     def test_rejection_and_resume(self):
         def case(key):
             xml = rest.fo.wrap_form_xml("2.22")
