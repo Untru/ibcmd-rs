@@ -372,6 +372,35 @@ fn a_sparse_directory_stages_the_same_rows() {
 }
 
 #[test]
+fn incompatible_versions_count_refuses_selected_import_before_script_publication() {
+    use ibcmd_config_apply::mssql_config_apply::versions::{deflate_row, inflate_row};
+
+    let case = case("versions-count");
+    let path = case.rows.join("versions__part0.bin");
+    let plain = String::from_utf8(inflate_row(&fs::read(&path).unwrap()).unwrap()).unwrap();
+    let mut fields = plain.splitn(3, ',');
+    let tag = fields.next().unwrap();
+    let count = fields.next().unwrap().trim().parse::<usize>().unwrap();
+    let pairs = fields.next().unwrap();
+    assert!(count > 1);
+    for declared in [count - 1, count + 1] {
+        let changed = format!("{tag},{declared},{pairs}");
+        let packed = deflate_row(changed.as_bytes()).unwrap();
+        fs::write(&path, &packed).unwrap();
+        let script = case.scratch.join("versions-refused").join("stage.sql");
+        let output = stage(&case.edited, &case.rows, &script, &[MODULE]);
+        let stderr = text(&output.stderr);
+        assert!(!output.status.success(), "accepted count {declared}");
+        assert!(
+            stderr.contains("Config.versions") && stderr.contains("header says"),
+            "{stderr}"
+        );
+        assert!(!script.parent().unwrap().exists());
+        assert_eq!(fs::read(&path).unwrap(), packed);
+    }
+}
+
+#[test]
 fn what_the_stage_cannot_place_is_refused_before_anything_is_written() {
     let case = case("refused");
     fs::write(case.edited.join("notes.txt"), b"not a configuration file").unwrap();

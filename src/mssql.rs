@@ -4559,6 +4559,13 @@ fn stage_source_objects_patch(
             &legacy_non_xml_compile_axes(),
             changes.len(),
         )?;
+        // A native database may count only a prefix. A selected patch preserves
+        // that offset, but MSSQL apply requires exact counts on both sides.
+        // Check before preparing any ConfigSave rows or publication scripts.
+        if selection.is_some() {
+            ibcmd_config_apply::mssql_config_apply::versions::parse_versions(&versions_blob)
+                .context("Config.versions is incompatible with MSSQL config apply")?;
+        }
         let mut patched_versions =
             patch_versions_blob_bytes_allowing_additions(&versions_blob, &changes, true)?;
 
