@@ -114,12 +114,12 @@ PLACES = {
     "RowActionsPanelHolder.rowActionsPanel": dict(
         place={"Table": ["[113]"]},
         note="The table's record holds the row actions panel itself: a record of kind 11 "
-             "with the flag 1 at [113]. No cell is written; the record's place is the "
+             "at [113], after its flag 1 at [112]. No cell is written; the record's place is the "
              "evidence."),
     "SelectedItemsActionsPanelHolder.selectedItemsActionsPanel": dict(
         place={"Table": ["[107]"]},
         note="The table's record holds the selected items actions panel itself: a record of "
-             "kind 10 with the flag 1 at [107]. No cell is written; the record's place is the "
+             "kind 10 at [107], after its flag 1 at [106]. No cell is written; the record's place is the "
              "evidence."),
 }
 

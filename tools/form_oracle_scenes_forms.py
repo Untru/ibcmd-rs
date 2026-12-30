@@ -233,7 +233,7 @@ def disposition(key):
     if key == "Form.commandPanelGlobalCommandSource":
         return "not_stored", (
             "The reference is stored on the item as CommandSource FormCommandPanelGlobalCommands; no cell of "
-            "the form record answers with a tag (8.3.27, 8.5.4).")
+            "the form record answers with a tag of this property (8.3.27, 8.5.4).")
     if key == "Form.extensionForm":
         return "not_stored", "Back reference: the BaseForm record stays the same when the extension form changes (8.3.27, 8.5.1, 8.5.4)."
     if prop == "extInfo" and cls in HOLDERS:
@@ -252,8 +252,9 @@ def disposition(key):
             "Written at import, no tag. The name origin is inferred (8.3.27, 8.5.1, 8.5.4).")
     if key == "Group.degeneratable":
         return "not_stored", (
-            "No cell of seven kinds of groups answers with the tag (8.3.27, 8.5.4); no such tag in 65 470 usual groups "
-            "of a real configuration. Some cells refuse every tried value.")
+            "No tested cell of seven kinds of groups answers with the tag (8.3.27, 8.5.4); no such tag in 65 470 "
+            "usual groups of a real configuration. Only the usual group was walked in full, and some cells "
+            "refuse every tried value.")
     if key in ("CommandBarHolder.topCommandBar", "CommandBarHolder.bottomCommandBar",
                "CommandBarHolder.fABCommandBar"):
         return "no_xml", (
@@ -360,8 +361,8 @@ def path_base(scene):
     if scene in ("commands", "values", "all"):
         note += " CommandInterfaceForm and ConditionalAppearanceForm use the full form envelope."
     if scene in ("settings", "all"):
-        note += (" A button, an addition and an attribute use the full form envelope;"
-                 " a document-typed attribute and a dynamic list share the attribute record.")
+        note += (" Paths of a button, an addition and an attribute are inside the record of that"
+                 " host; a document-typed attribute and a dynamic list are attribute records.")
     if scene in ("cells", "all"):
         note += (" A cell probe rewrites one cell of a stored form body inside a saved .cf and"
                  " reads the export: its record cites the cell path, not a supplied element.")

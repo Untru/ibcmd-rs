@@ -4075,6 +4075,9 @@ def merge_scenes(folders, out):
                 raise ValueError(f"expected one distinct scene per directory for {version}")
             name, = names
             scene = {k: platform[k] for k in ("pathBase", "insertionPoints", "bagKeyFeatures", "stats", "records")}
+            # The declared place and its note describe the builds that have the cell.
+            scene["records"] = [{k: v for k, v in record.items() if k not in ("place", "note")}
+                                if record["status"] == "absent" else record for record in scene["records"]]
             if name == "extension":
                 probes = scene["adoptedPropertyProbes"] = platform.get("adoptedPropertyProbes", {})
                 stage2.update(scene_module().with_places(scene_module().extension.declarations(catalogue, probes)))
