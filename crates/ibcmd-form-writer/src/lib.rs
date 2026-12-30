@@ -24134,14 +24134,17 @@ fn patch_form_body_command_entry(
     // `<Action>` elements have to be merged into the record's two handler
     // slots, which is the body writer's job (`format_form_command`), not a
     // single-field replacement's.
-    let (action_call_type, action) = match command.actions.as_slice() {
-        [] => (FormCommandActionCallType::Before, None),
-        [(call_type, handler)] => (call_type.unwrap_or_default(), Some(handler.as_str())),
-        _ => anyhow::bail!(
+    if command.actions.len() > 1 {
+        anyhow::bail!(
             "the form template patcher cannot replace multiple actions for command {}",
             command.name
-        ),
-    };
+        );
+    }
+    let action = command.actions.first();
+    let action_call_type = action
+        .and_then(|(call_type, _)| *call_type)
+        .unwrap_or_default();
+    let action = action.map(|(_, handler)| handler.as_str());
 
     let mut replacements = Vec::<(Range<usize>, String)>::new();
 
@@ -24473,14 +24476,17 @@ fn format_form_body_new_command(
 ) -> Result<String> {
     // As in `patch_form_body_command_entry`: this writer adds one action, and
     // an 8.5.4 ordinary form's record keeps exactly that one slot.
-    let (action_call_type, action) = match command.actions.as_slice() {
-        [] => (FormCommandActionCallType::Before, ""),
-        [(call_type, handler)] => (call_type.unwrap_or_default(), handler.as_str()),
-        _ => anyhow::bail!(
+    if command.actions.len() > 1 {
+        anyhow::bail!(
             "the form template patcher cannot add multiple actions for command {}",
             command.name
-        ),
-    };
+        );
+    }
+    let action = command.actions.first();
+    let action_call_type = action
+        .and_then(|(call_type, _)| *call_type)
+        .unwrap_or_default();
+    let action = action.map_or("", |(_, handler)| handler.as_str());
     if matches!(
         action_call_type,
         FormCommandActionCallType::After | FormCommandActionCallType::Override
