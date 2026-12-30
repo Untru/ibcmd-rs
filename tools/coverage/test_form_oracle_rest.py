@@ -402,6 +402,7 @@ class BodyTests(unittest.TestCase):
         self.assertEqual(summary["wireValuesByPath"]["[1][1][1]"],
                          {"Alpha": '"Alpha"', "Bravo": '"Bravo"'})
         duplicate = self.row("{r,{a,{l,r},z}}", '{r,{a,{l,{"Bravo","Bravo"},r},z}}', label="Bravo")
+        self.assertNotIn("marker", duplicate["diffs"][0])
         self.assertEqual(rest.summarize([rows[0], duplicate])["slotPaths"], [])
 
     def test_long_paths_after_insertion(self):
@@ -635,6 +636,9 @@ class ProcessTests(unittest.TestCase):
         self.session.evidence.mkdir()
         _, failed = self.session.run_batch({"Bad": self.fault("export")})
         self.assertEqual(failed["Bad"].stage, "export")
+        case = rest.Case("Button.parameter", "Button", "Value", "Parameter", "17", "", "", "")
+        row = rest.measure(case, None, None, failed["Bad"])
+        self.assertEqual((row["status"], row["stage"]), ("native_error", "export"))
         outputs = [rest.read(f) for f in self.session.evidence.glob("output-*.json")]
         self.assertTrue(any("Bad" in output and output["Bad"]["raw_body"] for output in outputs))
 
@@ -884,6 +888,7 @@ class EvidenceTests(unittest.TestCase):
         result = rest.summarize(rows)
         self.assertEqual(result["status"], "multi_slot")
         self.assertEqual(result["summary"], "measured_slot")
+        self.assertIn("B", result["enumMap"])
         self.assertEqual(result["enumMap"]["B"], {"[0]": "7", "[1]": "9"})
         self.assertEqual(result["enumMap"]["C"], {"[0]": "6", "[1]": "9"})
         self.assertEqual(result["observedDefaults"], [])
@@ -915,6 +920,20 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["observedDefaults"], ["enum_D"])
         self.assertEqual(result["probes"]["enum_A"]["diffs"], rows[0]["diffs"])
 
+    def test_unchanged_probe_has_to_confirm_container(self):
+        region = self.mode("A", "{r,{{0},x}}", "{r,{{1,v},x}}")
+        for other in ("{r,{{2},x}}", "{r,{x}}", "{r,{{0},x,y}}"):
+            with self.subTest(other=other):
+                row = self.mode("B", other, other)
+                result = rest.summarize([region, row])
+                self.assertNotIn("containerSlot", result)
+                self.assertEqual(result["status"], "region")
+
+    def test_container_preserves_brace_quotes(self):
+        row = self.mode("A", "{r,{{0},x}}", '{r,{{1,"a""b"},x}}')
+        result = rest.summarize([row])
+        self.assertEqual(result["containerValues"]["enum_A"], '{1,"a""b"}')
+
     def test_no_container(self):
         base = "{r,{{a},{b}}}"
         for variants in (("{r,{{a},{b},c}}",), ("{r,{{a,c},{b,d}}}",),
@@ -934,8 +953,27 @@ class EvidenceTests(unittest.TestCase):
                               ('{r,{{a},"C"}}', '{r,{{a,"C"},z}}'), (base, '{r,{{a,x},"C"}}')):
             with self.subTest(before=before, after=after):
                 third = row(before, after, label="C")
+                if after != '{r,{{a,{x,"C"}},z}}':
+                    self.assertNotIn("marker", third["diffs"][0])
                 self.assertNotIn("[0][1]", rest.summarize(first + [third])["slotPaths"])
         self.assertNotEqual(rest.summarize(first).get("summary"), "measured_slot")
+
+    def test_structured_export_whitespace(self):
+        case = rest.Case("Form.title", "Form", "LocalStringMapEntry", "Title", "Alpha",
+                         "<Title><Text>Alpha</Text></Title>", "<Form/>",
+                         "<Form><Title><Text>Alpha</Text></Title></Form>")
+        a = dict(raw_body="{r,{{0}}}", exported_xml=case.control)
+        b = dict(raw_body='{r,{{1,"Alpha"}}}',
+                 exported_xml="<Form>\n<Title>\n  <Text>Alpha</Text>\n</Title>\n</Form>")
+        row = rest.measure(case, a, b, None)
+        self.assertNotIn("normalized", row)
+        self.assertEqual(rest.summarize([row])["status"], "measured_container")
+
+    def test_no_default_inference_without_storage(self):
+        rows = [self.mode(v, "{r,{0}}", "{r,{0}}", "omitted") for v in ("A", "B")]
+        result = rest.summarize(rows)
+        self.assertEqual(result["observedDefaults"], [])
+        self.assertEqual(result["omittedLiterals"], ["enum_A", "enum_B"])
 
     def test_guard_statuses(self):
         row = BodyTests().row("{r,{a}}", "{r,{b}}")
@@ -945,7 +983,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual((moved["status"], moved["reason"]), ("ambiguous", "record moved"))
         native = dict(row, status="native_error", message="failure", reasonClass="save")
         for prior in ("control_refused", "ambiguous", "refused", "measured"):
-            self.assertEqual(rest.summarize([dict(other, status=prior), native])["status"], "native_error")
+            self.assertEqual(rest.summarize([dict(other, status=prior, reason="bad",
+                                                      message="bad", reasonClass="other"), native])["status"], "native_error")
 
 
 class RecoveryTests(unittest.TestCase):
@@ -988,6 +1027,16 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(rest.reason_class(errors["Third"]), "unresolved reference")
         self.assertNotIn("FieldX", errors["Third"])
         self.assertEqual(set(errors), {"First", "Third", "Fourth"})
+
+    def test_type_disambiguates_literal(self):
+        forms = {"Bad": "<Mode>Normal</Mode>", "Good": "<View>Normal</View>"}
+        message = "[ERROR] Отображение лексического значения 'Normal' в значение типа 'ModeKind'"
+        self.session.form_types = {"Bad": "ModeKind", "Good": "ViewKind"}
+        self.session.attempt = Mock(side_effect=[({}, message), ({"Good": "ok"}, None)])
+        ok, failed = self.session.run_batch(forms)
+        self.assertEqual(set(ok), {"Good"})
+        self.assertEqual(set(failed), {"Bad"})
+        self.assertEqual(self.session.attempt.call_count, 2)
 
     def test_native_semantic_error(self):
         for text in ("Неверный путь к полю - Data.Cell",
@@ -1203,6 +1252,16 @@ class MatchedTests(unittest.TestCase):
                 self.assertIn("noise", row["reason"])
                 self.assertEqual(row["noise"][0]["probe"], body)
                 self.assertEqual(rest.summarize([row])["status"], "ambiguous")
+
+    def test_calibration_entry_missing(self):
+        case = next(c for c in self.cases if c.host == "Form")
+        session = Mock()
+        session.noise = {"Button": {"status": "accepted", "paths": []}}
+        session.run_batch.side_effect = lambda forms: (
+            {n: dict(raw_body="{r,{z}}", exported_xml=xml) for n, xml in forms.items()}, {})
+        row, = rest.paired(session, [case])
+        self.assertEqual(row["status"], "ambiguous")
+        self.assertIn("calibration", row["reason"])
 
     def test_structural_noise(self):
         session = Mock()

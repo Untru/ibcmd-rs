@@ -145,7 +145,7 @@ class Uncertain(ValueError):
 
 def wire(value):
     if isinstance(value, list):
-        return "{" + ",".join(map(wire, value)) + "}"
+        return subtree(value)
     return value.to_compact() if isinstance(value, fo.BraceString) else value
 
 
@@ -245,8 +245,19 @@ def target(root, host):
 def property_values(node, tag):
     if tag.startswith("@"):
         return [node.get(tag[1:])] if tag[1:] in node.attrib else []
-    return [ET.tostring(x, encoding="unicode").strip() if len(x) or x.attrib
-            else (x.text or "").strip() for x in node if x.tag.split("}")[-1] == tag]
+    def value(element):
+        if not len(element) and not element.attrib:
+            return (element.text or "").strip()
+        # Compare structure independently of native pretty-printing and
+        # attribute order. Text inside a leaf remains part of the input.
+        for x in element.iter():
+            if len(x) and not (x.text or "").strip():
+                x.text = None
+            if not (x.tail or "").strip():
+                x.tail = None
+            x.attrib = dict(sorted(x.attrib.items()))
+        return ET.tostring(element, encoding="unicode")
+    return [value(x) for x in node if x.tag.split("}")[-1] == tag]
 
 
 def observe(item, case):
@@ -279,19 +290,13 @@ def marker(case, before, after, prefix, change):
     return None
 
 
-def containers(a, b):
-    """Follow the sole changed branch through equal-sized lists."""
-    path, candidates = "", {}
-    while isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
-        changed = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
-        if len(changed) != 1:
-            break
-        i, = changed
-        a, b = a[i], b[i]
-        if isinstance(a, list) and isinstance(b, list):
-            path += f"[{i}]"
-            candidates[path] = [wire(a), wire(b)]
-    return candidates
+def subtree(node):
+    """Preserve brace quoting in list values, independently of JSON encoding."""
+    if isinstance(node, fo.BraceString):
+        return '"' + node.value.replace('"', '""') + '"'
+    if isinstance(node, list):
+        return "{" + ",".join(map(subtree, node)) + "}"
+    return node
 
 
 def split_noise(changes, calibration, case):
@@ -333,7 +338,8 @@ def measure(case, control, variant, error, noise=()):
         if isinstance(error, CallLimit):
             return dict(result, status="not_probed", reason=str(error))
         if isinstance(error, NativeError):
-            return dict(result, status="native_error", reasonClass=error.stage, message=str(error))
+            return dict(result, status="native_error", stage=error.stage,
+                        reasonClass=error.stage, message=str(error))
         status = "refused" if control else "control_refused"
         return dict(result, status=status, reasonClass=reason_class(error), message=error)
     try:
@@ -375,8 +381,10 @@ def measure(case, control, variant, error, noise=()):
             witness = marker(case, before, after, left, region)
             if witness:
                 region["marker"] = witness
-        if changes and not outside:
-            result["containers"] = containers(a, b)
+        if not outside:
+            # Checkpoint only. A later region can require the original list
+            # even from a probe that left every value unchanged.
+            result["containers"] = [subtree(a)] if a == b else [subtree(a), subtree(b)]
         if regions or any(d.get("kind") == "region" for d in outside):
             return dict(result, status="region")
         if outside:
@@ -387,18 +395,30 @@ def measure(case, control, variant, error, noise=()):
 
 
 def common_container(rows):
-    changed = [r.get("containers", {}) for r in rows if r["diffs"]]
-    if not changed:
+    """Descend through the sole varying member shared by all probes."""
+    if not rows or not all(r.get("containers") for r in rows):
         return {}
-    common = set.intersection(*(set(paths) for paths in changed))
-    for path in sorted(common, key=len, reverse=True):
-        controls = {paths[path][0] for paths in changed}
-        if len(controls) == 1:
-            before, = controls
-            return dict(containerSlot=path, containerControl=before,
-                        containerValues={r["label"]: r["containers"][path][1] if r["diffs"] else before
-                                         for r in rows})
-    return {}
+    controls = {r["containers"][0] for r in rows}
+    if len(controls) != 1:
+        return {}
+    base = fo.parse_brace_ast(controls.pop())
+    probes = {r["label"]: fo.parse_brace_ast(r["containers"][-1]) for r in rows}
+    path = ""
+    while isinstance(base, list) and all(isinstance(v, list) and len(v) == len(base)
+                                         for v in probes.values()):
+        changed = [i for i, x in enumerate(base) if any(v[i] != x for v in probes.values())]
+        if len(changed) != 1:
+            break
+        i, = changed
+        if not isinstance(base[i], list) or not all(isinstance(v[i], list) for v in probes.values()):
+            break
+        path += f"[{i}]"
+        base = base[i]
+        probes = {k: v[i] for k, v in probes.items()}
+    if not path:
+        return {}
+    return dict(containerSlot=path, containerControl=subtree(base),
+                containerValues={k: subtree(v) for k, v in probes.items()})
 
 
 def summarize(rows):
@@ -460,9 +480,11 @@ def summarize(rows):
         result["reason"] = "no unchanged input literal"
 
     # Omission needs independent evidence that this property is stored.
-    defaults = sorted(r["label"] for r in accepted if r["status"] == "no_storage_change"
-                      and r["xmlExport"] == "omitted" and (values or "containerSlot" in result)
-                      and r["modelType"] not in ("Picture", "LocalStringMapEntry"))
+    omitted = sorted(r["label"] for r in accepted if r["status"] == "no_storage_change"
+                     and r["xmlExport"] == "omitted")
+    result["omittedLiterals"] = omitted
+    defaults = omitted if ((values or "containerSlot" in result) and
+                           first["modelType"] not in ("Picture", "LocalStringMapEntry")) else []
     if first["modelType"] in ("boolean", "Boolean"):
         result["xorByPath"] = {
             path: {label: int(control[path]) ^ int(token) for label, token in mapping.items()}
@@ -541,7 +563,7 @@ def error_entries(text):
     return entries
 
 
-def suspects(entry, forms):
+def suspects(entry, forms, form_types):
     named = re.findall(r"CommonForms[\\/](\w+)[\\/]Ext[\\/]Form\.xml", entry, re.I)
     if named:
         return forms.keys() & set(named)
@@ -551,7 +573,9 @@ def suspects(entry, forms):
         pattern = r"""(?:>|["'])""" + re.escape(token) + r"""(?:<|["'])"""
         hits = {name for name, xml in forms.items() if re.search(pattern, xml)}
         if hits:
-            return hits
+            typed = {n for n in hits if n in form_types and
+                     re.search(r"\b" + re.escape(form_types[n]) + r"\b", entry)}
+            return typed or hits
     return set()
 
 
@@ -611,6 +635,7 @@ class Native(fo.IbcmdBatchSession):
         self.noise = {}
         self.crashes = 0
         self.evidence = self.counter = None
+        self.form_types = {}
 
     def meter(self, path, maximum=None):
         self.counter = path
@@ -768,8 +793,8 @@ class Native(fo.IbcmdBatchSession):
         while pending:
             stage = None
             try:
-                if self.exhausted:
-                    raise CallLimit("native call budget exhausted")
+                if self.counter is None:
+                    self.check_budget()
                 with tempfile.TemporaryDirectory(dir=self.root) as temp:
                     accepted, error = self.attempt(Path(temp), pending.copy())
                 if error is None:
@@ -790,9 +815,11 @@ class Native(fo.IbcmdBatchSession):
             if self.crashes >= 5:
                 self.check_baseline()
                 self.baseline_checked = True
-            bad = {}
+            bad, group = {}, None
             for entry in entries:
-                hits = suspects(entry, pending)
+                hits = suspects(entry, pending, self.form_types)
+                if 1 < len(hits) < len(pending) and (not group or len(hits) < len(group)):
+                    group = hits
                 if len(pending) == 1:
                     hits = set(pending)
                 if len(hits) == 1:
@@ -801,7 +828,6 @@ class Native(fo.IbcmdBatchSession):
                 # Multiple forms can contain the same literal. Test that subset
                 # separately before assigning a refusal to any of its members.
                 keys = list(pending)
-                group = next((hits for entry in entries if 1 < len(hits := suspects(entry, pending)) < len(keys)), None)
                 if group:
                     keys.sort(key=lambda name: name not in group)
                 mid = len(group) if group else len(keys) // 2
@@ -844,10 +870,13 @@ def calibrate(session, cases):
 
 
 def calibration_for(noise, host, digest):
-    base = noise.get(host, {}) if isinstance(noise, dict) else {}
-    if base.get("controlSha256", digest) == digest:
+    if not isinstance(noise, dict) or not noise:
+        return {}
+    base = noise.get(host, {})
+    if base and base.get("controlSha256", digest) == digest:
         return base
-    return base["byControl"].get(digest, dict(status="control_refused", message="missing calibration"))
+    return base.get("byControl", {}).get(digest, dict(status="control_refused",
+                                                        message="missing calibration", paths=[]))
 
 
 def calibrate_controls(session, controls):
@@ -874,7 +903,7 @@ def calibrate_controls(session, controls):
         base, alias, other = map(fo.parse_brace_ast, raw)
         names, databases = diff(base, alias), diff(base, other)
         edits = names + databases
-        unstable = {d["path"] for d in edits if "kind" in d or
+        unstable = {d["path"] for d in edits if
                     any(d[key].startswith("{") for key in ("control", "probe"))}
         paths = {d["path"] for d in edits if not any(d["path"].startswith(p) for p in unstable)}
         noise[host] = dict(status="accepted", paths=sorted(paths), unstable=sorted(unstable),
@@ -909,6 +938,7 @@ def paired(session, cases):
 
 def try_shapes(session, pending):
     controls, rows = {}, {}
+    session.form_types = {c.name: c.kind for c in pending}
     attempts = {c.name: [] for c in pending}
     while pending:
         missing = {c.name: c.control for c in pending if c.name not in controls}
@@ -1477,6 +1507,15 @@ def open_session(args, info):
     return Native(p, args.work, args.min_free_gb, args.timeout)
 
 
+def load_calibration(session, cases, directory, retry):
+    path = directory / "noise.json"
+    cached = read(path) if path.exists() else None
+    if cached and not (retry and has_native_error(cached)):
+        session.noise = cached
+    else:
+        save(path, calibrate(session, cases))
+
+
 def has_native_error(value):
     if isinstance(value, dict):
         return value.get("status") == "native_error" or any(map(has_native_error, value.values()))
@@ -1497,11 +1536,7 @@ def run(args, meta, plan):
             directory = args.work / info["platform"]
             directory.mkdir(exist_ok=True)
             session.meter(directory / "calls.json")
-            calibration = directory / "noise.json"
-            if calibration.exists() and not (args.retry_errors and has_native_error(read(calibration))):
-                session.noise = read(calibration)
-            else:
-                save(calibration, calibrate(session, cases))
+            load_calibration(session, cases, directory, args.retry_errors)
             collect(session, cases, directory, meta["batchSize"], progress=True, retry_errors=args.retry_errors)
         finally:
             session.close()
@@ -1701,11 +1736,7 @@ def compare_reference(session, reference, directory, retry_errors=False):
     selected, cases = reference_cases(reference)
     differences = []
     directory.mkdir(exist_ok=True)
-    calibration = directory / "noise.json"
-    if calibration.exists() and not (retry_errors and has_native_error(read(calibration))):
-        session.noise = read(calibration)
-    else:
-        save(calibration, calibrate(session, cases))
+    load_calibration(session, cases, directory, retry_errors)
     for case, actual in replay(session, cases, directory, 0, retry_errors):
         expected = selected[case.key]["probes"][case.label]
         delta = reference_difference(case, expected, actual)
