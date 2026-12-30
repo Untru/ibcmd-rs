@@ -515,3 +515,70 @@ class XmlTests(unittest.TestCase):
         for kind in ("Color", "Font", "Picture", "Border"):
             with self.subTest(kind=kind):
                 self.assertGreaterEqual(len({xml for _, xml in rest.scalar("Test", kind, {})}), 2)
+
+
+class ProcessTests(unittest.TestCase):
+    def setUp(self):
+        self.new_session()
+
+    def new_session(self):
+        temp = tempfile.TemporaryDirectory(prefix="oracle test ")
+        self.addCleanup(temp.cleanup)
+        profile = rest.profile("8.5.4." + "9999:2.22", Path(temp.name))
+        self.session = rest.Native(rest.replace(profile, ibcmd_path=sys.executable), Path(temp.name), 0, 3)
+        self.addCleanup(self.session.close)
+        script = Path(__file__).with_name("fake_form_ibcmd.py").resolve()
+        self.session.executable = [sys.executable, script]
+        self.xml = rest.fo.wrap_form_xml("2.22")
+
+    def test_process_pipeline(self):
+        plan = rest.inventory()
+        cases = rest.generate({"FormAttribute.comment": plan["FormAttribute.comment"]},
+                              "2.22", rest.domains())
+        rows = list(rest.paired(self.session, cases))
+        self.assertEqual(rest.summarize(rows)["slotPaths"], ["[4][1]"])
+        self.assertEqual(rows[0]["diffs"][0]["probe"], '"OracleProbeStr"')
+        self.assertEqual(self.session.calls, 6)
+        self.assertEqual((self.session.root / "calls").read_text().split(),
+                         ["create", "save", "export", "import", "save", "export"])
+
+    def test_process_refusal(self):
+        ok, failed = self.session.run_batch({"Good": self.xml, "Bad": self.fault("reject")})
+        self.assertEqual(list(ok), ["Good"])
+        self.assertIn("line 17 unknown property Fault", failed["Bad"])
+        self.assertNotIn(str(self.session.root), failed["Bad"])
+
+    def fault(self, name):
+        return rest.fo.wrap_form_xml("2.22", f"<Fault>{name}</Fault>")
+
+    def test_recover(self):
+        for failure in ("crash", "mystery", "save", "export", "corrupt", "hang"):
+            with self.subTest(failure=failure):
+                self.new_session()
+                self.session.timeout = 1 if failure == "hang" else 3
+                cases = [rest.Case("Form." + name, "Form", "String", "Fault", name,
+                                   name, self.xml, self.fault(name)) for name in (failure, "other")]
+                rest.calibrate(self.session, cases)
+                bad, good = rest.paired(self.session, cases)
+                self.assertEqual(bad["status"], "native_error")
+                self.assertTrue(bad["message"])
+                self.assertNotIn(str(self.session.root), bad["message"])
+                self.assertEqual(good["status"], "no_storage_change")
+                self.assertGreater((self.session.root / "calls").read_text().count("create"), 1)
+
+    def test_noise(self):
+        plan = rest.inventory()
+        cases = rest.generate({"FormAttribute.comment": plan["FormAttribute.comment"]},
+                              "2.22", rest.domains())
+        info = rest.calibrate(self.session, cases)
+        self.assertEqual(info["Attribute"]["paths"], ["[1][1]", "[1][2]"])
+        self.assertEqual(self.session.calls, 6)
+        self.assertEqual((self.session.root / "calls").read_text().count("create"), 2)
+        rows = list(rest.paired(self.session, cases))
+        self.assertEqual(rows[0]["diffs"][0]["path"], "[4][1]")
+        a = dict(raw_body="{r,{name,guid,stable}}", exported_xml=self.xml)
+        b = dict(raw_body="{r,{name2,guid2,stable}}", exported_xml=self.xml)
+        case = rest.Case("Form.value", "Form", "int", "Value", "7", "", self.xml, self.xml)
+        row = rest.measure(case, a, b, None, ["[1][0]", "[1][1]"])
+        self.assertEqual(row["status"], "no_storage_change")
+        self.assertEqual(len(row["noise"]), 2)

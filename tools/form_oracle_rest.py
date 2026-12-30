@@ -281,7 +281,7 @@ def marker(case, before, after, prefix, change):
     return None
 
 
-def measure(case, control, variant, error):
+def measure(case, control, variant, error, noise=()):
     result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
                   xmlTag=case.tag, label=case.label, xml=case.fragment,
                   shapeEvidence=case.evidence, context=case.control, inputSha256=fo.sha256_text(case.variant),
@@ -291,6 +291,8 @@ def measure(case, control, variant, error):
     if variant:
         result["bodySha256"] = fo.sha256_text(variant["raw_body"])
     if error:
+        if isinstance(error, NativeError):
+            return dict(result, status="native_error", reasonClass=error.stage, message=str(error))
         status = "refused" if control else "control_refused"
         return dict(result, status=status, reasonClass=reason_class(error), message=error)
     try:
@@ -302,14 +304,17 @@ def measure(case, control, variant, error):
             exported = observation["xmlValues"]
             if len(supplied) == len(exported) == 1 and supplied != exported:
                 result["normalized"] = {supplied[0]: exported[0]}
-        whole = diff(before, after)
+        full = diff(before, after)
+        result["noise"] = [d for d in full if d["path"] in noise and "kind" not in d]
+        whole = [d for d in full if d not in result["noise"]]
         result["outsideRecord"] = whole
         left, a = record(before, case.host, left_id)
         right, b = record(after, case.host, right_id)
         if left != right:
             raise Uncertain("record moved")
         outside = [d for d in whole if not d["path"].startswith(left)]
-        changes = diff(a, b)
+        ignored = {d["path"] for d in result["noise"]}
+        changes = [d for d in diff(a, b) if left + d["path"] not in ignored]
         result.update(outsideRecord=outside, diffs=changes)
         regions = [d for d in changes if d.get("kind") == "region"]
         for region in regions:
@@ -418,7 +423,7 @@ def prepare(path, minimum):
 
 def reason_class(text):
     for pattern, reason in (
-        (r"unknown (?:property|element|attribute)|unexpected element|неизвестн\w* (?:свойство|элемент)|свойство не обнаружено", "unknown property"),
+        (r"unknown (?:property|element|attribute)|unexpected element|несоответствие свойства и элемента|неизвестн\w* (?:свойство|элемент)|свойство не обнаружено", "unknown property"),
         (r"unresolved|reference not found|cannot resolve|не найдена ссылка|неизвестная ссылка", "unresolved reference"),
         (r"invalid|bad value|недопустим|неверное значение|ошибка преобразования", "bad value"),
     ):
@@ -466,11 +471,18 @@ def option_metadata(src, version):
                    for name in ("OptionA", "OptionB")) + flag
 
 
+class NativeError(RuntimeError):
+    def __init__(self, stage, detail):
+        self.stage = stage
+        super().__init__(f"{stage}: {detail}")
+
+
 class Native(fo.IbcmdBatchSession):
     """Reuse phase 0 configuration writing, but own the scratch root and calls."""
 
     def __init__(self, profile, work, minimum, timeout):
         self.profile = profile
+        self.executable = [profile.ibcmd_path] if profile else []
         self.template_dir = ROOT / "tests/fixtures/file-infobase/default-button-xml"
         self.tmp_obj = tempfile.TemporaryDirectory(dir=work, prefix="native-")
         self.root = Path(self.tmp_obj.name)
@@ -478,11 +490,19 @@ class Native(fo.IbcmdBatchSession):
         self.timeout = timeout
         self.calls = 0
         self.initialized = False
+        self.noise = {}
+
+    def reset(self):
+        self.initialized = False
+        for sub in ("db", "data"):
+            path = self.root / sub
+            if path.is_dir():
+                shutil.rmtree(path)
 
     def invoke(self, directory, command, *args):
         space(self.root, self.minimum)
         self.calls += 1
-        cmd = [self.profile.ibcmd_path, "infobase", *command,
+        cmd = [*self.executable, "infobase", *command,
                "--db-path", self.root / "db", "--data", self.root / "data", *args]
         # subprocess.run kills and waits for this child on timeout.
         return subprocess.run(cmd, cwd=directory, stdin=subprocess.DEVNULL,
@@ -518,55 +538,102 @@ class Native(fo.IbcmdBatchSession):
         else:
             result = self.invoke(directory, ["create"], "--import", src)
         if result.returncode:
-            if not self.initialized:
-                for sub in ("db", "data"):
-                    if (self.root / sub).is_dir():
-                        shutil.rmtree(self.root / sub)
-            return {}, result.stderr + "\n" + result.stdout
+            message = (result.stderr + "\n" + result.stdout).strip()
+            if result.returncode < 0 or not re.search(
+                             r"unknown (?:property|element|attribute)|bad value|invalid|unresolved|unexpected element|"
+                             r"xml (?:error|parse)|элемент|свойств|недопустим|неверное значение|"
+                             r"не найдена ссылка|ошибка (?:разбора|чтения|преобразования)", message, re.I):
+                raise NativeError("import", message or f"exit {result.returncode}")
+            return {}, message
         self.initialized = True
         export.mkdir()
         for operation, path in (("save", cf), ("export", export)):
             result = self.invoke(directory, ["config", operation], path)
             if result.returncode:
-                raise RuntimeError(operation + " failed: " + diagnostic(result.stderr))
-        members = {k.lower(): v for k, v in fo.read_cf_members(cf).items()}
+                detail = (result.stderr + "\n" + result.stdout).strip()
+                raise NativeError(operation, detail or f"exit {result.returncode}")
         output = {}
-        for name, (uid, _) in named.items():
-            xml = export / "CommonForms" / name / "Ext/Form.xml"
-            output[name] = dict(raw_body=fo.decode_cf_text_member(members[uid + ".0"]),
-                                exported_xml=xml.read_text(encoding="utf-8-sig"))
+        try:
+            members = {k.lower(): v for k, v in fo.read_cf_members(cf).items()}
+            for name, (uid, _) in named.items():
+                xml = export / "CommonForms" / name / "Ext/Form.xml"
+                body = fo.decode_cf_text_member(members[uid + ".0"])
+                if not body.strip().startswith("{") or not body.strip().endswith("}") or "\ufffd" in body:
+                    raise ValueError("invalid body")
+                exported = xml.read_text(encoding="utf-8-sig")
+                ET.fromstring(exported)
+                output[name] = dict(raw_body=body, exported_xml=exported)
+        except (ValueError, KeyError, IndexError, FileNotFoundError, ET.ParseError) as exc:
+            raise NativeError("output", type(exc).__name__) from exc
         return output, None
 
     def run_batch(self, forms):
         pending, refused = forms.copy(), {}
         while pending:
-            with tempfile.TemporaryDirectory(dir=self.root) as temp:
-                accepted, error = self.attempt(Path(temp), pending)
-            if error is None:
-                return accepted, refused
-            message = diagnostic(error, self.root)
-            if re.search(r"access denied|permission denied|disk full|not enough space|licen[sc]e|"
-                         r"отказано в доступе|недостаточно места|лицензи", error, re.I):
-                raise RuntimeError("native environment failure: " + message)
-            names = re.findall(r"CommonForms[\\/]([a-zA-Z0-9_]+)[\\/]Ext[\\/]Form\.xml", error)
-            bad = pending.keys() & set(names)
-            if not bad:
-                if not re.search(r"xml|unexpected element|элемент|свойств", error, re.I):
-                    raise RuntimeError("native import failed: " + message)
-                if len(pending) == 1:
-                    bad = set(pending)
-                else:
-                    keys = list(pending)
-                    mid = len(keys) // 2
-                    for half in (keys[:mid], keys[mid:]):
-                        ok, failed = self.run_batch({n: pending[n] for n in half})
-                        accepted.update(ok)
-                        refused.update(failed)
+            stage = None
+            try:
+                with tempfile.TemporaryDirectory(dir=self.root) as temp:
+                    accepted, error = self.attempt(Path(temp), pending)
+                if error is None:
                     return accepted, refused
+            except subprocess.TimeoutExpired:
+                stage, error = "timeout", f"exceeded {self.timeout}s"
+            except NativeError as exc:
+                stage, error = exc.stage, str(exc).removeprefix(exc.stage + ": ")
+            message = diagnostic(error, self.root)
+            if re.search(r"access (?:is )?denied|permission denied|disk (?:is )?full|no space left|"
+                         r"not enough space|licen[sc]e|отказано в доступе|недостаточно места|лицензи",
+                         error, re.I):
+                raise RuntimeError("native environment failure: " + message)
+            self.reset()
+            names = re.findall(r"CommonForms[\\/]([a-zA-Z0-9_]+)[\\/]Ext[\\/]Form\.xml", error)
+            bad = pending.keys() & set(names) if not stage else set()
+            if len(pending) == 1:
+                bad = set(pending)
+            if not bad:
+                keys = list(pending)
+                mid = len(keys) // 2
+                accepted = {}
+                for half in (keys[:mid], keys[mid:]):
+                    ok, failed = self.run_batch({n: pending[n] for n in half})
+                    accepted.update(ok)
+                    refused.update(failed)
+                return accepted, refused
             for name in bad:
-                refused[name] = message
+                refused[name] = NativeError(stage, message) if stage else message
                 del pending[name]
         return {}, refused
+
+
+def calibrate(session, cases):
+    hosts = sorted({c.host for c in cases})
+    controls = {host: render("", host, session.profile.xml_version, "Baseline", "", "")
+                for host in hosts}
+    primary = {"Control" + h: xml for h, xml in controls.items()}
+    aliases = {"Alias" + h: xml for h, xml in controls.items()}
+    session.reset()
+    first, failed = session.run_batch({**primary, **aliases})
+    session.reset()
+    second, rejected = session.run_batch(primary)
+    noise = {}
+    for host in hosts:
+        a, b = "Control" + host, "Alias" + host
+        error = failed.get(a) or failed.get(b) or rejected.get(a)
+        if error:
+            native = isinstance(error, NativeError)
+            noise[host] = dict(status="native_error" if native else "control_refused",
+                               message=str(error), reasonClass=error.stage if native else reason_class(error),
+                               paths=[])
+            continue
+        raw = [item["raw_body"] for item in (first[a], first[b], second[a])]
+        base, alias, other = map(fo.parse_brace_ast, raw)
+        names, databases = diff(base, alias), diff(base, other)
+        paths = sorted({d["path"] for d in names + databases if "kind" not in d
+                        and not any(d[key].startswith("{") for key in ("control", "probe"))})
+        noise[host] = dict(status="accepted", paths=paths, byName=names, byDatabase=databases,
+                           bodySha256=list(map(fo.sha256_text, raw)))
+    session.noise = noise
+    return noise
 
 
 def encode(data):
@@ -596,7 +663,12 @@ def paired(session, cases):
         variants, rejected = session.run_batch({n: c.variant for n, c in pending.items()})
         retry = {}
         for name, c in pending.items():
-            row = measure(c, controls[name], variants.get(name), rejected.get(name))
+            calibration = session.noise.get(c.host, {}) if isinstance(getattr(session, "noise", None), dict) else {}
+            row = measure(c, controls[name], variants.get(name), rejected.get(name),
+                          calibration.get("paths", ()))
+            if calibration.get("message") and row["status"] not in ("native_error", "refused"):
+                row.update(status="ambiguous", reason="control calibration failed",
+                           message=calibration["message"])
             if c.evidence == "candidate":
                 attempts[name].append({k: row[k] for k in (
                     "xmlTag", "xml", "status", "message", "reasonClass", "xmlExport",
@@ -1033,7 +1105,14 @@ def run(args, meta, plan):
         session = open_session(args, info)
         try:
             cases = generate(plan, info["xmlVersion"], meta["enums"])
-            collect(session, cases, args.work / info["platform"], meta["batchSize"])
+            directory = args.work / info["platform"]
+            directory.mkdir(exist_ok=True)
+            calibration = directory / "noise.json"
+            if calibration.exists():
+                session.noise = read(calibration)
+            else:
+                save(calibration, calibrate(session, cases))
+            collect(session, cases, directory, meta["batchSize"])
         finally:
             session.close()
             print(info["platform"], session.calls, "native calls this invocation")
@@ -1064,6 +1143,7 @@ def build(work, meta, plan):
         cases = generate(plan, info["xmlVersion"], meta["enums"])
         rows = collect(None, cases, work / info["platform"], meta["batchSize"])
         platform = assemble(info, rows)
+        platform["noise"] = read(work / info["platform"] / "noise.json")
         platforms.append(platform)
         summary.extend(["## " + info["platform"], "", f"Probes: {len(rows)}", ""])
         summary.extend(f"- {k}: {n}" for k, n in sorted(platform["stats"].items()))
