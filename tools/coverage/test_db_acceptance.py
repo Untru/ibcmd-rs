@@ -174,6 +174,7 @@ class AcceptanceTests(unittest.TestCase):
     def test_pending_sql_keeps_files_out_of_generic_cleanup(self):
         ledger = {}
         with patch.object(driver, "free_space", return_value=({"v": 2**34}, {"v": 0})), \
+                patch.dict("sys.modules", psutil=Mock()), \
                 patch.object(Path, "mkdir"), patch.object(Path, "lstat"), \
                 patch.object(driver, "remove_work") as remove:
             with driver.workspace(self.work, "token", ledger, 1):

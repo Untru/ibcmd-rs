@@ -1064,7 +1064,7 @@ fn period_field_unmeasured_xml_properties_refuse() {
             .join(build)
             .join("corpus-managed-forms/native/CommonForms/CovPeriodField/Ext/Form.xml");
         let xml = fs::read_to_string(path).unwrap();
-        for property in ["BackColor", "Font", "Events", "UnknownPeriodProperty"] {
+        for property in ["BackColor", "Events", "UnknownPeriodProperty"] {
             let changed = xml.replace(
                 "<PeriodField name=\"Period\" id=\"1\">",
                 &format!("<PeriodField name=\"Period\" id=\"1\"><{property}/>"),
@@ -1104,6 +1104,87 @@ fn period_field_unmeasured_xml_properties_refuse() {
                 "{build}: {error:#}"
             );
         }
+    }
+}
+
+/// The oracle matrix measured `<Font ref="sys:DefaultGUIFont" height="12"
+/// bold="true" kind="WindowsFont"/>` on a PeriodField on 8.3.27.2214,
+/// 8.5.1.1150 and 8.5.4.2072 and recorded its wire tuple at `[39][3]`, the
+/// member `FormPeriodFieldSchema::FONT` names. The writer must place the same
+/// member, not merely accept the property.
+#[test]
+fn period_field_measured_font_lands_in_the_oracle_slot() {
+    use ibcmd_form_body::layout_8_5_1::{Node, parse_node};
+    fn period_font(node: &Node) -> Option<String> {
+        let Node::List(members) = node else {
+            return None;
+        };
+        if matches!(members.first().and_then(Node::as_leaf), Some("37" | "48"))
+            && members.get(5).and_then(Node::as_leaf) == Some("18")
+        {
+            let Node::List(bag) = members.get(39)? else {
+                return None;
+            };
+            return Some(bag.get(3)?.to_text());
+        }
+        members.iter().find_map(period_font)
+    }
+    let matrix: Value = serde_json::from_slice(
+        &fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("crates/ibcmd-schema/data/form-oracle-matrix-8.3.27-8.5.1-8.5.4.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let measured = r#"<Font ref="sys:DefaultGUIFont" height="12" bold="true" kind="WindowsFont"/>"#;
+    for build in ["8.3.27.2214", "8.5.1.1150"] {
+        let path = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("corpus-managed-forms/native/CommonForms/CovPeriodField/Ext/Form.xml");
+        let native = fs::read(path).unwrap();
+        let default = period_font(
+            &parse_node(
+                &ibcmd_form_writer::compile_native_form_body_through(&native, None, None, None)
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let default = parse_node(&default).unwrap();
+        let Node::List(default_members) = &default else {
+            panic!("{build}: the default PeriodField font is not a tuple");
+        };
+        let revision = default_members.first().and_then(Node::as_leaf).unwrap();
+        let platform = matrix["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|platform| platform["platform"] == build)
+            .unwrap_or_else(|| panic!("{build}: no oracle platform"));
+        let wire = &platform["properties"]["PeriodFieldExtInfo"]["font"]["wireValuesByPath"];
+        let len = wire["[39][3].len"]["font"]
+            .as_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let mut expected = vec![revision.to_owned()];
+        for slot in 1..len {
+            let path = format!("[39][3][{slot}]");
+            expected.push(wire[path.as_str()]["font"].as_str().unwrap().to_owned());
+        }
+        let expected = format!("{{{}}}", expected.join(","));
+        let changed = period_field_xml(&native, measured);
+        let body = ibcmd_form_writer::compile_native_form_body_through(&changed, None, None, None)
+            .unwrap_or_else(|error| {
+                panic!("{build}: measured PeriodField font refuses: {error:#}")
+            });
+        let actual = period_font(&parse_node(&body).unwrap()).unwrap();
+        assert_eq!(
+            actual, expected,
+            "{build}: measured PeriodField font wire value"
+        );
     }
 }
 

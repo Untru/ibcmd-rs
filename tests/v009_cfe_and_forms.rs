@@ -1350,7 +1350,7 @@ fn issue_1293_adopted_properties_schema_and_extension_root_rejection_diagnostics
         (
             "ChartOfAccounts",
             DESCRIPTION_LENGTH_GUID,
-            Meaning::Property("DescriptionLength"),
+            Meaning::PropertyWithState("DescriptionLength"),
             "DescriptionLength",
         ),
         (
