@@ -59,7 +59,6 @@ def xml_tag(key, name):
         "settingsSavedData": "Save", "tablePath": "Columns",
         "id": "@id", "valueType": "Type", "formCommands": "Commands",
         "items": "ChildItems", "datapath": "DataPath", "autoFill": "Autofill",
-        "onMainServerUnavalableBehavior": "OnMainServerUnavailableBehavior",
     }
     special = {
         "FormAttribute.additionalColumns": "Columns",
@@ -802,6 +801,16 @@ def save(path, data):
 
 
 def paired(session, cases):
+    # Preserve catalogue coverage while excluding nonterminating imports.
+    unsafe = {c.name for c in cases if c.host == "InputField" and c.kind in ("Addition", "AutoCommandBar")}
+    if unsafe:
+        safe = iter(paired(session, [c for c in cases if c.name not in unsafe]))
+        for c in cases:
+            if c.name in unsafe:
+                yield measure(c, None, None, CallLimit("known native hang for nested input field"))
+            else:
+                yield next(safe)
+        return
     # Extra configuration metadata must never invalidate unrelated controls.
     options = [c for c in cases if c.kind == "FunctionalOption"]
     if options and len(options) != len(cases):
@@ -896,7 +905,7 @@ CANDIDATES = {
     "ButtonRepresentation": "Auto Text Picture PictureAndText TextAndPicture",
     "PictureBackgroundShowMode": "Auto DontShow Always Show Never OnHover",
     "PictureSize": "Auto RealSize Stretch Proportionally Fit Tile Center Normal",
-    "OnMainServerUnavalableBehavior": "Auto DontChange Disable Hide Show Enable",
+    "OnMainServerUnavalableBehavior": "Auto MakeDisable DontChange Disable Hide Show Enable",
     "FillChecking": "DontCheck ShowError Auto",
     "FormElementCommandBarLocation": "Auto None Top Bottom Left Right",
     "FormElementTitleLocation": "Auto None Left Top Right Bottom LeftIfPossible",
@@ -996,8 +1005,9 @@ def scalar(tag, kind, enums):
         "Color": ("#123456", "#654321"),
         "Font": ('height="12"', 'height="16"'),
         "Picture": ("StdPicture.Refresh", "StdPicture.Add"),
-        "Border": ('width="2"', 'width="3"'),
     }
+    if kind == "Border":
+        return [("border", f'<{tag} ref="style:ControlBorder"/>'), ("border2", f'<{tag} ref="0"/>')]
     if kind in alternatives:
         (label, xml), = fo.synthesize_probe_xml_values(tag, kind, {})
         return [(label, xml), (label + "2", xml.replace(*alternatives[kind]))]
@@ -1038,11 +1048,15 @@ def baseline(key, host):
         return f'<Events><Event name="{event}">ProbeHandler</Event></Events>'
     if key == "FormChoiceParameterLink.datapath":
         return ("<ChoiceParameterLinks><xr:Link><xr:Name>Filter.Owner</xr:Name>"
-                '<xr:DataPath xsi:type="xs:string">Items.SourceControl</xr:DataPath>'
+                '<xr:DataPath xsi:type="xs:string">DataControl</xr:DataPath>'
                 "<xr:ValueChange>Clear</xr:ValueChange></xr:Link></ChoiceParameterLinks>")
     if key == "FormTypeLink.datapath":
         return "<TypeLink><xr:DataPath>DataControl</xr:DataPath><xr:LinkItem>0</xr:LinkItem></TypeLink>"
     return ""
+
+def link_prefix(key):
+    return "SourceData" if key.startswith("FormChoiceParameterLink.") else "SourceValue"
+
 
 def structured(key, host, tag, kind, enums):
     """Build XML subjects. All names refer to synthetic siblings or metadata."""
@@ -1079,9 +1093,10 @@ def structured(key, host, tag, kind, enums):
             entries.append((suffix, choice_item(value, title, picture)))
         return wrapped(entries)
     if tag == "ChoiceParameterLinks":
-        return wrapped((n, f'<xr:Link><xr:Name>Filter.Owner</xr:Name><xr:DataPath xsi:type="xs:string">Items.{n}'
-                           "</xr:DataPath><xr:ValueChange>Clear</xr:ValueChange></xr:Link>")
-                       for n in ("SourceA", "SourceB"))
+        prefix = link_prefix(key)
+        paths = (prefix + "A", prefix + "B", prefix + "Rows.Cell")
+        return wrapped((n, f'<xr:Link><xr:Name>Filter.Owner</xr:Name><xr:DataPath xsi:type="xs:string">{n}'
+                           "</xr:DataPath><xr:ValueChange>Clear</xr:ValueChange></xr:Link>") for n in paths)
     if tag == "TypeLink":
         return wrapped((n, f"<xr:DataPath>{n}</xr:DataPath><xr:LinkItem>0</xr:LinkItem>")
                        for n in ("DataA", "DataB"))
@@ -1096,6 +1111,10 @@ def structured(key, host, tag, kind, enums):
         return wrapped((n, n) for n in ("Form.Command.DoA", "Form.Command.DoB"))
     if kind == "TypeDescription":
         return wrapped((n, f"<v8:Type>{n}</v8:Type>") for n in ("xs:decimal", "xs:dateTime"))
+    if key == "Button.parameter":
+        return [(n, f'<{tag} xsi:type="xs:{typ}">{n}</{tag}>')
+                for typ, n in (("decimal", "17"), ("string", "ButtonText"),
+                               ("decimal", "29"), ("string", "OtherText"))]
     if kind == "Value":
         return [(n, f'<{tag} xsi:type="xs:decimal">{n}</{tag}>') for n in ("17", "29")]
     if kind == "AdjustableBoolean":
@@ -1116,8 +1135,15 @@ def structured(key, host, tag, kind, enums):
         if tag == "ChildItems":
             return wrapped((n, f'<InputField name="{n}" id="81"/>') for n in ("ChildA", "ChildB"))
         return wrapped((n, n) for n in ("SourceA", "SourceB"))
+    if host == "Table" and kind in ("Addition", "AutoCommandBar"):
+        child = ET.fromstring(TEMPLATES[host]).find(tag)
+        return [(n, ET.tostring(child, encoding="unicode").replace(child.get("name"), n, 1))
+                for n in ("NestedA", "NestedB")]
     if kind in ("Addition", "ContextMenu", "ExtendedTooltip", "AutoCommandBar", "Table"):
         return [(n, f'<{tag} name="{n}" id="81"/>') for n in ("NestedA", "NestedB")]
+    if kind == "String":
+        suffix = fo.sha256_text(key + "/" + host)[:8]
+        return wrapped((n + suffix, n + suffix) for n in ("OracleProbeStr", "OtherProbeStr"))
     return scalar(tag, kind, enums)
 
 
@@ -1135,16 +1161,18 @@ def context(key, host, tag, kind):
             "PeriodField": "v8:StandardPeriod", "ChartField": "chart:Chart",
             "SpreadSheetDocumentField": "mxl:SpreadsheetDocument",
         }.get(host, "xs:string")
-        attrs = attr("DataA", 51, value_type) + attr("DataB", 52, value_type)
+        prefix = link_prefix(key) if tag == "ChoiceParameterLinks" else "Data"
+        attrs = attr(prefix + "A", 51, value_type) + attr(prefix + "B", 52, value_type)
         if tag in ("ChoiceParameterLinks", "CollapsedRepresentationItem"):
-            siblings = "".join(f'<InputField name="Source{x}" id="{i}"><DataPath>Data{x}'
+            siblings = "".join(f'<InputField name="Source{x}" id="{i}"><DataPath>{prefix}{x}'
                                '</DataPath></InputField>' for i, x in enumerate("AB", 61))
     if key in ("FormChoiceParameterLink.datapath", "FormTypeLink.datapath"):
         attrs += attr("DataControl", 53, "xs:string")
         if tag == "ChoiceParameterLinks":
             siblings += '<InputField name="SourceControl" id="63"><DataPath>DataControl</DataPath></InputField>'
-    if key == "AbstractDataPath.segments":
-        attrs += ('<Attribute name="DataRows" id="54"><Type><v8:Type>v8:ValueTable</v8:Type></Type>'
+    if key == "AbstractDataPath.segments" or tag == "ChoiceParameterLinks":
+        table = link_prefix(key) + "Rows" if tag == "ChoiceParameterLinks" else "DataRows"
+        attrs += (f'<Attribute name="{table}" id="54"><Type><v8:Type>v8:ValueTable</v8:Type></Type>'
                   '<Columns><Column name="Cell" id="55"><Type><v8:Type>xs:string</v8:Type></Type>'
                   '</Column></Columns></Attribute>')
     return attrs, commands, siblings
@@ -1203,6 +1231,9 @@ def render(key, host, version, tag, kind, fragment):
         else:
             existing = node.find(tag)
             if existing is not None and fragment:
+                if kind in ("Addition", "AutoCommandBar") and host == "Table":
+                    node.insert(list(node).index(existing), ET.fromstring(fragment))
+                    fragment = ""
                 node.remove(existing)
             node.text = "INSERT_HERE"
         template = ET.tostring(item, encoding="unicode", short_empty_elements=False)
@@ -1247,7 +1278,11 @@ def candidate_shapes(case):
     """Try the catalogue element, then an alternative on the same control."""
     tag, xml = case.tag, case.fragment
     simple = re.fullmatch(r"<\w+>([^<]+)</\w+>", xml)
-    if simple:
+    if case.kind == "OnMainServerUnavalableBehavior":
+        other = xml.replace(tag, "OnMainServerUnavailableBehavior")
+        alt = replace(case, tag="OnMainServerUnavailableBehavior", fragment=other,
+                      variant=case.variant.replace(xml, other, 1))
+    elif simple:
         attr_xml = f'{tag}="{simple[1]}"'
         pattern = r"<Form " if case.host == "Form" else rf'<{case.host} name="ProbeTarget"'
         variant, count = re.subn(pattern, lambda m: m[0] + " " + attr_xml + " ",
@@ -1262,7 +1297,7 @@ def candidate_shapes(case):
         elif case.kind == "Value":
             other = f"<{tag}>{case.label}</{tag}>"
         elif case.kind == "AdjustableBoolean":
-            other = xml.replace("<xr:Common>", "").replace("</xr:Common>", "")
+            other = xml.replace("<xr:Common>", '<xr:Common xsi:type="xs:boolean">')
         elif case.kind == "LocalStringMapEntry":
             other = f"<{tag}>" + " ".join(re.findall(r"<v8:content>(.*?)</v8:content>", xml)) + f"</{tag}>"
         elif case.kind == "Color":
@@ -1563,18 +1598,26 @@ def verify(args, meta, plan):
     return int(failed)
 
 
+def families(cases):
+    groups = {}
+    for c in cases:
+        groups.setdefault((c.key, c.host), []).append(c)
+    return list(groups.values())
+
+
 def pilot_cases(cases):
-    """One value per declaring classifier and model type."""
+    """Exercise two values of the same property in one representative host."""
     chosen = {}
-    for case in cases:
+    for group in families(cases):
+        case = group[0]
         family = case.key.split(".")[0]
-        preferred = fo.XCORE_CLASS_TO_HOST.get(family, "InputField")
-        rank = (case.host != preferred, case.evidence != "repository",
-                case.label in ("false", "0", "enum_Auto", "pair"), case.key)
+        preferred = ("Table" if family in ("AdditionContainer", "CommandBarHolder")
+                     else fo.XCORE_CLASS_TO_HOST.get(family, "InputField"))
+        rank = (case.host != preferred, case.evidence != "repository", case.key)
         key = family, case.kind
         if key not in chosen or rank < chosen[key][0]:
-            chosen[key] = rank, case
-    return [entry[1] for _, entry in sorted(chosen.items())]
+            chosen[key] = rank, group[:2]
+    return [case for _, (_, group) in sorted(chosen.items()) for case in group]
 
 
 def pilot(args, meta, plan):
@@ -1588,7 +1631,7 @@ def pilot(args, meta, plan):
     def show(family, kind, host, row, seconds):
         reason = row.get("reason", row.get("reasonClass", ""))
         details = row.get("attempts", [row])
-        message = " | ".join(d.get("message", d.get("xmlExport", "")) for d in details)
+        message = " | ".join(str(d.get("message", d.get("xmlExport", ""))) for d in details)
         print(f"{family}\t{kind}\t{host}\t{row['status']}\t{reason}\t"
               f"{' '.join(message.split())}\t{seconds:.3f}", flush=True)
 
@@ -1601,8 +1644,10 @@ def pilot(args, meta, plan):
             calls, seconds = session.calls, session.seconds
             rows = list(paired(session, chunk))
             mean = (session.seconds - seconds) / max(1, session.calls - calls)
-            for case, row in zip(chunk, rows, strict=True):
-                show(case.key.split(".")[0], case.kind, case.host, row, mean)
+            for group in families(chunk):
+                case = group[0]
+                values = [row for row in rows if (row["feature"], row["hostKind"]) == (case.key, case.host)]
+                show(case.key.split(".")[0], case.kind, case.host, summarize(values), mean)
     finally:
         session.close()
         print(info["platform"], session.calls, "pilot calls")

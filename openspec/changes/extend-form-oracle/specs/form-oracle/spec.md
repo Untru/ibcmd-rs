@@ -97,3 +97,10 @@ after a batch of native failures or five consecutive process failures.
 - **GIVEN** saved successful and failed batches
 - **WHEN** the operator requests a retry with identical inputs
 - **THEN** the runner reuses successful batches and replaces failed ones only after completion
+
+#### Scenario: Repeatable hang
+
+- **GIVEN** a nested XML construction known to hang the importer
+- **WHEN** scheduling probes
+- **THEN** the affected pair has an explicit exclusion reason
+- **AND** the pilot exercises the same property in a supported table structure

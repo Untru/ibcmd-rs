@@ -582,7 +582,8 @@ class ProcessTests(unittest.TestCase):
                               "2.22", rest.domains())
         rows = list(rest.paired(self.session, cases))
         self.assertEqual(rest.summarize(rows)["slotPaths"], ["[4][1]"])
-        self.assertEqual(rows[0]["diffs"][0]["probe"], '"OracleProbeStr"')
+        self.assertRegex(cases[0].label, r"^OracleProbeStr[a-f0-9]{8}$")
+        self.assertEqual(rows[0]["diffs"][0]["probe"], '"' + cases[0].label + '"')
         self.assertEqual(self.session.calls, 6)
         self.assertEqual((self.session.root / "calls").read_text().split(),
                          ["create", "save", "export", "import", "save", "export"])
@@ -994,3 +995,82 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(len(session.run_batch.call_args_list), 2)
         self.assertEqual(set(session.run_batch.call_args.args[0]), {cases[1].name})
         self.assertEqual(rest.read(file), [rows[1]])
+
+
+class RepresentativeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = rest.generate(rest.inventory(), "2.22", rest.domains())
+        cls.pilot = rest.pilot_cases(cls.cases)
+
+    def test_links_resolve_in_control(self):
+        for key in ("InputFieldExtInfo.choiceParameterLinks", "FormChoiceParameterLink.datapath"):
+            cases = [c for c in self.cases if c.key == key]
+            paths = set()
+            for c in cases:
+                attrs = {x.get("name"): x for x in rest.ET.fromstring(c.control).findall(".//{*}Attribute")}
+                for xml in (c.control, c.variant):
+                    for link in rest.ET.fromstring(xml).findall(".//{*}Link"):
+                        path = link.findtext("{*}DataPath")
+                        paths.add(path)
+                        root, _, column = path.partition(".")
+                        self.assertIn(root, attrs)
+                        if column:
+                            self.assertIn(column, {x.get("name") for x in attrs[root].findall(".//{*}Column")})
+            self.assertTrue(any("." in path for path in paths))
+            self.assertGreaterEqual(len({p for p in paths if "." not in p}), 2)
+
+    def test_border(self):
+        self.assertEqual({xml for _, xml in rest.scalar("Border", "Border", {})},
+                         {'<Border ref="0"/>', '<Border ref="style:ControlBorder"/>'})
+
+    def test_nested_table(self):
+        selected = [c for c in self.pilot if c.kind in ("Addition", "AutoCommandBar")]
+        self.assertTrue(selected)
+        for case in selected:
+            self.assertEqual(case.host, "Table")
+            node = rest.target(rest.ET.fromstring(case.variant), case.host)
+            child, = node.findall("{*}" + case.tag)
+            if case.kind == "Addition":
+                self.assertEqual(child.findtext("{*}AdditionSource/{*}Item"), node.get("name"))
+                self.assertIsNotNone(child.find("{*}ContextMenu"))
+            self.assertNotEqual(case.control, case.variant)
+        dangerous = [c for c in self.cases if c.host == "InputField" and c.kind in ("Addition", "AutoCommandBar")]
+        session = Mock()
+        rows = list(rest.paired(session, dangerous))
+        self.assertTrue(rows)
+        self.assertTrue(all(r["status"] == "not_probed" and r["reason"] for r in rows))
+        session.run_batch.assert_not_called()
+
+    def test_pair_selection(self):
+        expected = {(c.key.split(".")[0], c.kind) for c in self.cases}
+        groups = {}
+        for c in self.pilot:
+            groups.setdefault((c.key.split(".")[0], c.kind), []).append(c)
+        self.assertEqual(set(groups), expected)
+        for pair, cases in groups.items():
+            with self.subTest(pair=pair):
+                self.assertEqual(len({(c.key, c.host) for c in cases}), 1)
+                self.assertEqual(len({c.fragment for c in cases}), 2)
+        self.assertEqual({rest.ET.fromstring(c.variant).find(".//{*}Parameter").get(
+            "{http://www.w3.org/2001/XMLSchema-instance}type") for c in groups["Button", "Value"]},
+            {"xs:decimal", "xs:string"})
+        self.assertEqual({c.label for c in groups["FormCommand", "AdjustableBoolean"]}, {"true", "false"})
+        for c in groups["FormCommand", "AdjustableBoolean"]:
+            self.assertIn("<xr:Common>", c.fragment)
+            self.assertFalse(any("<Use>true" in alt.fragment or "<Use>false" in alt.fragment
+                                 for alt in c.alternatives))
+        for kind in ("LocalStringMapEntry", "Picture"):
+            for c in groups["Form", kind]:
+                form = rest.ET.fromstring(c.variant)
+                self.assertIsNotNone(form.find("{*}" + c.tag))
+                self.assertTrue(c.tag.startswith("CreateButtonsGroup"))
+                self.assertEqual(c.evidence, "candidate")
+
+    def test_distinguishable_values(self):
+        for kind in ("String", "ChoiceParameterLinks"):
+            values = [c.fragment for c in self.pilot if c.kind == kind or c.tag == kind]
+            self.assertTrue(values)
+            self.assertEqual(len(values), len(set(values)))
+        names = [c.label for c in self.pilot if c.kind == "String"]
+        self.assertEqual(len(names), len(set(names)))
