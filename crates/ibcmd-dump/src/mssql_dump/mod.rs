@@ -97,7 +97,8 @@ pub use config_dump_info::read_config_dump_info;
 #[doc(hidden)]
 pub use config_dump_info::{
     NativeInventoryAttempt, NativeInventoryReuse, read_config_dump_info_reusing,
-    read_config_dump_info_with_sql, validate_effective_inventory, validate_ordinary_inventory,
+    read_config_dump_info_with_sql, validate_cf_inventory, validate_effective_inventory,
+    validate_ordinary_inventory,
 };
 pub mod config_check;
 mod config_dump_info;
@@ -2187,6 +2188,10 @@ pub fn export_staged_state(
             .map(|row| (row.file_name.to_owned(), Arc::new(row.bytes.to_vec()))),
         removed,
     )?;
+    // The inventory can retire old base rows, never an incoming body.
+    if let Some(row) = staged.iter().find(|row| !state.contains(row.file_name)) {
+        bail!("Config versions does not list staged row {}", row.file_name);
+    }
     let state_rows = state.len();
     let read_ms = elapsed_ms(started);
 
@@ -2725,13 +2730,22 @@ enum SourceOrigin<'a> {
     External(&'a ForeignReferences),
 }
 
-impl SourceOrigin<'_> {
-    fn has_inventory(self) -> bool {
-        matches!(
-            self,
-            Self::FullInfobase | Self::FullCf | Self::VerifiedCf(_)
-        )
+fn config_versions_blob(rows: &[ConfigRow]) -> Result<Option<Cow<'_, [u8]>>> {
+    let mut entries = rows
+        .iter()
+        .filter(|row| row.file_name == STAGE_INVENTORY_ROW);
+    let Some(row) = entries.next() else {
+        return Ok(None);
+    };
+    if row.part_no != 0 {
+        bail!("Config versions row has unsupported PartNo {}", row.part_no);
     }
+    if entries.next().is_some() {
+        bail!("Config versions row was fetched more than once");
+    }
+    row.binary_bytes()
+        .context("Config versions row is not valid hex")
+        .map(Some)
 }
 
 /// References into a configuration that is not part of the exported
@@ -3264,11 +3278,7 @@ fn dump_table_rows_with_options(
         false,
         false,
         false,
-        if table == MssqlConfigurationTableRole::Current.sql_name() {
-            SourceOrigin::FullInfobase
-        } else {
-            SourceOrigin::Infobase
-        },
+        SourceOrigin::Infobase,
     )
 }
 
@@ -3328,6 +3338,26 @@ fn dump_table_rows_with_options_mode(
         .iter()
         .map(|row| row.file_name.clone())
         .collect::<BTreeSet<_>>();
+    let mut versions_blob = config_versions_blob(&rows)?;
+    let check_archive = || {
+        check_reference_inventory(
+            versions_blob.as_deref(),
+            &file_names_owned,
+            VersionsBlobOrigin::CfStorageImage,
+            false,
+        )
+    };
+    let inventory_verified = match source {
+        SourceOrigin::VerifiedCf(_) => true,
+        SourceOrigin::FullCf => check_archive()?,
+        // Detached entries may be a subset exported to fresh scratch.
+        // Check any supplied list before allowing them to replace a tree.
+        SourceOrigin::Standalone if replace_output => {
+            check_archive()?;
+            false
+        }
+        _ => false,
+    };
     let needs_standalone_refs =
         file_names_have_standalone_content_asset(file_names_owned.iter().map(String::as_str));
     let needs_source_layout_refs = !write_binary_rows;
@@ -3853,7 +3883,7 @@ fn dump_table_rows_with_options_mode(
             source_version,
             true,
             descriptor_inputs,
-            (source.has_inventory() && active_extension.is_none()).then_some(&file_names_owned),
+            (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
         );
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
@@ -4077,23 +4107,6 @@ fn dump_table_rows_with_options_mode(
         // A `versions` record that IS present but structurally corrupt
         // (multipart, duplicated, undecodable) still fails the export:
         // fail-closed applies to content we claim to decode.
-        let mut versions_blob: Option<Vec<u8>> = None;
-        for row in &rows {
-            if row.file_name != "versions" {
-                continue;
-            }
-            if row.part_no != 0 {
-                bail!("Config versions row has unsupported PartNo {}", row.part_no);
-            }
-            if versions_blob.is_some() {
-                bail!("Config versions row was fetched more than once");
-            }
-            versions_blob = Some(
-                row.binary_bytes()
-                    .with_context(|| "Config versions row is not valid hex".to_string())?
-                    .into_owned(),
-            );
-        }
         // An extension keeps its versions in `configinfo` instead.
         let mut versions_origin = VersionsBlobOrigin::CfStorageImage;
         if versions_blob.is_none()
@@ -4103,8 +4116,7 @@ fn dump_table_rows_with_options_mode(
         {
             versions_blob = Some(
                 row.binary_bytes()
-                    .with_context(|| "configinfo row is not valid hex".to_string())?
-                    .into_owned(),
+                    .context("configinfo row is not valid hex")?,
             );
             versions_origin = VersionsBlobOrigin::ExtensionConfigInfo;
         }
@@ -4435,6 +4447,27 @@ fn dump_table_rows_streamed(
     let metadata_fetch_cpu = process_cpu_ms();
     let mut metadata_fetch_used_bcp = false;
     let needs_source_layout_refs = !write_binary_rows;
+    let check_inventory = !inventory_only && extension::active().is_none();
+    if check_inventory && replace_output && !selected_file_names.is_empty() {
+        // A selection can replace a directory. Check the complete view of
+        // the table, but never use it to infer absence in selected rows.
+        let names = fetch_row_headers(sql, database, table, &BTreeSet::new())?
+            .into_iter()
+            .map(|row| row.file_name)
+            .collect::<BTreeSet<_>>();
+        if names.contains(STAGE_INVENTORY_ROW) {
+            let versions = read_native_inventory_versions(sql, database, table)?;
+            check_reference_inventory(
+                Some(&versions.binary),
+                &names,
+                VersionsBlobOrigin::MssqlConfigTable,
+                false,
+            )?;
+        }
+    }
+    let check_full_inventory = check_inventory
+        && selected_file_names.is_empty()
+        && (replace_output || inventory_scope == RootMetadataInventoryScope::Full);
     let mut metadata_rows = if extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
@@ -4449,6 +4482,11 @@ fn dump_table_rows_streamed(
             metadata_fetch_used_bcp = true;
             fetch_config_rows(sql, database, table, &metadata_file_names)?
         }
+    } else if check_full_inventory && file_names.contains(STAGE_INVENTORY_ROW) {
+        // A binary-only overwrite otherwise reads no metadata at all.
+        metadata_fetch_used_bcp = true;
+        let versions = read_native_inventory_versions(sql, database, table)?;
+        vec![config_row_from_binary(versions)]
     } else {
         Vec::new()
     };
@@ -4458,6 +4496,16 @@ fn dump_table_rows_streamed(
     if metadata_fetch_used_bcp {
         timings.prepare_metadata_fetch_bcp_ms += elapsed;
     }
+    // The dotless metadata read includes the effective versions row, after
+    // generation and stage overlays. Check it before any narrower index read
+    // and before an overwrite can clear the previous export.
+    let inventory_verified = check_full_inventory
+        && check_reference_inventory(
+            config_versions_blob(&metadata_rows)?.as_deref(),
+            &file_names,
+            VersionsBlobOrigin::MssqlConfigTable,
+            generate_config_dump_info,
+        )?;
     let inventory_reuse = sink.as_deref().and_then(FileSink::inventory_reuse);
     let inventory_input_hashes = inventory_reuse.map(|_| {
         let start = PartClock::start();
@@ -4876,11 +4924,11 @@ fn dump_table_rows_streamed(
     // can omit unchanged bodies. Selections and sync also stay strict.
     let source = if build_plan
         && inventory_scope == RootMetadataInventoryScope::Full
+        && inventory_verified
         && selected_file_names.is_empty()
         && !selected_object_export
         && matches!(scope, DescriptorScope::Export)
         && incremental.is_none()
-        && extension::active().is_none()
     {
         SourceOrigin::FullInfobase
     } else {
@@ -4893,7 +4941,7 @@ fn dump_table_rows_streamed(
             source_version,
             false,
             std::mem::take(&mut descriptor_inputs),
-            source.has_inventory().then_some(&file_names),
+            matches!(source, SourceOrigin::FullInfobase).then_some(&file_names),
         )
     });
     timings.prepare_model_index_ms += elapsed_ms(plan_started);
