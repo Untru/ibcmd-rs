@@ -11415,7 +11415,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                                             anyhow!("a period has no array member")
                                         })?
                                     } else {
-                                        choice
+                                        &mut *choice
                                     };
                                     if period
                                         .period_members
