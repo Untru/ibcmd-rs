@@ -3926,14 +3926,6 @@ fn dump_table_rows_with_options_mode(
         model.validate_reference_publication(&file_names_owned)?;
         validate_selected_fields(model, &field_rows, &file_names_owned)?;
     }
-    prepare_dump_output(
-        output_dir,
-        table,
-        replace_output,
-        write_binary_rows,
-        inflate,
-        extract_module_text,
-    )?;
     // A row's own write error stays that row's: this path can go on past a
     // failed row, so its files are written on the row's thread.
     // Standalone CFE deliberately omits ConfigDumpInfo.xml, but a full
@@ -3950,12 +3942,18 @@ fn dump_table_rows_with_options_mode(
         output
     };
     let mode = configuration_compatibility_mode_from_texts(metadata_texts, source_version);
+    let asset_files = reference_asset_files(
+        &file_names_owned,
+        &source_assets,
+        &body_owners,
+        &configuration_module_groups,
+    );
     let asset_names = model_export::asset_names(
         model_export.as_ref(),
         &file_names_owned,
         metadata_texts,
         eds_export.as_ref(),
-        &source_assets,
+        &asset_files,
     );
     let context = DumpRowContext {
         asset_names: &asset_names,
@@ -4012,6 +4010,24 @@ fn dump_table_rows_with_options_mode(
         template_font_scale: template_font_scale(source, metadata_texts, source_version),
         form_compatibility: form_compatibility_from_texts(metadata_texts, source_version),
     };
+    for row in &rows {
+        if asset_files.contains(&row.file_name) {
+            let bytes = match row.binary_bytes() {
+                Ok(bytes) => bytes,
+                Err(_) if continue_on_row_error => continue,
+                Err(error) => return Err(error).context(row.file_name.clone()),
+            };
+            context.validate_asset_references(&row.file_name, &bytes, continue_on_row_error)?;
+        }
+    }
+    prepare_dump_output(
+        output_dir,
+        table,
+        replace_output,
+        write_binary_rows,
+        inflate,
+        extract_module_text,
+    )?;
     let dumped_rows = parallel::install(|| {
         rows.par_iter()
             .map(|row| dump_table_row(&context, row))
@@ -5828,14 +5844,6 @@ fn dump_table_rows_streamed(
         model.validate_reference_publication(reference_rows)?;
         validate_selected_fields(model, &field_rows, reference_rows)?;
     }
-    prepare_dump_output(
-        output_dir,
-        table,
-        replace_output,
-        write_binary_rows,
-        inflate,
-        extract_module_text,
-    )?;
     let use_range_filter = selected_file_names.is_empty()
         && selection
             .as_ref()
@@ -5857,12 +5865,18 @@ fn dump_table_rows_streamed(
         output
     };
     let mode = configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version);
+    let asset_files = reference_asset_files(
+        &convert_file_names,
+        &source_assets,
+        &body_owners,
+        &configuration_module_groups,
+    );
     let asset_names = model_export::asset_names(
         model.as_ref(),
         &file_names,
         &index_metadata_texts,
         eds_export.as_ref(),
-        &source_assets,
+        &asset_files,
     );
     let context = DumpRowContext {
         asset_names: &asset_names,
@@ -5934,8 +5948,9 @@ fn dump_table_rows_streamed(
     // Each batch is read while the one before it is being converted: the
     // read waits on SQL Server, the conversion keeps the worker pool busy, and
     // the journal of requests stays on this thread.
-    let mut fetch_batch = |chunk: &Vec<String>,
-                           timings: &mut MssqlDumpTimingReport|
+    let mut read_batch = |chunk: &[String],
+                          use_range_filter: bool,
+                          timings: &mut MssqlDumpTimingReport|
      -> Result<Vec<BinaryConfigRow>> {
         crate::cancel::check()?;
         let selected = chunk.iter().cloned().collect::<BTreeSet<_>>();
@@ -5968,6 +5983,50 @@ fn dump_table_rows_streamed(
             }
         }
         Ok(rows)
+    };
+    // Read just the reference-bearing assets before overwrite. Keep their
+    // compressed bytes so a second database read cannot change the decision.
+    let mut checked = BTreeMap::new();
+    for batch in build_dump_file_name_batches(&headers, &asset_files) {
+        for row in read_batch(&batch, false, &mut timings)? {
+            context.validate_asset_references(&row.file_name, &row.binary, false)?;
+            let name = row.file_name.clone();
+            if checked.insert(name.clone(), row).is_some() {
+                bail!("duplicate source asset row {name}");
+            }
+        }
+    }
+    for name in &asset_files {
+        if !checked.contains_key(name) {
+            bail!("missing source asset row {name}");
+        }
+    }
+    prepare_dump_output(
+        output_dir,
+        table,
+        replace_output,
+        write_binary_rows,
+        inflate,
+        extract_module_text,
+    )?;
+    let mut fetch_batch = |chunk: &[String], timings: &mut MssqlDumpTimingReport| {
+        if !chunk.iter().any(|name| checked.contains_key(name)) {
+            return read_batch(chunk, use_range_filter, timings);
+        }
+        let mut ready = Vec::new();
+        let mut pending = Vec::new();
+        for name in chunk {
+            if let Some(row) = checked.remove(name) {
+                ready.push(row);
+            } else {
+                pending.push(name.clone());
+            }
+        }
+        if !pending.is_empty() {
+            ready.extend(read_batch(&pending, use_range_filter, timings)?);
+            ready.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+        }
+        Ok(ready)
     };
     std::thread::scope(|scope| -> Result<()> {
         let mut next = match file_name_batches.first() {
@@ -6332,6 +6391,9 @@ fn build_dump_file_name_batches(
     headers: &[ConfigRowHeader],
     file_names: &BTreeSet<String>,
 ) -> Vec<Vec<String>> {
+    if file_names.is_empty() {
+        return Vec::new();
+    }
     let mut file_sizes = BTreeMap::<&str, u64>::new();
     for header in headers {
         file_sizes

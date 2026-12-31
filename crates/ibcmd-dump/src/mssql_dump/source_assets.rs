@@ -2387,6 +2387,165 @@ pub(super) fn is_xml_path(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()) == Some("xml")
 }
 
+// Streamed discovery can have only a header, especially for role rights.
+// Use the registry to narrow the read, then let normal discovery decide.
+pub(super) fn reference_asset_files(
+    files: &BTreeSet<String>,
+    assets: &BTreeMap<String, SourceAsset>,
+    owners: &BTreeMap<String, BodyOwnerSourceReference>,
+    configuration_groups: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let registry = ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry;
+    let candidate = |name: &str| {
+        if let Some(asset) = assets.get(name) {
+            return matches!(
+                asset.kind,
+                SourceAssetKind::RoleRights
+                    | SourceAssetKind::CommandInterface
+                    | SourceAssetKind::ExchangePlanContent
+            );
+        }
+        let Ok(row) = ConfigRowId::parse(name) else {
+            return false;
+        };
+        let has_references = |kind: &str| {
+            registry
+                .route_by_suffix(kind, row.suffix_component())
+                .is_some_and(|route| {
+                    matches!(
+                        route.role(),
+                        SourceAssetRole::Rights
+                            | SourceAssetRole::CommandInterface
+                            | SourceAssetRole::MainSectionCommandInterface
+                    )
+                })
+        };
+        (configuration_groups.contains(row.owner()) && has_references("Configuration"))
+            || owners
+                .get(row.owner())
+                .is_some_and(|owner| has_references(&owner.kind))
+    };
+    files
+        .iter()
+        .filter(|name| candidate(name))
+        .cloned()
+        .collect()
+}
+
+impl DumpRowContext<'_> {
+    pub(super) fn validate_asset_references(
+        &self,
+        file_name: &str,
+        bytes: &[u8],
+        continue_on_row_error: bool,
+    ) -> Result<()> {
+        let dynamic;
+        let asset = match self.source_assets.get(file_name) {
+            Some(asset) => asset,
+            None => {
+                dynamic = dynamic_source_asset(self, file_name, bytes);
+                let Some(asset) = dynamic.as_ref() else {
+                    return Ok(());
+                };
+                asset
+            }
+        };
+        let check = |names| -> Result<()> {
+            let mut references = super::AssetReferences::new(names);
+            match asset.kind {
+                SourceAssetKind::RoleRights => {
+                    asset.role_rights(self, bytes, &mut references)?;
+                }
+                SourceAssetKind::CommandInterface => {
+                    asset.command_interface(self, bytes, names)?;
+                }
+                SourceAssetKind::ExchangePlanContent => {
+                    asset.exchange_content(self, bytes, &mut references)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        // A best-effort export reports malformed rows individually. Keep
+        // that policy only when the same parser fails without a name index.
+        if let Err(error) = check(Some(self.asset_names))
+            && (!continue_on_row_error || check(None).is_ok())
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl SourceAsset {
+    fn role_rights(
+        &self,
+        context: &DumpRowContext<'_>,
+        bytes: &[u8],
+        references: &mut super::AssetReferences<'_>,
+    ) -> Result<super::RoleRights> {
+        super::parse_role_rights_for_export(
+            bytes,
+            context.role_rights_object_refs,
+            context.field_refs,
+            references,
+        )
+        .with_context(|| {
+            format!(
+                "failed to extract role rights from source asset {}",
+                self.primary_path.display()
+            )
+        })
+    }
+
+    fn command_interface(
+        &self,
+        context: &DumpRowContext<'_>,
+        bytes: &[u8],
+        names: Option<&NameIndex>,
+    ) -> Result<super::CommandInterface> {
+        parse_command_interface_blob_with_subsystem_refs(
+            bytes,
+            context.command_refs,
+            context.metadata_refs,
+            context.subsystem_refs,
+            names,
+        )
+        .with_context(|| {
+            format!(
+                "failed to extract command interface from source asset {}",
+                self.primary_path.display()
+            )
+        })
+    }
+
+    fn exchange_content(
+        &self,
+        context: &DumpRowContext<'_>,
+        bytes: &[u8],
+        references: &mut super::AssetReferences<'_>,
+    ) -> Result<Vec<super::ExchangePlanContentItem>> {
+        let extension_context = super::extension::active();
+        let base = extension_context
+            .as_ref()
+            .and_then(|context| context.base_indexes());
+        parse_exchange_plan_content_blob(
+            bytes,
+            context.object_refs,
+            context.type_index,
+            context.metadata_order,
+            base,
+            references,
+        )
+        .with_context(|| {
+            format!(
+                "failed to extract exchange plan content from source asset {}",
+                self.primary_path.display()
+            )
+        })
+    }
+}
+
 pub(super) fn write_source_asset(
     context: &DumpRowContext<'_>,
     file_name: &str,
@@ -3294,18 +3453,7 @@ fn write_source_asset_inner(
                 .write_xml(&path, xml, context.source_version)?;
         }
         SourceAssetKind::RoleRights => {
-            let rights = super::parse_role_rights_for_export(
-                bytes,
-                context.role_rights_object_refs,
-                context.field_refs,
-                &mut references,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to extract role rights from source asset {}",
-                    asset.primary_path.display()
-                )
-            })?;
+            let rights = asset.role_rights(context, bytes, &mut references)?;
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {
                 context
@@ -3320,19 +3468,7 @@ fn write_source_asset_inner(
             )?;
         }
         SourceAssetKind::CommandInterface => {
-            let entries = parse_command_interface_blob_with_subsystem_refs(
-                bytes,
-                context.command_refs,
-                context.metadata_refs,
-                context.subsystem_refs,
-                Some(context.asset_names),
-            )
-            .with_context(|| {
-                format!(
-                    "failed to extract command interface from source asset {}",
-                    asset.primary_path.display()
-                )
-            })?;
+            let entries = asset.command_interface(context, bytes, Some(context.asset_names))?;
             // The platform keeps the row identity without creating an XML file.
             if entries.is_empty() {
                 return Ok(WrittenSourceAsset::NativeOmission);
@@ -3351,24 +3487,7 @@ fn write_source_asset_inner(
             )?;
         }
         SourceAssetKind::ExchangePlanContent => {
-            let extension_context = super::extension::active();
-            let base = extension_context
-                .as_ref()
-                .and_then(|context| context.base_indexes());
-            let items = parse_exchange_plan_content_blob(
-                bytes,
-                context.object_refs,
-                context.type_index,
-                context.metadata_order,
-                base,
-                &mut references,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to extract exchange plan content from source asset {}",
-                    asset.primary_path.display()
-                )
-            })?;
+            let items = asset.exchange_content(context, bytes, &mut references)?;
             let extension = parse_exchange_plan_content_extension(
                 bytes,
                 context.object_refs,

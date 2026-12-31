@@ -136,19 +136,12 @@ pub(super) fn asset_names<'a>(
     files: &BTreeSet<String>,
     texts: &[MetadataTextRow],
     eds: Option<&eds_export::EdsExport<'_>>,
-    assets: &BTreeMap<String, SourceAsset>,
+    reference_assets: &BTreeSet<String>,
 ) -> Cow<'a, NameIndex> {
     if let Some(model) = model {
         return Cow::Borrowed(model.names());
     }
-    if !assets.values().any(|asset| {
-        matches!(
-            asset.kind,
-            SourceAssetKind::RoleRights
-                | SourceAssetKind::ExchangePlanContent
-                | SourceAssetKind::CommandInterface
-        )
-    }) {
+    if reference_assets.is_empty() {
         return Cow::Owned(NameIndex::default());
     }
     let mut names = eds

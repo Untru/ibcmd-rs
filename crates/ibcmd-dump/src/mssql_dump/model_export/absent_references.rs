@@ -340,7 +340,7 @@ fn catalog_projects_absent_lists_forms_and_owned_groups() -> Result<()> {
             catalog_row(profile, &items)?,
         ];
         let out = TestScratch::new("catalog-object-refs");
-        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        dump_full_rows(&out, rows, version)?;
         let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
         assert_rebuilt("Catalog", &xml, version, |owner, props| {
             assert_member(props, "Owners", GONE);
@@ -463,7 +463,7 @@ fn absent_field_paths_keep_their_wire_identity_under_a_live_owner() -> Result<()
         ];
         let model = full_model(version, &rows)?;
         let out = TestScratch::new("absent-fields");
-        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        dump_full_rows(&out, rows, version)?;
         let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
         let mut source = DescriptorContext::standalone(version.as_str());
         source.index.objects.insert(
@@ -599,7 +599,7 @@ fn missing_characteristic_sources_detach_even_named_fields() -> Result<()> {
             descriptor_row(CATALOG.into(), &row),
         ];
         let out = TestScratch::new("characteristic-sources");
-        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        dump_full_rows(&out, rows, version)?;
         let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
         assert_rebuilt("Catalog", &xml, version, |owner, props| {
             let attr = owner
@@ -700,16 +700,7 @@ fn configuration_projects_absent_roles_dictionaries_and_defaults() -> Result<()>
             "CommonTemplate.Dictionary",
         );
         let out = TestScratch::new("configuration-defaults");
-        dump_table_rows_with_options(
-            &out,
-            "Config",
-            vec![root],
-            false,
-            false,
-            false,
-            true,
-            version,
-        )?;
+        dump_full_rows(&out, vec![root], version)?;
         let xml = std::fs::read_to_string(out.join("Configuration.xml"))?;
         assert_rebuilt("Configuration", &xml, version, |_, props| {
             assert_member(props, "DefaultRoles", GONE);
@@ -785,7 +776,7 @@ fn command_pictures_require_proof_and_rebuild_with_the_prefix() -> Result<()> {
             descriptor_row(SUBSYSTEM.into(), &subsystem),
         ];
         let out = TestScratch::new("command-pictures");
-        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        dump_full_rows(&out, rows, version)?;
         for (kind, path) in [
             ("CommonCommand", "CommonCommands/Run.xml"),
             ("Subsystem", "Subsystems/Root.xml"),
@@ -875,9 +866,7 @@ fn checked_command_and_handler_keep_only_proven_absent_targets() -> Result<()> {
                 ),
             ];
             let out = TestScratch::new("command-handler-refs");
-            let result = dump_table_rows_with_options(
-                &out, "Config", rows, false, false, false, true, version,
-            );
+            let result = dump_full_rows(&out, rows, version);
             if declared {
                 let error = result.err().expect("unreadable command targets");
                 let message = format!("{error:#}");
@@ -923,7 +912,7 @@ fn filter_criterion_requires_proof_for_type_id() -> Result<()> {
             descriptor_row(OTHER.into(), &tree),
         ];
         let out = TestScratch::new("filter-type-id");
-        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        dump_full_rows(&out, rows, version)?;
         let xml = std::fs::read_to_string(out.join("FilterCriteria/Search.xml"))?;
         assert_rebuilt("FilterCriterion", &xml, version, |_, props| {
             let id = props.path(&["Type", "TypeId"]).unwrap();
@@ -994,9 +983,7 @@ fn functional_references_distinguish_content_from_location_and_use() -> Result<(
                 descriptor_row(COMMON.into(), &parameter),
             ];
             let out = TestScratch::new("functional-refs");
-            let result = dump_table_rows_with_options(
-                &out, "Config", rows, false, false, false, true, version,
-            );
+            let result = dump_full_rows(&out, rows, version);
             if declared {
                 assert_missing_member(result.err().expect("unreadable location"), GONE);
                 continue;
@@ -1629,9 +1616,7 @@ fn wrapped_separation_preserves_only_absent_parameters() -> Result<()> {
                 descriptor_row(COMMON.into(), &tree),
             ];
             let out = TestScratch::new("wrapped-separation");
-            let result = dump_table_rows_with_options(
-                &out, "Config", rows, false, false, false, true, version,
-            );
+            let result = dump_full_rows(&out, rows, version);
             if declared {
                 assert_missing_member(result.err().expect("unreadable session parameter"), GONE);
                 continue;
@@ -1864,22 +1849,58 @@ fn asset_row(owner: &str, suffix: &str, text: &str) -> Result<ConfigRow> {
     ))
 }
 
+// The stored row proves the target exists but supplies no name. Both
+// exporters must reject the asset before publishing even Configuration.xml.
+fn assert_asset_refusal(
+    mut rows: Vec<ConfigRow>,
+    version: InfobaseConfigSourceVersion,
+    path: &str,
+) -> Result<()> {
+    rows.push(binary_row(GONE, vec![0xff; 4]));
+    let out = TestScratch::new("asset-refusal");
+    let error = dump_full_rows(&out, rows.clone(), version)
+        .err()
+        .expect("unnamed asset target");
+    let message = format!("{error:#}");
+    assert!(message.contains(path), "{message}");
+    assert_eq!(count_output_files(&out)?, 0);
+
+    let names = rows
+        .iter()
+        .map(|row| row.file_name.as_str())
+        .collect::<Vec<_>>();
+    let mut stored = snapshot(&rows)?;
+    stored.extend(snapshot(&service_rows(version, &names)?)?);
+    let previous = out.join("previous.xml");
+    std::fs::write(&previous, b"<previous/>")?;
+    let mut args = stream_args(&out, version)?;
+    args.overwrite = true;
+    let error = dump_config_with(&args, stream_hooks(stored)).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains(path), "{message}");
+    assert_eq!(std::fs::read(previous)?, b"<previous/>");
+    assert_eq!(count_output_files(&out)?, 1);
+    Ok(())
+}
+
 #[test]
 fn interface_visibility_and_placement_preserve_absent_command_ids() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
     use ibcmd_metadata_blob::pack_command_interface_blob_from_xml_base_free as pack;
     let group = "1af6d528-0b86-4fba-ab95-bd7475db03ba";
     let body = format!(
         r#"{{7,1,1,{{0,{GONE}}},{{0,{{0,{{"B",1}},0}}}},1,1,{{0,{OTHER}}},{group},1,0,0,0,0}}"#
     );
     for (version, profile) in DIALECTS {
-        let rows = vec![
+        let mut rows = vec![
             configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?,
             subsystem(profile, &[])?,
             asset_row(SUBSYSTEM, "1", &body)?,
-            asset_row(LIVE, "9", &body)?,
         ];
+        assert_asset_refusal(rows.clone(), version, "CommandInterface.xml")?;
+        rows.push(asset_row(LIVE, "9", &body)?);
         let out = TestScratch::new("interface-commands");
-        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        dump_full_rows(&out, rows, version)?;
         let xml = std::fs::read_to_string(out.join("Subsystems/Root/Ext/CommandInterface.xml"))?;
         let main = std::fs::read_to_string(out.join("Ext/MainSectionCommandInterface.xml"))?;
         let blob = pack(xml.as_bytes())?.blob;
@@ -2100,7 +2121,7 @@ fn style_omits_only_absent_keys_and_detaches_colors_when_the_default_is_gone() -
             ];
             let model = full_model(version, &rows)?;
             let out = TestScratch::new("style-references");
-            dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+            dump_full_rows(&out, rows, version)?;
             let xml = std::fs::read_to_string(out.join("Styles/Main/Ext/Style.xml"))?;
             let check = |xml: &str, color: &str| -> Result<()> {
                 let root = parse_element_tree(xml.as_bytes())?;
@@ -2159,13 +2180,7 @@ fn style_omits_only_absent_keys_and_detaches_colors_when_the_default_is_gone() -
 
 #[test]
 fn partial_asset_inventory_keeps_declarations_rows_and_inline_children() -> Result<()> {
-    let assets = BTreeMap::from([(
-        format!("{COMMON}.0"),
-        SourceAsset {
-            primary_path: "Roles/User/Ext/Rights.xml".into(),
-            kind: SourceAssetKind::RoleRights,
-        },
-    )]);
+    let assets = BTreeSet::from([format!("{COMMON}.0")]);
     for (version, profile) in DIALECTS {
         let rows = [
             configuration(
@@ -2217,16 +2232,22 @@ fn rights_and_exchange_content_refuse_unreadable_targets() -> Result<()> {
             profile,
             &resolver,
         )?;
-        let rows = vec![
+        let mut rows = vec![
             configuration(
                 version,
                 &[("Role", "User", COMMON), ("ExchangePlan", "Sync", OTHER)],
             )?,
             descriptor_row(OTHER.into(), &plan),
             descriptor_row(COMMON.into(), &role),
-            asset_row(COMMON, "0", &rights)?,
-            asset_row(OTHER, "1", &content)?,
         ];
+        let grants = asset_row(COMMON, "0", &rights)?;
+        let entries = asset_row(OTHER, "1", &content)?;
+        for (asset, path) in [(&grants, "Rights.xml"), (&entries, "Content.xml")] {
+            let mut single = rows.clone();
+            single.push(asset.clone());
+            assert_asset_refusal(single, version, path)?;
+        }
+        rows.extend([grants, entries]);
         let selected_out = TestScratch::new("selected-role");
         let mut selected = stream_args(&selected_out.join("export"), version)?;
         selected
@@ -2236,7 +2257,7 @@ fn rights_and_exchange_content_refuse_unreadable_targets() -> Result<()> {
         let xml = std::fs::read(selected.output_dir.join("Roles/User/Ext/Rights.xml"))?;
         assert!(parse_element_tree(&xml)?.child("object").is_none());
         let out = TestScratch::new("absent-content");
-        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        dump_full_rows(&out, rows, version)?;
         for (path, root_name, child) in [
             ("Roles/User/Ext/Rights.xml", "Rights", "object"),
             (
