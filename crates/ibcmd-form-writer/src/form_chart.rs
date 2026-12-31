@@ -1,7 +1,7 @@
 //! The embedded chart a `Chart`- or `GanttChart`-typed form attribute stores.
 //!
 //! A form attribute whose `<Settings xsi:type="d4p1:Chart">` (or
-//! `d4p1:GanttChart`) carries a design stores it in member 14 of its record
+//! `d4p1:GanttChart`) carries a design stores it after the declared columns
 //! (`NativeFormAttribute.trailing[0]`) as the chart's own serialization:
 //!
 //! ```text
@@ -24,7 +24,9 @@
 //! evidence where they have it; the ERP УХ corpus (27 attributes, all saved by
 //! Designer) is the rest:
 //!
-//! - the record version is `74` and the scale-id list holds the ex-series id
+//! - the 8.3.27 layout uses revision `74` for every level format. Revision
+//!   `75` adds eight colours in the 8.5 storage layout.
+//! - the scale-id list holds the ex-series id
 //!   and every real series id (`1+N`), a repeated id once;
 //! - a border's member 5 is `0`, and its style uuid is the palette uuid,
 //!   except a form's chart border (`chBorder`) that is not `WithoutBorder`,
@@ -88,13 +90,47 @@ pub enum ChartHost {
     SpreadsheetTemplate,
 }
 
-/// `<Settings xsi:type="d4p1:Chart">`, the whole element as Form.xml spells
-/// it, to the member-14 value `{0,1,"Chart",{…}}`.
-pub(crate) fn format_form_embedded_chart(settings_xml: &str) -> Result<String> {
+type ColorEncoder<'a> = &'a mut dyn FnMut(&XmlNode) -> Result<String>;
+
+/// Resolve only schema colour slots. The reader uses the same object list
+/// to compare its output against the original names and localized strings.
+pub(crate) fn encode_form_chart(
+    settings_xml: &str,
+    gantt: bool,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    use ibcmd_form_body::form_body::{
+        render_form_chart_settings_value_with_refs,
+        render_form_gantt_chart_settings_value_with_refs,
+    };
+
+    let mut refs = BTreeMap::new();
+    let mut encode = |node: &XmlNode| {
+        if let Some(name) = leaf(node)?.trim().strip_prefix("style:") {
+            let reference = format!("StyleItem.{name}");
+            if let Some(uuid) = resolve(&reference) {
+                ensure!(
+                    is_uuid(&uuid) && uuid != NIL_UUID,
+                    "invalid UUID for {reference}"
+                );
+                refs.insert(uuid.clone(), reference);
+                return Ok(format!("{{3,3,{{0,{uuid}}}}}"));
+            }
+        }
+        color(node)
+    };
+    if gantt {
+        let root = parse_settings(settings_xml, "d4p1:GanttChart")?;
+        let value = encode_gantt(&root, ChartHost::FormAttribute, &mut encode)?;
+        verify_round_trip(settings_xml, &value, |field| {
+            render_form_gantt_chart_settings_value_with_refs(field, &refs)
+        })?;
+        return Ok(value);
+    }
     let mut root = parse_settings(settings_xml, "d4p1:Chart")?;
     let projected = project_edt_chart_defaults(&mut root)?;
-    let value = encode_chart(&root, ChartHost::FormAttribute)?;
-    let render = ibcmd_form_body::form_body::render_form_chart_settings_value;
+    let value = encode_chart(&root, ChartHost::FormAttribute, &mut encode)?;
+    let render = |field: &str| render_form_chart_settings_value_with_refs(field, &refs);
     if projected {
         let rendered = render(&value)
             .ok_or_else(|| anyhow!("the exporter cannot read back the chart the writer built"))?;
@@ -105,17 +141,6 @@ pub(crate) fn format_form_embedded_chart(settings_xml: &str) -> Result<String> {
     } else {
         verify_round_trip(settings_xml, &value, render)?;
     }
-    Ok(value)
-}
-
-/// `<Settings xsi:type="d4p1:GanttChart">` to `{0,1,"GanttChart",{…}}`.
-pub(crate) fn format_form_embedded_gantt_chart(settings_xml: &str) -> Result<String> {
-    let value = gantt_chart_value(settings_xml, ChartHost::FormAttribute)?;
-    verify_round_trip(
-        settings_xml,
-        &value,
-        ibcmd_form_body::form_body::render_form_gantt_chart_settings_value,
-    )?;
     Ok(value)
 }
 
@@ -179,16 +204,16 @@ pub(crate) fn format_form_embedded_flowchart(settings_xml: &str) -> Result<Strin
     Ok(value)
 }
 
-/// The chart value `format_form_embedded_chart` returns, before the form
+/// The ordinary chart value `encode_form_chart` returns, before the form
 /// exporter's check: a spreadsheet template carries the same serialization
 /// and checks it against its own exporter instead.
 pub fn chart_value(settings_xml: &str, host: ChartHost) -> Result<String> {
     let root = parse_settings(settings_xml, "d4p1:Chart")?;
-    encode_chart(&root, host)
+    encode_chart(&root, host, &mut color)
 }
 
-fn encode_chart(root: &XmlNode, host: ChartHost) -> Result<String> {
-    let record = chart_record(root, host)?;
+fn encode_chart(root: &XmlNode, host: ChartHost, color: ColorEncoder<'_>) -> Result<String> {
+    let record = chart_record(root, host, color)?;
     Ok(format!(
         "{{0,1,\"Chart\",{{\"#\",{CHART_VALUE_TYPE_UUID},{{11}},{record}}}}}"
     ))
@@ -197,7 +222,11 @@ fn encode_chart(root: &XmlNode, host: ChartHost) -> Result<String> {
 /// The Gantt chart's counterpart to `chart_value`.
 pub fn gantt_chart_value(settings_xml: &str, host: ChartHost) -> Result<String> {
     let root = parse_settings(settings_xml, "d4p1:GanttChart")?;
-    let wrapper = gantt_wrapper(&root, host)?;
+    encode_gantt(&root, host, &mut color)
+}
+
+fn encode_gantt(root: &XmlNode, host: ChartHost, color: ColorEncoder<'_>) -> Result<String> {
+    let wrapper = gantt_wrapper(root, host, color)?;
     Ok(format!(
         "{{0,1,\"GanttChart\",{{\"#\",{GANTT_CHART_VALUE_TYPE_UUID},{wrapper}}}}}"
     ))
@@ -210,7 +239,7 @@ pub fn gantt_chart_value(settings_xml: &str, host: ChartHost) -> Result<String> 
 pub(super) fn verify_round_trip(
     source: &str,
     value: &str,
-    render: fn(&str) -> Option<String>,
+    render: impl FnOnce(&str) -> Option<String>,
 ) -> Result<()> {
     let rendered = render(value)
         .ok_or_else(|| anyhow!("the exporter cannot read back the chart the writer built"))?;
@@ -375,7 +404,7 @@ const CHART_TYPES: &[(&str, &str)] = &[
 /// elements (a `Chart` attribute's `<Settings>`, a Gantt chart's
 /// `<d4p1:chart>`).
 #[allow(clippy::too_many_lines)]
-fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
+fn chart_record(node: &XmlNode, host: ChartHost, color: ColorEncoder<'_>) -> Result<String> {
     let mut c = Children::chart(node)?;
     let series_cur_id = integer(c.required("seriesCurId")?)?;
     let points_cur_id = integer(c.required("pointsCurId")?)?;
@@ -387,14 +416,14 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
     );
     let mut series = Vec::new();
     while let Some(item) = c.optional("realSeriesData") {
-        series.push(series_of(item)?);
+        series.push(series_of(item, color)?);
     }
     ensure!(
         series.len() == series_count,
         "the chart declares {series_count} series and spells {}",
         series.len()
     );
-    let ex_series = series_of(c.required("realExSeriesData")?)?;
+    let ex_series = series_of(c.required("realExSeriesData")?, color)?;
     let is_points_design = boolean(c.required("isPointsDesign")?)?;
     let point_count = count(c.required("realPointCount")?)?;
     ensure!(
@@ -403,7 +432,7 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
     );
     let mut points = Vec::new();
     while let Some(item) = c.optional("realPointData") {
-        points.push(point_of(item)?);
+        points.push(point_of(item, color)?);
     }
     ensure!(
         points.len() == point_count,
@@ -566,7 +595,10 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
         68,
         code(c.required("gaugeValuesPresentation")?, &[("Needle", "0")])?.into(),
     );
-    set(69, gauge_quality_bands(c.required("gaugeQualityBands")?)?);
+    set(
+        69,
+        gauge_quality_bands(c.required("gaugeQualityBands")?, color)?,
+    );
     set(70, integer(c.required("beginGaugeAngle")?)?);
     set(71, integer(c.required("endGaugeAngle")?)?);
     set(72, integer(c.required("gaugeThickness")?)?);
@@ -641,7 +673,7 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
         (141, "seriesScale"),
     ] {
         let block = match c.optional(name) {
-            Some(scale) => scale_of(scale)?,
+            Some(scale) => scale_of(scale, color)?,
             None => Scale::default(),
         };
         set(slot, block.encode());
@@ -941,7 +973,7 @@ fn series_record(
     )
 }
 
-fn series_of(node: &XmlNode) -> Result<Series> {
+fn series_of(node: &XmlNode, color: ColorEncoder<'_>) -> Result<Series> {
     let mut c = Children::chart(node)?;
     let series = Series {
         id: integer(c.required("id")?)?,
@@ -958,7 +990,7 @@ fn series_of(node: &XmlNode) -> Result<Series> {
     Ok(series)
 }
 
-fn point_of(node: &XmlNode) -> Result<Point> {
+fn point_of(node: &XmlNode, color: ColorEncoder<'_>) -> Result<Point> {
     let mut c = Children::chart(node)?;
     let point = Point {
         id: integer(c.required("id")?)?,
@@ -1098,7 +1130,7 @@ impl Scale {
 /// members in different orders (the template one puts `labelFormat` ahead of
 /// the grid and `labelFont` ahead of `labelColor`), so each member is taken
 /// wherever it stands, once; the caller's round-trip check holds the order.
-fn scale_of(node: &XmlNode) -> Result<Scale> {
+fn scale_of(node: &XmlNode, color: ColorEncoder<'_>) -> Result<Scale> {
     let mut scale = Scale::default();
     ensure!(
         node.text.trim().is_empty() && node.attributes.is_empty(),
@@ -1135,7 +1167,7 @@ fn scale_of(node: &XmlNode) -> Result<Scale> {
                 title_text = true;
             }
             "titleArea" => {
-                scale.title_area = title_area(child)?;
+                scale.title_area = title_area(child, color)?;
                 title_area_seen = true;
             }
             "titlePlacement" => {
@@ -1219,7 +1251,7 @@ fn axis(node: &XmlNode) -> Result<String> {
 }
 
 /// `{1,4,0.5,0.5,<font>,<textColor>,<backColor>,1,<border>,<borderColor>,4,2,0}`.
-fn title_area(node: &XmlNode) -> Result<String> {
+fn title_area(node: &XmlNode, color: ColorEncoder<'_>) -> Result<String> {
     let mut c = Children::chart(node)?;
     let font = font(c.required("font")?)?;
     let text_color = color(c.required("textColor")?)?;
@@ -1271,13 +1303,13 @@ const TIME_MEASURES: &[(&str, &str)] = &[
 /// {3,{0,{1,0,0},0},{0,0}},0,linksColor,<linksLine>,{0,0,0},showPointsText,
 /// showData,1,textPlacement,0}` -- revision 19, the one that stores
 /// `textPlacement` (18 of the 18 ERP УХ records).
-fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
+fn gantt_wrapper(node: &XmlNode, host: ChartHost, color: ColorEncoder<'_>) -> Result<String> {
     let mut c = Children::chart(node)?;
-    let chart = chart_record(c.required("chart")?, host)?;
-    let points = gantt_series_like(c.required("points")?, true)?;
-    let series = gantt_series_like(c.required("series")?, false)?;
+    let chart = chart_record(c.required("chart")?, host, color)?;
+    let points = gantt_series_like(c.required("points")?, true, color)?;
+    let series = gantt_series_like(c.required("series")?, false, color)?;
     let draw_empty = boolean(c.required("drawEmpty")?)?;
-    let time_scale = gantt_time_scale(c.required("timeScale")?)?;
+    let time_scale = gantt_time_scale(c.required("timeScale")?, host, color)?;
     let keep_scale_variant = code(
         c.required("keepScaleVariant")?,
         &[("AllData", "2"), ("Auto", "3")],
@@ -1372,7 +1404,7 @@ fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
 /// <autoText>,0}}`. The points' value carries an empty picture and an
 /// automatic font behind its header and their cache four colours; the
 /// series' value carries neither and their cache three.
-fn gantt_series_like(node: &XmlNode, is_points: bool) -> Result<String> {
+fn gantt_series_like(node: &XmlNode, is_points: bool, color: ColorEncoder<'_>) -> Result<String> {
     let mut c = Children::chart(node)?;
     exact(c.required("testMode")?, "false")?;
     let mut v = Children::chart(c.required("value")?)?;
@@ -1422,12 +1454,8 @@ fn gantt_series_like(node: &XmlNode, is_points: bool) -> Result<String> {
     })
 }
 
-/// `<d4p1:timeScale>`: `{3,0,<level count>,<level>…,0,<backColor>,
-/// <textColor>,0}`, a level `{8,<measure>,1,1,<line>,{3,0,{12632256}},3,
-/// {1,0},{0,{1,0,0}},{3,4,{0}},{3,4,{0}},1}`. Only the measure and the line
-/// vary over the corpus; every other member is the literal the decoder
-/// validates, and member 3 -- which it does not read -- is `1` on all 18.
-fn gantt_time_scale(node: &XmlNode) -> Result<String> {
+/// Level formats and day rules are independent of the chart storage revision.
+fn gantt_time_scale(node: &XmlNode, host: ChartHost, color: ColorEncoder<'_>) -> Result<String> {
     let mut c = Children::chart(node)?;
     exact(c.required("placement")?, "Top")?;
     let mut levels = Vec::new();
@@ -1435,20 +1463,14 @@ fn gantt_time_scale(node: &XmlNode) -> Result<String> {
         let mut l = Children::chart(level)?;
         let measure = code(l.required("measure")?, TIME_MEASURES)?;
         exact(l.required("interval")?, "1")?;
-        // The form exporter publishes only `true`/`MonthDayWeekDay` here and
-        // refuses anything else through the round-trip check; a template's
-        // exporter reads both members (`show`, and `dayFormatRule` `WeekDay`
-        // 2 / `MonthDayWeekDay` 3).
         let show = boolean(l.required("show")?)?;
         let level_line = line(l.required("line")?)?;
         exact(l.required("scaleColor")?, "#C0C0C0")?;
-        let day_format_rule = match leaf(l.required("dayFormatRule")?)?.trim() {
-            "WeekDay" => "2",
-            "MonthDayWeekDay" => "3",
-            other => bail!(
-                "<d4p1:dayFormatRule> spells {other}, which the chart writer has not measured"
-            ),
+        let rules = match host {
+            ChartHost::FormAttribute => ibcmd_form_schema::FormGanttLevel::DAY_RULES,
+            ChartHost::SpreadsheetTemplate => &[("WeekDay", "2"), ("MonthDayWeekDay", "3")],
         };
+        let day_format_rule = code(l.required("dayFormatRule")?, rules)?;
         // Member 7 is the level's localized `<format>` (`{1,0}` when empty),
         // the slot the template exporter reads it from (crates/ibcmd-moxel);
         // Управление задачами `пмГант_ГантДиаграмма` spells `ДФ=ММММ`.
@@ -1493,7 +1515,7 @@ fn gantt_time_scale(node: &XmlNode) -> Result<String> {
 /// <end>}`. The two string members stay empty while both flags are `false`,
 /// which is all the stand spells (ERP УХ `ФинансовыйАнализ` gauges, three
 /// bands each); a flag set to `true` is refused.
-fn gauge_quality_bands(node: &XmlNode) -> Result<String> {
+fn gauge_quality_bands(node: &XmlNode, color: ColorEncoder<'_>) -> Result<String> {
     ensure!(
         node.text.trim().is_empty()
             && attributes_are(node, &[("useTextStr", "false"), ("useTooltipStr", "false")]),
@@ -2108,7 +2130,40 @@ fn node_from_start(start: &BytesStart<'_>) -> Result<XmlNode> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{format_form_embedded_chart, format_form_embedded_gantt_chart, platform_double};
+    use super::platform_double;
+
+    fn format_form_embedded_chart(xml: &str) -> anyhow::Result<String> {
+        super::encode_form_chart(xml, false, |_| None)
+    }
+
+    fn format_form_embedded_gantt_chart(xml: &str) -> anyhow::Result<String> {
+        super::encode_form_chart(xml, true, |_| None)
+    }
+
+    #[test]
+    fn style_names_in_titles_and_level_formats_are_literal() {
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        for (native, gantt, tag, slot) in [
+            (LOADED_CHARTS[0].2, false, "title", "ttlColor"),
+            (SAVED_GANTT_CHARTS[0].2, true, "format", "outboundColor"),
+        ] {
+            let localized = format!(
+                "<d4p1:{tag}>\n<v8:item>\n<v8:lang>en</v8:lang>\n<v8:content>style:Accent</v8:content>\n</v8:item>\n</d4p1:{tag}>"
+            );
+            let xml = element(native)
+                .replace(&format!("<d4p1:{tag}/>"), &localized)
+                .replace(
+                    &format!("<d4p1:{slot}>#FFFFFF"),
+                    &format!("<d4p1:{slot}>style:Accent"),
+                );
+            let value = super::encode_form_chart(&xml, gantt, |name| {
+                (name == "StyleItem.Accent").then(|| uuid.to_owned())
+            })
+            .unwrap();
+            assert!(value.contains("style:Accent"));
+            assert!(value.contains(&format!("{{3,3,{{0,{uuid}}}}}")));
+        }
+    }
 
     macro_rules! evidence {
         ($path:literal) => {
@@ -2617,6 +2672,84 @@ mod tests {
             let written = format_form_embedded_chart(element(native))
                 .unwrap_or_else(|error| panic!("{name}: {error:#}"));
             assert_eq!(written, flat(raw), "{name}");
+        }
+    }
+
+    #[test]
+    fn localized_gantt_levels_write_revision_74_and_read_both_layouts() {
+        let (_, raw, native) = SAVED_GANTT_CHARTS[0];
+        let format_xml = [
+            "<d4p1:format>",
+            "\t<v8:item>",
+            "\t\t<v8:lang>en</v8:lang>",
+            "\t\t<v8:content>A &amp; B</v8:content>",
+            "\t</v8:item>",
+            "\t<v8:item>",
+            "\t\t<v8:lang>fr</v8:lang>",
+            "\t\t<v8:content>C</v8:content>",
+            "\t</v8:item>",
+            "</d4p1:format>",
+        ]
+        .join("\r\n\t\t\t\t\t\t");
+        for (rule, code) in [("MonthDay", "1"), ("MonthDayWeekDay", "3")] {
+            let xml = crlf(native)
+                .replace("MonthDayWeekDay", rule)
+                .replace("<d4p1:format/>", &format_xml);
+            let original = flat(raw).replace(
+                "{3,0,{12632256}},3,{1,0},",
+                &format!(r#"{{3,0,{{12632256}}}},{code},{{1,2,{{"en","A & B"}},{{"fr","C"}}}},"#),
+            );
+            let written = format_form_embedded_gantt_chart(element(&xml)).unwrap();
+            assert_eq!(parse(&written), parse(&original));
+
+            // Model the separately stored 8.5 layout for the reader only.
+            let colors = ",{3,3,{-10}}".repeat(4) + &",{3,4,{0}}".repeat(4);
+            let points = "}},{1,{3,0,1,0,";
+            let revised = original.replacen("{74,", "{75,", 1);
+            let expected = revised.replacen(points, &(colors + points), 1);
+            let expected = crate::form::load_8_5_1::up_convert_primitives_8_5_1_in_place(&expected);
+            assert_eq!(
+                ibcmd_form_body::form_body::render_form_gantt_chart_settings_value(&expected)
+                    .unwrap(),
+                xml
+            );
+        }
+    }
+
+    #[test]
+    fn spreadsheet_gantt_keeps_its_own_day_rules_and_revision() {
+        let (_, _, native) = SAVED_GANTT_CHARTS[0];
+        let settings = element(native).replace(
+            "<d4p1:format/>",
+            "<d4p1:format><v8:item><v8:lang>en</v8:lang><v8:content>X</v8:content></v8:item></d4p1:format>",
+        );
+        let write = |rule: &str| {
+            super::gantt_chart_value(
+                &settings.replace("MonthDayWeekDay", rule),
+                super::ChartHost::SpreadsheetTemplate,
+            )
+        };
+        let sheet = write("WeekDay").unwrap();
+        assert!(sheet.contains("{0,{11},{74,"));
+        assert!(sheet.contains(r#"},2,{1,1,{"en","X"}}"#));
+        assert!(write("MonthDay").is_err());
+    }
+
+    #[test]
+    fn gantt_empty_format_keeps_older_wrapper_and_chart_revisions_readable() {
+        let (_, raw, native) = SAVED_GANTT_CHARTS[0];
+        let original = flat(raw);
+        let shorter = original
+            .replacen("{74,", "{73,", 1)
+            .replace(",0,0,0,0,0,0}},{1,{3,0,1,0,", "}},{1,{3,0,1,0,");
+        for (revision, suffix) in [("18", ",0,0}}}"), ("17", ",{0,0,0},0,0,1,0,0}}}")] {
+            let prefix = shorter.strip_suffix(suffix).unwrap();
+            let old = prefix.replacen("{19,{0,{11}", &format!("{{{revision},{{0,{{11}}"), 1);
+            let old = old + "}}}";
+            assert_eq!(
+                ibcmd_form_body::form_body::render_form_gantt_chart_settings_value(&old).unwrap(),
+                crlf(native)
+            );
         }
     }
 

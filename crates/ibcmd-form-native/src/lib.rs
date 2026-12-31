@@ -5668,8 +5668,16 @@ const DATA_PATH_DCS_SETTINGS: &[(&str, &str)] = &[
     ("ItemUserFields", "10014"),
     ("ReportStructurePicture", "10015"),
 ];
-const DATA_PATH_DCS_SELECTION: &[(&str, &str)] =
-    &[("SelectionAvailableFields", "0"), ("Use", "10000")];
+// Selection row members use the same codes as form_settings_composer_member.
+const DATA_PATH_DCS_SELECTION: &[(&str, &str)] = &[
+    ("SelectionAvailableFields", "0"),
+    ("Use", "10000"),
+    ("TitlePicture", "10001"),
+    ("Title", "10002"),
+    ("Placement", "10003"),
+    ("FieldPicture", "10004"),
+    ("Field", "10005"),
+];
 const DATA_PATH_DCS_GROUP_FIELDS: &[(&str, &str)] = &[("GroupFieldsAvailableFields", "0")];
 const DATA_PATH_DCS_FILTER: &[(&str, &str)] = &[
     ("FilterAvailableFields", "0"),
