@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import difflib
 import gzip
 import io
 import json
@@ -20,6 +22,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from functools import cache
+from itertools import zip_longest
 from pathlib import Path
 
 import form_oracle as fo
@@ -51,10 +54,33 @@ SPECIAL = {
     "ContextMenu": "ContextMenu", "AutoCommandBar": "AutoCommandBar",
     "AbstractDataPath": "InputField",
 }
+# A scene host names the declaration it measures; the element that carries it
+# is shared with another host. Only the locators read this map, so a scene host
+# stays a separate coordinate in the report.
+ADOPTED = ("AdoptedForm", "AdoptedEvent", "AdoptedCommand")
+HOST_TAG = {**dict.fromkeys(ADOPTED, "Form"),
+            "DynamicListAttribute": "Attribute", "DynamicListTable": "Table",
+            "DynamicListForm": "Form", "CatalogForm": "Form",
+            "ChartOfCharacteristicTypesForm": "Form", "DocumentForm": "Form",
+            "ReportForm": "Form", "SettingsComposerForm": "Form",
+            "CommandInterfaceForm": "Form", "ConditionalAppearanceForm": "Form",
+            "ValueListAttribute": "Attribute",
+            **dict.fromkeys(("ChartSettingsAttribute", "GanttChartSettingsAttribute",
+                             "DendrogramSettingsAttribute", "PlannerSettingsAttribute",
+                             "GeographicalSchemaSettingsAttribute",
+                             "GraphicalSchemeSettingsAttribute",
+                             "SpreadsheetDocumentSettingsAttribute"), "Attribute"),
+            "MobileCommandBarForm": "Form"}
 
 
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def scene_module():
+    """The scene definitions, imported on first use: they import this module."""
+    import form_oracle_scenes_forms
+    return form_oracle_scenes_forms
 
 
 def xml_tag(key, name):
@@ -204,26 +230,31 @@ def walk(tree, path=""):
 
 
 def record(tree, host, identifier):
-    if host == "Form":
+    local = HOST_TAG.get(host, host)
+    if local == "Form":
         if isinstance(tree, list) and tree:
             revision, *contents = tree
             if isinstance(revision, str) and contents:
                 form, *_ = contents
                 if isinstance(form, list):
+                    # The panels and the attributes' settings are siblings of
+                    # the root record (form-writer: format_native_form_body).
+                    if host in ("CommandInterfaceForm", "ConditionalAppearanceForm", *ADOPTED):
+                        return "", tree
                     return next((p, node) for p, node in walk(tree) if node is form)
         raise Uncertain("unknown form envelope")
 
     def matches(node):
         if not isinstance(node, list) or fo.BraceString("ProbeTarget") not in node:
             return False
-        if host == "Parameter":
+        if local == "Parameter":
             return identifier is None and any(isinstance(x, list) and x
                                                and x[0] == fo.BraceString("Pattern") for x in node)
         if not identifier:
             return False
-        if host == "Attribute":
+        if local == "Attribute":
             return [identifier] in node
-        if host == "Column":
+        if local == "Column":
             return identifier in node
         return any(x == identifier or
                    (isinstance(x, list) and len(x) == 2 and x[0] == identifier
@@ -255,20 +286,72 @@ class Case:
     evidence: str = "repository"
     alternatives: tuple = ()
     selected: bool = False
+    #: Slash-separated child names between the host and the property.
+    container: str = ""
+    #: Read a property bag by its pair keys instead of by the position of its
+    #: pairs. Stage 1 cases keep their archived positional records.
+    bags: bool = False
+    #: The first uuid identifies a metadata reference. Older archives also
+    #: list the type description uuid, whose payload contains only type ids.
+    redact: tuple = ()
+    #: A cell probe patches a stored body instead of supplying a form. The
+    #: anchor is the body path of the cell, and a cell the body lacks is
+    #: published as absent with the reason.
+    cells: bool = False
+    #: The cell's path inside the record, and the record's own path in the body.
+    #: The report publishes the cell's place, the reader needs both.
+    anchor: str = ""
+    record: str = ""
+    absent: str = ""
+    #: The row of the control's own value: it is published with what the
+    #: export shows for it, not as a slot.
+    controlValue: bool = False
+    #: A record with no cell of its own: the place of the record is the
+    #: evidence, and `fragment` names the kind the record must have.
+    placeOnly: bool = False
 
     @property
     def name(self):
         return "Probe" + fo.sha256_text(json.dumps([self.key, self.host, self.label]))[:20]
 
 
+#: The fields a scene adds to a case. Stage 1 never sets them, so a stage 1
+#: pair keeps exactly the fields it had before the scenes, and its evidence
+#: digest does not move.
+SCENE_FIELDS = ("container", "bags", "redact", "cells", "anchor", "record", "absent",
+                "controlValue", "placeOnly")
+
+
+def case_inputs(case):
+    """The archived inputs of a case, with a scene field only where it is set."""
+    inputs = asdict(replace(case, alternatives=()))
+    for name in SCENE_FIELDS:
+        if inputs[name] == getattr(Case, name):
+            del inputs[name]
+    return inputs
+
+
 def target(root, host):
-    if host == "Form":
+    tag = HOST_TAG.get(host, host)
+    if tag == "Form":
         return root
     hits = [x for x in root.iter() if x.get("name") == "ProbeTarget"
-            and x.tag.split("}")[-1] == host]
+            and x.tag.split("}")[-1] == tag]
     if len(hits) != 1:
         raise Uncertain("XML target missing or duplicated")
     return hits[0]
+
+
+def host_node(element, container):
+    """The element that carries the property: each path component must be unique."""
+    if not container:
+        return element
+    for name in container.split("/"):
+        hits = [x for x in element if x.tag.split("}")[-1] == name]
+        if len(hits) != 1:
+            raise Uncertain("property container missing or duplicated")
+        element = hits[0]
+    return element
 
 
 def property_values(node, tag):
@@ -339,7 +422,7 @@ def omitted_children(source, exported, tag):
             and subset(left[0], right[0]))
 
 
-def expanded_types(xml, host):
+def expanded_types(xml, host, container=""):
     """Resolve QName text in type descriptions with the declarations in scope."""
     namespaces = {}
     stream = ET.iterparse(io.StringIO(xml), events=("start-ns", "end-ns", "end"))
@@ -363,7 +446,7 @@ def expanded_types(xml, host):
                 item.text = resolve(item.text)
             if XSI_TYPE in item.attrib:
                 item.set(XSI_TYPE, resolve(item.get(XSI_TYPE)))
-    return target(stream.root, host)
+    return host_node(target(stream.root, host), container)
 
 
 def bindings(node):
@@ -409,8 +492,8 @@ def export_delta(case, source, exported, supplied, values, export_xml, control_x
     if "repetitionCount" in delta:
         right = right[:1]
     if any(XSI_TYPE in y.attrib or y.tag.split("}")[-1] == "Type" for x in left for y in x.iter()):
-        a = elements(expanded_types(case.variant, case.host))
-        b = elements(expanded_types(export_xml, case.host))[:len(right)]
+        a = elements(expanded_types(case.variant, case.host, case.container))
+        b = elements(expanded_types(export_xml, case.host, case.container))[:len(right)]
 
         def types(nodes, parent=""):
             seen = Counter()
@@ -449,7 +532,7 @@ def export_delta(case, source, exported, supplied, values, export_xml, control_x
 
 
 def observe(item, case):
-    exported = target(ET.fromstring(item["exported_xml"]), case.host)
+    exported = host_node(target(ET.fromstring(item["exported_xml"]), case.host), case.container)
     order = [x.tag.split("}")[-1] for x in exported]
     values = property_values(exported, case.tag)
     result = dict(bodySha256=fo.sha256_text(item["raw_body"]), tagOrder=order,
@@ -490,6 +573,371 @@ def subtree(node):
     return node
 
 
+def redact_reference(text, ref_type):
+    """Only the third member of an MDObjectRef is a run-specific object id."""
+    return re.sub(r'(\{"#",' + re.escape(ref_type) + r',)[0-9a-f-]{36}\}',
+                  r'\g<1><uuid>}', text, flags=re.I)
+
+
+# ---------------------------------------------------------------------------
+# Property bags: a declared count, then that many key/value pairs
+# ---------------------------------------------------------------------------
+#
+# The platform stores two shapes, and both are read by their own structure:
+#
+# * a named bag is its own list, `{0,<count>,"Name",<value>,…}`, with the
+#   count at member 1 and a string name for every pair -- the settings of a
+#   dynamic list attribute;
+# * a numbered bag sits inline in a longer record, `<count>,<key>,<value>,…`,
+#   with an ascending integer key for every pair and the rest of the record
+#   behind it -- a table's properties and a form root's.
+#
+# A pair value is always a typed value: a list led by one of the quoted type
+# letters. A version and an ordered list can look just like count and pairs.
+# Only read bags at the declared (record path, count member) for each host.
+BAG_PLACES = {"Form": ("", 18), "Table": ("", 54), "Attribute": ("[14]", 1)}
+
+#: The quoted first members a stored typed value can begin with.
+VALUE_TYPES = frozenset({"S", "N", "B", "#", "U", "D", "R", "L"})
+
+
+def typed_value(node):
+    """A stored typed value: a list led by one of the quoted type letters."""
+    return (isinstance(node, list) and bool(node)
+            and isinstance(node[0], fo.BraceString) and node[0].value in VALUE_TYPES)
+
+
+def pair_key(pair):
+    """The name or the number one bag pair declares."""
+    key, _ = pair
+    return key.value if isinstance(key, fo.BraceString) else key
+
+
+def bag_entries(node, start, count, *, named):
+    """The pairs of a bag whose count is `node[start]`, or None.
+
+    A pair is a key and a typed value. A named bag keys its pairs by string; a
+    numbered bag by an integer in ascending order, which a coincidence does
+    not reproduce. Nothing here asks which property a pair stores.
+    """
+    if count < 0 or start < 0 or start + 1 + 2 * count > len(node):
+        return None
+    pairs = []
+    previous = None
+    for index in range(count):
+        key = node[start + 1 + 2 * index]
+        value = node[start + 2 + 2 * index]
+        if not typed_value(value):
+            return None
+        if named:
+            if not isinstance(key, fo.BraceString) or not key.value:
+                return None
+        else:
+            if not isinstance(key, str) or not key.isdigit():
+                return None
+            number = int(key)
+            if previous is not None and number <= previous:
+                return None
+            previous = number
+        pairs.append((key, value))
+    return pairs
+
+
+def named_bag(node):
+    """A named bag `{0,<count>,"Name",<value>,…}`: its count at member 1.
+
+    The declared count must account for the whole list, so a record that only
+    starts with a number is not one. An empty bag has a count of zero and no
+    pairs, which lets it meet the pairs of the other side.
+    """
+    if not isinstance(node, list) or len(node) < 2:
+        return None
+    if not isinstance(node[0], str) or not node[0].isdigit():
+        return None
+    count = node[1]
+    if not isinstance(count, str) or not count.isdigit():
+        return None
+    if len(node) != 2 + 2 * int(count):
+        return None
+    return bag_entries(node, 1, int(count), named=True)
+
+
+def bag_starts(node, start=None):
+    """Every member index at which `node` declares a numbered bag.
+
+    A count of zero is a start too, so an empty bag on one side can meet the
+    pairs of the other. The pairs must fit, so a stray number followed by
+    anything but ascending integer keys and typed values is not a start.
+    """
+    starts = {}
+    for index in range(len(node)) if start is None else (start,):
+        if index >= len(node):
+            continue
+        member = node[index]
+        if not isinstance(member, str) or not member.isdigit():
+            continue
+        pairs = bag_entries(node, index, int(member), named=False)
+        if pairs is not None:
+            starts[index] = pairs
+    return starts
+
+
+def inline_bag(before, after, start=None):
+    """The one numbered bag both records declare at the same start, with a change.
+
+    The start must be the same member on both sides: a number that only one
+    record carries is not evidence of a bag. A start whose pairs do not differ
+    explains no change and is skipped. Two starts that both explain one change
+    are not a guess, so the walk refuses them.
+    """
+    left, right = bag_starts(before, start), bag_starts(after, start)
+    found = []
+    for start in sorted(set(left) & set(right)):
+        if not left[start] and not right[start]:
+            continue
+        if left[start] != right[start]:
+            # A growing bag cannot consume part of the old tail (or vice
+            # versa). The count alone cannot distinguish that from a scalar.
+            shift = 2 * (len(right[start]) - len(left[start]))
+            growth = len(after) - len(before)
+            if (shift > 0 and growth < shift) or (shift < 0 and growth > shift):
+                raise Uncertain("inconsistent property bag alignment")
+            found.append((start, left[start], right[start]))
+    if len(found) > 1:
+        raise Uncertain("more than one property bag holds the change")
+    return found[0] if found else None
+
+
+def bag_key(change):
+    """The coordinate of one bag member, so a reader need not parse a position.
+
+    The separator is a dot, as everywhere else in the report: a slash after a
+    bracket reads as an absolute path to the corpus check.
+    """
+    return f"{change['bagPath']}[{change['bagStart']}].{change['bagKey']}"
+
+
+def names_wire(names):
+    """A list of pair names in the brace spelling the report uses for wires."""
+    return "{" + ",".join(json.dumps(name, ensure_ascii=False) for name in names) + "}"
+
+
+def bag_diff(control, probe, path="", *, host=None):
+    """Positional changes outside a bag; inside one, one change per bag key.
+
+    An inserted pair shifts every later position, so a positional comparison
+    would report a region whose shape depends on the fields in use. The pairs
+    are compared as a mapping instead: an inserted pair is one added key, and
+    the record behind the bag is compared at its own place, without the shift.
+    """
+    positional, bags = [], []
+    # A standalone inline bag can be compared without a host. Measurements
+    # always supply the host, including hosts with no bag.
+    local = HOST_TAG.get(host, host)
+    if host in ("CommandInterfaceForm", "ConditionalAppearanceForm"):
+        local = host
+    if host is not None and local not in BAG_PLACES:
+        return diff(control, probe, path), []
+    bag_path, count = BAG_PLACES.get(local, ("", None))
+
+    def visit(before, after, path):
+        if before == after:
+            return
+        if not isinstance(before, list) or not isinstance(after, list):
+            positional.extend(diff(before, after, path))
+            return
+        found = None
+        if path == bag_path:
+            if local == "Attribute":
+                named_before, named_after = named_bag(before), named_bag(after)
+                if named_before is not None and named_after is not None:
+                    visit(before[0], after[0], f"{path}[0]")
+                    bags.extend(bag_changes(path, count, named_before, named_after))
+                    return
+            else:
+                found = inline_bag(before, after, count)
+        if found is None:
+            if len(before) != len(after):
+                positional.extend(diff(before, after, path))
+                return
+            for index, (left, right) in enumerate(zip(before, after)):
+                visit(left, right, f"{path}[{index}]")
+            return
+        start, pairs_before, pairs_after = found
+        bags.extend(bag_changes(path, start, pairs_before, pairs_after))
+        for index in range(start):
+            visit(before[index], after[index], f"{path}[{index}]")
+        # The record goes on behind the bag. A pair that grew it must not
+        # move the place of a member the probe did not touch.
+        head = start + 1
+        offset = head + 2 * len(pairs_before)
+        before_tail = before[offset:]
+        after_tail = after[head + 2 * len(pairs_after):]
+        if len(before_tail) != len(after_tail):
+            region, = diff(before_tail, after_tail, path)
+            region["start"] += offset
+            region["slide"] = [i + offset for i in region["slide"]]
+            positional.append(region)
+            return
+        for index, (left, right) in enumerate(zip(before_tail, after_tail)):
+            visit(left, right, f"{path}[{offset + index}]")
+
+    visit(control, probe, path)
+    return positional, bags
+
+
+def bag_changes(path, start, before, after):
+    """The pairs of one bag that were added, removed or changed, by key."""
+    control = {pair_key(pair): pair[1] for pair in before}
+    probe = {pair_key(pair): pair[1] for pair in after}
+    if len(control) != len(before) or len(probe) != len(after):
+        raise Uncertain("property bag repeats a key")
+    changes = [bag_change(path, start, key, "<absent>", probe[key])
+               for key in (pair_key(pair) for pair in after) if key not in control]
+    changes += [bag_change(path, start, key, control[key], "<absent>")
+                for key in (pair_key(pair) for pair in before) if key not in probe]
+    changes += [bag_change(path, start, key, control[key], probe[key])
+                for key in (pair_key(pair) for pair in before)
+                if key in probe and control[key] != probe[key]]
+    kept = [pair_key(pair) for pair in before if pair_key(pair) in probe]
+    if kept != [pair_key(pair) for pair in after if pair_key(pair) in control]:
+        changes.append(dict(kind="bagOrder", path=path, bagPath=path, bagStart=start,
+                            bagKey="", control=names_wire(kept),
+                            probe=names_wire(pair_key(pair) for pair in after
+                                             if pair_key(pair) in control)))
+    return changes
+
+
+def bag_change(path, start, key, control, probe):
+    """One pair of a property bag, compared as a value rather than a position."""
+    change = dict(kind="bag", path=path, bagPath=path, bagStart=start, bagKey=key,
+                  control=wire(control), probe=wire(probe))
+    document = value_documents(control, probe)
+    if document:
+        change.update(document, kind="bagDocument", control=None, probe=None)
+    return change
+
+
+# ---------------------------------------------------------------------------
+# Documents stored inside a value: header bytes, then an XML tree
+# ---------------------------------------------------------------------------
+
+#: The prefix the platform puts in front of base64 bytes inside a value.
+BASE64_TOKEN = "#base64:"
+
+
+def document_token(node):
+    """True when the value is a base64 document token, bare or typed."""
+    if not isinstance(node, list) or not node:
+        return False
+    if isinstance(node[0], fo.BraceString):
+        return node[0].value == "#"
+    # A value written inline in a region carries the token without the typed
+    # wrapper a property bag member has: `{#base64:...}`, not `{"#",uuid,...}`.
+    return len(node) == 1 and isinstance(node[0], str) and node[0].startswith(BASE64_TOKEN)
+
+
+def value_bytes(node):
+    """The bytes a typed value carries, or None when it carries none."""
+    if not isinstance(node, list) or not node:
+        return None
+    if isinstance(node[0], fo.BraceString):
+        kind = node[0].value
+        if kind == "S" and len(node) == 2 and isinstance(node[1], fo.BraceString):
+            text = node[1].value
+        elif (kind == "#" and len(node) == 3 and isinstance(node[2], list) and len(node[2]) == 1
+              and isinstance(node[2][0], str) and node[2][0].startswith(BASE64_TOKEN)):
+            text = node[2][0][len(BASE64_TOKEN):]
+        else:
+            return None
+    elif document_token(node):
+        text = node[0][len(BASE64_TOKEN):]
+    else:
+        return None
+    try:
+        return base64.b64decode("".join(text.split()), validate=True)
+    except ValueError as exc:
+        if document_token(node):
+            raise Uncertain("invalid base64 document") from exc
+        return None
+
+
+def value_document(node):
+    """The document a stored value frames: the bytes before it and its tree.
+
+    A stored document begins after a few header bytes the collector does not
+    decode, so they stay a header rather than becoming a guess.
+    """
+    data = value_bytes(node)
+    if data is None:
+        return None
+    start = data.find(b"<")
+    if start < 0:
+        if document_token(node):
+            raise Uncertain("missing XML document")
+        return None
+    try:
+        return data[:start], ET.fromstring(data[start:].rstrip(b" \t\r\n\x00"))
+    except (ET.ParseError, LookupError, ValueError) as exc:
+        raise Uncertain("invalid XML document") from exc
+
+
+def framing(raw):
+    """Header bytes the collector does not decode, kept as they are."""
+    return dict(length=len(raw), hex=raw.hex())
+
+
+def value_documents(control, probe):
+    """The elements of the documents two values frame that differ, or None."""
+    left, right = value_document(control), value_document(probe)
+    if left is None and right is None:
+        for value in (control, probe):
+            for path, member in walk(value):
+                if path and (value_document(member) or
+                             isinstance(member, str) and member.startswith(BASE64_TOKEN)):
+                    raise Uncertain("unresolved embedded document")
+        return None
+    if ((left is None and control != "<absent>") or (right is None and probe != "<absent>")
+            or (left and right and control[:-1] != probe[:-1])):
+        raise Uncertain("incompatible document values")
+    header = dict(control=framing(left[0]) if left else None,
+                  probe=framing(right[0]) if right else None)
+    elements = element_changes(left[1] if left else None, right[1] if right else None)
+    if not elements and header["control"] == header["probe"] and control != probe:
+        raise Uncertain("unresolved document wire change")
+    return dict(header=header, elements=elements)
+
+
+def scrubbed(node):
+    """A copy of a value with every document it frames replaced by a digest.
+
+    A region holds a stored document as a bare member. The report keeps the
+    shape of the value and the digest, never the document or its base64.
+    """
+    if value_document(node):
+        return fo.BraceString("sha256:" + fo.sha256_text(wire(node)))
+    return [scrubbed(member) for member in node] if isinstance(node, list) else node
+
+
+def element_changes(control, probe, path=""):
+    """Compare children in document order, without inferring identities from text."""
+    element = probe if probe is not None else control
+    path = path or element.tag.split("}")[-1]
+    if (control is None or probe is None or control.tag != probe.tag
+            or control.attrib != probe.attrib or control.tail != probe.tail
+            or (control.text != probe.text and
+                (len(control) == len(probe) or (control.text or "").strip() or (probe.text or "").strip()))):
+        return [dict(path=path, control=slim_element(control) if control is not None else None,
+                     probe=slim_element(probe) if probe is not None else None)]
+    changes = []
+    for index, (left, right) in enumerate(zip_longest(control, probe)):
+        child = right if right is not None else left
+        tag = child.tag.split("}")[-1]
+        suffix = f"[{index}]" if max(len(control), len(probe)) > 1 else ""
+        changes.extend(element_changes(left, right, f"{path}.{tag}{suffix}"))
+    return changes
+
+
 def split_noise(changes, calibration, case):
     if not isinstance(calibration, dict):
         calibration = {"paths": calibration}
@@ -516,7 +964,208 @@ def split_noise(changes, calibration, case):
     return noise, stable, conflict
 
 
+def nested(tree, path):
+    """The node at a body path: a list of list indexes."""
+    for index in path:
+        tree = tree[index]
+    return tree
+
+
+def cell_tree(body, case):
+    """The cell node of a stored body: the record's path, then the cell's own."""
+    tree = fo.parse_brace_ast(body["raw_body"])
+    if case.record:
+        tree = nested(tree, [int(x) for x in re.findall(r"\[(\d+)\]", case.record)])
+    return nested(tree, [int(x) for x in re.findall(r"\[(\d+)\]", case.anchor)])
+
+
+def shows(root, case):
+    """Read only a direct scalar property of the unique named probe."""
+    cells = scene_module().cells
+    spec = cells.FEATURES[case.key]
+    owner = spec.get("owner", spec["host"])
+    tag = spec.get("exportTag", spec["tag"])
+    namespace = root.tag[:-len("Form")]
+    nodes = [node for node in root.iter() if node.get("name") == cells.PROBE_NAME]
+    if len(nodes) != 1 or nodes[0].tag != namespace + owner:
+        raise Uncertain("expected one named " + owner)
+    values = nodes[0].findall(namespace + tag)
+    if not values:
+        return None
+    if len(values) != 1 or values[0].attrib or len(values[0]):
+        raise Uncertain("expected one scalar " + tag)
+    return values[0].text or ""
+
+
+def export_changes(before, after, path=""):
+    """Align siblings by content and retain significant text and attributes."""
+    def name(node):
+        return node.tag.split("}")[-1]
+
+    def text(value):
+        return value if value and value.strip() else ""
+
+    def shape(node):
+        return (node.tag, tuple(sorted(node.attrib.items())), text(node.text), text(node.tail),
+                tuple(shape(child) for child in node))
+
+    def value(node):
+        if node.attrib or len(node) or text(node.tail):
+            return ET.tostring(node, encoding="unicode")
+        return text(node.text)
+
+    here = path or name(before)
+    old, new = shape(before), shape(after)
+    changes = []
+    if old[0] != new[0]:
+        changes.append(dict(path=here, control=old[0], probe=new[0]))
+    for key in sorted(before.attrib.keys() | after.attrib.keys()):
+        if before.get(key) != after.get(key):
+            changes.append(dict(path=here + ".@" + key, control=before.get(key), probe=after.get(key)))
+    for index, suffix in ((2, ""), (3, ".tail")):
+        if old[index] != new[index]:
+            changes.append(dict(path=here + suffix, control=old[index], probe=new[index]))
+
+    repeated = Counter(map(name, before)) | Counter(map(name, after))
+
+    def child_path(node, index):
+        tag = name(node)
+        return here + "." + tag + (f"[{index}]" if repeated[tag] > 1 else "")
+
+    for kind, a, b, c, d in difflib.SequenceMatcher(None, old[4], new[4], autojunk=False).get_opcodes():
+        if kind == "equal":
+            continue
+        gone, come = before[a:b], after[c:d]
+        if [node.tag for node in gone] == [node.tag for node in come]:
+            for i, (left, right) in enumerate(zip(gone, come), a):
+                changes += export_changes(left, right, child_path(left, i))
+            continue
+        changes += [dict(path=child_path(node, i), control=value(node), probe=None)
+                    for i, node in enumerate(gone, a)]
+        changes += [dict(path=child_path(node, i), control=None, probe=value(node))
+                    for i, node in enumerate(come, c)]
+    return changes
+
+
+def absent_result(result, case, control):
+    if control and control.get("raw_body"):
+        reason = scene_module().cells.absence(control["raw_body"], case.key)
+        if reason:
+            return dict(result, status="absent", reason=reason,
+                        controlBodySha256=fo.sha256_text(control["raw_body"]))
+    return dict(result, status="unproven", reason="no verified record boundary")
+
+
+def witnessed(control, panel):
+    if not control.get("witness_xml") or (panel and not control.get("untouched_xml")):
+        return False
+    scene_module().cells.check_witness(control)
+    return True
+
+
+def measure_place(case, control, variant, error):
+    """A record with no cell of its own: its place in the body is the evidence."""
+    result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
+                  xmlTag=case.tag, label=case.label, xml=case.fragment,
+                  shapeEvidence=case.evidence, cellPath=case.anchor, exportProbe=True,
+                  placeOnly=True, inputSha256=fo.sha256_text(case.variant),
+                  controlSha256=fo.sha256_text(case.control))
+    if error:
+        return dict(result, status="not_probed", reason=str(error))
+    if case.absent:
+        return absent_result(result, case, control)
+    if not control or not variant or not case.anchor or not case.record:
+        return dict(result, status="unproven", reason="missing original table or panel evidence")
+    cells = scene_module().cells
+    record, anchor, reason = cells.holder_place(control["raw_body"], case.key)
+    if (record, anchor, reason) != (case.record, case.anchor, "") or not witnessed(variant, True):
+        return dict(result, status="unproven", reason="unverified table panel")
+    if cells.transplant(control["raw_body"], cells.HOLDERS[case.key]["kind"]) != variant["raw_body"]:
+        return dict(result, status="unproven", reason="unexpected transplanted body")
+    result["cell"] = dict(path=case.anchor, control=case.fragment, probe="")
+    return dict(result, status="measured_place")
+
+
+def measure_export(case, control, variant, error):
+    """A record measured by patching a cell of the stored body and exporting it.
+
+    The XML here is the export's answer, not the input: the platform writes
+    these properties and drops them on import, so the element that answers a
+    patched cell names the property that cell holds.
+    """
+    result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
+                  xmlTag=case.tag, label=case.label, xml=case.fragment,
+                  shapeEvidence=case.evidence, cellPath=case.anchor, exportProbe=True,
+                  inputSha256=fo.sha256_text(case.variant),
+                  controlSha256=fo.sha256_text(case.control))
+    if case.absent and not error:
+        return absent_result(result, case, control)
+    if not error and (not case.anchor or not case.record):
+        return dict(result, status="unproven", reason="missing cell coordinates")
+    panel = case.host.endswith("Panel")
+    if case.controlValue:
+        if not control or not variant or error:
+            return dict(result, status="not_probed", reason="the control has no export")
+        result["cell"] = dict(path=case.anchor,
+                              control=wire(nested(cell_tree(control, case), [])), probe="")
+        try:
+            result["shows"] = shows(ET.fromstring(control["exported_xml"]), case)
+        except (ET.ParseError, Uncertain) as exc:
+            return dict(result, status="unproven", reason=str(exc))
+        if not witnessed(control, panel):
+            return dict(result, status="unproven", reason="missing control witness")
+        return dict(result, status="measured_control")
+    if control:
+        result["controlBodySha256"] = fo.sha256_text(control["raw_body"])
+    if variant:
+        result["bodySha256"] = fo.sha256_text(variant["raw_body"])
+    if error:
+        if isinstance(error, CallLimit):
+            return dict(result, status="not_probed", reason=str(error))
+        if isinstance(error, NativeError):
+            return dict(result, status="native_error", stage=error.stage,
+                        reasonClass=error.stage, message=str(error))
+        if control and isinstance(error, scene_module().cells.Refused):
+            return dict(result, status="refused", reasonClass=error.stage, message=str(error))
+        return dict(result, status="unproven", reason=str(error))
+    if not control or not variant:
+        return dict(result, status="ambiguous", reason="no stored body")
+    before, after = cell_tree(control, case), cell_tree(variant, case)
+    old, new = wire(before), wire(after)
+    if old == new:
+        return dict(result, status="ambiguous", reason="the cell did not change")
+    result["cell"] = dict(path=case.anchor, control=old, probe=new)
+    diffs = [dict(path=case.anchor, control=old, probe=new)]
+    try:
+        left, right = ET.fromstring(control["exported_xml"]), ET.fromstring(variant["exported_xml"])
+        changes = export_changes(left, right)
+        result["controlShows"], result["shows"] = shows(left, case), shows(right, case)
+    except Uncertain as exc:
+        return dict(result, diffs=diffs, status="unproven", reason=str(exc))
+    except ET.ParseError:
+        return dict(result, diffs=diffs, status="ambiguous", reason="unreadable export")
+    result["exportChanges"] = changes
+    if not witnessed(control, panel):
+        return dict(result, status="unproven", reason="missing control witness")
+    if not changes:
+        # The body moved and the export did not: no slot is published for it,
+        # the same way a supplied value that is not stored has no diff.
+        return dict(result, status="no_storage_change")
+    if len(changes) > 1:
+        return dict(result, diffs=diffs, status="unproven",
+                    reason="more than one element differs: "
+                           + ", ".join(c["path"] for c in changes[:3]))
+    if (result["controlShows"] == result["shows"] or
+            (changes[0]["control"], changes[0]["probe"]) != (result["controlShows"], result["shows"])):
+        return dict(result, diffs=diffs, status="unproven", reason="unexpected change at " + changes[0]["path"])
+    return dict(result, diffs=diffs, status="measured_export")
+
+
 def measure(case, control, variant, error, noise=()):
+    if case.cells:
+        if case.placeOnly:
+            return measure_place(case, control, variant, error)
+        return measure_export(case, control, variant, error)
     result = dict(feature=case.key, hostKind=case.host, modelType=case.kind,
                   xmlTag=case.tag, label=case.label, xml=case.fragment,
                   shapeEvidence=case.evidence, inputSha256=fo.sha256_text(case.variant),
@@ -545,9 +1194,9 @@ def measure(case, control, variant, error, noise=()):
     try:
         before = fo.parse_brace_ast(control["raw_body"])
         after = fo.parse_brace_ast(variant["raw_body"])
-        left_id = target(ET.fromstring(case.control), case.host).get("id")
-        supplied_node = target(ET.fromstring(case.variant), case.host)
-        right_id = supplied_node.get("id")
+        left_root, right_root = ET.fromstring(case.control), ET.fromstring(case.variant)
+        left_id, right_id = (target(root, case.host).get("id") for root in (left_root, right_root))
+        supplied_node = host_node(target(right_root, case.host), case.container)
         # An export can omit the target even when its body was written.
         # Preserve the body observations independently in either direction.
         export_error = None
@@ -556,8 +1205,11 @@ def measure(case, control, variant, error, noise=()):
             observation = observe(variant, case)
             result.update(observation)
             supplied = property_values(supplied_node, case.tag)
+            if case.bags:
+                result["propertySupplied"] = bool(supplied)
             exported = observation["xmlValues"]
-            exported_node = target(ET.fromstring(variant["exported_xml"]), case.host)
+            exported_node = host_node(target(ET.fromstring(variant["exported_xml"]), case.host),
+                                      case.container)
             result.update(export_delta(case, supplied_node, exported_node, supplied, exported,
                                        variant["exported_xml"], control["exported_xml"]))
             if (exported and exported == result["control"]["xmlValues"] and
@@ -568,15 +1220,70 @@ def measure(case, control, variant, error, noise=()):
             export_error = exc
         full = diff(before, after)
         result["noise"], whole, conflict = split_noise(full, noise, case)
-        result["outsideRecord"] = whole
+        if not case.bags:
+            result["outsideRecord"] = whole
         left, a = record(before, case.host, left_id)
         right, b = record(after, case.host, right_id)
         if left != right:
             raise Uncertain("record moved")
         outside = [d for d in whole if not d["path"].startswith(left)]
         ignored = {d["path"] for d in result["noise"] if d not in whole}
-        changes = [d for d in diff(a, b) if left + d["path"] not in ignored]
+        positional, bags = bag_diff(a, b, host=case.host) if case.bags else (diff(a, b), [])
+        changes = [d for d in positional if left + d["path"] not in ignored]
+        bags = [d for d in bags if left + d["path"] not in ignored]
+        # A document can sit in a region of a record or in a value compared by
+        # position. Keep its bytes out of the report and publish the elements
+        # that differ inside it as structures, like a document held by a bag
+        # pair.
+        document_region = False
+        documents = []
+        for change in changes:
+            if not case.bags:
+                break
+            region = change.get("kind") == "region"
+            framed = {}
+            for side in ("control", "probe"):
+                node = fo.parse_brace_ast(change[side])
+                if region:
+                    found = []
+                    for i, member in enumerate(node):
+                        if value_document(member):
+                            found.append(member)
+                            node[i] = fo.BraceString("sha256:" + fo.sha256_text(wire(member)))
+                    change[side] = wire(node)
+                    framed[side] = found
+                    continue
+                # A document compared position by position differs in the token
+                # that carries it, so the change itself holds the bytes.
+                value = [node] if isinstance(node, str) and node.startswith(BASE64_TOKEN) else node
+                if value_document(value):
+                    framed[side] = [value]
+                    change[side] = wire(fo.BraceString("sha256:" + fo.sha256_text(change[side])))
+            if any(framed.values()):
+                document_region = True
+            # One document on each side is the pair that differs. A document
+            # the other side does not frame is published on its own.
+            if len(framed) == 2 and all(len(found) == 1 for found in framed.values()):
+                change["document"] = value_documents(framed["control"][0], framed["probe"][0])
+                documents.append(dict(change["document"], label=case.label))
+            elif sum(len(found) for found in framed.values()) == 1:
+                side, (node,) = next((side, found) for side, found in framed.items() if found)
+                header, tree = value_document(node)
+                change["document"] = dict(
+                    header={side: framing(header),
+                            ("probe" if side == "control" else "control"): None},
+                    elements=element_changes(tree if side == "control" else None,
+                                             tree if side == "probe" else None))
+                documents.append(dict(change["document"], label=case.label))
         result.update(outsideRecord=outside, diffs=changes)
+        if documents:
+            result["documents"] = documents
+        if document_region:
+            # The container of the range holds the same bytes: publish its
+            # shape, never the document it frames.
+            a, b = (scrubbed(tree) for tree in (a, b))
+        if bags:
+            result["bagDiffs"] = bags
         if conflict:
             paths = sorted(d["path"] for d in result["noise"])
             raise Uncertain("probe overlaps calibration noise " + ", ".join(paths))
@@ -587,13 +1294,23 @@ def measure(case, control, variant, error, noise=()):
             witness = marker(case, before, after, left, region)
             if witness:
                 region["marker"] = witness
-        if not outside:
+        if not outside and not any(d["kind"] == "bagDocument" for d in bags):
             # Checkpoint only. A later region can require the original list
-            # even from a probe that left every value unchanged.
+            # even from a probe that left every value unchanged. A document
+            # inside a region is replaced by its digest in `a` and `b`.
             calibrated = set(noise.get("paths", []) if isinstance(noise, dict) else noise)
             result["containerNoise"] = sorted(p[len(left):] for p in calibrated if p.startswith(left))
             result["containers"] = [subtree(a)] if a == b else [subtree(a), subtree(b)]
-        if (changes or outside) and result.get("xmlExport") == "omitted":
+        if case.redact:
+            for change in (*changes, *bags, *outside):
+                for side in ("control", "probe"):
+                    if isinstance(change.get(side), str):
+                        change[side] = redact_reference(change[side], case.redact[0])
+            if "containers" in result:
+                result["containers"] = [redact_reference(text, case.redact[0])
+                                        for text in result["containers"]]
+        if ((changes or bags or outside) and result.get("xmlExport") == "omitted"
+                and result.get("propertySupplied", True)):
             result["exportOmitted"] = True
         if any("kind" in d for d in changes + outside):
             return dict(result, status="region")
@@ -601,7 +1318,7 @@ def measure(case, control, variant, error, noise=()):
             raise Uncertain("changes outside record")
     except Uncertain as exc:
         return dict(result, status="ambiguous", reason=str(exc))
-    return dict(result, status="measured" if changes else "no_storage_change")
+    return dict(result, status="measured" if changes or bags else "no_storage_change")
 
 
 def common_container(rows):
@@ -652,7 +1369,7 @@ def xml_shape(row):
     return row["xmlTag"], row.get("controlSha256"), shape
 
 
-SUCCESSFUL = ("measured", "region", "no_storage_change")
+SUCCESSFUL = ("measured", "measured_export", "measured_place", "region", "no_storage_change")
 CHILD_KINDS = ("ContextMenu", "ExtendedTooltip", "AutoCommandBar", "Addition", "Table")
 
 
@@ -663,16 +1380,131 @@ def classify_refusal(row, domain):
     return row
 
 
+def dropped_check_state(row):
+    return (row["feature"] == "ValueListItem.checkState" and row["hostKind"] == "MobileCommandBarForm"
+            and row["status"] == "no_storage_change")
+
+
+def reciprocal_command_types(rows):
+    """Type is required. Each literal must be the other's exact control."""
+    if (len(rows) != 2 or {r["label"] for r in rows} != {"enum_Auto", "enum_Added"}
+            or not all(r["feature"] == "FormCommandInterfaceItem.type" and r["xmlTag"] == "Type"
+                       and r["status"] == "measured" and not r.get("bagDiffs")
+                       and len(r["diffs"]) == 1 for r in rows)):
+        return False
+    a, b = rows
+    change, = a["diffs"]
+    return (a["controlSha256"] == b["inputSha256"] and b["controlSha256"] == a["inputSha256"]
+            and b["diffs"] == [dict(path=change["path"], control=change["probe"], probe=change["control"])])
+
+
+def export_summary(result, rows):
+    """A record whose value was written into the body and read back from the export."""
+    result["exportChanges"] = {r["label"]: r.get("exportChanges", []) for r in rows
+                               if "exportChanges" in r}
+    controls = [r for r in rows if r["status"] == "measured_control"]
+    answers = {}
+    for row in rows:
+        if "shows" not in row:
+            continue
+        cell = row["cell"]
+        for token, literal in ((cell["control"], row.get("controlShows", row["shows"])),
+                               (cell["probe"], row["shows"])):
+            if token and answers.setdefault((row["cellPath"], token), literal) != literal:
+                return dict(result, status="ambiguous", reason="conflicting exports for " + token)
+    for row in rows:
+        if row["status"] == "refused" and (row["cellPath"], row["label"].split(":")[-1]) in answers:
+            return dict(result, status="ambiguous", reason="conflicting refusal for " + row["label"])
+    if controls:
+        # The control's own value is not a slot: it is what the export shows
+        # for a record the platform itself wrote. Two forms holding the same
+        # cell must hold the same value there, or the cell is not one place.
+        wires = {}
+        for r in controls:
+            seen = wires.setdefault(r["cellPath"], {r["cell"]["control"]: r.get("shows", "")})
+            seen.setdefault(r["cell"]["control"], r.get("shows", ""))
+        mixed = sorted(path for path, seen in wires.items() if len(seen) > 1)
+        if mixed:
+            return dict(result, status="ambiguous",
+                        reason="the control holds different values at " + ", ".join(mixed))
+        result["controlValues"] = {path: {"value": next(iter(seen)),
+                                          "shows": next(iter(seen.values()))}
+                                   for path, seen in wires.items()}
+    places = [r for r in rows if r["status"] == "measured_place"]
+    if len(places) == len(rows):
+        return dict(result, status="measured_place",
+                    slotPaths=[r["cellPath"] for r in places])
+    if all(r["status"] == "absent" for r in rows):
+        return dict(result, status="absent", reason=rows[0]["reason"])
+    if any(r["status"] == "absent" for r in rows):
+        return dict(result, status="ambiguous", reason="inconsistent cell presence")
+    failures = [r for r in rows if r["status"] in ("native_error", "refused", "control_refused",
+                                                   "not_probed")]
+    answered = any(r["status"] == "measured_export" for r in rows)
+    if controls and answered and failures and all(r["status"] == "refused" for r in failures):
+        # The platform refuses a value outside the range of the cell; the other
+        # values keep their answers.
+        result["refusedValues"] = {r["label"]: r.get("reasonClass", "other") for r in failures}
+        rows = [r for r in rows if r not in failures]
+        failures = []
+    if failures:
+        return dict(result, status=failures[0]["status"],
+                    message=sorted({r.get("message", "") for r in failures}),
+                    reasonClass=sorted({r.get("reasonClass", "other") for r in failures}))
+    broken = [r for r in rows if r["status"] == "unproven"]
+    if broken:
+        return dict(result, status="unproven", reason=broken[0]["reason"])
+    ambiguous = [r for r in rows if r["status"] == "ambiguous"]
+    if ambiguous:
+        return dict(result, status="ambiguous", reason=ambiguous[0]["reason"])
+    control, values = {}, {}
+    for row in rows:
+        for change in row.get("diffs", []):
+            control.setdefault(change["path"], change["control"])
+            values.setdefault(change["path"], {})[row["label"]] = change["probe"]
+    result["controlWireByPath"] = control
+    result["wireValuesByPath"] = values
+    result["slotPaths"] = sorted(values)
+    baseline = {(r["label"].split(":")[0], r["cellPath"], r["cell"]["control"], r["shows"])
+                for r in controls}
+    result["observedDefaults"] = sorted(
+        r["label"] for r in rows if r["status"] == "no_storage_change" and r["shows"] and
+        (r["label"].split(":")[0], r["cellPath"], r["cell"]["control"], r["shows"]) in baseline)
+    if not values:
+        return dict(result, status="no_storage_change", reason="accepted, not exported in this host")
+    return dict(result, status="measured_export", summary="measured_slot")
+
+
 def summarize(rows):
     first = rows[0]
     rows = [classify_refusal(r, rows) for r in rows]
     result = {k: first[k] for k in ("hostKind", "modelType", "xmlTag", "feature")}
     result["probes"] = {r["label"]: {k: v for k, v in r.items() if k not in ("containers", "containerNoise")}
                         for r in rows}
+    if first.get("exportProbe"):
+        return export_summary(result, rows)
+    if first["hostKind"] in ADOPTED:
+        messages = {r["label"]: r["message"] for r in rows if r.get("message")}
+        if messages:
+            result["diagnostics"] = messages
     result["shapeEvidence"] = first.get("shapeEvidence", "repository")
     result["outsideRecord"] = {r["label"]: r["outsideRecord"] for r in rows if r.get("outsideRecord")}
     result["normalized"] = {k: v for r in rows for k, v in r.get("normalized", {}).items()}
+    if documents := [d for r in rows for d in r.get("documents", ())]:
+        # A document a region frames: the elements that differ, as structures.
+        result["documents"] = documents
     accepted = [r for r in rows if not r.get("normalized") and r["status"] in SUCCESSFUL]
+    if first["feature"] == "DynamicListExtInfo.listSettings":
+        settings = scene_module().settings
+        if conflict := settings.list_conflict(rows):
+            return dict(result, status="ambiguous", reason=conflict)
+        # Removing every part proves presence, never the cause of one key.
+        accepted = [r for r in accepted if r["label"] != settings.LIST_EMPTY]
+        for row in rows:
+            if row["label"] == settings.LIST_EMPTY and row["status"] in SUCCESSFUL:
+                result["emptyListKeys"] = sorted(d["bagKey"] for d in row["bagDiffs"])
+        if "emptyListKeys" in result and len(rows) == 1:
+            return dict(result, status="unproven", reason="no individual list part")
     trials = [v for r in rows for v in r.get("attempts", [r])]
     result["shapesTried"] = sorted({v["xmlTag"] for v in trials})
     if first["xmlTag"] == "Events":
@@ -685,6 +1517,8 @@ def summarize(rows):
     for field in ("repetitionCount", "typeChanges", "hungSide"):
         if details := {r["label"]: r[field] for r in rows if field in r}:
             result[field] = details
+    if all(map(dropped_check_state, rows)) and all(t["status"] == "no_storage_change" for t in trials):
+        return dict(result, status="no_storage_change", reason="accepted, not stored in this host")
     if first["label"].startswith("enum_") and all(r["status"] in ("refused", "not_probed") for r in rows):
         for key in ("message", "reasonClass"):
             if details := sorted({r[key] for r in [*rows, *trials] if r.get(key)}):
@@ -698,7 +1532,8 @@ def summarize(rows):
                         ("native_error", "control_refused", "refused", "not_probed"))
     if incomplete and accepted:
         result["incomplete"] = incomplete
-    if any(r.get("exportOmitted") or (r.get("diffs") and r.get("xmlExport") == "omitted")
+    if any(r.get("exportOmitted") or (r.get("diffs") and r.get("xmlExport") == "omitted"
+                                      and r.get("propertySupplied", True))
            for r in rows):
         result["exportOmitted"] = result["noRoundTrip"] = True
     # A singleton handler trial already compares two distinct handler values.
@@ -719,6 +1554,13 @@ def summarize(rows):
             result["hungHost"] = first["hungHost"]
         return dict(result, status="not_probed", reason=first["reason"])
 
+    # Before is itself a probe against Override. Use its observed output as
+    # the common baseline, including the wires at calibrated paths.
+    call_type = first["hostKind"] in ADOPTED and first["xmlTag"] == "@callType"
+    if call_type and len(accepted) > 1:
+        accepted = [dict(r, controlSha256=r["inputSha256"], diffs=[], containers=r["containers"][-1:],
+                         noise=[dict(d, control=d["probe"]) for d in r.get("noise", [])])
+                    if r["label"] == "enum_Before" else r for r in accepted]
     # An encoded value need not spell the literal. A stable control and
     # distinct wires across probes make discarding that path unsafe.
     by_path = {}
@@ -729,16 +1571,20 @@ def summarize(rows):
         if len({d["control"] for d in edits}) == 1 and len({d["probe"] for d in edits}) > 1:
             return dict(result, status="ambiguous", reason="varying probe on calibration noise " + path)
     shapes = {(r["xmlTag"], r.get("controlSha256")) for r in accepted}
-    # Different singleton names require different controls. Only the same
-    # handler transition may be combined across their independently matched pairs.
+    # Different singleton names require the same handler transition.
     if len(shapes) > 1 and not all(
             r["feature"] == EVENT_HANDLER and len(r.get("eventNames", [])) == 1 and
             r.get("eventBindings") == [[[r["eventNames"][0], h]] for h in ("HandleA", "HandleB")]
             for r in accepted):
-        return dict(result, status="ambiguous", reason="different shapes or controls")
+        if not reciprocal_command_types(accepted):
+            return dict(result, status="ambiguous", reason="different shapes or controls")
+        # Map both literals relative to Auto, keeping both original pairs in probes.
+        added, auto = sorted(accepted, key=lambda r: r["label"])
+        accepted = [added, dict(auto, diffs=[])]
     if accepted:
         result["xmlTag"] = accepted[0]["xmlTag"]
     control, values, markers = {}, {}, {}
+    bag_control, bag_values = {}, {}
     changed = {r["label"] for r in accepted if r.get("diffs")}
     for row in accepted:
         for change in row.get("diffs", []):
@@ -751,10 +1597,21 @@ def summarize(rows):
             if control.setdefault(path, change["control"]) != change["control"]:
                 return dict(result, status="ambiguous", reason="inconsistent control wires")
             values.setdefault(path, {})[row["label"]] = change["probe"]
+        for change in row.get("bagDiffs", []):
+            key = bag_key(change)
+            if bag_control.setdefault(key, change["control"]) != change["control"]:
+                return dict(result, status="ambiguous", reason="inconsistent bag wires " + key)
+            bag_values.setdefault(key, {})[row["label"]] = change
+    if first["feature"] in scene_module().settings.ATTRIBUTES and accepted:
+        if (len(bag_values) != 1 or any(set(mapping) != {"first", "second"} or
+                                        mapping["first"] == mapping["second"]
+                                        for mapping in bag_values.values())):
+            return dict(result, status="unproven", reason="need two distinct stored settings values")
     for path, tokens in markers.items():
         if tokens.keys() == changed and len(set(tokens.values())) >= 2 and path not in values:
             control[path], values[path] = "<absent>", tokens
 
+    storage_changed = any(r.get("diffs") or r.get("bagDiffs") for r in rows)
     status = "no_storage_change"
     if any(r["status"] == "region" for r in accepted):
         status = "region"
@@ -769,15 +1626,17 @@ def summarize(rows):
                 status = result["summary"] = "measured_container"
     elif result["outsideRecord"]:
         return dict(result, status="ambiguous", reason="changes outside record")
+    elif bag_values and not values:
+        status = result["summary"] = "measured_bag"
     elif values:
-        status = "multi_slot" if len(values) > 1 else "measured"
+        status = "multi_slot" if len(values) + len(bag_values) > 1 else "measured"
         result["summary"] = "measured_slot"
-    elif result["normalized"] and (not accepted or any(r.get("diffs") for r in rows)):
+    elif result["normalized"] and (not accepted or storage_changed):
         status = "normalized"
     elif not accepted:
         status = "ambiguous"
         result["reason"] = "no unchanged input literal"
-    elif any(r.get("diffs") for r in rows):
+    elif storage_changed:
         return dict(result, status="ambiguous", reason="unmapped storage changes")
     elif len(accepted) == len(rows) and all(r.get("xmlExport") == "omitted" for r in accepted):
         status = "shape_unproven"
@@ -786,7 +1645,7 @@ def summarize(rows):
     omitted = sorted(r["label"] for r in accepted if r["status"] == "no_storage_change"
                      and r["xmlExport"] == "omitted")
     result["omittedLiterals"] = omitted
-    defaults = omitted if ((values or "containerSlot" in result) and
+    defaults = omitted if ((values or bag_values or "containerSlot" in result) and
                            first["xmlTag"] != "Events" and first["feature"] != EVENT_NAME and
                            first["modelType"] not in ("Picture", "LocalStringMapEntry")) else []
     if first["modelType"] in ("boolean", "Boolean"):
@@ -802,15 +1661,39 @@ def summarize(rows):
             for row in accepted if row["status"] == "measured" or row["label"] in defaults
             or row.get("xmlExport") == "present"
         }
+        if call_type and status in ("measured_container", "region"):
+            # After can move a handler into a second binding. A scalar code
+            # from the primary slot alone would incorrectly map it to Before.
+            result["enumMap"] = {label[5:]: {result["containerSlot"]: body}
+                                 for label, body in result.get("containerValues", {}).items()}
+        # A pair that moved stores the literal just as a slot does, so the map
+        # keeps the whole domain of an enum the platform keeps in a bag.
+        for key, mapping in bag_values.items():
+            if all(change["kind"] == "bag" for change in mapping.values()):
+                for literal, wires in result["enumMap"].items():
+                    change = mapping.get("enum_" + literal)
+                    wires[key] = change["probe"] if change else bag_control[key]
     paths_key = "regionPaths" if status in ("region", "measured_container") else "slotPaths"
     result[paths_key] = sorted(values)
     result.update(status=status, controlWireByPath=control,
                   wireValuesByPath=values, observedDefaults=defaults)
+    if bag_values:
+        # A bag member is a coordinate of its own: the bag and the pair key,
+        # so an inserted pair never moves another member's report.
+        result["bagPaths"] = sorted(bag_values)
+        result["bagControlByKey"] = bag_control
+        result["bagValuesByKey"] = bag_values
+        # The number -> property table the reader needs, built only from a key
+        # whose pair actually moved in a measured probe. A pure reordering
+        # names no property, so it stays out of it.
+        result["bagKeyFeatures"] = {
+            key: first["feature"] for key, mapping in bag_values.items()
+            if any(change["kind"] != "bagOrder" for change in mapping.values())}
     if status == "multi_slot" or (status == "measured" and first["modelType"] in CHILD_KINDS):
         roles = slot_roles(result, accepted)
         result["slotRoles"] = roles
         result["slotPaths"] = [p for p in result["slotPaths"] if roles[p] != "child_identity"]
-        if not result["slotPaths"]:
+        if not result["slotPaths"] and not bag_values:
             result.pop("summary")
             result["status"] = "child_identity"
     return result
@@ -886,16 +1769,30 @@ def reason_class(text):
     return "other"
 
 
-def diagnostic(text, root=None):
-    start = r"(?i)(?:file:/{0,3}|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
-    end = r"""[^:\r\n"'<>]*?(?:\.(?:xml|bsl|1cd|cf|exe|log)\b|(?=:\s))"""
+def diagnostic(text, root=None, *, multiline=False):
+    text = re.sub(r"(?im)^(?:[^\r\n]*?\[INFO\])?[ \t]*(?:(?:user|host|computer|machine)[ _-]*name|"
+                  r"user|host|computer|machine|(?:имя )?(?:пользовател[ья]|компьютера?|хоста?))"
+                  r"[ \t]*[:=][^\r\n]*(?:\r?\n|$)", "", text)
+    start = r"(?i)(?:\bfile:(?=/|[a-z]:)/{0,3}(?:[a-z]:)?|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
+    # A path with a known extension is a token of its own. A path without one
+    # ends at a position (`:7`), a colon and a space, or a quote, a line break
+    # or the end of the line. Only a path that holds a space goes that far:
+    # the words after a directory are never read as part of its last name.
+    end = (r"""(?:[^:\r\n"'<>]*?\.(?:xml|bsl|1cd|cfe?|exe|log)\b(?![\\/])"""
+           r"""|[^:\r\n"'<>]*?(?=:\s|:\d)"""
+           r"""|(?=[^:\r\n"'<>]* )(?:[^:\r\n"'<>\\/]*[\\/])*[^:\r\n"'<>\\/ ]+(?=[\r\n"'<>]|$))""")
     text = re.sub(start + end, "<path>", text)
     if root:
         text = re.sub(re.escape(str(root)), "<path>", text, flags=re.I)
+    # Whatever is left of a path without an extension: the run up to the first
+    # space, quote or bracket, so the words after the path stay as they are.
     text = re.sub(start + r"""[^\s"'<>]*""", "<path>", text)
     for key in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
         if os.environ.get(key):
             text = re.sub(re.escape(os.environ[key]), "<private>", text, flags=re.I)
+    text = re.sub(r"(?im)^(?:[^\r\n]*?\[INFO\])?[ \t]*<private>[ \t]*(?:\r?\n|$)", "", text)
+    if multiline:
+        return text
     return " | ".join(line.strip() for line in text.splitlines() if line.strip())
 
 
@@ -928,12 +1825,12 @@ def crashed(code, message):
             bool(re.search(r"unexpected termination|crash", message, re.I)))
 
 
-def import_failure(code, message):
+def import_failure(code, message, full=None):
     if crashed(code, message) or (reason_class(message) == "other" and not re.search(
             r"XDTO|simple type|xml (?:error|parse)|элемент|свойств|недопустим|неверное значение|"
             r"не найдена ссылка|ошибка (?:разбора|чтения|преобразования)", message, re.I)):
-        raise NativeError("import", message or f"exit {code}")
-    return message
+        raise NativeError("import", full or message or f"exit {code}")
+    return full or message
 
 
 def export_suspects(message, pending, cases):
@@ -1071,6 +1968,8 @@ class Native(fo.IbcmdBatchSession):
         self.export_failures = set()
         self.archive = None
         self.cleanup_limit = 60
+        self.scene = None
+        self.base_names = set()
 
     def remove(self, path):
         if remove_scratch(path, self.cleanup_limit):
@@ -1240,6 +2139,8 @@ class Native(fo.IbcmdBatchSession):
             refs = option_metadata(src_dir, self.profile.xml_version)
             xml = xml.replace("</ChildObjects>", refs + "</ChildObjects>")
         config.write_text(xml, encoding="utf-8-sig")
+        if self.scene and self.scene != "extension":
+            scene_module().write_metadata(src_dir, self.profile.xml_version, self.scene)
 
     def attempt(self, directory, forms):
         src, cf, export = directory / "src", directory / "out.cf", directory / "export"
@@ -1252,18 +2153,38 @@ class Native(fo.IbcmdBatchSession):
             attempt = self.archive.directory / f"attempt-{start:08}-{uuid.uuid4().hex}.json"
             entry = dict(inputs={n: self.archive.store(x) for n, x in forms.items()}, outputs={})
             save(attempt, entry)
-        self._write_config_tree(src, named)
+        selector = []
+        if self.scene == "extension" and named:
+            extension = scene_module().extension
+            selector = ["--extension=" + extension.NAME]
+            cf = cf.with_suffix(".cfe")
+            base = directory / "base"
+            extension.write_trees(self, src, base, named)
+            if self.initialized and not named.keys() <= self.base_names:
+                self.reset()
+            if not self.initialized:
+                # Publish the base before adopting its objects. Keep the
+                # extension staged for both save and export.
+                result = self.invoke(["create"], "--apply", "--force", "--import", base)
+                if result.returncode:
+                    raise NativeError("create", (result.stderr + "\n" + result.stdout).strip()
+                                      or f"exit {result.returncode}")
+                self.base_names = set(named)
+                self.initialized = True
+        else:
+            self._write_config_tree(src, named)
         if self.initialized:
-            result = self.invoke(["config", "import"], src)
+            result = self.invoke(["config", "import"], *selector, src)
         else:
             result = self.invoke(["create"], "--import", src)
         if result.returncode:
-            message = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
-            return {}, import_failure(result.returncode, message)
+            text = result.stderr + "\n" + result.stdout
+            message = "\n".join(error_entries(text))
+            return {}, import_failure(result.returncode, message, full=text.strip() if selector else None)
         self.initialized = True
         export.mkdir()
         def perform(operation, path):
-            result = self.invoke(["config", operation], path)
+            result = self.invoke(["config", operation], *selector, path)
             if result.returncode:
                 detail = "\n".join(error_entries(result.stderr + "\n" + result.stdout))
                 raise NativeError(operation, detail or f"exit {result.returncode}")
@@ -1366,11 +2287,16 @@ class Native(fo.IbcmdBatchSession):
                     self.save_isolation()
             except NativeError as exc:
                 stage, error = exc.stage, str(exc).removeprefix(exc.stage + ": ")
+            # A single import can emit one form path, then unrelated context
+            # on either stream. Isolate before attributing the entire message.
+            extension_import = self.scene == "extension" and stage in (None, "import", "create")
             entries = error_entries(error) or ["empty diagnostic"]
             if re.search(r"access (?:is )?denied|permission denied|disk (?:is )?full|no space left|"
                          r"not enough space|licen[sc]e|отказано в доступе|недостаточно места|лицензи",
                          "\n".join(entries), re.I):
                 raise RuntimeError("native environment failure: " + diagnostic("\n".join(entries), self.root))
+            if extension_import:
+                entries = [error]
             if stage == "timeout":
                 self.reset_after_timeout()
             else:
@@ -1380,7 +2306,7 @@ class Native(fo.IbcmdBatchSession):
                 self.baseline_checked = True
             bad, group, hints = {}, None, set()
             for entry in entries:
-                hits = suspects(entry, pending, self.form_types)
+                hits = set() if extension_import else suspects(entry, pending, self.form_types)
                 if 1 < len(hits) < len(pending) and (not group or len(hits) < len(group)):
                     group = hits
                 if len(pending) == 1:
@@ -1422,7 +2348,7 @@ class Native(fo.IbcmdBatchSession):
                     refused.update(failed)
                 return accepted, refused
             for name, messages in bad.items():
-                message = diagnostic("\n".join(messages), self.root)
+                message = diagnostic("\n".join(messages), self.root, multiline=extension_import)
                 if stage == "export" and (case := self.form_cases.get(name)):
                     self.export_failures.add(case.key)
                     self.save_isolation()
@@ -1434,7 +2360,8 @@ class Native(fo.IbcmdBatchSession):
 def calibrate(session, cases):
     # Include both the empty host and every context, including fallback shapes.
     hosts = sorted({c.host for c in cases})
-    base = {h: render("", h, session.profile.xml_version, "Baseline", "", "") for h in hosts}
+    base = {h: (next(c.control for c in cases if c.host == h) if h in ADOPTED else
+                render("", h, session.profile.xml_version, "Baseline", "", "")) for h in hosts}
     controls = {fo.sha256_text(xml): xml for xml in base.values()}
     contexts = {h: set() for h in hosts}
     for case in cases:
@@ -1558,7 +2485,7 @@ class Archive:
         return {k: self.text(v) for k, v in item.items()} if item else None
 
     def pair(self, case, control, variant, error):
-        inputs = asdict(replace(case, alternatives=()))
+        inputs = case_inputs(case)
         for key in ("control", "variant"):
             inputs[key] = self.store(inputs[key])
         entry = dict(case=inputs, control=self.item(control), variant=self.item(variant))
@@ -1566,6 +2493,8 @@ class Archive:
             entry["error"] = dict(message=str(error), stage=getattr(error, "stage", None),
                                   skip=isinstance(error, CallLimit), host=getattr(error, "host", None),
                                   side=getattr(error, "side", None))
+            if case.cells and isinstance(error, scene_module().cells.Refused):
+                entry["error"]["exit"] = error.code
         return entry
 
     def unpack(self, entry):
@@ -1575,8 +2504,14 @@ class Archive:
         error = None
         if fault := entry.get("error"):
             error, stage = fault["message"], fault["stage"]
-            if stage:
-                error = NativeError(stage, error.removeprefix(stage + ": "), fault.get("side"))
+            if inputs.get("cells") and "exit" in fault:
+                error = scene_module().cells.Refused(stage, error, fault["exit"])
+            elif stage:
+                detail = error.removeprefix(stage + ": ")
+                if inputs.get("cells"):
+                    # A cell diagnostic names the private database of the run.
+                    detail = diagnostic(detail)
+                error = NativeError(stage, detail, fault.get("side"))
             elif fault["skip"]:
                 error = HangGuard(fault["host"], fault.get("side")) if fault["host"] else CallLimit(error)
         return Case(**inputs), self.restore(entry["control"]), self.restore(entry["variant"]), error
@@ -1604,7 +2539,7 @@ def attempt_details(row):
 
 
 def finish_shape(row, attempts, decided):
-    if (not decided and "controlBodySha256" in row and
+    if (not decided and "controlBodySha256" in row and not dropped_check_state(row) and
             not (row["status"] == "no_storage_change" and row.get("xmlExport") == "omitted"
                  and not any(v.get("xmlExport") == "present" for v in attempts))):
         row.update(status="not_probed", reason="no accepted XML shape")
@@ -2316,7 +3251,7 @@ def ownership(key, host):
         return 1 if HOST_GROUP.get(host) in OWNER_GROUPS[cls] else 3
     if cls in SHARED or (cls not in SPECIAL and cls not in fo.XCORE_CLASS_TO_HOST):
         return 2
-    return 0 if host in (SPECIAL.get(cls), fo.XCORE_CLASS_TO_HOST.get(cls)) else 3
+    return 0 if HOST_TAG.get(host, host) in (SPECIAL.get(cls), fo.XCORE_CLASS_TO_HOST.get(cls)) else 3
 
 
 def measurements(plan):
@@ -2377,8 +3312,21 @@ def profile(spec, root):
     return fo.PlatformProfile(build, str(exe), xml, f"Version{major}_{minor}_{patch}",
                               (major, minor) >= (8, 5))
 
-def sources():
-    return {p.name: fo.sha256_file(p) for p in (SEMANTICS, MATRIX, EVENT_REGISTRY, Path(fo.__file__), Path(__file__))}
+def sources(scene=None):
+    paths = [SEMANTICS, MATRIX, EVENT_REGISTRY, Path(fo.__file__), Path(__file__)]
+    if scene:
+        # The later scenes build on the dynamic list module.
+        paths += [Path(scene_module().__file__), Path(scene_module().lists.__file__)]
+        if scene == "extension":
+            paths.append(Path(scene_module().extension.__file__))
+        if scene in ("settings", "all"):
+            settings = scene_module().settings
+            paths.append(Path(settings.__file__))
+            # The accepted fragments define the probes as much as the module.
+            paths.extend(sorted(Path(settings.SHAPES).glob("*.xml")))
+        if scene in ("cells", "all"):
+            paths.append(Path(scene_module().cells.__file__))
+    return {p.name: fo.sha256_file(p) for p in paths}
 
 
 def manifest(args):
@@ -2386,12 +3334,30 @@ def manifest(args):
     if len({p.version for p in profiles}) != len(profiles):
         raise ValueError("duplicate build")
     enums = domains(args.edt_plugins_dir)
-    return dict(batchSize=args.batch_size, enums=enums, enumSources=enums.sources,
+    scene = getattr(args, "scene", None)
+    if scene:
+        enums = scene_module().declare_domains(enums, scene)
+    info = dict(batchSize=args.batch_size, enums=enums, enumSources=enums.sources,
                 literalSources=enums.extra,
                 platforms=[dict(platform=p.version, xmlVersion=p.xml_version,
                                 compatibilityMode=p.compat_mode, ibcmdSha256=fo.sha256_file(p.ibcmd_path))
                            for p in profiles],
-                sources=sources())
+                sources=sources(scene))
+    if scene:
+        # A stage 1 manifest has no scene key, so a resumed stage 1 collection
+        # keeps comparing equal.
+        info["scene"] = scene
+        for module in (scene_module(), scene_module().lists):
+            path = Path(module.__file__)
+            info["sources"][path.name] = fo.sha256_file(path)
+        if scene in ("settings", "all"):
+            settings = scene_module().settings
+            for path in [Path(settings.__file__), *sorted(Path(settings.SHAPES).glob("*.xml"))]:
+                info["sources"][path.name] = fo.sha256_file(path)
+        if scene in ("cells", "all"):
+            path = Path(scene_module().cells.__file__)
+            info["sources"][path.name] = fo.sha256_file(path)
+    return info
 
 
 def open_session(args, info):
@@ -2400,6 +3366,7 @@ def open_session(args, info):
         raise ValueError("native executable changed")
     session = Native(p, args.work, args.min_free_gb, args.timeout)
     session.cleanup_limit = getattr(args, "cleanup_limit", 60)
+    session.scene = getattr(args, "scene", None)
     return session
 
 
@@ -2484,6 +3451,9 @@ def check_hosts(session, cases, directory, retry=False):
     return checks, [c for c in cases if c.host not in dropped]
 
 
+SEPARATE_SCENES = "run each scene separately: cells requires its own collector"
+
+
 def unusable_hosts(checks, archive):
     """Hosts whose control was refused or whose target record the writer dropped."""
     return {h for h, item in checks.items()
@@ -2551,6 +3521,8 @@ def index_would_change(info, plan, meta, directory, retry):
 
 
 def run(args, meta, plan):
+    if meta.get("scene") == "all":
+        raise ValueError(SEPARATE_SCENES)
     meta = dict(meta, inventory=plan, evidenceVersion=1)
     file = args.work / "manifest.json"
     previous = read(file) if file.exists() else None
@@ -2581,13 +3553,18 @@ def run(args, meta, plan):
     for info in meta["platforms"]:
         session = open_session(args, info)
         try:
-            cases = generate(plan, info["xmlVersion"], meta["enums"])
+            cases = (scene_module().cases(plan, info["xmlVersion"], meta["enums"], meta["scene"])
+                     if meta.get("scene") else generate(plan, info["xmlVersion"], meta["enums"]))
             directory = args.work / info["platform"]
             directory.mkdir(exist_ok=True)
             session.meter(directory / "calls.json")
             if args.retry_errors:
                 session.retry_timeouts()
             session.archive = Archive(directory)
+            if meta.get("scene") == "cells":
+                # The scene writes into a stored body, so it collects itself.
+                scene_module().run_cells(session, directory, plan, info, args)
+                continue
             checks, cases = check_hosts(session, cases, directory, args.retry_errors)
             # A host admitted on retry must not change completed batch boundaries.
             schedules = scheduled_cases(cases, checks, directory)
@@ -2880,7 +3857,37 @@ def event_evidence(rows):
     return events
 
 
-def assemble(info, rows, plan=None):
+def apply_place(record, spec):
+    places = spec["place"].get(record["hostKind"], [])
+    record.update(place=places, note=spec["note"])
+    regions = {}
+    for label, row in record["probes"].items():
+        for trial in (row, *row.get("attempts", [])):
+            paths = [bag_key(d) for d in trial.get("bagDiffs", [])]
+            for edit in trial.get("diffs", []):
+                path = edit["path"]
+                # An inline region is reported against its parent list.
+                if spec.get("regionStart") and edit.get("kind") == "region":
+                    if edit["slide"] == [edit["start"]] * 2:
+                        path += f"[{edit['start']}]"
+                        if trial is row:
+                            regions[label] = edit
+                paths.append(path)
+            for path in paths:
+                if not any(path == p or path.startswith((p + "[", p + ".")) for p in places):
+                    return f"{label}: change outside declared place at {path or 'record root'}"
+            if trial.get("outsideRecord"):
+                return f"{label}: change outside record at " + trial["outsideRecord"][0]["path"]
+    if record["status"] in ("measured", "multi_slot", "measured_container"):
+        record["status"] = record["summary"] = "measured_container"
+        if len(places) == 1:
+            record["containerSlot"], = places
+        if regions:
+            record["containerControl"] = next(iter(regions.values()))["control"]
+            record["containerValues"] = {k: d["probe"] for k, d in regions.items()}
+
+
+def assemble(info, rows, plan=None, scene=None):
     groups, orders = {}, {}
     missing = {r["hostKind"]: r for r in rows if r.get("hostCheck") or r["status"] == "host_not_stored"}
     for row in rows:
@@ -2890,6 +3897,9 @@ def assemble(info, rows, plan=None):
         groups.setdefault((host, row["feature"]), []).append(row)
         if "tagOrder" in row:
             orders.setdefault(host, []).append(row["tagOrder"])
+            if scene and row.get("control", {}).get("tagOrder"):
+                # A removal probe lacks the tag that only its control carries.
+                orders[host].append(row["control"]["tagOrder"])
     aliases = {(h, k): keys for h, k, keys in measurements(plan)} if plan else {}
     # A declaration may have no direct trial, including in earlier archives.
     concrete = {}
@@ -2911,6 +3921,11 @@ def assemble(info, rows, plan=None):
                 raise ValueError("observation outside inventory")
             continue
         rec = summarize(group)
+        if plan and "place" in plan[key]:
+            if conflict := apply_place(rec, plan[key]):
+                rec.update(status="ambiguous", reason=conflict)
+                rec.pop("summary", None)
+                rec.pop("bagKeyFeatures", None)
         if key != "Decoration.formatted" or rec["xmlTag"] == "Title":
             rec["xmlTag"] += FACETS.get(key, "")
         rec["features"] = dict.fromkeys(aliases.get((host, key), [key]), "alias")
@@ -2927,11 +3942,25 @@ def assemble(info, rows, plan=None):
                                     modelType=plan[EVENT_COLLECTION]["modelType"], xmlTag="Events",
                                     features={EVENT_COLLECTION: "owner"}))
         records.append(rec)
-    return dict(info, records=records, stats=Counter(r["status"] for r in records),
-                pathBase="Zero-based paths in the minimal control record. insertionPoints covers root level only. "
-                         "See afterInsertion for later members and nestedShift for variable nested lists.",
-                insertionPoints=insertion_points(records),
-                canonicalTagOrders={h: fo.merge_tag_orders(seq) for h, seq in orders.items()})
+    # The reader's number -> property table: one bag key names the feature that
+    # moved it, per host, and only where a measured probe moved it.
+    bag_keys = {}
+    for record in records:
+        for key, feature in record.pop("bagKeyFeatures", {}).items():
+            bag_keys.setdefault(record["hostKind"], {}).setdefault(key, set()).add(feature)
+    bag_key_features = {
+        host: {key: sorted(features)[0] if len(features) == 1 else sorted(features)
+               for key, features in sorted(keys.items())}
+        for host, keys in sorted(bag_keys.items())}
+    # A stage 1 report has no scene to ask for the table, so it appears there
+    # only when a bag probe proved something; a scene always publishes it.
+    result = dict(info, records=records, stats=Counter(r["status"] for r in records),
+                  pathBase=scene_module().path_base(scene),
+                  insertionPoints=insertion_points(records),
+                  canonicalTagOrders={h: fo.merge_tag_orders(seq) for h, seq in orders.items()})
+    if bag_key_features or scene:
+        result["bagKeyFeatures"] = bag_key_features
+    return result
 
 
 def classify_omissions(platforms):
@@ -2956,7 +3985,7 @@ def classify_omissions(platforms):
             # export failure or overlapping calibration noise), and `refused`,
             # `control_refused`, `native_error` and `not_probed` never edit
             # storage, so none of them may serve as proof.
-            if any(row.get("diffs") and row["status"] in SUCCESSFUL for row in probes):
+            if any((row.get("diffs") or row.get("bagDiffs")) and row["status"] in SUCCESSFUL for row in probes):
                 for key, role in rec["features"].items():
                     if role == "owner":
                         stored.setdefault((key, rec["xmlTag"]), set()).add((host, build_id))
@@ -2981,6 +4010,15 @@ def classify_omissions(platforms):
 
 def result_file(work, info):
     return work / f"form-oracle-rest-{info['platform']}.json"
+
+
+def report_scene(path):
+    """The scene a published report names, or None for a stage 1 report."""
+    scenes = {row.get("scene") for row in read(path).get("features", {}).values()
+              if row.get("account") == "scene"}
+    if len(scenes) > 1:
+        raise ValueError(f"mixed scenes in {path.name}")
+    return next(iter(scenes), None)
 
 
 def reconstruct(directory):
@@ -3034,7 +4072,8 @@ def reconstruct(directory):
             if stage == "timeout":
                 failure["hungSide"] = "control"
             rows.append(failure)
-        elif host_missing(host, item):
+        # A cell absent on a build keeps the body that proves it, and no export.
+        elif "exported_xml" in item and host_missing(host, item):
             rows.append(dict(hostKind=host, status="host_not_stored",
                              controlBodySha256=fo.sha256_text(item["raw_body"]),
                              exportSha256=fo.sha256_text(item["exported_xml"])))
@@ -3082,6 +4121,8 @@ def slim_record(record):
             counts[status] += 1
             if status in ("refused", "control_refused"):
                 refusals[trial["reasonClass"]] += 1
+        if row.get("normalized") and row.get("bagDiffs"):
+            compact.setdefault("normalizedBagDiffs", {})[label] = row["bagDiffs"]
         # A rewritten literal is not accepted, so its probe is absent from the
         # wire maps; beside accepted measurements the record status stays
         # measured or multi_slot and the edits would be lost with the probes.
@@ -3114,36 +4155,85 @@ def build(work, meta, out, additional=()):
         raise ValueError("expected an output directory")
     if (additional or out.resolve() != work.resolve()) and os.path.lexists(out / MARKER):
         raise ValueError("output is another work directory")
-    builder = sources()
+    builder = sources(meta.get("scene"))
+    # Every collection of one build names the same scene, and every report it
+    # would write keeps its own: nothing is published before that holds.
+    collections = [meta]
+    for source in additional:
+        prepare(source, 0, create=False)
+        collections.append(read(source / "manifest.json"))
+    for source, inputs in zip(additional, collections[1:]):
+        if inputs.get("scene") != meta.get("scene"):
+            raise ValueError(f"{source.name} is the collection of "
+                             f"{inputs.get('scene') or 'stage 1'}, "
+                             f"not of {meta.get('scene') or 'stage 1'}")
+    for inputs in collections:
+        for info in inputs["platforms"]:
+            for target in (result_file(out, info), out / f"slim-{info['platform']}.json"):
+                if not target.exists():
+                    continue
+                held = report_scene(target)
+                if held != inputs.get("scene"):
+                    raise ValueError(f"{target.name} is the report of {held or 'stage 1'}, "
+                                     f"not of {inputs.get('scene') or 'stage 1'}")
+    # The directory says whose reports it holds: its manifest is not replaced
+    # by a build of another scene either.
+    if out.resolve() != work.resolve() and (out / "manifest.json").exists():
+        manifest = read(out / "manifest.json")
+        # A build of several collections lists their manifests.
+        held = manifest.get("collections", [manifest])[0].get("scene")
+        if held != meta.get("scene"):
+            raise ValueError(f"the output directory holds the reports of "
+                             f"{held or 'stage 1'}, not of {meta.get('scene') or 'stage 1'}")
     summary = ["# Managed form measurements", "", f"Catalogue features: {len(meta['inventory'])}", ""]
     reports, manifests = {}, []
-    for source in (work, *additional):
+    for source, inputs in zip((work, *additional), collections):
         prepare(source, 0, create=False)
-        inputs = meta if source == work else read(source / "manifest.json")
         if inputs.get("evidenceVersion") != 1:
             raise ValueError("collection lacks portable evidence")
         manifests.append(inputs)
+        enum_sources = inputs["enumSources"]
+        # Old collections used a glob that fails the portable path check.
+        # Keep the archived manifest intact and cite the two fixtures in reports.
+        if (inputs.get("scene") and enum_sources.get("StandardPeriod") ==
+                "fixtures: tests/fixtures/**/Form.xml v8:StandardPeriodVariant"):
+            enum_sources = dict(enum_sources, StandardPeriod=scene_module().FALLBACK_DOMAINS["StandardPeriod"][1])
         for info in inputs["platforms"]:
             version = info["platform"]
             profile(version + ":" + info["xmlVersion"], source)
             if version in reports:
                 raise ValueError("duplicate build")
             rows, noise, controls = reconstruct(source / version)
-            platform = assemble(info, rows, inputs["inventory"])
+            inventory = inputs["inventory"]
+            count = sum("feature" in r for r in rows)
+            if inputs.get("scene") == "extension":
+                # Widths test for an additional mark across the entire envelope.
+                # Keep this evidence separate from the ordinary width records.
+                extension = scene_module().extension
+                # This evidence is published, and compact reports carry no XML text.
+                drop = ("containers", "containerNoise", "xml")
+                probes = {r["feature"]: {k: v for k, v in r.items() if k not in drop}
+                          for r in rows if r["feature"] in extension.WIDTHS}
+                rows = [r for r in rows if r["feature"] not in extension.WIDTHS]
+                inventory = {**inventory, **extension.declarations(inventory, probes)}
+                info = dict(info, adoptedPropertyProbes=probes)
+            if inputs.get("scene"):
+                inventory = scene_module().with_places(inventory)
+            platform = assemble(info, rows, inventory, inputs.get("scene"))
             event_index = source / version / "events" / "index.json"
             if event_index.exists():
                 platform["eventSources"] = read(event_index)["sources"]
             platform["noise"] = noise
-            platform["probeCount"] = sum("feature" in r for r in rows)
+            platform["probeCount"] = count
             for record in platform["records"]:
                 kind = record.get("modelType")
-                if kind in inputs["enumSources"]:
-                    record["enumSource"] = inputs["enumSources"][kind]
+                if kind in enum_sources:
+                    record["enumSource"] = enum_sources[kind]
                     if kind in inputs["literalSources"]:
                         record["literalSources"] = inputs["literalSources"][kind]
-            reports[version] = dict(schemaVersion=5, features=inputs["inventory"], platforms=[platform],
+            reports[version] = dict(schemaVersion=5, features=inventory, platforms=[platform],
                                     provenance=inputs["sources"], builder=builder, controls=controls,
-                                    enumSources=inputs["enumSources"], enumDomains=inputs["enums"],
+                                    enumSources=enum_sources, enumDomains=inputs["enums"],
                                     literalSources=inputs["literalSources"])
     classify_omissions([r["platforms"][0] for r in reports.values()])
     if out.resolve() != work.resolve():
@@ -3165,6 +4255,115 @@ def build(work, meta, out, additional=()):
     provenance = dict(collections=manifests) if additional else meta
     save(out / manifest_file, dict(provenance, builder=builder))
     (out / "summary.md").write_bytes("\n".join(summary).encode())
+
+
+def build_verdict(row, version):
+    """Apply a verdict that differs by build family to one plan row."""
+    verdicts = row.get("verdicts")
+    if verdicts is None:
+        return row
+    family = ".".join(version.split(".")[:2])
+    verdict = verdicts.get(family)
+    if verdict is None:
+        raise ValueError(f"no verdict for build {version}")
+    return dict({k: v for k, v in row.items() if k != "verdicts"}, **verdict)
+
+
+def pair_names(pairs):
+    """Readable feature/host pairs of a scene report."""
+    return ", ".join(sorted(f"{key} on {host}" for key, host in pairs))
+
+
+def merge_scenes(folders, out):
+    files = [{p.name for p in folder.glob("slim-*.json")} for folder in folders]
+    if not files[0] or any(names != files[0] for names in files):
+        raise ValueError("expected the same nonempty set of builds in every results directory")
+    catalogue = inventory()
+    plan = scene_module().plan(catalogue, "all")
+    # A scene row and a row with a verdict are the stage 2 features. A row the
+    # extension scene declares joins them when that scene is merged.
+    published = ("scene", *scene_module().VERDICTS)
+    original = {k: plan[k] for k in catalogue if plan[k]["account"] in published}
+    allowed = set(scene_module().SCENES) - {"all"}
+    required = allowed - {"extension"}
+    stored = ("measured", "measured_export", "measured_place", "measured_bag",
+              "measured_container", "multi_slot")
+    fields = ("platform", "xmlVersion", "ibcmdSha256", "compatibilityMode")
+    reports = {}
+    for filename in sorted(files[0]):
+        version = filename[len("slim-"):-len(".json")]
+        stage2 = {k: build_verdict(row, version) for k, row in original.items()}
+        inputs = [read(folder / filename) for folder in folders]
+        first = inputs[0]
+        source = first["source"]
+        if source["release"] != version or not all(source[k].strip() for k in ("product", "derivation")):
+            raise ValueError(f"invalid source for build {version}")
+        facts = {k: first["platforms"][0][k] for k in fields}
+        profile(version + ":" + facts["xmlVersion"], folders[0])
+        scenes, features = {}, {}
+        for report in inputs:
+            platform, = report["platforms"]
+            if (platform["platform"] != version or any(platform[k] != facts[k] for k in fields)
+                    or report["schemaVersion"] != first["schemaVersion"] or report["source"] != source):
+                raise ValueError(f"inconsistent build facts for {version}")
+            names = {row["scene"] for row in report["features"].values() if row["account"] == "scene"}
+            if len(names) != 1 or not names <= allowed or names & scenes.keys():
+                raise ValueError(f"expected one distinct scene per directory for {version}")
+            name, = names
+            scene = {k: platform[k] for k in ("pathBase", "insertionPoints", "bagKeyFeatures", "stats", "records")}
+            # The declared place and its note describe the builds that have the cell.
+            scene["records"] = [{k: v for k, v in record.items() if k not in ("place", "note")}
+                                if record["status"] == "absent" else record for record in scene["records"]]
+            if name == "extension":
+                probes = scene["adoptedPropertyProbes"] = platform.get("adoptedPropertyProbes", {})
+                stage2.update(scene_module().with_places(scene_module().extension.declarations(catalogue, probes)))
+            # Every declared feature of the scene is measured on every host it
+            # declares, once: a record of another host cannot stand in for a
+            # missing one.
+            declared = {(key, host) for key, row in stage2.items()
+                        if row.get("scene") == name for host in row.get("hosts", ())}
+            seen = Counter((record.get("feature"), record["hostKind"]) for record in scene["records"])
+            if set(seen) != declared or any(count != 1 for count in seen.values()):
+                faults = []
+                if missing := declared - set(seen):
+                    faults.append("missing record " + pair_names(missing))
+                if repeated := {pair for pair, count in seen.items() if count != 1}:
+                    faults.append("repeated record " + pair_names(repeated))
+                if outside := set(seen) - declared:
+                    faults.append("record outside the declared features " + pair_names(outside))
+                raise ValueError(f"scene {name} in {version}: " + "; ".join(faults))
+            scenes[name] = dict(scene, provenance=report["provenance"])
+            for record in scene["records"]:
+                key, status = record["feature"], record["status"]
+                if stage2.get(key, {}).get("scene") != name:
+                    raise ValueError(f"feature {key} outside its scene in {version}: {name}")
+                # A feature counts as measured when one of its hosts stores it.
+                # The records keep the status of every host.
+                if key in features and (status not in stored or features[key]["status"] in stored):
+                    continue
+                row = features[key] = dict(stage2[key], status=status)
+                if status == "absent":
+                    # The build has no such record: a place measured elsewhere
+                    # and the storage note do not describe this body.
+                    row.pop("place", None)
+                    row.pop("note", None)
+                if status not in stored:
+                    row["reason"] = (record.get("reason") or " | ".join(record.get("message", []))
+                                     or ", ".join(f"{n} {s}" for s, n in record.get("attemptCounts", {}).items()))
+                    if not row["reason"]:
+                        raise ValueError(f"missing reason for feature {key} in {version}")
+        if not required <= scenes.keys():
+            raise ValueError(f"missing scenes for {version}: {sorted(required - scenes.keys())}")
+        for key, row in stage2.items():
+            if key not in features:
+                if not row.get("reason") or row["reason"] == "stage 2":
+                    raise ValueError(f"missing record for feature {key} in {version}")
+                features[key] = row
+        reports[version] = dict(schemaVersion=first["schemaVersion"], source=source, features=features,
+                                platforms=[dict(facts, scenes=scenes)])
+    out.mkdir(parents=True, exist_ok=True)
+    for version, report in reports.items():
+        save(out / f"form-oracle-scenes-{version}.json", report)
 
 
 def sample(records):
@@ -3506,7 +4705,18 @@ def main(argv=None):
             cmd.add_argument("--edt-plugins-dir", type=Path)
         if action in ("run", "pilot"):
             cmd.add_argument("--platforms", nargs="+", required=True, metavar="BUILD:XML")
+        if action in ("plan", "run"):
+            cmd.add_argument("--scene", choices=scene_module().SCENES,
+                             help="all is for planning only. Run each scene separately.")
+    cmd = commands.add_parser("merge-scenes")
+    cmd.add_argument("--in", dest="folders", type=Path, nargs="+", required=True)
+    cmd.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.action == "run" and args.scene == "all":
+        parser.error(SEPARATE_SCENES)
+    if args.action == "merge-scenes":
+        merge_scenes(args.folders, args.out)
+        return 0
     if args.action == "pilot" and len(args.platforms) != 1:
         parser.error("pilot requires exactly one build")
     if (getattr(args, "min_free_gb", 0) < 0 or getattr(args, "timeout", 1) < 1
@@ -3515,9 +4725,15 @@ def main(argv=None):
     if args.action == "events" and not (args.plan_only or args.ibcmd_root):
         parser.error("events requires --ibcmd-root or --plan-only")
     plan = inventory() if args.action not in ("build", "events") else None
+    if getattr(args, "scene", None):
+        plan = scene_module().plan(plan, args.scene)
     if args.action == "plan":
         enums = domains(args.edt_plugins_dir)
-        all_cases = generate(plan, "2.20", enums)
+        if args.scene:
+            enums = scene_module().declare_domains(enums, args.scene)
+            all_cases = scene_module().cases(plan, "2.20", enums, args.scene)
+        else:
+            all_cases = generate(plan, "2.20", enums)
         cases = [c for c in all_cases if c.host not in CHECK_HOSTS]
         calls, fallback = call_estimate(cases, args.batch_size)
         print(json.dumps(dict(groups=Counter(r["group"] for r in plan.values()),
@@ -3540,6 +4756,8 @@ def main(argv=None):
         run(args, manifest(args), plan)
     else:
         meta = read(args.work / "manifest.json")
+        if meta.get("scene") and args.action in ("events", "verify"):
+            raise ValueError("a scene collection supports run, plan and build only")
         if args.action == "events":
             extend_events(args, meta)
             return 0
