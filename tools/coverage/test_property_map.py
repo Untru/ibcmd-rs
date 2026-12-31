@@ -66,7 +66,6 @@ class ControlTests(TestCase):
         reversed_index = dict(reversed(self.inventory.items()))
         reordered = pm.controls(self.build, reversed_index)
         self.assertEqual(self.fields, reordered)
-        self.assertEqual(sum(map(len, self.fields.values())), 4614)
 
     def test_nested_subsystems_are_read_but_not_used_as_edit_probes(self):
         nested = {
@@ -75,8 +74,9 @@ class ControlTests(TestCase):
             "Subsystems/CovRightsTree/Subsystems/CovChildA.xml",
             "Subsystems/CovRightsTree/Subsystems/CovChildB.xml",
         }
-        for build in pm.pilot.BUILDS:
+        for build, total in zip(pm.pilot.BUILDS, (4973, 4652, 5222), strict=True):
             fields = pm.controls(build, self.inventory)
+            self.assertEqual(sum(map(len, fields.values())), total)
             for name in ("UseOneCommand", "IncludeHelpInContents", "IncludeInCommandInterface"):
                 key = ("Subsystem", name)
                 values = fields[key]

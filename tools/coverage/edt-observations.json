@@ -1088,6 +1088,8 @@
       "Enum.Enum.useStandardCommands",
       "Enum.Enum.useStandardCommands=false",
       "Enum.Enum.useStandardCommands=true",
+      "Enum.EnumValue.comment",
+      "Enum.EnumValue.name",
       "Enum.item.content",
       "Enum.item.lang",
       "EventSubscription.EventSubscription.comment",

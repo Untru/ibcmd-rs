@@ -223,6 +223,17 @@ def controls(build, index):
         if variant_paths(key[1], values) != sorted(probes[key]):
             raise ValueError(f"{key}: non-isolated or missing edit candidate")
     if historical:
+        # Validate all current owners above. Only the saved read sample is
+        # limited to owners present at CONTROL_LINK.
+        additions = Path(__file__).with_name("property_owner_additions.txt")
+        prefix = build + "/"
+        later = {line.removeprefix(prefix) for line in additions.read_text(encoding="utf-8").splitlines()
+                 if line.startswith(prefix)}
+        if missing := later - actual_paths.keys():
+            raise ValueError(f"{build}: missing later owners {sorted(missing)}")
+        for values in fields.values():
+            for path in later & values.keys():
+                del values[path]
         if sum(map(len, fields.values())) != HISTORICAL_READS[build]:
             raise ValueError(f"{build}: historical read count drift")
         bind_tasks(paths["Tasks"], fields[TASK])
