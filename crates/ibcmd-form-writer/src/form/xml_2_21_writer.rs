@@ -221,6 +221,9 @@ fn apply_group_events(
         .ok_or_else(|| anyhow!("<UsualGroup> events: unexpected 8.5 record {record}"))?;
     let mut events = Vec::new();
     for binding in bindings {
+        if binding.handler.is_empty() {
+            continue;
+        }
         let name = group_event_name_8_5_1(&binding.event)
             .ok_or_else(|| anyhow!("<UsualGroup> events: unknown 8.5 event {}", binding.event))?;
         events.push(ibcmd_form_body::form_body::FormBodyEvent {

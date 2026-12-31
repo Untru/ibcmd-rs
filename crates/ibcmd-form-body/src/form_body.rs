@@ -4316,7 +4316,7 @@ pub(super) fn collect_form_body_events(
                 else {
                     continue;
                 };
-                if !is_probable_form_event_handler(&binding.handler) {
+                if binding.handler.is_empty() || !is_probable_form_event_handler(&binding.handler) {
                     continue;
                 }
                 if seen.insert((name.clone(), binding.handler.clone(), Some(binding.code))) {
@@ -22651,10 +22651,10 @@ fn form_table_event_collection_is_valid(field: &str) -> bool {
     else {
         return false;
     };
-    count
-        .checked_mul(5)
-        .and_then(|event_fields| event_fields.checked_add(3))
-        == Some(fields.len())
+    if count == 0 {
+        return fields.len() == 3;
+    }
+    parse_form_event_block(field).is_some()
 }
 
 fn form_table_child_owner_section_starts_at(fields: &[&str], index: usize) -> bool {
@@ -24603,13 +24603,22 @@ fn parse_form_schema_backed_event_record(
             else {
                 return Vec::new();
             };
+            if mode == 0
+                && binding_count == 2
+                && ibcmd_form_schema::is_cleared_after(handler_field, flag)
+            {
+                metadata_start += 2;
+                continue;
+            }
+            let Some(code) = crate::form_extension::later_event_code(mode, flag) else {
+                return Vec::new();
+            };
             let handler_field = handler_field.trim();
             let Some((extra, consumed)) = parse_1c_quoted_string_with_len(handler_field) else {
                 return Vec::new();
             };
             let extra = extra.trim();
             if consumed != handler_field.len()
-                || flag.trim() != "1"
                 || extra.is_empty()
                 || !is_probable_form_event_handler(extra)
             {
@@ -24618,7 +24627,7 @@ fn parse_form_schema_backed_event_record(
             events.push(FormBodyEvent {
                 name: name.to_string(),
                 handler: extra.to_string(),
-                stored_code: Some(1),
+                stored_code: Some(code),
                 call_type: None,
             });
             metadata_start += 2;
@@ -24698,11 +24707,9 @@ pub(super) fn parse_form_child_item_event_record(
 
 fn valid_primary_mode(mode: u8, bound: bool, count: usize) -> bool {
     mode == 0
-        || (matches!(
-            mode,
-            crate::form_extension::OVERRIDE | crate::form_extension::CHANGE_AND_VALIDATE
-        ) && bound
-            && count <= 2)
+        || (bound
+            && (matches!(mode, 1 | crate::form_extension::OVERRIDE)
+                || (mode == crate::form_extension::CHANGE_AND_VALIDATE && count <= 2)))
 }
 
 /// Walk the trailer in lockstep with the head pairs. An empty head
@@ -24756,12 +24763,10 @@ fn parse_child_event_bindings(
                 index += 2;
                 continue;
             }
-            if flag.trim() != "1" {
-                return None;
-            }
+            let code = crate::form_extension::later_event_code(primary_mode, flag)?;
             let mut event =
                 parse_form_child_item_event_pair(event_id, handler_field, names_events)?;
-            event.stored_code = Some(1);
+            event.stored_code = Some(code);
             events.push(event);
             index += 2;
         }

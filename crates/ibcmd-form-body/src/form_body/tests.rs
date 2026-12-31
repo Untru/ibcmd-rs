@@ -4717,6 +4717,7 @@ fn formatter_spells_the_call_type_the_model_carries() {
 fn adopted_primary_command_action_uses_call_type_from_slot_sixteen() {
     let prefix = r#"{9,{10,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,1,"#;
     let adoption = crate::form_extension::FormAdoption {
+        stored_events: Vec::new(),
         event_blocks: Default::default(),
         command_call_type: Some("Before"),
         base_form: None,
@@ -9728,6 +9729,7 @@ fn adopted_command_actions_restore_after_and_override_from_native_bindings() {
     // The native CancelAcceptance and ImportFromExternalFile action tuples
     // from localization-mr1482.cfe (BER710, 8.3.27).
     let adoption = crate::form_extension::FormAdoption {
+        stored_events: Vec::new(),
         event_blocks: Default::default(),
         command_call_type: Some("Before"),
         base_form: None,
@@ -9818,6 +9820,58 @@ fn extracts_every_binding_of_a_repeatedly_bound_form_item_event() {
             ),
         ]
     );
+}
+
+#[test]
+fn older_child_records_keep_each_named_binding_and_its_code() {
+    let id = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
+    for (head, first, tail, second) in [
+        (0, "Before", 2, "Override"),
+        (0, "Before", 3, "ChangeAndValidate"),
+        (1, "After", 0, "Before"),
+    ] {
+        let block = format!(r#"{{1,{id},"First",1,0,{id},{head},2,"Second",{tail}}}"#);
+        let mut events = parse_form_child_item_event_fields(&[&block], true);
+        crate::adoption_without_base_form(&block)
+            .unwrap()
+            .mark_events("Field", &mut events);
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.handler.as_str(), e.call_type))
+                .collect::<Vec<_>>(),
+            [("First", Some(first)), ("Second", Some(second))]
+        );
+    }
+}
+
+#[test]
+fn cleared_after_leaves_only_the_root_primary() {
+    let block = r#"{1,OnOpen,"Keep",1,0,OnOpen,0,2,"",0}"#;
+    let events = extract_form_body_events(&[block], None);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].handler, "Keep");
+    assert_eq!(events[0].stored_code, Some(0));
+}
+
+#[test]
+fn pages_keeps_the_primary_when_after_was_cleared() {
+    let id = "526c501f-ed3f-4db4-8731-fd0324707501";
+    let schema = FormChildItemEventCollectionSchema::from_pages_layout(
+        "22",
+        30,
+        "Pages",
+        Some("3"),
+        &["3", "1", "{}", "2", "0"],
+    )
+    .unwrap();
+    let block = format!(r#"{{1,{id},"Keep",1,0,{id},0,2,"",0}}"#);
+    let fields = split_1c_braced_fields(&block, 0).unwrap();
+    let events = parse_form_schema_backed_event_record(schema, &fields);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].name, "OnCurrentPageChange");
+    assert_eq!(events[0].handler, "Keep");
+    assert_eq!(events[0].stored_code, Some(0));
 }
 
 #[test]
@@ -12275,6 +12329,26 @@ fn extracts_table_command_set_from_layout_field() {
             "SortListDesc",
         ]
     );
+}
+
+#[test]
+fn table_exclusions_follow_the_complete_event_block() {
+    let id = "60edb81d-887b-478e-94ee-7fef2b13393d";
+    let block = format!(r#"{{1,{id},"Start",1,0,{id},3,2,"Finish",1}}"#);
+    let mut fields = vec![""; 59];
+    fields[54] = "0";
+    fields[55] = &block;
+    fields[56] = "{1,b0016a68-ec64-4e6d-b905-c71fd62efc4c}";
+    fields[57] = "1";
+    fields[58] =
+        r#"{22,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"TableCommandBar",{1,0}}"#;
+    assert_eq!(
+        parse_form_table_command_set_excluded_commands_for_table_test(&fields),
+        ["Add"]
+    );
+    let truncated = block.replace(r#","Finish",1"#, "");
+    fields[55] = &truncated;
+    assert!(parse_form_table_command_set_excluded_commands_for_table_test(&fields).is_empty());
 }
 
 #[test]

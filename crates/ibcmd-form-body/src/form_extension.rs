@@ -42,6 +42,14 @@ fn parse_event_handler(field: &str) -> Option<String> {
     (consumed == token.len()).then_some(handler)
 }
 
+/// Older writers appended named bindings in source order. Decode their
+/// actual codes without assigning them to the importer's two slots.
+pub(super) fn later_event_code(primary: u8, flag: &str) -> Option<u8> {
+    let code = flag.trim().parse::<u8>().ok()?;
+    (usize::from(code) < CALL_TYPES.len() && (primary != CHANGE_AND_VALIDATE || code == 1))
+        .then_some(code)
+}
+
 /// The bindings of the event block `field`, in stored order: an event's first
 /// handler (when it has one), then its further handlers.
 pub fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding>> {
@@ -85,15 +93,20 @@ pub fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding>> {
         }
         for _ in 1..handlers {
             let extra = parse_event_handler(fields.get(at)?)?;
-            let code: u8 = fields.get(at + 1)?.trim().parse().ok()?;
-            if code >= CHANGE_AND_VALIDATE || (change_and_validate && code != 1) {
+            let flag = fields.get(at + 1)?;
+            let later = later_event_code(code, flag)?;
+            if extra.is_empty()
+                && !(code == 0
+                    && handlers == 2
+                    && ibcmd_form_schema::is_cleared_after(fields[at], flag))
+            {
                 return None;
             }
             at += 2;
             out.push(FormEventBinding {
                 event: event.to_owned(),
                 handler: extra,
-                code,
+                code: later,
             });
         }
     }
@@ -118,6 +131,8 @@ pub fn adoption_event_name(identifier: &str) -> Option<&'static str> {
 /// form.
 #[derive(Debug)]
 pub struct FormAdoption {
+    /// Live bindings read directly from storage before any owner can drop events.
+    pub stored_events: Vec<FormEventBinding>,
     /// Ordered records for dump validation, keyed by control name (empty for the root).
     pub event_blocks: RefCell<BTreeMap<String, Vec<FormBodyEvent>>>,
     /// Default for command handlers on the adopted form. A verified action's
@@ -199,6 +214,7 @@ pub struct FormBaseForm {
 /// whose head is recognized but whose tail is not is refused rather than
 /// read as `Before`.
 pub fn adoption_without_base_form(layout: &str) -> Result<FormAdoption> {
+    let mut stored_events = Vec::new();
     for (start, _) in layout.match_indices('{') {
         let Some(end) = scan_1c_braced_value(layout, start) else {
             continue;
@@ -210,16 +226,32 @@ pub fn adoption_without_base_form(layout: &str) -> Result<FormAdoption> {
         let Some(identifier) = fields.get(1) else {
             continue;
         };
-        if adoption_event_name(identifier.trim().trim_matches('"')).is_some()
-            && fields
-                .first()
-                .is_some_and(|count| count.trim().parse::<usize>().is_ok())
-            && parse_form_event_block(block).is_none()
+        let id = identifier.trim().trim_matches('"');
+        if !fields
+            .first()
+            .is_some_and(|count| count.trim().parse::<usize>().is_ok())
         {
+            continue;
+        }
+        let known = adoption_event_name(id).is_some();
+        if !known
+            && !ibcmd_1c_text::is_uuid_text(id)
+            && ibcmd_format_schema::form_events::form_child_event_name_from_identifier(id).is_none()
+        {
+            continue;
+        }
+        if let Some(bindings) = parse_form_event_block(block) {
+            stored_events.extend(
+                bindings
+                    .into_iter()
+                    .filter(|binding| !binding.handler.is_empty()),
+            );
+        } else if known {
             anyhow::bail!("unsupported or malformed adopted form event block for {identifier}");
         }
     }
     Ok(FormAdoption {
+        stored_events,
         event_blocks: Default::default(),
         // `Before`.
         command_call_type: Some(CALL_TYPES[0]),

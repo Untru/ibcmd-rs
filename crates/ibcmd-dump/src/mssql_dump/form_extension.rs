@@ -94,6 +94,7 @@ pub(super) fn form_adoption(
     // The base form's own handlers are interceptors too (fixture
     // `adopted/form_events`: every event of the base form says `Before`).
     let base_adoption = FormAdoption {
+        stored_events: Vec::new(),
         event_blocks: Default::default(),
         command_call_type: None,
         base_form: None,
@@ -134,6 +135,7 @@ pub(super) fn form_adoption(
         (true, None) => super::form::xml_2_21_writer::apply_xml_2_21_upgrade_defaults(base_xml)?,
     };
     Ok(Some(FormAdoption {
+        stored_events: Vec::new(),
         event_blocks: Default::default(),
         // `Before`.
         command_call_type: Some(CALL_TYPES[0]),
@@ -183,7 +185,7 @@ mod tests {
     #[test]
     fn a_malformed_interceptor_block_without_a_base_record_is_refused() {
         const EVENT: &str = "9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b";
-        for tail in ["4,1", "0,2,\"Handler\",3", "0,0", "0,2", "0,1,extra"] {
+        for tail in ["4,1", "0,2,\"Handler\",4", "0,0", "0,2", "0,1,extra"] {
             let block = format!("{{1,{EVENT},\"Handler\",1,0,{EVENT},{tail}}}");
             assert!(adoption_without_base_form(&block).is_err(), "{block}");
         }

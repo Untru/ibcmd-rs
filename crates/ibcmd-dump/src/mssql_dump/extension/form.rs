@@ -68,6 +68,29 @@ pub(crate) fn check_call_types(
             attr("callType").context("form event has no call type")?,
         ));
     }
+    // Owner-specific readers resolve aliases and order, but can drop a
+    // whole collection before mark_events sees it. Check multiplicity against
+    // the original layout independently of that projection.
+    let mut remaining = BTreeMap::new();
+    for (_, handler, mode) in written.values().flatten() {
+        *remaining.entry((handler.as_str(), *mode)).or_insert(0usize) += 1;
+    }
+    for binding in &adoption.stored_events {
+        let key = (
+            binding.handler.trim(),
+            CALL_TYPES[usize::from(binding.code)],
+        );
+        let count = remaining
+            .get_mut(&key)
+            .filter(|count| **count > 0)
+            .with_context(|| {
+                format!(
+                    "missing stored event {} / {}",
+                    binding.event, binding.handler
+                )
+            })?;
+        *count -= 1;
+    }
     ensure!(
         blocks.len() == written.len(),
         "adopted form event owners differ"
@@ -765,6 +788,15 @@ mod tests {
         let xml = r#"<Form><InputField name="A"><Events><Event name="StartChoice" callType="Before">Shared</Event><Event name="Clearing" callType="Before">Shared</Event></Events></InputField></Form>"#;
         check_call_types(xml, &adoption).unwrap();
         assert!(check_call_types(&xml.replace("Before", "After"), &adoption).is_err());
+    }
+
+    #[test]
+    fn filtered_model_cannot_hide_a_stored_pages_handler() {
+        let id = "526c501f-ed3f-4db4-8731-fd0324707501";
+        let block = format!(r#"{{1,{id},"Keep",1,0,{id},0,2,"",0}}"#);
+        let adoption = ibcmd_form_body::adoption_without_base_form(&block).unwrap();
+        adoption.mark_events("Pages", &mut []);
+        assert!(check_call_types("<Form/>", &adoption).is_err());
     }
 
     #[test]
