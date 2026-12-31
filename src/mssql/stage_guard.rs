@@ -247,8 +247,10 @@ mod bindings;
 pub(super) use bindings::Bindings;
 
 enum Comparison {
-    /// Select rows against the target. Only the live retention pass needs bindings.
-    Select(Option<Arc<Bindings>>),
+    /// Find patch candidates without projecting the source through import.
+    Select,
+    /// Prove that the live export can be retained before a base-free write.
+    Live(Arc<Bindings>),
     /// Verify the export of the finished stage, including native import rewrites.
     Verify,
     Retained(Arc<Bindings>),
@@ -283,7 +285,8 @@ pub(super) fn verify_base_free_stage(
 }
 
 pub(super) fn live_tree_differences(
-    args: &MssqlStageSourceObjectsArgs,
+    root: &Path,
+    version: Option<InfobaseConfigSourceVersion>,
     tree_files: &[PathBuf],
     rows: &BTreeMap<String, Arc<Vec<u8>>>,
     proof: Arc<Bindings>,
@@ -291,18 +294,18 @@ pub(super) fn live_tree_differences(
     let _engine = ibcmd_cancel::engine();
     let request = GuardRequest {
         kind: StageKind::Patch,
-        source_root: &args.source_root,
+        source_root: root,
         tree: TreeFiles::Listed(tree_files),
         original: None,
         removed: &[],
-        path_prefix: &args.path_prefix,
-        source_version: args.source_version,
+        path_prefix: &[],
+        source_version: version,
     };
     Ok(compare_state(
         &request,
         StateBase::Memory(rows),
         &[],
-        Comparison::Select(Some(proof)),
+        Comparison::Live(proof),
     )?
     .0
     .differences)
@@ -424,7 +427,7 @@ pub(super) fn compare_tree_with_target(
             super::prefetched_base_rows(&args.database),
         ),
         &[],
-        Comparison::Select(None),
+        Comparison::Select,
     )?;
     Ok(TargetComparison {
         differences: outcome.differences,
@@ -848,18 +851,18 @@ impl FileSink for TreeComparer {
         let mut warning = None;
         let mut compare = |source: &[u8]| {
             match &self.comparison {
-                Comparison::Select(proof) => {
-                    if plain_content_equal(&relative, bytes, source) {
-                        if let Some(proof) = proof
-                            && relative.ends_with("/Ext/Form.xml")
-                        {
+                Comparison::Select => {
+                    return (!plain_content_equal(&relative, bytes, source))
+                        .then(|| Difference::Changed { leaves: Vec::new() });
+                }
+                Comparison::Live(proof) => {
+                    if strict_source_content_equal(&relative, bytes, source) {
+                        if relative.ends_with("/Ext/Form.xml") {
                             proof.record_form(&relative, sha256_hex(source));
                         }
                         return None;
                     }
-                    if let Some(proof) = proof {
-                        proof.record_owner(&relative, bytes, source);
-                    }
+                    proof.record_owner(&relative, bytes, source);
                     return Some(Difference::Changed { leaves: Vec::new() });
                 }
                 Comparison::Retained(proof) => {
@@ -890,7 +893,7 @@ impl FileSink for TreeComparer {
                 sha256: Some(known),
                 ..
             }) if *known == sha256_hex(bytes) => {
-                if let Comparison::Select(Some(proof)) = &self.comparison
+                if let Comparison::Live(proof) = &self.comparison
                     && relative.ends_with("/Ext/Form.xml")
                 {
                     proof.record_form(&relative, known.clone());
@@ -1936,15 +1939,140 @@ mod tests {
             };
             let (tree, state) = (form(tree), form(state));
             assert_eq!(compare_content(PATH, &state, &tree), None);
-            for proof in [None, Some(Arc::new(Bindings::default()))] {
-                let (_root, mut comparer) = comparer(&[(PATH, &tree)], &[]);
-                comparer.comparison = Comparison::Select(proof);
-                produce(&comparer, PATH, &state);
-                let result = comparer.finish().unwrap();
-                assert_eq!(result.differences.len(), 1);
-                assert!(result.warnings.is_empty());
-            }
+            let (_root, mut comparer) = comparer(&[(PATH, &tree)], &[]);
+            comparer.comparison = Comparison::Select;
+            produce(&comparer, PATH, &state);
+            let result = comparer.finish().unwrap();
+            assert_eq!(result.differences.len(), 1);
+            assert!(result.warnings.is_empty());
         }
+    }
+
+    #[test]
+    fn unchanged_import_keeps_the_descriptor_interface_and_help() -> Result<()> {
+        use super::super::{
+            PreparedMetadataBodyStage, PreparedMetadataObjectStage, delta_stage, override_stage,
+        };
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use crate::module_blob::{
+            InterfaceAssetSource, deflate_raw, pack_interface_asset_blob,
+            parse_simple_metadata_xml_properties,
+        };
+        use ibcmd_metadata_model::metadata_model::compile_changed_descriptor;
+
+        let chart = "ChartsOfAccounts/CorpusAccounts.xml";
+        let interface = "Subsystems/S/Ext/CommandInterface.xml";
+        let xml = include_str!(
+            "../../tests/fixtures/native-evidence/8.3.27.2214/register-generated-types/native/ChartsOfAccounts/CorpusAccounts.xml"
+        );
+        let section = xml.find("<xr:StandardTabularSection ").unwrap();
+        let start = section + xml[section..].find("<xr:Synonym>").unwrap();
+        let end = start + xml[start..].find("</xr:Synonym>").unwrap() + "</xr:Synonym>".len();
+        assert!(xml[start..end].contains("<v8:lang/>"));
+        let mut exported = xml.to_string();
+        exported.replace_range(start..end, "<xr:Synonym/>");
+        let cmi = r#"<CommandInterface xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" version="2.20"><GroupsOrder><Group>00000000-0000-0000-0000-000000000000</Group><Group>NavigationPanelOrdinary</Group></GroupsOrder></CommandInterface>"#;
+        let no_nil = cmi.replace("<Group>00000000-0000-0000-0000-000000000000</Group>", "");
+        let (root, mut target) =
+            comparer(&[(chart, xml.as_bytes()), (interface, cmi.as_bytes())], &[]);
+        target.comparison = Comparison::Select;
+        produce(&target, chart, exported.as_bytes());
+        produce(&target, interface, no_nil.as_bytes());
+        let result = target.finish()?;
+        assert_eq!(result.differences.len(), 2);
+
+        fs::write(
+            root.join("Configuration.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Configuration uuid="11111111-1111-4111-8111-111111111111"><Properties><Name>Test</Name><CompatibilityMode>Version8_3_27</CompatibilityMode></Properties><ChildObjects><ChartOfAccounts>CorpusAccounts</ChartOfAccounts></ChildObjects></Configuration></MetaDataObject>"#,
+        )?;
+        let context = DescriptorContext::new(&root, "2.20")?;
+        let descriptor = root.join(chart);
+        let properties = parse_simple_metadata_xml_properties(xml.as_bytes())?;
+        let id = properties.uuid.clone();
+        let kind = &properties.kind;
+        let base = compile_descriptor(kind, &descriptor, exported.as_bytes(), &context)?;
+        let compiled = compile_changed_descriptor(kind, &descriptor, xml.as_bytes(), &context)?;
+        assert_eq!(compiled, base);
+        let localized = xml.replacen("<v8:lang/>", "<v8:lang>en</v8:lang>", 1);
+        assert_ne!(
+            compile_changed_descriptor(kind, &descriptor, localized.as_bytes(), &context)?,
+            base
+        );
+        let unknown = xml.replacen("<v8:lang/>", r#"<v8:lang extra="keep"/>"#, 1);
+        assert!(
+            compile_changed_descriptor(kind, &descriptor, unknown.as_bytes(), &context).is_err()
+        );
+        let mut accounts = PreparedMetadataObjectStage {
+            object_id: id.clone(),
+            kind: properties.kind.clone(),
+            xml: descriptor,
+            properties,
+            metadata_plain_bytes: compiled.len(),
+            metadata_blob: deflate_raw(&compiled)?,
+            metadata_blob_sha256: String::new(),
+            body_rows: Vec::new(),
+        };
+        let pack = |xml: &str| {
+            pack_interface_asset_blob(InterfaceAssetSource::CommandInterface, xml.as_bytes(), None)
+        };
+        let properties = parse_simple_metadata_xml_properties(
+            br#"<MetaDataObject version="2.20"><Subsystem uuid="bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"><Properties><Name>S</Name></Properties></Subsystem></MetaDataObject>"#,
+        )?;
+        let body = |suffix: &str, path: &str, blob: Vec<u8>| PreparedMetadataBodyStage {
+            body_id: format!("{}.{suffix}", properties.uuid),
+            path: root.join(path),
+            blob,
+            blob_sha256: String::new(),
+        };
+        let help = body(
+            "0",
+            "Subsystems/S/Ext/Help.xml",
+            deflate_raw(b"unchanged help")?,
+        );
+        let commands = body("1", interface, pack(cmi)?.blob);
+        let stored = HashMap::from([
+            (id.clone(), Arc::new(deflate_raw(&base)?)),
+            (commands.body_id.clone(), Arc::new(pack(&no_nil)?.blob)),
+            (help.body_id.clone(), Arc::new(help.blob.clone())),
+        ]);
+        let mut subsystem = PreparedMetadataObjectStage {
+            object_id: properties.uuid.clone(),
+            kind: properties.kind.clone(),
+            xml: root.join("Subsystems/S.xml"),
+            properties,
+            metadata_plain_bytes: 0,
+            metadata_blob: Vec::new(),
+            metadata_blob_sha256: String::new(),
+            body_rows: vec![commands, help],
+        };
+        let mut overrides = override_stage::Plan::default();
+        overrides.changed.push((id.clone(), chart.into()));
+        let delta_stage::Outcome::Active(mut delta) = delta_stage::plan_for_comparison(
+            &root,
+            &[&accounts.xml, &subsystem.xml],
+            &mut overrides,
+            &BTreeMap::new(),
+            TargetComparison {
+                differences: result.differences,
+                compared: result.compared,
+                identical: result.identical,
+                seconds: 0.0,
+            },
+        )?
+        else {
+            panic!("both XML files have owners");
+        };
+        let built = HashSet::from([id]);
+        let no_update = |_: &str| delta_stage::Pending::No;
+        let mut edited = subsystem.clone();
+        let help_id = edited.body_rows[1].body_id.clone();
+        edited.body_rows[1].blob = deflate_raw(b"edited help")?;
+        assert!(!delta.trim_object(&root, &mut accounts, &built, &no_update, Some(&stored)));
+        assert!(!delta.trim_object(&root, &mut subsystem, &built, &no_update, Some(&stored)));
+        assert!(delta.trim_object(&root, &mut edited, &built, &no_update, Some(&stored)));
+        assert_eq!(edited.body_rows.len(), 1);
+        assert_eq!(edited.body_rows[0].body_id, help_id);
+        Ok(())
     }
 
     const FORM_ID: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
@@ -1962,7 +2090,7 @@ mod tests {
         };
         const PATH: &str = "CommonForms/Test/Ext/Form.xml";
         let (root, mut target) = comparer(&[(PATH, source.as_bytes())], &[]);
-        target.comparison = Comparison::Select(None);
+        target.comparison = Comparison::Select;
         produce(&target, PATH, export.as_bytes());
         let result = target.finish()?;
         let metadata = root.join("CommonForms/Test.xml");
@@ -1985,10 +2113,15 @@ mod tests {
         else {
             panic!("the form owns its layout");
         };
-        assert!(delta.prepares(&root, &metadata), "{source}");
+        let body_id = format!("{FORM_ID}.0");
+        let stored = HashMap::from([(body_id.clone(), Arc::new(base.to_vec()))]);
+        delta.check_form_slots(&root, [PATH], None, &BTreeMap::new(), Some(&stored))?;
+        if !delta.prepares(&root, &metadata) {
+            assert_eq!(source, export);
+            return Ok(None);
+        }
         let properties = parse_simple_metadata_xml_properties(descriptor.as_bytes())?;
         let axes = mssql_compile_axes_from_metadata_xml(descriptor.as_bytes())?;
-        let body_id = format!("{FORM_ID}.0");
         let rows = HashMap::from([(body_id.clone(), base.to_vec())]);
         let body_rows = offline_compile::with_test_rows(&root, rows, |sql| {
             prepare_form_body_row(
@@ -2013,7 +2146,6 @@ mod tests {
             metadata_blob_sha256: String::new(),
             body_rows,
         };
-        let stored = HashMap::from([(body_id.clone(), Arc::new(base.to_vec()))]);
         let keep = delta.trim_object(
             &root,
             &mut object,
@@ -2072,6 +2204,8 @@ mod tests {
 
     #[test]
     fn delta_stages_changed_slots_and_keeps_identical_reimports() -> Result<()> {
+        use super::super::delta_stage::default_handler_slots;
+
         for version in ["2.20", "2.21"] {
             for (event, holder, tag) in [
                 (
@@ -2104,8 +2238,14 @@ mod tests {
                     None,
                 )?;
                 check_handler_slot(&initial.blob, event, false)?;
+                assert!(default_handler_slots(&initial.blob));
                 let changed = form_delta(version, &after, &export, &initial.blob)?.unwrap();
                 check_handler_slot(&changed, event, true)?;
+                assert!(!default_handler_slots(&changed));
+                // Removing callType makes the file byte-identical to the export.
+                let implicit = form_delta(version, &export, &export, &changed)?.unwrap();
+                check_handler_slot(&implicit, event, false)?;
+                assert!(form_delta(version, &export, &export, &implicit)?.is_none());
                 let both_after = form(&format!(
                     r#"<{tag} callType="After">Old</{end}><{tag} callType="After">First</{end}>"#
                 ));
@@ -2897,6 +3037,81 @@ mod tests {
         .unwrap();
     }
 
+    fn live_retention_accepts_auto_colour_alongside_an_unbuildable_form() -> Result<()> {
+        use super::super::empty_stage::{EmptyStageFailure, existing};
+
+        let work = scratch("live-auto");
+        let seed = work.join("seed");
+        copy_tree(&fixture(), &seed);
+        let button = "Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml";
+        fs::write(
+            at(&seed, button),
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"/><ChildItems><Button name="RunButton" id="2"><Type>UsualButton</Type><CommandName>Form.Command.Run</CommandName><ExtendedTooltip name="ButtonTip" id="6"/></Button></ChildItems><Commands><Command name="Run" id="1"><Action>Run</Action></Command></Commands></Form>"#,
+        )?;
+        let rows = stage_rows(&seed);
+        let tree = work.join("tree");
+        exported_tree(&rows, &tree);
+        let layout = fs::read_to_string(at(&tree, button))?;
+        assert!(layout.contains("</CommandName>"));
+        fs::write(
+            at(&tree, button),
+            layout.replacen(
+                "</CommandName>",
+                "</CommandName><BackColor>auto</BackColor>",
+                1,
+            ),
+        )?;
+        let mut stage = prepare_empty_stage(&tree, Some("2.20"))?;
+        assert_eq!(stage.failures().count(), 0);
+        // Simulate the one writer failure supported by live retention on
+        // the other form. Its descriptor and stored body must both exist.
+        let other = stage
+            .objects
+            .iter_mut()
+            .find(|o| o.relative == "Catalogs/FilterProbe/Forms/ListForm.xml")
+            .unwrap();
+        let index = other
+            .rows
+            .iter()
+            .position(|r| r.family == "kind body")
+            .unwrap();
+        let missing = other.rows.remove(index);
+        other.failures.push(EmptyStageFailure {
+            file_name: Some(missing.file_name),
+            kind: other.kind.clone(),
+            family: missing.family,
+            source: other.relative.clone(),
+            error: "<InputField> binds to an unavailable field".into(),
+        });
+        let proof = Arc::new(Bindings::default());
+        let changed = existing::retain(
+            &mut stage,
+            Some(InfobaseConfigSourceVersion::V2_20),
+            proof.clone(),
+            || {
+                Ok(rows
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+                    .collect())
+            },
+        )?;
+        assert_eq!(changed, Some(vec![]));
+        assert_eq!(stage.failures().count(), 0);
+        let retained = stage
+            .rows()
+            .map(|r| (r.file_name.clone(), r.blob.clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert!(rows == retained, "retention changed the stored rows");
+        let _engine = ibcmd_cancel::engine();
+        verify_comparison(
+            &request(&tree, StageKind::BaseFree),
+            StateBase::Nothing,
+            &staged(&retained),
+            Comparison::Retained(proof),
+        )?;
+        Ok(())
+    }
+
     /// The base-free stage switches process-wide writers into base-free mode
     /// and never back, which other tests of this binary would notice: the
     /// scenarios run in a process of their own.
@@ -2927,6 +3142,7 @@ mod tests {
         a_change_the_stage_carries_passes();
         files_only_one_side_has_are_refused();
         a_tree_that_only_formats_differently_passes();
+        live_retention_accepts_auto_colour_alongside_an_unbuildable_form().unwrap();
     }
 
     #[test]

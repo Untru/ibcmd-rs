@@ -2,7 +2,9 @@
 //! Compiled rows still define the inventory. No ConfigSave input is read.
 //! A second export checks the actual payloads before the snapshot-bound write.
 use super::*;
+use crate::mssql::delta_stage::{default_handler_slots, same_body};
 use crate::mssql::stage_guard::{Difference, FileDifference};
+use std::sync::Arc;
 
 fn select(paths: &BTreeMap<&str, &str>, differences: &[FileDifference]) -> Option<Vec<String>> {
     differences
@@ -16,11 +18,11 @@ fn select(paths: &BTreeMap<&str, &str>, differences: &[FileDifference]) -> Optio
         .collect()
 }
 
-pub(super) fn retain(
+pub(in crate::mssql) fn retain(
     stage: &mut EmptyStage,
-    args: &MssqlStageSourceObjectsArgs,
-    sql: &SqlExec,
-    proof: std::sync::Arc<crate::mssql::stage_guard::Bindings>,
+    version: Option<crate::cli::InfobaseConfigSourceVersion>,
+    proof: Arc<crate::mssql::stage_guard::Bindings>,
+    load: impl FnOnce() -> Result<BTreeMap<String, Arc<Vec<u8>>>>,
 ) -> Result<Option<Vec<String>>> {
     use ibcmd_restructure::configuration_service::inflate_complete_row;
     if !stage.preparation_failures.is_empty()
@@ -47,7 +49,7 @@ pub(super) fn retain(
     {
         return Ok(None);
     }
-    let active = crate::mssql_dump::active_config_bodies(sql, &args.database)?;
+    let active = load()?;
     if !names.iter().eq(active.keys()) {
         return Ok(None);
     }
@@ -62,8 +64,34 @@ pub(super) fn retain(
             return Ok(None);
         }
     }
+    // A live export can hide a non-default binding even on a byte match.
+    // Never borrow that layout without the compiled record as proof.
+    for object in &stage.objects {
+        for failure in &object.failures {
+            let name = failure
+                .file_name
+                .as_ref()
+                .context("missing form body name")?;
+            if !default_handler_slots(&active[name]) {
+                return Ok(None);
+            }
+        }
+        for row in object
+            .rows
+            .iter()
+            .filter(|r| r.source.ends_with("/Ext/Form.xml"))
+        {
+            let stored = &active[&row.file_name];
+            if !same_body(stored, &row.blob)
+                && (!default_handler_slots(stored) || !default_handler_slots(&row.blob))
+            {
+                return Ok(None);
+            }
+        }
+    }
     let differences = crate::mssql::stage_guard::live_tree_differences(
-        args,
+        &stage.context.root,
+        version,
         &stage.tree_files,
         &active,
         proof.clone(),
@@ -79,7 +107,7 @@ pub(super) fn retain(
         })
         .map(|o| (o.relative.as_str(), o.uuid.as_str()))
         .collect();
-    let Some(changes) = select(&paths, &differences) else {
+    let Some(mut changes) = select(&paths, &differences) else {
         return Ok(None);
     };
     // The existing-target writer has a distinct 2.20 layout.
@@ -99,6 +127,9 @@ pub(super) fn retain(
                 .context("missing changed descriptor")?;
             row.blob = deflate_raw(&plain)?;
             row.plain = None;
+            if same_body(&active[&o.uuid], &row.blob) {
+                changes.retain(|id| id != &o.uuid);
+            }
         }
     }
     // A no-op keeps even the header generation. An edit gives the
