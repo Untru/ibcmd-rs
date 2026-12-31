@@ -40398,14 +40398,20 @@ fn form_gantt_wrapper(field: &str) -> Option<Vec<&str>> {
 /// chart-typed attribute whose settings bag is `field`, at the indent it sits at
 /// inside `<Attribute>`. The form writer (`compiler::bodies::form_chart`) runs
 /// every chart it builds back through this and refuses one that does not
-/// export to the XML it was built from. No object list is consulted: a style
-/// colour the configuration declares is never written by that writer, and a
-/// dangling one reads back as the `<kind>:<uuid>` it was written from.
+/// export to the XML it was built from.
 pub fn render_form_chart_settings_value(field: &str) -> Option<String> {
+    render_form_chart_settings_value_with_refs(field, &BTreeMap::new())
+}
+
+/// Render with the style items resolved by the form writer.
+pub fn render_form_chart_settings_value_with_refs(
+    field: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> Option<String> {
     let value_types = [ConstantValueType::Reference {
         reference: FORM_CHART_TYPE_REFERENCE.to_string(),
     }];
-    parse_form_chart_settings_xml(field, &value_types, &BTreeMap::new(), 3)
+    parse_form_chart_settings_xml(field, &value_types, object_refs, 3)
 }
 
 /// The Gantt chart's counterpart to `render_form_chart_settings_value`.
@@ -40414,10 +40420,19 @@ pub fn render_form_gantt_chart_settings_value(field: &str) -> Option<String> {
 }
 
 pub fn render_form_gantt_chart_settings_for_layout(field: &str, xml_2_22: bool) -> Option<String> {
+    render_form_gantt_chart_settings_with_refs(field, xml_2_22, &BTreeMap::new())
+}
+
+/// Render the source dialect with the style items resolved by the form writer.
+pub fn render_form_gantt_chart_settings_with_refs(
+    field: &str,
+    xml_2_22: bool,
+    object_refs: &BTreeMap<String, String>,
+) -> Option<String> {
     let value_types = [ConstantValueType::Reference {
         reference: FORM_GANTT_CHART_TYPE_REFERENCE.to_string(),
     }];
-    parse_form_gantt_chart_settings_xml(field, &value_types, &BTreeMap::new(), xml_2_22).ok()?
+    parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, xml_2_22).ok()?
 }
 
 /// The `{0,{3,0,1,0,<value>,<contentCacheItem>,<autoText>,0}}` record the
