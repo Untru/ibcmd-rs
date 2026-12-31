@@ -226,12 +226,17 @@ fn descriptor_profiles(
     })
 }
 
-pub(crate) fn compile_row_from_xml(
+pub(super) fn compile_row_from_xml(
     codec: IrCodec,
     xml: &[u8],
     context: &DescriptorContext,
-    writer_layout: bool,
+    layout: &super::Layout,
 ) -> Result<Brace> {
+    use super::Layout;
+    use ibcmd_format_schema::basic_db_object::F_STANDARD_TABULAR_SECTIONS;
+    use ibcmd_ir::ir::IrValue;
+
+    let writer_layout = matches!(layout, Layout::Writer);
     if codec == IrCodec::WebSocketClient {
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;
         ibcmd_xml::metadata::validate_websocket_client_headers_namespaces(&document)?;
@@ -242,13 +247,35 @@ pub(crate) fn compile_row_from_xml(
     let (read_profile, profile) = descriptor_profiles(codec, context, writer_layout)?;
     let kind = codec.object_kind();
     let resolver = ContextResolver(context);
-    let object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
+    let mut object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
         xml,
         kind,
         read_profile,
         true,
         &resolver,
     )?;
+    // Ordinary conversion preserves these entries (v010_std_ts_synonym).
+    // On import the typed values must agree with the complete XML items.
+    if matches!(layout, Layout::ImportChart)
+        && let Some(IrValue::StandardTabularSections(sections)) =
+            object.fields.get_mut(&F_STANDARD_TABULAR_SECTIONS)
+    {
+        let empty = sections
+            .iter()
+            .flat_map(|section| &section.synonym)
+            .map(|(lang, _)| lang.trim().is_empty())
+            .collect::<Vec<_>>();
+        if empty.contains(&true) {
+            anyhow::ensure!(
+                ibcmd_xml::import_synonyms::unlocalized_standard_synonyms(xml, kind.xml_name())
+                    .is_some_and(|items| items == empty),
+                "unrecognized unlocalized standard tabular section synonym"
+            );
+            for section in sections {
+                section.synonym.retain(|(lang, _)| !lang.trim().is_empty());
+            }
+        }
+    }
     let mut row = match codec {
         IrCodec::Db(_) => {
             let compat = db_write_compat(kind.xml_name(), context, writer_layout);

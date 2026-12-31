@@ -17,7 +17,7 @@
 //! target, verification may preserve the active representation after comparing
 //! the source with the active export and again with the complete staged export.
 
-mod existing;
+pub(super) mod existing;
 mod neutral;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -101,6 +101,9 @@ pub(crate) struct EmptyStageObject {
 pub(crate) struct EmptyStageContext {
     pub extension: bool,
     patch: bool,
+    /// Existing descriptors the override may compile separately or as
+    /// part of a whole object. Incremental additions also use patch mode.
+    pub(super) existing_descriptors: HashSet<PathBuf>,
     pub root: PathBuf,
     pub version: String,
     pub facts: ConfigurationFacts,
@@ -194,6 +197,7 @@ impl EmptyStageContext {
         Ok(Self {
             extension: false,
             patch: true,
+            existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
             facts,
@@ -266,6 +270,7 @@ impl EmptyStageContext {
         Ok(Self {
             extension,
             patch: !initial,
+            existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
             facts,
@@ -297,7 +302,14 @@ impl EmptyStageContext {
                 dimension_ids,
             );
         }
-        if self.patch && !self.extension {
+        if !self.extension && self.existing_descriptors.contains(path) {
+            ibcmd_metadata_model::metadata_model::compile_changed_descriptor(
+                kind,
+                path,
+                xml,
+                &self.descriptors,
+            )
+        } else if self.patch && !self.extension {
             compile_patch_descriptor(kind, path, xml, &self.descriptors)
         } else {
             compile_descriptor(kind, path, xml, &self.descriptors)
@@ -2034,7 +2046,9 @@ fn stage_base_free(
         && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_none()
         && let Some(sql) = &sql_override
     {
-        existing::retain(&mut stage, args, sql, proof.clone())?
+        existing::retain(&mut stage, args.source_version, proof.clone(), || {
+            crate::mssql_dump::active_config_bodies(sql, &args.database)
+        })?
     } else {
         None
     };

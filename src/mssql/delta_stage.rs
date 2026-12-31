@@ -6,26 +6,17 @@
 //! writer. The platform's own partial import stages what changed and nothing else; the
 //! rows that stay are the target's own, to the byte.
 //!
-//! What changed is decided by the target's own export. The rows the stage has read are
-//! exported with the model exactly as the guard exports a staged state (nothing staged),
-//! and every file is compared with the tree (`stage_guard::compare_tree_with_target`). A
-//! file the export reproduces is a file the tree has not changed; the rows it comes from
-//! stay the target's and are not staged. An object is left out entirely when no file of
-//! its own -- its metadata file and the files of its folder, but not the folders of the
-//! objects it owns -- differs, so its descriptor is not compiled either; of an object that
-//! is prepared, a row is staged when its own source differs: the descriptor when the
-//! metadata file does, a body when a file of the `Ext` folder it comes from does.
-//!
-//! The guard checks the projected import result. A form's export can hide the
-//! difference between stored handler slots, so a differing Form.xml must be
-//! compiled first. Only an identical stored body can then be left out.
+//! The target's export narrows the set of rows to compile. A matching Form.xml
+//! still needs compilation if the stored handler slots can be lost in export.
+//! Compare each candidate with the complete inflated target row, including
+//! descriptors compiled by the override and siblings in a shared Ext folder.
+//! Only the guard checks the projected import result.
 //!
 //! Left in whatever the comparison says:
 //! * the rows an online update the target has pending publishes under another name
 //!   (`BASE_ROW_ALIASES`): the apply replaces them with the plain rows, so they are staged
 //!   from the published ones as before;
-//! * the objects the override builds (`override_stage`). Its replacement descriptors are
-//!   compiled only when the target's export differs at the descriptor's XML file.
+//! * new objects and objects the guard requires us to stage whole.
 //!
 //! When a file that differs belongs to no object the stage prepares, nothing is left out
 //! (the reason is in the report) and the stage stages everything, as it did.
@@ -85,6 +76,8 @@ pub(super) struct Delta {
     /// The tree's paths (relative, `/`, lower case) that differ, sorted.
     differing: Vec<String>,
     differing_set: HashSet<String>,
+    /// Layouts that match the export but whose stored bindings need compilation.
+    check_layouts: HashSet<String>,
     /// Metadata files (same spelling) whose own files differ.
     dirty_units: HashSet<String>,
     /// Metadata files of the objects the override compiles.
@@ -338,7 +331,17 @@ pub(super) fn plan(
     if std::env::var(ALL_ROWS_ENV).is_ok_and(|value| value.trim() == "1") {
         return Ok(Outcome::Off(format!("{ALL_ROWS_ENV}=1")));
     }
-    plan_for_comparison(&args.source_root, xmls, overrides, aliases, comparison)
+    let mut outcome = plan_for_comparison(&args.source_root, xmls, overrides, aliases, comparison)?;
+    if let Outcome::Active(delta) = &mut outcome {
+        delta.check_form_slots(
+            &args.source_root,
+            manifest.files.iter().map(|file| file.path.as_str()),
+            original,
+            aliases,
+            super::prefetched_base_rows(&args.database),
+        )?;
+    }
+    Ok(outcome)
 }
 
 pub(super) fn plan_for_comparison(
@@ -445,6 +448,7 @@ pub(super) fn plan_for_comparison(
         },
         differing,
         differing_set,
+        check_layouts: HashSet::new(),
         dirty_units,
         forced_units,
         forced_ids,
@@ -467,23 +471,148 @@ fn ext_folder(path: &str) -> Option<&str> {
     None
 }
 
-/// Compare the entire stored record, including slots the XML export omits.
-/// Different deflate streams can encode the same record. A part boundary,
-/// truncated stream or trailing data cannot prove a match.
-fn same_form_body(stored: &[u8], compiled: &[u8]) -> bool {
+/// Compare complete records, including slots omitted in XML. Deflate streams
+/// can differ. A truncated stream or trailing data cannot prove a match.
+pub(super) fn same_body(stored: &[u8], compiled: &[u8]) -> bool {
     use ibcmd_restructure::configuration_service::{
         inflate_complete_row, inflate_complete_row_bounded,
     };
-    if stored.len() >= super::CONFIG_ROW_PART_BYTES {
-        return false;
-    }
     let Ok(plain) = inflate_complete_row(compiled) else {
         return false;
     };
     inflate_complete_row_bounded(stored, plain.len()).is_ok_and(|base| base == plain)
 }
 
+/// Ordinary XML omits the call type. Its implicit Before is unambiguous
+/// only for single default bindings, including those on nested controls.
+/// An unrecognized envelope or command cannot establish that shortcut.
+pub(super) fn default_handler_slots(blob: &[u8]) -> bool {
+    use ibcmd_restructure::configuration_service::inflate_complete_row;
+    let Ok(plain) = inflate_complete_row(blob) else {
+        return false;
+    };
+    std::str::from_utf8(&plain)
+        .ok()
+        .and_then(only_before_bindings)
+        == Some(true)
+}
+
+fn only_before_bindings(plain: &str) -> Option<bool> {
+    use ibcmd_1c_text::{
+        register_brace_jumps, scan_1c_braced_value, split_1c_braced_fields as fields,
+    };
+    use ibcmd_form_schema::{
+        FormBodyEnvelopeSchema, FormBodyFieldRole, FormCommandActionCallType, FormCommandSchema,
+        FormEventCollectionSchema, form_body_section_records,
+    };
+    let plain = plain.trim_start_matches('\u{feff}').trim();
+    let _jumps = register_brace_jumps([plain]);
+    if scan_1c_braced_value(plain, 0)? != plain.len() {
+        return None;
+    }
+    let envelope = fields(plain, 0)?;
+    let schema = FormBodyEnvelopeSchema::from_raw(envelope.first()?, envelope.len())?;
+    let section = |role| {
+        let index = schema.roles().iter().position(|&r| r == role)?;
+        envelope.get(index).copied()
+    };
+    let before = FormCommandActionCallType::Before.slot_code();
+    let commands = fields(section(FormBodyFieldRole::Commands)?, 0)?;
+    let span = form_body_section_records(FormBodyFieldRole::Commands, &commands)?;
+    for command in &commands[span] {
+        let record = fields(command, 0)?;
+        let members = FormCommandSchema::initial_members(&record)?;
+        if *members.get(FormCommandSchema::ACTION_BINDING_COUNT_SLOT)? != "1"
+            || *members.get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT)? != before
+        {
+            return Some(false);
+        }
+    }
+    let root = fields(section(FormBodyFieldRole::Layout)?, 0)?;
+    schema.root_kind(root.first()?)?;
+    let mut layouts = vec![root];
+    while let Some(members) = layouts.pop() {
+        if let Some(events) =
+            FormEventCollectionSchema::stored(&members, ibcmd_form_body::CALL_TYPES.len())
+            && events
+                .bindings()
+                .iter()
+                .any(|binding| !binding.first || members[binding.code] != before)
+        {
+            return Some(false);
+        }
+        for member in members.into_iter().filter(|s| s.starts_with('{')) {
+            layouts.push(fields(member, 0)?);
+        }
+    }
+    Some(true)
+}
+
 impl Delta {
+    /// Check matching layouts independently of the XML digest shortcut. A
+    /// hidden slot concerns only the layout row, not the rest of its Ext.
+    pub(super) fn check_form_slots<'a>(
+        &mut self,
+        root: &Path,
+        paths: impl IntoIterator<Item = &'a str>,
+        original: Option<&super::MetadataSourceContext>,
+        aliases: &BTreeMap<String, String>,
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) -> Result<()> {
+        let layouts = paths
+            .into_iter()
+            .filter_map(|path| {
+                let folder = path.strip_suffix("/Ext/Form.xml")?;
+                let descriptor = format!("{folder}.xml");
+                let unit = lower(&descriptor);
+                let file = lower(path);
+                (self.units.contains(&unit) && !self.differing_set.contains(&file))
+                    .then_some((descriptor, unit, file))
+            })
+            .collect::<Vec<_>>();
+        if layouts.is_empty() {
+            return Ok(());
+        }
+        let check = crate::parallel::install(|| {
+            layouts
+                .into_par_iter()
+                .map(|(descriptor, unit, file)| {
+                    let xml = super::read_stage_source(original, &root.join(descriptor))?;
+                    let owner = super::parse_simple_metadata_xml_properties(&xml)?;
+                    let name = format!("{}.0", owner.uuid);
+                    let published = aliases.get(&name).unwrap_or(&name);
+                    let defaults =
+                        stored
+                            .and_then(|rows| rows.get(published))
+                            .is_some_and(|blob| {
+                                blob.len() < super::CONFIG_ROW_PART_BYTES
+                                    && default_handler_slots(blob)
+                            });
+                    Ok((!defaults).then_some((unit, file)))
+                })
+                .collect::<Result<Vec<_>>>()
+        })??;
+        for (unit, file) in check.into_iter().flatten() {
+            self.dirty_units.insert(unit);
+            self.check_layouts.insert(file);
+        }
+        Ok(())
+    }
+
+    /// The bulk prefetch only has part zero. Never infer equality across a
+    /// part boundary or compare against the plain row of a pending update.
+    fn matches_stored(
+        &self,
+        id: &str,
+        compiled: &[u8],
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) -> bool {
+        !self.aliased_rows.contains(&id.to_lowercase())
+            && stored.and_then(|rows| rows.get(id)).is_some_and(|base| {
+                base.len() < super::CONFIG_ROW_PART_BYTES && same_body(base, compiled)
+            })
+    }
+
     /// Whether the stage has to prepare the object whose metadata file this is.
     pub(super) fn prepares(&self, root: &Path, xml: &Path) -> bool {
         let unit = relative(root, xml);
@@ -587,6 +716,7 @@ impl Delta {
             return Fate::Staged;
         };
         if self.differing_set.contains(&file)
+            || self.check_layouts.contains(&file)
             || (module_only_ext != Some(ext) && self.differs_under(ext))
         {
             return Fate::Staged;
@@ -701,14 +831,6 @@ impl Delta {
         }
         let bodies = std::mem::take(&mut object.body_rows);
         for mut body in bodies {
-            if body.path.ends_with("Ext/Form.xml")
-                && self.differing_set.contains(&relative(root, &body.path))
-                && !self.aliased_rows.contains(&body.body_id.to_lowercase())
-                && let Some(base) = stored.and_then(|rows| rows.get(&body.body_id))
-                && same_form_body(base, &body.blob)
-            {
-                continue;
-            }
             match self.body_fate_in_scope(
                 root,
                 &body.body_id,
@@ -725,6 +847,40 @@ impl Delta {
                 }
             }
         }
+        self.trim_matching_rows(object, before, stored)
+    }
+
+    /// A rebuilt existing object bypasses the XML filter. It still has the
+    /// same row-level equality rule as an ordinary patch.
+    pub(super) fn trim_rebuilt(
+        &mut self,
+        root: &Path,
+        object: &mut PreparedMetadataObjectStage,
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) -> bool {
+        if self.widened_units.contains(&relative(root, &object.xml)) {
+            return true;
+        }
+        let before = usize::from(!object.metadata_blob.is_empty()) + object.body_rows.len();
+        self.trim_matching_rows(object, before, stored)
+    }
+
+    fn trim_matching_rows(
+        &mut self,
+        object: &mut PreparedMetadataObjectStage,
+        before: usize,
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) -> bool {
+        if !object.metadata_blob.is_empty()
+            && self.matches_stored(&object.object_id, &object.metadata_blob, stored)
+        {
+            object.metadata_blob.clear();
+            object.metadata_blob_sha256.clear();
+            object.metadata_plain_bytes = 0;
+        }
+        object
+            .body_rows
+            .retain(|body| !self.matches_stored(&body.body_id, &body.blob, stored));
         let left = usize::from(!object.metadata_blob.is_empty()) + object.body_rows.len();
         self.stats.rows_left_out += before - left;
         left > 0
@@ -737,6 +893,7 @@ impl Delta {
         module: &mut PreparedCommonModuleObjectStage,
         built: &HashSet<String>,
         pending: &dyn Fn(&str) -> Pending,
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
     ) -> bool {
         if self.widened_units.contains(&relative(root, &module.xml)) {
             return true;
@@ -765,6 +922,18 @@ impl Delta {
                 }
             }
         }
+        if module.stages_metadata_row()
+            && self.matches_stored(&module.module_id, &module.metadata_blob, stored)
+        {
+            module.metadata_blob.clear();
+            module.metadata_blob_sha256.clear();
+            module.metadata_plain_bytes = 0;
+        }
+        if module.has_module_body
+            && self.matches_stored(&module.module_body_id, &module.module_blob, stored)
+        {
+            module.has_module_body = false;
+        }
         let left = module.row_count();
         self.stats.rows_left_out += before - left;
         left > 0
@@ -791,6 +960,7 @@ impl Delta {
         differing.sort();
         Self {
             differing_set: differing.iter().cloned().collect(),
+            check_layouts: HashSet::new(),
             differing,
             dirty_units: HashSet::new(),
             forced_units: forced.iter().map(|p| p.to_string()).collect(),
@@ -820,14 +990,50 @@ mod tests {
 
     #[test]
     fn retaining_a_form_requires_a_complete_matching_record() {
+        use flate2::{Compression, write::DeflateEncoder};
+        use std::io::Write;
+
         let compiled = crate::module_blob::deflate_raw(b"record").unwrap();
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::none());
+        encoder.write_all(b"record").unwrap();
+        let stored = encoder.finish().unwrap();
+        assert_ne!(stored, compiled);
+        assert!(same_body(&stored, &compiled));
         let different = crate::module_blob::deflate_raw(b"record+").unwrap();
-        assert!(same_form_body(&compiled, &compiled));
-        assert!(!same_form_body(&different, &compiled));
-        assert!(!same_form_body(&compiled[..compiled.len() - 1], &compiled));
+        assert!(same_body(&compiled, &compiled));
+        assert!(!same_body(&different, &compiled));
+        assert!(!same_body(&compiled[..compiled.len() - 1], &compiled));
         let mut trailing = compiled.clone();
         trailing.push(0);
-        assert!(!same_form_body(&trailing, &compiled));
+        assert!(!same_body(&trailing, &compiled));
+        assert!(!same_body(&compiled, &trailing));
+    }
+
+    #[test]
+    fn rebuilt_rows_still_respect_aliases_and_widening() {
+        let root = Path::new("R");
+        let mut object = module_object();
+        object.metadata_blob = crate::module_blob::deflate_raw(b"descriptor").unwrap();
+        object.body_rows.truncate(1);
+        object.body_rows[0].blob = crate::module_blob::deflate_raw(b"module").unwrap();
+        let stored = HashMap::from([
+            ("owner".into(), Arc::new(object.metadata_blob.clone())),
+            ("owner.0".into(), Arc::new(object.body_rows[0].blob.clone())),
+        ]);
+        let mut ordinary = delta(&[], &[], &[]).with_units(&["catalogs/x.xml"]);
+        assert!(!ordinary.trim_rebuilt(root, &mut object.clone(), Some(&stored)));
+        let mut pending = delta(&[], &[], &["owner.0"]);
+        let mut aliased = object.clone();
+        assert!(pending.trim_rebuilt(root, &mut aliased, Some(&stored)));
+        assert!(aliased.metadata_blob.is_empty());
+        assert_eq!(aliased.body_rows.len(), 1);
+        assert!(ordinary.widen(&[FileDifference {
+            path: "Catalogs/X.xml".into(),
+            difference: Difference::OnlyInTree,
+        }]));
+        assert!(ordinary.trim_rebuilt(root, &mut object, Some(&stored)));
+        assert!(!object.metadata_blob.is_empty());
+        assert_eq!(object.body_rows.len(), 1);
     }
 
     #[test]

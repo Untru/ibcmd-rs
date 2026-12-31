@@ -4335,9 +4335,8 @@ fn stage_source_objects_patch(
             .collect();
         let _ = PREFETCHED_BASE_ROWS.set((args.database.clone(), shared));
     }
-    // Only the rows that change are staged (#395): the target's own export says
-    // which files of the tree it already reproduces, and the objects and rows
-    // they come from stay the target's (`delta_stage`).
+    // The target export narrows the candidates. Compare their final bodies
+    // with the prefetched rows before staging (#395).
     let mut delta = None;
     let mut all_rows_because = None;
     // The files of a partial import say themselves which rows change.
@@ -4455,7 +4454,7 @@ fn stage_source_objects_patch(
             .into_iter()
             .map(|failure| failure.xml)
             .collect::<Vec<_>>();
-        let built = if can_build && !(plan.is_empty() && rebuild.is_empty()) {
+        let mut built = if can_build && !(plan.is_empty() && rebuild.is_empty()) {
             let patched = |id: &str| {
                 metadata_objects
                     .iter()
@@ -4502,9 +4501,9 @@ fn stage_source_objects_patch(
                 module.metadata_plain_bytes = row.plain_bytes;
             }
         }
+        let built_objects = built.objects.len();
         if let Some(delta) = delta.as_mut() {
-            // What the target's own rows already hold as the tree has it is not staged;
-            // the descriptors the build compiled are.
+            // Compare the final payload, including replacement descriptors.
             let compiled = built
                 .descriptors
                 .keys()
@@ -4516,11 +4515,14 @@ fn stage_source_objects_patch(
                 delta.trim_object(&args.source_root, object, &compiled, &pending, stored)
             });
             common_modules.retain_mut(|module| {
-                delta.trim_module(&args.source_root, module, &compiled, &pending)
+                delta.trim_module(&args.source_root, module, &compiled, &pending, stored)
+            });
+            built.objects.retain_mut(|object| {
+                built.new_ids.contains(&object.object_id)
+                    || delta.trim_rebuilt(&args.source_root, object, stored)
             });
         }
         let compiled_descriptors = built.descriptors.len();
-        let built_objects = built.objects.len();
         let new_objects = built.new_ids.len();
         let mut built_files = built.built_files;
         built_files.truncate(60);
@@ -7355,11 +7357,18 @@ fn prepare_form_body_row(
     };
     // Ordinary readback omits callType. Only the source writer constructs
     // commands and event blocks from FormHandlerSlots for this dialect.
-    // Its refusal must never fall through to a template or a retained row.
-    if explicit_handler_slots(&form_xml)? {
+    // A template would also preserve a hidden After when the source resets
+    // it to the implicit Before. Neither case can use the fallback writers.
+    let explicit = explicit_handler_slots(&form_xml)?;
+    if explicit
+        || base
+            .as_deref()
+            .is_some_and(|blob| !delta_stage::default_handler_slots(blob))
+    {
         let packed = pack_from_source().with_context(|| {
+            let kind = if explicit { "explicit" } else { "implicit" };
             format!(
-                "cannot compile explicit handler slots in {}",
+                "cannot compile {kind} handler slots in {}",
                 form_path.display()
             )
         })?;
@@ -12076,7 +12085,7 @@ mod tests {
         let none = |_: &str| delta_stage::Pending::No;
         let mut delta = delta_stage::Delta::for_test(&["commonmodules/m/ext/module.bsl"], &[], &[]);
         let mut edited = module();
-        assert!(delta.trim_module(root, &mut edited, &HashSet::new(), &none));
+        assert!(delta.trim_module(root, &mut edited, &HashSet::new(), &none, None));
         assert_eq!(edited.row_ids(), ["m1.0"]);
         assert_eq!(edited.row_count(), 1);
         let script = super::build_stage_source_objects_sql(
@@ -12093,12 +12102,33 @@ mod tests {
 
         let mut delta = delta_stage::Delta::for_test(&["commonmodules/m.xml"], &[], &[]);
         let mut renamed = module();
-        assert!(delta.trim_module(root, &mut renamed, &HashSet::new(), &none));
+        assert!(delta.trim_module(root, &mut renamed, &HashSet::new(), &none, None));
         assert_eq!(renamed.row_ids(), ["m1"]);
 
         let mut delta = delta_stage::Delta::for_test(&[], &[], &[]);
         let mut unchanged = module();
-        assert!(!delta.trim_module(root, &mut unchanged, &HashSet::new(), &none));
+        assert!(!delta.trim_module(root, &mut unchanged, &HashSet::new(), &none, None));
+
+        let files = ["commonmodules/m.xml", "commonmodules/m/ext/module.bsl"];
+        let mut delta = delta_stage::Delta::for_test(&files, &[], &[]);
+        let mut candidate = module();
+        candidate.metadata_blob = crate::module_blob::deflate_raw(b"descriptor").unwrap();
+        candidate.module_blob = crate::module_blob::deflate_raw(b"module").unwrap();
+        let stored = std::collections::HashMap::from([
+            (
+                "m1".into(),
+                std::sync::Arc::new(candidate.metadata_blob.clone()),
+            ),
+            (
+                "m1.0".into(),
+                std::sync::Arc::new(candidate.module_blob.clone()),
+            ),
+        ]);
+        let mut changed = candidate.clone();
+        assert!(!delta.trim_module(root, &mut candidate, &HashSet::new(), &none, Some(&stored)));
+        changed.module_blob = crate::module_blob::deflate_raw(b"modified").unwrap();
+        assert!(delta.trim_module(root, &mut changed, &HashSet::new(), &none, Some(&stored)));
+        assert_eq!(changed.row_ids(), ["m1.0"]);
     }
 
     fn test_common_module_stage_object(
