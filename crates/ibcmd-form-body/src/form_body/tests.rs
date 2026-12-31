@@ -3311,6 +3311,62 @@ fn embedded_spreadsheet_attribute_with_web_ordinal(ordinal: &str) -> FormAttribu
 }
 
 #[test]
+fn gantt_level_reads_localized_format_and_rejects_incomplete_items() {
+    let level = r#"{8,50,1,1,{4,0,{0},2,1,0,e5cabe59-d992-4d31-8086-3116931aff81,0},{3,0,{12632256}},1,{1,1,{"en","A & B"}},{0,{1,0,0}},{3,4,{0}},{3,4,{0}},1}"#;
+    let scale = format!("{{3,0,1,{level},0,{{3,4,{{0}}}},{{3,4,{{0}}}},0}}");
+    let render = |raw: &str| form_gantt_chart_time_scale_xml(raw, &BTreeMap::new(), 0);
+    let xml = render(&scale).unwrap();
+    assert!(xml.contains("<d4p1:dayFormatRule>MonthDay</d4p1:dayFormatRule>"));
+    assert!(xml.contains("<v8:content>A &amp; B</v8:content>"));
+    for invalid in [
+        scale.replace("{1,1,{", "{1,2,{"),
+        scale.replace("},1,{1,1,", "},9,{1,1,"),
+        scale.replace("50,1,1,", "50,1,0,"),
+    ] {
+        assert!(render(&invalid).is_none());
+    }
+}
+
+fn schedule_attribute(columns: &str, bag: &str) -> FormAttribute {
+    let raw = format!(
+        r##"{{9,{{1}},0,"Schedule",{{1,0}},{{"Pattern",{{"#",{GANTT_CHART_TYPE_UUID}}}}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0,0,{columns},{bag},{{0,0}}}}"##
+    );
+    parse_form_attribute(&raw, &BTreeMap::new(), &BTreeMap::new()).unwrap()
+}
+
+#[test]
+fn gantt_design_follows_the_declared_columns() {
+    let column = r#"1,{5,2,0,"Label",{1,0},{"Pattern",{"S"}},{0,0},{0,0},{0,0},0}"#;
+    let design = include_str!(
+        "../../../../tests/fixtures/native-evidence/8.3.27.2214/form-gantt-chart-uh/raw/palette32-single-border.txt"
+    );
+    let attribute = schedule_attribute(column, design.trim());
+    assert_eq!(attribute.columns.len(), 1);
+    let xml = format_form_attributes_section_xml(&[attribute], &FormAttributesSection::default())
+        .unwrap();
+    assert!(xml.contains(&render_form_gantt_chart_settings_value(design).unwrap()));
+    let empty = schedule_attribute(column, "{0,0}");
+    assert!(empty.design_time_settings.is_none());
+}
+
+#[test]
+fn unreadable_gantt_settings_fail_preflight_and_publication() {
+    let empty = schedule_attribute("0", "{0,0}");
+    assert!(
+        format_form_attributes_section_xml(&[empty], &FormAttributesSection::default()).is_ok()
+    );
+    let broken = schedule_attribute("0", r#"{0,1,"GanttChart",{0}}"#);
+    assert!(matches!(
+        preflight_form_writer_paths(&[], None, std::slice::from_ref(&broken)),
+        Err(FormSchemaWriteError::UnsupportedChartSettings { .. })
+    ));
+    assert!(matches!(
+        format_form_attributes_section_xml(&[broken], &FormAttributesSection::default()),
+        Err(FormSchemaWriteError::UnsupportedChartSettings { attribute }) if attribute == "Schedule"
+    ));
+}
+
+#[test]
 fn rejects_unknown_embedded_spreadsheet_web_colours_before_xml_publication() {
     let known = embedded_spreadsheet_attribute_with_web_ordinal("124");
     let known_xml =

@@ -24,7 +24,8 @@
 //! evidence where they have it; the ERP УХ corpus (27 attributes, all saved by
 //! Designer) is the rest:
 //!
-//! - the record version is `74` and the scale-id list holds the ex-series id
+//! - the record version is `74`, or `75` for localized Gantt levels in forms.
+//!   The scale-id list holds the ex-series id
 //!   and every real series id (`1+N`), a repeated id once;
 //! - a border's member 5 is `0`, and its style uuid is the palette uuid,
 //!   except a form's chart border (`chBorder`) that is not `WithoutBorder`,
@@ -188,7 +189,7 @@ pub fn chart_value(settings_xml: &str, host: ChartHost) -> Result<String> {
 }
 
 fn encode_chart(root: &XmlNode, host: ChartHost) -> Result<String> {
-    let record = chart_record(root, host)?;
+    let record = chart_record(root, host, false)?;
     Ok(format!(
         "{{0,1,\"Chart\",{{\"#\",{CHART_VALUE_TYPE_UUID},{{11}},{record}}}}}"
     ))
@@ -375,7 +376,7 @@ const CHART_TYPES: &[(&str, &str)] = &[
 /// elements (a `Chart` attribute's `<Settings>`, a Gantt chart's
 /// `<d4p1:chart>`).
 #[allow(clippy::too_many_lines)]
-fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
+fn chart_record(node: &XmlNode, host: ChartHost, revision_75: bool) -> Result<String> {
     let mut c = Children::chart(node)?;
     let series_cur_id = integer(c.required("seriesCurId")?)?;
     let points_cur_id = integer(c.required("pointsCurId")?)?;
@@ -857,7 +858,7 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
     }
 
     let mut data: Vec<String> = vec![
-        "74".to_string(),
+        if revision_75 { "75" } else { "74" }.to_string(),
         series_cur_id,
         points_cur_id,
         is_series_design.to_string(),
@@ -884,6 +885,9 @@ fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
         ));
     }
     data.extend(tail);
+    if revision_75 {
+        data.extend(ibcmd_form_schema::FormChartColorTailLayout::GANTT_COLORS.map(String::from));
+    }
     Ok(format!("{{{}}}", data.join(",")))
 }
 
@@ -1273,11 +1277,15 @@ const TIME_MEASURES: &[(&str, &str)] = &[
 /// `textPlacement` (18 of the 18 ERP УХ records).
 fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
     let mut c = Children::chart(node)?;
-    let chart = chart_record(c.required("chart")?, host)?;
+    let chart_node = c.required("chart")?;
     let points = gantt_series_like(c.required("points")?, true)?;
     let series = gantt_series_like(c.required("series")?, false)?;
     let draw_empty = boolean(c.required("drawEmpty")?)?;
-    let time_scale = gantt_time_scale(c.required("timeScale")?)?;
+    let (time_scale, localized_levels) = gantt_time_scale(c.required("timeScale")?, host)?;
+    // XML omits the storage revision. Use the measured revision 75 layout
+    // for localized form levels and keep the existing layout for other hosts.
+    let revision_75 = host == ChartHost::FormAttribute && localized_levels;
+    let chart = chart_record(chart_node, host, revision_75)?;
     let keep_scale_variant = code(
         c.required("keepScaleVariant")?,
         &[("AllData", "2"), ("Auto", "3")],
@@ -1365,7 +1373,12 @@ fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
         text_placement.into(),
         "0".into(),
     ];
-    Ok(format!("{{{}}}", members.join(",")))
+    let wrapper = format!("{{{}}}", members.join(","));
+    Ok(if revision_75 {
+        crate::form::load_8_5_1::up_convert_primitives_8_5_1_in_place(&wrapper)
+    } else {
+        wrapper
+    })
 }
 
 /// `<d4p1:points>` and `<d4p1:series>`: `{1|0,{3,0,1,0,<value>,<cache>,
@@ -1422,12 +1435,9 @@ fn gantt_series_like(node: &XmlNode, is_points: bool) -> Result<String> {
     })
 }
 
-/// `<d4p1:timeScale>`: `{3,0,<level count>,<level>…,0,<backColor>,
-/// <textColor>,0}`, a level `{8,<measure>,1,1,<line>,{3,0,{12632256}},3,
-/// {1,0},{0,{1,0,0}},{3,4,{0}},{3,4,{0}},1}`. Only the measure and the line
-/// vary over the corpus; every other member is the literal the decoder
-/// validates, and member 3 -- which it does not read -- is `1` on all 18.
-fn gantt_time_scale(node: &XmlNode) -> Result<String> {
+/// The time scale and whether any level carries a localized format.
+fn gantt_time_scale(node: &XmlNode, host: ChartHost) -> Result<(String, bool)> {
+    let mut localized_levels = false;
     let mut c = Children::chart(node)?;
     exact(c.required("placement")?, "Top")?;
     let mut levels = Vec::new();
@@ -1435,24 +1445,20 @@ fn gantt_time_scale(node: &XmlNode) -> Result<String> {
         let mut l = Children::chart(level)?;
         let measure = code(l.required("measure")?, TIME_MEASURES)?;
         exact(l.required("interval")?, "1")?;
-        // The form exporter publishes only `true`/`MonthDayWeekDay` here and
-        // refuses anything else through the round-trip check; a template's
-        // exporter reads both members (`show`, and `dayFormatRule` `WeekDay`
-        // 2 / `MonthDayWeekDay` 3).
         let show = boolean(l.required("show")?)?;
         let level_line = line(l.required("line")?)?;
         exact(l.required("scaleColor")?, "#C0C0C0")?;
-        let day_format_rule = match leaf(l.required("dayFormatRule")?)?.trim() {
-            "WeekDay" => "2",
-            "MonthDayWeekDay" => "3",
-            other => bail!(
-                "<d4p1:dayFormatRule> spells {other}, which the chart writer has not measured"
-            ),
+        let rules = match host {
+            ChartHost::FormAttribute => ibcmd_form_schema::FormGanttLevel::DAY_RULES,
+            ChartHost::SpreadsheetTemplate => &[("WeekDay", "2"), ("MonthDayWeekDay", "3")],
         };
+        let day_format_rule = code(l.required("dayFormatRule")?, rules)?;
         // Member 7 is the level's localized `<format>` (`{1,0}` when empty),
         // the slot the template exporter reads it from (crates/ibcmd-moxel);
         // Управление задачами `пмГант_ГантДиаграмма` spells `ДФ=ММММ`.
-        let level_format = localized(l.required("format")?)?;
+        let format = l.required("format")?;
+        let level_format = localized(format)?;
+        localized_levels |= !format.children.is_empty();
         let mut labels = Children::chart(l.required("labels")?)?;
         exact(labels.required("ticks")?, "0")?;
         labels.finish()?;
@@ -1481,11 +1487,12 @@ fn gantt_time_scale(node: &XmlNode) -> Result<String> {
         .filter(|level| *level < levels.len())
         .ok_or_else(|| anyhow!("<d4p1:currentLevel> {current_level} names no level"))?;
     c.finish()?;
-    Ok(format!(
+    let scale = format!(
         "{{3,0,{},{},0,{back_color},{text_color},{current}}}",
         levels.len(),
         levels.join(",")
-    ))
+    );
+    Ok((scale, localized_levels))
 }
 
 /// `<d4p1:gaugeQualityBands>`: `{1,N,<band>×N,<useTextStr>,<useTooltipStr>}`,
@@ -2617,6 +2624,82 @@ mod tests {
             let written = format_form_embedded_chart(element(native))
                 .unwrap_or_else(|error| panic!("{name}: {error:#}"));
             assert_eq!(written, flat(raw), "{name}");
+        }
+    }
+
+    #[test]
+    fn localized_gantt_levels_round_trip_with_the_revision_75_color_tail() {
+        let (_, raw, native) = SAVED_GANTT_CHARTS[0];
+        let format_xml = [
+            "<d4p1:format>",
+            "\t<v8:item>",
+            "\t\t<v8:lang>en</v8:lang>",
+            "\t\t<v8:content>A &amp; B</v8:content>",
+            "\t</v8:item>",
+            "\t<v8:item>",
+            "\t\t<v8:lang>fr</v8:lang>",
+            "\t\t<v8:content>C</v8:content>",
+            "\t</v8:item>",
+            "</d4p1:format>",
+        ]
+        .join("\r\n\t\t\t\t\t\t");
+        for (rule, code) in [("MonthDay", "1"), ("MonthDayWeekDay", "3")] {
+            let xml = crlf(native)
+                .replace("MonthDayWeekDay", rule)
+                .replace("<d4p1:format/>", &format_xml);
+            let original = flat(raw).replace(
+                "{3,0,{12632256}},3,{1,0},",
+                &format!(r#"{{3,0,{{12632256}}}},{code},{{1,2,{{"en","A & B"}},{{"fr","C"}}}},"#),
+            );
+            let colors = ",{3,3,{-10}}".repeat(4) + &",{3,4,{0}}".repeat(4);
+            let points = "}},{1,{3,0,1,0,";
+            let revised = original.replacen("{74,", "{75,", 1);
+            let expected = revised.replacen(points, &(colors + points), 1);
+            let expected = crate::form::load_8_5_1::up_convert_primitives_8_5_1_in_place(&expected);
+            let written = format_form_embedded_gantt_chart(element(&xml)).unwrap();
+            assert_eq!(parse(&written), parse(&expected));
+            assert_eq!(
+                ibcmd_form_body::form_body::render_form_gantt_chart_settings_value(&expected)
+                    .unwrap(),
+                xml
+            );
+        }
+    }
+
+    #[test]
+    fn spreadsheet_gantt_keeps_its_own_day_rules_and_revision() {
+        let (_, _, native) = SAVED_GANTT_CHARTS[0];
+        let settings = element(native).replace(
+            "<d4p1:format/>",
+            "<d4p1:format><v8:item><v8:lang>en</v8:lang><v8:content>X</v8:content></v8:item></d4p1:format>",
+        );
+        let write = |rule: &str| {
+            super::gantt_chart_value(
+                &settings.replace("MonthDayWeekDay", rule),
+                super::ChartHost::SpreadsheetTemplate,
+            )
+        };
+        let sheet = write("WeekDay").unwrap();
+        assert!(sheet.contains("{0,{11},{74,"));
+        assert!(sheet.contains(r#"},2,{1,1,{"en","X"}}"#));
+        assert!(write("MonthDay").is_err());
+    }
+
+    #[test]
+    fn gantt_empty_format_keeps_older_wrapper_and_chart_revisions_readable() {
+        let (_, raw, native) = SAVED_GANTT_CHARTS[0];
+        let original = flat(raw);
+        let shorter = original
+            .replacen("{74,", "{73,", 1)
+            .replace(",0,0,0,0,0,0}},{1,{3,0,1,0,", "}},{1,{3,0,1,0,");
+        for (revision, suffix) in [("18", ",0,0}}}"), ("17", ",{0,0,0},0,0,1,0,0}}}")] {
+            let prefix = shorter.strip_suffix(suffix).unwrap();
+            let old = prefix.replacen("{19,{0,{11}", &format!("{{{revision},{{0,{{11}}"), 1);
+            let old = old + "}}}";
+            assert_eq!(
+                ibcmd_form_body::form_body::render_form_gantt_chart_settings_value(&old).unwrap(),
+                crlf(native)
+            );
         }
     }
 

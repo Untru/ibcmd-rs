@@ -1647,6 +1647,12 @@ pub enum FormSpreadsheetDocumentSettings {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
+pub enum FormDesignTimeSettings {
+    Xml(String),
+    UnsupportedChart,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FormAttribute {
     pub id: String,
     pub name: String,
@@ -1666,7 +1672,7 @@ pub struct FormAttribute {
     pub functional_options: Vec<String>,
     pub settings: Option<FormDynamicListSettings>,
     pub spreadsheet_document_settings: Option<FormSpreadsheetDocumentSettings>,
-    pub design_time_settings: Option<String>,
+    pub design_time_settings: Option<FormDesignTimeSettings>,
     pub type_description_settings: Option<Vec<ConstantValueType>>,
     /// The field-map ids of a dynamic list whose field name is outside the
     /// list's resolvable-field universe. The platform marks a path onto one of
@@ -2531,6 +2537,9 @@ pub enum FormSchemaWriteError {
     WriterRule(WriterRuleLookupError),
     CanonicalDcs(CanonicalDcsSettingsAdapterError),
     DcsSettingsChildren(DcsSettingsChildrenError),
+    UnsupportedChartSettings {
+        attribute: String,
+    },
     UnsupportedSpreadsheetDocumentSettings {
         attribute: String,
         diagnostic: ibcmd_moxel::MxlDiagnostic,
@@ -2763,7 +2772,7 @@ fn preflight_form_writer_paths_with_dcs_profiles(
     target_profile: &ProfileId,
 ) -> Result<(), FormSchemaWriteError> {
     for attribute in attributes {
-        validate_form_spreadsheet_document_settings(attribute)?;
+        validate_form_embedded_settings(attribute)?;
     }
     validate_form_writer_policy_availability_trees(child_items, auto_command_bar_child_items)?;
     preflight_form_choice_parameter_writer_paths(child_items)?;
@@ -5126,6 +5135,18 @@ fn parse_form_attribute_with_dcs_type_index(
         .get(15 + column_count)
         .map(|field| parse_form_reference_list(field, object_refs))
         .unwrap_or_default();
+    let chart = matches!(
+        value_types.as_slice(),
+        [ConstantValueType::Reference { reference }]
+            if reference == FORM_CHART_TYPE_REFERENCE || reference == FORM_GANTT_CHART_TYPE_REFERENCE
+    );
+    // A chart's design follows the declared columns, including any that
+    // the column decoder could not resolve. Never read a column as a bag.
+    let settings_bag = if chart && column_count != 0 {
+        ibcmd_form_schema::InitialFormAttribute::from_raw(&fields).map(|record| record.settings)
+    } else {
+        settings_bag
+    };
     let settings = settings_bag.and_then(|field| {
         parse_form_dynamic_list_settings_with_dcs_type_index(field, object_refs, dcs_type_index)
     });
@@ -5139,6 +5160,17 @@ fn parse_form_attribute_with_dcs_type_index(
             .or_else(|| parse_form_flowchart_settings_xml(field, &value_types, object_refs, 3))
             .or_else(|| parse_form_planner_settings_xml(field, &value_types, object_refs, 3))
     });
+    let design_time_settings = match design_time_settings {
+        Some(xml) => Some(FormDesignTimeSettings::Xml(xml)),
+        None if chart
+            && settings_bag.is_none_or(|field| {
+                form_chart_compact(field) != ibcmd_form_schema::EMPTY_CHART_SETTINGS
+            }) =>
+        {
+            Some(FormDesignTimeSettings::UnsupportedChart)
+        }
+        None => None,
+    };
     let mut use_always = parse_form_attribute_direct_use_always(
         &name,
         id,
@@ -5179,7 +5211,7 @@ fn parse_form_attribute_with_dcs_type_index(
         }
     }
     use_always.sort();
-    let type_description_settings = fields.get(14).and_then(|field| {
+    let type_description_settings = settings_bag.and_then(|field| {
         parse_form_type_description_settings(field, type_index, extension_export)
     });
     // The same resolvable-field universe `<UseAlways>` is measured against,
@@ -9964,9 +9996,15 @@ pub fn parse_form_spreadsheet_document_settings(
     extract_moxel_document_inner_xml(&document_xml).map(FormSpreadsheetDocumentSettings::Xml)
 }
 
-fn validate_form_spreadsheet_document_settings(
-    attribute: &FormAttribute,
-) -> Result<(), FormSchemaWriteError> {
+fn validate_form_embedded_settings(attribute: &FormAttribute) -> Result<(), FormSchemaWriteError> {
+    if matches!(
+        attribute.design_time_settings,
+        Some(FormDesignTimeSettings::UnsupportedChart)
+    ) {
+        return Err(FormSchemaWriteError::UnsupportedChartSettings {
+            attribute: attribute.name.clone(),
+        });
+    }
     if let Some(FormSpreadsheetDocumentSettings::Unsupported { diagnostic }) =
         &attribute.spreadsheet_document_settings
     {
@@ -38381,7 +38419,7 @@ fn format_form_attributes_items_xml_with_dcs_profiles(
 ) -> Result<String, FormSchemaWriteError> {
     let mut xml = String::new();
     for attribute in attributes {
-        validate_form_spreadsheet_document_settings(attribute)?;
+        validate_form_embedded_settings(attribute)?;
         xml.push_str(&format!(
             "\t\t<Attribute name=\"{}\" id=\"{}\">\r\n",
             escape_xml_text(&attribute.name),
@@ -38618,7 +38656,9 @@ fn format_form_attributes_items_xml_with_dcs_profiles(
                 "\t\t\t\t",
             ));
             xml.push_str("\t\t\t</Settings>\r\n");
-        } else if let Some(design_time_settings) = &attribute.design_time_settings {
+        } else if let Some(FormDesignTimeSettings::Xml(design_time_settings)) =
+            &attribute.design_time_settings
+        {
             xml.push_str(design_time_settings);
         } else if let Some(type_description_settings) = &attribute.type_description_settings {
             if type_description_settings.is_empty() {
@@ -40458,67 +40498,32 @@ fn form_gantt_time_measure(code: &str) -> Option<&'static str> {
 ///
 /// The level record is `{8,<measure>,<interval>,<show>,<line>,<scaleColor>,
 /// <dayFormatRule>,<format>,<labels>,<backColor>,<textColor>,
-/// <showPereodicalLabels>}`. Only `measure` varies over the 20 levels the 19
-/// records carry; every other member holds the same value on all 20 and is
-/// validated as that literal, so a level that differs is refused rather than
-/// published at a guess.
+/// <showPereodicalLabels>}`. Revision 75 designs also carry localized
+/// formats and distinguish MonthDay from MonthDayWeekDay.
 fn form_gantt_chart_time_scale_xml(
     field: &str,
     object_refs: &BTreeMap<String, String>,
     indent: usize,
 ) -> Option<String> {
+    use ibcmd_form_schema::FormGanttLevel;
+
     let tab = "\t".repeat(indent);
     let inner = "\t".repeat(indent + 1);
-    let leaf = "\t".repeat(indent + 2);
     let fields = split_1c_braced_fields(field.trim(), 0)?;
-    let level_count: usize = fields.get(2)?.trim().parse().ok()?;
-    if fields.len() != 7 + level_count
-        || level_count == 0
-        || fields.first()?.trim() != "3"
-        || fields.get(1)?.trim() != "0"
-        || fields.get(3 + level_count)?.trim() != "0"
-        || fields.get(6 + level_count)?.trim() != "0"
-    {
-        return None;
-    }
+    let scale = ibcmd_form_schema::FormGanttTimeScale::read(&fields)?;
     let mut xml =
         format!("{tab}<d4p1:timeScale>\r\n{inner}<d4p1:placement>Top</d4p1:placement>\r\n");
-    for offset in 0..level_count {
-        let level = split_1c_braced_fields(fields.get(3 + offset)?.trim(), 0)?;
-        if level.len() != 12
-            || level.first()?.trim() != "8"
-            || level.get(2)?.trim() != "1"
-            || form_chart_compact(level.get(5)?) != "{3,0,{12632256}}"
-            || level.get(6)?.trim() != "3"
-            || form_chart_compact(level.get(7)?) != "{1,0}"
-            || form_chart_compact(level.get(8)?) != "{0,{1,0,0}}"
-            || form_chart_compact(level.get(9)?) != "{3,4,{0}}"
-            || form_chart_compact(level.get(10)?) != "{3,4,{0}}"
-            || level.get(11)?.trim() != "1"
-        {
-            return None;
-        }
-        let measure = form_gantt_time_measure(level.get(1)?)?;
-        xml.push_str(&format!(
-            "{inner}<d4p1:level>\r\n\
-{leaf}<d4p1:measure>{measure}</d4p1:measure>\r\n\
-{leaf}<d4p1:interval>1</d4p1:interval>\r\n\
-{leaf}<d4p1:show>true</d4p1:show>\r\n"
-        ));
-        xml.push_str(&form_chart_line_xml("line", level.get(4)?, indent + 2)?);
-        xml.push_str(&format!(
-            "{leaf}<d4p1:scaleColor>#C0C0C0</d4p1:scaleColor>\r\n\
-{leaf}<d4p1:dayFormatRule>MonthDayWeekDay</d4p1:dayFormatRule>\r\n\
-{leaf}<d4p1:format/>\r\n\
-{leaf}<d4p1:labels>\r\n{leaf}\t<d4p1:ticks>0</d4p1:ticks>\r\n{leaf}</d4p1:labels>\r\n\
-{leaf}<d4p1:backColor>auto</d4p1:backColor>\r\n\
-{leaf}<d4p1:textColor>auto</d4p1:textColor>\r\n\
-{leaf}<d4p1:showPereodicalLabels>true</d4p1:showPereodicalLabels>\r\n\
-{inner}</d4p1:level>\r\n"
-        ));
+    for raw in scale.levels {
+        let level = split_1c_braced_fields(raw.trim(), 0)?;
+        let level = FormGanttLevel::read(&level, form_chart_compact)?;
+        let measure = form_gantt_time_measure(level.measure)?;
+        let values = parse_form_localized_strings_complete(level.format)?;
+        let format = format_form_localized_section("d4p1:format", &values, indent + 2);
+        let line = form_chart_line_xml("line", level.line, indent + 2)?;
+        level.emit(&mut xml, &inner, measure, &line, &format);
     }
-    let back_color = form_chart_color(fields.get(4 + level_count)?, object_refs)?;
-    let text_color = form_chart_color(fields.get(5 + level_count)?, object_refs)?;
+    let back_color = form_chart_color(scale.back_color, object_refs)?;
+    let text_color = form_chart_color(scale.text_color, object_refs)?;
     xml.push_str(&format!(
         "{inner}<d4p1:transparent>false</d4p1:transparent>\r\n\
 {inner}<d4p1:backColor>{back_color}</d4p1:backColor>\r\n\
