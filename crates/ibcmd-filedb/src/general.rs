@@ -141,7 +141,7 @@ fn validate_index_length(field: &Field, component: &crate::IndexField) -> Result
 }
 
 /// RV columns precede the schema's remaining columns in physical records.
-fn layout(table: &Table) -> Vec<(usize, usize)> {
+pub(crate) fn layout(table: &Table) -> Vec<(usize, usize)> {
     let mut result = vec![(0, 0); table.fields.len()];
     let mut offset = 1;
     for versions in [true, false] {
@@ -655,6 +655,17 @@ pub(crate) fn verify(pager: &mut Pager<'_>, table: &Table, collation: Collation)
         return Ok(0);
     }
     let rows = read_numbered(pager, table)?;
+    verify_numbered(pager, table, collation, &rows)
+}
+
+/// A projection suffices if it includes every indexed field at its schema
+/// position. In particular an image table need not load its DATA chains.
+pub(crate) fn verify_numbered(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    collation: Collation,
+    rows: &[(u32, Row)],
+) -> Result<usize> {
     let object = Object::open(pager, table.index_page)?.read_all(pager)?;
     let mut count = 0;
     let mut pages = BTreeSet::from([0]);
