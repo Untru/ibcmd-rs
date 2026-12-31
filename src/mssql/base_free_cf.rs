@@ -79,6 +79,7 @@ pub(crate) fn bootstrap_patch(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
     templates: Vec<BootstrapTemplate>,
+    warnings: &mut Vec<crate::extension::build::BuildIssue>,
 ) -> Result<(StoragePatch, usize, BTreeMap<StorageKey, BootstrapTemplate>)> {
     let mut owners = BTreeMap::new();
     for template in templates {
@@ -89,9 +90,10 @@ pub(crate) fn bootstrap_patch(
     }
     let mut bodies = BTreeMap::new();
     let (patch, retained) = build_patch(|| {
-        let stage =
+        let mut stage =
             super::empty_stage::prepare_cf_bootstrap(root, source_version.as_str(), &owners)?;
-        for object in &stage.objects {
+        for object in &mut stage.objects {
+            warnings.append(&mut object.warnings);
             if let Some(template) = owners.remove(&object.xml) {
                 let key = StorageKey::new(&format!("{}.0", object.uuid))?;
                 if bodies.insert(key, template).is_some() {

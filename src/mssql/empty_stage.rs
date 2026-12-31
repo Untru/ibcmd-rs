@@ -519,7 +519,32 @@ pub(crate) fn prepare_empty_object(
     path: &Path,
     keep_plain: bool,
 ) -> EmptyStageObject {
-    prepare_object(context, path, keep_plain, false)
+    prepare_object(context, path, keep_plain, false, false)
+}
+
+/// Bootstrap has no readback comparison. Inspect the very bytes passed to
+/// the form writer, including the dialect inherited from the descriptor.
+pub(super) struct BootstrapWarnings<'a> {
+    pub root: &'a Path,
+    pub issues: &'a mut Vec<crate::extension::build::BuildIssue>,
+}
+
+impl BootstrapWarnings<'_> {
+    pub(super) fn form(self, path: &Path, xml: &[u8], adopted: bool) {
+        let Some(projection) =
+            ibcmd_form_writer::project_form_handler_slots_with_losses(xml, adopted)
+        else {
+            return;
+        };
+        let element = relative_of(self.root, path);
+        if let Some(message) = super::stage_guard::handler_warning(&element, &projection) {
+            self.issues.push(crate::extension::build::BuildIssue {
+                code: "form_handler_dropped",
+                element,
+                message,
+            });
+        }
+    }
 }
 
 fn prepare_object(
@@ -527,6 +552,7 @@ fn prepare_object(
     path: &Path,
     keep_plain: bool,
     stream_template: bool,
+    bootstrap: bool,
 ) -> EmptyStageObject {
     let relative = relative_of(&context.root, path);
     // The writers' existence probes answer from the tree's list.
@@ -685,6 +711,10 @@ fn prepare_object(
                     &properties,
                     source,
                     &axes,
+                    bootstrap.then_some(BootstrapWarnings {
+                        root: &context.root,
+                        issues: &mut object.warnings,
+                    }),
                 )
             });
             stage_timing::record(started, family.label(), &kind, &relative);
@@ -967,7 +997,13 @@ fn prepare_stage(
     // One task per source XML, each mostly waiting for its files: the
     // file-bound pool, heaviest first.
     let objects = map_heaviest_first(root, &paths, |path| {
-        prepare_object(&context, path, false, streams_body(path))
+        prepare_object(
+            &context,
+            path,
+            false,
+            streams_body(path),
+            bootstrap_templates.is_some(),
+        )
     })?;
     if stage_timing::enabled() {
         eprintln!(

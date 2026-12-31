@@ -11,7 +11,7 @@ use crate::{
     compiler::artifact::{PackageIntent, discover_source_package, validate_output_intent},
     legacy_version::InfobaseConfigSourceVersion as Version,
     metadata_model::xml::{Element, MetadataXml},
-    mssql::{base_free_cf::base_free_entries, strict_source_content_equal},
+    mssql::{base_free_cf::base_free_entries, strict_import_content_equal},
     mssql_dump::{
         config_save::{write_rows_cf_guarded_with_policy, write_rows_cfe_with_policy},
         export_verified_ordinary_cf_entries_to_source,
@@ -38,6 +38,8 @@ struct ImportOutReport {
     elements: usize,
     bytes_written: u64,
     cleanup_warning: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 /// Keep the source preimage check separate from output ownership checks:
@@ -135,7 +137,7 @@ fn compare_complete_tree(
     copy: &Path,
     rendered: &Path,
     paths: &std::collections::BTreeSet<PathBuf>,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, Vec<String>)> {
     let inventory = Path::new("ConfigDumpInfo.xml");
     let mut expected = source.witness.file_digests();
     expected.remove(inventory);
@@ -153,12 +155,13 @@ fn compare_source_files(
     expected: BTreeMap<PathBuf, (u64, [u8; 32])>,
     actual: BTreeMap<PathBuf, (u64, [u8; 32])>,
     kind: &str,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, Vec<String>)> {
     ensure!(
         actual.keys().eq(expected.keys()),
         "compiled {kind} source paths differ from the complete input"
     );
     let mut identical = 0;
+    let mut warnings = Vec::new();
     for (path, expected_digest) in &expected {
         crate::cancel::check()?;
         if actual.get(path) == Some(expected_digest) {
@@ -174,6 +177,7 @@ fn compare_source_files(
                 && actual.get(path) == Some(&digest(&rendered_bytes)),
             "source comparison bytes changed: {relative}"
         );
+        let mut warning = None;
         let same = if kind == "CFE"
             && path
                 .extension()
@@ -185,7 +189,7 @@ fn compare_source_files(
             // XML comparison, but do not infer its ordinary-only rewrites.
             ibcmd_xml::equal_ignoring_source_formatting(&rendered_bytes, &source_bytes)
         } else {
-            strict_source_content_equal(relative, &rendered_bytes, &source_bytes)
+            strict_import_content_equal(relative, &rendered_bytes, &source_bytes, &mut warning)
                 || (kind == "CF"
                     && relative == "Configuration.xml"
                     && ibcmd_xml::metadata::matches_configuration_reader_edition(
@@ -194,8 +198,9 @@ fn compare_source_files(
                     ))
         };
         ensure!(same, "compiled {kind} differs at {relative}");
+        warnings.extend(warning);
     }
-    Ok((expected.len(), identical))
+    Ok((expected.len(), identical, warnings))
 }
 
 fn is_cfe_output(path: &Path) -> bool {
@@ -401,7 +406,7 @@ fn build_cfe(
                 !actual.contains_key(Path::new("ConfigDumpInfo.xml")),
                 "standalone CFE readback emitted database inventory"
             );
-            let (files, identical) =
+            let (files, identical, _) =
                 compare_source_files(&copy, &rendered, expected, actual, "CFE")?;
             Ok((archive.rows, version, files, identical))
         })?;
@@ -432,6 +437,7 @@ fn build_cfe(
         elements: receipt.elements,
         bytes_written: receipt.bytes_written,
         cleanup_warning,
+        warnings: Vec::new(),
     })
 }
 
@@ -457,7 +463,7 @@ fn build(
     require_disjoint(&source.root, &destination)?;
     absent(&destination)?;
     let _engine = ibcmd_cancel::engine();
-    let (rows, version, files, identical) =
+    let (rows, version, files, identical, warnings) =
         with_private_payload(request.common.temp.as_deref(), |scratch| {
             let copy = scratch.join("source");
             source.copy(&copy)?;
@@ -492,8 +498,9 @@ fn build(
                 &rendered,
                 version,
             )?;
-            let (files, identical) = compare_complete_tree(source, &copy, &rendered, &paths)?;
-            Ok((rows, version, files, identical))
+            let (files, identical, warnings) =
+                compare_complete_tree(source, &copy, &rendered, &paths)?;
+            Ok((rows, version, files, identical, warnings))
         })?;
     let mut custody = BoundSourceOutput {
         output: custody,
@@ -522,10 +529,14 @@ fn build(
         elements: receipt.elements,
         bytes_written: receipt.bytes_written,
         cleanup_warning,
+        warnings,
     })
 }
 
 fn finish_success(report: &OutputReport, receipt: &ImportOutReport) -> i32 {
+    for warning in &receipt.warnings {
+        eprintln!("[WARN] {warning}");
+    }
     // The exclusive CF link is already committed. A late failure of the
     // independent supplemental report cannot roll back that valid artifact.
     if let Err(error) = report.write(receipt) {

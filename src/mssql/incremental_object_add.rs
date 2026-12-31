@@ -637,6 +637,7 @@ pub(super) fn try_stage_new_objects(
         }
         let elapsed = started.elapsed().as_secs_f64();
         Some(StageVerification {
+            warnings: Vec::new(),
             checked_files,
             identical_files,
             state_rows: metadata_objects

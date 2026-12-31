@@ -90,6 +90,8 @@ pub struct Preflight {
     pub files: Vec<String>,
     pub missing_references: Vec<MissingReference>,
     pub ready: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 /// Optional untrusted-input limits, retained by the plan for publication.
 /// The callback must remain valid for the whole prepare/confirm/publish lifetime.
@@ -456,6 +458,7 @@ fn prepare_locked(
         }
     }
     let ready = missing_references.is_empty();
+    let mut warnings = Vec::new();
     let rows = if ready {
         let output = scratch.join("staged.cf");
         crate::load::load_file_edit(&tree, &base, &output, version)
@@ -467,7 +470,7 @@ fn prepare_locked(
             .map(|(file_name, bytes)| crate::mssql_dump::StagedRow { file_name, bytes })
             .collect::<Vec<_>>();
         // Always verify; diagnostic environment switches cannot disable editor safety.
-        crate::mssql::verify_staged_state_locked(
+        warnings = crate::mssql::verify_staged_state_locked(
             &crate::mssql::GuardRequest {
                 kind: crate::mssql::StageKind::Patch,
                 source_root: &tree,
@@ -479,7 +482,8 @@ fn prepare_locked(
             },
             crate::mssql_dump::StateBase::Nothing,
             &staged,
-        )?;
+        )?
+        .warnings;
         let deleted = effective
             .stored_names
             .iter()
@@ -506,6 +510,7 @@ fn prepare_locked(
             target,
             files: changed,
             missing_references,
+            warnings,
             ready,
         },
         snapshot,

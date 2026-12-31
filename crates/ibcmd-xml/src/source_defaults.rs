@@ -28,7 +28,10 @@ mod extension_forms;
 mod extension_readback;
 mod handler_slots;
 pub use extension_forms::{extension_form_equal, extension_form_with_active_equal};
-pub use handler_slots::{FormHandlerListRules, project_form_handler_slots};
+pub use handler_slots::{
+    DroppedHandler, FormHandlerListRules, HandlerProjection, project_form_handler_slots,
+    project_form_handler_slots_with_losses,
+};
 mod spreadsheet_readback;
 mod structural_forms;
 pub use adopted_form_command_sets::project_inherited_table_command_sets;

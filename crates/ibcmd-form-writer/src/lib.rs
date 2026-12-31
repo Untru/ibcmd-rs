@@ -35,6 +35,7 @@ pub mod adopted_form;
 mod source_handler_slots;
 pub use source_handler_slots::{
     project_form_handler_slots, project_form_handler_slots_with_adoption,
+    project_form_handler_slots_with_losses,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

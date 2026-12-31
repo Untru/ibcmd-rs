@@ -117,8 +117,8 @@ mod stage_guard;
 // For the import into a file infobase (`crate::file_infobase`).
 pub(crate) use override_stage::deleted_row as stage_deleted_row;
 pub(crate) use stage_guard::{
-    GuardRequest, StageKind, TreeFiles, strict_source_content_equal, verify_staged_state,
-    verify_staged_state_locked, wanted as stage_guard_wanted,
+    GuardRequest, StageKind, TreeFiles, strict_import_content_equal, strict_source_content_equal,
+    verify_staged_state, verify_staged_state_locked, wanted as stage_guard_wanted,
 };
 mod stage_timing;
 
@@ -5678,6 +5678,7 @@ fn prepare_metadata_object_stage_for_files(
                 &packed_metadata.properties,
                 source,
                 &axes,
+                None,
             )?
         } else {
             // The native module roles are independently compiled. No help,
@@ -5822,7 +5823,7 @@ fn prepare_metadata_body_rows(
     let mut rows = Vec::new();
     for family in MetadataBodyFamily::ALL {
         let family_rows = prepare_metadata_body_family(
-            family, sql, database, xml_path, xml, properties, source, axes,
+            family, sql, database, xml_path, xml, properties, source, axes, None,
         );
         match family_rows {
             Ok(family_rows) => rows.extend(family_rows),
@@ -5851,11 +5852,12 @@ fn prepare_metadata_body_family(
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+    warnings: Option<empty_stage::BootstrapWarnings<'_>>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     match family {
-        MetadataBodyFamily::KindBody => {
-            prepare_metadata_kind_body_rows(sql, database, xml_path, xml, properties, source, axes)
-        }
+        MetadataBodyFamily::KindBody => prepare_metadata_kind_body_rows(
+            sql, database, xml_path, xml, properties, source, axes, warnings,
+        ),
         MetadataBodyFamily::Help => {
             prepare_object_help_body_row(sql, database, xml_path, properties, source)
         }
@@ -5882,6 +5884,7 @@ fn prepare_metadata_kind_body_rows(
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+    warnings: Option<empty_stage::BootstrapWarnings<'_>>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     match properties.kind.as_str() {
         "Style" => prepare_style_body_row(sql, database, xml_path, properties, source),
@@ -5919,9 +5922,9 @@ fn prepare_metadata_kind_body_rows(
         "ExchangePlan" => {
             prepare_exchange_plan_content_body_row(sql, database, xml_path, properties, source)
         }
-        "Form" | "CommonForm" => {
-            prepare_form_body_row(sql, database, xml_path, xml, properties, source, axes)
-        }
+        "Form" | "CommonForm" => prepare_form_body_row(
+            sql, database, xml_path, xml, properties, source, axes, warnings,
+        ),
         "Role" => prepare_role_rights_body_row(sql, database, xml_path, properties, source, axes),
         _ => Ok(Vec::new()),
     }
@@ -7175,6 +7178,7 @@ fn prepare_form_body_row(
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+    warnings: Option<empty_stage::BootstrapWarnings<'_>>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let form_path = infer_form_body_path(xml_path);
     let module_path = infer_form_module_body_path(xml_path);
@@ -7294,6 +7298,9 @@ fn prepare_form_body_row(
         (None, false)
     };
     let descriptor_adopted = crate::extension::build::form_descriptor_adopted(descriptor)?;
+    if let Some(warnings) = warnings {
+        warnings.form(&form_path, &form_xml, descriptor_adopted);
+    }
     let pack_from_source = || {
         if let Some(inherited) = inherited_form.as_deref() {
             ibcmd_form_writer::pack_native_adopted_form_with_bindings_options(
@@ -12288,6 +12295,7 @@ mod tests {
             &properties,
             None,
             &axes,
+            None,
         )
         .unwrap_err();
 
@@ -12315,6 +12323,7 @@ mod tests {
                 r#"<MetaDataObject version="{version}"><CommonForm><Properties><ObjectBelonging>Own</ObjectBelonging><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
             );
             fs::write(&metadata, &descriptor)?;
+            let mut issues = Vec::new();
             let rows = super::prepare_form_body_row(
                 &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
                 "",
@@ -12323,7 +12332,19 @@ mod tests {
                 &properties,
                 None,
                 &super::mssql_compile_axes_from_metadata_xml(descriptor.as_bytes())?,
+                Some(super::empty_stage::BootstrapWarnings {
+                    root: &root,
+                    issues: &mut issues,
+                }),
             )?;
+            if version == "2.22" {
+                assert_eq!(issues.len(), 1);
+                assert_eq!(issues[0].element, "CommonForms/Item/Ext/Form.xml");
+                assert!(issues[0].message.contains("Start"));
+                assert!(!issues[0].message.contains("Finish"));
+            } else {
+                assert!(issues.is_empty());
+            }
             let body = crate::module_blob::parse_form_body_blob(&rows[0].blob)?;
             let command = &body.trailing[2];
             assert_eq!(command.contains(r#""Start",3,0,0,"#), version == "2.20");
@@ -12372,6 +12393,7 @@ mod tests {
                     &properties,
                     None,
                     &axes,
+                    None,
                 )?;
                 let plain = String::from_utf8(crate::module_blob::inflate_raw(&rows[0].blob)?)?;
                 assert!(plain.contains(r#""Start",3,0,0,"#));
@@ -12418,6 +12440,7 @@ mod tests {
             &properties,
             None,
             &test_compile_axes(),
+            None,
         )
         .unwrap();
 
@@ -12471,6 +12494,7 @@ mod tests {
             &properties,
             None,
             &test_compile_axes(),
+            None,
         )
         .unwrap_err();
 
