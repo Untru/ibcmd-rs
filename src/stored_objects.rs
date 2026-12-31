@@ -1369,12 +1369,11 @@ impl StoredConfiguration {
             native_versions: false,
             sink: Some(sink.clone()),
         };
-        let report = if selected.is_some() {
-            crate::mssql_dump::dump_config_with_selected_validation(&args, hooks)?
-        } else if let Some(path) = requested_descriptor {
+        let report = if let (None, Some(path)) = (selected, requested_descriptor) {
             crate::mssql_dump::dump_config_with_descriptor_validation(&args, hooks, path)?
         } else {
-            dump_config_with(&args, hooks)?
+            // SQL may fetch the whole overlay even for a single object read.
+            crate::mssql_dump::dump_config_with_selected_validation(&args, hooks)?
         };
         if selected.is_some() {
             report.ensure_selected_complete()?;

@@ -153,19 +153,29 @@ fn versioned_archive(
     config_version: &str,
     body_version: &str,
 ) -> Vec<u8> {
+    let mut elements = versioned_entries(name, generation, config_version, body_version);
+    elements.push(packed(
+        SECOND_OPAQUE,
+        &format!("unrecognized clean-room body {body_version}"),
+    ));
+    write_format15_to_vec(&Format15Document::new(7, elements)).unwrap()
+}
+
+fn versioned_entries(
+    name: &str,
+    generation: u32,
+    config_version: &str,
+    body_version: &str,
+) -> Vec<Format15Element> {
     let versions = format!(
         "{{1,4,\"\",00000000-0000-0000-0000-{generation:012},\"{CONFIG}\",{config_version},\"{OPAQUE}\",{FIRST_VERSION},\"{SECOND_OPAQUE}\",{body_version}}}"
     );
     let mut elements = canonical_configuration_entries(name);
     elements.extend([
         packed(OPAQUE, "unrecognized unchanged clean-room body"),
-        packed(
-            SECOND_OPAQUE,
-            &format!("unrecognized clean-room body {body_version}"),
-        ),
         packed("versions", &versions),
     ]);
-    write_format15_to_vec(&Format15Document::new(7, elements)).unwrap()
+    elements
 }
 
 fn run(input: &Path, tree: &Path, profile: &str, flags: &[&str]) -> Output {
@@ -317,6 +327,108 @@ fn same_file_update_cannot_skip_strict_accounting_or_change_the_existing_tree() 
         before,
         "including index, .git and unindexed files"
     );
+}
+
+#[test]
+fn unstored_nil_body_allows_full_export_and_overwrite() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("nil.cf");
+    let rows = temp.0.join("rows");
+    fs::create_dir(&rows).unwrap();
+    let mut entries = canonical_configuration_entries("OfflineDemo");
+    let versions = format!(
+        r#"{{1,3,"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION},"{OPAQUE}",00000000-0000-0000-0000-000000000000}}"#
+    );
+    entries.push(packed("versions", &versions));
+    for (name, entry) in ["root", "version", CONFIG, "versions"].iter().zip(&entries) {
+        fs::write(
+            rows.join(format!("{name}__part0.bin")),
+            entry.data.as_ref().unwrap(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let cf = temp.0.join("cf");
+    let db = temp.0.join("db");
+    for flags in [&[][..], &["--overwrite"][..]] {
+        success(run(&input, &cf, "2.20", flags));
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["mssql-dump-config", "--rows-dir"])
+            .arg(&rows)
+            .args([
+                "--extract-metadata-xml",
+                "--extract-module-text",
+                "--no-binary-rows",
+                "--platform",
+                "8.3.27",
+                "-o",
+            ])
+            .arg(&db)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for tree in [&cf, &db] {
+            assert!(tree.join("Configuration.xml").is_file());
+            let info = fs::read_to_string(tree.join("ConfigDumpInfo.xml")).unwrap();
+            assert!(info.contains(CONFIG) && !info.contains(OPAQUE), "{info}");
+        }
+    }
+
+    // Same stored versions, different inventory. Reusing the old tree
+    // would also reuse any absence proofs made before the nil entry.
+    let base = temp.0.join("base.cf");
+    let mut entries = canonical_configuration_entries("OfflineDemo");
+    entries.push(packed(
+        "versions",
+        &format!(r#"{{1,2,"",{FIRST_VERSION},"{CONFIG}",{FIRST_VERSION}}}"#),
+    ));
+    fs::write(
+        &base,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let tree = temp.0.join("indexed");
+    indexed(&base, &tree, "2.20");
+    let report = success(run(&input, &tree, "2.20", &["--update"]));
+    assert_eq!(report["update"]["mode"], "full", "{report}");
+}
+
+#[test]
+fn missing_listed_body_preserves_the_tree_and_index_on_overwrite_and_update() {
+    let temp = TempDirectory::new();
+    let base = temp.0.join("base.cf");
+    fs::write(
+        &base,
+        versioned_archive("OfflineDemo", 1, FIRST_VERSION, FIRST_VERSION),
+    )
+    .unwrap();
+    let input = temp.0.join("incomplete.cf");
+    let entries = versioned_entries("OfflineDemo", 2, FIRST_VERSION, NEXT_VERSION);
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    for flag in ["--overwrite", "--update"] {
+        let tree = temp.0.join(flag);
+        indexed(&base, &tree, "2.21");
+        let before = common::files(&tree);
+        let output = run(&input, &tree, "2.21", &[flag]);
+        assert!(!output.status.success(), "{flag}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(SECOND_OPAQUE), "{flag} {error}");
+        assert_eq!(common::files(&tree), before, "{flag}");
+    }
 }
 
 #[test]

@@ -188,6 +188,16 @@ pub fn plan(
     if old.is_empty() {
         return Err("the index records no versions".to_owned());
     }
+    // An incremental export drops unchanged bodies and removes old files for
+    // changed ones. Check the whole archive while all its rows are available.
+    if let Some((_, blob)) = entries.iter().find(|(name, _)| name == "versions") {
+        let names = entries.iter().map(|(name, _)| name.clone()).collect();
+        if !crate::mssql_dump::validate_cf_inventory(blob, &names)
+            .map_err(|error| format!("{error:#}"))?
+        {
+            return Err("the archive lists unstored nil-stamped objects".to_owned());
+        }
+    }
     let new = stored_config_versions(entries).ok_or("the file records no versions")?;
     let old_ids = old.keys().collect::<BTreeSet<_>>();
     let new_ids = new.keys().collect::<BTreeSet<_>>();
@@ -247,8 +257,13 @@ pub fn update_incrementally(
             .filter(|(name, _)| !name.contains('.') || changed.contains(name))
             .collect::<Vec<_>>()
     };
-    let report =
-        crate::extension::export_entries_to_source(profile, subset, scratch, true, source_version)?;
+    let report = crate::extension::export_entries_to_source(
+        profile,
+        subset,
+        scratch,
+        false,
+        source_version,
+    )?;
     // Both subsets retain the root. A refused descriptor can be opaque,
     // so checking only failed rows would let the update advance its index.
     if let Some(reason) = report.missing_configuration_reason() {
