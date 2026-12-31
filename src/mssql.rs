@@ -7312,7 +7312,21 @@ fn prepare_form_body_row(
     // A range patch cannot preserve the 2.22 properties. Earlier dialects
     // retain the native writer ordering and stored-row fallback below.
     if ibcmd_form_writer::form::load_8_5_1::is_xml_2_22_form(&form_xml) {
-        let packed = pack_from_source().with_context(|| {
+        let packed = if base.is_none()
+            && inherited_form.is_none()
+            && !descriptor_adopted
+            && !source_listing::exists(&form_item_assets_root)
+        {
+            ibcmd_form_writer::pack_new_form_2_22(
+                &form_xml,
+                module_text.as_deref(),
+                source.map(|source| source as &dyn MetadataSource),
+                Some(native_items_root.as_path()),
+            )
+        } else {
+            pack_from_source()
+        }
+        .with_context(|| {
             format!(
                 "failed to compile 2.22 form {} ({})",
                 properties.name,
@@ -12303,6 +12317,35 @@ mod tests {
 
         assert!(error.to_string().contains("unsupported Form body"));
         assert!(error.to_string().contains("XML dialect 2.23"));
+    }
+
+    #[test]
+    fn new_form_without_services_uses_the_source_template() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("form-without-services");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        fs::write(&form, r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"/>"#)?;
+        for version in ["2.20", "2.21", "2.22"] {
+            let descriptor = format!(
+                r#"<MetaDataObject version="{version}"><CommonForm uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
+            );
+            fs::write(&metadata, &descriptor)?;
+            let xml = descriptor.as_bytes();
+            let rows = super::prepare_form_body_row(
+                &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+                "",
+                &metadata,
+                xml,
+                &super::parse_simple_metadata_xml_properties(xml)?,
+                None,
+                &super::mssql_compile_axes_from_metadata_xml(xml)?,
+            )?;
+            let body = crate::module_blob::parse_form_body_blob(&rows[0].blob)?;
+            assert!(body.layout.starts_with("{50,"), "{version}");
+            assert_eq!(body.trailing_fields, 4);
+        }
+        Ok(())
     }
 
     #[test]

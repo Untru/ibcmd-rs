@@ -44,6 +44,70 @@ pub fn requires_child_identity(tag: &str) -> bool {
     matches!(tag, "ChildItems" | "Commands")
 }
 
+/// The subset of 8.5 source XML the compact marker-50 records can retain
+/// when services are omitted. A compact table has child pairs, but compact
+/// fields and decorations have no slot for an explicit menu or tooltip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompactFormElement {
+    Root,
+    RootBar,
+    Container,
+    Named,
+    ServiceOwner,
+    Scalar,
+    Event,
+    TypeName,
+}
+
+impl CompactFormElement {
+    pub fn child(parent: &str, tag: &str) -> Option<Self> {
+        Some(match (parent, tag) {
+            ("Form", "AutoCommandBar") => Self::RootBar,
+            ("Form", "Attributes" | "Commands" | "Parameters" | "Events" | "ChildItems")
+            | ("Attribute", "Type")
+            | ("Table", "ChildItems") => Self::Container,
+            (_, "ChildItems") if form_schema::form_group_code_from_tag(parent).is_some() => {
+                Self::Container
+            }
+            ("Attributes", "Attribute")
+            | (
+                "Table",
+                "ContextMenu"
+                | "AutoCommandBar"
+                | "SearchStringAddition"
+                | "ViewStatusAddition"
+                | "SearchControlAddition",
+            ) => Self::Named,
+            ("Type", "v8:Type") => Self::TypeName,
+            ("Events", "Event") => Self::Event,
+            ("Form" | "InputField", "ReadOnly" | "Width" | "Height")
+            | ("Button", "DefaultButton")
+            | ("LabelField" | "CheckBoxField", "ShowInHeader")
+            | ("UsualGroup", "Behavior")
+            | ("Page", "ScrollOnCompress") => Self::Scalar,
+            ("ChildItems", item) if form_schema::is_form_layout_creatable_item_tag(item) => {
+                if matches!(item, "Button" | "Table" | "PictureDecoration")
+                    || FORM_FIELD_TAGS.contains(&item)
+                {
+                    Self::ServiceOwner
+                } else {
+                    Self::Named
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    pub const fn required_attributes(self) -> &'static [&'static str] {
+        match self {
+            Self::Root => &["version"],
+            Self::Event => &["name"],
+            Self::RootBar | Self::Named | Self::ServiceOwner => &["id", "name"],
+            Self::Container | Self::Scalar | Self::TypeName => &[],
+        }
+    }
+}
+
 /// ChildItems is heterogeneous. Its ordering table only lists insertion
 /// anchors. Property owners also accept the deltas taken by the fact rules.
 pub fn admits_property(tag: &str, property: &str) -> bool {

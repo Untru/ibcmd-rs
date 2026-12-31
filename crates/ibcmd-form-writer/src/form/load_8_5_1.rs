@@ -78,6 +78,80 @@ pub fn is_xml_2_22_form(xml: &[u8]) -> bool {
     form_root_declares_version(xml, "2.22")
 }
 
+// Check the original tree. The 8.5 projection removes explicit facts such
+// as ShowCommandBar and the BWA flags, and inserts defaults even on tables
+// with no services. Neither the projected tree nor a writer error proves
+// that the source fits the compact template.
+pub(crate) fn is_compact_source_form(xml: &[u8]) -> bool {
+    use ibcmd_xml::{AttributeKind, XmlNode, XmlReader};
+    use rules::CompactFormElement as Part;
+
+    let Ok(document) = XmlReader::from_slice(xml) else {
+        return false;
+    };
+    if !form_schema::FORM_ROOT_PATH.contains(&document.root().name().raw()) {
+        return false;
+    }
+    let mut pending = vec![(document.root(), Part::Root)];
+    let mut has_bar = false;
+    let mut needs_services = false;
+    while let Some((owner, part)) = pending.pop() {
+        let expected = part.required_attributes();
+        let mut count = 0;
+        for attribute in owner.attributes() {
+            match attribute.kind() {
+                AttributeKind::Ordinary(key) => {
+                    if !expected.contains(&key.raw()) || attribute.value().trim().is_empty() {
+                        return false;
+                    }
+                    count += 1;
+                }
+                AttributeKind::Namespace(None)
+                    if attribute.value() != form_schema::FORM_LOGFORM_NS =>
+                {
+                    return false;
+                }
+                AttributeKind::Namespace(_) => {}
+            }
+        }
+        if count != expected.len() {
+            return false;
+        }
+        if matches!(part, Part::Scalar | Part::TypeName | Part::Event) {
+            let [XmlNode::Text(text)] = owner.children() else {
+                return false;
+            };
+            if text.value().trim().is_empty() {
+                return false;
+            }
+            needs_services |= part == Part::TypeName
+                && text.value().trim() == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE;
+            continue;
+        }
+        for node in owner.children() {
+            match node {
+                XmlNode::Element(child) => {
+                    let Some(kind) = Part::child(owner.name().raw(), child.name().raw()) else {
+                        return false;
+                    };
+                    if kind == Part::RootBar {
+                        if has_bar {
+                            return false;
+                        }
+                        has_bar = true;
+                    }
+                    needs_services |= kind == Part::ServiceOwner;
+                    pending.push((child, kind));
+                }
+                XmlNode::Comment(_) => {}
+                XmlNode::Text(text) if text.value().trim().is_empty() => {}
+                _ => return false,
+            }
+        }
+    }
+    !has_bar || needs_services
+}
+
 /// Whether the `<Form>` root of `xml` declares the Designer XML `version`.
 fn form_root_declares_version(xml: &[u8], version: &str) -> bool {
     form_root_version(xml).is_some_and(|(value, _)| value == version)

@@ -1224,6 +1224,147 @@ fn manual_query_dynamic_list_preserves_explicitly_shadowed_duplicate_path() -> R
     Ok(())
 }
 
+// The source-only template is a compatibility contract, independent of
+// the defaults a platform import might generate for omitted services.
+mod compact_forms {
+    use anyhow::Result;
+    use ibcmd_form_writer::{
+        pack_form_body_blob_from_form_xml_base_free_through, parse_form_body_blob,
+    };
+
+    const BAR: &str = r#"<AutoCommandBar name="Bar" id="-1"/>"#;
+    const MODULE: &str = "Procedure BootstrapProbe()\nEndProcedure\n";
+
+    fn xml(version: &str, content: &str) -> String {
+        if content.is_empty() {
+            return format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"/>"#
+            );
+        }
+        let header = super::FORM_HEADER.replace("2.20", version);
+        format!("{header}{content}</Form>")
+    }
+
+    fn pack(version: &str, content: &str) -> Result<Vec<u8>> {
+        let xml = xml(version, content);
+        Ok(pack_form_body_blob_from_form_xml_base_free_through(
+            xml.as_bytes(),
+            Some(MODULE.as_bytes()),
+            None,
+        )?
+        .blob)
+    }
+
+    #[test]
+    fn empty_form_matches_the_original_four_section_body() -> Result<()> {
+        let plain = concat!(
+            "\u{feff}{4,{50,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,",
+            "1,{0},0,0,1,1,0,0,0,0,{0},{0},0,0,",
+            "\"\",\"\",0,1,\"\",2,0,0,0,0,0,3,3,0,0,2,100,1,1,0,0,0,{50,0},1},",
+            "\"Procedure BootstrapProbe()\nEndProcedure\n\",{0},{0,0},{0,0},{0}}"
+        );
+        let expected = ibcmd_module_blob::deflate_raw(plain.as_bytes())?;
+        for version in ["2.20", "2.21", "2.22"] {
+            assert_eq!(pack(version, "")?, expected, "{version}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_services_keep_the_source_template_bytes() -> Result<()> {
+        let menu = r#"<ContextMenu name="Menu" id="2"/>"#;
+        let bar = r#"<AutoCommandBar name="Commands" id="3"/>"#;
+        let mut cases = vec![
+            "<ReadOnly>true</ReadOnly>".to_owned(),
+            r#"<Events><Event name="OnOpen">BootstrapProbe</Event></Events>"#.to_owned(),
+            format!(
+                r#"{BAR}<ChildItems><Button name="Probe" id="1"><DefaultButton>true</DefaultButton></Button></ChildItems>"#
+            ),
+            format!(
+                r#"{BAR}<ChildItems><InputField name="Probe" id="1"><Width>20</Width></InputField></ChildItems>"#
+            ),
+            format!(
+                r#"{BAR}<Attributes><Attribute name="Rows" id="1"><Type><v8:Type>cfg:DynamicList</v8:Type></Type></Attribute></Attributes>"#
+            ),
+        ];
+        for (id, services) in [
+            ("1", String::new()),
+            ("1", menu.to_owned()),
+            ("0", format!("{menu}{bar}")),
+            ("1", format!("{menu}{bar}")),
+        ] {
+            cases.push(format!(
+                r#"{BAR}<ChildItems><Table name="Rows" id="{id}">{services}</Table></ChildItems>"#
+            ));
+        }
+        for tag in [
+            "InputField",
+            "LabelField",
+            "CheckBoxField",
+            "TextDocumentField",
+            "Button",
+            "PictureDecoration",
+            "Table",
+        ] {
+            cases.push(format!(
+                r#"{BAR}<ChildItems><{tag} name="Probe" id="1"/></ChildItems>"#
+            ));
+        }
+        for content in cases {
+            let expected = pack("2.20", &content)?;
+            let parsed = parse_form_body_blob(&expected)?;
+            assert!(parsed.layout.starts_with("{50,"));
+            assert_eq!(parsed.trailing_fields, 4);
+            assert_eq!(parsed.module_text, MODULE);
+            for version in ["2.21", "2.22"] {
+                let blockers = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+                    xml(version, &content).as_bytes(),
+                    true,
+                    0,
+                    false,
+                )?;
+                assert!(blockers.is_empty(), "{version} {content} {blockers:?}");
+                assert_eq!(pack(version, &content)?, expected, "{version} {content}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_menus_with_no_tooltip_need_a_slot_in_222() -> Result<()> {
+        for tag in ["InputField", "PictureDecoration"] {
+            let content = format!(
+                r#"{BAR}<ChildItems><{tag} name="Probe" id="1"><ContextMenu name="Menu" id="2"/></{tag}></ChildItems>"#
+            );
+            assert_eq!(pack("2.21", &content)?, pack("2.20", &content)?);
+            assert!(pack("2.22", &content).is_err(), "{tag}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complete_bar_keeps_the_requested_writer() -> Result<()> {
+        assert_eq!(pack("2.21", BAR)?, pack("2.20", BAR)?);
+        let modern = parse_form_body_blob(&pack("2.22", BAR)?)?;
+        assert!(ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(&modern));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_services_do_not_discard_explicit_222_properties() {
+        for content in [
+            "<FutureSetting/>",
+            "<Group>AutoScreenTypeSensitive</Group>",
+            "<ShowCommandBar>false</ShowCommandBar>",
+            r#"<ChildItems><Table name="Rows" id="1"><VerticalLinesBWA>true</VerticalLinesBWA></Table></ChildItems>"#,
+            r#"<AutoCommandBar name="Bar"/>"#,
+            r#"<Events><Event name="OnOpen" callType="After">Open</Event></Events>"#,
+        ] {
+            assert!(pack("2.22", content).is_err(), "{content}");
+        }
+    }
+}
+
 // Stored members measured on 8.5.1.1621 and 8.5.4.2145, including imports
 // with Version8_3_27. Check the physical values independently of readback.
 mod layout_85 {

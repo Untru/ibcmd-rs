@@ -1201,23 +1201,40 @@ pub fn pack_form_body_blob_from_form_xml_through(
         );
     }
     let inflated = inflate_raw(base_blob).context("failed to inflate base Form body blob")?;
-    let mut plain =
-        String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
-    if !form_xml.is_empty() {
-        let properties = adopted_form::parse_template_form(form_xml)?;
+    let plain = String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
+    let properties = (!form_xml.is_empty())
+        .then(|| adopted_form::parse_template_form(form_xml))
+        .transpose()?;
+    pack_form_template(
+        plain,
+        properties.as_ref(),
+        module_text,
+        source,
+        form_item_assets_root,
+    )
+}
+
+fn pack_form_template(
+    mut plain: String,
+    properties: Option<&FormXmlBodyProperties>,
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    form_item_assets_root: Option<&Path>,
+) -> Result<PackedRawDeflatedBlob> {
+    if let Some(properties) = properties {
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
         // returned a refusal. Raw older layouts keep their measured path.
         let container = FormBodyContainer::parse(&plain)?;
         let layout = plain[container.layout_range].trim();
         if let Some(defaults) = RootPatchDefaults::read_known_layout(layout)? {
-            let declared = form_main_attribute_class(&properties);
-            let class = effective_form_attribute_class(&properties, &declared);
+            let declared = form_main_attribute_class(properties);
+            let class = effective_form_attribute_class(properties, &declared);
             if !class.is_empty() || properties.attributes_present {
                 defaults.validate_destination(class)?;
             }
             // This writer can replace the field directly on either dialect.
-            defaults.validate_explicit_autofill(&properties)?;
+            defaults.validate_explicit_autofill(properties)?;
         }
         let form_command_uuids = form_command_uuids_for_pack(&plain, &properties.commands)?;
         if properties.window_opening_mode.is_some()
@@ -1262,7 +1279,7 @@ pub fn pack_form_body_blob_from_form_xml_through(
         {
             let container = FormBodyContainer::parse(&plain)?;
             let mut layout = plain[container.layout_range.clone()].trim().to_string();
-            patch_form_layout_properties(&mut layout, &properties)
+            patch_form_layout_properties(&mut layout, properties)
                 .context("failed to patch Form layout properties")?;
             if let Some(auto_command_bar) = &properties.auto_command_bar {
                 let _ = patch_form_layout_auto_command_bar(
@@ -8321,9 +8338,39 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
 ) -> Result<PackedRawDeflatedBlob> {
-    if writes_8_5_layout(form_xml) {
-        return pack_native_form_body_blob_through(form_xml, module_text, source, None);
+    // The 2.20 and 2.21 source codec promises marker 50 and four sections.
+    // Full native imports select their own layout before calling this codec.
+    if form::load_8_5_1::is_xml_2_22_form(form_xml) {
+        return pack_new_form_2_22(form_xml, module_text, source, None);
     }
+    pack_compact_form(form_xml, module_text, source)
+}
+
+/// Create an ordinary 2.22 form with no stored row or inherited bindings.
+/// Native defaults for omitted service controls have not been measured on
+/// 8.5.4. Retain the source template only for shapes it can represent.
+pub fn pack_new_form_2_22(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+) -> Result<PackedRawDeflatedBlob> {
+    anyhow::ensure!(
+        form::load_8_5_1::is_xml_2_22_form(form_xml),
+        "expected a 2.22 managed form"
+    );
+    let native = pack_native_form_body_blob_through(form_xml, module_text, source, items_root);
+    if native.is_err() && form::load_8_5_1::is_compact_source_form(form_xml) {
+        return pack_compact_form(form_xml, module_text, source);
+    }
+    native
+}
+
+fn pack_compact_form(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+) -> Result<PackedRawDeflatedBlob> {
     validate_form_xml_document(form_xml)?;
     let properties = adopted_form::parse_template_form(form_xml)?;
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
@@ -8335,14 +8382,7 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     }
 
     let template = format_form_base_free_template(&properties)?;
-    let template_blob = deflate_raw(template.as_bytes())?;
-    let packed = pack_form_body_blob_from_form_xml_through(
-        &template_blob,
-        form_xml,
-        module_text,
-        source,
-        None,
-    )?;
+    let packed = pack_form_template(template, Some(&properties), module_text, source, None)?;
     validate_base_free_form_output(&packed.blob, &properties)?;
     Ok(packed)
 }
@@ -25580,20 +25620,24 @@ pub fn form_body_base_free_blockers_with_resolver(
         let xml = std::str::from_utf8(form_xml).context("8.5 Form.xml is not valid UTF-8")?;
         // Read without a configuration: what needs one (a style colour, a
         // common picture) is a blocker of this model, not an error.
-        let xml20 = match crate::form::load_8_5_1::down_convert_xml_2_21_form(xml, None, None) {
-            Ok((xml20, _)) => xml20,
+        match form::load_8_5_1::down_convert_xml_2_21_form(xml, None, None) {
+            Ok((xml20, _)) => {
+                return form_body_base_free_blockers_with_resolver(
+                    xml20.as_bytes(),
+                    has_module_text,
+                    form_item_asset_files,
+                    has_source_resolver,
+                );
+            }
+            // A self-closing table cannot receive projected child elements.
+            // Check its original source against the template below.
+            Err(_) if form::load_8_5_1::is_compact_source_form(form_xml) => {}
             Err(error) => {
                 return Ok(vec![format!(
                     "cannot project the 8.5 form to 8.3.27: {error:#}"
                 )]);
             }
-        };
-        return form_body_base_free_blockers_with_resolver(
-            xml20.as_bytes(),
-            has_module_text,
-            form_item_asset_files,
-            has_source_resolver,
-        );
+        }
     }
     validate_form_xml_document(form_xml)?;
     let properties = parse_writable_form(form_xml)?;
