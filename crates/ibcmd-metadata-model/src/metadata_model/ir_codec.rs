@@ -870,6 +870,38 @@ pub struct IndexedDescriptor {
 }
 
 impl IndexedDescriptor {
+    /// The indexed DB decoder already required the enum collection and
+    /// checked its count and child headers. Every child must resolve to its
+    /// own name before a lookup miss can prove deletion. A failed deferred
+    /// color stays pending for normal reporting.
+    pub fn finish_enum_values(&mut self, names: &export::NameIndex) -> bool {
+        if self.object.kind != ObjectKind::Enum {
+            return false;
+        }
+        let Some(owner) = names.name(&self.object.uuid) else {
+            return false;
+        };
+        if owner.strip_prefix("Enum.") != Some(self.object.name()) {
+            return false;
+        }
+        let prefix = format!("{owner}.EnumValue.");
+        let resolver = super::ExportResolver(names);
+        self.object
+            .children
+            .iter_mut()
+            .filter(|child| child.kind == ObjectKind::EnumValue)
+            .all(|child| {
+                child.uuid != super::brace::NIL_UUID
+                    && ibcmd_ir::typed_value::is_uuid(&child.uuid)
+                    && !child.name().trim().is_empty()
+                    && resolver
+                        .design_time_value_name(owner, &child.uuid.to_ascii_lowercase())
+                        .and_then(|name| name.strip_prefix(&prefix))
+                        == Some(child.name())
+                    && db_object_codec::resolve_indexed_fields(child, &resolver).is_ok()
+            })
+    }
+
     #[cfg(feature = "test-fixtures")]
     pub fn pending_count(&self) -> usize {
         fn count(object: &IrObject) -> usize {

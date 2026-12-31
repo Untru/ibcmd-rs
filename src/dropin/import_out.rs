@@ -195,6 +195,11 @@ fn compare_source_files(
                     |xml| ibcmd_xml::equal_ignoring_source_formatting(&rendered_bytes, xml),
                     &mut warnings,
                 )
+                || (path.ends_with("Ext/Template.xml")
+                    && ibcmd_xml::source_defaults::spreadsheet_font_scale_equal(
+                        &source_bytes,
+                        &rendered_bytes,
+                    ))
         } else {
             strict_import_content_equal(relative, &rendered_bytes, &source_bytes, &mut warning)
                 || (kind == "CF"

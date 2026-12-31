@@ -473,7 +473,7 @@ fn ext_folder(path: &str) -> Option<&str> {
 
 /// Compare complete records, including slots omitted in XML. Deflate streams
 /// can differ. A truncated stream or trailing data cannot prove a match.
-pub(super) fn same_body(stored: &[u8], compiled: &[u8]) -> bool {
+pub(crate) fn same_body(stored: &[u8], compiled: &[u8]) -> bool {
     use ibcmd_restructure::configuration_service::{
         inflate_complete_row, inflate_complete_row_bounded,
     };
@@ -486,18 +486,12 @@ pub(super) fn same_body(stored: &[u8], compiled: &[u8]) -> bool {
 /// Ordinary XML omits the call type. Its implicit Before is unambiguous
 /// only for single default bindings, including those on nested controls.
 /// An unrecognized envelope or command cannot establish that shortcut.
-pub(super) fn default_handler_slots(blob: &[u8]) -> bool {
-    use ibcmd_restructure::configuration_service::inflate_complete_row;
-    let Ok(plain) = inflate_complete_row(blob) else {
-        return false;
-    };
-    std::str::from_utf8(&plain)
-        .ok()
-        .and_then(only_before_bindings)
-        == Some(true)
+pub(crate) fn default_handler_slots(blob: &[u8]) -> bool {
+    visit_bindings(blob, |_, _, _| {}) == Some(true)
 }
 
-fn only_before_bindings(plain: &str) -> Option<bool> {
+/// Return whether all slots are default. Never infer a slot from a failed parse.
+fn visit_bindings(blob: &[u8], mut visit: impl FnMut(&str, &str, &'static str)) -> Option<bool> {
     use ibcmd_1c_text::{
         register_brace_jumps, scan_1c_braced_value, split_1c_braced_fields as fields,
     };
@@ -505,7 +499,11 @@ fn only_before_bindings(plain: &str) -> Option<bool> {
         FormBodyEnvelopeSchema, FormBodyFieldRole, FormCommandActionCallType, FormCommandSchema,
         FormEventCollectionSchema, form_body_section_records,
     };
-    let plain = plain.trim_start_matches('\u{feff}').trim();
+    let bytes = ibcmd_restructure::configuration_service::inflate_complete_row(blob).ok()?;
+    let plain = std::str::from_utf8(&bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}')
+        .trim();
     let _jumps = register_brace_jumps([plain]);
     if scan_1c_braced_value(plain, 0)? != plain.len() {
         return None;
@@ -516,16 +514,26 @@ fn only_before_bindings(plain: &str) -> Option<bool> {
         let index = schema.roles().iter().position(|&r| r == role)?;
         envelope.get(index).copied()
     };
-    let before = FormCommandActionCallType::Before.slot_code();
+    let mut defaults = true;
+    let mut binding = |owner: &str, handler: &str, code: &str, first: bool| {
+        let mode = FormCommandActionCallType::from_slot_code(code.trim())?;
+        defaults &= first && mode == FormCommandActionCallType::Before;
+        if handler.trim() != r#""""# {
+            visit(owner.trim(), handler.trim(), mode.xml_name());
+        }
+        Some(())
+    };
     let commands = fields(section(FormBodyFieldRole::Commands)?, 0)?;
     let span = form_body_section_records(FormBodyFieldRole::Commands, &commands)?;
     for command in &commands[span] {
         let record = fields(command, 0)?;
-        let members = FormCommandSchema::initial_members(&record)?;
-        if *members.get(FormCommandSchema::ACTION_BINDING_COUNT_SLOT)? != "1"
-            || *members.get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT)? != before
-        {
-            return Some(false);
+        for (index, (handler, code)) in FormCommandSchema::initial_bindings(&record)?.enumerate() {
+            binding(
+                record[FormCommandSchema::NAME_SLOT],
+                handler,
+                code,
+                index == 0,
+            )?;
         }
     }
     let root = fields(section(FormBodyFieldRole::Layout)?, 0)?;
@@ -534,21 +542,175 @@ fn only_before_bindings(plain: &str) -> Option<bool> {
     while let Some(members) = layouts.pop() {
         if let Some(events) =
             FormEventCollectionSchema::stored(&members, ibcmd_form_body::CALL_TYPES.len())
-            && events
-                .bindings()
-                .iter()
-                .any(|binding| !binding.first || members[binding.code] != before)
         {
-            return Some(false);
+            for slot in events.bindings() {
+                binding(
+                    members[slot.event],
+                    members[slot.handler],
+                    members[slot.code],
+                    slot.first,
+                )?;
+            }
         }
         for member in members.into_iter().filter(|s| s.starts_with('{')) {
             layouts.push(fields(member, 0)?);
         }
     }
-    Some(true)
+    Some(defaults)
+}
+
+/// Count by command name or event identifier and handler. A single handler
+/// can serve multiple commands, or the same event on multiple controls.
+type SlotCounts = BTreeMap<(String, String, &'static str), usize>;
+
+fn named_slots(blob: &[u8]) -> Option<SlotCounts> {
+    let mut slots = BTreeMap::new();
+    visit_bindings(blob, |owner, handler, mode| {
+        *slots
+            .entry((owner.to_owned(), handler.to_owned(), mode))
+            .or_default() += 1;
+    })?;
+    Some(slots)
+}
+
+pub(super) fn slot_warning(path: &str, stored: &[u8], compiled: Option<&[u8]>) -> Option<String> {
+    let old = named_slots(stored)?;
+    let new = match compiled {
+        Some(blob) => Some(named_slots(blob)?),
+        None => None,
+    };
+    let mut modes = std::collections::BTreeSet::new();
+    for (key, count) in &old {
+        let (owner, name, mode) = key;
+        if *mode == "Before" {
+            continue;
+        }
+        if let Some(new) = &new {
+            let before = (owner.clone(), name.clone(), "Before");
+            if new.get(key) >= Some(count) || new.get(&before) <= old.get(&before) {
+                continue;
+            }
+        }
+        modes.insert(*mode);
+    }
+    if modes.is_empty() {
+        return None;
+    }
+    let modes = modes.into_iter().collect::<Vec<_>>().join(", ");
+    Some(if compiled.is_some() {
+        format!("{path}: тип вызова обработчиков изменён с {modes} на Before")
+    } else {
+        format!("{path}: не удалось собрать форму. Сохранён тип вызова {modes}")
+    })
+}
+
+/// Evidence from the export comparison, scoped to one compilation attempt.
+/// A rejected writer may retain a known binding only for this exact source.
+pub(crate) struct FormImports {
+    root: std::path::PathBuf,
+    matching: HashMap<String, (String, bool)>,
+    warnings: std::sync::Mutex<BTreeMap<String, String>>,
+}
+
+impl FormImports {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            root: root.into(),
+            matching: HashMap::new(),
+            warnings: Default::default(),
+        }
+    }
+
+    pub(crate) fn record_match(&mut self, path: &str, digest: String, module_changed: bool) {
+        self.matching.insert(path.into(), (digest, module_changed));
+    }
+
+    pub(super) fn finish(
+        &self,
+        path: &Path,
+        xml: &[u8],
+        stored: &[u8],
+        module: Option<&[u8]>,
+        compiled: Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let path = super::source_relative_path(&self.root, path);
+        match compiled {
+            Ok(blob) => {
+                self.record_reset(&path, stored, &blob);
+                Ok(blob)
+            }
+            Err(error) => {
+                let Some((digest, module_changed)) = self.matching.get(&path) else {
+                    return Err(error);
+                };
+                if !digest.eq_ignore_ascii_case(&hex_sha256(xml))
+                    || super::explicit_handler_slots(xml)?
+                {
+                    return Err(error);
+                }
+                let Some(message) = slot_warning(&path, stored, None) else {
+                    return Err(error);
+                };
+                let blob = if *module_changed {
+                    let text = module.context("missing changed form module")?;
+                    let text = crate::load::module_text_from_bytes(text, &path)
+                        .map_err(anyhow::Error::msg)?;
+                    crate::module_blob::pack_form_body_blob_from_module_text(stored, &text)?.blob
+                } else {
+                    stored.to_vec()
+                };
+                self.warnings.lock().unwrap().insert(path, message);
+                Ok(blob)
+            }
+        }
+    }
+
+    pub(crate) fn record_reset(&self, path: &str, stored: &[u8], compiled: &[u8]) {
+        if self.warnings.lock().unwrap().contains_key(path) {
+            return;
+        }
+        if let Some(message) = slot_warning(path, stored, Some(compiled)) {
+            self.warnings
+                .lock()
+                .unwrap()
+                .insert(path.to_owned(), message);
+        }
+    }
+
+    pub(crate) fn warnings_for(&self, include: impl Fn(&str) -> bool) -> Vec<String> {
+        self.warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| include(path))
+            .map(|(_, warning)| warning.clone())
+            .collect()
+    }
 }
 
 impl Delta {
+    pub(super) fn form_imports(&self, root: &Path, manifest: &SourceManifest) -> FormImports {
+        let mut forms = FormImports::new(root);
+        if !self.check_layouts.is_empty() {
+            for file in &manifest.files {
+                let Some(folder) = file.path.strip_suffix("/Ext/Form.xml") else {
+                    continue;
+                };
+                let ext = format!("{}/ext/form", lower(folder));
+                if self.check_layouts.contains(&lower(&file.path))
+                    && !self.differs_under(&format!("{ext}/items"))
+                {
+                    forms.record_match(
+                        &file.path,
+                        file.sha256.clone(),
+                        self.differing_set.contains(&format!("{ext}/module.bsl")),
+                    );
+                }
+            }
+        }
+        forms
+    }
+
     /// Check matching layouts independently of the XML digest shortcut. A
     /// hidden slot concerns only the layout row, not the rest of its Ext.
     pub(super) fn check_form_slots<'a>(

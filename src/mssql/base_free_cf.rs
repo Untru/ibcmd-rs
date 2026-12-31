@@ -27,6 +27,30 @@ pub fn base_free_entries(
     collect_entries(stage)
 }
 
+pub(crate) fn file_import_entries(
+    root: &Path,
+    version: InfobaseConfigSourceVersion,
+    stored: &BTreeMap<String, Vec<u8>>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let stage = super::empty_stage::prepare_empty_stage(root, Some(version.as_str()))?;
+    for row in stage
+        .rows()
+        .filter(|row| row.source.ends_with("/Ext/Form.xml"))
+    {
+        if let Some(base) = stored.get(&row.file_name)
+            && !super::default_handler_slots(base)
+        {
+            warnings.extend(super::delta_stage::slot_warning(
+                &row.source,
+                base,
+                Some(&row.blob),
+            ));
+        }
+    }
+    collect_entries(stage)
+}
+
 fn collect_entries(stage: super::empty_stage::EmptyStage) -> Result<BTreeMap<String, Vec<u8>>> {
     let failures = stage.failures().collect::<Vec<_>>();
     if !failures.is_empty() {

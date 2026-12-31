@@ -112,7 +112,12 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_child_syncs =
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
+    let mut forms = None;
     let (main, mut register_descriptors, external_owner) = match context {
+        Some(crate::load::CompileContext::Configuration(imports)) => {
+            forms = Some(imports);
+            (None, Default::default(), None)
+        }
         Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
         Some(crate::load::CompileContext::External(owner)) => {
             (None, Default::default(), Some(owner))
@@ -245,7 +250,14 @@ pub(crate) fn compile_source_rows_offline_with_base(
             .par_iter()
             .map(|xml| {
                 session.run(|| {
-                    prepare_metadata_object_stage(sql, OFFLINE_DATABASE, xml.clone(), Some(&source))
+                    prepare_metadata_object_stage_for_files(
+                        sql,
+                        OFFLINE_DATABASE,
+                        xml.clone(),
+                        Some(&source),
+                        None,
+                        forms,
+                    )
                 })
             })
             .collect::<Result<Vec<_>>>()

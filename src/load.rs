@@ -64,6 +64,7 @@ pub(crate) struct ExtensionCompileContext<'a> {
 pub(crate) enum CompileContext<'a> {
     Extension(ExtensionCompileContext<'a>),
     External(&'a str),
+    Configuration(&'a crate::mssql::FormImports),
 }
 
 impl<'a> ExtensionCompileContext<'a> {
@@ -367,8 +368,7 @@ pub struct LoadReport {
     pub removed_objects: Vec<String>,
     /// Loaded, but worth a look: an edited object the base changed since the
     /// tree was exported (its configVersion in the tree's ConfigDumpInfo.xml
-    /// is not the base's) -- the tree's text replaced the base's.
-    /// Compiled packages also report handlers lost in verified form readback.
+    /// is not the base's), or a form handler dropped, moved or retained.
     pub warnings: Vec<String>,
 }
 
@@ -444,10 +444,7 @@ fn export_base_with_reference_index(
     source_version: InfobaseConfigSourceVersion,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<StorageImageSourceExportReport> {
-    let limits = ResourceLimits::for_input_bytes(fs::metadata(base)?.len());
-    let profile = StorageProfileId::parse("storage:cf-cli").expect("static profile id is valid");
-    let archive = decode_packed_archive(fs::File::open(base)?, limits, profile)
-        .map_err(|error| anyhow::anyhow!("failed to read base `{}`: {error}", base.display()))?;
+    let archive = packed_base(base)?;
     if main.is_some() {
         return crate::extension::export_packed_cf_archive_with_reference_index(
             archive,
@@ -463,6 +460,50 @@ fn export_base_with_reference_index(
         return Ok(report);
     }
     crate::extension::export_packed_cf_archive_to_source(archive, output_dir, true, source_version)
+}
+
+fn packed_base(base: &Path) -> Result<ibcmd_cf::archive::PackedCfArchive> {
+    let limits = ResourceLimits::for_input_bytes(fs::metadata(base)?.len());
+    let profile = StorageProfileId::parse("storage:cf-cli").expect("static profile id is valid");
+    decode_packed_archive(fs::File::open(base)?, limits, profile)
+        .map_err(|error| anyhow::anyhow!("failed to read base `{}`: {error}", base.display()))
+}
+
+/// Ordinary form XML hides call types. Use the export's exact ownership
+/// map even when the tree index let us skip the export itself.
+pub(crate) fn hidden_forms(
+    base: &Path,
+    keys: &BTreeMap<String, String>,
+    selected: Option<&BTreeSet<String>>,
+) -> Result<BTreeSet<String>> {
+    let mut layouts = keys
+        .iter()
+        .filter(|(path, _)| {
+            path.ends_with(FORM_XML_SUFFIX) && selected.is_none_or(|files| files.contains(*path))
+        })
+        .peekable();
+    let mut hidden = BTreeSet::new();
+    if !keys.contains_key("Configuration.xml") || layouts.peek().is_none() {
+        return Ok(hidden);
+    }
+    let archive = packed_base(base)?;
+    let rows = archive
+        .entries()
+        .iter()
+        .map(|entry| (entry.name(), entry.payload()))
+        .collect::<std::collections::HashMap<_, _>>();
+    if !rows.contains_key("root") || rows.contains_key("configinfo") {
+        return Ok(hidden);
+    }
+    for (path, key) in layouts {
+        let blob = rows
+            .get(key.as_str())
+            .with_context(|| format!("missing form row for {path}"))?;
+        if !crate::mssql::default_handler_slots(blob) {
+            hidden.insert(path.clone());
+        }
+    }
+    Ok(hidden)
 }
 
 /// Compare the exported representation against the edited source, without
@@ -547,8 +588,17 @@ fn verify_loaded(
     let source_context = main
         .map(|_| crate::metadata_model::DescriptorContext::new(edited, source_version.as_str()))
         .transpose()?;
+    let configuration = !external
+        && main.is_none()
+        && exported
+            .storage
+            .entries
+            .iter()
+            .any(|entry| entry.logical_key == "root");
+    let mut warnings = Vec::new();
     let mut differ = Vec::new();
     for path in tree.union(&back).filter(|path| in_scope(path)) {
+        let mut warning = None;
         let same = match (tree.contains(path), back.contains(path)) {
             (true, true) => {
                 let (mine, theirs) = (
@@ -557,14 +607,12 @@ fn verify_loaded(
                 );
                 edited_source_matches_export(path, &mine, &theirs)
                     || (package
-                        && path.ends_with("/Ext/Form.xml")
-                        && projected_form_matches(
-                            edited,
-                            path,
-                            &mine,
-                            &theirs,
-                            &mut report.warnings,
-                        ))
+                        && path.ends_with(FORM_XML_SUFFIX)
+                        && projected_form_matches(edited, path, &mine, &theirs, &mut warnings))
+                    || (configuration
+                        && path.ends_with(FORM_XML_SUFFIX)
+                        && diff.changed.contains(path)
+                        && crate::mssql::projected_form_matches(path, &theirs, &mine, &mut warning))
                     || crate::extension::adopted_type_witness::matches_sparse_register(
                         path,
                         &mine,
@@ -584,11 +632,14 @@ fn verify_loaded(
             }
             _ => false,
         };
+        warnings.extend(warning);
         if !same {
             differ.push(path.clone());
         }
     }
     if differ.is_empty() {
+        crate::mssql::merge_form_warnings(&mut warnings, std::mem::take(&mut report.warnings));
+        report.warnings = warnings;
         // The new file's entries by output: the tree index's keys from now
         // on (an added file has one the old index cannot name).
         return Ok(keys_by_output(&exported));
@@ -739,6 +790,7 @@ pub(crate) fn load_file_edit(
     base: &Path,
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
+    selected_hidden: Option<BTreeSet<String>>,
 ) -> std::result::Result<LoadReport, LoadError> {
     load_onto_base_with_context(
         edited,
@@ -747,6 +799,7 @@ pub(crate) fn load_file_edit(
         source_version,
         LoadTarget::File,
         ScratchScope::Default,
+        selected_hidden,
     )
 }
 
@@ -767,6 +820,7 @@ pub(crate) fn load_onto_base_with_main_source(
         source_version,
         LoadTarget::Archive(main_source),
         ScratchScope::Default,
+        None,
     )
 }
 
@@ -777,6 +831,7 @@ fn load_onto_base_with_context(
     source_version: InfobaseConfigSourceVersion,
     target: LoadTarget<&Path>,
     scratch_scope: ScratchScope<'_>,
+    selected_hidden: Option<BTreeSet<String>>,
 ) -> std::result::Result<LoadReport, LoadError> {
     let main = if let LoadTarget::Archive(Some(source)) = target {
         crate::extension::base_context::require_separate_destination(source, output)?;
@@ -820,7 +875,7 @@ fn load_onto_base_with_context(
         .then(|| index::read_tree_index(edited))
         .flatten()
         .filter(|found| found.base == base_sha256 && found.dialect == source_version.as_str());
-    let (diff, keys, base_versions, base_export) = if let Some(found) = &tree_index {
+    let (mut diff, keys, base_versions, base_export) = if let Some(found) = &tree_index {
         (
             index::diff_against_index(edited, found)?,
             found.keys(),
@@ -837,6 +892,31 @@ fn load_onto_base_with_context(
         )?;
         (diff, keys, base_versions, "full")
     };
+    let hidden = match selected_hidden {
+        Some(paths) => paths,
+        None => hidden_forms(base, &keys, None)?,
+    };
+    let mut forms = crate::mssql::FormImports::new(edited);
+    for path in hidden {
+        if diff.changed.contains(&path) || diff.removed.contains(&path) {
+            continue;
+        }
+        let stem = path
+            .strip_suffix(FORM_XML_SUFFIX)
+            .context("invalid form path")?;
+        let module = format!("{stem}{FORM_MODULE_SUFFIX}");
+        let assets = format!("{stem}/Ext/Form/Items/");
+        let changed = || diff.changed.iter().chain(&diff.added).chain(&diff.removed);
+        if !changed().any(|file| file.starts_with(&assets)) {
+            forms.record_match(
+                &path,
+                index::file_sha256(&edited.join(&path))?,
+                changed().any(|file| file == &module),
+            );
+        }
+        diff.changed.push(path);
+    }
+    diff.changed.sort();
     let plan = classify(&diff, &keys);
     let mut report = LoadReport {
         base_export,
@@ -914,6 +994,7 @@ fn load_onto_base_with_context(
                 &diff,
                 &keys,
                 &mut report,
+                &forms,
                 match target {
                     LoadTarget::File => LoadTarget::File,
                     LoadTarget::Archive(_) => LoadTarget::Archive(compile_context),

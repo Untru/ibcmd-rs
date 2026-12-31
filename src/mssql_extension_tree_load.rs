@@ -1112,6 +1112,8 @@ fn verify_export(
                     )?;
                     true
                 } else if same_content(path, &left, &right)
+                    || (path.ends_with("/Ext/Template.xml")
+                        && ibcmd_xml::source_defaults::spreadsheet_font_scale_equal(&left, &right))
                     || crate::extension::adopted_type_witness::matches_sparse_register(
                         path,
                         &left,

@@ -750,10 +750,10 @@ pub(super) fn prepare_object(
                     &properties,
                     source,
                     &axes,
-                    collect_warnings.then_some(BootstrapWarnings {
+                    collect_warnings.then_some(super::FormWarnings::Bootstrap(BootstrapWarnings {
                         root: &context.root,
                         issues: &mut object.warnings,
-                    }),
+                    })),
                 )
             });
             stage_timing::record(started, family.label(), &kind, &relative);
@@ -2040,15 +2040,20 @@ fn stage_base_free(
     let mut stage = prepare_empty_stage(&args.source_root, version)?;
     let tail_started = std::time::Instant::now();
     let proof = std::sync::Arc::new(super::stage_guard::Bindings::default());
+    let mut slot_warnings = Vec::new();
     let changed = if retain_neutral
         && snapshot.is_some_and(|s| s.holds_configuration())
         && super::stage_guard::wanted(args.verify)
         && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_none()
         && let Some(sql) = &sql_override
     {
-        existing::retain(&mut stage, args.source_version, proof.clone(), || {
-            crate::mssql_dump::active_config_bodies(sql, &args.database)
-        })?
+        existing::retain(
+            &mut stage,
+            args.source_version,
+            proof.clone(),
+            &mut slot_warnings,
+            || crate::mssql_dump::active_config_bodies(sql, &args.database),
+        )?
     } else {
         None
     };
@@ -2135,7 +2140,7 @@ fn stage_base_free(
     // The guard: the state this stage would leave, exported with the model and
     // compared with the tree, before anything is written.
     let verification = if super::stage_guard::wanted(args.verify) {
-        Some(super::timed_stage_step("verify the staged state", || {
+        let mut verified = super::timed_stage_step("verify the staged state", || {
             super::stage_guard::verify_base_free_stage(
                 args,
                 sql.as_ref(),
@@ -2143,7 +2148,9 @@ fn stage_base_free(
                 &stage.tree_files,
                 changed.as_ref().map(|_| proof),
             )
-        })?)
+        })?;
+        super::stage_guard::merge_form_warnings(&mut verified.warnings, slot_warnings);
+        Some(verified)
     } else {
         None
     };
