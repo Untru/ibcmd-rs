@@ -6675,7 +6675,7 @@ fn extracts_form_child_items_from_layout_pairs() {
         &indexes,
         None,
     );
-    let xml = format_form_child_items_xml(&items, 1);
+    let xml = format_form_child_items_xml(&items, 1).unwrap();
 
     assert!(xml.contains(r#"<CommandBar name="Панель" id="64">"#));
     assert!(xml.contains(r#"<Button name="Выполнить" id="44">"#));
@@ -7412,22 +7412,21 @@ fn writes_form_item_pictures_to_source_layout() {
     );
 }
 
-#[test]
-fn detailed_form_extraction_preserves_malformed_link_rejection_diagnostics() {
-    let base_field = r#"{37,{56,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,2,"Организация",2,0,{1,1,{"ru","От организации"}},{1,1,{"ru","Организация, от имени которой будете приглашать."}},{1,{3}},{0},1,0,2,0,2,{1,0},{1,0},1,1,0,3,0,3,1,3,0,{4,0,{0},"",-1,-1,1,0,""},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{7,3,0,1,100},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{36,{3,0},0,0,2,2,1,2,2,2,2,2,2,2,2,2,{"U"},{"U"},"",0,{4,0,{0},"",-1,-1,1,0,""},0,0,2,3,00000000-0000-0000-0000-000000000000,{5006,0},{0,0},2,{1,0},{1,0},1,1,0,{"Pattern"},1,{0,1,0},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},1,{3,0,0},0,{1,1,{"ru","Организация, от имени которой будете приглашать."}},2,0,2,0,1,0,0,1,0,0,0,0,0,0,0,0,0,{0},0,{5007,0},0},{1,fe115cc8-9e33-4684-a166-bd5136fe7a9f,"ОрганизацияПриИзменении",1,0,fe115cc8-9e33-4684-a166-bd5136fe7a9f,0,1},1,{22,{57,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,8,"ОрганизацияКонтекстноеМеню",{1,0},{1,0},0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{1,1},0,1,0,0,0,3,3,0},1,{"Pattern"},{"Pattern"},"","",{0},0,3,1,{12,{58,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,0,"ОрганизацияРасширеннаяПодсказка",{1,0},{1,0},1,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{5,0,0,3,0,{0,1,0},{3,4,{0}},{3,4,{0}},{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}},0,1,2,{1,{1,0},0},0,0,1,0,0,1,0,3,3,0,0},3,3,0,0,0,0}"#;
-    let primary = r#"{5006,1,"Filter.Owner",1,{3},0}"#;
-    let duplicate = r#"{5007,1,"Filter.Other",1,{3},0,"",""}"#;
-    let field = base_field
-        .replacen("{36,{3,0},", "{36,{3,1,0},", 1)
-        .replacen("{5006,0}", primary, 1)
-        .replacen("{5007,0}", duplicate, 1);
-    let body = ParsedFormBodyBlob {
+fn choice_parameter_field() -> &'static str {
+    r#"{37,{56,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,2,"Организация",2,0,{1,1,{"ru","От организации"}},{1,1,{"ru","Организация, от имени которой будете приглашать."}},{1,{3}},{0},1,0,2,0,2,{1,0},{1,0},1,1,0,3,0,3,1,3,0,{4,0,{0},"",-1,-1,1,0,""},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{7,3,0,1,100},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{36,{3,0},0,0,2,2,1,2,2,2,2,2,2,2,2,2,{"U"},{"U"},"",0,{4,0,{0},"",-1,-1,1,0,""},0,0,2,3,00000000-0000-0000-0000-000000000000,{5006,0},{0,0},2,{1,0},{1,0},1,1,0,{"Pattern"},1,{0,1,0},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},1,{3,0,0},0,{1,1,{"ru","Организация, от имени которой будете приглашать."}},2,0,2,0,1,0,0,1,0,0,0,0,0,0,0,0,0,{0},0,{5007,0},0},{1,fe115cc8-9e33-4684-a166-bd5136fe7a9f,"ОрганизацияПриИзменении",1,0,fe115cc8-9e33-4684-a166-bd5136fe7a9f,0,1},1,{22,{57,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,8,"ОрганизацияКонтекстноеМеню",{1,0},{1,0},0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{1,1},0,1,0,0,0,3,3,0},1,{"Pattern"},{"Pattern"},"","",{0},0,3,1,{12,{58,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,0,"ОрганизацияРасширеннаяПодсказка",{1,0},{1,0},1,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{5,0,0,3,0,{0,1,0},{3,4,{0}},{3,4,{0}},{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}},0,1,2,{1,{1,0},0},0,0,1,0,0,1,0,3,3,0,0},3,3,0,0,0,0}"#
+}
+
+fn choice_parameter_body(field: &str) -> ParsedFormBodyBlob {
+    ParsedFormBodyBlob {
         revision: ibcmd_form_body::FormBodyRevision::V4,
         layout: format!("{{59,1,cccccccc-cccc-4ccc-8ccc-cccccccccccc,{field}}}"),
         module_text: String::new(),
         trailing: Vec::new(),
         trailing_fields: 0,
-    };
+    }
+}
+
+fn extract_choice_parameter_form(body: &ParsedFormBodyBlob) -> DetailedFormBodyExtraction {
     let type_index = BTreeMap::new();
     let type_index_collisions = BTreeSet::new();
     let dcs_type_index = DcsTypeIndex::new();
@@ -7449,7 +7448,68 @@ fn detailed_form_extraction_preserves_malformed_link_rejection_diagnostics() {
     );
 
     let extraction =
-        extract_form_body_xml_from_body_detailed_timed(&body, &context, None, None).unwrap();
+        extract_form_body_xml_from_body_detailed_timed(body, &context, None, None).unwrap();
+    if matches!(extraction, DetailedFormBodyExtraction::Rejected { .. }) {
+        assert!(
+            extract_form_body_xml_from_body_timed(body, &context, None).is_none(),
+            "ordinary extraction must not emit rejected form XML"
+        );
+    }
+    extraction
+}
+
+#[test]
+fn fixed_array_presentation_obeys_the_form_collection_budget() {
+    let limit = ibcmd_schema::MAX_FORM_CHOICE_PARAMETERS_RAW_BYTES;
+    let discriminator = "0e704aa2-07bd-48b9-8223-a0212c4d5fc2";
+    let array = "4500381b-db30-4a10-9db4-990038032acf";
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let collection = |text: &str| {
+        let presentation = format!(r#"{{1,1,{{"en","{text}"}}}}"#);
+        let entry =
+            format!(r##"{{"#",{discriminator},{{0,1,{{"S","A"}},{nil},{nil},{presentation}}}}}"##);
+        let fixed = format!(r##"{{"#",{array},{{1,{entry}}}}}"##);
+        let value = format!(r##"{{"#",{discriminator},{{0,1,{fixed},{nil},{nil},{{1,0}}}}}}"##);
+        format!(r#"{{0,1,"Filter.Kind",{value}}}"#)
+    };
+    let export = |text: &str| {
+        let field = choice_parameter_field().replacen(
+            "{5006,0},{0,0}",
+            &format!("{{5006,0}},{}", collection(text)),
+            1,
+        );
+        extract_choice_parameter_form(&choice_parameter_body(&field))
+    };
+    let content = "x".repeat(limit - collection("").len());
+    assert_eq!(collection(&content).len(), limit);
+    let DetailedFormBodyExtraction::Emitted { xml, .. } = export(&content) else {
+        panic!("the complete form at the raw limit must export");
+    };
+    assert!(xml.contains(&format!("<v8:content>{content}</v8:content>")));
+    for text in [format!("{content}x"), "&".repeat(content.len())] {
+        let DetailedFormBodyExtraction::Rejected {
+            error: FormSchemaWriteError::ChoiceParameterCollection { names, error },
+            ..
+        } = export(&text)
+        else {
+            panic!("oversized raw or escaped parameters must reject the form");
+        };
+        assert_eq!(names, ["Filter.Kind"]);
+        assert!(error.to_string().contains("limit exceeded"));
+    }
+}
+
+#[test]
+fn detailed_form_extraction_preserves_malformed_link_rejection_diagnostics() {
+    let base_field = choice_parameter_field();
+    let primary = r#"{5006,1,"Filter.Owner",1,{3},0}"#;
+    let duplicate = r#"{5007,1,"Filter.Other",1,{3},0,"",""}"#;
+    let field = base_field
+        .replacen("{36,{3,0},", "{36,{3,1,0},", 1)
+        .replacen("{5006,0}", primary, 1)
+        .replacen("{5007,0}", duplicate, 1);
+    let body = choice_parameter_body(&field);
+    let extraction = extract_choice_parameter_form(&body);
     let DetailedFormBodyExtraction::Rejected { diagnostics, error } = extraction else {
         panic!("malformed mirrored links must reject detailed extraction");
     };
@@ -7484,10 +7544,6 @@ fn detailed_form_extraction_preserves_malformed_link_rejection_diagnostics() {
     assert!(diagnostics.iter().any(|diagnostic| {
         diagnostic.code == "source_asset.form.choice_list.opaque_asset_not_emitted"
     }));
-    assert!(
-        extract_form_body_xml_from_body_timed(&body, &context, None).is_none(),
-        "ordinary extraction must not emit rejected form XML"
-    );
 }
 
 #[test]
