@@ -115,6 +115,32 @@ fn assert_like_full_export(tree: &Path, input: &Path, tag: &str) {
 }
 
 #[test]
+fn deleted_members_survive_descriptor_and_body_updates() -> anyhow::Result<()> {
+    let dir = common::temp_dir("cf-update-deleted-references");
+    crate::export_base_sync::reference_archives(&dir)?;
+    let tree = dir.join("tree");
+    export_indexed(&dir.join("initial.cf"), &tree);
+    for step in ["descriptor", "body", "deletion"] {
+        let cf = dir.join(format!("{step}.cf"));
+        let (ok, report) = update_status(&cf, &tree);
+        assert!(ok, "{step}: {report}");
+        if step == "body" {
+            // Only the module version moved. The partial render cannot
+            // prove the subsystem member absent from the full archive.
+            assert_eq!(report["update"]["mode"], "full", "{report}");
+            assert!(
+                report["update"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("inventory")
+            );
+        }
+        assert_like_full_export(&tree, &cf, &format!("update-deleted-{step}"));
+    }
+    Ok(())
+}
+
+#[test]
 fn an_extension_module_changed_is_rewritten_alone() {
     let base = common::fixture("test_extension").join("input.cfe");
     let newer = newer(&base, "update-cfe", |tree| {

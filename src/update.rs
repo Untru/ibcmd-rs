@@ -8,9 +8,9 @@
 //! objects' XML names, an added or removed entry changes the configuration's
 //! child lists, and an external object keeps no versions at all: each of
 //! those takes a full export. The rewritten entries come out of an export of
-//! the new file's metadata rows and the changed bodies only -- the metadata
-//! rows carry every name the bodies' XML resolves -- so the tree ends exactly
-//! as a full export of the new file writes it (`tests/cf_update.rs`).
+//! the new file's metadata rows and the changed bodies only. A changed
+//! predefined list or a reference that subset cannot resolve sends the
+//! update back through the full archive before the tree is touched.
 //!
 //! The tree is someone's working copy, so an update changes it only when
 //! nothing can be lost: it needs the tree's index (without one the tree's
@@ -239,16 +239,17 @@ pub fn update_incrementally(
     // the changed outputs below are copied to the indexed source tree.
     let is_extension = entries.iter().any(|(name, _)| name == "configinfo")
         && !entries.iter().any(|(name, _)| name == "root");
-    let subset = if is_extension {
-        entries
+    let report = if is_extension {
+        crate::extension::export_entries_to_source(profile, entries, scratch, true, source_version)?
     } else {
-        entries
-            .into_iter()
-            .filter(|(name, _)| !name.contains('.') || changed.contains(name))
-            .collect::<Vec<_>>()
+        crate::mssql_dump::export_cf_update_to_source(
+            profile,
+            entries,
+            changed,
+            scratch,
+            source_version,
+        )?
     };
-    let report =
-        crate::extension::export_entries_to_source(profile, subset, scratch, true, source_version)?;
     // Nothing is written until every changed entry is exported: a failed
     // one would leave its old files removed and the index moved on. (The
     // partial export's own `versions` fails, lacking most entries; the

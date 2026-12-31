@@ -109,9 +109,10 @@ pub(super) fn template_font_scale(
         SourceOrigin::FullInfobase | SourceOrigin::Infobase => AbsoluteFontScale::OmitDefault,
         // A CF cannot tell us whether the source base had been applied.
         // Preserve the XML author's choice when the record encodes it.
-        SourceOrigin::FullCf | SourceOrigin::VerifiedCf(_) | SourceOrigin::Standalone => {
-            AbsoluteFontScale::PreserveMask
-        }
+        SourceOrigin::FullCf
+        | SourceOrigin::VerifiedCf(_)
+        | SourceOrigin::CfUpdate
+        | SourceOrigin::Standalone => AbsoluteFontScale::PreserveMask,
         // EPF/ERF packages have no configuration mode.
         SourceOrigin::External(_) => {
             return if source_version == super::InfobaseConfigSourceVersion::V2_22 {

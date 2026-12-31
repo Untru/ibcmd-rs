@@ -25,6 +25,8 @@
 //!   removed -- files of objects that are gone, files a changed object no
 //!   longer produces, files left under an old name. Without `--base` every
 //!   row is converted and every file the export did not write is removed.
+//!   A change to the set of reference targets also requires every row.
+//!   A retained descriptor can switch between a name and a stored UUID.
 //!
 //! Each row writes the files of its own entry only: the converter of a row
 //! (`dump_table_row_bytes`) writes its module text, its metadata XML and its
@@ -33,10 +35,9 @@
 //! by the rows of the entries of a `ConfigDumpInfo.xml`, one entry at a time,
 //! make up a full export, each file written by exactly one entry.
 //!
-//! A rename is told from the names `ConfigDumpInfo.xml` gives the rows and
-//! their parts. A name it does not list (a predefined item named in another
-//! object's file) can move without any of them: such a file keeps the old
-//! name until a full export, the versions being the rule, as the issue asks.
+//! Predefined items have no individual entries in `ConfigDumpInfo.xml`.
+//! Sync therefore treats a change to their owner's list as a possible
+//! change of targets, even when the body itself keeps the same row id.
 //!
 //! `--sync` touches only the export's own part of the folder:
 //! `Configuration.xml`, `ConfigDumpInfo.xml`, `Ext/` and the metadata
@@ -51,6 +52,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::legacy_version::InfobaseConfigSourceVersion;
+use ibcmd_metadata_model::metadata_model::export::names::predefined_suffix;
 use ibcmd_metadata_model::metadata_model::index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS};
 
 /// The file the export writes for the whole configuration.
@@ -196,9 +198,6 @@ pub(crate) struct RowSelection {
     pub(crate) changed: BTreeSet<String>,
     /// Entries of the base the configuration does not list.
     pub(crate) removed: BTreeSet<String>,
-    /// A sync can invalidate references in retained rows even when only a
-    /// nested attribute disappeared. Parts are not versioned entries.
-    pub(crate) check_retained_references: bool,
     /// Why every row is converted, when it is.
     pub(crate) full_reason: Option<String>,
 }
@@ -368,9 +367,18 @@ impl IncrementalExport {
             .filter(|entry| !current.contains_key(&entry.id))
             .map(|entry| entry.id.clone())
             .collect();
-        selection.check_retained_references = self.sync
-            && (!selection.removed.is_empty()
-                || base.parts.keys().any(|key| !names.parts.contains_key(key)));
+        // Validation alone cannot repair an unchanged descriptor that now
+        // projects a UUID, drops a member, or names a restored target.
+        if self.sync
+            && (!base.parts.keys().eq(names.parts.keys())
+                || !selection.removed.is_empty()
+                || selection.changed.iter().any(|id| {
+                    (!id.contains('.') && !listed.contains_key(id.as_str()))
+                        || names.is_predefined(id)
+                }))
+        {
+            return full("the set of reference targets may have changed".to_owned());
+        }
         selection
     }
 
@@ -413,6 +421,19 @@ impl IncrementalExport {
             written_files: written.len(),
             removed_files,
         })
+    }
+}
+
+impl ConfigurationNames {
+    fn is_predefined(&self, id: &str) -> bool {
+        let Some((owner, suffix)) = id.split_once('.') else {
+            return false;
+        };
+        self.rows
+            .get(owner)
+            .and_then(|name| name.split_once('.'))
+            .and_then(|(kind, _)| predefined_suffix(kind))
+            == Some(suffix)
     }
 }
 
@@ -930,6 +951,32 @@ mod tests {
     }
 
     #[test]
+    fn sync_refreshes_references_when_a_predefined_list_changes() {
+        let base = dump_info(
+            "2.20",
+            vec![
+                entry("Catalog.Items", "a", V1),
+                entry("Catalog.Items.Predefined", "a.1c", V1),
+                entry("Catalog.Items.ObjectModule", "a.0", V1),
+                entry("Constant.Flag", "c", V1),
+            ],
+        );
+        let plan = with_base(base, true);
+        let refs = named(&[("a", "Catalog.Items"), ("c", "Constant.Flag")]);
+        let select = |list, module| {
+            let current = versions(&[("a", V1), ("a.1c", list), ("a.0", module), ("c", V1)]);
+            plan.select(&current, Some(&refs), InfobaseConfigSourceVersion::V2_20)
+        };
+        let module = select(V1, V2);
+        assert_eq!(module.changed, BTreeSet::from(["a.0".to_owned()]));
+        assert!(module.unchanged.contains("c"));
+        let list = select(V2, V1);
+        assert!(list.full_reason.is_some());
+        assert!(list.changed.contains("c"));
+        assert!(list.unchanged.is_empty());
+    }
+
+    #[test]
     fn a_rename_exports_every_row() {
         let base = dump_info(
             "2.20",
@@ -1021,12 +1068,11 @@ mod tests {
             Some(&refs),
             InfobaseConfigSourceVersion::V2_20,
         );
-        assert!(sync.check_retained_references);
+        assert!(sync.full_reason.is_some());
+        assert!(sync.unchanged.is_empty());
         assert!(sync.removed.is_empty());
         let export = with_base(base, false);
         let kept = export.select(&current, Some(&refs), InfobaseConfigSourceVersion::V2_20);
-        assert!(!kept.check_retained_references);
-        assert_eq!(sync.unchanged, kept.unchanged);
         assert_eq!(kept.full_reason, None);
         assert_eq!(kept.unchanged, BTreeSet::from(["c".to_owned()]));
         refs.parts.insert(

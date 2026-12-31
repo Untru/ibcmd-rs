@@ -1550,7 +1550,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         } else {
             crate::update::plan(&args.output_dir, &entries, args.source_version)
         };
-        match planned {
+        let reason = match planned {
             Ok(changed) => {
                 let scratch = std::env::temp_dir().join(format!(
                     "ibcmd-update-{}-{}",
@@ -1570,53 +1570,61 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                     &scratch,
                 );
                 let _ = std::fs::remove_dir_all(&scratch);
-                let (partial, summary) = result.map_err(|source| {
-                    export_failure(
-                        &args,
-                        profile.clone(),
-                        "update_failed",
-                        format!("failed to update the tree: {source:#}"),
-                    )
-                })?;
-                return Ok(CfCommandReport::Export(CfExportReport {
-                    schema_version: REPORT_SCHEMA_VERSION,
-                    command: "export",
-                    ok: true,
-                    input: display_path(&args.input),
-                    output_dir: display_path(&args.output_dir),
-                    source_version: args.source_version.as_str(),
-                    profile,
-                    export: partial,
-                    update: Some(summary),
-                    errors: Vec::new(),
-                }));
-            }
-            Err(reason) => {
-                update = Some(crate::update::UpdateSummary {
-                    mode: "full",
-                    reason: Some(reason),
-                    ..crate::update::UpdateSummary::default()
-                });
-                if !fresh {
-                    let scratch = std::env::temp_dir().join(format!(
-                        "ibcmd-update-full-{}-{}",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or_default()
-                    ));
-                    fs::create_dir(&scratch).map_err(|source| {
-                        export_failure(
+                match result {
+                    Ok((partial, summary)) => {
+                        return Ok(CfCommandReport::Export(CfExportReport {
+                            schema_version: REPORT_SCHEMA_VERSION,
+                            command: "export",
+                            ok: true,
+                            input: display_path(&args.input),
+                            output_dir: display_path(&args.output_dir),
+                            source_version: args.source_version.as_str(),
+                            profile,
+                            export: partial,
+                            update: Some(summary),
+                            errors: Vec::new(),
+                        }));
+                    }
+                    // Only the prepublication reference check can request a
+                    // retry. Never retry a failed write over a mixed tree.
+                    Err(source) if source.is::<crate::mssql_dump::FullCfExportRequired>() => {
+                        source.to_string()
+                    }
+                    Err(source) => {
+                        return Err(export_failure(
                             &args,
                             profile.clone(),
                             "update_failed",
-                            format!("failed to create update directory: {source}"),
-                        )
-                    })?;
-                    aside = Some(FullUpdateScratch(scratch));
+                            format!("failed to update the tree: {source:#}"),
+                        ));
+                    }
                 }
             }
+            Err(reason) => reason,
+        };
+        update = Some(crate::update::UpdateSummary {
+            mode: "full",
+            reason: Some(reason),
+            ..crate::update::UpdateSummary::default()
+        });
+        if !fresh {
+            let scratch = std::env::temp_dir().join(format!(
+                "ibcmd-update-full-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or_default()
+            ));
+            fs::create_dir(&scratch).map_err(|source| {
+                export_failure(
+                    &args,
+                    profile.clone(),
+                    "update_failed",
+                    format!("failed to create update directory: {source}"),
+                )
+            })?;
+            aside = Some(FullUpdateScratch(scratch));
         }
     }
     let target = aside

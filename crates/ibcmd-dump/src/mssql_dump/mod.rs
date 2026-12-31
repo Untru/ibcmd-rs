@@ -1917,11 +1917,6 @@ fn dump_config_inner(
         )?);
     }
 
-    // An object selection remains a selection even if it yields no rows.
-    let scope = match scope {
-        DescriptorScope::Export if !args.objects.is_empty() => DescriptorScope::Validate(None),
-        other => other,
-    };
     let mut reports = Vec::new();
     let mut manifest_tables = Vec::new();
     let mut total_timings = MssqlDumpTimingReport::default();
@@ -1930,7 +1925,8 @@ fn dump_config_inner(
     for role in table_roles {
         let inventory_plan = MssqlExportInventoryPlan::new(
             role,
-            !selected_file_names.is_empty(),
+            // An object selection remains a selection even if it yields no rows.
+            !selected_file_names.is_empty() || !args.objects.is_empty(),
             args.extract_metadata_xml,
             args.extract_module_text,
             write_binary_rows,
@@ -2720,6 +2716,8 @@ enum SourceOrigin<'a> {
     Infobase,
     FullCf,
     VerifiedCf(&'a VerifiedOrdinaryCf),
+    /// All descriptors, but only the changed bodies of a main CF.
+    CfUpdate,
     /// Detached CF entries or a standalone CFE.
     Standalone,
     External(&'a ForeignReferences),
@@ -2752,8 +2750,7 @@ pub struct ForeignReferences {
     pub external_help_owner: Option<String>,
 }
 
-/// Detached entries can be a CF update's descriptors and changed bodies or
-/// an adapted external object. Neither supplies a configuration inventory.
+/// Detached entries and adapted external objects supply no configuration inventory.
 /// Use [`export_packed_cf_archive_to_source`] for a whole archive.
 pub fn export_packed_entries_to_source(
     source_profile: &str,
@@ -2770,6 +2767,44 @@ pub fn export_packed_entries_to_source(
         overwrite,
         source_version,
         foreign.map_or(SourceOrigin::Standalone, SourceOrigin::External),
+    )
+}
+
+/// A partial CF render needs the original archive before it can publish.
+/// This signal is only returned before writing the first file.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct FullCfExportRequired(&'static str);
+
+impl std::fmt::Display for FullCfExportRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FullCfExportRequired {}
+
+/// Render a main CF update into scratch. Never treat the reduced set as
+/// evidence of absence. The caller retains the archive for a full retry.
+#[doc(hidden)]
+pub fn export_cf_update_to_source(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    changed: &BTreeSet<String>,
+    scratch: &Path,
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<StorageImageSourceExportReport> {
+    let subset = entries
+        .into_iter()
+        .filter(|(name, _)| !name.contains('.') || changed.contains(name))
+        .collect();
+    export_packed_rows(
+        source_profile,
+        subset,
+        scratch,
+        true,
+        source_version,
+        SourceOrigin::CfUpdate,
     )
 }
 
@@ -3857,6 +3892,12 @@ fn dump_table_rows_with_options_mode(
         );
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
+            if matches!(source, SourceOrigin::CfUpdate)
+                && !predefined_names.is_disjoint(&file_names_owned)
+            {
+                // A changed list can alter references in unchanged descriptors.
+                return Err(FullCfExportRequired("a predefined item list changed").into());
+            }
             let predefined_rows: Vec<ConfigRow> = rows
                 .iter()
                 .filter(|row| predefined_names.contains(&row.file_name))
@@ -3880,7 +3921,9 @@ fn dump_table_rows_with_options_mode(
                 active_extension.as_deref(),
             ) {
                 Ok(built) => Some(built),
-                Err(_) if continue_on_row_error => None,
+                Err(_) if continue_on_row_error && !matches!(source, SourceOrigin::CfUpdate) => {
+                    None
+                }
                 Err(error) => return Err(error),
             }
         } else {
@@ -3890,7 +3933,15 @@ fn dump_table_rows_with_options_mode(
         None
     };
     if let Some(model) = &model_export {
-        model.validate_reference_publication(&file_names_owned)?;
+        if matches!(source, SourceOrigin::CfUpdate) {
+            model.validate_references_with(&file_names_owned, |error| {
+                error.context(FullCfExportRequired(
+                    "descriptor references require the complete CF inventory",
+                ))
+            })?;
+        } else {
+            model.validate_reference_publication(&file_names_owned)?;
+        }
         validate_selected_fields(model, &field_rows, &file_names_owned)?;
     }
     prepare_dump_output(
@@ -4872,14 +4923,13 @@ fn dump_table_rows_streamed(
     let plan_started = Instant::now();
     let plan_cpu = process_cpu_ms();
     let build_plan = !inventory_only && extract_metadata_xml && broad_metadata_indexes;
-    // Only Current has the applied or merged rows. A separate ConfigSave
-    // can omit unchanged bodies. Selections and sync also stay strict.
+    // Sync selects rows only after indexing the effective Current table.
+    // A check or point read can also have that whole view. Selected headers
+    // and a separate ConfigSave cannot rule out omitted rows.
     let source = if build_plan
         && inventory_scope == RootMetadataInventoryScope::Full
         && selected_file_names.is_empty()
         && !selected_object_export
-        && matches!(scope, DescriptorScope::Export)
-        && incremental.is_none()
         && extension::active().is_none()
     {
         SourceOrigin::FullInfobase
@@ -5756,18 +5806,16 @@ fn dump_table_rows_streamed(
         None => file_names.clone(),
     };
     if model_writer_enabled && let Some(model) = &model {
-        // A retained descriptor can point to a removed field in another
-        // catalog. Validate that reference without rewriting the descriptor.
-        let check_retained = selection
-            .as_ref()
-            .is_some_and(|rows| rows.check_retained_references);
-        let reference_rows = if check_retained {
-            &file_names
+        if inventory_scope == RootMetadataInventoryScope::Scoped && extension::active().is_none() {
+            model.validate_references_with(&convert_file_names, |error| {
+                error.context(
+                    "this selection cannot prove a target is absent. Run a full export of the configuration",
+                )
+            })?;
         } else {
-            &convert_file_names
-        };
-        model.validate_reference_publication(reference_rows)?;
-        validate_selected_fields(model, &field_rows, reference_rows)?;
+            model.validate_reference_publication(&convert_file_names)?;
+        }
+        validate_selected_fields(model, &field_rows, &convert_file_names)?;
     }
     prepare_dump_output(
         output_dir,

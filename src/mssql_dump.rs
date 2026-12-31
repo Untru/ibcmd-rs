@@ -21,11 +21,12 @@ pub use crate::stored_objects::dump_config;
 pub(crate) use ibcmd_dump::mssql_dump::extract_form_body_xml;
 
 pub(crate) use ibcmd_dump::mssql_dump::{
-    ConfigTable, DumpHooks, FileDbReadScope, FileInfobaseConfig, FileSink, NativeInventoryReuse,
-    PostgresExtensionPropertyWriter, PostgresExtensionStageScope, StagedRow, StateBase,
-    StateExportReport, StoredActivationRows, active_config_bodies, active_generation_history,
-    constant_row_always_used, dump_config_with, dump_config_with_descriptor_validation,
-    dump_config_with_selected_validation, dump_config_with_sql, dynamic_generation_aliases,
+    ConfigTable, DumpHooks, FileDbReadScope, FileInfobaseConfig, FileSink, FullCfExportRequired,
+    NativeInventoryReuse, PostgresExtensionPropertyWriter, PostgresExtensionStageScope, StagedRow,
+    StateBase, StateExportReport, StoredActivationRows, active_config_bodies,
+    active_generation_history, constant_row_always_used, dump_config_with,
+    dump_config_with_descriptor_validation, dump_config_with_selected_validation,
+    dump_config_with_sql, dynamic_generation_aliases, export_cf_update_to_source,
     export_staged_state, export_verified_cf_archive_to_source,
     export_verified_ordinary_cf_entries_to_source, extract_form_body_xml_strict,
     extract_inflated_moxel_spreadsheet_xml_with_line_trace, extract_moxel_spreadsheet_xml,
