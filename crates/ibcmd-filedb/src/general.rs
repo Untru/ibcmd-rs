@@ -369,6 +369,16 @@ pub(crate) fn indexed_record<'a>(
     let Some(number) = indexed_number(pager, table, columns, prefix)? else {
         return Ok(None);
     };
+    record_at(pager, table, number, max_bytes).map(Some)
+}
+
+/// Read a bounded service record identified by an index or a header scan.
+pub(crate) fn record_at<'a>(
+    pager: &mut Pager<'_>,
+    table: &'a Table,
+    number: u32,
+    max_bytes: u64,
+) -> Result<std::collections::BTreeMap<&'a str, Cell>> {
     let records = Object::open(pager, table.records_page)?;
     let size = table.record_size();
     if number == 0 || size as u64 > max_bytes || !records.len.is_multiple_of(size as u64) {
@@ -394,7 +404,7 @@ pub(crate) fn indexed_record<'a>(
         })?;
         row.insert(field.name.as_str(), cell);
     }
-    Ok(Some(row))
+    Ok(row)
 }
 
 pub(crate) fn read(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<Row>> {

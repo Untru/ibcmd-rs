@@ -165,6 +165,7 @@ impl Plan {
             if session.snapshot()? != self.snapshot {
                 bail!("file database changed since import preflight; nothing written");
             }
+            session.require_config_write(rows)?;
             let result = session.replace_guarded("CONFIGSAVE", rows, |metadata| {
                 self.source
                     .require_unchanged()
@@ -490,7 +491,9 @@ fn prepare_locked(
             .filter(|name| !entries.contains_key(*name))
             .cloned()
             .collect::<Vec<_>>();
-        Some(crate::file_infobase::stage_rows(&entries, &deleted)?)
+        let rows = crate::file_infobase::stage_rows(&entries, &deleted)?;
+        session.require_config_write(&rows)?;
+        Some(rows)
     } else {
         None
     };

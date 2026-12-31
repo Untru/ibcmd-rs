@@ -264,7 +264,7 @@ fn prepared_or_stale_database_refuses_before_any_output_or_write() {
             .unwrap(),
     );
     assert!(!out.exists());
-    let report = dir.join("report.json");
+    let report = dir.canonicalize().unwrap().join("report.json");
     refused(
         command(&["export"])
             .arg("--report")
@@ -273,7 +273,26 @@ fn prepared_or_stale_database_refuses_before_any_output_or_write() {
             .output()
             .unwrap(),
     );
-    assert!(!report.exists());
+    let failure: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(failure["operation"], "infobase config export");
+    assert_eq!(failure["ok"], false);
+    assert!(failure["error"].as_str().unwrap().contains("штатный ibcmd"));
+    assert!(!out.exists());
+    let input = dir.join("invalid.zip");
+    fs::write(&input, b"invalid archive").unwrap();
+    refused(
+        command(&["import"])
+            .arg("--report")
+            .arg(&report)
+            .arg(&input)
+            .output()
+            .unwrap(),
+    );
+    let failure: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(failure["operation"], "infobase config import");
+    assert_eq!(failure["ok"], false);
+    assert!(failure["error"].as_str().unwrap().contains("штатный ibcmd"));
+    assert_eq!(fs::read(input).unwrap(), b"invalid archive");
     for (file, partial) in [
         ("CommonModules/Absent/Ext/Module.bsl", true),
         ("CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl", false),
@@ -308,6 +327,156 @@ fn prepared_or_stale_database_refuses_before_any_output_or_write() {
     assert!(out.join("Configuration.xml").is_file());
 }
 
+#[test]
+fn unknown_locale_reads_classic_config_and_follows_object_refs() {
+    let dir = common::temp_dir("storage-854-locale");
+    let db = empty(&dir, "ru");
+    let path = db.join("1Cv8.1CD");
+    let change_locale = || {
+        let mut bytes = fs::read(&path).unwrap();
+        // Root object, first data page, metadata block 1 after the chain header.
+        let page_size = FileDb::open(&db).unwrap().page_size();
+        let at = 2 * page_size + 24;
+        let page = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let start = page * page_size + 256 + 6;
+        assert_eq!(&bytes[start..start + 5], b"ru_RU");
+        bytes[start..start + 5].copy_from_slice(b"de_DE");
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(FileDb::open(&db).unwrap().locale(), "de_DE");
+    };
+    let pristine = fs::read(&path).unwrap();
+    change_locale();
+    assert_eq!(
+        FileDb::open(&db).unwrap().require_main_config().unwrap(),
+        ConfigStorage::Objects
+    );
+    fs::write(&path, pristine).unwrap();
+    prepare(&db);
+    let prepared = fs::read(&path).unwrap();
+    change_locale();
+    let error = FileDb::open(&db)
+        .unwrap()
+        .require_main_config()
+        .unwrap_err();
+    assert!(error.to_string().ends_with("штатный ibcmd."), "{error}");
+    let out = dir.join("out");
+    refused(export(&db, &out));
+    assert!(!out.exists());
+
+    fs::write(&path, prepared).unwrap();
+    let donor = infobase(&dir, "tiny");
+    let rows = FileDb::open(&donor).unwrap().config_rows("CONFIG").unwrap();
+    open_for_write(&db)
+        .unwrap()
+        .mutate(&[
+            Mutation::Config {
+                table: "CONFIG",
+                rows: &rows,
+            },
+            Mutation::Config {
+                table: "CONFIGSAVE",
+                rows: &[],
+            },
+        ])
+        .unwrap();
+    change_locale();
+    assert_eq!(
+        FileDb::open(&db).unwrap().require_main_config().unwrap(),
+        ConfigStorage::Classic
+    );
+    ok(&export(&db, &out));
+    assert!(out.join("Configuration.xml").is_file());
+    ok(&super::save(&db, &dir.join("saved.cf"), true));
+    ok(&Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "check"])
+        .arg(db_path(&db))
+        .output()
+        .unwrap());
+}
+
+#[test]
+fn incomplete_tables_and_orphan_version_part_are_not_an_empty_store() {
+    let dir = common::temp_dir("storage-854-incomplete");
+    let db = empty(&dir, "en");
+    let mut orphan = version("{{216,0,{80327,0}}}");
+    orphan.part_no = 1;
+    open_for_write(&db)
+        .unwrap()
+        .replace("CONFIG", &[orphan])
+        .unwrap();
+    let error = FileDb::open(&db)
+        .unwrap()
+        .configuration_storage()
+        .unwrap_err();
+    assert!(error.to_string().contains("CONFIG.version"), "{error}");
+    open_for_write(&db)
+        .unwrap()
+        .mutate(&[Mutation::Drop { table: REFS }])
+        .unwrap();
+    let error = FileDb::open(&db)
+        .unwrap()
+        .configuration_storage()
+        .unwrap_err();
+    assert!(error.to_string().contains("Неполный набор"), "{error}");
+}
+
+#[test]
+fn multilevel_config_index_miss_must_be_confirmed_from_headers() {
+    let dir = common::temp_dir("storage-854-config-index");
+    let db = empty(&dir, "en");
+    let service = version("{{216,0,{80327,0}}}");
+    let mut rows = (0..2048)
+        .map(|n| ConfigRow {
+            file_name: format!("{n:04}-0000-0000-0000-000000000000"),
+            ..service.clone()
+        })
+        .collect::<Vec<_>>();
+    rows.push(service);
+    open_for_write(&db)
+        .unwrap()
+        .replace("CONFIG", &rows)
+        .unwrap();
+    let mut reader = FileDb::open(&db).unwrap();
+    assert_eq!(
+        reader.configuration_storage().unwrap(),
+        ConfigStorage::Classic
+    );
+    let key = ibcmd_filedb::index::config_key(reader.collation().unwrap(), "version", 0).unwrap();
+    let size = reader.page_size();
+    drop(reader);
+    // An intact index must succeed without scanning all 2049 headers.
+    #[cfg(unix)]
+    assert_eq!(bounded_storage(&db, 128), ConfigStorage::Classic);
+    // The last key is uncompressed in every branch on the rightmost path.
+    let path = db.join("1Cv8.1CD");
+    let mut bytes = fs::read(&path).unwrap();
+    let mut levels = 0;
+    let mut changed_root = false;
+    for page in bytes.chunks_exact_mut(size) {
+        let flags = u16::from_le_bytes([page[0], page[1]]);
+        let count = u16::from_le_bytes([page[2], page[3]]) as usize;
+        if flags <= 1 && count > 0 {
+            let at = 12 + (count - 1) * (key.len() + 8);
+            if page.get(at..at + key.len()) == Some(key.as_slice()) {
+                levels += 1;
+                if flags == 1 {
+                    page[at] = 0;
+                    changed_root = true;
+                }
+            }
+        }
+    }
+    assert!(levels >= 2 && changed_root);
+    fs::write(path, bytes).unwrap();
+    // Allow all headers but still only a small binary payload.
+    #[cfg(unix)]
+    assert_eq!(bounded_storage(&db, 2200), ConfigStorage::Classic);
+    assert_eq!(
+        FileDb::open(&db).unwrap().configuration_storage().unwrap(),
+        ConfigStorage::Classic
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn guard_reads_only_head_records_across_index_branches() {
@@ -324,18 +493,19 @@ fn guard_reads_only_head_records_across_index_branches() {
             rows: &blobs,
         }])
         .unwrap();
-    // Enough for the descriptors and the head chain, never the whole table.
+    assert_eq!(bounded_storage(&db, 128), ConfigStorage::Objects);
+}
+
+#[cfg(unix)]
+fn bounded_storage(db: &Path, max_records: usize) -> ConfigStorage {
     let limits = ibcmd_filedb::ReadLimits {
-        max_records: 128,
+        max_records,
         max_binary_bytes: 1024,
         max_object_bytes: 4 * 1024 * 1024,
     };
     let file = fs::File::open(db.join("1Cv8.1CD")).unwrap();
     let mut reader = FileDb::from_file_with_limits(file, limits, || Ok(())).unwrap();
-    assert_eq!(
-        reader.require_main_config().unwrap(),
-        ConfigStorage::Objects
-    );
+    reader.require_main_config().unwrap()
 }
 
 #[test]
@@ -381,12 +551,116 @@ fn unknown_block_storage_does_not_get_the_empty_base_exception() {
     assert!(!out.exists());
 }
 
+fn classic_xml() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1c-fixtures/coverage-records/platform-854/xml")
+}
+
 #[test]
-fn own_import_warns_once_and_apply_makes_the_tree_exportable() {
+fn object_mode_and_mark_refuse_before_creation_staging_or_apply() {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+
+    let dir = common::temp_dir("storage-854-write");
+    let db = empty(&dir, "en");
+    let xml = dir.join("xml");
+    for (name, bytes) in common::files(&classic_xml()) {
+        let path = xml.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let root = xml.join("Configuration.xml");
+    let original = fs::read_to_string(&root).unwrap();
+    let changed = original.replace(
+        "<CompatibilityMode>Version8_3_27<",
+        "<CompatibilityMode>Version8_5_4<",
+    );
+    assert_ne!(original, changed);
+    fs::write(root, changed).unwrap();
+
+    // Keep the CF descriptor's compatibility and change only the feature list.
+    let cf = dir.join("marked.cf");
+    let (counter, mut entries) = super::packed_cf_rows(&fixtures().join("tiny.cf"));
+    let plain = inflate_complete_row(&entries["version"]).unwrap();
+    let mode = parse_version_plain(&plain).unwrap().compatibility;
+    let marked = version(&MARKED.replace("80327", &mode.to_string()));
+    entries.insert("version".into(), marked.binary.clone());
+    let archive = Format15Document::new(
+        counter,
+        entries
+            .iter()
+            .map(|(name, bytes)| Format15Element::named(name, Some(bytes.clone())))
+            .collect(),
+    );
+    fs::write(&cf, write_format15_to_vec(&archive).unwrap()).unwrap();
+
+    let run = |target: &Path, args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .arg("infobase")
+            .args(args)
+            .arg(db_path(target))
+            .args(["--platform=8.5.4.2072", "--no-prompt"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("в файловой базе"),
+            "{result:?}"
+        );
+        refused(result);
+    };
+    for (operation, input) in [("import", &xml), ("load", &cf)] {
+        let before = common::files(&db);
+        run(&db, &["config", operation, input.to_str().unwrap()]);
+        if operation == "import" {
+            run(
+                &db,
+                &["config", operation, "--no-verify", input.to_str().unwrap()],
+            );
+        }
+        assert!(before == common::files(&db));
+        let new_db = dir.join(operation);
+        let option = format!("--{operation}={}", input.display());
+        run(&new_db, &["create", &option]);
+        assert!(!new_db.exists());
+        run(&new_db, &["create", &option, "--apply", "--force"]);
+        assert!(!new_db.exists());
+    }
+    // An older writer could leave an unsupported stage behind. Keep the
+    // rest of the stage intact so the guard runs before ordinary planning.
+    let donor = infobase(&dir, "tiny");
+    let mut rows = FileDb::open(&donor).unwrap().config_rows("CONFIG").unwrap();
+    let slot = rows.iter().position(|r| r.file_name == "version").unwrap();
+    // The tables can also remain in a classic database after its first apply.
+    open_for_write(&db)
+        .unwrap()
+        .replace("CONFIG", &rows)
+        .unwrap();
+    let before = common::files(&db);
+    run(&db, &["config", "import", xml.to_str().unwrap()]);
+    run(&db, &["config", "load", cf.to_str().unwrap()]);
+    assert!(before == common::files(&db));
+    open_for_write(&db).unwrap().replace("CONFIG", &[]).unwrap();
+    for row in [
+        version("{{217,0,{80504,0}}}"),
+        version("{{217,0,{80505,0}}}"),
+        marked,
+    ] {
+        rows[slot] = row;
+        open_for_write(&db)
+            .unwrap()
+            .replace("CONFIGSAVE", &rows)
+            .unwrap();
+        let before = common::files(&db);
+        run(&db, &["config", "apply", "--force"]);
+        assert!(before == common::files(&db));
+    }
+}
+
+#[test]
+fn classic_mode_import_warns_once_and_apply_makes_the_tree_exportable() {
     let dir = common::temp_dir("storage-854-roundtrip");
     let db = dir.join("ib");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/1c-fixtures/coverage-records/platform-854/xml");
+    let source = classic_xml();
     let out = dir.join("xml");
     let run = |args: &[&str], path: Option<&Path>, warnings: usize| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));

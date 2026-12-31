@@ -93,6 +93,9 @@ pub struct InfobaseConfigImportReport {
     /// from a possibly replaced ConfigSave for combined creation/application.
     #[serde(skip)]
     pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
+    /// The CLI warns only when the command leaves the file stage unapplied.
+    #[serde(skip)]
+    pub(crate) file_storage: Option<ibcmd_filedb::ConfigStorage>,
     pub scripts: Vec<PathBuf>,
     /// What the guard compared with the tree before the stage was written
     /// (absent when it did not run: a stage compiled from the tree, or
@@ -865,6 +868,7 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         staged_rows_before: loaded.config_save_rows_before,
         staged_rows_after: loaded.config_save_rows_after,
         expected_stage: Some(loaded.expected_stage),
+        file_storage: None,
         scripts: Vec::new(),
         verification: None,
         overrides: None,
@@ -1003,6 +1007,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         staged_rows_before: report.before.row_count,
         staged_rows_after: report.after.row_count,
         expected_stage: report.expected_stage,
+        file_storage: None,
         scripts: report.scripts,
         verification: report.verification,
         overrides: report.overrides,

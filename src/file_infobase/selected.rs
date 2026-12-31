@@ -661,6 +661,7 @@ pub(super) fn import(
     } else {
         plan_stage(config, args, &source, &snapshot.configuration.active)?
     };
+    session.require_config_write(&stage.rows)?;
     snapshot.require_current(&session)?;
     let (rows, backup) = if stage.rows.is_empty() {
         ((0, 0), None)

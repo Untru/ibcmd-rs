@@ -6,12 +6,16 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use flate2::{Decompress, FlushDecompress, Status};
-use ibcmd_restructure::configuration_service::{inflate_complete_row_bounded, parse_version_plain};
+use ibcmd_restructure::configuration_service::{
+    ConfigurationVersion, inflate_complete_row_bounded, parse_version_plain,
+};
 use sha1::{Digest, Sha1};
 
 use crate::error::corrupt;
 use crate::pager::Pager;
-use crate::{Cell, Error, FileDb, Result, Table, WriteSession, general, index};
+use crate::{
+    Cell, Collation, ConfigRow, Error, FileDb, Result, Table, WriteSession, config, general, index,
+};
 
 const REFS: &str = "METADATAGENERATIONREFS";
 const GENERATIONS: &str = "METADATAGENERATIONS";
@@ -37,6 +41,47 @@ pub enum ConfigStorage {
     FutureObjects(u32),
 }
 
+impl ConfigStorage {
+    /// Bound the CF service element before allocating its compressed data.
+    pub const MAX_VERSION_BYTES: u64 = SERVICE_LIMIT as u64;
+
+    fn for_version<'a>(mode: u32, features: impl IntoIterator<Item = &'a str>) -> Self {
+        if mode > OBJECT_MODE {
+            Self::FutureObjects(mode)
+        } else if mode == OBJECT_MODE || features.into_iter().any(|id| id == OBJECT_FEATURE) {
+            Self::Objects
+        } else {
+            Self::Classic
+        }
+    }
+
+    /// Check the prospective main configuration on a template with METADATA*.
+    /// A classic CONFIG write cannot publish into the object store.
+    pub fn require_classic_mode<'a>(
+        mode: u32,
+        features: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        let reason = match Self::for_version(mode, features) {
+            Self::Classic => return Ok(()),
+            Self::FutureObjects(_) => format!("непроверенный режим совместимости {mode}"),
+            Self::Objects if mode == OBJECT_MODE => format!("режим совместимости 8.5.4 ({mode})"),
+            Self::Objects => "режим объектного хранения".to_owned(),
+        };
+        Err(Error::Refused(format!(
+            "ibcmd-rs пока не поддерживает {reason} в файловой базе 8.5.4. Используйте штатный ibcmd."
+        )))
+    }
+
+    /// The same check for a raw-DEFLATE version row from a CF or a stage.
+    pub fn require_classic_version(bytes: &[u8]) -> Result<()> {
+        let version = decode_version(bytes)?;
+        Self::require_classic_mode(
+            version.compatibility,
+            version.features.iter().map(String::as_str),
+        )
+    }
+}
+
 impl FileDb {
     /// Select the authoritative store without following any generation.
     pub fn configuration_storage(&mut self) -> Result<ConfigStorage> {
@@ -55,6 +100,69 @@ impl WriteSession {
     pub fn require_main_config(&self) -> Result<ConfigStorage> {
         require_main(&mut self.pager(&self.file)?, &self.tables, &self.locale)
     }
+
+    /// A classic active configuration can still have all four tables after
+    /// its first apply. Check the tables, independently of the active mode.
+    pub fn has_object_tables(&self) -> Result<bool> {
+        has_object_tables(&self.tables)
+    }
+
+    /// A selected delta can omit version and inherit the admitted active row.
+    pub fn require_config_write(&self, rows: &[ConfigRow]) -> Result<()> {
+        if self.has_object_tables()? {
+            for row in rows
+                .iter()
+                .filter(|row| row.file_name.eq_ignore_ascii_case("version"))
+            {
+                if row.part_no != 0 || row.data_size != row.binary.len() as u64 {
+                    return Err(corrupt("incomplete configuration version"));
+                }
+                ConfigStorage::require_classic_version(&row.binary)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn has_object_tables(tables: &BTreeMap<String, Table>) -> Result<bool> {
+    let names = [REFS, GENERATIONS, BLOBS, BLOCKS];
+    let count = names
+        .into_iter()
+        .filter(|name| tables.contains_key(*name))
+        .count();
+    if count == 0 {
+        return Ok(false);
+    }
+    if count != names.len() {
+        return Err(corrupt(
+            "Неполный набор таблиц хранилища 8.5.4. Используйте штатный ibcmd.",
+        ));
+    }
+    Ok(true)
+}
+
+fn version_number(pager: &mut Pager<'_>, table: &Table, locale: &str) -> Result<Option<u32>> {
+    if let Some(collation) = Collation::for_locale(locale) {
+        // The terminated filename also finds an orphaned nonzero part.
+        let key = index::collation_name_key(collation, "version")?;
+        if let Some(number) = general::indexed_number(pager, table, &["FILENAME", "PARTNO"], &key)?
+        {
+            return Ok(Some(number));
+        }
+    }
+    // An unknown collation cannot locate the key. Even a measured index can
+    // miss the last leaf under a stale branch bound. Never infer absence from
+    // either case. No CONFIG blob is fetched during this scan.
+    let mut found = None;
+    for header in config::read_records(pager, table, false)? {
+        if header.row.file_name.eq_ignore_ascii_case("version") {
+            if header.row.part_no != 0 || found.is_some() {
+                return Err(corrupt("CONFIG.version: orphan or duplicate part"));
+            }
+            found = Some(header.number);
+        }
+    }
+    Ok(found)
 }
 
 fn storage(
@@ -62,34 +170,14 @@ fn storage(
     tables: &BTreeMap<String, Table>,
     locale: &str,
 ) -> Result<ConfigStorage> {
-    let names = [REFS, GENERATIONS, BLOBS, BLOCKS];
-    let count = names
-        .into_iter()
-        .filter(|name| tables.contains_key(*name))
-        .count();
-    if count == 0 {
+    if !has_object_tables(tables)? {
         return Ok(ConfigStorage::Classic);
     }
-    if count != names.len() {
-        return Err(corrupt(
-            "Неполный набор таблиц хранилища 8.5.4. Используйте штатный ibcmd.",
-        ));
-    }
-
-    // Select by the entire terminated filename, so even an orphaned nonzero
-    // part is a malformed version, not a missing version.
     let table = crate::config_table(tables, "CONFIG")?;
-    let key = index::collation_name_key(crate::known_collation(locale)?, "version")?;
-    let Some(row) = general::indexed_record(
-        pager,
-        &table,
-        &["FILENAME", "PARTNO"],
-        &key,
-        SERVICE_LIMIT as u64,
-    )?
-    else {
+    let Some(record) = version_number(pager, &table, locale)? else {
         return Ok(ConfigStorage::Objects);
     };
+    let row = general::record_at(pager, &table, record, SERVICE_LIMIT as u64)?;
     let Some(Cell::Binary(bytes)) = row.get("BINARYDATA") else {
         return Err(corrupt("CONFIG.version: missing BINARYDATA"));
     };
@@ -101,22 +189,21 @@ fn storage(
             "CONFIG.version: invalid indexed row or incomplete value",
         ));
     }
-    let version = inflate_complete_row_bounded(bytes, SERVICE_LIMIT)
+    let version = decode_version(bytes)?;
+    Ok(ConfigStorage::for_version(
+        version.compatibility,
+        version.features.iter().map(String::as_str),
+    ))
+}
+
+fn decode_version(bytes: &[u8]) -> Result<ConfigurationVersion> {
+    inflate_complete_row_bounded(bytes, SERVICE_LIMIT)
         .and_then(|plain| parse_version_plain(&plain))
         .map_err(|error| {
             corrupt(format!(
-                "Не удалось прочитать CONFIG.version ({error:#}). Используйте штатный ibcmd."
+                "Не удалось прочитать строку version ({error:#}). Используйте штатный ibcmd."
             ))
-        })?;
-    Ok(if version.compatibility > OBJECT_MODE {
-        ConfigStorage::FutureObjects(version.compatibility)
-    } else if version.compatibility == OBJECT_MODE
-        || version.features.iter().any(|id| id == OBJECT_FEATURE)
-    {
-        ConfigStorage::Objects
-    } else {
-        ConfigStorage::Classic
-    })
+        })
 }
 
 fn require_main(
@@ -232,19 +319,42 @@ fn tree(mut bytes: &[u8]) -> Result<Tree<'_>> {
     Ok(entries)
 }
 
+fn main_head(pager: &mut Pager<'_>, table: &Table, locale: &str) -> Result<Oid> {
+    fn is_head(row: &Fields<'_>) -> bool {
+        matches!(row.get("REF"), Some(Cell::String(name)) if name.eq_ignore_ascii_case("main:head"))
+    }
+    if let Some(collation) = Collation::for_locale(locale) {
+        let key = index::collation_text_key(collation, "main:head")?;
+        let head = general::indexed_record(pager, table, &["REF"], &key, SERVICE_LIMIT as u64)?
+            .ok_or_else(|| corrupt("missing main:head"))?;
+        if !is_head(&head) {
+            return Err(corrupt("main:head differs from index key"));
+        }
+        return oid(&head, "OID");
+    }
+    // Only the small refs table has a locale-dependent key. Generations
+    // and objects remain point reads through their binary OID indexes.
+    let mut head = None;
+    for row in general::read(pager, table)? {
+        let fields: Fields<'_> = table
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .zip(row)
+            .collect();
+        if is_head(&fields) && head.replace(oid(&fields, "OID")?).is_some() {
+            return Err(corrupt("duplicate main:head"));
+        }
+    }
+    head.ok_or_else(|| corrupt("missing main:head"))
+}
+
 fn has_configuration(
     pager: &mut Pager<'_>,
     tables: &BTreeMap<String, Table>,
     locale: &str,
 ) -> Result<bool> {
-    let key = index::collation_text_key(crate::known_collation(locale)?, "main:head")?;
-    let head = general::indexed_record(pager, &tables[REFS], &["REF"], &key, SERVICE_LIMIT as u64)?
-        .ok_or_else(|| corrupt("missing main:head"))?;
-    if !matches!(head.get("REF"), Some(Cell::String(name)) if name.eq_ignore_ascii_case("main:head"))
-    {
-        return Err(corrupt("main:head differs from index key"));
-    }
-    let commit_id = oid(&head, "OID")?;
+    let commit_id = main_head(pager, &tables[REFS], locale)?;
     let generation = by_oid(pager, &tables[GENERATIONS], &commit_id)?;
     let root_id = oid(&generation, "GENID")?;
     let blobs = &tables[BLOBS];

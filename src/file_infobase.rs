@@ -25,7 +25,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ibcmd_filedb::{ConfigRow, Timestamp};
+use ibcmd_filedb::{ConfigRow, ConfigStorage, Timestamp};
 
 use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImportVerify};
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_path};
@@ -40,12 +40,20 @@ pub(crate) use selected::import_postgres as import_selected_postgres;
 /// measured on 8.5.1.1150 file infobases).
 const PART_BYTES: usize = ibcmd_config_apply::portable::CONFIG_ROW_PART_BYTES;
 
-pub(crate) fn warn_after_stage(storage: ibcmd_filedb::ConfigStorage) {
-    if storage == ibcmd_filedb::ConfigStorage::Objects {
+pub(crate) fn warn_after_stage(storage: ConfigStorage) {
+    if storage == ConfigStorage::Objects {
         eprintln!(
             "[WARN] Платформа 8.5.4 увидит конфигурацию только после выполнения команды ibcmd-rs infobase config apply."
         );
     }
+}
+
+/// Check the input before compilation or creation. The actual version row
+/// is also checked under the writer lock before publishing CONFIGSAVE.
+pub(crate) fn require_classic_xml(root: &Path) -> Result<()> {
+    let facts = tree_configuration_facts(root)?;
+    ConfigStorage::require_classic_mode(facts.compatibility, facts.features)?;
+    Ok(())
 }
 
 pub(crate) fn import(
@@ -65,6 +73,9 @@ pub(crate) fn import(
     // CONFIG between the read the stage is built on and the write.
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
     let storage = session.require_main_config()?;
+    if session.has_object_tables()? {
+        require_classic_xml(&source_root)?;
+    }
     let stage = plan_stage(
         session
             .config_rows("CONFIG")
@@ -73,19 +84,21 @@ pub(crate) fn import(
         source_version,
         args,
     )?;
+    session.require_config_write(&stage.rows)?;
     let written = session
         .replace("CONFIGSAVE", &stage.rows)
         .map_err(|err| anyhow!("{err}"))
         .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
-    warn_after_stage(storage);
-    Ok(stage.report(
+    let mut report = stage.report(
         config,
         source_root,
         Some(source_version),
         "file-infobase-configsave-stage",
         (written.rows_before, written.rows_after),
         Some(written.backup),
-    ))
+    );
+    report.file_storage = Some(storage);
+    Ok(report)
 }
 
 /// The tree an import reads and the XML version it reads it in.
@@ -157,7 +170,7 @@ pub(crate) fn plan_stage(
     args: &InfobaseConfigImportArgs,
 ) -> Result<Stage> {
     let target = crate::mssql_dump::file_infobase_config(config_rows)?;
-    let configuration = tree_configuration_uuid(source_root)?;
+    let configuration = tree_configuration_facts(source_root)?.uuid;
     let (base_free, reason) = match args.stage_mode {
         InfobaseImportStageMode::BaseFree => (true, "asked for (--base-free)".to_string()),
         InfobaseImportStageMode::Patch => (false, "asked for".to_string()),
@@ -282,6 +295,7 @@ fn load_cf_with_check(
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
     let source = ibcmd_config_apply::snapshot::file::read_for_cf_stage(&mut session)?;
     let stage = plan_cf_stage_from_snapshot(&source.configuration.active, input)?;
+    session.require_config_write(&stage.rows)?;
     if config.targets_file_854()? {
         use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
         let version = stage
@@ -327,14 +341,15 @@ fn load_cf_with_check(
         "CF File publication returned unexpected mutation reports"
     );
     let written = written.remove(0);
-    warn_after_stage(source.storage);
-    Ok(stage.load_report(
+    let mut report = stage.load_report(
         config,
         input,
         "file-infobase-configsave-stage",
         (written.rows_before, written.rows_after),
         Some(written.backup),
-    ))
+    );
+    report.file_storage = Some(source.storage);
+    Ok(report)
 }
 
 /// The stage of a `.cf` over the target's `CONFIG` rows: packed elements
@@ -485,6 +500,7 @@ impl Stage {
             staged_rows_before: rows.0 as i64,
             staged_rows_after: rows.1 as i64,
             expected_stage: Some(self.expected_stage),
+            file_storage: None,
             scripts: Vec::new(),
             backup,
             verification: self.verification,
@@ -622,13 +638,13 @@ fn stage_rows_with_check(
     Ok(rows)
 }
 
-/// The uuid of the configuration a tree describes (its `Configuration.xml`).
-fn tree_configuration_uuid(source_root: &Path) -> Result<String> {
+fn tree_configuration_facts(
+    source_root: &Path,
+) -> Result<crate::metadata_model::root::ConfigurationFacts> {
     let path = source_root.join("Configuration.xml");
     let xml = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
-    Ok(crate::metadata_model::root::configuration_facts(&xml)
-        .with_context(|| format!("failed to read {}", path.display()))?
-        .uuid)
+    crate::metadata_model::root::configuration_facts(&xml)
+        .with_context(|| format!("failed to read {}", path.display()))
 }
 
 #[cfg(test)]
