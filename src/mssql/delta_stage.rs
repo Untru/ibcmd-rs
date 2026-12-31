@@ -625,6 +625,18 @@ impl FormImports {
         self.matching.insert(path.into(), (digest, module_changed));
     }
 
+    /// External trees are compiled under the internal family directory.
+    /// Keep the original digest so a rewritten layout cannot use retention.
+    pub(crate) fn under_folder(&self, root: &Path, folder: &str) -> Self {
+        let mut forms = Self::new(root);
+        for (path, evidence) in &self.matching {
+            forms
+                .matching
+                .insert(format!("{folder}/{path}"), evidence.clone());
+        }
+        forms
+    }
+
     pub(super) fn finish(
         &self,
         path: &Path,

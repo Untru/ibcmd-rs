@@ -60,7 +60,7 @@ pub fn compile_source_rows_offline(
     prefixes: &[String],
     fresh: &[String],
 ) -> Result<CompiledContainerRows> {
-    compile_source_rows_offline_with_base(source_root, base, prefixes, fresh, None)
+    compile_source_rows_offline_with_base(source_root, base, prefixes, fresh, None, None)
 }
 
 pub(crate) fn compile_source_rows_offline_with_base(
@@ -69,6 +69,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     prefixes: &[String],
     fresh: &[String],
     context: Option<crate::load::CompileContext<'_>>,
+    forms: Option<&FormImports>,
 ) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
     // An extension's SQL CAS can lack configinfo too. Only a configuration
@@ -112,12 +113,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_child_syncs =
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
-    let mut forms = None;
     let (main, mut register_descriptors, external_owner) = match context {
-        Some(crate::load::CompileContext::Configuration(imports)) => {
-            forms = Some(imports);
-            (None, Default::default(), None)
-        }
         Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
         Some(crate::load::CompileContext::External(owner)) => {
             (None, Default::default(), Some(owner))
@@ -969,6 +965,7 @@ mod tests {
             Some(crate::load::CompileContext::Extension(
                 crate::load::ExtensionCompileContext::new(&main),
             )),
+            None,
         )?;
         assert!(compiled.rows.iter().any(|(key, _)| key == id));
         let body_key = format!("{id}.0");

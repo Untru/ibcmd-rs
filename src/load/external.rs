@@ -37,6 +37,7 @@ pub(super) fn load_external(
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
     diff: &TreeDiff,
+    forms: &crate::mssql::FormImports,
     report: &mut LoadReport,
     scratch_scope: ScratchScope<'_>,
 ) -> std::result::Result<Option<()>, LoadError> {
@@ -144,7 +145,14 @@ pub(super) fn load_external(
         &internal,
         &keys,
         Some(super::CompileContext::External(&owner)),
+        &forms.under_folder(&scratch.0, folder),
     )?;
+    let prefix = format!("{folder}/");
+    for warning in edit.warnings {
+        report
+            .warnings
+            .push(warning.strip_prefix(&prefix).unwrap_or(&warning).to_owned());
+    }
     // The object's row goes back into the main row, under the main entry.
     let original_main = entries_text(&archive, &main.main_uuid)?;
     let mut rows = BTreeMap::new();

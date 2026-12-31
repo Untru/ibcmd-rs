@@ -3314,6 +3314,42 @@ mod tests {
         assert!(!super::super::delta_stage::default_handler_slots(
             &rows[key]
         ));
+        // Even a partial load must not try to compile an unselected sibling.
+        let sibling = tree.join("Catalogs/CorpusList/Forms/Unselected.xml");
+        fs::write(&sibling, b"invalid descriptor")?;
+        let edit = crate::load::compiled::compile_edit(
+            &tree,
+            rows.clone().into_iter().collect(),
+            &crate::load::TreeDiff {
+                changed: vec![path.to_owned()],
+                ..Default::default()
+            },
+            &keys,
+            None,
+            &super::super::FormImports::new(&tree),
+        )
+        .map_err(|error| anyhow!("{error}"))?;
+        assert_eq!(edit.rows.len(), 1);
+        assert!(super::super::default_handler_slots(&edit.rows[key]));
+        let tree = work.join("clean-export");
+        crate::load::export_base(&base, &tree, version)?;
+        let module = tree.join(MODULE);
+        let source = fs::read_to_string(&module)?;
+        fs::write(&module, format!("{source}\r\n// edited\r\n"))?;
+        let info = tree.join("ConfigDumpInfo.xml");
+        let original = fs::read(&info)?;
+        fs::write(
+            &info,
+            format!(r#"<Metadata id="{}" configVersion="stale"/>"#, keys[MODULE]),
+        )?;
+        let report = crate::load::load_onto_base(&tree, &base, &work.join("module.cf"), version)
+            .map_err(|error| anyhow!("{error}"))?;
+        assert_eq!(report.modules, 1);
+        assert!(report.warnings.iter().any(|line| line.contains(MODULE)
+            && line.contains("base changed")
+            && line.contains("stale")));
+        fs::write(module, source)?;
+        fs::write(info, original)?;
         for indexed in [false, true] {
             let output = work.join(format!("reset-{indexed}.cf"));
             let report = if indexed {

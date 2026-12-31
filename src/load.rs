@@ -64,7 +64,6 @@ pub(crate) struct ExtensionCompileContext<'a> {
 pub(crate) enum CompileContext<'a> {
     Extension(ExtensionCompileContext<'a>),
     External(&'a str),
-    Configuration(&'a crate::mssql::FormImports),
 }
 
 impl<'a> ExtensionCompileContext<'a> {
@@ -476,26 +475,33 @@ pub(crate) fn hidden_forms(
     keys: &BTreeMap<String, String>,
     selected: Option<&BTreeSet<String>>,
 ) -> Result<BTreeSet<String>> {
-    let mut layouts = keys
-        .iter()
-        .filter(|(path, _)| {
-            path.ends_with(FORM_XML_SUFFIX) && selected.is_none_or(|files| files.contains(*path))
-        })
-        .peekable();
-    let mut hidden = BTreeSet::new();
-    if !keys.contains_key("Configuration.xml") || layouts.peek().is_none() {
-        return Ok(hidden);
+    if !keys.keys().any(|path| {
+        path.ends_with(FORM_XML_SUFFIX) && selected.is_none_or(|files| files.contains(path))
+    }) {
+        return Ok(BTreeSet::new());
     }
     let archive = packed_base(base)?;
-    let rows = archive
-        .entries()
-        .iter()
-        .map(|entry| (entry.name(), entry.payload()))
-        .collect::<std::collections::HashMap<_, _>>();
-    if !rows.contains_key("root") || rows.contains_key("configinfo") {
-        return Ok(hidden);
-    }
-    for (path, key) in layouts {
+    hidden_form_rows(
+        keys,
+        archive
+            .entries()
+            .iter()
+            .map(|entry| (entry.name(), entry.payload())),
+        |path| selected.is_none_or(|files| files.contains(path)),
+    )
+}
+
+pub(crate) fn hidden_form_rows<'a>(
+    keys: &BTreeMap<String, String>,
+    entries: impl Iterator<Item = (&'a str, &'a [u8])>,
+    selected: impl Fn(&str) -> bool,
+) -> Result<BTreeSet<String>> {
+    let rows = entries.collect::<std::collections::HashMap<_, _>>();
+    let mut hidden = BTreeSet::new();
+    for (path, key) in keys {
+        if !path.ends_with(FORM_XML_SUFFIX) || !selected(path) {
+            continue;
+        }
         let blob = rows
             .get(key.as_str())
             .with_context(|| format!("missing form row for {path}"))?;
@@ -504,6 +510,45 @@ pub(crate) fn hidden_forms(
         }
     }
     Ok(hidden)
+}
+
+// Adopted forms already spell their call types in the export.
+fn adopted_form(root: &Path, stem: &str) -> Result<bool> {
+    let descriptor = fs::read(root.join(format!("{stem}.xml")))
+        .with_context(|| format!("missing form descriptor for {stem}"))?;
+    crate::extension::build::form_descriptor_adopted(&descriptor)
+}
+
+pub(crate) fn include_hidden_forms(
+    edited: &Path,
+    diff: &mut TreeDiff,
+    hidden: BTreeSet<String>,
+) -> Result<crate::mssql::FormImports> {
+    let mut forms = crate::mssql::FormImports::new(edited);
+    for path in hidden {
+        if diff.changed.contains(&path) || diff.removed.contains(&path) {
+            continue;
+        }
+        let stem = path
+            .strip_suffix(FORM_XML_SUFFIX)
+            .context("invalid form path")?;
+        if adopted_form(edited, stem)? {
+            continue;
+        }
+        let module = format!("{stem}{FORM_MODULE_SUFFIX}");
+        let assets = format!("{stem}/Ext/Form/Items/");
+        let changed = || diff.changed.iter().chain(&diff.added).chain(&diff.removed);
+        if !changed().any(|file| file.starts_with(&assets)) {
+            forms.record_match(
+                &path,
+                index::file_sha256(&edited.join(&path))?,
+                changed().any(|file| file == &module),
+            );
+        }
+        diff.changed.push(path);
+    }
+    diff.changed.sort();
+    Ok(forms)
 }
 
 /// Compare the exported representation against the edited source, without
@@ -896,47 +941,20 @@ fn load_onto_base_with_context(
         Some(paths) => paths,
         None => hidden_forms(base, &keys, None)?,
     };
-    let mut forms = crate::mssql::FormImports::new(edited);
-    for path in hidden {
-        if diff.changed.contains(&path) || diff.removed.contains(&path) {
-            continue;
-        }
-        let stem = path
-            .strip_suffix(FORM_XML_SUFFIX)
-            .context("invalid form path")?;
-        let module = format!("{stem}{FORM_MODULE_SUFFIX}");
-        let assets = format!("{stem}/Ext/Form/Items/");
-        let changed = || diff.changed.iter().chain(&diff.added).chain(&diff.removed);
-        if !changed().any(|file| file.starts_with(&assets)) {
-            forms.record_match(
-                &path,
-                index::file_sha256(&edited.join(&path))?,
-                changed().any(|file| file == &module),
-            );
-        }
-        diff.changed.push(path);
-    }
-    diff.changed.sort();
+    let forms = include_hidden_forms(edited, &mut diff, hidden)?;
     let plan = classify(&diff, &keys);
     let mut report = LoadReport {
         base_export,
         ..LoadReport::default()
     };
+    report_module_edits(edited, source_version, &plan, &base_versions, &mut report);
     // Module text alone goes through the overlay, byte for byte; anything
     // else compiles the objects it touches.
     // A compiled load's new file keys (None: not verified, so not known).
     let mut compiled_keys = None;
     let compiled_load = !plan.unsupported.is_empty();
     if !compiled_load {
-        load_plan(
-            edited,
-            base,
-            output,
-            source_version,
-            plan,
-            &base_versions,
-            &mut report,
-        )?;
+        load_plan(edited, base, output, source_version, plan)?;
         if main.is_some()
             && let Err(error) = verify_loaded(
                 edited,
@@ -982,6 +1000,7 @@ fn load_onto_base_with_context(
             &candidate,
             source_version,
             &diff,
+            &forms,
             &mut report,
             scratch_scope,
         )?
@@ -1073,15 +1092,16 @@ fn export_and_diff(
     Ok(result?)
 }
 
-fn load_plan(
+fn report_module_edits(
     edited: &Path,
-    base: &Path,
-    output: &Path,
     source_version: InfobaseConfigSourceVersion,
-    plan: Plan,
+    plan: &Plan,
     base_versions: &BTreeMap<String, String>,
     report: &mut LoadReport,
-) -> std::result::Result<(), LoadError> {
+) {
+    if plan.edits.is_empty() {
+        return;
+    }
     let mut tree_versions = config_versions(&edited.join(CONFIG_DUMP_INFO));
     // For CFE, provenance is explicit (--index), rather than an extra XML
     // file absent from the native export contract. An older base's index
@@ -1093,6 +1113,36 @@ fn load_plan(
             tree_versions = found.versions;
         }
     }
+    for edit in &plan.edits {
+        let (key, path) = match edit {
+            Edit::Module { key, text_path } => {
+                report.modules += 1;
+                (key, text_path)
+            }
+            Edit::FormBody { key, module } => {
+                report.forms += 1;
+                (key, module)
+            }
+        };
+        report.applied.push(path.clone());
+        if let (Some(tree), Some(base)) = (tree_versions.get(key), base_versions.get(key))
+            && tree != base
+        {
+            report.warnings.push(format!(
+                "{path}: the base changed this object since the tree was exported                  (configVersion {tree} in the tree, {base} in the base); the tree's text replaced it"
+            ));
+        }
+    }
+    report.applied.sort();
+}
+
+fn load_plan(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    plan: Plan,
+) -> std::result::Result<(), LoadError> {
     if !plan.unsupported.is_empty() {
         return Err(LoadError::Unsupported(plan.unsupported));
     }
@@ -1115,29 +1165,14 @@ fn load_plan(
                     key.clone(),
                     module_text(edited, text_path).map_err(|error| anyhow::anyhow!(error))?,
                 );
-                report.modules += 1;
             }
             Edit::FormBody { key, module } => {
                 // Refused here, before the overlay starts, not mid-write.
                 module_text(edited, module).map_err(|error| anyhow::anyhow!(error))?;
                 codec.forms.insert(key.clone(), module.clone());
-                report.forms += 1;
             }
         }
-        let (key, path) = match edit {
-            Edit::Module { key, text_path } => (key, text_path),
-            Edit::FormBody { key, module } => (key, module),
-        };
-        report.applied.push(path.clone());
-        if let (Some(tree), Some(base)) = (tree_versions.get(key), base_versions.get(key))
-            && tree != base
-        {
-            report.warnings.push(format!(
-                "{path}: the base changed this object since the tree was exported                  (configVersion {tree} in the tree, {base} in the base); the tree's text replaced it"
-            ));
-        }
     }
-    report.applied.sort();
     let provenance =
         |key: &str| StorageProvenance::new(&format!("cf-load:{key}")).context("load provenance");
     let mut requests = Vec::new();
@@ -1724,6 +1759,7 @@ mod tests {
             &diff(&[path], &[], &[]),
             &keys(&[(path, key)]),
             None,
+            &crate::mssql::FormImports::new(&root),
         )
         .unwrap();
         assert_module_context_preserved(

@@ -93,6 +93,74 @@ fn load_without_changes_is_refused() {
 }
 
 #[test]
+fn reloading_an_own_form_without_call_type_resets_after_once() {
+    for (fixture, suffix, form) in [
+        ("test_processor", "epf", "ТестОбработка/Forms/Форма"),
+        ("test_report", "erf", "ТестОтчет/Forms/ФормаОтчета"),
+        (
+            "form_events",
+            "cfe",
+            "CommonForms/ТестРасширение_ФормаСобытий",
+        ),
+    ] {
+        let (base, tree) = exported(
+            fixture,
+            &format!("input.{suffix}"),
+            &format!("slot-{suffix}"),
+        );
+        let relative = format!("{form}/Ext/Form.xml");
+        let path = tree.join(&relative);
+        let original = fs::read_to_string(&path).unwrap();
+        let marker = if suffix == "cfe" {
+            "<ChildItems>"
+        } else {
+            "<Attributes>"
+        };
+        let edited = original.replacen(
+            marker,
+            &format!(
+                r#"<Events><Event name="OnOpen" callType="After">Finish</Event></Events>{marker}"#
+            ),
+            1,
+        );
+        assert_ne!(original, edited);
+        fs::write(path, edited).unwrap();
+        let after = fresh_output(&format!("slot-after-{suffix}"), suffix);
+        let run = load(&tree, &after, &base);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let implicit = common::temp_dir(&format!("slot-implicit-{suffix}"));
+        assert!(common::export(&after, &implicit).status.success());
+        let xml = fs::read_to_string(implicit.join(&relative)).unwrap();
+        assert!(xml.contains(r#"<Event name="OnOpen">Finish</Event>"#));
+        let before = fresh_output(&format!("slot-before-{suffix}"), suffix);
+        let run = load(&implicit, &before, &after);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        let warnings = report["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        let warning = warnings[0].as_str().unwrap();
+        assert!(
+            warning.starts_with(&relative)
+                && warning.contains("After")
+                && warning.contains("Before")
+        );
+        let repeat = fresh_output(&format!("slot-repeat-{suffix}"), suffix);
+        let run = load(&implicit, &repeat, &before);
+        assert!(
+            !run.status.success() && String::from_utf8_lossy(&run.stderr).contains("no_changes")
+        );
+    }
+}
+
+#[test]
 fn adopted_form_event_edit_preserves_base_form_events() {
     let (base, tree) = exported(
         "adopted/form_events_shared",
@@ -117,6 +185,8 @@ fn adopted_form_event_edit_preserves_base_form_events() {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(!report["warnings"].to_string().contains("After"));
     let back = common::temp_dir("load-adopted-events-back");
     let result = common::export(&output, &back);
     assert!(

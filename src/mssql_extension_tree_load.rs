@@ -180,7 +180,16 @@ fn compile_tree_edit_from_export(
         full_diff.omit_restored_register_types(base_export, input_dir, &mut ctx, version);
         ctx
     });
-    let (diff, prefixes) = select_diff_for_prefixes(full_diff, prefixes, input_dir);
+    let (mut diff, prefixes) = select_diff_for_prefixes(full_diff, prefixes, input_dir);
+    let hidden = crate::load::hidden_form_rows(
+        &keys,
+        active
+            .entries()
+            .iter()
+            .map(|entry| (entry.logical_key().as_str(), entry.packed_payload())),
+        |path| prefixes.is_empty() || under_prefixes(path, &prefixes),
+    )?;
+    let forms = crate::load::include_hidden_forms(input_dir, &mut diff, hidden)?;
     add_side_file_keys(
         &mut keys,
         diff.changed.iter().chain(&diff.added).chain(&diff.removed),
@@ -260,6 +269,7 @@ fn compile_tree_edit_from_export(
         &compile_diff,
         &keys,
         compile_context,
+        &forms,
     )
     .map_err(|error| {
         let text = error.to_string();
@@ -317,7 +327,11 @@ fn compile_tree_edit_from_export(
     }
 
     let image = proposed_image(active, &edit.rows, &edit.dropped)?;
-    let warnings = verify(&image, &expected)?;
+    let mut warnings = verify(&image, &expected)?;
+    crate::mssql::merge_form_warnings(&mut warnings, edit.warnings);
+    if edit.rows.is_empty() && edit.dropped.is_empty() && warnings.is_empty() {
+        return Ok(None);
+    }
 
     let rows = image
         .entries()
@@ -1710,6 +1724,64 @@ mod versioned;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_selected_own_form_resets_the_active_after_slot() -> Result<()> {
+        let _export = crate::test_scratch::extension_export_lock();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/external/form_events/input.cfe");
+        let version = InfobaseConfigSourceVersion::V2_20;
+        let tree = Scratch::new("own-after");
+        let report = crate::load::export_base(&base, &tree.0, version)?;
+        let path = "CommonForms/ТестРасширение_ФормаСобытий/Ext/Form.xml";
+        let key = keys_by_output(&report)[path].clone();
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"/><Events><Event name="OnOpen" callType="After">Finish</Event></Events></Form>"#;
+        let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+        )?;
+        let (archive, _) = crate::load::compiled::decode_base(&base)?;
+        let active = proposed_image(
+            archive.image(),
+            &BTreeMap::from([(key.clone(), stored.blob)]),
+            &BTreeSet::from(["configinfo".to_owned()]),
+        )?;
+        let export = Scratch::new("active-after");
+        let report = crate::mssql_dump::extension::export_extension_image_to_source(
+            &active, &export.0, version, None,
+        )?;
+        let load = |prefix: &str| {
+            compile_tree_edit_from_export(
+                &export.0,
+                &active,
+                &[prefix.to_owned()],
+                &export.0,
+                keys_by_output(&report),
+                None,
+                |image, expected| {
+                    let row = image
+                        .entries()
+                        .iter()
+                        .find(|row| row.logical_key().as_str() == key)
+                        .context("missing proposed form")?;
+                    assert!(crate::mssql::default_handler_slots(row.packed_payload()));
+                    verify_export(image, expected, version, None, None)
+                },
+            )
+        };
+        assert!(load("Configuration.xml")?.is_none());
+        let edit = load(path)?.context("missing hidden slot edit")?;
+        assert_eq!(edit.replaced_rows, 1);
+        assert_eq!(edit.warnings.len(), 1);
+        assert!(
+            edit.warnings[0].contains(path)
+                && edit.warnings[0].contains("After")
+                && edit.warnings[0].contains("Before")
+        );
+        Ok(())
+    }
 
     #[test]
     fn only_submitted_forms_can_collapse_untyped_actions() -> Result<()> {

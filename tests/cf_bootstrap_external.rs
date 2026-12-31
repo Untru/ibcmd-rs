@@ -225,6 +225,26 @@ fn package_builds_report_a_dropped_form_handler_once() {
                 assert!(xml.contains(r#"<Event name="OnOpen">Kept</Event>"#));
             }
         }
+        if suffix == "cfe" {
+            // First-install preflight requires a maintained extension version.
+            let root = tree.join("Configuration.xml");
+            let xml = fs::read_to_string(&root).unwrap();
+            fs::write(root, xml.replace("<Version/>", "<Version>1.0</Version>")).unwrap();
+            let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args([
+                    "extension-first-install-check",
+                    "--platform-profile",
+                    "platform-8.3.27.2214",
+                    "--source-dir",
+                ])
+                .arg(&tree)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{stderr}");
+            assert_eq!(stderr.matches("Discarded").count(), 1);
+            check(&serde_json::from_slice(&result.stdout).unwrap());
+        }
     }
 }
 
