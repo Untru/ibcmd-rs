@@ -10,6 +10,9 @@
 //!   files;
 //! - strict Zip-Slip, size/entry-count, duplicate-entry and CRC-32 validation
 //!   on extraction.
+//!
+//! Larger archives use the single-disk ZIP64 extensions (APPNOTE 4.3.14–16,
+//! 4.5.3). Import safety limits apply equally to both formats.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -25,8 +28,12 @@ const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
 const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
 const EOCD_SIG: u32 = 0x0605_4b50;
 
-const ZIP_VERSION_NEEDED: u16 = 20;
-const ZIP_VERSION_MADE_BY: u16 = 20;
+const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
+const ZIP64_EXTRA_ID: u16 = 1;
+const ZIP_VERSION: u16 = 20;
+const ZIP64_VERSION: u16 = 45;
+const ZIP32_SENTINEL: u64 = u32::MAX as u64;
 const ZIP_FLAG_UTF8: u16 = 0x0800;
 const ZIP_METHOD_STORED: u16 = 0;
 const ZIP_METHOD_DEFLATE: u16 = 8;
@@ -124,35 +131,42 @@ pub(crate) fn pack_directory_to_zip(src_dir: &Path, dest_zip: &Path) -> Result<u
     let mut entries = Vec::new();
     collect_tree(src_dir, src_dir, &mut entries)?;
     entries.sort_by(|left, right| left.0.cmp(&right.0));
-    ensure!(
-        entries.len() <= u16::MAX as usize,
-        "ZIP archive entry limit exceeded ({} > {})",
-        entries.len(),
-        u16::MAX
-    );
+    let inputs = entries.into_iter().map(|(name, is_dir, path)| {
+        let contents = if is_dir {
+            None
+        } else {
+            Some(fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?)
+        };
+        Ok((name, contents))
+    });
+    let (archive, file_count) = build_zip(inputs)?;
+    crate::infobase::export_commands::guarded_write(&dest, &archive)?;
+    Ok(file_count)
+}
 
-    let entry_count = u16::try_from(entries.len()).context("ZIP entry count exceeds u16::MAX")?;
+// None denotes an explicit directory. Read only one source file at a time.
+fn build_zip(
+    entries: impl IntoIterator<Item = Result<(String, Option<Vec<u8>>)>>,
+) -> Result<(Vec<u8>, usize)> {
     let mut archive = Vec::new();
     let mut central = Vec::new();
     let mut file_count = 0usize;
+    let mut entry_count = 0u64;
+    let mut has_zip64_entry = false;
 
-    for (name, is_dir, full_path) in entries {
+    for entry in entries {
+        let (name, contents) = entry?;
+        entry_count += 1;
+        let is_dir = contents.is_none();
         let name_bytes = name.as_bytes();
         ensure!(
             name_bytes.len() <= u16::MAX as usize,
             "ZIP entry path is too long: {name}"
         );
-        let local_offset = u32::try_from(archive.len())
-            .context("ZIP archive exceeds 4 GiB standard ZIP32 limit")?;
-
-        let (method, crc32, uncompressed_len, compressed) = if is_dir {
-            (ZIP_METHOD_STORED, 0u32, 0u32, Vec::new())
-        } else {
+        let local_offset = archive.len() as u64;
+        let (method, crc32, uncompressed_len, compressed) = if let Some(raw) = contents {
             file_count += 1;
-            let raw = fs::read(&full_path)
-                .with_context(|| format!("failed to read {}", full_path.display()))?;
-            let raw_len = u32::try_from(raw.len())
-                .with_context(|| format!("file exceeds 4 GiB ZIP32 limit: {name}"))?;
+            let raw_len = raw.len() as u64;
             let crc = crc32_of(&raw);
             if raw.is_empty() {
                 (ZIP_METHOD_STORED, crc, 0, Vec::new())
@@ -166,66 +180,144 @@ pub(crate) fn pack_directory_to_zip(src_dir: &Path, dest_zip: &Path) -> Result<u
                     (ZIP_METHOD_STORED, crc, raw_len, raw)
                 }
             }
+        } else {
+            (ZIP_METHOD_STORED, 0, 0, Vec::new())
         };
-        let compressed_len = u32::try_from(compressed.len())
-            .with_context(|| format!("compressed entry exceeds 4 GiB ZIP32 limit: {name}"))?;
+        let compressed_len = compressed.len() as u64;
+        let sizes = [uncompressed_len, compressed_len];
+        // Local ZIP64 headers always carry both sizes. The central directory
+        // carries only the fields whose 32-bit slots contain a sentinel.
+        let wide_sizes = sizes.iter().any(|&size| size >= ZIP32_SENTINEL);
+        let central_extra = zip64_extra(
+            [uncompressed_len, compressed_len, local_offset]
+                .into_iter()
+                .filter(|&value| value >= ZIP32_SENTINEL),
+        );
+        let version = if central_extra.is_empty() {
+            ZIP_VERSION
+        } else {
+            has_zip64_entry = true;
+            ZIP64_VERSION
+        };
         let name_len = name_bytes.len() as u16;
         let ext_attr = if is_dir { DOS_ATTR_DIRECTORY } else { 0 };
 
         // Local file header
         push_u32(&mut archive, LOCAL_FILE_HEADER_SIG);
-        push_u16(&mut archive, ZIP_VERSION_NEEDED);
+        push_u16(&mut archive, version);
         push_u16(&mut archive, ZIP_FLAG_UTF8);
         push_u16(&mut archive, method);
         push_u16(&mut archive, 0); // mod time
         push_u16(&mut archive, 0); // mod date
         push_u32(&mut archive, crc32);
-        push_u32(&mut archive, compressed_len);
-        push_u32(&mut archive, uncompressed_len);
+        let local_extra = if wide_sizes {
+            push_u32(&mut archive, u32::MAX);
+            push_u32(&mut archive, u32::MAX);
+            zip64_extra(sizes)
+        } else {
+            push_u32(&mut archive, compressed_len as u32);
+            push_u32(&mut archive, uncompressed_len as u32);
+            Vec::new()
+        };
         push_u16(&mut archive, name_len);
-        push_u16(&mut archive, 0); // extra len
+        push_u16(&mut archive, local_extra.len() as u16);
         archive.extend_from_slice(name_bytes);
+        archive.extend_from_slice(&local_extra);
         archive.extend_from_slice(&compressed);
 
         // Central directory file header
         push_u32(&mut central, CENTRAL_DIR_HEADER_SIG);
-        push_u16(&mut central, ZIP_VERSION_MADE_BY);
-        push_u16(&mut central, ZIP_VERSION_NEEDED);
+        push_u16(&mut central, version);
+        push_u16(&mut central, version);
         push_u16(&mut central, ZIP_FLAG_UTF8);
         push_u16(&mut central, method);
         push_u16(&mut central, 0); // mod time
         push_u16(&mut central, 0); // mod date
         push_u32(&mut central, crc32);
-        push_u32(&mut central, compressed_len);
-        push_u32(&mut central, uncompressed_len);
+        push_u32(&mut central, zip32_field(compressed_len));
+        push_u32(&mut central, zip32_field(uncompressed_len));
         push_u16(&mut central, name_len);
-        push_u16(&mut central, 0); // extra len
+        push_u16(&mut central, central_extra.len() as u16);
         push_u16(&mut central, 0); // comment len
         push_u16(&mut central, 0); // disk number start
         push_u16(&mut central, 0); // internal attrs
         push_u32(&mut central, ext_attr);
-        push_u32(&mut central, local_offset);
+        push_u32(&mut central, zip32_field(local_offset));
         central.extend_from_slice(name_bytes);
+        central.extend_from_slice(&central_extra);
     }
 
-    let central_offset =
-        u32::try_from(archive.len()).context("ZIP archive exceeds 4 GiB standard ZIP32 limit")?;
-    let central_size =
-        u32::try_from(central.len()).context("ZIP central directory exceeds 4 GiB ZIP32 limit")?;
+    let central_offset = archive.len() as u64;
     archive.extend_from_slice(&central);
+    write_directory_end(
+        &mut archive,
+        entry_count,
+        central.len() as u64,
+        central_offset,
+        has_zip64_entry,
+    );
+    Ok((archive, file_count))
+}
 
-    // End of central directory record
-    push_u32(&mut archive, EOCD_SIG);
-    push_u16(&mut archive, 0); // disk number
-    push_u16(&mut archive, 0); // disk with central dir
-    push_u16(&mut archive, entry_count);
-    push_u16(&mut archive, entry_count);
-    push_u32(&mut archive, central_size);
-    push_u32(&mut archive, central_offset);
-    push_u16(&mut archive, 0); // comment length
+fn zip32_field(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
 
-    crate::infobase::export_commands::guarded_write(&dest, &archive)?;
-    Ok(file_count)
+fn zip64_extra(fields: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    let mut extra = Vec::new();
+    for value in fields {
+        if extra.is_empty() {
+            push_u16(&mut extra, ZIP64_EXTRA_ID);
+            push_u16(&mut extra, 0);
+        }
+        push_u64(&mut extra, value);
+    }
+    if !extra.is_empty() {
+        let len = (extra.len() - 4) as u16;
+        extra[2..4].copy_from_slice(&len.to_le_bytes());
+    }
+    extra
+}
+
+fn write_directory_end(
+    archive: &mut Vec<u8>,
+    count: u64,
+    size: u64,
+    offset: u64,
+    has_zip64_entry: bool,
+) {
+    if has_zip64_entry
+        || count > u64::from(u16::MAX)
+        || size >= ZIP32_SENTINEL
+        || offset >= ZIP32_SENTINEL
+    {
+        let record_offset = archive.len() as u64;
+        push_u32(archive, ZIP64_EOCD_SIG);
+        push_u64(archive, 44); // fixed record excluding signature and size
+        push_u16(archive, ZIP64_VERSION);
+        push_u16(archive, ZIP64_VERSION);
+        push_u32(archive, 0);
+        push_u32(archive, 0);
+        push_u64(archive, count);
+        push_u64(archive, count);
+        push_u64(archive, size);
+        push_u64(archive, offset);
+
+        push_u32(archive, ZIP64_LOCATOR_SIG);
+        push_u32(archive, 0);
+        push_u64(archive, record_offset);
+        push_u32(archive, 1); // total disks
+    }
+
+    let count = u16::try_from(count).unwrap_or(u16::MAX);
+    push_u32(archive, EOCD_SIG);
+    push_u16(archive, 0);
+    push_u16(archive, 0);
+    push_u16(archive, count);
+    push_u16(archive, count);
+    push_u32(archive, zip32_field(size));
+    push_u32(archive, zip32_field(offset));
+    push_u16(archive, 0); // comment length
 }
 
 fn collect_tree(root: &Path, dir: &Path, out: &mut Vec<(String, bool, PathBuf)>) -> Result<()> {
@@ -285,31 +377,144 @@ pub(crate) fn extract_zip_to_directory(zip_path: &Path, dest_dir: &Path) -> Resu
 }
 
 fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<usize> {
-    let eocd_offset = find_eocd(data).context("file is not a valid ZIP archive")?;
-    let disk_no = read_u16(data, eocd_offset + 4)?;
-    let cd_disk = read_u16(data, eocd_offset + 6)?;
+    visit_zip(data, |relative, contents| {
+        let target = dest_dir.join(relative);
+        if let Some(decoded) = contents {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&target, decoded)
+                .with_context(|| format!("failed to extract {}", target.display()))?;
+        } else if !relative.as_os_str().is_empty() {
+            fs::create_dir_all(target)?;
+        }
+        Ok(())
+    })
+}
+
+struct Directory {
+    entries: usize,
+    start: usize,
+    end: usize,
+}
+
+fn read_directory(data: &[u8]) -> Result<Directory> {
+    let end = find_eocd(data).context("file is not a valid ZIP archive")?;
+    let disk = read_u16(data, end + 4)?;
+    let directory_disk = read_u16(data, end + 6)?;
+    let disk_entries = read_u16(data, end + 8)?;
+    let entries = read_u16(data, end + 10)?;
+    let size = read_u32(data, end + 12)?;
+    let offset = read_u32(data, end + 16)?;
+
+    // ZIP32 can have exactly 65,535 entries. A locator signature inside
+    // the final central directory entry (e.g. its comment) is just data.
+    let has_locator = u64::from(offset) + u64::from(size) != end as u64
+        && end >= 20
+        && read_u32(data, end - 20)? == ZIP64_LOCATOR_SIG;
     ensure!(
-        disk_no == 0 && cd_disk == 0,
+        [disk, directory_disk]
+            .into_iter()
+            .all(|n| n == 0 || (has_locator && n == u16::MAX)),
         "multi-disk ZIP archives are not supported"
     );
-    let total_entries = read_u16(data, eocd_offset + 10)? as usize;
-    let cd_size = read_u32(data, eocd_offset + 12)? as usize;
-    let cd_offset = read_u32(data, eocd_offset + 16)? as usize;
+    let (count, size, offset, limit) = if has_locator {
+        let locator = end - 20;
+        ensure!(
+            read_u32(data, locator + 4)? == 0 && read_u32(data, locator + 16)? == 1,
+            "multi-disk ZIP64 archives are not supported"
+        );
+        let record = usize::try_from(read_u64(data, locator + 8)?)?;
+        let span = locator
+            .checked_sub(record)
+            .filter(|&len| len >= 56)
+            .context("invalid ZIP64 directory record offset")?;
+        ensure!(
+            read_u32(data, record)? == ZIP64_EOCD_SIG
+                && read_u64(data, record + 4)? == (span - 12) as u64,
+            "invalid ZIP64 end of central directory"
+        );
+        let count = read_u64(data, record + 32)?;
+        ensure!(
+            read_u32(data, record + 16)? == 0
+                && read_u32(data, record + 20)? == 0
+                && read_u64(data, record + 24)? == count,
+            "multi-disk ZIP64 archives are not supported"
+        );
+        let wide_size = read_u64(data, record + 40)?;
+        let wide_offset = read_u64(data, record + 48)?;
+        ensure!(
+            (disk_entries == u16::MAX || u64::from(disk_entries) == count)
+                && (entries == u16::MAX || u64::from(entries) == count)
+                && (size == u32::MAX || u64::from(size) == wide_size)
+                && (offset == u32::MAX || u64::from(offset) == wide_offset),
+            "inconsistent ZIP32 and ZIP64 directory records"
+        );
+        (count, wide_size, wide_offset, record)
+    } else {
+        ensure!(disk_entries == entries, "inconsistent ZIP entry counts");
+        (u64::from(entries), u64::from(size), u64::from(offset), end)
+    };
     ensure!(
-        total_entries <= MAX_ARCHIVE_ENTRIES,
-        "ZIP archive has too many entries ({total_entries} > {MAX_ARCHIVE_ENTRIES})"
+        count <= MAX_ARCHIVE_ENTRIES as u64,
+        "ZIP archive has too many entries ({count} > {MAX_ARCHIVE_ENTRIES})"
     );
-    let cd_end = cd_offset
-        .checked_add(cd_size)
-        .filter(|end| *end <= eocd_offset)
+    let directory_end = offset
+        .checked_add(size)
+        .filter(|&pos| pos <= limit as u64)
         .context("ZIP central directory bounds are out of range")?;
+    Ok(Directory {
+        entries: count as usize,
+        start: offset as usize,
+        end: directory_end as usize,
+    })
+}
 
+fn zip64_fields(mut extra: &[u8]) -> Result<&[u8]> {
+    while !extra.is_empty() {
+        let id = read_u16(extra, 0)?;
+        let len = usize::from(read_u16(extra, 2)?);
+        let field = extra.get(4..4 + len).context("truncated ZIP extra field")?;
+        if id == ZIP64_EXTRA_ID {
+            return Ok(field);
+        }
+        extra = &extra[4 + len..];
+    }
+    bail!("missing ZIP64 extra field")
+}
+
+// APPNOTE 4.5.3 defines the order even though the fixed header puts
+// compressed size first. A disk number, if present, is only four bytes.
+fn entry_fields(sizes_and_offset: [u32; 3], disk: u16, extra: &[u8]) -> Result<[u64; 3]> {
+    let mut values = sizes_and_offset.map(u64::from);
+    if sizes_and_offset.contains(&u32::MAX) || disk == u16::MAX {
+        let mut fields = zip64_fields(extra)?;
+        for value in &mut values {
+            if *value == ZIP32_SENTINEL {
+                *value = read_u64(fields, 0)?;
+                fields = &fields[8..];
+            }
+        }
+        if disk == u16::MAX {
+            ensure!(read_u32(fields, 0)? == 0, "multi-disk ZIP64 entry");
+        }
+    }
+    ensure!(disk == 0 || disk == u16::MAX, "multi-disk ZIP entry");
+    Ok(values)
+}
+
+fn visit_zip(
+    data: &[u8],
+    mut visit: impl FnMut(&Path, Option<&[u8]>) -> Result<()>,
+) -> Result<usize> {
+    let directory = read_directory(data)?;
+    let cd_end = directory.end;
     let mut seen_files = BTreeSet::new();
     let mut total_uncompressed = 0u64;
     let mut extracted_files = 0usize;
-    let mut pos = cd_offset;
+    let mut pos = directory.start;
 
-    for _ in 0..total_entries {
+    for _ in 0..directory.entries {
         ensure!(
             pos + 46 <= cd_end && read_u32(data, pos)? == CENTRAL_DIR_HEADER_SIG,
             "corrupted ZIP central directory entry"
@@ -321,13 +526,13 @@ fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<usize> {
         );
         let method = read_u16(data, pos + 10)?;
         let expected_crc = read_u32(data, pos + 16)?;
-        let compressed_size = read_u32(data, pos + 20)? as usize;
-        let uncompressed_size = read_u32(data, pos + 24)? as usize;
+        let compressed_size = read_u32(data, pos + 20)?;
+        let uncompressed_size = read_u32(data, pos + 24)?;
         let name_len = read_u16(data, pos + 28)? as usize;
         let extra_len = read_u16(data, pos + 30)? as usize;
         let comment_len = read_u16(data, pos + 32)? as usize;
         let ext_attr = read_u32(data, pos + 38)?;
-        let local_offset = read_u32(data, pos + 42)? as usize;
+        let local_offset = read_u32(data, pos + 42)?;
 
         let name_start = pos + 46;
         let name_end = name_start + name_len;
@@ -335,13 +540,26 @@ fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<usize> {
         ensure!(next_pos <= cd_end, "truncated ZIP central directory entry");
         let raw_name = std::str::from_utf8(&data[name_start..name_end])
             .context("ZIP entry name is not valid UTF-8")?;
+        let [uncompressed_size, compressed_size, local_offset] = entry_fields(
+            [uncompressed_size, compressed_size, local_offset],
+            read_u16(data, pos + 34)?,
+            &data[name_end..name_end + extra_len],
+        )?;
         pos = next_pos;
 
         let (relative, is_dir) = sanitize_zip_entry_path(raw_name, ext_attr)?;
+        let local_offset = usize::try_from(local_offset)?;
+        let local_header_end = local_offset
+            .checked_add(30)
+            .filter(|&end| end <= directory.start)
+            .context("ZIP local file header offset is out of range")?;
+        ensure!(
+            read_u32(data, local_offset)? == LOCAL_FILE_HEADER_SIG,
+            "corrupted ZIP local file header for {}",
+            relative.display()
+        );
         if is_dir {
-            if !relative.as_os_str().is_empty() {
-                fs::create_dir_all(dest_dir.join(&relative))?;
-            }
+            visit(&relative, None)?;
             continue;
         }
         ensure!(
@@ -350,24 +568,33 @@ fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<usize> {
             relative.display()
         );
         total_uncompressed = total_uncompressed
-            .checked_add(uncompressed_size as u64)
+            .checked_add(uncompressed_size)
             .filter(|sum| *sum <= MAX_UNCOMPRESSED_BYTES)
             .context("ZIP archive exceeds uncompressed size limit")?;
 
-        ensure!(
-            local_offset + 30 <= data.len()
-                && read_u32(data, local_offset)? == LOCAL_FILE_HEADER_SIG,
-            "corrupted ZIP local file header for {}",
-            relative.display()
-        );
         let local_name_len = read_u16(data, local_offset + 26)? as usize;
         let local_extra_len = read_u16(data, local_offset + 28)? as usize;
-        let payload_start = local_offset + 30 + local_name_len + local_extra_len;
+        let extra_start = local_header_end + local_name_len;
+        let payload_start = extra_start + local_extra_len;
         let payload_end = payload_start
-            .checked_add(compressed_size)
-            .filter(|end| *end <= data.len())
+            .checked_add(usize::try_from(compressed_size)?)
+            .filter(|end| *end <= directory.start)
             .with_context(|| format!("truncated ZIP payload for {}", relative.display()))?;
+        // With a data descriptor the local sizes can be placeholders.
+        if flags & 0x0008 == 0
+            && (read_u32(data, local_offset + 18)? == u32::MAX
+                || read_u32(data, local_offset + 22)? == u32::MAX)
+        {
+            let fields = zip64_fields(&data[extra_start..payload_start])?;
+            ensure!(
+                read_u64(fields, 0)? == uncompressed_size
+                    && read_u64(fields, 8)? == compressed_size,
+                "inconsistent ZIP64 local sizes for {}",
+                relative.display()
+            );
+        }
         let payload = &data[payload_start..payload_end];
+        let uncompressed_size = usize::try_from(uncompressed_size)?;
 
         let decoded = match method {
             ZIP_METHOD_STORED => {
@@ -406,15 +633,11 @@ fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<usize> {
             relative.display()
         );
 
-        let target = dest_dir.join(&relative);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&target, &decoded)
-            .with_context(|| format!("failed to extract {}", target.display()))?;
+        visit(&relative, Some(&decoded))?;
         extracted_files += 1;
     }
 
+    ensure!(pos == cd_end, "ZIP central directory entry count mismatch");
     Ok(extracted_files)
 }
 
@@ -487,6 +710,18 @@ fn push_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn read_u64(data: &[u8], offset: usize) -> Result<u64> {
+    let bytes: [u8; 8] = data
+        .get(offset..offset + 8)
+        .context("unexpected end of ZIP archive")?
+        .try_into()?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
 fn read_u16(data: &[u8], offset: usize) -> Result<u16> {
     let bytes: [u8; 2] = data
         .get(offset..offset + 2)
@@ -506,6 +741,100 @@ fn read_u32(data: &[u8], offset: usize) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip32_empty_file_bytes_are_unchanged() {
+        // Original ZIP32 layout for one empty file named "a".
+        let expected = b"PK\x03\x04\x14\0\0\x08\0\0\0\0\0\0\
+                         \0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0a\
+                         PK\x01\x02\x14\0\x14\0\0\x08\0\0\0\0\0\0\
+                         \0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\
+                         \0\0\0\0\0\0\0\0a\
+                         PK\x05\x06\0\0\0\0\x01\0\x01\0\x2f\0\0\0\x1f\0\0\0\0\0";
+        let (bytes, files) = build_zip([Ok(("a".to_owned(), Some(Vec::new())))]).unwrap();
+        assert_eq!(files, 1);
+        assert_eq!(bytes.as_slice(), expected);
+    }
+
+    #[test]
+    fn zip64_roundtrips_65536_files_in_memory() {
+        let entries = (0..=u16::MAX).map(|i| Ok((i.to_string(), Some(Vec::new()))));
+        let (mut bytes, files) = build_zip(entries).unwrap();
+        assert_eq!(files, 65_536);
+        let end = bytes.len() - 22;
+        assert_eq!(read_u16(&bytes, end + 10).unwrap(), u16::MAX);
+        assert_eq!(&bytes[end - 20..end - 16], b"PK\x06\x07");
+        assert_eq!(&bytes[end - 76..end - 72], b"PK\x06\x06");
+        assert_eq!(read_u64(&bytes, end - 44).unwrap(), 65_536);
+        let mut index = 0usize;
+        let count = visit_zip(&bytes, |path, contents| {
+            assert_eq!(path, Path::new(&index.to_string()));
+            assert!(contents.unwrap().is_empty());
+            index += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, files);
+        assert_eq!(index, files);
+
+        // Some writers set every legacy field to its sentinel.
+        bytes[end + 4..end + 20].fill(0xff);
+        assert_eq!(read_directory(&bytes).unwrap().entries, files);
+
+        // A corrupt locator must not fall back to a partial ZIP32 import.
+        bytes[end - 12..end - 4].fill(0xff);
+        assert!(visit_zip(&bytes, |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn directory_end_keeps_exact_zip32_count_and_enforces_import_limit() {
+        let mut bytes = Vec::new();
+        write_directory_end(&mut bytes, 65_535, 0, 0, false);
+        assert_eq!(bytes.len(), 22);
+        assert_eq!(read_directory(&bytes).unwrap().entries, 65_535);
+
+        bytes.clear();
+        write_directory_end(&mut bytes, MAX_ARCHIVE_ENTRIES as u64 + 1, 0, 0, false);
+        assert!(read_directory(&bytes).is_err());
+    }
+
+    #[test]
+    fn zip64_reads_forced_sizes_and_offset_for_a_small_file() {
+        // Stored "abc" with both local sizes and all three central fields
+        // in ZIP64 extras, as a streaming writer may reserve up front.
+        let mut bytes = b"PK\x03\x04\x2d\0\0\x08\0\0\0\0\0\0\xc2\x41\x24\x35\
+                          \xff\xff\xff\xff\xff\xff\xff\xff\x01\0\x14\0a\
+                          \x01\0\x10\0\x03\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0abc\
+                          PK\x01\x02\x2d\0\x2d\0\0\x08\0\0\0\0\0\0\xc2\x41\x24\x35\
+                          \xff\xff\xff\xff\xff\xff\xff\xff\x01\0\x1c\0\0\0\0\0\0\0\
+                          \0\0\0\0\xff\xff\xff\xffa\
+                          \x01\0\x18\0\x03\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0\
+                          \0\0\0\0\0\0\0\0"
+            .to_vec();
+        write_directory_end(&mut bytes, 1, 75, 54, true);
+        let count = visit_zip(&bytes, |path, contents| {
+            assert_eq!(path, Path::new("a"));
+            assert_eq!(contents.unwrap(), b"abc");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+
+        bytes[35] = 4; // inconsistent local uncompressed size
+        assert!(visit_zip(&bytes, |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn zip64_partial_extra_fields_preserve_large_values_and_reject_truncation() {
+        let size = ZIP32_SENTINEL + 1;
+        let offset = ZIP32_SENTINEL + 42;
+        let fields = [zip32_field(size), 17, zip32_field(offset)];
+        let extra = zip64_extra([size, offset]);
+        assert_eq!(entry_fields(fields, 0, &extra).unwrap(), [size, 17, offset]);
+        assert!(entry_fields(fields, 0, &extra[..12]).is_err());
+        assert!(entry_fields(fields, 0, &[]).is_err());
+        assert!(entry_fields(fields, 1, &extra).is_err());
+    }
 
     #[test]
     fn pack_and_extract_roundtrips_cyrillic_and_empty_entries() {
