@@ -130,15 +130,16 @@ pub fn form_with_descriptor_version<'a>(
         // Empty module-only input and standalone Events fragments have no form root.
         return Ok(Cow::Borrowed(xml));
     };
-    let declared = version_attribute(xml, &root)?.map(|(version, _)| version);
-    let Some(version) = declared.as_deref().or(descriptor) else {
+    // Explicit versions belong to the individual writer paths. Reading
+    // inherited declarations does not select a new platform profile.
+    if version_attribute(xml, &root)?.is_some() {
+        return Ok(Cow::Borrowed(xml));
+    }
+    let Some(version) = descriptor else {
         return Ok(Cow::Borrowed(xml));
     };
     if !ibcmd_form_schema::supports_form_xml_version(version) {
         bail!("unsupported Form XML dialect {version:?}");
-    }
-    if declared.is_some() {
-        return Ok(Cow::Borrowed(xml));
     }
     let end = borrowed_span(xml, root.name().as_ref())?.end;
     let mut out = xml[..end].to_vec();
@@ -147,8 +148,9 @@ pub fn form_with_descriptor_version<'a>(
     Ok(Cow::Owned(out))
 }
 
-pub(crate) fn validate_form_dialect(xml: &[u8]) -> Result<()> {
-    form_with_descriptor_version(xml, None).map(|_| ())
+pub(crate) fn has_supported_form_version(xml: &[u8]) -> bool {
+    form_root_version(xml)
+        .is_some_and(|(version, _)| ibcmd_form_schema::supports_form_xml_version(&version))
 }
 
 /// What a 2.21 `Form.xml` says that only the members 8.5 appends hold.
@@ -2022,7 +2024,7 @@ mod tests {
             form_with_descriptor_version(&versioned, Some("2.20")).unwrap(),
             versioned
         );
-        assert!(validate_form_dialect(br#"<f:Form xmlns:f="urn:test" version="2.19"/>"#).is_err());
+        assert!(form_with_descriptor_version(source.as_bytes(), Some("2.19")).is_err());
     }
 
     #[test]

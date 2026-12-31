@@ -55,7 +55,6 @@ fn has_event_interceptors(root: &XmlElement) -> bool {
 
 /// The template stores event names and handlers with a fixed Before code.
 pub(super) fn parse_template_form(xml: &[u8]) -> Result<crate::FormXmlBodyProperties> {
-    crate::form::load_8_5_1::validate_form_dialect(xml)?;
     let document = ibcmd_xml::XmlReader::from_slice(xml)?;
     for block in form_elements(document.root(), "Events") {
         let mut names = BTreeSet::new();
@@ -274,7 +273,7 @@ pub(super) fn compile_adopted_form_body_with_inherited(
             .context("source-built adopted form does not parse back")?;
         return Ok(Some(own));
     };
-    let (base_xml, base_call_types) = without_adoption(&base_xml)?;
+    let (base_xml, base_call_types) = fold_form_handlers(&base_xml, true)?;
     let base = with_call_type_blocks(&compile(&base_xml, None)?, &base_call_types)?;
     let trimmed = own.trim_end();
     let head = trimmed
@@ -359,7 +358,13 @@ type Bindings = Vec<(String, String)>;
 pub fn without_adoption(
     xml: &str,
 ) -> Result<(String, std::collections::BTreeMap<String, Bindings>)> {
-    crate::form::load_8_5_1::validate_form_dialect(xml.as_bytes())?;
+    fold_form_handlers(xml, false)
+}
+
+fn fold_form_handlers(
+    xml: &str,
+    snapshot: bool,
+) -> Result<(String, std::collections::BTreeMap<String, Bindings>)> {
     let document = ibcmd_xml::XmlReader::from_slice(xml.as_bytes())
         .context("adopted Form.xml is malformed")?;
     let handlers: BTreeSet<_> = form_elements(document.root(), FORM_EVENT_ELEMENT)
@@ -377,7 +382,8 @@ pub fn without_adoption(
         })
         .collect();
     let split = split_form_base_xml(xml)?;
-    let has_base = split.is_some();
+    let standalone = !snapshot && split.is_none();
+    let supported = crate::form::load_8_5_1::has_supported_form_version(xml.as_bytes());
     let mut reader = quick_xml::NsReader::from_str(xml);
     let mut depth = 0usize;
     let mut matched_path_depth = 0usize;
@@ -413,13 +419,14 @@ pub fn without_adoption(
                     {
                         bail!("unsupported form interceptor callType {call_type:?}");
                     }
-                    if !has_base
+                    if standalone
                         && node_name.as_ref() == FormCommandSchema::ACTION_XML_NAME.as_bytes()
                         && FormCommandActionCallType::from_xml(&call_type)
                             != Some(FormCommandActionCallType::Before)
                     {
                         // Standalone interceptors require plain text or an empty action.
-                        if !matches_action_path
+                        if !supported
+                            || !matches_action_path
                             || depth + 1 != STANDALONE_COMMAND_ACTION_PATH.len()
                             || node.attributes().count() != 1
                         {
@@ -856,7 +863,7 @@ mod tests {
         r#"<Events><Event name="OnCreateAtServer" callType="After">ProbeOpen</Event></Events>"#;
 
     #[test]
-    fn unsupported_form_dialects_cannot_reach_the_command_writer() {
+    fn unsupported_dialects_cannot_enable_standalone_command_interceptors() {
         for version in ["2.19", "2.23", "", "unknown"] {
             let source = standalone_command_form(
                 version,
@@ -868,10 +875,23 @@ mod tests {
                 crate::compile_native_form_body_through(source.as_bytes(), None, None, None)
                     .is_err()
             );
-            let ordinary = standalone_command_form(version, "", "<Action>Run</Action>");
-            assert!(crate::validate_form_xml_document(ordinary.as_bytes()).is_err());
-            assert!(super::parse_template_form(ordinary.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn ordinary_layout_and_inherited_declarations_use_the_descriptor_gate() -> anyhow::Result<()> {
+        let source = standalone_command_form("2.19", "", "<Action>Run</Action>");
+        let xml =
+            crate::form::load_8_5_1::form_with_descriptor_version(source.as_bytes(), Some("2.20"))?;
+        assert_eq!(xml.as_ref(), source.as_bytes());
+        crate::validate_form_xml_document(&xml)?;
+        super::parse_template_form(&xml)?;
+        crate::inherited_form_table_bindings(&xml)?;
+        let body = crate::compile_native_form_body_through(&xml, None, None, None)?;
+        assert!(
+            ibcmd_form_body::parse_form_body_plain(&body)?.trailing[2].contains(r#""Run",3,0,0,"#)
+        );
+        Ok(())
     }
 
     #[test]

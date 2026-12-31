@@ -8291,7 +8291,6 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
 
 #[doc(hidden)]
 pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
-    form::load_8_5_1::validate_form_dialect(xml)?;
     let mut reader = quick_xml::NsReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut root_seen = false;
