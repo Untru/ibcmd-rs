@@ -460,6 +460,7 @@ pub(crate) fn export_extension_incremental(
         report.temp_dump_dir = root;
         report.exported_files = Some(0);
         report.incremental = Some(IncrementalExportSummary {
+            reads: None,
             mode: "incremental".into(),
             reason: None,
             base: Some(base_path),
@@ -524,6 +525,7 @@ pub(crate) fn export_extension_incremental(
     report.temp_dump_dir = root;
     report.exported_files = Some(written_files);
     report.incremental = Some(IncrementalExportSummary {
+        reads: None,
         mode: "incremental".into(),
         reason: None,
         base: Some(base_path),

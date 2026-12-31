@@ -9,6 +9,8 @@
 
 use crate::common;
 
+pub(super) mod properties;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -826,15 +828,24 @@ fn reference_catalog(dir: &Path) -> anyhow::Result<(String, Vec<u8>, Vec<u8>)> {
 const ITEM: &str = "60000000-0000-4000-8000-000000000001";
 
 fn reference_list(dir: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
+    reference_list_with_code(dir, id, None)
+}
+
+fn reference_list_with_code(dir: &Path, id: &str, code: Option<&str>) -> anyhow::Result<Vec<u8>> {
     use ibcmd_metadata_model::metadata_model::{
         DescriptorContext, bodies_predefined, brace::serialize_row, xml::MetadataXml,
     };
     let path = dir.join("Catalogs/CorpusList.xml");
     let list = bodies_predefined::predefined_path(&path);
     fs::create_dir_all(list.parent().unwrap())?;
+    let code = code
+        .map(|value| format!("<Code>{value}</Code>"))
+        .unwrap_or_default();
     fs::write(
         list,
-        format!(r#"<PredefinedData><Item id="{id}"><Name>First</Name></Item></PredefinedData>"#),
+        format!(
+            r#"<PredefinedData><Item id="{id}"><Name>First</Name>{code}</Item></PredefinedData>"#
+        ),
     )?;
     let owner = MetadataXml::parse(&fs::read(&path)?)?;
     let body = bodies_predefined::predefined_row(

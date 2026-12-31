@@ -164,6 +164,28 @@ fn an_extension_module_changed_is_rewritten_alone() {
 }
 
 #[test]
+fn a_changed_form_resolves_an_unchanged_predefined_list() -> anyhow::Result<()> {
+    use crate::export_base_sync::properties::{FORM_XML, form_with_predefined_choice};
+
+    let dir = common::temp_dir("cf-update-predefined");
+    form_with_predefined_choice(&dir)?;
+    let tree = dir.join("tree");
+    export_indexed(&dir.join("old.cf"), &tree);
+    let new = dir.join("new.cf");
+    let (ok, report) = update_status(&new, &tree);
+    assert!(ok, "{report}");
+    let update = &report["update"];
+    assert_eq!(update["mode"], "incremental", "{report}");
+    assert_eq!(
+        update["rewritten"],
+        serde_json::json!([FORM_XML, "ConfigDumpInfo.xml"])
+    );
+    assert!(fs::read_to_string(tree.join(FORM_XML))?.contains(">Catalog.CorpusList.First</Value>"));
+    assert_like_full_export(&tree, &new, "cf-update-predefined");
+    Ok(())
+}
+
+#[test]
 fn a_configuration_form_body_changed_is_rewritten_alone() {
     // The common form had no module; its form body is the changed entry.
     let base = common::fixture("choice_list_dates").join("input.cf");

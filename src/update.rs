@@ -8,9 +8,9 @@
 //! objects' XML names, an added or removed entry changes the configuration's
 //! child lists, and an external object keeps no versions at all: each of
 //! those takes a full export. The rewritten entries come out of an export of
-//! the new file's metadata rows and the changed bodies only. A changed
-//! predefined list or a reference that subset cannot resolve sends the
-//! update back through the full archive before the tree is touched.
+//! the new file's metadata rows and changed bodies. Retained predefined
+//! lists supply names to the converters. A changed list or a descriptor
+//! reference the subset cannot resolve requires the full archive.
 //!
 //! The tree is someone's working copy, so an update changes it only when
 //! nothing can be lost: it needs the tree's index (without one the tree's

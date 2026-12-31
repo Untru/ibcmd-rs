@@ -1,0 +1,238 @@
+use super::*;
+
+#[test]
+fn code_length_changes_retained_predefined_codes() -> Result<()> {
+    let dir = common::temp_dir("sync-code-length");
+    let (mut rows, id, xml) = catalog(&dir)?;
+    add_list(&mut rows, &dir, &id)?;
+    let new = xml.replace("<CodeLength>9", "<CodeLength>3");
+    rows.pair(&dir, &id, &compile_catalog(&dir, &new)?)?;
+    check(&dir, &["Catalogs/CorpusList/Ext/Predefined.xml"])
+}
+
+fn add_interface(rows: &mut Rows, id: &str) -> Result<()> {
+    let interface = r#"{7,1,1,{0,TARGET},{0,{0,{"B",1},0}},0,0,0,0,0}"#.replace("TARGET", id);
+    rows.insert(
+        "00000000-0000-0000-0000-000000000002.a",
+        interface.as_bytes(),
+    )
+}
+
+#[test]
+fn missing_previous_code_length_requires_a_reported_full_export() -> Result<()> {
+    let dir = common::temp_dir("sync-no-previous-length");
+    let (mut rows, id, xml) = catalog(&dir)?;
+    add_list(&mut rows, &dir, &id)?;
+    let new = xml.replace("<CodeLength>9", "<CodeLength>3");
+    rows.pair(&dir, &id, &compile_catalog(&dir, &new)?)?;
+    let report = compare(&dir, &["Catalogs/CorpusList/Ext/Predefined.xml"], |tree| {
+        let path = tree.join(CATALOG_XML);
+        let old = fs::read_to_string(&path)?;
+        fs::write(path, old.replace("<CodeLength>9</CodeLength>", ""))?;
+        Ok(())
+    })?;
+    assert_eq!(report["mode"], "full", "{report}");
+    assert!(
+        report["reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing previous CodeLength"),
+        "{report}"
+    );
+    Ok(())
+}
+
+#[test]
+fn adding_an_attribute_reads_the_form_once_and_scans_the_interface() -> Result<()> {
+    let dir = common::temp_dir("sync-attribute-reads");
+    let (mut rows, id, xml) = catalog(&dir)?;
+    add_interface(&mut rows, &id)?;
+    let attr = owner_members::attribute_xml("75000000-0000-4000-8000-000000000001", "Extra", true);
+    let new = owner_members::append_children(&xml, &attr);
+    rows.pair(&dir, &id, &compile_catalog(&dir, &new)?)?;
+    let report = compare(&dir, &[CATALOG_XML], |_| Ok(()))?;
+    assert_eq!(report["mode"], "incremental", "{report}");
+    assert_eq!(report["changed_entries"], 2, "{report}");
+    // root, version, the catalog and the retained form. The interface
+    // contains the catalog id but no mention of the added attribute.
+    assert_eq!(
+        report["reads"],
+        serde_json::json!({
+            "reference_rows": 1, "reference_batches": 1, "reference_rereads": 0,
+            "conversion_rows": 4
+        }),
+        "{report}"
+    );
+    Ok(())
+}
+
+#[test]
+fn standard_commands_change_both_command_interfaces() -> Result<()> {
+    let dir = common::temp_dir("sync-standard-commands");
+    let (mut rows, id, xml) = catalog(&dir)?;
+    rows.navigation(4, &id)?;
+    add_interface(&mut rows, &id)?;
+    let new = xml.replace("<UseStandardCommands>true", "<UseStandardCommands>false");
+    rows.pair(&dir, &id, &compile_catalog(&dir, &new)?)?;
+    check(&dir, &[FORM_XML, "Ext/CommandInterface.xml"])
+}
+
+#[test]
+fn compatibility_changes_retained_form_and_spreadsheet() -> Result<()> {
+    use ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body;
+
+    const TEMPLATE: &str = "74000000-0000-4000-8000-000000000001";
+    let dir = common::temp_dir("sync-compatibility");
+    let mut rows = Rows::load(&dir);
+    rows.roster("CommonTemplate", &[TEMPLATE])?;
+    let xml = format!(
+        r#"<MetaDataObject version="2.20">
+<CommonTemplate uuid="{TEMPLATE}"><Properties><Name>Sheet</Name><Synonym/><Comment/>
+<TemplateType>SpreadsheetDocument</TemplateType></Properties></CommonTemplate></MetaDataObject>"#
+    );
+    let descriptor = compile_descriptor(
+        "CommonTemplate",
+        Path::new("CommonTemplates/Sheet.xml"),
+        xml.as_bytes(),
+        &DescriptorContext::standalone("2.20"),
+    )?;
+    rows.insert(TEMPLATE, &descriptor)?;
+    let source = r#"<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet">
+        <columns><size>1</size></columns>
+        <rowsItem><index>0</index><row><c><c><f>1</f></c></c></row></rowsItem>
+        <font faceName="Arial" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute"/>
+        <format><font>0</font></format>
+    </document>"#;
+    let body = write_native_moxel_body(source.as_bytes(), None)?;
+    let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
+    rows.insert(&format!("{TEMPLATE}.0"), plain.as_bytes())?;
+    // The platform, XML dialect and V68 root stay at 8.3.27 / 2.20.
+    // This configuration mode omits both default scale and the DCS namespace.
+    let new = rows.plain(CONFIG)?.replacen(",80327,", ",80306,", 1);
+    rows.pair(&dir, CONFIG, new.as_bytes())?;
+    check(&dir, &[FORM_XML, "CommonTemplates/Sheet/Ext/Template.xml"])
+}
+
+#[test]
+fn defined_type_changes_a_retained_fill_value() -> Result<()> {
+    const ID: &str = "71000000-0000-4000-8000-000000000001";
+    let dir = common::temp_dir("sync-defined-type");
+    let (mut rows, catalog_id, xml) = catalog(&dir)?;
+    let ty = format!(
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">
+<DefinedType uuid="{ID}"><InternalInfo><xr:GeneratedType name="DefinedType.Selection" category="DefinedType">
+<xr:TypeId>71000000-0000-4000-8000-000000000002</xr:TypeId><xr:ValueId>71000000-0000-4000-8000-000000000003</xr:ValueId>
+</xr:GeneratedType></InternalInfo><Properties><Name>Selection</Name><Synonym/><Comment/>
+<Type><v8:Type>xs:string</v8:Type></Type></Properties></DefinedType></MetaDataObject>"#
+    );
+    let path = dir.join("DefinedTypes/Selection.xml");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, &ty)?;
+    let context = DescriptorContext::new(&dir, "2.20")?;
+    let compile = |xml: &str| compile_descriptor("DefinedType", &path, xml.as_bytes(), &context);
+    rows.roster("DefinedType", &[ID])?;
+    rows.insert(ID, &compile(&ty)?)?;
+    let mut attr =
+        owner_members::attribute_xml("71000000-0000-4000-8000-000000000004", "Choice", true);
+    let start = attr.find("<Type>").unwrap();
+    let end = attr.find("</Type>").unwrap() + "</Type>".len();
+    attr.replace_range(
+        start..end,
+        "<Type><v8:TypeSet>cfg:DefinedType.Selection</v8:TypeSet></Type>",
+    );
+    let consumer = owner_members::append_children(&xml, &attr);
+    rows.insert(&catalog_id, &compile_catalog(&dir, &consumer)?)?;
+    rows.pair(&dir, ID, &compile(&ty.replace("xs:string", "xs:boolean"))?)?;
+    check(&dir, &[CATALOG_XML])
+}
+
+#[test]
+fn style_follows_the_configuration_order() -> Result<()> {
+    const STYLE: &str = "72000000-0000-4000-8000-000000000001";
+    const A: &str = "72000000-0000-4000-8000-000000000002";
+    const B: &str = "72000000-0000-4000-8000-000000000003";
+    let dir = common::temp_dir("sync-style-order");
+    let mut rows = Rows::load(&dir);
+    rows.roster("Style", &[STYLE])?;
+    rows.roster("StyleItem", &[A, B])?;
+    // Same color records as writes_style_body_xml_to_source_layout.
+    let header = |id: &str, name: &str| {
+        format!(
+            r#"{{3,{{1,0,{id}}},"{name}",{{0}},"",0,0,{},0}}"#,
+            Uuid::nil()
+        )
+    };
+    rows.insert(
+        STYLE,
+        format!("{{1,{{3,{}}},0}}", header(STYLE, "Main")).as_bytes(),
+    )?;
+    for (id, name) in [(A, "First"), (B, "Second")] {
+        let item =
+            r##"{1,{3,0,{"#",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{3,2,{37}}},HEADER},0}"##
+                .replace("HEADER", &header(id, name));
+        rows.insert(id, item.as_bytes())?;
+    }
+    let body = "{1,2,{{0,FIRST},0,{3,0,{13158655}}},{{0,SECOND},0,{3,0,{15658734}}}}"
+        .replace("FIRST", A)
+        .replace("SECOND", B);
+    rows.insert(&format!("{STYLE}.0"), body.as_bytes())?;
+    let reversed = root::export::patch_root_collections(
+        &inflate_raw(&rows.0[CONFIG])?,
+        &BTreeMap::from([("StyleItem".into(), vec![B.into(), A.into()])]),
+    )?;
+    rows.pair(&dir, CONFIG, &reversed)?;
+    check(&dir, &["Styles/Main/Ext/Style.xml"])
+}
+
+#[test]
+fn master_dimension_changes_retained_navigation_command() -> Result<()> {
+    use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema};
+
+    const ID: &str = "73000000-0000-4000-8000-000000000001";
+    let dir = common::temp_dir("sync-master-dimension");
+    let mut rows = Rows::load(&dir);
+    rows.roster("InformationRegister", &[ID])?;
+    rows.navigation(3, ID)?;
+    let schema =
+        ResolvedSchema::resolve_cached(ObjectKind::InformationRegister, ProfileId::V8_3_27);
+    let mut types = String::new();
+    for ty in schema.produced_types {
+        types.push_str(&format!(r#"<xr:GeneratedType name="{}.Rates" category="{}"><xr:TypeId>{}</xr:TypeId><xr:ValueId>{}</xr:ValueId></xr:GeneratedType>"#,
+            ty.designer_type_prefix, ty.category, Uuid::new_v4(), Uuid::new_v4()));
+    }
+    let dimension = |name: &str| {
+        owner_members::attribute_xml(&Uuid::new_v4().to_string(), name, false)
+            .replace("Attribute", "Dimension")
+            .replace("<Indexing>", "<Master>true</Master><MainFilter>true</MainFilter><DenyIncompleteValues>false</DenyIncompleteValues><Indexing>")
+            .replace("</Properties>", "<TypeReductionMode>TransformValues</TypeReductionMode></Properties>")
+    };
+    let xml = format!(
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+<InformationRegister uuid="{ID}"><InternalInfo>{types}</InternalInfo><Properties>
+<Name>Rates</Name><Synonym/><Comment/><UseStandardCommands>true</UseStandardCommands><EditType>InDialog</EditType>
+<DefaultRecordForm/><DefaultListForm/><AuxiliaryRecordForm/><AuxiliaryListForm/>
+<InformationRegisterPeriodicity>Nonperiodical</InformationRegisterPeriodicity><WriteMode>Independent</WriteMode>
+<MainFilterOnPeriod>false</MainFilterOnPeriod><IncludeHelpInContents>false</IncludeHelpInContents>
+<DataLockControlMode>Managed</DataLockControlMode><FullTextSearch>DontUse</FullTextSearch>
+<EnableTotalsSliceFirst>false</EnableTotalsSliceFirst><EnableTotalsSliceLast>false</EnableTotalsSliceLast>
+<RecordPresentation/><ExtendedRecordPresentation/><ListPresentation/><ExtendedListPresentation/><Explanation/>
+<DataHistory>DontUse</DataHistory><UpdateDataHistoryImmediatelyAfterWrite>false</UpdateDataHistoryImmediatelyAfterWrite>
+<ExecuteAfterWriteDataHistoryVersionProcessing>false</ExecuteAfterWriteDataHistoryVersionProcessing>
+</Properties><ChildObjects>{}{}</ChildObjects></InformationRegister></MetaDataObject>"#,
+        dimension("First"),
+        dimension("Second")
+    );
+    let path = dir.join("InformationRegisters/Rates.xml");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, &xml)?;
+    let context = DescriptorContext::new(&dir, "2.20")?;
+    let compile =
+        |xml: &str| compile_descriptor("InformationRegister", &path, xml.as_bytes(), &context);
+    rows.insert(ID, &compile(&xml)?)?;
+    rows.pair(
+        &dir,
+        ID,
+        &compile(&xml.replacen("<Master>true", "<Master>false", 1))?,
+    )?;
+    check(&dir, &[FORM_XML])
+}

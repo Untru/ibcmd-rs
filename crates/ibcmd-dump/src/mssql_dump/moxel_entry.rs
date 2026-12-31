@@ -111,7 +111,7 @@ pub(super) fn template_font_scale(
         // Preserve the XML author's choice when the record encodes it.
         SourceOrigin::FullCf
         | SourceOrigin::VerifiedCf(_)
-        | SourceOrigin::CfUpdate
+        | SourceOrigin::CfUpdate(_)
         | SourceOrigin::Standalone => AbsoluteFontScale::PreserveMask,
         // EPF/ERF packages have no configuration mode.
         SourceOrigin::External(_) => {

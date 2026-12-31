@@ -25,8 +25,9 @@
 //!   removed -- files of objects that are gone, files a changed object no
 //!   longer produces, files left under an old name. Without `--base` every
 //!   row is converted and every file the export did not write is removed.
-//!   When targets appear or disappear, also convert retained descriptors
-//!   and name-resolving bodies mentioning their ids (`refresh_references`).
+//!   Shared inputs are compared before looking for UUIDs. Rebuild users
+//!   of changed indexes even when their rows contain no affected id.
+//!   An unknown dependency requires a full conversion with a reason.
 //!
 //! Each row writes the files of its own entry only: the converter of a row
 //! (`dump_table_row_bytes`) writes its module text, its metadata XML and its
@@ -188,6 +189,20 @@ pub struct IncrementalExportSummary {
     /// Files `--sync` removed, relative to the output directory.
     #[serde(default)]
     pub removed_files: Vec<String>,
+    /// Logical row reads after index preparation on the streamed export path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<IncrementalReads>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncrementalReads {
+    /// Retained rows fetched solely to search for changed UUIDs.
+    pub reference_rows: usize,
+    pub reference_batches: usize,
+    /// Of those rows, how many also needed a conversion read.
+    pub reference_rereads: usize,
+    /// All rows fetched by the conversion batches, including those rereads.
+    pub conversion_rows: usize,
 }
 
 /// The names ConfigDumpInfo.xml gives the configuration, read before any row
@@ -219,6 +234,7 @@ pub(crate) struct RowSelection {
     pub(crate) removed: BTreeSet<String>,
     /// Why every row is converted, when it is.
     pub(crate) full_reason: Option<String>,
+    pub(super) reads: IncrementalReads,
 }
 
 impl IncrementalExport {
@@ -426,6 +442,7 @@ impl IncrementalExport {
             unchanged_entries: selection.unchanged.len(),
             removed_entries: selection.removed.len(),
             written_files: written.len(),
+            reads: Some(selection.reads),
             removed_files,
         })
     }
@@ -436,6 +453,7 @@ impl IncrementalExport {
 // comparison do we need a single set of UUIDs for the text scan.
 
 pub(super) struct ReferenceInputs<'a> {
+    pub(super) render: &'a dyn Fn(&MetadataTextRow) -> Result<Vec<u8>>,
     pub(super) output_dir: &'a Path,
     pub(super) names: &'a ConfigurationNames,
     pub(super) descriptors: &'a BTreeMap<&'a str, &'a MetadataTextRow>,
@@ -457,8 +475,8 @@ impl IncrementalExport {
         if selection.unchanged.is_empty() {
             return Ok(());
         }
-        let targets = match inputs.changed_targets(base, selection) {
-            Ok(ids) => ids,
+        let (targets, shared) = match inputs.changed_targets(base, selection) {
+            Ok(changes) => changes,
             Err(error) => {
                 selection.full_reason =
                     Some(format!("cannot compare reference targets: {error:#}"));
@@ -467,7 +485,7 @@ impl IncrementalExport {
                 return Ok(());
             }
         };
-        if targets.is_empty() {
+        if targets.is_empty() && shared.is_empty() {
             return Ok(());
         }
 
@@ -478,6 +496,13 @@ impl IncrementalExport {
         for entry in &base.entries {
             let id = entry.id.as_str();
             if !selection.unchanged.contains(id) {
+                continue;
+            }
+            if shared.refresh_body(entry, inputs.assets.get(id)) {
+                selection.include(id);
+                continue;
+            }
+            if targets.is_empty() {
                 continue;
             }
             if let Some(&row) = inputs.descriptors.get(id) {
@@ -509,6 +534,8 @@ impl IncrementalExport {
             crate::cancel::check()?;
             let mut pending = batch.into_iter().collect::<BTreeSet<_>>();
             let rows = fetch(&pending)?;
+            selection.reads.reference_batches += 1;
+            selection.reads.reference_rows += rows.len();
             for row in &rows {
                 ensure!(
                     pending.remove(&row.file_name) && row.part_no == 0,
@@ -533,6 +560,7 @@ impl IncrementalExport {
                     .collect::<Result<Vec<_>>>()
             })?;
             for id in affected.into_iter().flatten() {
+                selection.reads.reference_rereads += 1;
                 selection.include(&id);
             }
         }
@@ -568,27 +596,15 @@ fn compare_targets(old: &TargetNames, new: &TargetNames, changed: &mut HashSet<U
 }
 
 impl ReferenceInputs<'_> {
-    fn changed_targets(&self, base: &DumpInfo, selection: &RowSelection) -> Result<HashSet<Uuid>> {
+    fn changed_targets(
+        &self,
+        base: &DumpInfo,
+        selection: &RowSelection,
+    ) -> Result<(HashSet<Uuid>, shared::Changes)> {
         let mut ids = HashSet::new();
+        let mut shared = shared::Changes::default();
         let current = &self.names.parts;
-        // Usually the two ordered inventories are identical. Avoid a pair
-        // of tree lookups per child and rebuilding the manifest index on
-        // edits to code or other bodies that cannot introduce targets.
-        if base.parts.keys().eq(current.keys()) {
-            if selection.removed.is_empty()
-                && selection.changed.iter().all(|id| {
-                    id.split_once('.').is_some_and(|(owner, suffix)| {
-                        self.names
-                            .rows
-                            .get(owner)
-                            .and_then(|name| name.rsplit('.').nth(1))
-                            .is_some_and(|kind| predefined_suffix(kind) != Some(suffix))
-                    })
-                })
-            {
-                return Ok(ids);
-            }
-        } else {
+        if !base.parts.keys().eq(current.keys()) {
             for (before, after) in [(&base.parts, current), (current, &base.parts)] {
                 for key in before.keys().filter(|key| !after.contains_key(*key)) {
                     ensure!(
@@ -599,26 +615,31 @@ impl ReferenceInputs<'_> {
                 }
             }
         }
+        if selection.removed.is_empty() && selection.changed.is_empty() {
+            return Ok((ids, shared));
+        }
         let listed = base.by_id();
-        let predefined = self
-            .predefined
-            .iter()
-            .map(|row| (row.file_name.as_str(), row))
-            .collect::<HashMap<_, _>>();
+        let predefined = std::cell::LazyCell::new(|| {
+            self.predefined
+                .iter()
+                .map(|row| (row.file_name.as_str(), row))
+                .collect::<HashMap<_, _>>()
+        });
         for id in selection.changed.iter().chain(&selection.removed) {
             let old = listed.get(id.as_str()).map(|entry| entry.name.as_str());
             let present = selection.changed.contains(id);
             if let Some((owner, suffix)) = id.split_once('.') {
-                let Some(name) =
-                    self.names.rows.get(owner).map(String::as_str).or_else(|| {
-                        old.and_then(|name| name.rsplit_once('.').map(|(owner, _)| owner))
-                    })
-                else {
-                    continue;
-                };
-                let Some(kind) = name.rsplit('.').nth(1) else {
-                    continue;
-                };
+                let owner_transition = selection.removed.contains(owner)
+                    || (selection.changed.contains(owner) && !listed.contains_key(owner));
+                shared.body(self.assets.get(id), id, old, present, owner_transition)?;
+                let name = self
+                    .names
+                    .rows
+                    .get(owner)
+                    .map(String::as_str)
+                    .or_else(|| old.and_then(|name| name.rsplit_once('.').map(|(owner, _)| owner)))
+                    .context("missing body owner name")?;
+                let kind = name.rsplit('.').nth(1).context("missing body owner kind")?;
                 if predefined_suffix(kind) != Some(suffix) {
                     continue;
                 }
@@ -637,6 +658,7 @@ impl ReferenceInputs<'_> {
                     TargetNames::new()
                 };
                 compare_targets(&before, &after, &mut ids);
+                shared.predefined = true;
                 continue;
             }
             if old.is_none() || !present {
@@ -647,14 +669,18 @@ impl ReferenceInputs<'_> {
             let name = old
                 .or_else(|| self.names.rows.get(id).map(String::as_str))
                 .context("missing descriptor name")?;
-            if name
-                .split_once('.')
-                .is_some_and(|(kind, _)| kind == CONFIGURATION_KIND)
-            {
+            let kind = name.rsplit('.').nth(1).context("missing descriptor kind")?;
+            let previous = old
+                .map(|_| self.previous_descriptor(name))
+                .transpose()
+                .with_context(|| format!("previous {kind} descriptor {id} unavailable"))?;
+            let object = previous.as_ref().map(MetadataXml::object).transpose()?;
+            shared.descriptor(self, base, selection, id, kind, object)?;
+            if kind == CONFIGURATION_KIND {
                 continue;
             }
-            let before = if old.is_some() {
-                self.previous_types(base, id, name)
+            let before = if let Some(object) = object {
+                previous_types(base, id, kind, object)
                     .context("previous descriptor types or parts unavailable")?
             } else {
                 TargetNames::new()
@@ -670,7 +696,7 @@ impl ReferenceInputs<'_> {
             };
             compare_targets(&before, &after, &mut ids);
         }
-        Ok(ids)
+        Ok((ids, shared))
     }
 
     fn descriptor_path(&self, name: &str) -> Result<PathBuf> {
@@ -682,22 +708,15 @@ impl ReferenceInputs<'_> {
             "invalid descriptor path"
         );
         let dir = object_dir(&segments).context("unknown descriptor path")?;
+        if dir.is_empty() {
+            return Ok(self.output_dir.join("Configuration.xml"));
+        }
         Ok(self.output_dir.join(format!("{dir}.xml")))
     }
 
-    fn previous_types(&self, base: &DumpInfo, id: &str, name: &str) -> Result<TargetNames> {
-        let xml = MetadataXml::parse(&fs::read(self.descriptor_path(name)?)?)?;
-        let object = xml.object()?;
-        ensure!(
-            name.rsplit('.').nth(1) == Some(object.name.as_str())
-                && object
-                    .attr("uuid")
-                    .is_some_and(|uuid| uuid.eq_ignore_ascii_case(id)),
-            "previous descriptor identity mismatch"
-        );
-        let mut names = ObjectNames::default();
-        collect_types(object, id, base, &mut names.types)?;
-        generated_targets(&object.name, names)
+    fn previous_descriptor(&self, name: &str) -> Result<MetadataXml> {
+        let path = self.descriptor_path(name)?;
+        MetadataXml::parse(&fs::read(path)?)
     }
 
     fn previous_items(&self, name: &str) -> Result<TargetNames> {
@@ -741,24 +760,329 @@ impl ReferenceInputs<'_> {
         }
         // Header-only discovery defers some routes to dynamic_source_asset.
         // A configuration body can have a storage owner with no bare row.
-        let Some((_, suffix)) = id.split_once('.') else {
-            return false;
-        };
-        let Some(kind) = name.rsplit('.').nth(2) else {
-            return false;
-        };
-        SourceAssetRegistry
-            .route_by_suffix(kind, suffix)
-            .is_some_and(|route| {
-                matches!(
-                    route.role(),
-                    SourceAssetRole::CommandInterface
+        matches!(
+            shared::body_role(id, name),
+            Some(
+                SourceAssetRole::CommandInterface
+                    | SourceAssetRole::MainSectionCommandInterface
+                    | SourceAssetRole::Rights
+                    | SourceAssetRole::Aggregates
+                    | SourceAssetRole::Predefined
+            )
+        )
+    }
+}
+
+mod shared {
+    //! The version of a descriptor fingerprints *all* of its contributions to
+    //! DumpRowContext. Only narrow a changed version when both projections expose
+    //! the facts needed for that comparison. No sidecar or native XML changes.
+    //!
+    //! - ModelExport and EDS read names, type definitions (including aliases),
+    //!   owner relationships and compatibility. A UUID scan cannot follow a
+    //!   type set through another type set.
+    //! - Paths, command availability, field types and declarations, register
+    //!   dimensions, task addressing order and predefined formatting come from
+    //!   descriptors. Forms can look up fields by position or implicit ownership.
+    //! - The root supplies global modes, script, module groups and ordering.
+    //! - Bodies supply predefined names, flowchart value owners and parent paths.
+    //!   The inventory itself determines absence, preferred help and collisions.
+    //!
+    //! Unknown deltas go to full conversion. The narrow cases below keep local
+    //! module edits, roster edits and catalog attribute churn off that path.
+
+    use super::{
+        BTreeSet, Context, DumpInfo, DumpInfoEntry, Element, MetadataXml, ReferenceInputs, Result,
+        RowSelection, SourceAsset, SourceAssetKind, SourceAssetRegistry, SourceAssetRole, bail,
+        ensure,
+    };
+    use ibcmd_format_schema::ObjectKind;
+    use ibcmd_schema::information_register::KIND as INFORMATION_REGISTER_KIND;
+    use ibcmd_schema::metadata_kind::{
+        CATALOG_KIND, COMMON_MODULE_KIND, CONFIGURATION_KIND, ENUM_KIND, FORM_KIND, STYLE_KIND,
+        SUBSYSTEM_KIND, TEMPLATE_KIND,
+    };
+
+    #[derive(Default)]
+    pub(super) struct Changes {
+        pub(super) predefined: bool,
+        fields: bool,
+        commands: bool,
+        roster: bool,
+        codes: BTreeSet<String>,
+    }
+
+    impl Changes {
+        pub(super) fn is_empty(&self) -> bool {
+            !self.predefined
+                && !self.fields
+                && !self.commands
+                && !self.roster
+                && self.codes.is_empty()
+        }
+
+        pub(super) fn body(
+            &mut self,
+            asset: Option<&SourceAsset>,
+            id: &str,
+            old: Option<&str>,
+            present: bool,
+            owner_transition: bool,
+        ) -> Result<()> {
+            if old.is_none() || !present {
+                // The owner transition is checked independently. A new or lost
+                // sibling on a retained owner can change a route without a UUID.
+                ensure!(
+                    owner_transition,
+                    "body inventory changed for a retained owner: {id}"
+                );
+                self.roster = true;
+            }
+            let from_base = old.and_then(|name| body_role(id, name));
+            let shared = matches!(
+                from_base,
+                Some(SourceAssetRole::ParentConfigurations | SourceAssetRole::Flowchart)
+            ) || asset.is_some_and(|asset| {
+                matches!(asset.kind, SourceAssetKind::BusinessProcessFlowchart)
+                    || SourceAssetRegistry
+                        .route(CONFIGURATION_KIND, SourceAssetRole::ParentConfigurations)
+                        .is_some_and(|route| {
+                            asset.primary_path == std::path::Path::new(route.relative_path())
+                        })
+            });
+            ensure!(!shared, "body {id} supplies shared value or path indexes");
+            Ok(())
+        }
+
+        pub(super) fn descriptor(
+            &mut self,
+            inputs: &ReferenceInputs<'_>,
+            base: &DumpInfo,
+            selection: &RowSelection,
+            id: &str,
+            kind: &str,
+            previous: Option<&Element>,
+        ) -> Result<()> {
+            let Some(previous) = previous.filter(|_| !selection.removed.contains(id)) else {
+                if !matches!(kind, COMMON_MODULE_KIND | ENUM_KIND) {
+                    bail!("{kind} membership changed shared metadata indexes");
+                }
+                self.roster = true;
+                return Ok(());
+            };
+            // Only these families have a narrower comparison below. In
+            // particular a changed DefinedType or characteristic pattern may
+            // change a distant descriptor with no direct reference to it.
+            if !matches!(
+                kind,
+                CONFIGURATION_KIND
+                    | CATALOG_KIND
+                    | SUBSYSTEM_KIND
+                    | INFORMATION_REGISTER_KIND
+                    | COMMON_MODULE_KIND
+            ) {
+                bail!("{kind} descriptor {id} changed shared metadata indexes");
+            }
+            let row = inputs
+                .descriptors
+                .get(id)
+                .context("missing current descriptor")?;
+            let mut before = previous.clone();
+            let mut after = MetadataXml::parse(&(inputs.render)(row)?)?
+                .object()?
+                .clone();
+            ensure!(
+                before.name == kind
+                    && after.name == kind
+                    && before.attr("uuid").is_some()
+                    && before.attr("uuid") == after.attr("uuid"),
+                "inconsistent {kind} descriptor identity"
+            );
+            let left = before
+                .child_mut("Properties")
+                .context("missing previous properties")?;
+            let right = after
+                .child_mut("Properties")
+                .context("missing current properties")?;
+            // The descriptor's own comment is never a lookup key.
+            omit_property(left, "Comment");
+            omit_property(right, "Comment");
+            if matches!(kind, CATALOG_KIND | INFORMATION_REGISTER_KIND) {
+                self.commands |= take_changed(left, right, "UseStandardCommands")?;
+            }
+            match kind {
+                CATALOG_KIND => {
+                    let length = take_changed(left, right, "CodeLength")?;
+                    let code_type = take_changed(left, right, "CodeType")?;
+                    if length || code_type {
+                        self.codes.insert(id.to_owned());
+                    }
+                    // Added/removed attributes also change implicit form fields.
+                    // Preserve the order and every property of retained children.
+                    for object in [&mut before, &mut after] {
+                        filter_children(object, |child| {
+                            let Some(uuid) = child
+                                .attr("uuid")
+                                .filter(|_| child.name == ObjectKind::CatalogAttribute.xml_name())
+                            else {
+                                return true;
+                            };
+                            let key = (id.to_owned(), uuid.to_ascii_lowercase());
+                            let changed = base.parts.contains_key(&key)
+                                != inputs.names.parts.contains_key(&key);
+                            self.fields |= changed;
+                            !changed
+                        });
+                    }
+                }
+                INFORMATION_REGISTER_KIND => {
+                    let old = masters(&mut before)?;
+                    let new = masters(&mut after)?;
+                    self.fields |= old != new;
+                }
+                CONFIGURATION_KIND => {
+                    for key in [
+                        "CompatibilityMode",
+                        "ConfigurationExtensionCompatibilityMode",
+                        "ScriptVariant",
+                    ] {
+                        ensure!(
+                            !take_changed(left, right, key)?,
+                            "configuration-wide {key} changed"
+                        );
+                    }
+                    // Compare the ordered common roster. Only remove members
+                    // whose added/removed row already accounts for that change.
+                    let removed = base
+                        .entries
+                        .iter()
+                        .filter(|e| selection.removed.contains(&e.id))
+                        .map(|e| e.name.as_str())
+                        .collect::<BTreeSet<_>>();
+                    let listed = base.by_id();
+                    let added = selection
+                        .changed
+                        .iter()
+                        .filter(|id| !listed.contains_key(id.as_str()))
+                        .filter_map(|id| inputs.names.rows.get(id).map(String::as_str))
+                        .collect::<BTreeSet<_>>();
+                    for (object, delta) in [(&mut before, removed), (&mut after, added)] {
+                        filter_children(object, |child| {
+                            !delta.contains(format!("{}.{}", child.name, child.text).as_str())
+                        });
+                    }
+                    self.roster = true;
+                }
+                _ => {}
+            }
+            ensure!(
+                before == after,
+                "{kind} descriptor {id} changed properties or ordering with untracked consumers"
+            );
+            Ok(())
+        }
+
+        // Directly convert implicit consumers. This avoids a scan read followed
+        // by a second read, and covers embedded or owner-relative references.
+        pub(super) fn refresh_body(
+            &self,
+            entry: &DumpInfoEntry,
+            asset: Option<&SourceAsset>,
+        ) -> bool {
+            let Some((owner, _)) = entry.id.split_once('.') else {
+                return false;
+            };
+            match asset.map(|a| &a.kind) {
+                Some(SourceAssetKind::Form { .. }) => !self.is_empty(),
+                Some(SourceAssetKind::CommandInterface | SourceAssetKind::HomePageWorkArea) => {
+                    self.commands
+                }
+                Some(SourceAssetKind::PredefinedData { .. }) => self.codes.contains(owner),
+                Some(
+                    SourceAssetKind::BusinessProcessFlowchart
+                    | SourceAssetKind::TemplateGraphicalScheme,
+                ) => self.predefined || self.fields,
+                Some(
+                    SourceAssetKind::Help
+                    | SourceAssetKind::MoxelSpreadsheet
+                    | SourceAssetKind::DataCompositionSchema,
+                ) => self.fields || self.roster,
+                Some(SourceAssetKind::StyleBody | SourceAssetKind::ExchangePlanContent) => {
+                    self.roster
+                }
+                // Some routes are only discovered from the body itself.
+                None => match body_role(&entry.id, &entry.name) {
+                    Some(
+                        SourceAssetRole::CommandInterface
                         | SourceAssetRole::MainSectionCommandInterface
-                        | SourceAssetRole::Rights
-                        | SourceAssetRole::Aggregates
-                        | SourceAssetRole::Predefined
-                )
-            })
+                        | SourceAssetRole::HomePageWorkArea,
+                    ) => self.commands,
+                    Some(SourceAssetRole::Predefined) => self.codes.contains(owner),
+                    Some(SourceAssetRole::Help) => self.fields || self.roster,
+                    Some(SourceAssetRole::Flowchart) => self.fields || self.predefined,
+                    _ => match entry.name.rsplit('.').next() {
+                        Some(FORM_KIND) => !self.is_empty(),
+                        Some(TEMPLATE_KIND) => self.fields || self.roster || self.predefined,
+                        Some(STYLE_KIND) => self.roster,
+                        _ => false,
+                    },
+                },
+                _ => false,
+            }
+        }
+    }
+
+    pub(super) fn body_role(id: &str, name: &str) -> Option<SourceAssetRole> {
+        let (_, suffix) = id.split_once('.')?;
+        let kind = name.rsplit('.').nth(2)?;
+        Some(SourceAssetRegistry.route_by_suffix(kind, suffix)?.role())
+    }
+
+    fn omit_property(properties: &mut Element, key: &str) {
+        properties.children.retain(|child| child.name != key);
+    }
+
+    fn filter_children(object: &mut Element, keep: impl FnMut(&Element) -> bool) {
+        if let Some(children) = object.child_mut("ChildObjects") {
+            children.children.retain(keep);
+            if children.text.trim().is_empty() {
+                children.text.clear();
+            }
+        }
+    }
+
+    fn take_changed(before: &mut Element, after: &mut Element, key: &str) -> Result<bool> {
+        let a = before
+            .explicit_scalar(key)?
+            .with_context(|| format!("missing previous {key}"))?;
+        let b = after
+            .explicit_scalar(key)?
+            .with_context(|| format!("missing current {key}"))?;
+        let changed = a != b;
+        omit_property(before, key);
+        omit_property(after, key);
+        Ok(changed)
+    }
+
+    fn masters(object: &mut Element) -> Result<Vec<String>> {
+        let mut values = Vec::new();
+        if let Some(children) = object.child_mut("ChildObjects") {
+            for dimension in children
+                .children
+                .iter_mut()
+                .filter(|c| c.name == ObjectKind::InformationRegisterDimension.xml_name())
+            {
+                let props = dimension
+                    .child_mut("Properties")
+                    .context("missing dimension properties")?;
+                let master = props
+                    .explicit_scalar("Master")?
+                    .context("missing dimension Master")?;
+                values.push(master.to_owned());
+                omit_property(props, "Master");
+            }
+        }
+        Ok(values)
     }
 }
 
@@ -837,6 +1161,19 @@ fn collect_types(
         }
     }
     Ok(())
+}
+
+fn previous_types(base: &DumpInfo, id: &str, kind: &str, object: &Element) -> Result<TargetNames> {
+    ensure!(
+        object.name == kind
+            && object
+                .attr("uuid")
+                .is_some_and(|uuid| uuid.eq_ignore_ascii_case(id)),
+        "previous descriptor identity mismatch"
+    );
+    let mut names = ObjectNames::default();
+    collect_types(object, id, base, &mut names.types)?;
+    generated_targets(&object.name, names)
 }
 
 fn current_types(row: &MetadataTextRow, name: &str) -> Result<TargetNames> {
@@ -1404,6 +1741,7 @@ mod tests {
         plan.refresh_references(
             &mut list,
             ReferenceInputs {
+                render: &|_| panic!("no descriptor edit"),
                 output_dir: &dir,
                 names: &refs,
                 descriptors: &BTreeMap::new(),

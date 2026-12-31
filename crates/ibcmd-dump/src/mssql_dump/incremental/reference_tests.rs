@@ -45,8 +45,10 @@ fn removed_enum_selects_object_type_and_value_mentions_in_retained_bodies() -> R
             entry("Enum.State", OWNER),
             entry("CommonForm.Editor.Form", "form.0"),
             entry("Role.Reader.Rights", "role.0"),
+            entry("Role.Writer.Rights", "writer.0"),
             entry("Subsystem.Menu.CommandInterface", "menu.1"),
             entry("ExchangePlan.Out.Content", "plan.1"),
+            entry("Role.Other.Rights", "other.0"),
             entry("CommonModule.Code.Module", "module.0"),
         ],
         parts: BTreeMap::from([(
@@ -93,6 +95,7 @@ fn removed_enum_selects_object_type_and_value_mentions_in_retained_bodies() -> R
     sync(base).refresh_references(
         &mut selection,
         ReferenceInputs {
+            render: &|_| panic!("no descriptor edit"),
             output_dir: &dir,
             names: &ConfigurationNames::default(),
             descriptors: &BTreeMap::new(),
@@ -103,15 +106,15 @@ fn removed_enum_selects_object_type_and_value_mentions_in_retained_bodies() -> R
         |ids| {
             assert_eq!(
                 ids,
-                &BTreeSet::from(["form.0", "role.0", "menu.1", "plan.1"].map(str::to_owned))
+                &BTreeSet::from(["writer.0", "role.0", "menu.1", "other.0"].map(str::to_owned))
             );
             ids.iter()
                 .map(|id| {
                     let text = match id.as_str() {
-                        "form.0" => format!("{TYPE}.{}", Uuid::nil()),
+                        "writer.0" => format!("{TYPE}.{}", Uuid::nil()),
                         "role.0" => VALUE.to_uppercase(),
                         "menu.1" => OWNER.to_owned(),
-                        "plan.1" => Uuid::nil().to_string(),
+                        "other.0" => Uuid::nil().to_string(),
                         _ => panic!("unexpected read of {id}"),
                     };
                     let binary = ibcmd_module_blob::deflate_raw(text.as_bytes())?;
@@ -126,9 +129,14 @@ fn removed_enum_selects_object_type_and_value_mentions_in_retained_bodies() -> R
         },
     )?;
     assert_eq!(selection.full_reason, None);
+    // The form and plan go straight to conversion. The other four bodies are
+    // scanned once and the three matches are read again for conversion.
+    assert_eq!(selection.reads.reference_batches, 1);
+    assert_eq!(selection.reads.reference_rows, 4);
+    assert_eq!(selection.reads.reference_rereads, 3);
     assert_eq!(
         selection.changed,
-        BTreeSet::from(["form.0", "role.0", "menu.1"].map(str::to_owned))
+        BTreeSet::from(["form.0", "writer.0", "role.0", "menu.1", "plan.1"].map(str::to_owned))
     );
     assert_eq!(
         selection
@@ -136,7 +144,7 @@ fn removed_enum_selects_object_type_and_value_mentions_in_retained_bodies() -> R
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["module.0", "plan.1"]
+        ["module.0", "other.0"]
     );
     Ok(())
 }
@@ -159,6 +167,7 @@ fn moving_a_module_version_reads_no_retained_bodies() -> Result<()> {
     sync(base).refresh_references(
         &mut selection,
         ReferenceInputs {
+            render: &|_| panic!("no descriptor edit"),
             output_dir: Path::new("."),
             names: &ConfigurationNames::default(),
             descriptors: &BTreeMap::new(),
@@ -199,6 +208,7 @@ fn missing_old_parts_force_full_conversion_even_when_the_last_child_is_gone() ->
     sync(base).refresh_references(
         &mut selection,
         ReferenceInputs {
+            render: &|_| panic!("no descriptor edit"),
             output_dir: &dir,
             names: &ConfigurationNames::default(),
             descriptors: &BTreeMap::new(),

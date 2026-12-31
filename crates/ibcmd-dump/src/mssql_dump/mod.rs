@@ -2721,8 +2721,9 @@ enum SourceOrigin<'a> {
     Infobase,
     FullCf,
     VerifiedCf(&'a VerifiedOrdinaryCf),
-    /// All descriptors, but only the changed bodies of a main CF.
-    CfUpdate,
+    /// All descriptors and changed bodies of a main CF. Retained list
+    /// candidates are index inputs only, outside the render inventory.
+    CfUpdate(&'a [ConfigRow]),
     /// Detached CF entries or a standalone CFE.
     Standalone,
     External(&'a ForeignReferences),
@@ -2808,18 +2809,47 @@ pub fn export_cf_update_to_source(
     scratch: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
-    let subset = entries
-        .into_iter()
-        .filter(|(name, _)| !name.contains('.') || changed.contains(name))
-        .collect();
+    use ibcmd_metadata_model::metadata_model::{
+        export::names::predefined_suffix, index::ROOT_COLLECTIONS,
+    };
+
+    // A suffix alone does not establish ownership. Keep candidates packed
+    // until the same owner indexes as a full export select the actual lists.
+    let suffixes = ROOT_COLLECTIONS
+        .iter()
+        .filter_map(|(_, kind)| predefined_suffix(kind))
+        .collect::<BTreeSet<_>>();
+    let mut subset = Vec::new();
+    let mut retained = Vec::new();
+    for (name, payload) in entries {
+        if !name.contains('.') || changed.contains(&name) {
+            subset.push((name, payload));
+        } else if name
+            .split_once('.')
+            .is_some_and(|(_, suffix)| suffixes.contains(suffix))
+        {
+            retained.push(packed_config_row(name, payload)?);
+        }
+    }
     export_packed_rows(
         source_profile,
         subset,
         scratch,
         false,
         source_version,
-        SourceOrigin::CfUpdate,
+        SourceOrigin::CfUpdate(&retained),
     )
+}
+
+fn packed_config_row(name: String, payload: Vec<u8>) -> Result<ConfigRow> {
+    let data_size = i64::try_from(payload.len())
+        .with_context(|| format!("CF record `{name}` is too large for the row boundary"))?;
+    Ok(config_row_from_binary(BinaryConfigRow {
+        file_name: name,
+        part_no: 0,
+        data_size,
+        binary: payload,
+    }))
 }
 
 fn export_packed_rows(
@@ -2835,14 +2865,7 @@ fn export_packed_rows(
     let mut records = Vec::with_capacity(physical_entries);
     for (name, payload) in entries {
         let packed_bytes = payload.len();
-        let data_size = i64::try_from(packed_bytes)
-            .with_context(|| format!("CF record `{name}` is too large for the row boundary"))?;
-        rows.push(config_row_from_binary(BinaryConfigRow {
-            file_name: name.clone(),
-            part_no: 0,
-            data_size,
-            binary: payload,
-        }));
+        rows.push(packed_config_row(name.clone(), payload)?);
         records.push(DirectStorageExportRecord {
             logical_name: name.clone(),
             logical_key: name,
@@ -3811,10 +3834,24 @@ fn dump_table_rows_with_options_mode(
             storage_record_uuids_from_file_names(file_names_owned.iter().map(String::as_str));
         refs
     };
-    let needs_predefined_item_refs =
-        predefined_data_needs_item_references(&file_names_owned, &body_owners);
+    let (list_inputs, needs_predefined_item_refs) = match source {
+        SourceOrigin::CfUpdate(retained) => {
+            if !predefined_data_body_file_names(&body_owners).is_disjoint(&file_names_owned) {
+                return Err(FullCfExportRequired("a predefined item list changed").into());
+            }
+            let candidates = retained.iter().map(|row| row.file_name.clone()).collect();
+            (
+                retained,
+                predefined_data_needs_item_references(&candidates, &body_owners),
+            )
+        }
+        _ => (
+            rows.as_slice(),
+            predefined_data_needs_item_references(&file_names_owned, &body_owners),
+        ),
+    };
     let predefined_item_refs = if needs_predefined_item_refs {
-        build_predefined_item_reference_index(&rows, &body_owners, &type_index, &object_refs)?
+        build_predefined_item_reference_index(list_inputs, &body_owners, &type_index, &object_refs)?
     } else {
         BTreeMap::new()
     };
@@ -3839,7 +3876,7 @@ fn dump_table_rows_with_options_mode(
         .map(|(uuid, owner)| (uuid.clone(), owner.clone()))
         .collect::<BTreeMap<_, _>>();
     let metadata_value_predefined_item_refs = build_predefined_item_reference_index(
-        &rows,
+        list_inputs,
         &metadata_value_body_owners,
         &type_index,
         &object_refs,
@@ -3848,7 +3885,7 @@ fn dump_table_rows_with_options_mode(
         build_configuration_root_child_order_from_texts(metadata_texts);
     let mut form_object_refs = object_refs.clone();
     form_object_refs.extend(build_form_predefined_item_reference_index(
-        &rows,
+        list_inputs,
         &body_owners,
         &type_index,
         &object_refs,
@@ -3922,13 +3959,13 @@ fn dump_table_rows_with_options_mode(
         );
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
-            if matches!(source, SourceOrigin::CfUpdate)
+            if matches!(source, SourceOrigin::CfUpdate(_))
                 && !predefined_names.is_disjoint(&file_names_owned)
             {
                 // A changed list can alter references in unchanged descriptors.
                 return Err(FullCfExportRequired("a predefined item list changed").into());
             }
-            let predefined_rows: Vec<ConfigRow> = rows
+            let predefined_rows: Vec<ConfigRow> = list_inputs
                 .iter()
                 .filter(|row| predefined_names.contains(&row.file_name))
                 .cloned()
@@ -3951,7 +3988,7 @@ fn dump_table_rows_with_options_mode(
                 active_extension.as_deref(),
             ) {
                 Ok(built) => Some(built),
-                Err(_) if continue_on_row_error && !matches!(source, SourceOrigin::CfUpdate) => {
+                Err(_) if continue_on_row_error && !matches!(source, SourceOrigin::CfUpdate(_)) => {
                     None
                 }
                 Err(error) => return Err(error),
@@ -3963,7 +4000,7 @@ fn dump_table_rows_with_options_mode(
         None
     };
     if let Some(model) = &model_export {
-        if matches!(source, SourceOrigin::CfUpdate) {
+        if matches!(source, SourceOrigin::CfUpdate(_)) {
             model.validate_references_with(&file_names_owned, |error| {
                 error.context(FullCfExportRequired(
                     "descriptor references require the complete CF inventory",
@@ -5792,7 +5829,7 @@ fn dump_table_rows_streamed(
     // `--base`/`--sync` (#362): the rows of the entries the base lists with
     // their version and name are not converted. The batches below leave
     // out the versions row already checked against the effective headers.
-    let selection = match incremental {
+    let mut selection = match incremental {
         Some(plan) => {
             let started = PartClock::start();
             let blob = early_versions_blob
@@ -5839,6 +5876,17 @@ fn dump_table_rows_streamed(
                     &mut selection,
                     incremental::ReferenceInputs {
                         output_dir,
+                        render: &|row| {
+                            let bytes = write_rows_by_file_name
+                                .get(row.file_name.as_str())
+                                .context("missing stored descriptor")?
+                                .binary_bytes()?;
+                            let rendered = model
+                                .as_ref()
+                                .and_then(|model| model.export_row(row, &bytes))
+                                .context("no comparable descriptor projection")??;
+                            Ok(source_xml_file_bytes(rendered.xml, source_version))
+                        },
                         names,
                         descriptors: &metadata_texts_by_file_name,
                         predefined: if form_predefined_rows.is_empty() {
@@ -5999,6 +6047,9 @@ fn dump_table_rows_streamed(
         cpu_add(timings, "fetch_rows", fetch_cpu);
         timings.fetch_rows_bcp_ms += elapsed;
         timings.fetch_row_batches += 1;
+        if let Some(selection) = &mut selection {
+            selection.reads.conversion_rows += rows.len();
+        }
         timings.fetch_row_batch_max_rows = timings.fetch_row_batch_max_rows.max(rows.len() as u64);
         let batch_binary_bytes = rows.iter().map(|row| row.binary.len() as u64).sum::<u64>();
         timings.fetch_row_batch_max_binary_bytes = timings
