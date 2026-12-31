@@ -1568,10 +1568,20 @@ pub fn encode_attribute_body_to(
     let pattern = match object.get(F_TYPE).and_then(IrValue::as_type_pattern) {
         Some(p) => p.clone(),
         None if object.kind == ObjectKind::Constant && object.is_adopted() => {
-            bail!(
+            // Inheritance supplies the stored pattern only. Keep the omitted
+            // property out of the source IR so a new base can be used later.
+            let inherited = if object.get(F_TYPE).is_none()
+                && let Some(id) = object.get(F_EXTENDED_OBJECT).and_then(IrValue::as_str)
+                && let Some(base) = resolver.base_validation()
+            {
+                base.external_constant_pattern(id)
+            } else {
+                None
+            };
+            inherited.ok_or_else(|| anyhow!(
                 "adopted Constant '{}' has no evidenced inherited Type; compile with its base configuration",
                 object.name()
-            );
+            ))?
         }
         None => Brace::List(vec![Brace::str("Pattern")]),
     };
@@ -1687,14 +1697,18 @@ fn decode_fill_value_brace(
     type_pattern: &Brace,
     resolver: &dyn RefResolver,
 ) -> Result<IrValue> {
-    let empty_string = matches!(
-        node.as_list(),
-        Some([tag, text]) if tag.as_str() == Some("S") && text.as_str() == Some("")
-    );
-    if empty_string && resolver.type_excludes_string(type_pattern) == Some(true) {
+    let value = decode_stored_value(node)?;
+    // Only the exact two-member stored empty string has this projection.
+    if matches!(&value, TypedValueIr::String(text) if text.is_empty())
+        && matches!(node.as_list(), Some([_, _]))
+        && resolver
+            .base_projection()
+            .and_then(|base| base.type_excludes_string(type_pattern))
+            == Some(true)
+    {
         return Ok(IrValue::TypedValue(TypedValueIr::Undefined));
     }
-    Ok(IrValue::TypedValue(decode_stored_value(node)?))
+    Ok(IrValue::TypedValue(value))
 }
 
 /// Decode the structured fields retained by a names-first descriptor reader.
@@ -1841,11 +1855,14 @@ fn section_parts(stored: &Brace, kind: ObjectKind) -> Result<(&Brace, &[Brace])>
     Ok((wrapped_node, stored_attrs))
 }
 
-fn inherits_tabular_line_length(header: &MdObjectHeader, resolver: &dyn RefResolver) -> bool {
+fn inherits_tabular_line_length(
+    header: &MdObjectHeader,
+    base: Option<&dyn crate::ir::BaseProjection>,
+) -> bool {
     // The CFE projection normalizes headers before decoding and indexes adoption
     // separately. A direct row decode still has the original property controls.
     if header.belonging != ObjectBelonging::Adopted {
-        return resolver.inherits_tabular_line_length(&header.uuid);
+        return base.is_some_and(|base| base.inherits_tabular_line_length(&header.uuid));
     }
     tabular_section_inherits_line_number_length(
         header
@@ -1954,7 +1971,7 @@ pub fn decode_tabular_section_item(
         } else if *field_id == F_LINE_NUMBER_LENGTH {
             has_line_length_slot = true;
             let raw = as_i64(&wrapped[index], "LineNumberLength")?;
-            if raw == 0 && inherits_tabular_line_length(&header, resolver) {
+            if raw == 0 && inherits_tabular_line_length(&header, resolver.base_projection()) {
                 object.inherited_line_length_zero = true;
                 continue;
             }
@@ -2038,7 +2055,8 @@ pub fn encode_tabular_section_item(
 
     let line_length = || -> Result<Brace> {
         let Some(value) = object.get(F_LINE_NUMBER_LENGTH) else {
-            if object.inherited_line_length_zero && inherits_tabular_line_length(&header, resolver)
+            if object.inherited_line_length_zero
+                && inherits_tabular_line_length(&header, resolver.base_projection())
             {
                 return Ok(Brace::num(0));
             }

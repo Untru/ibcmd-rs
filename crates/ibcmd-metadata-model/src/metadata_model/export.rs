@@ -32,6 +32,26 @@ use super::index::ConfigIndex;
 use super::objects::parts::Compat;
 use super::xml::{Element, parse_element_tree};
 
+/// An indexed base identifier contradicts the owner of a stored enum value.
+/// Unlike an unknown identifier, it cannot be preserved as a raw reference.
+#[derive(Debug)]
+pub struct BaseEnumConflict {
+    value_uuid: String,
+    owner: String,
+}
+
+impl std::fmt::Display for BaseEnumConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "base configuration value {} does not belong to {}",
+            self.value_uuid, self.owner
+        )
+    }
+}
+
+impl std::error::Error for BaseEnumConflict {}
+
 /// Names by uuid: what a decoder needs to spell references.
 #[derive(Debug, Default, Clone)]
 pub struct NameIndex {
@@ -272,7 +292,11 @@ impl NameIndex {
             }
         }
         if self.base_known_ids.contains(&value_key) {
-            bail!("base configuration value {value_uuid} does not belong to {owner}");
+            return Err(BaseEnumConflict {
+                value_uuid: value_uuid.to_owned(),
+                owner: owner.to_owned(),
+            }
+            .into());
         }
         Ok(None)
     }
@@ -1147,6 +1171,96 @@ mod tests {
     use super::super::{DescriptorContext, compile_descriptor};
     use super::*;
     use ibcmd_restructure::brace_list;
+
+    #[test]
+    fn design_time_enum_rechecks_value_availability_across_bases() -> Result<()> {
+        use super::super::ExportResolver;
+        use ibcmd_ir::typed_value::{
+            DESIGN_TIME_REF_TYPE, decode_design_time_ref, decode_typed_value_brace,
+            encode_typed_value_brace, write_typed_value_xml,
+        };
+
+        const TYPE: &str = "78df6e0c-aac8-4d2e-9f83-1c3481357376";
+        const VALUE: &str = "18673f91-f2eb-4535-a675-66ac1e5a2fa1";
+
+        // Decode once. The current base changes the XML projection, never the stored pair.
+        let wire = brace_list![
+            Brace::str("#"),
+            Brace::uuid(DESIGN_TIME_REF_TYPE),
+            brace_list![
+                Brace::num(0),
+                Brace::atom(TYPE.to_ascii_uppercase()),
+                Brace::atom(VALUE.to_ascii_uppercase()),
+            ],
+        ];
+        let mut index = NameIndex::default();
+        let stored = decode_typed_value_brace(&wire, &ExportResolver(&index))?;
+        let project = |index: &NameIndex| {
+            let resolver = ExportResolver(index);
+            let mut xml = String::new();
+            let result = write_typed_value_xml(&mut xml, "", "FillValue", &stored, &resolver);
+            assert_eq!(
+                stored,
+                ibcmd_ir::ir::TypedValueIr::StoredDesignTimeRef {
+                    type_id: TYPE.to_ascii_uppercase(),
+                    value_id: VALUE.to_ascii_uppercase(),
+                }
+            );
+            assert_eq!(encode_typed_value_brace(&stored, &resolver).unwrap(), wire);
+            if result.is_err() {
+                assert!(xml.is_empty());
+            }
+            result.map(|()| xml)
+        };
+        let expected =
+            |name: &str| format!("<FillValue xsi:type=\"xr:DesignTimeRef\">{name}</FillValue>\r\n");
+        let wrong_owner = |index: &NameIndex| {
+            let err = project(index).unwrap_err();
+            assert!(err.is::<super::BaseEnumConflict>());
+            assert_eq!(
+                err.to_string(),
+                format!("base configuration value {VALUE} does not belong to Enum.State")
+            );
+        };
+        assert!(
+            project(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown design-time type")
+        );
+
+        // A base type alone does not establish membership of a non-empty value.
+        index.insert_base_design_time_owner(TYPE, "Enum.State");
+        index.insert_base_enum_owner(TYPE, "Enum.State");
+        assert_eq!(
+            decode_design_time_ref(TYPE, NIL_UUID, &ExportResolver(&index))?,
+            "Enum.State.EmptyRef"
+        );
+        // The same extension sees the value in one base but not in the other.
+        let mut available = index.clone();
+        available.insert_base_known_id(VALUE);
+        available.insert_base_enum_value(VALUE, "Enum.State", "Enum.State.EnumValue.Ready");
+        let ready = expected("Enum.State.EnumValue.Ready");
+        assert_eq!(project(&available)?, ready);
+        assert_eq!(
+            project(&index).unwrap_err().to_string(),
+            format!("design-time value {VALUE} does not belong to Enum.State (type {TYPE})")
+        );
+        assert_eq!(project(&available)?, ready);
+
+        index.set_raw_unresolved_refs(true);
+        assert_eq!(project(&index)?, expected(&format!("{TYPE}.{VALUE}")));
+        index.insert_base_known_id(VALUE);
+        wrong_owner(&index);
+
+        available.set_raw_unresolved_refs(true);
+        assert_eq!(project(&available)?, ready);
+
+        // A second owner makes the same physical pair ambiguous.
+        available.insert_base_enum_value(VALUE, "Enum.Mode", "Enum.Mode.EnumValue.Auto");
+        wrong_owner(&available);
+        Ok(())
+    }
 
     /// Lines as the platform writes them: tabs, CRLF, no final newline.
     fn native(version: &str, lines: &[&str]) -> String {
