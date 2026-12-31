@@ -767,7 +767,9 @@ pub struct MoxelSpreadsheet {
     pub lines: Vec<MoxelLine>,
     pub fonts: Vec<MoxelFont>,
     /// Source font slots omitted because their style UUID could not be resolved.
-    pub unresolved_font_styles: usize,
+    /// None means the decoder recognized no font records. Some(0) means
+    /// it decoded a run with every style resolved.
+    pub unresolved_font_styles: Option<usize>,
     pub drawings: Vec<MoxelDrawing>,
     pub pictures: Vec<MoxelPicture>,
     pub header_footer_format_index: Option<usize>,
@@ -3157,8 +3159,9 @@ fn parse_moxel_spreadsheet_fields(
         group_header_colors: parse_moxel_group_header_colors(&fields, &style_refs),
         print_settings,
         lines,
+        unresolved_font_styles: (!fonts.is_empty() || unresolved_font_styles != 0)
+            .then_some(unresolved_font_styles),
         fonts,
-        unresolved_font_styles,
         drawings,
         pictures,
         header_footer_format_index,
@@ -12839,6 +12842,12 @@ fn moxel_font_projection(
     spreadsheet: &MoxelSpreadsheet,
     output_format_indices: &[usize],
 ) -> Result<Option<MoxelFontProjection>, MxlDiagnostic> {
+    // Without a recognized run there is no slot bound or basis for
+    // renumbering. Keep the format references verbatim. A decoded run
+    // that was subsequently cleared still has to pass the checks below.
+    if spreadsheet.fonts.is_empty() && spreadsheet.unresolved_font_styles.is_none() {
+        return Ok(None);
+    }
     let mut keep_source_slots = false;
     let mut fonts = Vec::new();
     let mut font_slots = vec![None; spreadsheet.fonts.len()];
@@ -12858,7 +12867,9 @@ fn moxel_font_projection(
             // An omitted style can leave a valid source slot beyond the
             // decoded run. Preserve the original unprojected output in that
             // case, but still check every other reference for damage.
-            if decoded_slot - spreadsheet.fonts.len() < spreadsheet.unresolved_font_styles {
+            if decoded_slot - spreadsheet.fonts.len()
+                < spreadsheet.unresolved_font_styles.unwrap_or_default()
+            {
                 keep_source_slots = true;
                 continue;
             }
@@ -17116,6 +17127,25 @@ e5fdc112-5c84-4a16-9728-72b85692b6e2,{{17,{0,{11},{99,0,0}},0}},0}";
         include_str!("../../../tests/fixtures/moxel_reconciliation_report_headers_raw.txt");
 
     #[test]
+    fn formats_keep_source_font_slots_without_a_recognized_font_run() {
+        let raw = concat!(
+            r#"{8,1,12,{"ru","ru",0,1,"ru","Русский","Русский",0},{128,72},{0},"#,
+            r#"1,2,1,0,0,1,0,{16,1,{1,1,{"","Name"}},0},"#,
+            "{1,0,00000000-0000-0000-0000-000000000000,1,0,1},2,{512,48},{1,0}}"
+        );
+        for slot in [0, 3] {
+            let body = raw.replace("{1,0}", &format!("{{1,{slot}}}"));
+            let sheet =
+                parse_moxel_spreadsheet_text(&body, &BTreeMap::new(), no_builtin_types).unwrap();
+            assert!(sheet.fonts.is_empty());
+            let xml = format_moxel_spreadsheet_xml(&sheet).unwrap();
+            assert!(!xml.contains("<font "));
+            assert!(xml.contains(&format!("<font>{slot}</font>")));
+            assert!(xml.contains("<verticalAlignment>Bottom</verticalAlignment>"));
+        }
+    }
+
+    #[test]
     fn counted_font_table_rejects_a_column_record_in_a_font_slot() {
         let raw = RECONCILIATION_REPORT_HEADERS_RAW.replacen(
             r#"{7,0,575,100,0,0,0,700,0,0,0,0,0,0,0,0,"Arial",1,100}"#,
@@ -17753,7 +17783,7 @@ e5fdc112-5c84-4a16-9728-72b85692b6e2,{{17,{0,{11},{99,0,0}},0}},0}";
             group_header_colors: [None, None, None, None],
             print_settings: None,
             lines: Vec::new(),
-            unresolved_font_styles: 0,
+            unresolved_font_styles: None,
             fonts: Vec::new(),
             drawings: Vec::new(),
             pictures: Vec::new(),

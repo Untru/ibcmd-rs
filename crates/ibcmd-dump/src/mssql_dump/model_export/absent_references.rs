@@ -368,21 +368,27 @@ fn predefined_body(version: InfobaseConfigSourceVersion, id: &str) -> Result<Con
 }
 
 fn constant(profile: ProfileId, type_id: &str) -> Result<ConfigRow> {
+    flag_row(profile, Some(type_id))
+}
+
+fn flag_row(profile: ProfileId, reference_type: Option<&str>) -> Result<ConfigRow> {
     let mut flag = object(Kind::Constant, profile, CONSTANT, "Flag")?;
     flag.set(
         basic_feature::F_TYPE,
         IrValue::TypePattern(parse_row(br#"{"Pattern",{"N",10,0,0}}"#)?),
     );
-    flag.set(
-        basic_feature::F_CHOICE_PARAMETERS,
-        IrValue::ChoiceParameters(vec![ChoiceParameterIr {
-            name: "Filter.State".into(),
-            value: TypedValueIr::StoredDesignTimeRef {
-                type_id: type_id.into(),
-                value_id: GONE.into(),
-            },
-        }]),
-    );
+    if let Some(type_id) = reference_type {
+        flag.set(
+            basic_feature::F_CHOICE_PARAMETERS,
+            IrValue::ChoiceParameters(vec![ChoiceParameterIr {
+                name: "Filter.State".into(),
+                value: TypedValueIr::StoredDesignTimeRef {
+                    type_id: type_id.into(),
+                    value_id: GONE.into(),
+                },
+            }]),
+        );
+    }
     let tree = ibcmd_ir::brace_codec::encode_constant_row(&flag, profile, &MapResolver::default())?;
     Ok(descriptor_row(CONSTANT.into(), &tree))
 }
@@ -1527,7 +1533,7 @@ fn with_nil_tail(rows: &Snapshot, name: &str) -> Result<Snapshot> {
 }
 
 #[test]
-fn only_the_unstored_nil_service_entry_can_be_ignored() -> Result<()> {
+fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     for (version, profile) in DIALECTS {
         let (ty, mut rows) = empty_catalog_rows(version, profile)?;
@@ -1544,7 +1550,35 @@ fn only_the_unstored_nil_service_entry_can_be_ignored() -> Result<()> {
                 assert!(xml.contains(&format!(">{ty}.{GONE}</app:value>")), "{xml}");
             } else {
                 let error = result.expect_err("a nil stamp does not rule out a stored body");
-                assert!(format!("{error:#}").contains(name), "{error:#}");
+                assert_wrong_owner(error, Kind::Catalog);
+                let verified = |rows: &Snapshot, out: &Path| {
+                    export_verified_ordinary_cf_entries_to_source(
+                        "storage:cf-cli",
+                        rows.iter().map(|(id, bytes)| (id.clone(), bytes.to_vec())),
+                        out,
+                        version,
+                    )
+                };
+                let refused = TestScratch::new("nil-verified-dead");
+                let error = verified(&base, &refused).expect_err("unproven CF value");
+                assert_wrong_owner(error, Kind::Catalog);
+                assert!(!refused.join("Constants/Flag.xml").exists());
+
+                // Keep the inventory and remove just the dead choice parameter.
+                let mut clean_rows = base.clone();
+                clean_rows.extend(snapshot(&[flag_row(profile, None)?])?);
+                let clean = TestScratch::new("nil-verified-clean");
+                verified(&clean_rows, &clean)?;
+                assert!(clean.join("Constants/Flag.xml").is_file());
+                assert!(clean.join("ConfigDumpInfo.xml").is_file());
+                let mut args = stream_args(&out, version)?;
+                args.extract_module_text = true;
+                args.overwrite = true;
+                std::fs::write(out.join("previous.xml"), b"<previous/>")?;
+                dump_config_with(&args, stream_hooks(clean_rows))?;
+                assert!(!out.join("previous.xml").exists());
+                assert!(out.join("Constants/Flag.xml").is_file());
+                assert!(out.join("ConfigDumpInfo.xml").is_file());
             }
         }
     }

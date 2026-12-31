@@ -2619,6 +2619,7 @@ pub fn export_packed_cf_archive_to_source(
 /// Only these validated service rows and declared root forms are exempt from
 /// generic descriptor and subordinate-form discovery respectively.
 struct VerifiedOrdinaryCf {
+    inventory_proves_absence: bool,
     service_rows: BTreeSet<String>,
     common_forms: BTreeSet<String>,
 }
@@ -2665,7 +2666,7 @@ pub fn export_verified_ordinary_cf_entries_to_source(
         anyhow::ensure!(rows.insert(name, payload).is_none(), "duplicate CF entry");
     }
     let names = rows.keys().cloned().collect();
-    config_dump_info::validate_cf_inventory(
+    let inventory_proves_absence = config_dump_info::validate_cf_inventory(
         rows.get(service::VERSIONS)
             .context("CF has no versions inventory")?,
         &names,
@@ -2690,6 +2691,7 @@ pub fn export_verified_ordinary_cf_entries_to_source(
         service_rows.insert(service::DELETED.to_owned());
     }
     let verified = VerifiedOrdinaryCf {
+        inventory_proves_absence,
         service_rows,
         common_forms: config_check::declared_common_form_ids(&rows)?,
     };
@@ -3406,7 +3408,7 @@ fn dump_table_rows_with_options_mode(
         )
     };
     let inventory_verified = match source {
-        SourceOrigin::VerifiedCf(_) => true,
+        SourceOrigin::VerifiedCf(receipt) => receipt.inventory_proves_absence,
         SourceOrigin::FullCf => check_archive()?,
         // Detached entries may be a subset exported to fresh scratch.
         // Check any supplied list before allowing them to replace a tree.
