@@ -1723,9 +1723,8 @@ fn export_extension_records_to_source(
         // The extended configuration is resolved through this module's
         // ExtensionContext base provider, not through the .cfe export's
         // foreign references.
-        None,
+        super::DirectSource::Extension,
         write_dump_info,
-        None,
     );
     let context = active();
     drop(guard);

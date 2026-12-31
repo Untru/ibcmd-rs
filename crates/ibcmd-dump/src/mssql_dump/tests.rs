@@ -110,8 +110,7 @@ fn dump_rejects_foreign_input_field_before_writing_catalog() -> Result<()> {
             false,
             false,
             false,
-            None,
-            None,
+            DirectSource::Entries(None),
         );
         let path = out.join(&relative);
         if target == owner {
@@ -24187,8 +24186,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         true,
         false,
         false,
-        None,
-        None,
+        DirectSource::Entries(None),
     )
     .unwrap();
     assert!(

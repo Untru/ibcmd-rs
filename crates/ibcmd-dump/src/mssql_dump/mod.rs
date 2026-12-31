@@ -2585,9 +2585,8 @@ pub fn export_storage_image_to_source(
         output_dir,
         overwrite,
         source_version,
-        None,
+        DirectSource::Configuration,
         true,
-        None,
     )
 }
 
@@ -2605,13 +2604,13 @@ pub fn export_packed_cf_archive_to_source(
         .into_iter()
         .map(|entry| entry.into_parts())
         .collect();
-    export_packed_entries_to_source(
+    export_packed_rows(
         source_profile.as_str(),
         entries,
         output_dir,
         overwrite,
         source_version,
-        None,
+        DirectSource::Configuration,
     )
 }
 
@@ -2702,14 +2701,13 @@ pub fn export_verified_ordinary_cf_entries_to_source(
             Ok((name, payload))
         })
         .collect::<Result<Vec<_>>>()?;
-    let report = export_packed_entries_to_source_with_receipt(
+    let report = export_packed_rows(
         source_profile,
         entries,
         output_dir,
         false,
         source_version,
-        None,
-        Some(&verified),
+        DirectSource::VerifiedCf(&verified),
     )?;
     let paths = report.complete_source_paths()?.clone();
     Ok((report, paths))
@@ -2733,9 +2731,9 @@ pub struct ForeignReferences {
     pub external_help_owner: Option<String>,
 }
 
-/// Same as [`export_packed_cf_archive_to_source`] for `(name, packed payload)`
-/// entries already taken out of a container: the external-object adapter
-/// (`crate::external`) rewrites a few of them before the export.
+/// Detached entries can be a CF update's descriptors and changed bodies or
+/// an adapted external object. Neither supplies a configuration inventory.
+/// Use [`export_packed_cf_archive_to_source`] for a whole archive.
 pub fn export_packed_entries_to_source(
     source_profile: &str,
     entries: Vec<(String, Vec<u8>)>,
@@ -2744,25 +2742,31 @@ pub fn export_packed_entries_to_source(
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
 ) -> Result<StorageImageSourceExportReport> {
-    export_packed_entries_to_source_with_receipt(
+    export_packed_rows(
         source_profile,
         entries,
         output_dir,
         overwrite,
         source_version,
-        foreign,
-        None,
+        DirectSource::Entries(foreign),
     )
 }
 
-fn export_packed_entries_to_source_with_receipt(
+#[derive(Clone, Copy)]
+enum DirectSource<'a> {
+    Configuration,
+    VerifiedCf(&'a VerifiedOrdinaryCf),
+    Entries(Option<&'a ForeignReferences>),
+    Extension,
+}
+
+fn export_packed_rows(
     source_profile: &str,
     entries: Vec<(String, Vec<u8>)>,
     output_dir: &Path,
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
-    foreign: Option<&ForeignReferences>,
-    verified_cf: Option<&VerifiedOrdinaryCf>,
+    source: DirectSource<'_>,
 ) -> Result<StorageImageSourceExportReport> {
     let physical_entries = entries.len();
     let mut rows = Vec::with_capacity(physical_entries);
@@ -2793,9 +2797,8 @@ fn export_packed_entries_to_source_with_receipt(
         output_dir,
         overwrite,
         source_version,
-        foreign,
+        source,
         true,
-        verified_cf,
     )
 }
 
@@ -2811,23 +2814,14 @@ fn export_direct_storage_rows_to_source(
     output_dir: &Path,
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
-    foreign: Option<&ForeignReferences>,
+    source: DirectSource<'_>,
     write_dump_info: bool,
-    verified_cf: Option<&VerifiedOrdinaryCf>,
 ) -> Result<StorageImageSourceExportReport> {
     if !overwrite {
         prepare_output_dir(output_dir, false)?;
     }
-    // Reuses the same eligibility rule the streamed MSSQL pipeline uses
-    // (`MssqlExportInventoryPlan::config_dump_info_eligible`,
-    // `crates/ibcmd-platform-spec/src/adapters/mssql_legacy.rs`) instead of
-    // re-deriving the
-    // write_binary_rows/extract_module_text/extract_metadata_xml AND-chain
-    // by hand: a `cf export` always processes the full, unfiltered storage
-    // image as the current configuration (no row selection, metadata XML
-    // and module text both extracted, no raw binary rows written), so it is
-    // eligible for ConfigDumpInfo.xml exactly when the streamed path would
-    // also consider it eligible.
+    // ConfigDumpInfo eligibility describes the requested outputs. Only the
+    // source can tell us whether all unchanged bodies came with the rows.
     let config_dump_info_plan = MssqlExportInventoryPlan::new(
         MssqlConfigurationTableRole::Current,
         false,
@@ -2851,8 +2845,7 @@ fn export_direct_storage_rows_to_source(
         true,
         false,
         write_dump_info && config_dump_info_plan.config_dump_info_eligible(),
-        foreign,
-        verified_cf,
+        source,
     )?;
     let successful = dumped
         .rows
@@ -2881,7 +2874,8 @@ fn export_direct_storage_rows_to_source(
         // Only the verified ordinary CF path has independently proved these
         // complete non-source service rows. An invalid or unknown row keeps
         // the normal writer's opaque/refusal classification.
-        if verified_cf.is_some_and(|verified| verified.service_rows.contains(&record.logical_name))
+        if let DirectSource::VerifiedCf(verified) = source
+            && verified.service_rows.contains(&record.logical_name)
         {
             entries.push(StorageExportEntryReport::supported_packed(
                 record.logical_name.clone(),
@@ -3183,7 +3177,7 @@ struct DumpRowContext<'a> {
     form_compatibility: FormCompatibility,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn dump_table_rows(
     output_dir: &Path,
     table: &str,
@@ -3226,6 +3220,7 @@ fn dump_table_rows_with_source_version(
     )
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "moved verbatim in #559; cleanup later"
@@ -3255,8 +3250,11 @@ fn dump_table_rows_with_options(
         false,
         false,
         false,
-        None,
-        None,
+        if table == MssqlConfigurationTableRole::Current.sql_name() {
+            DirectSource::Configuration
+        } else {
+            DirectSource::Entries(None)
+        },
     )
 }
 
@@ -3282,8 +3280,7 @@ fn dump_table_rows_with_collect_all_source_asset_diagnostics(
         false,
         true,
         false,
-        None,
-        None,
+        DirectSource::Entries(None),
     )
 }
 
@@ -3303,9 +3300,14 @@ fn dump_table_rows_with_options_mode(
     continue_on_row_error: bool,
     collect_all_source_asset_diagnostics: bool,
     generate_config_dump_info: bool,
-    foreign: Option<&ForeignReferences>,
-    verified_cf: Option<&VerifiedOrdinaryCf>,
+    source: DirectSource<'_>,
 ) -> Result<DumpedTable> {
+    let (foreign, verified_cf, complete_configuration) = match source {
+        DirectSource::Configuration => (None, None, true),
+        DirectSource::VerifiedCf(receipt) => (None, Some(receipt), true),
+        DirectSource::Entries(foreign) => (foreign, None, false),
+        DirectSource::Extension => (None, None, false),
+    };
     let file_names_owned = rows
         .iter()
         .map(|row| row.file_name.clone())
@@ -3835,7 +3837,7 @@ fn dump_table_rows_with_options_mode(
             source_version,
             true,
             descriptor_inputs,
-            active_extension.is_none().then_some(&file_names_owned),
+            (complete_configuration && active_extension.is_none()).then_some(&file_names_owned),
         );
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
@@ -4855,9 +4857,11 @@ fn dump_table_rows_streamed(
     let plan_cpu = process_cpu_ms();
     let mut model_plan =
         (!inventory_only && extract_metadata_xml && broad_metadata_indexes).then(|| {
-            // Retained XML in a sync and selected descriptors must still
-            // refuse unresolved references, even with broad name indexes.
-            let full_export = selected_file_names.is_empty()
+            // Only Current has the applied or merged rows. A separate
+            // ConfigSave read can omit unchanged bodies even with every
+            // descriptor present. Selections and sync also stay strict.
+            let full_export = inventory_scope == RootMetadataInventoryScope::Full
+                && selected_file_names.is_empty()
                 && !selected_object_export
                 && matches!(scope, DescriptorScope::Export)
                 && incremental.is_none()

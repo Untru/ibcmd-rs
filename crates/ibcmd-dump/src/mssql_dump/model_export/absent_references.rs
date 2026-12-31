@@ -263,7 +263,7 @@ fn assert_common(xml: &str) {
 #[test]
 fn full_export_keeps_objects_and_projects_only_the_missing_references() -> Result<()> {
     for (version, profile) in DIALECTS {
-        for (table, value) in [("Config", NIL), ("ConfigSave", GONE)] {
+        for value in [NIL, GONE] {
             let root = configuration(
                 version,
                 &[
@@ -284,7 +284,7 @@ fn full_export_keeps_objects_and_projects_only_the_missing_references() -> Resul
             ];
             let out = TestScratch::new("full-reference-export");
             let report = dump_table_rows_with_options(
-                &out, table, rows, false, false, false, true, version,
+                &out, "Config", rows, false, false, false, true, version,
             )?;
             assert_eq!(report.metadata_xml_rows, 4);
             let xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
@@ -313,10 +313,20 @@ fn full_export_keeps_objects_and_projects_only_the_missing_references() -> Resul
 }
 
 fn value_owner(profile: ProfileId, kind: Kind) -> Result<(String, Brace)> {
-    let mut owner = object(kind, profile, OTHER, "Targets")?;
+    named_value_owner(profile, kind, OTHER, "Targets", "Open")
+}
+
+fn named_value_owner(
+    profile: ProfileId,
+    kind: Kind,
+    uuid: &str,
+    name: &str,
+    value: &str,
+) -> Result<(String, Brace)> {
+    let mut owner = object(kind, profile, uuid, name)?;
     if kind == Kind::Enum {
         let mut child = IrObject::new(Kind::EnumValue, LIVE);
-        child.set(F_NAME, IrValue::Str("Open".into()));
+        child.set(F_NAME, IrValue::Str(value.into()));
         if profile == ProfileId::V8_5_1 {
             child.set(
                 ibcmd_format_schema::enum_object::F_ENUM_VALUE_COLOR,
@@ -498,6 +508,59 @@ fn deleted_enum_and_nested_predefined_values_keep_both_ids() -> Result<()> {
 }
 
 #[test]
+fn enum_list_requires_each_indexed_name_to_match_its_owner_and_value() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let (_, tree) = value_owner(profile, Kind::Enum)?;
+        for (name, complete) in [
+            ("Enum.States.EnumValue.Open", false),
+            ("Enum.Targets.EnumValue.Ready", false),
+            ("Enum.Targets.EnumValue.Open", true),
+        ] {
+            let (mut names, mut descriptor) =
+                IndexedDescriptor::prepare("Enum", &tree, version.as_str()).unwrap();
+            names.children = vec![(name.into(), LIVE.into())];
+            let mut index = NameIndex::default();
+            index.add(&names);
+            assert_eq!(descriptor.finish_enum_values(&index), complete, "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_enum_value_id_resolves_under_each_owner() -> Result<()> {
+    const COPY: &str = "80000000-0000-4000-8000-000000000008";
+    for (version, profile) in DIALECTS {
+        let (first, targets) = value_owner(profile, Kind::Enum)?;
+        let (second, states) = named_value_owner(profile, Kind::Enum, COPY, "States", "Ready")?;
+        for (ty, expected) in [
+            (&first, "Enum.Targets.EnumValue.Open"),
+            (&second, "Enum.States.EnumValue.Ready"),
+        ] {
+            let rows = vec![
+                configuration(
+                    version,
+                    &[
+                        ("Enum", "Targets", OTHER),
+                        ("Enum", "States", COPY),
+                        ("Catalog", "Items", CATALOG),
+                    ],
+                )?,
+                descriptor_row(OTHER.into(), &targets),
+                descriptor_row(COPY.into(), &states),
+                catalog(profile, ty, LIVE)?,
+            ];
+            let out = TestScratch::new("shared-enum-value");
+            dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+            let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
+            assert!(xml.contains(&format!(">{expected}</FillValue>")), "{xml}");
+            assert!(!xml.contains(&format!("{ty}.{LIVE}")), "{xml}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn selected_constant_refuses_deleted_values_even_with_the_owner_present() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     for (version, profile) in DIALECTS {
@@ -648,16 +711,7 @@ fn empty_catalog_keeps_pairs_that_match_objects_types_enum_values_or_rows() -> R
                 rows.push(binary_row(GONE, vec![0xff; 4]));
             }
             let out = TestScratch::new("owner-local-value");
-            dump_table_rows_with_options(
-                &out,
-                "ConfigSave",
-                rows,
-                false,
-                false,
-                false,
-                true,
-                version,
-            )?;
+            dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
             let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
             assert!(xml.contains(&format!(">{ty}.{value}</FillValue>")), "{xml}");
             if value == LIVE {
@@ -826,11 +880,12 @@ fn subsystem_refuses_declared_or_stored_but_unreadable_targets() -> Result<()> {
 
 fn assert_catalog_omitted(
     version: InfobaseConfigSourceVersion,
+    table: &str,
     rows: Vec<ConfigRow>,
 ) -> Result<()> {
     let out = TestScratch::new("unresolved-catalog");
     let report =
-        dump_table_rows_with_options(&out, "ConfigSave", rows, false, false, false, true, version)?;
+        dump_table_rows_with_options(&out, table, rows, false, false, false, true, version)?;
     assert!(!out.join("Catalogs/Items.xml").exists());
     let inventory = report.metadata_root_inventory;
     assert!(inventory.missing > 0);
@@ -895,10 +950,10 @@ fn unreadable_catalog_hides_its_reference_type() -> Result<()> {
             if let Some(bytes) = broken {
                 rows.push(binary_row(OTHER, bytes));
             }
-            assert_catalog_omitted(version, rows)?;
+            assert_catalog_omitted(version, "Config", rows)?;
         }
         // ConfigSave can contain just the changed descriptor without a root.
-        assert_catalog_omitted(version, vec![catalog(profile, type_id, NIL)?])?;
+        assert_catalog_omitted(version, "ConfigSave", vec![catalog(profile, type_id, NIL)?])?;
     }
     Ok(())
 }
@@ -918,7 +973,7 @@ fn known_manager_is_not_an_absent_reference_type() -> Result<()> {
             Some("CatalogManager.Items")
         );
         assert_unknown_type(&rows, &model)?;
-        assert_catalog_omitted(version, rows)?;
+        assert_catalog_omitted(version, "Config", rows)?;
     }
     Ok(())
 }
@@ -1027,6 +1082,126 @@ fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result
             xml.contains(&format!(">{TYPE}.{GONE}</xr:FillValue>")),
             "{xml}"
         );
+    }
+    Ok(())
+}
+
+fn assert_saved_stream_refuses(
+    descriptors: &Snapshot,
+    version: InfobaseConfigSourceVersion,
+    out: &Path,
+) {
+    use crate::sql::{SqlRow, SqlValue};
+    let mut headers = Vec::new();
+    let mut metadata = Vec::new();
+    for (id, bytes) in descriptors {
+        let mut values = vec![
+            SqlValue::Text(id.clone()),
+            SqlValue::Int(0),
+            SqlValue::Int(bytes.len() as i64),
+        ];
+        headers.push(SqlRow {
+            result_set: 0,
+            values: values.clone(),
+        });
+        values.push(SqlValue::Binary(bytes.as_ref().clone()));
+        metadata.push(SqlRow {
+            result_set: 0,
+            values,
+        });
+    }
+    // Every subsequent predefined-body query on ConfigSave returns no rows.
+    let (sql, calls) =
+        fetch::activation_capture_tests::capture(vec![headers, metadata, vec![], vec![], vec![]]);
+    let plan = MssqlExportInventoryPlan::new(
+        MssqlConfigurationTableRole::Saved,
+        false,
+        true,
+        false,
+        false,
+        false,
+    );
+    let error = dump_table_rows_streamed(
+        &sql,
+        "Example",
+        &BTreeSet::new(),
+        plan,
+        out,
+        false,
+        false,
+        false,
+        false,
+        true,
+        version,
+        MoxelChartSeriesAutomaticName::Stored,
+        false,
+        None,
+        false,
+        false,
+        None,
+        false,
+        DescriptorScope::Export,
+    )
+    .err()
+    .expect("ConfigSave alone cannot prove an empty catalog");
+    assert_wrong_owner(error, Kind::Catalog);
+    let queries = calls.lock().unwrap();
+    assert!(queries.iter().all(|q| q.contains("[ConfigSave]")));
+    assert!(!out.join("Constants/Flag.xml").exists());
+}
+
+#[test]
+fn staged_descriptors_and_cf_subsets_cannot_rule_out_an_unchanged_body() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    for (version, profile) in DIALECTS {
+        let (ty, tree) = value_owner(profile, Kind::Catalog)?;
+        let rows = vec![
+            configuration(
+                version,
+                &[
+                    ("Catalog", "Targets", OTHER),
+                    ("Constant", "Flag", CONSTANT),
+                ],
+            )?,
+            descriptor_row(OTHER.into(), &tree),
+            constant(profile, &ty)?,
+        ];
+        let descriptors = snapshot(&rows)?;
+        let out = TestScratch::new("partial-predefined");
+        assert_saved_stream_refuses(&descriptors, version, &out);
+
+        let subset = descriptors
+            .iter()
+            .map(|(id, bytes)| (id.clone(), bytes.as_ref().clone()))
+            .collect();
+        let error = export_packed_entries_to_source(
+            "storage:cf-cli",
+            subset,
+            &out.join("update"),
+            true,
+            version,
+            None,
+        )
+        .err()
+        .expect("a CF update omits unchanged bodies");
+        assert_wrong_owner(error, Kind::Catalog);
+
+        let base = snapshot(&[predefined_body(version, GONE)?])?;
+        let staged = descriptors
+            .iter()
+            .map(|(file_name, bytes)| StagedRow { file_name, bytes })
+            .collect::<Vec<_>>();
+        let sink = Arc::new(DescriptorSink::new("Constants/Flag.xml"));
+        export_staged_state(
+            StateBase::Memory(&base),
+            &staged,
+            &[],
+            version,
+            &out.join("merged"),
+            sink.clone(),
+        )?;
+        let xml = sink.xml.get().expect("merged constant");
+        assert!(xml.contains(">Catalog.Targets.Open</app:value>"), "{xml}");
     }
     Ok(())
 }

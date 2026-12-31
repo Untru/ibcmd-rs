@@ -678,7 +678,7 @@ pub fn decode_design_time_ref(
         if value == NIL_UUID {
             return Ok(format!("{owner}.EmptyRef"));
         }
-        let local = resolver.name_of(&value);
+        let local = resolver.design_time_value_name(&owner, &value);
         if let Some(full) = local
             && full.starts_with(&format!("{owner}.EnumValue."))
         {

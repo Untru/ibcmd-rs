@@ -929,10 +929,10 @@ pub trait RefResolver {
         None
     }
 
-    /// Names of both local identities in an explicit XML or EDT reference.
-    /// Missing base-configuration identities are resolved separately.
-    fn local_reference_names(&self, type_id: &str, value_id: &str) -> Option<(&str, &str)> {
-        Some((self.type_name_of(type_id)?, self.name_of(value_id)?))
+    /// Prefer the owner's enum value when a child UUID has multiple names.
+    /// Keep other local hits available to diagnose a wrong owner.
+    fn design_time_value_name(&self, _owner: &str, uuid: &str) -> Option<&str> {
+        self.name_of(uuid)
     }
 
     /// Explicit QName override for a type id (e.g. `cfg:AnyRef`).

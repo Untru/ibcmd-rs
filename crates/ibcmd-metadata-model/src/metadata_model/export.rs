@@ -38,6 +38,9 @@ pub struct NameIndex {
     /// Objects and child objects: uuid -> full name (`Catalog.X`,
     /// `Catalog.X.Form.F`, `Catalog.X.TabularSection.T.Attribute.A`).
     names: HashMap<String, String>,
+    /// Child names shadowed by another name in the UUID index.
+    /// A copied enum can retain the original's child IDs.
+    child_aliases: HashMap<String, Vec<String>>,
     /// Generated types: type id -> name (`CatalogRef.X`, `DefinedType.Y`).
     types: HashMap<String, String>,
     /// Explicit foreign TypeSet overrides (e.g., `AnyIBRef` -> `cfg:AnyRef`)
@@ -118,29 +121,28 @@ impl NameIndex {
     /// Only use names and type identities held by this inventory. Descriptor
     /// verification must not open host files outside the supplied graph.
     pub(super) fn from_bindings(index: &ConfigIndex) -> Self {
-        let mut names = HashMap::with_capacity(index.objects.len() + index.children.len());
-        for (full_name, entry) in &index.objects {
-            names.insert(entry.uuid.clone(), full_name.clone());
-        }
-        for (full_name, uuid) in &index.children {
-            names
-                .entry(uuid.clone())
-                .or_insert_with(|| full_name.clone());
-        }
-        let mut types = HashMap::with_capacity(index.generated_types.len());
-        for generated in index.generated_types.values() {
-            types.insert(generated.type_id.clone(), generated.name.clone());
-        }
-        Self {
-            names,
-            types,
+        let mut result = Self {
+            names: HashMap::with_capacity(index.objects.len() + index.children.len()),
+            types: HashMap::with_capacity(index.generated_types.len()),
             type_definitions: index
                 .type_definitions
                 .iter()
                 .map(|(name, definition)| (name.clone(), TypeDefinition::Xml(definition.clone())))
                 .collect(),
             ..Self::default()
+        };
+        for (full_name, entry) in &index.objects {
+            result.names.insert(entry.uuid.clone(), full_name.clone());
         }
+        for (full_name, uuid) in &index.children {
+            result.add_named_child(full_name, uuid);
+        }
+        for generated in index.generated_types.values() {
+            result
+                .types
+                .insert(generated.type_id.clone(), generated.name.clone());
+        }
+        result
     }
 
     /// The reverse of the load direction's index, plus the predefined items
@@ -365,6 +367,19 @@ impl NameIndex {
         self.names.get(uuid).map(String::as_str)
     }
 
+    pub(super) fn design_time_value_name(&self, owner: &str, uuid: &str) -> Option<&str> {
+        let first = self.name(uuid);
+        let Some(aliases) = self.child_aliases.get(uuid) else {
+            return first;
+        };
+        let prefix = format!("{owner}.EnumValue.");
+        first
+            .into_iter()
+            .chain(aliases.iter().map(String::as_str))
+            .find(|name| name.starts_with(&prefix))
+            .or(first)
+    }
+
     /// Name of a generated type (`CatalogRef.X`) by its type id.
     pub fn type_name(&self, type_id: &str) -> Option<&str> {
         self.types.get(type_id).map(String::as_str)
@@ -428,9 +443,7 @@ impl NameIndex {
         self.names
             .insert(names.uuid.clone(), names.full_name.clone());
         for (full_name, uuid) in &names.children {
-            self.names
-                .entry(uuid.clone())
-                .or_insert_with(|| full_name.clone());
+            self.add_named_child(full_name, uuid);
         }
         for generated in &names.types {
             self.types
@@ -455,9 +468,20 @@ impl NameIndex {
     /// A row whose collection names a child the platform writes as its own
     /// descriptor needs this without a second `ObjectNames`.
     pub fn add_named_child(&mut self, full_name: impl Into<String>, uuid: impl Into<String>) {
-        self.names
-            .entry(uuid.into())
-            .or_insert_with(|| full_name.into());
+        use std::collections::hash_map::Entry;
+        let full_name = full_name.into();
+        match self.names.entry(uuid.into()) {
+            Entry::Vacant(entry) => {
+                entry.insert(full_name);
+            }
+            Entry::Occupied(entry) if entry.get() != &full_name => {
+                let aliases = self.child_aliases.entry(entry.key().clone()).or_default();
+                if !aliases.contains(&full_name) {
+                    aliases.push(full_name);
+                }
+            }
+            Entry::Occupied(_) => {}
+        }
     }
 }
 

@@ -161,7 +161,12 @@ impl NameIndex {
             self.type_definitions.entry(name).or_insert(definition);
         }
         for (uuid, name) in other.names {
-            self.names.entry(uuid).or_insert(name);
+            self.add_named_child(name, uuid);
+        }
+        for (uuid, aliases) in other.child_aliases {
+            for name in aliases {
+                self.add_named_child(name, &uuid);
+            }
         }
         for (type_id, name) in other.types {
             self.types.entry(type_id).or_insert(name);
