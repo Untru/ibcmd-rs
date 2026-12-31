@@ -174,36 +174,6 @@ pub fn form_root_table_excluded_command_name(uuid: &str) -> Option<&'static str>
     }
 }
 
-/// Joint excluded-command UUID sets emitted together by settings tables.
-pub const FORM_TABLE_SETTINGS_JOINT_EXCLUDED_GROUPS: &[(&[&str], &[&str])] = &[
-    (
-        &[
-            "329bb47c-392f-4779-a1af-347d06bb624b",
-            "a10f1c0b-73ec-448f-b6d2-be0c86e95712",
-            "e809ae75-11b6-480d-bc87-caf93b28236d",
-        ],
-        &["AddChart", "AddNestedSchema", "UserSettings"],
-    ),
-    (
-        &[
-            "23802256-7145-47c7-b379-8d60ca1b1262",
-            "33ff70c9-5df3-4907-9611-7649411f9180",
-            "358196aa-1061-458a-8fba-e9cd11081205",
-            "3bd8cc97-31ca-4fad-acf4-cc8f4d648a95",
-            "46647493-f1bf-4cd6-9110-6bfab80b62de",
-            "49a25ff2-06bc-4547-a119-a428f60bdfbf",
-        ],
-        &[
-            "AddTable",
-            "Group",
-            "LoadSettings",
-            "SaveSettings",
-            "StandardSettings",
-            "Ungroup",
-        ],
-    ),
-];
-
 /// Maps a built-in value-type UUID and integer property-index path to its XML
 /// property path (`UseAlways` / `Save` entries).
 pub fn form_value_type_property_name(uuid: &str, path: &[i64]) -> Option<&'static str> {
@@ -504,136 +474,62 @@ pub fn form_standard_excluded_command_uuid(name: &str) -> Option<&'static str> {
         .find_map(|(candidate, uuid)| (*candidate == name).then_some(*uuid))
 }
 
-/// The table-item standard commands: the uuid the body stores and the name the
-/// export writes for it.
-///
-/// One table for both directions. The forward lookup the writer uses
-/// (`table_item_standard_command_uuid` / `item_standard_command_uuid`) and the
-/// reverse one the reader uses (`form_table_standard_command_suffix`) used to
-/// be two hand-kept lists, and the reverse one was missing every command of a
-/// table bound to a settings composer except the two the joint group below
-/// covers: a `<CommandSet>` holding `Ungroup`, `Group`, `LoadSettings` or
-/// `SaveSettings` lost all four names, and `SetTitle` was in neither table.
-pub const TABLE_STANDARD_COMMAND_UUIDS: &[(&str, &str)] = &[
-    (TABLE_ADD_AUTO_SELECTED_FIELD_UUID, "AddAutoSelectedField"),
-    (TABLE_ADD_SELECTED_FIELD_UUID, "AddSelectedField"),
-    (TABLE_ADD_SELECTED_FIELD_GROUP_UUID, "AddSelectedFieldGroup"),
-    (TABLE_GROUP_SELECTED_FIELDS_UUID, "GroupSelectedFields"),
-    (TABLE_UNGROUP_SELECTED_FIELDS_UUID, "UngroupSelectedFields"),
-    (TABLE_DESELECT_ALL_UUID, "DeselectAll"),
+// A plain table can have a different command with the same name depending
+// on its binding. Keep these out of the unconditional item table.
+const TABLE_PATH_COMMANDS: &[(&str, &str, &str)] = &[
     (
-        "daf40cdf-c477-48c5-9627-57d5450e1f3d",
-        "ClearTableMarksAppearance",
-    ),
-    ("6db04d66-8367-4b9d-a368-16742c09f654", "AddMultiple"),
-    ("04ac7211-e74f-4776-9749-35a9282b1d52", "UndoPosting"),
-    ("01833a5a-6553-4c49-b445-095018107bb5", "HierarchicalList"),
-    ("05468165-f954-45a5-84f2-6641c51f9f23", "Tree"),
-    ("0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc", "List"),
-    ("0e9b637d-cf6e-4330-8a8f-cd44842e34bb", "LevelUp"),
-    ("0ae4bea5-23be-42a7-b69e-97b11b29c453", "Copy"),
-    ("0f8d6d98-2f8b-405a-b8b3-0538e9d95da5", "Create"),
-    ("12acffde-8389-4e5e-bd86-ff248262d84a", "ExpandAllGroups"),
-    ("14559f7c-853c-42a4-9ea1-01546107747b", "ListSettings"),
-    ("18248aa8-e621-4e19-a611-54fb8923644c", "CheckAll"),
-    (
-        "182a793b-22a5-4625-b316-6a5be7f88078",
-        "LoadDynamicListSettings",
+        ".Settings.Selection",
+        "AddAutoSelectedField",
+        TABLE_ADD_AUTO_SELECTED_FIELD_UUID,
     ),
     (
-        "1f1e900a-8488-4159-81be-9704eb96906d",
-        "UserSettingItemProperties",
+        ".Settings.Selection",
+        "AddSelectedField",
+        TABLE_ADD_SELECTED_FIELD_UUID,
     ),
-    ("27bd521a-51c6-4fe7-846d-a98f988774b5", "MoveItem"),
-    ("37740564-9e86-44a0-bea9-3f485a5a3f91", "MoveUp"),
-    ("2bbe4e12-06d2-409b-a972-eea585125d83", "SortListAsc"),
     (
-        "33b7b9cd-6979-4435-8c58-d9bc8250edec",
-        "DynamicListStandardSettings",
+        ".Settings.Selection",
+        "AddSelectedFieldGroup",
+        TABLE_ADD_SELECTED_FIELD_GROUP_UUID,
     ),
-    ("403bc6e6-b98e-4181-9f43-9c75cbbf82cf", "Refresh"),
-    ("62ff963c-9426-43af-bb23-1d2ef3a9a0c1", "AddOrderItem"),
-    ("4a817da0-5797-4e16-906f-02fb869e1873", "GroupFilterItems"),
-    (TABLE_SELECT_ALL_UUID, "SelectAll"),
-    ("c0519548-2a9a-44de-a25e-faf01e089d4d", "Find"),
-    ("44ad3ec9-f3c2-4913-9224-5f9fb6418743", "CancelSearch"),
-    ("49602716-fea6-497f-8047-726404038857", "OutputList"),
-    ("5048cc44-702b-44e3-8445-9af75c02724d", "UncheckAll"),
-    ("58b2a785-23f6-4b0e-a324-9a1323285595", "SortListDesc"),
-    ("59b4387d-f5be-4658-901f-bd3068217469", "Pickup"),
-    ("5aa38159-2001-42ae-8451-f8cabe0762c3", "Preview"),
-    ("714d44cc-63da-4431-b33a-428e398d2a08", "FindByCurrentValue"),
-    ("7b683784-b474-441a-ba63-3d757bd0ffd4", "SearchEverywhere"),
-    ("825c1c15-ef8f-47ab-b002-e6b84b3e5b10", "OutputList"),
-    ("82b88a24-2856-484a-afd9-55a15bdf9785", "Ungroup"),
-    ("88078230-1f6b-415f-99e4-ad2ff73810cf", "CopyToClipboard"),
-    ("8969c93a-23e5-4bef-941d-aaef315858d2", "Choose"),
-    ("8d772f97-c0ef-47c0-9cb0-efea28c61341", "Delete"),
     (
-        "95b4bc12-2ece-4d7a-b3e2-6f9293620a06",
-        "SaveDynamicListSettings",
+        ".Settings.Selection",
+        "GroupSelectedFields",
+        TABLE_GROUP_SELECTED_FIELDS_UUID,
     ),
-    ("9ef79140-3de6-436a-8dda-610bb963f5db", "EndEdit"),
-    ("a2f737a8-0114-4e86-a214-45e5c213fa65", "SetDeletionMark"),
-    ("a5fdef31-bbf0-4a9d-98aa-fd5fd8f1344a", "AddFilterItemGroup"),
-    ("b0016a68-ec64-4e6d-b905-c71fd62efc4c", "Add"),
-    ("b41f5bbc-ba5d-4888-8cd1-db246a371418", "Change"),
-    ("b59f3c87-e213-4947-abae-9dbaffaef147", "CreateByParameter"),
-    ("d673d512-f71a-48a6-ae5d-527a64ffd813", "Print"),
-    ("d7e55d2e-bfea-4d80-b4ad-a1bb31ec2147", "UseFieldAsValue"),
-    ("d82ca05c-2966-4d77-9a39-a1eea087bfa7", "CreateFolder"),
-    ("d8e20c4d-3519-49aa-80e5-d6d66fee741a", "Save"),
-    ("e3dd8850-fc3c-41b1-bbb3-7c66af082608", "Post"),
-    ("daa306cd-a78a-4e74-a14c-739daba624cb", "SetDateInterval"),
-    ("dc118d99-b351-4e30-9310-e864f2e53ec0", "LevelDown"),
     (
-        "e7216412-03ac-4a81-99c2-1d7c28e88e31",
-        "ShowMultipleSelection",
+        ".Settings.Selection",
+        "UngroupSelectedFields",
+        TABLE_UNGROUP_SELECTED_FIELDS_UUID,
     ),
-    ("fca750bc-4fb6-40e2-ae0f-e818939a32e7", "AddFilterItem"),
-    ("fa51b106-eae6-44c7-8054-76cbb3100603", "MoveDown"),
-    ("ff5c34f8-b172-4ef2-91d3-48283a66a725", "CollapseAllGroups"),
-    ("0e36114c-5b59-4005-9426-374a6c067e4a", "GetURL"),
-    ("ec576e13-1e76-4c33-98aa-a33204514227", "Delete"),
-    ("11761e12-cf32-4826-a175-b23213e3b229", "ChangeHistory"),
-    ("7d4db5ed-0981-4020-b3b8-886b7165ba05", "SetPresentation"),
     (
-        "8af6ebff-cd02-4bfe-a984-44a292623708",
-        "ShowRowRearrangement",
+        ".Settings.Selection",
+        "SetTitle",
+        "c71001c4-02f6-4036-89a3-8f54f9435176",
     ),
-    ("d96b0c03-b209-4d01-a3fc-17a14f873b64", "SearchHistory"),
-    ("e6900951-1a42-4397-bf00-cabb2cd7ad6d", "Detailed"),
-    ("d77e5787-b130-4355-8f8f-01ecec82f843", "Choose"),
-    ("15664824-eedc-4a92-9f6b-c89a2dead157", "ChooseAll"),
-    ("48e12019-0fd6-46eb-aab6-2acba716a623", "AddAutoOrderItem"),
-    ("fc120c02-7f39-469b-b357-b2dd8d4b0765", "Expand"),
-    ("7b70c79a-199e-4e87-a7eb-29dea9a5ad69", "AddGroup"),
-    ("46647493-f1bf-4cd6-9110-6bfab80b62de", "AddTable"),
-    // The settings-composer commands of a table bound to a `Settings`
-    // collection. Their uuids were only ever observed as one joint set
-    // (`FORM_TABLE_SETTINGS_JOINT_EXCLUDED_GROUPS`), which names nothing when
-    // the set is incomplete -- and it is incomplete on the platform's own
-    // exports: the `Settings` table of a settings form excludes `Group`,
-    // `LoadSettings`, `SaveSettings` and `Ungroup` without `StandardSettings`,
-    // so all four names were lost on reading.
-    ("a10f1c0b-73ec-448f-b6d2-be0c86e95712", "AddChart"),
-    ("e809ae75-11b6-480d-bc87-caf93b28236d", "AddNestedSchema"),
-    ("329bb47c-392f-4779-a1af-347d06bb624b", "UserSettings"),
-    ("33ff70c9-5df3-4907-9611-7649411f9180", "Group"),
-    ("358196aa-1061-458a-8fba-e9cd11081205", "LoadSettings"),
-    ("49a25ff2-06bc-4547-a119-a428f60bdfbf", "SaveSettings"),
-    ("3bd8cc97-31ca-4fad-acf4-cc8f4d648a95", "StandardSettings"),
-    ("23802256-7145-47c7-b379-8d60ca1b1262", "Ungroup"),
-    // `Отчет.SettingsComposer.Settings.Selection.TitlePicture` and its
-    // neighbour `SetTitle`; the writer places both through the same path.
-    ("c71001c4-02f6-4036-89a3-8f54f9435176", "SetTitle"),
+    (
+        ".Settings",
+        "Ungroup",
+        "23802256-7145-47c7-b379-8d60ca1b1262",
+    ),
+    (
+        "AvailableFields",
+        "Choose",
+        "d77e5787-b130-4355-8f8f-01ecec82f843",
+    ),
 ];
 
-/// Maps a table-item standard command UUID to its canonical suffix name.
+const TABLE_OBJECT_DELETE_UUID: &str = "ec576e13-1e76-4c33-98aa-a33204514227";
+
+/// Read individual exclusions even when the settings commands occur separately.
 pub fn form_table_standard_command_suffix(uuid: &str) -> Option<&'static str> {
-    TABLE_STANDARD_COMMAND_UUIDS
+    if uuid.eq_ignore_ascii_case(TABLE_OBJECT_DELETE_UUID) {
+        return Some("Delete");
+    }
+    TABLE_PATH_COMMANDS
         .iter()
-        .find_map(|(candidate, name)| (*candidate == uuid).then_some(*name))
+        .find_map(|(_, name, id)| id.eq_ignore_ascii_case(uuid).then_some(*name))
+        .or_else(|| item_standard_command_suffix("Table", uuid))
 }
 
 /// Planner standard command UUID -> suffix name.
@@ -654,35 +550,11 @@ pub fn table_item_standard_command_uuid(
 ) -> Option<&'static str> {
     if tag == "Table" && !dynamic_list {
         let path = data_path.unwrap_or("").trim();
-        let last = path.rsplit('.').next().unwrap_or("");
-        match name {
-            "AddAutoSelectedField" if path.ends_with(".Settings.Selection") => {
-                return Some(TABLE_ADD_AUTO_SELECTED_FIELD_UUID);
-            }
-            "AddSelectedField" if path.ends_with(".Settings.Selection") => {
-                return Some(TABLE_ADD_SELECTED_FIELD_UUID);
-            }
-            "AddSelectedFieldGroup" if path.ends_with(".Settings.Selection") => {
-                return Some(TABLE_ADD_SELECTED_FIELD_GROUP_UUID);
-            }
-            "GroupSelectedFields" if path.ends_with(".Settings.Selection") => {
-                return Some(TABLE_GROUP_SELECTED_FIELDS_UUID);
-            }
-            "UngroupSelectedFields" if path.ends_with(".Settings.Selection") => {
-                return Some(TABLE_UNGROUP_SELECTED_FIELDS_UUID);
-            }
-            "Ungroup" if path.ends_with(".Settings") => {
-                return Some("23802256-7145-47c7-b379-8d60ca1b1262");
-            }
-            // The `Selection` table of a settings composer carries its own
-            // `SetTitle`; the same uuid the reader names for it.
-            "SetTitle" if path.ends_with(".Settings.Selection") => {
-                return Some("c71001c4-02f6-4036-89a3-8f54f9435176");
-            }
-            "Choose" if last.ends_with("AvailableFields") => {
-                return Some("d77e5787-b130-4355-8f8f-01ecec82f843");
-            }
-            _ => {}
+        if let Some((_, _, uuid)) = TABLE_PATH_COMMANDS
+            .iter()
+            .find(|(suffix, command, _)| name == *command && path.ends_with(*suffix))
+        {
+            return Some(*uuid);
         }
     }
     item_standard_command_uuid(tag, dynamic_list, name)
@@ -730,7 +602,7 @@ pub fn dynamic_list_item_delete_command_uuid(
             | "Task"
             | "ChartOfCharacteristicTypes"
             | "ExchangePlan",
-        ) => Some("ec576e13-1e76-4c33-98aa-a33204514227"),
+        ) => Some(TABLE_OBJECT_DELETE_UUID),
         _ => None,
     }
 }
@@ -3294,27 +3166,27 @@ mod tests {
             (
                 "33ff70c9-5df3-4907-9611-7649411f9180",
                 "Group",
-                Some("Отчет.МойОтчет.Settings"),
+                Some("Probe.SettingsComposer.Settings"),
             ),
             (
                 "358196aa-1061-458a-8fba-e9cd11081205",
                 "LoadSettings",
-                Some("Отчет.МойОтчет.Settings"),
+                Some("Probe.SettingsComposer.Settings"),
             ),
             (
                 "49a25ff2-06bc-4547-a119-a428f60bdfbf",
                 "SaveSettings",
-                Some("Отчет.МойОтчет.Settings"),
+                Some("Probe.SettingsComposer.Settings"),
             ),
             (
                 "23802256-7145-47c7-b379-8d60ca1b1262",
                 "Ungroup",
-                Some("Отчет.МойОтчет.Settings"),
+                Some("Probe.SettingsComposer.Settings"),
             ),
             (
                 "c71001c4-02f6-4036-89a3-8f54f9435176",
                 "SetTitle",
-                Some("Отчет.МойОтчет.Settings.Selection"),
+                Some("Probe.SettingsComposer.Settings.Selection"),
             ),
         ] {
             assert_eq!(form_table_standard_command_suffix(uuid), Some(name));
@@ -3325,38 +3197,49 @@ mod tests {
         }
     }
 
-    /// Every table command the reader names, the writer places, and back.
-    ///
-    /// The two directions were separate hand-kept lists, so a name one side
-    /// knew and the other did not was a silent loss in one direction or a
-    /// refusal in the other. A name repeated under two uuids (`OutputList`,
-    /// `Choose`, `Delete`) is placed as one of them, so the walk compares the
-    /// name read back, not the uuid.
     #[test]
-    fn every_table_standard_command_reads_back_under_its_own_name() {
-        for &(uuid, name) in TABLE_STANDARD_COMMAND_UUIDS {
-            assert!(
-                is_canonical_uuid(uuid),
-                "non-canonical table command UUID for {name}"
-            );
-            assert_eq!(form_table_standard_command_suffix(uuid), Some(name));
+    fn table_commands_round_trip_in_their_own_context() {
+        let mut keys = std::collections::BTreeSet::new();
+        for &(tag, dynamic, name, uuid) in ITEM_STANDARD_COMMAND_UUIDS {
+            if tag == "Table" {
+                assert!(keys.insert((dynamic, "", name)));
+                assert_eq!(form_table_standard_command_suffix(uuid), Some(name));
+                assert_eq!(
+                    table_item_standard_command_uuid(tag, dynamic, None, name),
+                    Some(uuid)
+                );
+            }
         }
-        const DATA_PATHS: &[Option<&str>] = &[
-            None,
-            Some("Отчет.МойОтчет.Settings"),
-            Some("Отчет.МойОтчет.Settings.Selection"),
-        ];
-        for &(uuid, name) in TABLE_STANDARD_COMMAND_UUIDS {
-            let placed = [false, true].into_iter().find_map(|dynamic_list| {
-                DATA_PATHS.iter().find_map(|data_path| {
-                    let placed =
-                        table_item_standard_command_uuid("Table", dynamic_list, *data_path, name)?;
-                    (form_table_standard_command_suffix(placed) == Some(name)).then_some(placed)
-                })
-            });
-            assert!(
-                placed.is_some(),
-                "{name} ({uuid}) is named on reading and placed by no table context"
+        for &(suffix, name, uuid) in TABLE_PATH_COMMANDS {
+            assert!(keys.insert((false, suffix, name)));
+            assert!(is_canonical_uuid(uuid));
+            let path = format!("Probe.SettingsComposer{suffix}");
+            assert_eq!(form_table_standard_command_suffix(uuid), Some(name));
+            assert_eq!(
+                table_item_standard_command_uuid("Table", false, Some(&path), name),
+                Some(uuid)
+            );
+        }
+        for (kind, uuid) in [
+            (
+                "InformationRegister",
+                "8d772f97-c0ef-47c0-9cb0-efea28c61341",
+            ),
+            ("Document", "ec576e13-1e76-4c33-98aa-a33204514227"),
+        ] {
+            assert_eq!(
+                dynamic_list_item_delete_command_uuid(Some(kind)),
+                Some(uuid)
+            );
+            assert_eq!(form_table_standard_command_suffix(uuid), Some("Delete"));
+        }
+        for (dynamic, path) in [
+            (false, "Probe.Settings"),
+            (true, "Probe.Settings.Selection"),
+        ] {
+            assert_eq!(
+                table_item_standard_command_uuid("Table", dynamic, Some(path), "SetTitle"),
+                None
             );
         }
     }

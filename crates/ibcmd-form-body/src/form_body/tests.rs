@@ -881,11 +881,6 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
     );
 }
 
-/// The two reopen events of a form root. Neither belongs to the extension the
-/// main attribute brings -- `form_root_event_extension_owns` names only the
-/// write and read events -- so the platform spells both on every form, and a
-/// root that binds one used to export the identifier where the name belongs
-/// and was refused by the writer on the way back.
 #[test]
 fn parses_reopen_from_other_server_root_events() {
     for (identifier, name) in [
@@ -901,10 +896,10 @@ fn parses_reopen_from_other_server_root_events() {
         assert_eq!(form_event_name_from_identifier(identifier), Some(name));
         for class in [None, Some("ReportObject"), Some("DocumentObject")] {
             assert_eq!(
-                parse_form_body_event_pair(identifier, r#""ОбработчикПереоткрытия""#, class),
+                parse_form_body_event_pair(identifier, r#""HandleReopen""#, class),
                 Some(FormBodyEvent {
                     name: name.to_string(),
-                    handler: "ОбработчикПереоткрытия".to_string(),
+                    handler: "HandleReopen".to_string(),
                     stored_code: None,
                     call_type: None,
                 }),
@@ -5082,16 +5077,17 @@ fn calendar_selection_survives_an_unbound_foreign_event() {
         xml.contains(r#"<Event name="Selection" callType="Override">Sel</Event>"#),
         "{xml}"
     );
-    for invalid in [
-        format!("{selection},0,1"),
-        format!(r#"{drag},0,2,"Bound",1"#),
-    ] {
-        assert!(
-            read(&record.replace(&format!("{drag},0,1"), &invalid))
-                .events
-                .is_empty()
-        );
-    }
+    let trailer = format!("{drag},0,1");
+    let mismatched = record.replace(&trailer, &format!("{selection},0,1"));
+    assert!(read(&mismatched).events.is_empty());
+
+    // The calendar has no name for Drag. A later binding still belongs to it.
+    let bound = record.replace(&trailer, &format!(r#"{drag},0,2,"Bound",1"#));
+    let events = read(&bound).events;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].name, "Selection");
+    assert_eq!(events[1].name, drag);
+    assert_eq!(events[1].handler, "Bound");
 }
 
 #[test]
@@ -10503,54 +10499,79 @@ fn extracts_detail_processing_event_from_shifted_spreadsheet_document_field() {
     ));
 }
 
-/// The `SpreadSheetDocumentField` event table read from the item's own
-/// collection: an identifier the table names is written as its name, and one
-/// it does not name is written as the identifier itself.
-///
-/// An identifier with no name used to make the whole `<Events>` block vanish
-/// with exit code 0, every other event of the item with it, while the writer
-/// refused the same event spelled as a name -- so the item had no route in
-/// either direction. The record is the one of a spreadsheet field with a
-/// single `DetailProcessing` binding; only the identifier inside it changes.
 #[test]
-fn reads_spreadsheet_document_field_events_by_name_and_keeps_an_unknown_one() {
-    const ITEM: &str = r##"{37,{1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,1,{0,{0,{"B",1},0}},6,"ИсторияСогласования",0,0,{1,0},{1,0},{1,{1}},{0},1,0,2,0,2,{1,0},{1,0},1,1,0,3,0,3,1,3,0,{4,0,{0},"",-1,-1,1,0,""},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{7,3,0,1,100},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{13,50,10,1,1,0,0,1,1,0,0,1,0,0,1,{3,4,{0}},1,1,{1,2988b2a5-c887-4928-94ae-5d0c9c31e999,"ИсторияСогласованияОбработкаРасшифровки",1,0,2988b2a5-c887-4928-94ae-5d0c9c31e999,0,1},0,1,0,0,1,0,0,0,0,2,2,1,2},{0,1,0},1,{22,{2,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,8,"ИсторияСогласованияКонтекстноеМеню",{1,0},{1,0},0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{1,1},0,1,0,0,0,3,3,0},1,{"Pattern"},{"Pattern"},"","",{0},0,0,1,{12,{3,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,0,"ИсторияСогласованияРасширеннаяПодсказка",{1,0},{1,0},1,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{5,0,0,3,0,{0,1,0},{3,4,{0}},{3,4,{0}},{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}},0,1,2,{1,{1,0},0},0,0,1,0,0,1,0,3,3,0,0},3,3,0,0,0,0}"##;
+fn option_events_keep_unknown_bindings_and_use_the_field_owner() {
+    use ibcmd_form_native::{NativeEvent, format_native_events};
+    let mut options = ["0"; 32];
+    options[0] = "13";
+    let sheet = FormFieldSchema::from_raw_layout(
+        "37",
+        59,
+        "SpreadSheetDocumentField",
+        0,
+        Some("6"),
+        &options,
+    )
+    .unwrap();
+    let sheet =
+        FormChildItemEventCollectionSchema::from_field_schema(sheet, "SpreadSheetDocumentField")
+            .unwrap();
+    let mut options = ["0"; 16];
+    options[0] = "3";
+    let chart =
+        FormSpecialFieldSchema::from_raw_layout("37", 59, Some("12"), 0, &options, Some("0"))
+            .unwrap();
+    let chart = FormChildItemEventCollectionSchema::from_special_field_schema(chart).unwrap();
 
-    for (identifier, expected) in [
-        ("b4fef3a2-96cf-4516-9d34-bb5e2b6f6c37", "AfterWrite"),
+    let unknown = "6f1b8a52-0c9e-4d43-9c4b-6a1f0b7d3e28";
+    for (schema, owner, name, id) in [
         (
-            "6f1b8a52-0c9e-4d43-9c4b-6a1f0b7d3e28",
-            "6f1b8a52-0c9e-4d43-9c4b-6a1f0b7d3e28",
+            sheet,
+            "SpreadSheetDocumentField",
+            "AfterWrite",
+            "b4fef3a2-96cf-4516-9d34-bb5e2b6f6c37",
+        ),
+        (
+            chart,
+            "GanttChartField",
+            "OnActivateValue",
+            "cb9edbbe-3f19-4173-b664-e2cfe2c4b7e7",
+        ),
+        (
+            chart,
+            "GanttChartField",
+            "BeforeExpand",
+            "ebd6ed3f-b3f2-4918-aad3-56bddfc7aa40",
         ),
     ] {
-        let raw = ITEM
-            .replace("2988b2a5-c887-4928-94ae-5d0c9c31e999", identifier)
-            .replace(
-                "ИсторияСогласованияОбработкаРасшифровки",
-                "ОбработкаСобытия",
-            );
-        let item = parse_form_child_item(
-            &raw,
-            None,
-            None,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &[],
-            &BTreeMap::new(),
+        let block = format_native_events(
+            owner,
+            "",
+            &[
+                NativeEvent {
+                    name: unknown,
+                    handler: "Keep",
+                },
+                NativeEvent {
+                    name,
+                    handler: "Handle",
+                },
+            ],
         )
         .unwrap();
-
-        assert_eq!(item.tag, "SpreadSheetDocumentField");
-        assert_eq!(item.events.len(), 1, "{identifier}: {:?}", item.events);
-        assert_eq!(item.events[0].name, expected);
-        assert_eq!(item.events[0].handler, "ОбработкаСобытия");
-
-        let xml = format_form_child_items_xml(&[item], 1);
-        assert!(
-            xml.contains(&format!(
-                r#"<Event name="{expected}">ОбработкаСобытия</Event>"#
-            )),
-            "{identifier}: {xml}"
+        assert_eq!(
+            block,
+            format!(r#"{{2,{unknown},"Keep",{id},"Handle",1,0,{unknown},0,1,{id},0,1}}"#)
+        );
+        let fields = split_1c_braced_fields(&block, 0).unwrap();
+        let events = parse_form_schema_backed_event_record(schema, &fields);
+        let xml = format_form_events_xml(&events, 0);
+        assert_xml_order(
+            &xml,
+            &[
+                &format!(r#"<Event name="{unknown}">Keep</Event>"#),
+                &format!(r#"<Event name="{name}">Handle</Event>"#),
+            ],
         );
     }
 }
@@ -12458,21 +12479,28 @@ fn collects_nested_form_child_item_events_from_extended_options() {
     }
 }
 
-/// A table bound to a settings composer excludes the four settings commands the
-/// platform's own export names -- `Group`, `LoadSettings`, `SaveSettings`,
-/// `Ungroup` -- without `StandardSettings`, which is the sixth member of the
-/// joint set the corpus only ever observed whole. The joint set named nothing
-/// there, so all four names were lost and the export carried no
-/// `<ExcludedCommand>` at all.
 #[test]
-fn extracts_settings_table_excluded_commands_without_the_joint_group() {
-    let fields = [
-        r#"{4,23802256-7145-47c7-b379-8d60ca1b1262,33ff70c9-5df3-4907-9611-7649411f9180,358196aa-1061-458a-8fba-e9cd11081205,49a25ff2-06bc-4547-a119-a428f60bdfbf}"#,
-    ];
-
+fn reads_partial_settings_exclusions_and_selection_title() {
+    let read = |commands: &str| {
+        let mut fields = vec![""; FormTableSchema.counted_property_bag_pair_count_slot()];
+        fields.extend([
+            "0",
+            "{0,1,0}",
+            commands,
+            "1",
+            r#"{22,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"ProbeBar",{1,0}}"#,
+        ]);
+        parse_form_table_command_set_excluded_commands_for_table_test(&fields)
+    };
     assert_eq!(
-        parse_form_table_command_set_excluded_commands(&fields),
-        vec!["Group", "LoadSettings", "SaveSettings", "Ungroup"]
+        read(
+            "{4,23802256-7145-47c7-b379-8d60ca1b1262,33ff70c9-5df3-4907-9611-7649411f9180,358196aa-1061-458a-8fba-e9cd11081205,49a25ff2-06bc-4547-a119-a428f60bdfbf}"
+        ),
+        ["Group", "LoadSettings", "SaveSettings", "Ungroup"]
+    );
+    assert_eq!(
+        read("{1,c71001c4-02f6-4036-89a3-8f54f9435176}"),
+        ["SetTitle"]
     );
 }
 
@@ -15687,32 +15715,27 @@ fn extracts_live_input_field_choice_list_without_synthetic_input_hint() {
             },
             CanonicalFormChoiceParameterAvailableTypes::Absent,
         ));
-    opaque_parameters_item.input_hint =
-        vec![("en".to_string(), "Emitted after parameters".to_string())];
-    let opaque_parameters = opaque_parameters_item
-        .choice_parameter_cluster
-        .as_ref()
-        .unwrap()
-        .parameters();
-    assert!(!opaque_parameters.should_emit());
-    assert!(opaque_parameters.is_non_emitting());
-    validate_form_choice_list_writer_trees(std::slice::from_ref(&opaque_parameters_item), None)
-        .unwrap();
-    let opaque_parameters_xml =
-        format_form_child_items_xml(std::slice::from_ref(&opaque_parameters_item), 1);
-    assert!(!opaque_parameters_xml.contains("<ChoiceParameters"));
-    assert!(opaque_parameters_xml.contains("<InputHint>"));
-    assert!(opaque_parameters_xml.contains("Emitted after parameters"));
-    assert!(opaque_parameters_xml.contains("<ContextMenu"));
+    let items = std::slice::from_ref(&opaque_parameters_item);
+    let slot = ibcmd_form_schema::FormInputFieldExtendedOptionSlot::ChoiceParameters.index();
+    for result in [
+        validate_form_choice_list_writer_trees(items, None),
+        validate_form_choice_list_writer_trees(&[], Some(items)),
+        preflight_form_writer_paths(items, None, &[]),
+    ] {
+        assert_eq!(
+            result,
+            Err(FormSchemaWriteError::OpaqueChoiceParameters { slot })
+        );
+    }
     let mut diagnostics = Vec::new();
-    assert!(collect_opaque_choice_parameters_diagnostics(
+    collect_opaque_choice_parameters_diagnostics(
         std::slice::from_ref(&opaque_parameters_item),
         &mut diagnostics,
-    ));
+    );
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(
         diagnostics[0].code,
-        "source_asset.form.choice_parameters.opaque_omitted"
+        "source_asset.form.choice_parameters.opaque_rejected"
     );
     assert_eq!(
         diagnostics[0].property_profile,
@@ -15735,10 +15758,10 @@ fn extracts_live_input_field_choice_list_without_synthetic_input_hint() {
             slot: 63,
         });
     diagnostics.clear();
-    assert!(collect_opaque_choice_parameters_diagnostics(
+    collect_opaque_choice_parameters_diagnostics(
         std::slice::from_ref(&opaque_parameters_item),
         &mut diagnostics,
-    ));
+    );
     assert_eq!(diagnostics.len(), 2);
     assert_eq!(
         diagnostics[1].code,
@@ -16260,8 +16283,6 @@ fn parses_and_formats_input_field_choice_parameters_boolean_and_fixed_array() {
         &BTreeSet::new(),
         &object_refs,
     );
-    assert!(canonical.should_emit());
-    assert!(!canonical.is_non_emitting());
     validate_canonical_form_choice_parameters(&canonical).unwrap();
     assert_eq!(
         format_form_choice_parameters_xml(&canonical, 1).unwrap(),
@@ -16381,8 +16402,6 @@ fn parses_and_formats_input_field_choice_parameters_boolean_and_fixed_array() {
         raw: "{unsupported}".to_string(),
         slot: ibcmd_form_schema::FormInputFieldExtendedOptionSlot::ChoiceParameters.index(),
     };
-    assert!(!opaque.should_emit());
-    assert!(opaque.is_non_emitting());
     assert_eq!(
         validate_canonical_form_choice_parameters(&opaque),
         Err(FormSchemaWriteError::OpaqueChoiceParameters {
@@ -21115,6 +21134,47 @@ fn writes_the_aggregate_marker_only_for_items_outside_their_table() {
     );
 }
 
+#[test]
+fn report_selection_columns_round_trip_through_the_composer() {
+    use ibcmd_form_native::{DataPathAttribute, DataPathForm, resolve_form_data_path};
+    let mut form = DataPathForm::default();
+    form.attributes.insert(
+        "Probe".to_string(),
+        DataPathAttribute {
+            id: "7".to_string(),
+            types: vec!["cfg:ReportObject".to_string()],
+            ..Default::default()
+        },
+    );
+    let attribute = data_path_typed_form_attribute("7", "Probe", "cfg:ReportObject");
+    let owners = form_attribute_metadata_owners_by_id(&[attribute]);
+    for (member, code) in [
+        ("TitlePicture", "10001"),
+        ("Title", "10002"),
+        ("Placement", "10003"),
+        ("FieldPicture", "10004"),
+        ("Field", "10005"),
+    ] {
+        let path = format!("Probe.SettingsComposer.Settings.Selection.{member}");
+        let stored = resolve_form_data_path(&form, None, &path).unwrap();
+        assert_eq!(
+            stored,
+            format!(
+                "{{5,{{7}},{{0,b9754f01-29e9-11d6-a3c7-0050bae0a776}},{{0}},{{2}},{{{code}}}}}"
+            )
+        );
+        assert_eq!(
+            resolve_form_settings_composer_chain_data_path(
+                &stored,
+                &owners,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            ),
+            Some(path)
+        );
+    }
+}
+
 /// A settings-composer chain walks a typed namespace: the same numeric id means
 /// different members depending on the type reached so far.
 ///
@@ -25268,36 +25328,31 @@ fn reads_extended_tooltip_display_importance_from_its_own_tail() {
     );
 }
 
-/// The alignment run of an extended tooltip ends with `GroupVerticalAlign`, and
-/// only then comes `TitleHeight`; `TitleHeight` still trails `Title` and
-/// `AutoMaxWidth`.
-///
-/// Evidence: the platform's own export of a document form writes
-/// `<GroupVerticalAlign>Center</GroupVerticalAlign>` followed by
-/// `<TitleHeight>1</TitleHeight>` on one tooltip, while the three tooltips that
-/// carry a title height at all write it after `<Title>`.
 #[test]
 fn extended_tooltip_writes_title_height_after_group_vertical_align() {
-    let tooltip = FormExtendedTooltip {
-        auto_max_width: Some(false),
-        title: Some(FormExtendedTooltipTitle {
-            values: vec![("ru".to_string(), "Заголовок".to_string())],
-            formatted: false,
-        }),
-        title_height: Some("1".to_string()),
-        group_vertical_align: Some("Center"),
-        horizontal_align: Some("Center"),
-        ..FormExtendedTooltip::new("Подсказка".to_string(), "1".to_string())
+    use ibcmd_form_native::{
+        NativeDecorationItem, NativeLabelDecorationPayload, format_decoration_item,
+        format_label_decoration_payload,
     };
-    let xml = format_form_extended_tooltip_xml(&tooltip, 0);
+    let payload = format_label_decoration_payload(&NativeLabelDecorationPayload {
+        title_height: Some("1"),
+        ..Default::default()
+    })
+    .unwrap();
+    let record = format_decoration_item(&NativeDecorationItem {
+        id: "7",
+        name: "Hint",
+        group_vertical_align: Some("Center"),
+        payload: &payload,
+        ..Default::default()
+    })
+    .unwrap();
+    let tooltip = parse_form_child_item_extended_tooltip(&[&record], &BTreeMap::new()).unwrap();
     assert_xml_order(
-        &xml,
+        &format_form_extended_tooltip_xml(&tooltip, 0),
         &[
-            "<AutoMaxWidth>false</AutoMaxWidth>",
-            "<Title>",
             "<GroupVerticalAlign>Center</GroupVerticalAlign>",
             "<TitleHeight>1</TitleHeight>",
-            "<HorizontalAlign>Center</HorizontalAlign>",
         ],
     );
 }

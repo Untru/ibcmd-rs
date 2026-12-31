@@ -61,6 +61,21 @@ pub fn form_root_event_extension_owns(identifier: &str, write_extension: Option<
     let Some(name) = form_event_name_from_identifier(identifier) else {
         return true;
     };
+    // The SDK assigns these events to a specific extension. The reader
+    // receives the bare family, while the writer uses its qualified type.
+    if matches!(
+        name,
+        "ValueChoice"
+            | "BeforeStart"
+            | "BeforeExecute"
+            | "AfterComposeResult"
+            | "OnComposeResult"
+            | "OnSettingsChange"
+    ) {
+        return FORM_EVENT_UUIDS.iter().any(|&(tag, class, event, _)| {
+            tag == "Form" && event == name && class.strip_prefix("cfg:") == write_extension
+        });
+    }
     if !matches!(
         name,
         "AfterWrite"
@@ -88,32 +103,20 @@ pub fn form_root_event_extension_owns(identifier: &str, write_extension: Option<
 
 /// Maps a root/general managed-form event name or UUID to its canonical XML event name.
 pub fn form_event_name_from_identifier(identifier: &str) -> Option<&'static str> {
+    form_general_event_name_from_identifier(identifier).or_else(|| {
+        FORM_EVENT_UUIDS.iter().find_map(|&(owner, _, name, uuid)| {
+            (owner == "Form" && name != uuid && (identifier == uuid || identifier == name))
+                .then_some(name)
+        })
+    })
+}
+
+/// Shared aliases used by direct item records. Root-only additions stay
+/// confined to the form lookup above.
+pub fn form_general_event_name_from_identifier(identifier: &str) -> Option<&'static str> {
     match identifier {
         "ActivationProcessing" => Some("ActivationProcessing"),
         "AdditionalDetailProcessing" => Some("AdditionalDetailProcessing"),
-        // The events below were missing from this table altogether, so the
-        // platform's identifier was exported verbatim and the writer refused
-        // the name: a form root that binds one of them (`BeforeReopenFromOtherServer`
-        // and `OnReopenFromOtherServer` on eighteen forms of one typical
-        // configuration) could not be read back. The identities are the
-        // platform's own, from the installed 8.3.27 / 8.5.1 runtime type tables
-        // (`ibcmd-edt/vendor/morph1c`, `event_order::FORM_EVENT_GUIDS`), the
-        // same source the rest of this table was mined from.
-        "AddInDetachmentOnError" => Some("AddInDetachmentOnError"),
-        "AfterComposeResult" => Some("AfterComposeResult"),
-        "BeforeExecute" => Some("BeforeExecute"),
-        "BeforeReopenFromOtherServer" => Some("BeforeReopenFromOtherServer"),
-        "BeforeStart" => Some("BeforeStart"),
-        "CollaborationSystemUsersAutoComplete" => Some("CollaborationSystemUsersAutoComplete"),
-        "CollaborationSystemUsersChoiceFormGetProcessing" => {
-            Some("CollaborationSystemUsersChoiceFormGetProcessing")
-        }
-        "OnClientApplicationResume" => Some("OnClientApplicationResume"),
-        "OnClientApplicationSuspend" => Some("OnClientApplicationSuspend"),
-        "OnComposeResult" => Some("OnComposeResult"),
-        "OnReopenFromOtherServer" => Some("OnReopenFromOtherServer"),
-        "OnSettingsChange" => Some("OnSettingsChange"),
-        "ValueChoice" => Some("ValueChoice"),
         "OnOpen" => Some("OnOpen"),
         "BeforeClose" => Some("BeforeClose"),
         "OnClose" => Some("OnClose"),
@@ -223,22 +226,6 @@ pub fn form_event_name_from_identifier(identifier: &str) -> Option<&'static str>
         "2c5f182c-1a2b-4fe1-a340-71979d5c39a8" => Some("OnPasteFromClipboard"),
         "e6e68c5f-dc83-43c1-b6ca-438be00b77c1" => Some("MultipleValueOpening"),
         "7de586c4-b5b7-40f7-917f-8049b127e015" => Some("BeforePrint"),
-        // The identifiers of the events added above, in the same table.
-        "ecc0d8bf-c3da-4af5-a7ec-836635143bf9" => Some("AddInDetachmentOnError"),
-        "b634e40b-c7cd-471b-9d2d-03406a7ee2b2" => Some("AfterComposeResult"),
-        "ea0a9886-1607-44fe-a446-2cc57548f57d" => Some("BeforeExecute"),
-        "07884f97-281c-45ed-bb58-b1df2529c968" => Some("BeforeReopenFromOtherServer"),
-        "36205ca4-af87-4708-b594-00ffb647b887" => Some("BeforeStart"),
-        "54bc68a5-4ffc-430c-8dd7-2d07cbb48ae5" => Some("CollaborationSystemUsersAutoComplete"),
-        "a00bb88f-4de1-4a8f-a720-1bc9b74689db" => {
-            Some("CollaborationSystemUsersChoiceFormGetProcessing")
-        }
-        "8edde14c-57d9-480d-8119-8eb26ed7dde2" => Some("OnClientApplicationResume"),
-        "1a97ed33-7804-41cc-abfe-9d45f937cb3c" => Some("OnClientApplicationSuspend"),
-        "acb39a89-2fa6-4a11-a764-5597b67f5fff" => Some("OnComposeResult"),
-        "14e2ecfe-38f1-402c-8107-44c13851e739" => Some("OnReopenFromOtherServer"),
-        "58a9c022-69bc-495e-aab1-32be2210fb79" => Some("OnSettingsChange"),
-        "0bf5cb1e-85d7-4344-8e8e-e8e131006339" => Some("ValueChoice"),
         _ => None,
     }
 }
@@ -275,14 +262,6 @@ pub fn form_child_event_name_from_identifier(identifier: &str) -> Option<&'stati
         "178a97c4-0ffe-4fcc-93e6-505369939da5" => Some("AutoComplete"),
         "OnActivateCell" => Some("OnActivateCell"),
         "f228b12f-d892-4925-b338-695617357b32" => Some("OnActivateCell"),
-        "OnActivateValue" => Some("OnActivateValue"),
-        "cb9edbbe-3f19-4173-b664-e2cfe2c4b7e7" => Some("OnActivateValue"),
-        // A `SpreadSheetDocumentField` writes this event and no other item kind
-        // does; `GanttChartField` writes the two above and `BeforeExpand`
-        // below. Their identifiers were absent, so the whole `<Events>` block
-        // of such an item was dropped (see `form_child_collection_event_name`).
-        "b4fef3a2-96cf-4516-9d34-bb5e2b6f6c37" => Some("AfterWrite"),
-        "ebd6ed3f-b3f2-4918-aad3-56bddfc7aa40" => Some("BeforeExpand"),
         "OnActivateField" => Some("OnActivateField"),
         "OnActivateRow" => Some("OnActivateRow"),
         "60edb81d-887b-478e-94ee-7fef2b13393d" => Some("OnActivateRow"),
@@ -342,23 +321,6 @@ pub fn form_child_event_name_from_identifier(identifier: &str) -> Option<&'stati
 pub fn form_event_layout_identifiers(name: &str) -> Vec<&str> {
     let mut identifiers = vec![name];
     match name {
-        "AddInDetachmentOnError" => identifiers.push("ecc0d8bf-c3da-4af5-a7ec-836635143bf9"),
-        "AfterComposeResult" => identifiers.push("b634e40b-c7cd-471b-9d2d-03406a7ee2b2"),
-        "BeforeExecute" => identifiers.push("ea0a9886-1607-44fe-a446-2cc57548f57d"),
-        "BeforeReopenFromOtherServer" => identifiers.push("07884f97-281c-45ed-bb58-b1df2529c968"),
-        "BeforeStart" => identifiers.push("36205ca4-af87-4708-b594-00ffb647b887"),
-        "CollaborationSystemUsersAutoComplete" => {
-            identifiers.push("54bc68a5-4ffc-430c-8dd7-2d07cbb48ae5")
-        }
-        "CollaborationSystemUsersChoiceFormGetProcessing" => {
-            identifiers.push("a00bb88f-4de1-4a8f-a720-1bc9b74689db")
-        }
-        "OnClientApplicationResume" => identifiers.push("8edde14c-57d9-480d-8119-8eb26ed7dde2"),
-        "OnClientApplicationSuspend" => identifiers.push("1a97ed33-7804-41cc-abfe-9d45f937cb3c"),
-        "OnComposeResult" => identifiers.push("acb39a89-2fa6-4a11-a764-5597b67f5fff"),
-        "OnReopenFromOtherServer" => identifiers.push("14e2ecfe-38f1-402c-8107-44c13851e739"),
-        "OnSettingsChange" => identifiers.push("58a9c022-69bc-495e-aab1-32be2210fb79"),
-        "ValueChoice" => identifiers.push("0bf5cb1e-85d7-4344-8e8e-e8e131006339"),
         "ActivationProcessing" => identifiers.push("2042ec93-3108-4190-b767-ec6c10dd9ff4"),
         "AdditionalDetailProcessing" => identifiers.push("0b8dc702-d001-4637-a215-9f35613e096c"),
         "AfterWrite" => identifiers.push("047d4d09-961c-4bdc-8519-eef10674c35b"),
@@ -442,10 +404,61 @@ pub fn form_event_layout_identifiers(name: &str) -> Vec<&str> {
     }
     identifiers
 }
+// Root identities follow event_order::FORM_EVENT_GUIDS, with extension
+// ownership from event_owners::extension_allows and derive_root_ext_info_kind.
+// Keep the measured local ActivationProcessing identity.
 pub const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     (
         "Form",
-        "",
+        "cfg:BusinessProcessObject",
+        "ValueChoice",
+        "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
+    ),
+    (
+        "Form",
+        "cfg:CatalogObject",
+        "ValueChoice",
+        "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
+    ),
+    (
+        "Form",
+        "cfg:ChartOfAccountsObject",
+        "ValueChoice",
+        "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
+    ),
+    (
+        "Form",
+        "cfg:ChartOfCalculationTypesObject",
+        "ValueChoice",
+        "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
+    ),
+    (
+        "Form",
+        "cfg:ChartOfCharacteristicTypesObject",
+        "ValueChoice",
+        "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
+    ),
+    (
+        "Form",
+        "cfg:DataProcessorObject",
+        "ValueChoice",
+        "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
+    ),
+    (
+        "Form",
+        "cfg:DocumentObject",
+        "ValueChoice",
+        "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
+    ),
+    (
+        "Form",
+        "cfg:ExchangePlanObject",
+        "ValueChoice",
+        "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
+    ),
+    (
+        "Form",
+        "cfg:TaskObject",
         "ValueChoice",
         "0bf5cb1e-85d7-4344-8e8e-e8e131006339",
     ),
@@ -457,13 +470,13 @@ pub const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "Form",
-        "",
+        "cfg:ReportObject",
         "AfterComposeResult",
         "b634e40b-c7cd-471b-9d2d-03406a7ee2b2",
     ),
     (
         "Form",
-        "",
+        "cfg:TaskObject",
         "BeforeExecute",
         "ea0a9886-1607-44fe-a446-2cc57548f57d",
     ),
@@ -475,7 +488,7 @@ pub const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "Form",
-        "",
+        "cfg:BusinessProcessObject",
         "BeforeStart",
         "36205ca4-af87-4708-b594-00ffb647b887",
     ),
@@ -505,7 +518,7 @@ pub const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "Form",
-        "",
+        "cfg:ReportObject",
         "OnComposeResult",
         "acb39a89-2fa6-4a11-a764-5597b67f5fff",
     ),
@@ -517,7 +530,7 @@ pub const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "Form",
-        "",
+        "cfg:ReportObject",
         "OnSettingsChange",
         "58a9c022-69bc-495e-aab1-32be2210fb79",
     ),
@@ -1522,6 +1535,12 @@ pub const FORM_EVENT_UUIDS: &[(&str, &str, &str, &str)] = &[
     (
         "Form",
         "cfg:ChartOfAccountsObject",
+        "BeforeWrite",
+        "9cc34712-da5f-4faa-a653-343d2085fbe8",
+    ),
+    (
+        "Form",
+        "cfg:ChartOfAccountsObject",
         "BeforeWriteAtServer",
         "bf0ac0e1-bcbb-4dfe-8fc4-0b1923b461a6",
     ),
@@ -1629,13 +1648,32 @@ mod tests {
 
     #[test]
     fn every_event_uuid_entry_is_canonical_and_roundtrips() {
+        let mut keys = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeMap::new();
         for &(owner, class, name, uuid) in FORM_EVENT_UUIDS {
+            assert!(keys.insert((owner, class, name)), "{owner} {class} {name}");
             assert!(
                 is_canonical_uuid(uuid),
                 "non-canonical UUID {uuid} for ({owner}, {class}, {name})"
             );
             assert_eq!(form_event_uuid(owner, class, name), Some(uuid));
             assert_eq!(form_event_uuid(owner, class, uuid), Some(uuid));
+            // Raw UUID spellings are aliases for unbound events.
+            if name == uuid {
+                continue;
+            }
+            assert_eq!(*names.entry(uuid).or_insert(name), name);
+            let read = match owner {
+                "Form" => form_event_name_from_identifier(uuid),
+                "Table" => form_child_event_name_from_identifier(uuid)
+                    .or_else(|| form_general_event_name_from_identifier(uuid)),
+                _ if uuid == FIELD_ON_CHANGE_EVENT_UUID => {
+                    form_child_event_name_from_identifier(uuid)
+                }
+                _ => form_child_collection_event_name(owner, uuid),
+            };
+            assert_eq!(read, Some(name), "{owner} {uuid}");
+            assert_eq!(form_event_uuid(owner, class, read.unwrap()), Some(uuid));
         }
     }
 
@@ -1662,98 +1700,25 @@ mod tests {
         );
     }
 
-    /// Every event the writer can place reads back under the name it was
-    /// placed by, for the owner it was placed for.
-    ///
-    /// The reading tables (`form_event_name_from_identifier` for the form root
-    /// and an item's own record, `form_child_collection_event_name` for an
-    /// item's option-bag collection) and the writing table (`FORM_EVENT_UUIDS`)
-    /// are two directions of one fact, and each was kept by hand: a uuid the
-    /// writer knew and the reader did not exported as a bare identifier, and a
-    /// uuid the reader knew and the writer did not refused the form. This walks
-    /// the writing table and asks the reading side for the same name back.
-    ///
-    /// Two kinds of row are not read back as a name, and both are deliberate:
-    /// the `name == uuid` rows, which are the identifiers the platform writes
-    /// for an event it declines to name, and a named row whose owner also holds
-    /// such an identifier row for the same uuid (`Table`'s `BeforeAddRow`,
-    /// `BeforeDeleteRow`, `BeforeEditEnd`) -- the identifier row is what the
-    /// reader answers there, by design.
     #[test]
-    fn every_writable_event_reads_back_under_its_own_name() {
-        let identifier_rows = FORM_EVENT_UUIDS
-            .iter()
-            .filter(|(_, _, name, uuid)| name.eq_ignore_ascii_case(uuid))
-            .map(|(owner, _, _, uuid)| (*owner, *uuid))
-            .collect::<Vec<_>>();
-        for &(owner, class, name, uuid) in FORM_EVENT_UUIDS {
-            if identifier_rows.iter().any(|(row_owner, row_uuid)| {
-                *row_owner == owner && row_uuid.eq_ignore_ascii_case(uuid)
-            }) {
-                assert_eq!(form_event_uuid(owner, class, uuid), Some(uuid));
-                continue;
-            }
-            let read_back = if owner == "Form" {
-                form_event_name_from_identifier(uuid)
-            } else {
-                form_child_collection_event_name(owner, uuid)
-                    .or_else(|| form_child_event_name_from_identifier(uuid))
-            };
-            assert_eq!(
-                read_back,
-                Some(name),
-                "{uuid} of ({owner}, {class}) is written as {name} and read back as {read_back:?}"
-            );
-        }
-    }
-
-    /// The two root events the platform names and both tables lacked.
-    #[test]
-    fn reopen_from_other_server_events_have_their_names() {
-        for (uuid, name) in [
-            (
-                "07884f97-281c-45ed-bb58-b1df2529c968",
-                "BeforeReopenFromOtherServer",
-            ),
-            (
-                "14e2ecfe-38f1-402c-8107-44c13851e739",
-                "OnReopenFromOtherServer",
-            ),
+    fn extension_events_require_their_main_attribute() {
+        for (name, family) in [
+            ("BeforeExecute", "TaskObject"),
+            ("BeforeStart", "BusinessProcessObject"),
+            ("ValueChoice", "DocumentObject"),
+            ("OnComposeResult", "ReportObject"),
+            ("AfterComposeResult", "ReportObject"),
+            ("OnSettingsChange", "ReportObject"),
         ] {
-            assert_eq!(form_event_name_from_identifier(uuid), Some(name));
-            assert_eq!(form_event_uuid("Form", "", name), Some(uuid));
-            assert_eq!(
-                form_event_layout_identifiers(name),
-                vec![name, uuid],
-                "an existing layout entry stored under {uuid} is kept only if {name} names it"
-            );
+            let class = format!("cfg:{family}");
+            let id = form_event_uuid("Form", &class, name).unwrap();
+            assert!(form_root_event_extension_owns(id, Some(family)));
+            assert!(!form_root_event_extension_owns(id, None));
+            assert!(!form_root_event_extension_owns(id, Some("ConstantsSet")));
+            assert_eq!(form_event_uuid("Form", "cfg:ConstantsSet", name), None);
+            assert_eq!(form_event_uuid("InputField", &class, name), None);
         }
-    }
-
-    /// The item events the platform names and both tables lacked: one
-    /// `SpreadSheetDocumentField` event and two `GanttChartField` ones.
-    #[test]
-    fn spreadsheet_and_gantt_item_events_have_their_names() {
-        for (owner, uuid, name) in [
-            (
-                "SpreadSheetDocumentField",
-                "b4fef3a2-96cf-4516-9d34-bb5e2b6f6c37",
-                "AfterWrite",
-            ),
-            (
-                "GanttChartField",
-                "cb9edbbe-3f19-4173-b664-e2cfe2c4b7e7",
-                "OnActivateValue",
-            ),
-            (
-                "GanttChartField",
-                "ebd6ed3f-b3f2-4918-aad3-56bddfc7aa40",
-                "BeforeExpand",
-            ),
-        ] {
-            assert_eq!(form_child_collection_event_name(owner, uuid), Some(name));
-            assert_eq!(form_child_event_name_from_identifier(uuid), Some(name));
-            assert_eq!(form_event_uuid(owner, "", name), Some(uuid));
-        }
+        assert_eq!(form_event_uuid("ChartField", "", "OnActivateValue"), None);
+        assert_eq!(form_event_uuid("InputField", "", "AfterWrite"), None);
     }
 }
