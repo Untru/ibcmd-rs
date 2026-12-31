@@ -3647,7 +3647,8 @@ mod mxl_source_asset_tests {
     use super::*;
 
     #[test]
-    fn absolute_template_font_scale_follows_configuration_mode() {
+    fn absolute_template_font_scale_follows_origin_and_configuration_mode() {
+        use super::super::SourceOrigin::{Infobase, Standalone};
         use super::super::template_font_scale;
         use super::super::tests::configuration_properties_row;
         use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
@@ -3670,15 +3671,20 @@ mod mxl_source_asset_tests {
                 let body = body.replace(record, &replacement);
                 let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
                 let blob = deflate_bytes(plain.as_bytes()).unwrap();
-                for (version, stored, omit_default) in [
-                    (V2_20, "1", true),
-                    (V2_21, "1", true),
-                    (V2_22, "80306", true),
-                    (V2_20, "80307", false),
-                    (V2_21, "80307", false),
-                    (V2_22, "80307", false),
-                    (V2_20, "80316", false),
-                    (V2_20, "0", false),
+                for (origin, version, stored, omit) in [
+                    (Infobase, V2_20, "1", scale == 100),
+                    (Infobase, V2_21, "1", scale == 100),
+                    (Infobase, V2_22, "80306", scale == 100),
+                    (Standalone, V2_20, "1", mask == 63),
+                    (Standalone, V2_21, "1", mask == 63),
+                    (Standalone, V2_22, "80306", mask == 63),
+                    (Infobase, V2_20, "80307", false),
+                    (Infobase, V2_21, "80307", false),
+                    (Infobase, V2_22, "80307", false),
+                    (Standalone, V2_20, "80307", false),
+                    (Infobase, V2_20, "80316", false),
+                    (Infobase, V2_20, "0", false),
+                    (Standalone, V2_20, "0", false),
                 ] {
                     let root = configuration_properties_row(68, 61, &[(26, stored)]);
                     let xml = extract_moxel_source_asset_xml(
@@ -3686,11 +3692,11 @@ mod mxl_source_asset_tests {
                         &BTreeMap::new(),
                         &BTreeMap::new(),
                         MoxelChartSeriesAutomaticName::Stored,
-                        template_font_scale(&[root], version),
+                        template_font_scale(origin, &[root], version),
                         Path::new("Templates/Example/Ext/Template.xml"),
                     )
                     .unwrap();
-                    let suffix = if omit_default && scale == 100 {
+                    let suffix = if omit {
                         String::new()
                     } else {
                         format!(r#" scale="{scale}""#)

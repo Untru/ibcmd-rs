@@ -44,7 +44,7 @@ pub use base_snapshot::{
 use sha1::{Digest, Sha1};
 
 use super::{
-    BinaryConfigRow, DirectStorageExportRecord, StorageImageSourceExportReport,
+    BinaryConfigRow, DirectStorageExportRecord, SourceOrigin, StorageImageSourceExportReport,
     config_row_from_binary, export_direct_storage_rows_to_source, inflate_raw_deflate,
 };
 use crate::legacy_version::InfobaseConfigSourceVersion;
@@ -1387,6 +1387,7 @@ pub fn export_extension_image_to_source(
         .collect::<Result<Vec<_>>>()?;
     export_extension_records_to_source(
         records,
+        SourceOrigin::Infobase,
         image.source_profile().map(|p| p.as_str().to_owned()),
         plan.physical_entries(),
         output_dir,
@@ -1466,6 +1467,7 @@ pub fn export_active_extension_rows_to_source(
     let physical_entries = records.len();
     export_extension_records_to_source(
         records,
+        SourceOrigin::Infobase,
         Some(source_profile.to_owned()),
         physical_entries,
         output_dir,
@@ -1562,6 +1564,7 @@ pub fn export_extension_entries_with_base_to_source(
         .collect();
     let mut report = export_extension_records_to_source(
         records,
+        SourceOrigin::Standalone,
         Some(source_profile.to_owned()),
         physical_entries,
         output_dir,
@@ -1596,6 +1599,7 @@ pub fn export_extension_entries_with_base_to_source(
 #[allow(clippy::too_many_arguments)]
 fn export_extension_records_to_source(
     source_records: Vec<(DirectStorageExportRecord, Vec<u8>)>,
+    origin: SourceOrigin<'_>,
     source_profile: Option<String>,
     physical_entries: usize,
     output_dir: &Path,
@@ -1723,7 +1727,7 @@ fn export_extension_records_to_source(
         // The extended configuration is resolved through this module's
         // ExtensionContext base provider, not through the .cfe export's
         // foreign references.
-        None,
+        origin,
         write_dump_info,
         None,
     );
@@ -2797,6 +2801,7 @@ mod tests {
         }
         let report = export_extension_records_to_source(
             records,
+            SourceOrigin::Standalone,
             None,
             4,
             &out,

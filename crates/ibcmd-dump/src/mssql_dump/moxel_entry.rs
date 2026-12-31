@@ -97,22 +97,38 @@ pub fn try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
     )
 }
 
-// Native export reads the mode applied to the base. We use the mode of
-// the configuration being exported, including when it has not been applied.
-// For extensions we use the extension's own mode when available. Native
-// behavior for extensions has not been measured.
 pub(super) fn template_font_scale(
+    origin: super::SourceOrigin<'_>,
     rows: &[super::MetadataTextRow],
     source_version: super::InfobaseConfigSourceVersion,
 ) -> AbsoluteFontScale {
+    use super::SourceOrigin;
     use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 
+    let old_mode_policy = match origin {
+        SourceOrigin::Infobase => AbsoluteFontScale::OmitDefault,
+        // A CF cannot tell us whether the source base had been applied.
+        // Preserve the XML author's choice when the record encodes it.
+        SourceOrigin::Standalone => AbsoluteFontScale::PreserveMask,
+        // EPF/ERF packages have no configuration mode.
+        SourceOrigin::External(_) => {
+            return if source_version == super::InfobaseConfigSourceVersion::V2_22 {
+                AbsoluteFontScale::ExternalExplicit
+            } else {
+                AbsoluteFontScale::PreserveMask
+            };
+        }
+    };
+    // Native export uses the applied mode. The effective rows may already
+    // include a prepared configuration and carry no separate applied mode.
+    // Use the exported mode here, including an extension's own mode
+    // (native extension behavior has not been measured).
     if super::template_compatibility_mode_from_texts(rows, source_version)
         .as_deref()
         .and_then(Compat::parse)
         .is_some_and(|mode| mode < Compat(8, 3, 7))
     {
-        AbsoluteFontScale::OmitDefault
+        old_mode_policy
     } else {
         AbsoluteFontScale::Stored
     }
