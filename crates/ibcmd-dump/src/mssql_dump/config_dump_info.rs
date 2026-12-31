@@ -513,9 +513,8 @@ fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<Co
     Ok(parse_main_versions(text, false)?.1)
 }
 
-/// The same measured pair layout serves generation-id, including the
-/// native uncounted tail. Its stricter read checks are opt-in and do not
-/// change the existing export/manifest path.
+/// Generation and reference checks require unambiguous names, including
+/// those in the native uncounted tail.
 fn parse_main_versions(
     text: &str,
     require_complete: bool,
@@ -728,12 +727,16 @@ pub fn validate_effective_inventory(blob: &[u8], names: &BTreeSet<String>) -> Re
     validate_versions_inventory(&versions, names, origin)
 }
 
-pub(super) fn read_effective_generation(blob: &[u8], names: &BTreeSet<String>) -> Result<Uuid> {
+fn complete_main_versions(blob: &[u8]) -> Result<(Uuid, Vec<ConfigVersionEntry>)> {
     let plain = ibcmd_restructure::configuration_service::inflate_complete_row(blob)
         .context("Config versions is not a complete stored row")?;
     ibcmd_restructure::brace::parse_row_strict(&plain).context("Config versions framing")?;
     let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
-    let (generation, versions) = parse_main_versions(text, true)?;
+    parse_main_versions(text, true)
+}
+
+pub(super) fn read_effective_generation(blob: &[u8], names: &BTreeSet<String>) -> Result<Uuid> {
+    let (generation, versions) = complete_main_versions(blob)?;
     let origin = VersionsBlobOrigin::MssqlConfigTable;
     let versions = without_unstored_nil_versions(versions, names);
     validate_versions_inventory(&versions, names, origin)?;
@@ -758,14 +761,37 @@ pub fn validate_ordinary_inventory(blob: &[u8], names: &BTreeSet<String>) -> Res
 /// A standalone CF carries the complete archive inventory, including service
 /// rows under the CF-specific manifest rules. Validate its own framing and
 /// all entry identities before an atomic source export recognizes them.
-pub(super) fn validate_cf_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
-    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(blob)?;
-    ibcmd_restructure::brace::parse_row_strict(&plain).context("CF versions framing")?;
-    let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
-    let (_, versions) = parse_main_versions(text, true)?;
-    let origin = VersionsBlobOrigin::CfStorageImage;
-    let versions = without_unstored_nil_versions(versions, names);
-    validate_versions_inventory(&versions, names, origin)
+#[doc(hidden)]
+pub fn validate_cf_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
+    check_reference_inventory(Some(blob), names, VersionsBlobOrigin::CfStorageImage, true)?;
+    Ok(())
+}
+
+/// A missing listed row invalidates the snapshot. An extra physical row
+/// prevents proving absence, even where ConfigDumpInfo is optional and the
+/// exporter can still resolve references by name.
+pub(super) fn check_reference_inventory(
+    versions_blob: Option<&[u8]>,
+    names: &BTreeSet<String>,
+    origin: VersionsBlobOrigin,
+    require_exact: bool,
+) -> Result<bool> {
+    let Some(blob) = versions_blob else {
+        if require_exact || names.contains(STAGE_INVENTORY_ROW) {
+            bail!("full Config export has no versions row");
+        }
+        // Unversioned inputs can still supply names for positive lookups.
+        return Ok(false);
+    };
+    let (_, mut versions) = complete_main_versions(blob)?;
+    // The native empty deletion marker can have a nil stamp and no row.
+    // Stored application bodies can also have nil stamps, so the broader
+    // ConfigDumpInfo filter cannot establish their absence.
+    let nil = config_version(Uuid::nil());
+    versions.retain(|entry| {
+        entry.id != OPTIONAL_SERVICE_NAME || entry.version != nil || names.contains(&entry.id)
+    });
+    compare_versions_inventory(&versions, names, origin, require_exact)
 }
 
 fn validate_versions_inventory(
@@ -773,10 +799,23 @@ fn validate_versions_inventory(
     file_names: &BTreeSet<String>,
     origin: VersionsBlobOrigin,
 ) -> Result<()> {
+    compare_versions_inventory(versions, file_names, origin, true)?;
+    Ok(())
+}
+
+fn compare_versions_inventory(
+    versions: &[ConfigVersionEntry],
+    file_names: &BTreeSet<String>,
+    origin: VersionsBlobOrigin,
+    require_exact: bool,
+) -> Result<bool> {
     let version_names = listed_names(versions, origin);
     let manifest_names = manifest_names(file_names.iter().map(String::as_str));
     if version_names == manifest_names {
-        return Ok(());
+        return Ok(true);
+    }
+    if !require_exact && version_names.is_subset(&manifest_names) {
+        return Ok(false);
     }
 
     let missing = manifest_names
@@ -1487,6 +1526,25 @@ mod tests {
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(text.as_bytes()).unwrap();
         encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn extra_rows_prevent_proof_even_when_the_manifest_is_optional() {
+        let row = versions_row(&["kept"]);
+        let names = ["root", "version", "versions", "kept", "extra.0"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        let check = |required| {
+            check_reference_inventory(
+                Some(&row),
+                &names,
+                VersionsBlobOrigin::CfStorageImage,
+                required,
+            )
+        };
+        assert!(!check(false).unwrap());
+        assert!(check(true).unwrap_err().to_string().contains("extra.0"));
     }
 
     #[test]
