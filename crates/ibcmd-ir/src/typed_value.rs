@@ -634,7 +634,9 @@ fn project_data_path(
                 }
                 let name = match field_target(base, uuid, resolver) {
                     Ok(Some(name)) => name,
-                    Ok(None) => return Ok(raw()),
+                    // Only a single missing segment has a measured raw spelling.
+                    Ok(None) if segments.len() == 1 => return Ok(raw()),
+                    Ok(None) => return Err(invalid_field(base, uuid).into()),
                     Err(_) if resolver.allow_raw_unresolved_db_refs() => return Ok(raw()),
                     Err(error) => return Err(error),
                 };

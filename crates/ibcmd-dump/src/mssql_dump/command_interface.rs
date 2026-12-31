@@ -411,12 +411,16 @@ pub(super) fn parse_command_interface_command_name_field(
             let uuid = uuid.trim();
             // The zero code can name a command or its standard-command owner.
             // Keep the existing raw spelling for other, unmeasured codes.
-            if code == COMMAND_INTERFACE_UUID_CODE
-                && !command_refs.contains_key(uuid)
-                && !metadata_refs.contains_key(uuid)
-                && names.and_then(|index| index.absent_object(uuid)) == Some(false)
-            {
-                return None;
+            if code == COMMAND_INTERFACE_UUID_CODE && !information_register_uuid_is_zero(uuid) {
+                if let Some(name) = names.and_then(|index| index.command_name(uuid)) {
+                    return Some(name.to_owned());
+                }
+                if !command_refs.contains_key(uuid)
+                    && !metadata_refs.contains_key(uuid)
+                    && names.is_some_and(|index| index.known_object(uuid))
+                {
+                    return None;
+                }
             }
             Some(command_interface_command_name(
                 code,

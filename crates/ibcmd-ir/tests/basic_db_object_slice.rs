@@ -1927,6 +1927,40 @@ fn characteristic_fields_use_their_own_source_even_for_relative_markers() {
 }
 
 #[test]
+fn absent_field_in_a_live_section_keeps_the_section_error() {
+    use ibcmd_ir::ir::RefResolver;
+    use ibcmd_ir::typed_value::{OwnerContext, decode_data_path, encode_data_path};
+    const SECTION: &str = "10000000-0000-4000-8000-000000000201";
+    const FIELD: &str = "10000000-0000-4000-8000-000000000221";
+    const NAME: &str = "Catalog.Items.TabularSection.Lines";
+    struct Names;
+    impl RefResolver for Names {
+        fn uuid_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn name_of(&self, uuid: &str) -> Option<&str> {
+            (uuid == SECTION).then_some(NAME)
+        }
+        fn absent_object(&self, uuid: &str) -> Option<bool> {
+            Some(uuid == FIELD)
+        }
+    }
+    let owner = OwnerContext {
+        kind: "Catalog",
+        full_name: "Catalog.Items",
+    };
+    let stored = encode_data_path(&format!("0:{SECTION}/0:{FIELD}"), &Names).unwrap();
+    let error = decode_data_path(&stored, owner, &Names).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<InvalidWireValue>(),
+        Some(&InvalidWireValue::FieldReference {
+            owner: NAME.into(),
+            target: FIELD.into(),
+        })
+    );
+}
+
+#[test]
 fn external_dimension_paths_and_accounting_classes_remain_raw() {
     use ibcmd_ir::typed_value::{OwnerContext, decode_data_path, encode_data_path};
     let mut resolver = MapResolver::default();

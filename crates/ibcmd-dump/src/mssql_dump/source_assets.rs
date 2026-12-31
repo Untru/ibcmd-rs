@@ -2437,9 +2437,7 @@ fn write_source_asset_inner(
     let output_dir = context.output_dir;
     let mut diagnostics = Vec::new();
     let mut opaque_not_emitted = false;
-    let names = context
-        .model_export
-        .map(super::model_export::ModelExport::names);
+    let mut references = super::AssetReferences::new(Some(context.asset_names));
     match &asset.kind {
         SourceAssetKind::ExtPicture => {
             let picture = extract_ext_picture(bytes).with_context(|| {
@@ -3272,7 +3270,9 @@ fn write_source_asset_inner(
             let xml = format_predefined_data_xml(
                 *model,
                 &items,
-                names,
+                context
+                    .model_export
+                    .map(super::model_export::ModelExport::names),
                 context.predefined_item_refs,
                 chart_names.as_ref(),
             )
@@ -3298,7 +3298,7 @@ fn write_source_asset_inner(
                 bytes,
                 context.role_rights_object_refs,
                 context.field_refs,
-                names,
+                &mut references,
             )
             .with_context(|| {
                 format!(
@@ -3325,7 +3325,7 @@ fn write_source_asset_inner(
                 context.command_refs,
                 context.metadata_refs,
                 context.subsystem_refs,
-                names,
+                Some(context.asset_names),
             )
             .with_context(|| {
                 format!(
@@ -3361,7 +3361,7 @@ fn write_source_asset_inner(
                 context.type_index,
                 context.metadata_order,
                 base,
-                names,
+                &mut references,
             )
             .with_context(|| {
                 format!(
@@ -3582,6 +3582,9 @@ fn write_source_asset_inner(
         }
     }
 
+    if let Some(warning) = references.warning(&asset.primary_path) {
+        eprintln!("{warning}");
+    }
     if opaque_not_emitted {
         Ok(WrittenSourceAsset::OpaqueNotEmitted {
             primary_path: asset.primary_path.clone(),

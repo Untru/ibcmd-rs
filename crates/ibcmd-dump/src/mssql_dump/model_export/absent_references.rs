@@ -19,9 +19,10 @@ use ibcmd_metadata_model::metadata_model::{
     xml::{Element, parse_element_tree},
 };
 
-const DIALECTS: [(InfobaseConfigSourceVersion, ProfileId); 2] = [
+const DIALECTS: [(InfobaseConfigSourceVersion, ProfileId); 3] = [
     (InfobaseConfigSourceVersion::V2_20, ProfileId::V8_3_27),
     (InfobaseConfigSourceVersion::V2_21, ProfileId::V8_5_1),
+    (InfobaseConfigSourceVersion::V2_22, ProfileId::V8_5_4),
 ];
 const ROOT: &str = "20000000-0000-4000-8000-000000000000";
 const CATALOG: &str = "20000000-0000-4000-8000-000000000001";
@@ -64,11 +65,7 @@ fn configuration_with_properties(
         );
         children.push_str(&format!("<{kind}>{name}</{kind}>"));
     }
-    let mode = if version == InfobaseConfigSourceVersion::V2_20 {
-        "Version8_3_27"
-    } else {
-        "Version8_5_1"
-    };
+    let mode = ibcmd_platform_spec::platform::of_xml_dialect(dialect).compatibility_mode();
     let xml = format!(
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{dialect}">
         <Configuration uuid="{ROOT}"><Properties><Name>Example</Name>
@@ -1106,7 +1103,7 @@ fn named_value_owner(
     if kind == Kind::Enum {
         let mut child = IrObject::new(Kind::EnumValue, LIVE);
         child.set(F_NAME, IrValue::Str(value.into()));
-        if profile == ProfileId::V8_5_1 {
+        if profile != ProfileId::V8_3_27 {
             child.set(
                 ibcmd_format_schema::enum_object::F_ENUM_VALUE_COLOR,
                 IrValue::Str("auto".into()),
@@ -1921,6 +1918,18 @@ fn interface_visibility_and_placement_preserve_absent_command_ids() -> Result<()
             version,
             &[configuration(version, &[("CommonCommand", "Lost", GONE)])?],
         )?;
+        for id in [OTHER, NIL] {
+            let field = format!("{{0,{id}}}");
+            assert_eq!(
+                parse_command_interface_command_name_field(
+                    &field,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    Some(incomplete.names()),
+                ),
+                Some(format!("0:{id}"))
+            );
+        }
         assert!(
             parse_command_interface_blob_with_subsystem_refs(
                 &blob,
@@ -1931,6 +1940,138 @@ fn interface_visibility_and_placement_preserve_absent_command_ids() -> Result<()
             )
             .is_none()
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn external_source_commands_keep_the_owner_chain_in_interfaces_and_rights() -> Result<()> {
+    use ibcmd_ir::db_object_codec::encode_owned_command_item;
+    use ibcmd_metadata_model::metadata_model::external_data_source_children as eds;
+
+    let root = parse_row(include_bytes!(
+        "../../../../../tests/fixtures/eds-matrix/root.txt"
+    ))?;
+    let source = object_names("ExternalDataSource", &root)?;
+    for (version, profile) in DIALECTS {
+        let mut rows = vec![
+            configuration(
+                version,
+                &[(
+                    "ExternalDataSource",
+                    source.full_name.split_once('.').unwrap().1,
+                    &source.uuid,
+                )],
+            )?,
+            descriptor_row(source.uuid.clone(), &root),
+        ];
+        let mut commands = Vec::new();
+        let mut hidden = Vec::new();
+        for (kind, id, bytes) in [
+            (
+                Kind::ExternalDataSourceTable,
+                ATTRIBUTE,
+                include_bytes!("../../../../../tests/fixtures/eds-matrix/table.txt").as_slice(),
+            ),
+            (
+                Kind::ExternalDataSourceCube,
+                OTHER,
+                include_bytes!("../../../../../tests/fixtures/eds-matrix/cube.txt").as_slice(),
+            ),
+            (
+                Kind::ExternalDataSourceCubeDimensionTable,
+                LIVE,
+                include_bytes!("../../../../../tests/fixtures/eds-matrix/dimension.txt").as_slice(),
+            ),
+        ] {
+            let mut tree = parse_row(bytes)?;
+            if kind == Kind::ExternalDataSourceCubeDimensionTable {
+                hidden.extend(eds::dimension_table_builtin_field_ids_from_row(&tree)?);
+            }
+            let spec = db_wire_spec(kind).unwrap();
+            let (class, command_kind, wrapper) = spec
+                .collections
+                .iter()
+                .find_map(|entry| match entry.kind {
+                    basic_db_object::DbCollectionKind::Commands {
+                        kind,
+                        owner_wrapper,
+                    } => Some((entry.class_uuid, kind, owner_wrapper)),
+                    _ => None,
+                })
+                .unwrap();
+            let mut command = object(command_kind, profile, id, "Run")?;
+            command.set(
+                ibcmd_format_schema::common_command::F_GROUP,
+                IrValue::Ref(String::new()),
+            );
+            let item =
+                encode_owned_command_item(&command, wrapper, profile, &MapResolver::default())?;
+            let collection = tree
+                .as_list_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|node| {
+                    node.as_list()
+                        .and_then(|list| list.first())
+                        .and_then(Brace::as_atom)
+                        == Some(class)
+                })
+                .unwrap();
+            *collection = Brace::List(vec![Brace::uuid(class), Brace::num(1), item]);
+            let (owner, _) =
+                ibcmd_metadata_model::metadata_model::export::names::own_header(&tree).unwrap();
+            commands.push((id, owner.clone()));
+            rows.push(descriptor_row(owner, &tree));
+        }
+        let model = full_model(version, &rows)?;
+        let names = model.names();
+        assert_eq!(names.absent_object(GONE), Some(true));
+        assert_eq!(names.command_name(&source.uuid), None);
+        for id in hidden {
+            assert_eq!(names.absent_object(&id), Some(false));
+        }
+        let empty = BTreeMap::new();
+        for (id, owner) in commands {
+            let expected = format!("{}.Command.Run", names.name(&owner).unwrap());
+            assert_eq!(names.name(id), Some(expected.as_str()));
+            assert_eq!(names.command_name(id), Some(expected.as_str()));
+            assert_eq!(names.absent_object(id), Some(false));
+            let body = format!(r#"{{7,1,1,{{0,{id}}},{{0,{{0,{{"B",1}},0}}}},0,0,0,0,0}}"#);
+            let interface = parse_command_interface_blob_with_subsystem_refs(
+                &ibcmd_module_blob::deflate_raw(body.as_bytes())?,
+                &empty,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                Some(names),
+            )
+            .unwrap();
+            let xml = format_command_interface_xml(&interface);
+            let interface = parse_element_tree(xml.as_bytes())?;
+            assert_eq!(
+                interface
+                    .path(&["CommandsVisibility", "Command"])
+                    .unwrap()
+                    .attr("name"),
+                Some(expected.as_str())
+            );
+            let body = format!(
+                "{{10,{{1,{{{{1,{id},0,0}},{{0,aa6448f2-be0f-42ea-ba26-1af7f52b5b65,1}}}}}},{{0}},0,0,0,4294967295}}"
+            );
+            let rights = parse_role_rights_for_export(
+                &ibcmd_module_blob::deflate_raw(body.as_bytes())?,
+                &empty,
+                &empty,
+                &mut AssetReferences::new(Some(names)),
+            )
+            .unwrap();
+            let xml = format_role_rights_xml(&rights);
+            let rights = parse_element_tree(xml.as_bytes())?;
+            assert_eq!(
+                rights.child("object").unwrap().child_text("name"),
+                Some(expected.as_str())
+            );
+        }
     }
     Ok(())
 }
@@ -2001,7 +2142,7 @@ fn style_omits_only_absent_keys_and_detaches_colors_when_the_default_is_gone() -
                 extract_style_body_with_model(blob, &refs, &BTreeMap::new(), version, Some(&model))
             };
             check(&render(&packed.blob)?, &raw)?;
-            if version == InfobaseConfigSourceVersion::V2_21 {
+            if version != InfobaseConfigSourceVersion::V2_20 {
                 let changed = xml.replace(&raw, &format!("0:{SUBSYSTEM}"));
                 let patched = patch(&packed.blob, changed.as_bytes(), None)?;
                 check(&render(&patched.blob)?, &format!("0:{SUBSYSTEM}"))?;
@@ -2033,7 +2174,39 @@ fn style_omits_only_absent_keys_and_detaches_colors_when_the_default_is_gone() -
 }
 
 #[test]
+fn partial_asset_inventory_keeps_declarations_rows_and_inline_children() -> Result<()> {
+    let assets = BTreeMap::from([(
+        format!("{COMMON}.0"),
+        SourceAsset {
+            primary_path: "Roles/User/Ext/Rights.xml".into(),
+            kind: SourceAssetKind::RoleRights,
+        },
+    )]);
+    for (version, profile) in DIALECTS {
+        let rows = [
+            configuration(
+                version,
+                &[("Catalog", "Items", CATALOG), ("Role", "Missing", LIVE)],
+            )?,
+            catalog(profile, TYPE, GONE)?,
+            binary_row(OTHER, vec![0xff]),
+        ];
+        let files = rows.iter().map(|row| row.file_name.clone()).collect();
+        let (audit, _) = audit_for_model(&rows, false);
+        let names = asset_names(None, &files, &audit.rows, None, &assets);
+        let mut refs = AssetReferences::new(Some(&names));
+        for id in [LIVE, OTHER, ATTRIBUTE] {
+            assert!(!refs.omit(id), "{id}");
+        }
+        assert!(refs.omit(GONE));
+        assert!(refs.warning(Path::new("Rights.xml")).is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn rights_and_exchange_content_refuse_unreadable_targets() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
     use ibcmd_ir::brace_codec::encode_role_row;
     let resolver = MapResolver::default();
     let grant = |id, marker| {
@@ -2070,6 +2243,14 @@ fn rights_and_exchange_content_refuse_unreadable_targets() -> Result<()> {
             asset_row(COMMON, "0", &rights)?,
             asset_row(OTHER, "1", &content)?,
         ];
+        let selected_out = TestScratch::new("selected-role");
+        let mut selected = stream_args(&selected_out.join("export"), version)?;
+        selected
+            .file_names
+            .extend([COMMON.into(), format!("{COMMON}.0")]);
+        dump_config_with(&selected, stream_hooks(snapshot(&rows)?))?;
+        let xml = std::fs::read(selected.output_dir.join("Roles/User/Ext/Rights.xml"))?;
+        assert!(parse_element_tree(&xml)?.child("object").is_none());
         let out = TestScratch::new("absent-content");
         dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
         for (path, root_name, child) in [
@@ -2087,27 +2268,60 @@ fn rights_and_exchange_content_refuse_unreadable_targets() -> Result<()> {
         }
         let incomplete = full_model(
             version,
-            &[configuration(version, &[("Catalog", "Lost", GONE)])?],
+            &[configuration(
+                version,
+                &[("Catalog", "Lost", LIVE), ("Role", "Missing", GONE)],
+            )?],
+        )?;
+        let unrelated = full_model(
+            version,
+            &[configuration(version, &[("Catalog", "Lost", LIVE)])?],
+        )?;
+        let stored = full_model(
+            version,
+            &[configuration(version, &[])?, binary_row(GONE, vec![0xff])],
         )?;
         let empty = BTreeMap::new();
-        for names in [None, Some(incomplete.names())] {
-            assert!(
-                parse_role_rights_for_export(
-                    &ibcmd_module_blob::deflate_raw(rights.as_bytes())?,
-                    &empty,
-                    &empty,
-                    names
-                )
-                .is_none()
-            );
+        let rights = ibcmd_module_blob::deflate_raw(rights.as_bytes())?;
+        let content = ibcmd_module_blob::deflate_raw(content.as_bytes())?;
+        for names in [None, Some(unrelated.names())] {
+            let mut grants = AssetReferences::new(names);
+            let parsed =
+                parse_role_rights_for_export(&rights, &empty, &empty, &mut grants).unwrap();
+            assert!(parsed.objects.is_empty());
+            let mut entries = AssetReferences::new(names);
+            let parsed = parse_exchange_plan_content_blob(
+                &content,
+                &empty,
+                &empty,
+                &BTreeMap::new(),
+                None,
+                &mut entries,
+            )?;
+            assert!(parsed.is_empty());
+            for (refs, file, count) in [(grants, "Rights.xml", 2), (entries, "Content.xml", 1)] {
+                let warning = refs.warning(Path::new(file));
+                if names.is_some() {
+                    let warning = warning.unwrap();
+                    assert!(warning.contains(file));
+                    assert!(warning.contains(&format!("omitted {count}")));
+                    assert!(warning.contains("incomplete name pass"));
+                } else {
+                    assert!(warning.is_none());
+                }
+            }
+        }
+        for names in [incomplete.names(), stored.names()] {
+            let mut refs = AssetReferences::new(Some(names));
+            assert!(parse_role_rights_for_export(&rights, &empty, &empty, &mut refs).is_none());
             assert!(
                 parse_exchange_plan_content_blob(
-                    &ibcmd_module_blob::deflate_raw(content.as_bytes())?,
+                    &content,
                     &empty,
                     &empty,
                     &BTreeMap::new(),
                     None,
-                    names
+                    &mut refs,
                 )
                 .is_err()
             );
@@ -2445,10 +2659,12 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
     for (version, profile) in DIALECTS {
         let root = configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?;
         let mut rows = snapshot(&[root, subsystem(profile, &[GONE])?])?;
-        let service_version = if version == InfobaseConfigSourceVersion::V2_20 {
-            "{{216,0,{80327,0}}}"
-        } else {
-            "{{217,0,{80501,0}}}"
+        let service_version = match version {
+            InfobaseConfigSourceVersion::V2_20 => "{{216,0,{80327,0}}}",
+            InfobaseConfigSourceVersion::V2_21 => "{{217,0,{80501,0}}}",
+            InfobaseConfigSourceVersion::V2_22 => {
+                "{{217,0,{80504,1,{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}}}}"
+            }
         };
         let versions = format!(r#"{{1,3,"",{TYPE},"{ROOT}",{OTHER},"{SUBSYSTEM}",{ATTRIBUTE}}}"#);
         for (name, plain) in [

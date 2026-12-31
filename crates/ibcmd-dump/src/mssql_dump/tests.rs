@@ -17611,7 +17611,7 @@ fn extension_exchange_plan_resolves_base_metadata_content() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         Some(&indexes),
-        None,
+        &mut AssetReferences::new(None),
     )
     .unwrap();
     assert_eq!(items.len(), 1);
@@ -17619,7 +17619,7 @@ fn extension_exchange_plan_resolves_base_metadata_content() {
 }
 
 #[test]
-fn exchange_plan_content_requires_proof_before_omitting_metadata_id() {
+fn exchange_plan_content_omits_unknown_ids_even_without_a_full_inventory() {
     use ibcmd_metadata_model::metadata_model::export::NamePass;
     let missing_id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
     let content = deflate_for_test(format!("{{2,1,{missing_id},0}}").as_bytes());
@@ -17630,11 +17630,11 @@ fn exchange_plan_content_requires_proof_before_omitting_metadata_id() {
             &BTreeMap::new(),
             &BTreeMap::new(),
             None,
-            Some(names),
+            &mut AssetReferences::new(Some(names)),
         )
     };
     let mut names = NameIndex::default();
-    assert!(parse(&names).is_err());
+    assert!(parse(&names).unwrap().is_empty());
     names.set_absent_targets(Default::default(), NamePass::Complete(Default::default()));
     assert!(parse(&names).unwrap().is_empty());
 }
@@ -17657,7 +17657,7 @@ fn exchange_plan_content_reads_the_older_marker() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
-        None,
+        &mut AssetReferences::new(None),
     )
     .unwrap();
     assert_eq!(items.len(), 1);
@@ -17683,7 +17683,7 @@ fn exchange_plan_content_resolves_constant_metadata_refs() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
-        None,
+        &mut AssetReferences::new(None),
     )
     .unwrap();
 

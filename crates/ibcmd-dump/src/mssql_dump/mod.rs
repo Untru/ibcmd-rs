@@ -3117,6 +3117,8 @@ struct DumpRowContext<'a> {
     fail_on_model_fallback: bool,
     /// `--model-export`: descriptors of the modelled kinds go through it.
     model_export: Option<&'a model_export::ModelExport>,
+    /// Asset readers also see positive identities on routes without a full model.
+    asset_names: &'a NameIndex,
     /// ExternalDataSource root/child rows, which carry their own owner chain.
     eds_export: Option<&'a eds_export::EdsExport<'a>>,
     output_dir: &'a Path,
@@ -3918,7 +3920,15 @@ fn dump_table_rows_with_options_mode(
         output
     };
     let mode = configuration_compatibility_mode_from_texts(metadata_texts, source_version);
+    let asset_names = model_export::asset_names(
+        model_export.as_ref(),
+        &file_names_owned,
+        metadata_texts,
+        eds_export.as_ref(),
+        &source_assets,
+    );
     let context = DumpRowContext {
+        asset_names: &asset_names,
         output: &output,
         fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
         model_export: model_export.as_ref(),
@@ -5799,7 +5809,15 @@ fn dump_table_rows_streamed(
         output
     };
     let mode = configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version);
+    let asset_names = model_export::asset_names(
+        model.as_ref(),
+        &file_names,
+        &index_metadata_texts,
+        eds_export.as_ref(),
+        &source_assets,
+    );
     let context = DumpRowContext {
+        asset_names: &asset_names,
         output: &output,
         fail_on_model_fallback: model_writer_enabled && model_export::fail_on_fallback(),
         model_export: model.as_ref().filter(|_| model_writer_enabled),
@@ -7544,13 +7562,53 @@ struct FlowchartBase {
     tab_order: String,
 }
 
+/// Per-asset tally for the two lists that omit unresolved entries even
+/// when a partial inventory cannot prove their absence.
+struct AssetReferences<'a> {
+    names: Option<&'a NameIndex>,
+    omitted: usize,
+}
+
+impl<'a> AssetReferences<'a> {
+    fn new(names: Option<&'a NameIndex>) -> Self {
+        Self { names, omitted: 0 }
+    }
+
+    fn omit(&mut self, id: &str) -> bool {
+        if self.names.is_some_and(|names| names.known_object(id)) {
+            return false;
+        }
+        self.omitted += 1;
+        true
+    }
+
+    fn warning(&self, path: &Path) -> Option<String> {
+        if self.omitted == 0 {
+            return None;
+        }
+        let diagnostic = self.names?.name_pass_diagnostic();
+        (!diagnostic.is_empty()).then(|| {
+            let noun = if self.omitted == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            format!(
+                "warning: {}: omitted {} unresolved {noun}{diagnostic}",
+                path.display(),
+                self.omitted
+            )
+        })
+    }
+}
+
 fn parse_exchange_plan_content_blob(
     bytes: &[u8],
     object_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
     _metadata_order: &BTreeMap<String, usize>,
     base: Option<&extension::ResolvedIndexes>,
-    names: Option<&NameIndex>,
+    references: &mut AssetReferences<'_>,
 ) -> Result<Vec<ExchangePlanContentItem>> {
     let inflated = inflate_raw_deflate(bytes).context("failed to inflate ExchangePlanContent")?;
     let text = String::from_utf8(inflated).context("ExchangePlanContent is not valid UTF-8")?;
@@ -7602,7 +7660,7 @@ fn parse_exchange_plan_content_blob(
             .or_else(|| base.and_then(|index| index.type_index.get(&object_id)))
             .cloned()
         else {
-            if names.and_then(|index| index.absent_object(&object_id)) != Some(true) {
+            if !references.omit(&object_id) {
                 bail!("ExchangePlanContent item {item_index}: no name for uuid {object_id}");
             }
             index += 2;
@@ -14732,6 +14790,8 @@ fn parse_style_body_items(
         let value = entry.get(2)?;
         let value_xml = match entry.get(1)?.trim() {
             StyleBodyLayout::VALUE_COLOR => color(value)?,
+            // Only colours were measured with a deleted default style.
+            // Font and border references retain their normal name resolution.
             StyleBodyLayout::VALUE_FONT => {
                 parse_style_body_font_xml(value, object_refs, layout_8_5_1)?
             }

@@ -4,6 +4,18 @@
 //! routing decision, so the facts live here: a caller compares against a
 //! schema predicate instead of spelling the literal again.
 
+/// Directory for separately stored object bodies.
+pub const BODY_DIRECTORY: &str = "Ext";
+
+/// Is this file a metadata object's own XML (not a body under `Ext`)?
+pub fn is_descriptor_xml(relative: &str) -> bool {
+    let lower = relative.replace('\\', "/").to_ascii_lowercase();
+    lower.ends_with(".xml")
+        && !lower.contains("/ext/")
+        && !lower.starts_with("ext/")
+        && lower != "configdumpinfo.xml"
+}
+
 /// The configuration's own common-template family (`CommonTemplates/`).
 pub const COMMON_TEMPLATE_KIND: &str = "CommonTemplate";
 pub const TEMPLATE_KIND: &str = "Template";

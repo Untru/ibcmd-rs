@@ -129,6 +129,61 @@ fn root_text_row(texts: &[MetadataTextRow]) -> Option<&MetadataTextRow> {
     })
 }
 
+/// Some targeted readers do not build a model. Preserve the identities
+/// they actually saw without enabling the full-export absence policy.
+pub(super) fn asset_names<'a>(
+    model: Option<&'a ModelExport>,
+    files: &BTreeSet<String>,
+    texts: &[MetadataTextRow],
+    eds: Option<&eds_export::EdsExport<'_>>,
+    assets: &BTreeMap<String, SourceAsset>,
+) -> Cow<'a, NameIndex> {
+    if let Some(model) = model {
+        return Cow::Borrowed(model.names());
+    }
+    if !assets.values().any(|asset| {
+        matches!(
+            asset.kind,
+            SourceAssetKind::RoleRights
+                | SourceAssetKind::ExchangePlanContent
+                | SourceAssetKind::CommandInterface
+        )
+    }) {
+        return Cow::Owned(NameIndex::default());
+    }
+    let mut names = eds
+        .map(|export| export.eds_names.clone())
+        .unwrap_or_default();
+    for id in files.iter().filter(|id| !id.contains('.')) {
+        names.note_object(id);
+    }
+    if let Some(root) = root_text_row(texts)
+        && let Ok(tree) = parse_row(root.text.as_bytes())
+    {
+        visit_root_members(&tree, &mut |_, id| names.note_object(id));
+    }
+    for row in texts {
+        names.note_object(&row.file_name);
+        note_unplanned_children(&mut names, row);
+    }
+    Cow::Owned(names)
+}
+
+fn note_unplanned_children(names: &mut NameIndex, row: &MetadataTextRow) {
+    if row.header.is_some() {
+        for child in nested_metadata_headers_from_text(&row.text, &row.file_name) {
+            names.note_object(&child.uuid);
+        }
+    }
+    if may_own_objects(&row.text)
+        && let Ok(tree) = parse_row(row.text.as_bytes())
+    {
+        for (_, id) in owned_objects(&tree) {
+            names.note_object(&id);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The plan.
 
@@ -261,6 +316,8 @@ pub(super) struct ModelPlan {
     /// Owned objects, owners before what they own: (owner, kind, uuid).
     owned: Vec<(String, &'static str, String)>,
     owned_kinds: HashMap<String, &'static str>,
+    /// Declared but not fetched by a partial reader.
+    unfetched_owned: Vec<String>,
 }
 
 impl ModelPlan {
@@ -408,14 +465,17 @@ impl ModelPlan {
             .map(|files| files.iter().map(|id| id.to_ascii_lowercase()).collect());
         let mut owned = Vec::new();
         let mut owned_kinds = HashMap::new();
+        let mut unfetched_owned = Vec::new();
         while let Some((owner, list)) = pending.pop() {
             let list = nested_lists.remove(&owner).unwrap_or(list);
             for (kind, uuid) in list {
                 // Keep missing declarations in a full export. Partial readers
                 // only plan the owned rows they actually fetched.
-                if (full_inventory.is_none() && !raw_by_name.contains_key(uuid.as_str()))
-                    || owned_kinds.contains_key(&uuid)
-                {
+                if full_inventory.is_none() && !raw_by_name.contains_key(uuid.as_str()) {
+                    unfetched_owned.push(uuid);
+                    continue;
+                }
+                if owned_kinds.contains_key(&uuid) {
                     continue;
                 }
                 owned_kinds.insert(uuid.clone(), kind);
@@ -449,6 +509,7 @@ impl ModelPlan {
             kinds,
             owned,
             owned_kinds,
+            unfetched_owned,
         }
     }
 
@@ -1321,6 +1382,16 @@ impl ModelExport {
             }
         }
 
+        // A missing declaration can be the second (or later) failed row.
+        // Keep its identity independently of the first failure diagnostic.
+        for id in plan
+            .kinds
+            .keys()
+            .chain(plan.owned_kinds.keys())
+            .chain(&plan.unfetched_owned)
+        {
+            index.note_object(id);
+        }
         if extension_context.is_none()
             && let Some(inventory) = plan.full_inventory.take()
         {
@@ -1336,6 +1407,15 @@ impl ModelExport {
             }
             let pass = plan.name_pass(&decoded, value_owners, &raw_by_name)?;
             index.set_absent_targets(inventory, pass);
+        } else {
+            for id in raw_by_name.keys().filter(|id| !id.contains('.')) {
+                index.note_object(id);
+            }
+            for row in texts {
+                if plan.kind_of(&row.file_name).is_none() {
+                    note_unplanned_children(&mut index, row);
+                }
+            }
         }
 
         drop(decoded);
@@ -3765,6 +3845,7 @@ mod tests {
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
             full_inventory: None,
+            unfetched_owned: Vec::new(),
             root: None,
             kinds: HashMap::from([
                 (attribute.into(), "CommonAttribute"),
@@ -3812,6 +3893,7 @@ mod tests {
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
             full_inventory: None,
+            unfetched_owned: Vec::new(),
             root: None,
             kinds: HashMap::from([(catalog.into(), "Catalog")]),
             owned: vec![],
@@ -3838,6 +3920,7 @@ mod tests {
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
             full_inventory: None,
+            unfetched_owned: Vec::new(),
             root: None,
             kinds: HashMap::from([(catalog.into(), "Catalog")]),
             owned: vec![
