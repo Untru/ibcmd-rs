@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
 
 use ibcmd_restructure::configuration_service::{
-    inflate_complete_row_bounded, parse_native_database_versions_plain, parse_root_plain,
-    parse_version_plain,
+    ConfigurationVersion, inflate_complete_row_bounded, parse_native_database_versions_plain,
+    parse_root_plain, parse_version_plain,
 };
 use uuid::Uuid;
 
@@ -38,12 +38,13 @@ fn tree(store: &mut Store<'_, '_>, entries: Tree) -> Result<Oid> {
     store.put(Kind::Tree, &body)
 }
 
-fn compatibility(body: &[u8]) -> Result<u32> {
-    let version = parse_version_plain(body).map_err(|e| refused(format!("version: {e:#}")))?;
+pub(super) fn compatibility(version: &ConfigurationVersion) -> Result<u32> {
     // These are compatibility values written by the 8.5.4 platform,
     // including 80308 for DontUse. The 80504 blob itself carries the feature.
     match (version.compatibility, version.features.as_slice()) {
-        (80308 | 80327 | 80501, []) => Ok(version.compatibility),
+        (80308 | 80327 | 80501, []) if version.format == ConfigurationVersionFormat::V216 => {
+            Ok(version.compatibility)
+        }
         (OBJECT_MODE, [feature])
             if version.format == ConfigurationVersionFormat::V217 && feature == OBJECT_FEATURE =>
         {
@@ -55,7 +56,11 @@ fn compatibility(body: &[u8]) -> Result<u32> {
     }
 }
 
-fn marker_mode(source: ObjectConfigSource, applied: Option<u32>, incoming: u32) -> Result<u32> {
+pub(super) fn marker_mode(
+    source: ObjectConfigSource,
+    applied: Option<u32>,
+    incoming: u32,
+) -> Result<u32> {
     // The initial XML imports use the incoming mode. The measured CF load
     // and the 80327 import over an applied 80504 base both use 80504.
     match (source, applied, incoming) {
@@ -85,6 +90,7 @@ fn inflate(pager: &mut Pager<'_>, bytes: &[u8], maximum: usize) -> Result<Vec<u8
 
 pub(super) struct Input<I> {
     pub(super) marker_mode: u32,
+    pub(super) incoming: u32,
     version: Vec<u8>,
     pub(super) rows: I,
 }
@@ -118,7 +124,8 @@ where
         spool.write_all(&row.binary)?;
         prefix.push((row.name, row.version, row.binary.len()));
     };
-    let incoming = compatibility(&version)?;
+    let service = parse_version_plain(&version).map_err(|e| refused(format!("version: {e:#}")))?;
+    let incoming = compatibility(&service)?;
     let marker_mode = marker_mode(source, applied, incoming)?;
     if let Some(previous) = existing
         && previous != marker_mode
@@ -142,6 +149,7 @@ where
         })
     });
     Ok(Input {
+        incoming,
         marker_mode,
         version,
         rows: replay.chain(rows),

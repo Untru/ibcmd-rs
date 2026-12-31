@@ -51,6 +51,12 @@ pub struct PreparedGeneration {
     pub commit: [u8; 20],
     pub objects_appended: usize,
     pub generation_appended: bool,
+    /// Physical CONFIGSAVE counts, including rows retained after conversion.
+    pub rows_before: usize,
+    pub rows_after: usize,
+    pub backup: std::path::PathBuf,
+    /// Only the measured first transitions can use the classic planner.
+    pub requires_native_apply: bool,
 }
 
 fn refused(message: impl Into<String>) -> Error {
@@ -251,6 +257,11 @@ impl History {
             ]);
             id
         };
+        self.move_main(commit);
+        Ok((commit, rows))
+    }
+
+    fn move_main(&mut self, commit: Oid) {
         for row in &mut self.refs {
             if let [Cell::String(name), value] = row.as_mut_slice()
                 && name.as_str() == "main:head"
@@ -258,8 +269,54 @@ impl History {
                 *value = Cell::Binary(commit.to_vec());
             }
         }
-        Ok((commit, rows))
     }
+}
+
+/// The only measured object-to-classic first publication. Apply must
+/// include the reference replacement with all ordinary plan mutations.
+#[derive(Clone, Debug)]
+pub struct ObjectApplyStage {
+    pub rows: BTreeMap<String, Vec<u8>>,
+    pub references: ObjectReferences,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectReferences(Vec<Row>);
+
+impl ObjectReferences {
+    pub fn mutation(&self) -> Mutation<'_> {
+        Mutation::Rows {
+            table: REFS,
+            rows: &self.0,
+        }
+    }
+}
+
+pub enum ObjectReset {
+    Classic,
+    Settled,
+    Prepared(ObjectReferences),
+}
+
+fn preparation(
+    main: &crate::ObjectConfiguration,
+    history: &History,
+) -> Result<(u32, ObjectConfigSource)> {
+    if !history.main.prepared {
+        return Err(refused("main:head is not a prepared generation"));
+    }
+    let packed = main
+        .rows
+        .get("version")
+        .ok_or_else(|| corrupt("missing version"))?;
+    let version = config_storage::decode_version(packed)?;
+    let mode = tree::compatibility(&version)?;
+    let source = if main.blob_versions.is_some() {
+        ObjectConfigSource::Import
+    } else {
+        ObjectConfigSource::CfLoad
+    };
+    Ok((mode, source))
 }
 
 impl WriteSession {
@@ -353,6 +410,72 @@ impl WriteSession {
         Ok(Some(version.compatibility))
     }
 
+    /// None retains the old CONFIGSAVE path for a classic store or a
+    /// classic preparation hidden by an empty 8.5.4 template. An empty
+    /// object stage after reset has no rows, even with a retained marker.
+    pub fn first_object_apply(&mut self) -> Result<Option<ObjectApplyStage>> {
+        let Some(main) = self.object_configuration(crate::ConfigHead::Main)? else {
+            return Ok(None);
+        };
+        if main.classic_staged_rows != 0 {
+            return Ok(None);
+        }
+        self.object_write_layout()?;
+        if !main.database_empty || self.record_count("CONFIG")? != 0 {
+            return Err(refused(
+                "unmeasured applied object schema or retained CONFIG rows",
+            ));
+        }
+        let mut history = History::read(self)?;
+        let marker = self.saved_marker(&mut self.pager(&self.file)?)?;
+        if self.record_count("CONFIGSAVE")? != usize::from(marker.is_some()) {
+            return Err(refused("unclassified CONFIGSAVE rows during first apply"));
+        }
+        if main.pending {
+            let (mode, source) = preparation(&main, &history)?;
+            if !matches!(mode, 80327 | 80501)
+                || marker != Some(tree::marker_mode(source, None, mode)?)
+            {
+                return Err(refused(format!(
+                    "unmeasured first apply or marker for mode {mode}"
+                )));
+            }
+            history.refs.retain(
+                |row| matches!(row.first(), Some(Cell::String(name)) if name == "main:head"),
+            );
+        } else if !main.rows.is_empty() || history.main.commit != history.database.commit {
+            return Err(refused("unexpected settled object references"));
+        }
+        Ok(Some(ObjectApplyStage {
+            rows: main.rows,
+            references: ObjectReferences(history.refs),
+        }))
+    }
+
+    /// Reset changes only main:head. In particular the marker retained by
+    /// a previous reset is not evidence of another pending preparation.
+    pub fn object_reset(&mut self) -> Result<ObjectReset> {
+        let Some(main) = self.object_configuration(crate::ConfigHead::Main)? else {
+            return Ok(ObjectReset::Classic);
+        };
+        if main.classic_staged_rows != 0 {
+            return Ok(ObjectReset::Classic);
+        }
+        self.object_write_layout()?;
+        let mut history = History::read(self)?;
+        let applied = (!main.database_empty).then_some(OBJECT_MODE);
+        if !main.pending {
+            return Ok(ObjectReset::Settled);
+        }
+        let marker = self.saved_marker(&mut self.pager(&self.file)?)?;
+        let (mode, source) = preparation(&main, &history)?;
+        if marker != Some(tree::marker_mode(source, applied, mode)?) {
+            return Err(refused("inconsistent CONFIGSAVE.version during reset"));
+        }
+        history.move_main(history.database.commit);
+        Ok(ObjectReset::Prepared(ObjectReferences(history.refs)))
+    }
+
     /// Prepare a complete main configuration in object storage. This does
     /// not change CONFIG, activate a store or create a missing database ref.
     /// Both sources require a versions inventory. Send version first to
@@ -367,13 +490,37 @@ impl WriteSession {
 
     /// Check the locked descriptor before reading and before publication.
     pub fn prepare_object_configuration_guarded(
+        self,
+        source: ObjectConfigSource,
+        rows: impl IntoIterator<Item = Result<ObjectConfigRow>>,
+        check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<PreparedGeneration> {
+        self.prepare_objects(None, source, rows, check)
+    }
+
+    /// Bind planning and final publication to the same physical preimage.
+    pub fn prepare_object_configuration_at_snapshot_guarded(
+        self,
+        source_identity: &str,
+        source: ObjectConfigSource,
+        rows: impl IntoIterator<Item = Result<ObjectConfigRow>>,
+        check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<PreparedGeneration> {
+        self.prepare_objects(Some(source_identity), source, rows, check)
+    }
+
+    fn prepare_objects(
         mut self,
+        expected: Option<&str>,
         source: ObjectConfigSource,
         rows: impl IntoIterator<Item = Result<ObjectConfigRow>>,
         mut check: impl FnMut(&fs::Metadata) -> Result<()>,
     ) -> Result<PreparedGeneration> {
         check(&self.file.metadata()?)?;
-        self.check_binding()?;
+        let source_identity = self.snapshot()?;
+        if expected.is_some_and(|id| id != source_identity) {
+            return Err(refused("File source snapshot changed"));
+        }
         let (selected, applied) =
             config_storage::storage(&mut self.pager(&self.file)?, &self.tables, &self.locale)?;
         match selected {
@@ -391,6 +538,7 @@ impl WriteSession {
         let mut history = History::read(&mut self)?;
         let mut pager = self.pager(&self.file)?;
         let existing = self.saved_marker(&mut pager)?;
+        let rows_before = general::count(&mut pager, &self.tables["CONFIGSAVE"])?;
         let mut budget = self.read_budget.clone();
         let rows = rows.into_iter().map(move |row| {
             let row = row?;
@@ -402,9 +550,13 @@ impl WriteSession {
         });
         let input = tree::preflight(&mut pager, source, applied, existing, rows)?;
         let marker_mode = input.marker_mode;
+        let requires_native_apply = applied.is_some()
+            || !matches!(input.incoming, 80327 | 80501)
+            || rows_before != usize::from(existing.is_some())
+            || general::count(&mut pager, &self.tables["CONFIG"])? != 0;
         let inventory = Inventory::open(&mut pager, &self.tables[BLOBS], self.collation)?;
         drop(pager);
-        self.publish_copy(None, check, |session, copy, backup| {
+        self.publish_copy(Some(&source_identity), check, |session, copy, backup| {
             let mut pager = session.pager(&*copy)?;
             let mut store = Store::new(
                 &mut pager,
@@ -488,7 +640,15 @@ impl WriteSession {
                     "missing or incorrect CONFIGSAVE.version after append",
                 ));
             }
+            let rows_after = general::count(&mut pager, &session.tables["CONFIGSAVE"])?;
+            if rows_after != rows_before + usize::from(existing.is_none()) {
+                return Err(corrupt("unexpected CONFIGSAVE count after preparation"));
+            }
             Ok(PreparedGeneration {
+                rows_before,
+                rows_after,
+                backup: backup.to_owned(),
+                requires_native_apply,
                 generation: hex(&config.config),
                 genid: config.root,
                 commit,

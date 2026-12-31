@@ -26,7 +26,7 @@ pub(crate) const BLOBS: &str = "METADATABLOBSTORAGE";
 pub(crate) const BLOCKS: &str = "METADATABLOCKSTORAGE";
 pub(crate) const OBJECT_MODE: u32 = 80504;
 pub(crate) const OBJECT_FEATURE: &str = "3b294bed-fed0-4338-ba85-4a9e4d03f4ed";
-const REFUSAL: &str = "Конфигурация этой базы находится в хранилище платформы 8.5.4. ibcmd-rs пока не поддерживает запись в это хранилище. Используйте штатный ibcmd.";
+const REFUSAL: &str = "Конфигурация этой базы находится в хранилище платформы 8.5.4. Эта операция пока не поддерживается. Используйте штатный ibcmd.";
 
 // The write guard reads only service records, a commit and two shallow trees.
 // It never inflates the objects tree or the configuration's module blobs.
@@ -45,6 +45,20 @@ pub enum ConfigStorage {
 }
 
 impl ConfigStorage {
+    /// Operations that cannot use an object generation must also refuse
+    /// empty and reset stores. CONFIGSAVE alone cannot tell them apart.
+    pub fn require_classic_operation(self, operation: &str) -> Result<()> {
+        match self {
+            Self::Classic => Ok(()),
+            Self::Objects => Err(Error::Refused(format!(
+                "{operation} в хранилище 8.5.4 пока не поддерживается. Используйте штатный ibcmd."
+            ))),
+            Self::FutureObjects(mode) => Err(Error::Refused(format!(
+                "Режим совместимости {mode} новее 8.5.4. Используйте штатный ibcmd."
+            ))),
+        }
+    }
+
     /// Bound the CF service element before allocating its compressed data.
     pub const MAX_VERSION_BYTES: u64 = SERVICE_LIMIT as u64;
 
@@ -98,6 +112,11 @@ impl FileDb {
 }
 
 impl WriteSession {
+    /// Select the authoritative store without opening another file descriptor.
+    pub fn configuration_storage(&self) -> Result<ConfigStorage> {
+        storage(&mut self.pager(&self.file)?, &self.tables, &self.locale).map(|(store, _)| store)
+    }
+
     /// Use the same locked descriptor as staging and publication.
     pub fn require_main_config(&self) -> Result<ConfigStorage> {
         require_main(&mut self.pager(&self.file)?, &self.tables, &self.locale)
@@ -217,7 +236,7 @@ pub(crate) fn table_version(
     decode_version(bytes).map(Some)
 }
 
-fn decode_version(bytes: &[u8]) -> Result<ConfigurationVersion> {
+pub(crate) fn decode_version(bytes: &[u8]) -> Result<ConfigurationVersion> {
     inflate_complete_row_bounded(bytes, SERVICE_LIMIT)
         .and_then(|plain| parse_version_plain(&plain))
         .map_err(|error| {

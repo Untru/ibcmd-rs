@@ -448,6 +448,114 @@ fn converted_versions_keep_only_live_files() {
 }
 
 #[test]
+fn unchecked_xml_import_still_requires_native_apply_for_object_schema() {
+    let dir = common::temp_dir("storage-854-first-object-schema");
+    let db = empty(&dir, "en");
+    let (_source, tree) = export_empty("8.5.4", "en");
+    let imported = command(&db, &["import", "--platform=8.5.4", "--no-verify"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    ok(&imported);
+    assert!(String::from_utf8_lossy(&imported.stderr).contains("штатный ibcmd"));
+    let main = read(&db, ConfigHead::Main);
+    assert!(main.pending && main.blob_versions.is_some());
+    assert!(read(&db, ConfigHead::Database).rows.is_empty());
+    check_native_apply_refusal(&db, &tree, &dir.join("prepared"));
+}
+
+#[test]
+fn import_over_applied_objects_preserves_db_and_requires_native_apply() {
+    let dir = common::temp_dir("storage-854-replace-applied");
+    let db = empty(&dir, "en");
+    let applied = install(&db, &modern(), true, false);
+    let (_source, tree) = export_empty("8.5.4", "en");
+    let root = tree.join("Configuration.xml");
+    let xml = fs::read_to_string(&root).unwrap();
+    fs::write(
+        root,
+        xml.replace("<Comment/>", "<Comment>prepared</Comment>"),
+    )
+    .unwrap();
+    let imported = command(&db, &["import", "--platform=8.5.4"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    ok(&imported);
+    assert!(String::from_utf8_lossy(&imported.stderr).contains("штатный ibcmd"));
+    let main = read(&db, ConfigHead::Main);
+    assert!(main.pending && main.blob_versions.is_some());
+    assert_eq!(
+        read(&db, ConfigHead::Database).generation,
+        hex(&applied.config)
+    );
+    check_native_apply_refusal(&db, &tree, &dir.join("prepared"));
+    assert_generation(&db, &applied.config);
+}
+
+fn check_native_apply_refusal(db: &Path, tree: &Path, out: &Path) {
+    ok(&command(db, &["export", "--platform=8.5.4"])
+        .arg(out)
+        .output()
+        .unwrap());
+    assert_same_tree(tree, out, &["ConfigDumpInfo.xml"]);
+    let before = common::files(db);
+    refused(
+        command(db, &["apply", "--force", "--platform=8.5.4"])
+            .output()
+            .unwrap(),
+    );
+    assert!(before == common::files(db));
+    check_object_reset(db);
+}
+
+fn check_object_reset(db: &Path) {
+    let retained = || {
+        let mut reader = FileDb::open(db).unwrap();
+        (
+            reader.rows(BLOBS).unwrap(),
+            reader.rows(GENERATIONS).unwrap(),
+            reader.config_rows("CONFIG").unwrap(),
+            reader.config_rows("CONFIGSAVE").unwrap(),
+        )
+    };
+    let before = retained();
+    assert_eq!(before.3.len(), 1);
+    let active = read(db, ConfigHead::Database);
+    assert!(active.pending);
+    let original = fs::read(db.join("1Cv8.1CD")).unwrap();
+    ok(&command(db, &["reset"]).output().unwrap());
+    assert!(fs::read(ibcmd_filedb::backup_file(db)).unwrap() == original);
+    assert!(retained() == before);
+    let refs = FileDb::open(db).unwrap().rows(REFS).unwrap();
+    assert_eq!(refs.len(), 2);
+    assert_eq!(refs[0][1], refs[1][1]);
+    let main = read(db, ConfigHead::Main);
+    assert!(!main.pending);
+    assert_eq!(main.generation, active.generation);
+    let settled = common::files(db);
+    ok(&command(db, &["reset"]).output().unwrap());
+    assert!(settled == common::files(db));
+}
+
+#[test]
+fn reset_on_a_new_base_keeps_the_marker_without_reapplying_it() {
+    let dir = common::temp_dir("storage-854-reset");
+    let db = empty(&dir, "ru");
+    ok(&command(&db, &["import", "--platform=8.5.1"])
+        .arg(fixtures().join("tiny-xml"))
+        .output()
+        .unwrap());
+    check_object_reset(&db);
+    assert!(read(&db, ConfigHead::Main).rows.is_empty());
+    let settled = common::files(&db);
+    ok(&command(&db, &["apply", "--force", "--platform=8.5.4"])
+        .output()
+        .unwrap());
+    assert!(settled == common::files(&db));
+}
+
+#[test]
 fn applied_then_prepared_selects_the_requested_head() {
     let dir = common::temp_dir("storage-854-heads");
     let db = empty(&dir, "ru");

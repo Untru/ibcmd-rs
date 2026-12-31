@@ -211,6 +211,19 @@ fn wants_file_854(args: &InfobaseCreateArgs) -> bool {
             == Some(InfobaseConfigSourceVersion::V2_22)
 }
 
+fn creation_storage_error(error: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        error.downcast_ref::<ibcmd_filedb::Error>(),
+        Some(ibcmd_filedb::Error::Refused(_))
+    ) {
+        error.context(
+            "Создание файловой базы с конфигурацией в хранилище 8.5.4 пока не поддерживается.",
+        )
+    } else {
+        error
+    }
+}
+
 /// Read just the service element before creating a database from the 8.5.4
 /// template. The ordinary load still validates the complete archive and
 /// checks the actual stage under the database lock.
@@ -325,9 +338,9 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             .map(|stage| stage.stage_root())
             .or(args.import_dir.as_deref())
         {
-            crate::file_infobase::require_classic_xml(root)?;
+            crate::file_infobase::require_classic_xml(root).map_err(creation_storage_error)?;
         } else if let Some(path) = args.load_cf.as_deref() {
-            require_classic_cf(path)?;
+            require_classic_cf(path).map_err(creation_storage_error)?;
         }
         initial.ibparams_profile = "8.5.4";
         for (name, value) in &mut initial.params {
@@ -424,7 +437,10 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             edt_source_profile: None,
             source_dir: effective_source_dir,
         };
-        let mut import_report = crate::infobase::import_config(&import_args)?;
+        let mut import_report = crate::infobase::import_config_for(
+            &import_args,
+            crate::file_infobase::StagePurpose::Creation,
+        )?;
         if prepared_edt.is_some() {
             import_report.format = "edt";
             import_report.source_dir =
@@ -448,7 +464,10 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             trust_server_certificate: args.trust_server_certificate,
             input: load_cf.clone(),
         };
-        report.import = Some(crate::infobase::load_config(&load_args)?);
+        report.import = Some(crate::infobase::load_config_for(
+            &load_args,
+            crate::file_infobase::StagePurpose::Creation,
+        )?);
     }
 
     Ok(report)

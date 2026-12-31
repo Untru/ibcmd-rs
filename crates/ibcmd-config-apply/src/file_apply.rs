@@ -90,7 +90,13 @@ pub fn apply_with_target(
     target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
 ) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
-    let raw = file::read_physical(&mut session)?;
+    let raw = file::read_for_apply(&mut session)?;
+    if raw.object_stage.is_some() {
+        ensure!(
+            profile == Some(BootstrapProfile::Platform854),
+            "Для применения конфигурации из хранилища 8.5.4 укажите --platform=8.5.4 или используйте штатный ibcmd."
+        );
+    }
     if let Some(expected) = expected_stage {
         expected.require_first(&raw.configuration)?;
     }
@@ -399,6 +405,10 @@ pub fn apply_plan(
             rows: &stage,
         },
     ];
+    if let Some(stage) = &source.object_stage {
+        ensure!(first, "object transition requires a first publication");
+        mutations.push(stage.mutation());
+    }
     // Preserve pages of unmodified service tables in an existing publication,
     // rather than rewriting an unchanged physical preimage.
     if first || output.params != source.configuration.params {

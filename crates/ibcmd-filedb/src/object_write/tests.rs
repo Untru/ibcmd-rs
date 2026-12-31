@@ -436,6 +436,14 @@ fn measured_import_modes_on_english_template() {
             .unwrap();
         let expected = std::str::from_utf8(MARKER).unwrap().replace("80327", mode);
         verify(&path, &prepared, &db, expected.as_bytes());
+        let supported = matches!(mode, "80327" | "80501");
+        assert_eq!(prepared.requires_native_apply, !supported);
+        let stage = open_for_write(&path).unwrap().first_object_apply();
+        if supported {
+            assert!(stage.unwrap().is_some());
+        } else {
+            assert!(matches!(stage, Err(Error::Refused(_))));
+        }
         let mut file = FileDb::open(&path).unwrap();
         assert_eq!(file.locale(), "en_US");
         let main = file
@@ -830,6 +838,90 @@ fn failed_stream_and_final_guard_preserve_both_files() {
     assert_eq!(err.to_string(), "publication stopped");
     assert_eq!(fs::read(data_file(&path)).unwrap(), original);
     assert_eq!(fs::read(backup_file(&path)).unwrap(), backup);
+}
+
+#[test]
+fn locked_heads_and_reports_follow_the_snapshot_used_for_planning() {
+    use crate::ConfigHead;
+
+    let path = fixture();
+    let session = open_for_write(&path).unwrap();
+    let stale = session.snapshot().unwrap();
+    assert_eq!(
+        session.configuration_storage().unwrap(),
+        ConfigStorage::Objects
+    );
+    let read = |session: &WriteSession, head| session.object_configuration(head).unwrap().unwrap();
+    let empty = read(&session, ConfigHead::Database);
+    assert!(empty.rows.is_empty());
+    drop(session);
+
+    let first = prepare(&path, b"one");
+    assert_eq!((first.rows_before, first.rows_after), (0, 1));
+    assert_eq!(first.backup, backup_file(&path));
+    let original = fs::read(data_file(&path)).unwrap();
+    let backup = fs::read(&first.backup).unwrap();
+    let session = open_for_write(&path).unwrap();
+    assert_eq!(
+        read(&session, ConfigHead::Main).generation,
+        first.generation
+    );
+    assert_eq!(
+        read(&session, ConfigHead::Database).generation,
+        empty.generation
+    );
+    let error = session
+        .prepare_object_configuration_at_snapshot_guarded(
+            &stale,
+            ObjectConfigSource::Import,
+            std::iter::from_fn(|| panic!("consumed stale input")),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("snapshot changed"), "{error}");
+    assert_eq!(fs::read(data_file(&path)).unwrap(), original);
+    assert_eq!(fs::read(&first.backup).unwrap(), backup);
+    let second = prepare(&path, b"two");
+    assert_eq!((second.rows_before, second.rows_after), (1, 1));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn object_publication_rechecks_the_snapshot_after_the_final_callback() {
+    use std::io::{Seek, SeekFrom};
+
+    let path = fixture();
+    prepare(&path, b"one");
+    let mut original = fs::read(data_file(&path)).unwrap();
+    let backup = fs::read(backup_file(&path)).unwrap();
+    let session = open_for_write(&path).unwrap();
+    let identity = session.snapshot().unwrap();
+    let mut injected = session.file.try_clone().unwrap();
+    let mut calls = 0;
+    let error = session
+        .prepare_object_configuration_at_snapshot_guarded(
+            &identity,
+            ObjectConfigSource::Import,
+            input(b"two").into_iter().map(Ok),
+            |_| {
+                calls += 1;
+                if calls == 2 {
+                    let byte = original.last_mut().unwrap();
+                    *byte ^= 1;
+                    injected.seek(SeekFrom::End(-1))?;
+                    injected.write_all(&[*byte])?;
+                    injected.sync_all()?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    drop(injected);
+    assert_eq!(calls, 2);
+    assert!(error.to_string().contains("source snapshot"), "{error}");
+    assert_eq!(fs::read(data_file(&path)).unwrap(), original);
+    assert_eq!(fs::read(backup_file(&path)).unwrap(), backup);
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 2);
 }
 
 #[test]

@@ -95,7 +95,7 @@ pub struct InfobaseConfigImportReport {
     pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
     /// The CLI warns only when the command leaves the file stage unapplied.
     #[serde(skip)]
-    pub(crate) file_storage: Option<ibcmd_filedb::ConfigStorage>,
+    pub(crate) file_warning: Option<&'static str>,
     pub scripts: Vec<PathBuf>,
     /// What the guard compared with the tree before the stage was written
     /// (absent when it did not run: a stage compiled from the tree, or
@@ -836,10 +836,17 @@ fn load_sql(
 /// `ConfigSave` for `config apply`, in a file infobase or on PostgreSQL. On
 /// SQL Server `mssql-load-config --script-only` writes the stage's scripts.
 pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImportReport> {
+    load_config_for(args, crate::file_infobase::StagePurpose::Command)
+}
+
+pub(crate) fn load_config_for(
+    args: &InfobaseConfigLoadArgs,
+    purpose: crate::file_infobase::StagePurpose,
+) -> Result<InfobaseConfigImportReport> {
     let config = resolve_connection(args.connection())?;
     let input = absolute_path(&args.input)?;
     if config.file_infobase.is_some() {
-        return crate::file_infobase::load_cf(&config, &input);
+        return crate::file_infobase::load_cf(&config, &input, purpose);
     }
     if config.postgres()?.is_some() {
         return crate::postgres_infobase::load_cf(&config, &input);
@@ -868,7 +875,7 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         staged_rows_before: loaded.config_save_rows_before,
         staged_rows_after: loaded.config_save_rows_after,
         expected_stage: Some(loaded.expected_stage),
-        file_storage: None,
+        file_warning: None,
         scripts: Vec::new(),
         verification: None,
         overrides: None,
@@ -877,6 +884,13 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
 }
 
 pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigImportReport> {
+    import_config_for(args, crate::file_infobase::StagePurpose::Command)
+}
+
+pub(crate) fn import_config_for(
+    args: &InfobaseConfigImportArgs,
+    purpose: crate::file_infobase::StagePurpose,
+) -> Result<InfobaseConfigImportReport> {
     let original_source_dir = args.source_dir.clone();
     let is_edt = args.edt_source_profile.is_some();
     let (_edt_stage, staged_args) = if let Some(profile) = args.edt_source_profile.as_deref() {
@@ -902,7 +916,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
 
     let config = resolve_connection(args.connection())?;
     if config.file_infobase.is_some() {
-        return crate::file_infobase::import(&config, args).map(finish_report);
+        return crate::file_infobase::import(&config, args, purpose).map(finish_report);
     }
     if config.postgres()?.is_some() {
         return crate::postgres_infobase::import(&config, args).map(finish_report);
@@ -1007,7 +1021,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         staged_rows_before: report.before.row_count,
         staged_rows_after: report.after.row_count,
         expected_stage: report.expected_stage,
-        file_storage: None,
+        file_warning: None,
         scripts: report.scripts,
         verification: report.verification,
         overrides: report.overrides,

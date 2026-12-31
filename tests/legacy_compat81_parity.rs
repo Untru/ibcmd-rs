@@ -782,6 +782,32 @@ fn check_file_854_publication(configured: bool) {
     run(ibcmd_rs()
         .args(["infobase", "config", "load", &db])
         .arg(file_854_cf(&scratch)));
+    {
+        let mut reader = FileDb::open(&db_dir).unwrap();
+        let main = reader
+            .object_configuration(ibcmd_filedb::ConfigHead::Main)
+            .unwrap()
+            .unwrap();
+        assert!(main.pending && main.blob_versions.is_none());
+        assert!(reader.config_rows("CONFIG").unwrap().is_empty());
+        let marker = reader.config_rows("CONFIGSAVE").unwrap();
+        assert_eq!(marker.len(), 1);
+        assert_eq!(marker[0].file_name, "version");
+        let version =
+            ibcmd_restructure::configuration_service::inflate_complete_row(&marker[0].binary)
+                .unwrap();
+        assert_eq!(
+            ibcmd_restructure::configuration_service::parse_version_plain(&version)
+                .unwrap()
+                .compatibility,
+            80504
+        );
+    }
+    let prepared = scratch.join("prepared");
+    run(ibcmd_rs()
+        .args(["infobase", "config", "export", &db])
+        .arg(&prepared));
+    assert!(common::files(&prepared) == common::files(&fixture.join("xml")));
     run(ibcmd_rs().args(["infobase", "config", "apply", &db, "--force"]));
     let mut database = FileDb::open(&db_dir).unwrap();
     assert_eq!(database.config_rows("CONFIG").unwrap().len(), 16);

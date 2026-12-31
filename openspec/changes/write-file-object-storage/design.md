@@ -76,3 +76,27 @@ To check on the platform, measure exact native sizes for the larger sample,
 objects above 60.8 MB packed and bodies of 86,663,587 bytes and larger.
 Check block storage, peak memory, native export, check and apply after a
 write and a repeated write. The block threshold remains unknown.
+
+## Command publication
+
+Use the session descriptor for storage selection and both head reads.
+Keep full-tree planning separate from selected-file staging. Only the
+object writer interprets the complete stage as a generation. Its reported
+counts describe physical CONFIGSAVE records, including retained rows.
+
+For first apply in modes 80327 and 80501, project the complete main tree
+into the existing first-publication planner. Commit its schema, data and
+service mutations together with removal of db:head. A surviving main:head
+no longer selects the store. Applied object schema and secondary-info
+writes have no measured layout. Refuse them before publication. Reset
+changes only the main reference and preserves even the old marker dates.
+
+The saved 8.5.4.2145 synthetic XML snapshots for both classic modes
+show format 216 with no features in config/version. For XML mode 80501
+select 216 before stage verification even though the archive compiler
+normally emits 217. The corresponding applied CONFIG.versions contains
+fresh v4 UUIDs for the unnamed generation and versions itself, nil UUIDs
+for root and version, and the file identities projected from the tree.
+The 80327 CF preparation carries explicit file UUIDs. A surviving classic
+preparation on an empty template, including combined creation, still uses
+its original exact CONFIGSAVE receipt.

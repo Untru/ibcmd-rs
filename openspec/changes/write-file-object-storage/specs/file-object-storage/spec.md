@@ -63,3 +63,38 @@ and publish all its storage changes together.
 - **WHEN** a write is requested
 - **THEN** the operation refuses and preserves the database and backup
 - **AND** a failure while staging also leaves both unchanged.
+
+### Requirement: Route complete file configuration commands
+
+Commands SHALL select the active store under the write lock and bind
+publication to the physical snapshot used for planning.
+
+#### Scenario: Replace the main configuration
+
+- **GIVEN** a new, prepared or applied object store
+- **WHEN** full XML import or CF load has a measured marker combination
+- **THEN** the command prepares a generation over main:head and reports the backup and physical CONFIGSAVE counts.
+
+#### Scenario: File changed after planning
+
+- **GIVEN** the file no longer matches the source snapshot
+- **WHEN** publication is requested
+- **THEN** the command refuses without replacing either file.
+
+#### Scenario: First apply in a measured classic mode
+
+- **GIVEN** an empty database generation and a preparation in mode 80327 or 80501
+- **WHEN** the ordinary first publication plan for 8.5.4 passes
+- **THEN** a single publication restructures the database, writes CONFIG, clears CONFIGSAVE and removes db:head while retaining main:head.
+
+#### Scenario: Apply requires object schema publication
+
+- **GIVEN** a preparation requiring an unmeasured transition
+- **WHEN** import succeeds and apply is requested
+- **THEN** import advises using native apply and apply refuses without changing the file.
+
+#### Scenario: Reset a preparation
+
+- **GIVEN** a prepared main generation and a resolved database generation
+- **WHEN** reset succeeds
+- **THEN** main:head points to the database commit and history and CONFIGSAVE remain unchanged.

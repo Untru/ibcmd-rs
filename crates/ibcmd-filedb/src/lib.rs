@@ -56,7 +56,10 @@ pub use extensions::{
 };
 pub use general::{Cell, Row, regenerated_row_version};
 pub use index::Collation;
-pub use object_write::{ObjectConfigRow, ObjectConfigSource, PreparedGeneration};
+pub use object_write::{
+    ObjectApplyStage, ObjectConfigRow, ObjectConfigSource, ObjectReferences, ObjectReset,
+    PreparedGeneration,
+};
 pub use read_limits::ReadLimits;
 pub use record::Timestamp;
 pub use write_paths::ReadDirectory;

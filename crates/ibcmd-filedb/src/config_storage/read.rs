@@ -18,7 +18,7 @@ use crate::error::corrupt;
 use crate::general::{self, images::Images};
 use crate::object::Object;
 use crate::pager::Pager;
-use crate::{Cell, Error, FileDb, Result, Table};
+use crate::{Cell, Error, FileDb, Result, Table, WriteSession};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigHead {
@@ -31,6 +31,8 @@ pub struct ObjectConfiguration {
     /// The full config tree identity, independent of the commit.
     pub generation: String,
     pub pending: bool,
+    /// Only a full projection verifies whether db:head is uninitialized.
+    pub(crate) database_empty: bool,
     /// Physical CONFIGSAVE count only for a stage hidden by an empty store.
     pub classic_staged_rows: usize,
     /// Native XML stamps when no explicit versions tree exists.
@@ -85,15 +87,46 @@ impl FileDb {
         head: ConfigHead,
         payload: Payload,
     ) -> Result<Option<ObjectConfiguration>> {
-        match self.configuration_storage()? {
-            ConfigStorage::Classic => Ok(None),
-            ConfigStorage::FutureObjects(mode) => Err(Error::Refused(format!(
-                "Режим совместимости {mode} новее 8.5.4. Используйте штатный ibcmd."
-            ))),
-            ConfigStorage::Objects => read(&mut self.pager, &self.tables, head, payload)
-                .map(Some)
-                .map_err(|e| Error::Refused(format!("8.5.4: {e}. Используйте штатный ibcmd."))),
+        let storage = self.configuration_storage()?;
+        project(storage, &mut self.pager, &self.tables, head, payload)
+    }
+}
+
+impl WriteSession {
+    /// Resolve both heads and project one through the locked descriptor.
+    pub fn object_configuration(&self, head: ConfigHead) -> Result<Option<ObjectConfiguration>> {
+        let mut pager = self.pager(&self.file)?;
+        let (storage, applied) = super::storage(&mut pager, &self.tables, &self.locale)?;
+        let config = project(storage, &mut pager, &self.tables, head, Payload::All)?;
+        if let Some(main) = &config
+            && !matches!(
+                (main.database_empty, applied),
+                (true, None) | (false, Some(OBJECT_MODE))
+            )
+        {
+            return Err(Error::Refused(
+                "В хранилище 8.5.4 db:head не согласуется с CONFIG.version. Используйте штатный ibcmd.".into(),
+            ));
         }
+        Ok(config)
+    }
+}
+
+fn project(
+    storage: ConfigStorage,
+    pager: &mut Pager<'_>,
+    tables: &BTreeMap<String, Table>,
+    head: ConfigHead,
+    payload: Payload,
+) -> Result<Option<ObjectConfiguration>> {
+    match storage {
+        ConfigStorage::Classic => Ok(None),
+        ConfigStorage::FutureObjects(mode) => Err(Error::Refused(format!(
+            "Режим совместимости {mode} новее 8.5.4. Используйте штатный ibcmd."
+        ))),
+        ConfigStorage::Objects => read(pager, tables, head, payload)
+            .map(Some)
+            .map_err(|e| Error::Refused(format!("8.5.4: {e}. Используйте штатный ibcmd."))),
     }
 }
 
@@ -387,9 +420,17 @@ fn read(
     };
     // Check both live configurations. Only one supplies rows. Shared file
     // blobs need no second decompression on this locked descriptor.
-    let config = store.configuration(selected, main != db, payload)?;
+    let mut config = store.configuration(selected, main != db, payload)?;
     if selected != other && payload != Payload::Pending {
-        store.configuration(other, true, Payload::Inventory)?;
+        let peer = store.configuration(other, true, Payload::Inventory)?;
+        if payload == Payload::All {
+            config.database_empty = match head {
+                ConfigHead::Main => peer.names.is_empty(),
+                ConfigHead::Database => config.names.is_empty(),
+            };
+        }
+    } else if payload == Payload::All {
+        config.database_empty = config.names.is_empty();
     }
     Ok(config)
 }
@@ -414,6 +455,7 @@ impl Store<'_, '_, '_> {
             generation: hex(&id),
             pending,
             classic_staged_rows: 0,
+            database_empty: false,
             blob_versions: None,
             rows: BTreeMap::new(),
             names: BTreeSet::new(),

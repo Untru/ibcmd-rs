@@ -132,7 +132,7 @@ fn refused(result: Output) {
 }
 
 #[test]
-fn populated_object_storage_still_refuses_writes() {
+fn populated_object_storage_refuses_partial_and_unmeasured_writes() {
     let dir = common::temp_dir("storage-854-prepared");
     let db = empty(&dir, "ru");
     assert_eq!(
@@ -149,12 +149,14 @@ fn populated_object_storage_still_refuses_writes() {
     assert!(error.to_string().ends_with("штатный ibcmd."), "{error}");
     let out = dir.join("out");
     let before = common::files(&db);
-    for name in ["apply", "reset", "import", "load"] {
+    for name in ["apply", "import", "load"] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
         cmd.args(["infobase", "config", name]).arg(db_path(&db));
         match name {
             "apply" => cmd.arg("--force"),
-            "import" => cmd.arg("--no-verify").arg(fixtures().join("tiny-xml")),
+            "import" => cmd
+                .args(["--no-verify", "--base-free"])
+                .arg(fixtures().join("tiny-xml")),
             "load" => cmd.arg(fixtures().join("tiny.cf")),
             _ => &mut cmd,
         };
@@ -172,18 +174,17 @@ fn populated_object_storage_still_refuses_writes() {
     let report = dir.canonicalize().unwrap().join("report.json");
     let input = dir.join("invalid.zip");
     fs::write(&input, b"invalid archive").unwrap();
-    refused(
-        command(&["import"])
-            .arg("--report")
-            .arg(&report)
-            .arg(&input)
-            .output()
-            .unwrap(),
-    );
+    let invalid = command(&["import"])
+        .arg("--report")
+        .arg(&report)
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
     let failure: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
     assert_eq!(failure["operation"], "infobase config import");
     assert_eq!(failure["ok"], false);
-    assert!(failure["error"].as_str().unwrap().contains("штатный ibcmd"));
+    assert!(!failure["error"].as_str().unwrap().is_empty());
     assert_eq!(fs::read(input).unwrap(), b"invalid archive");
     for (file, partial) in [
         ("CommonModules/Absent/Ext/Module.bsl", true),
@@ -206,7 +207,10 @@ fn populated_object_storage_still_refuses_writes() {
         .unwrap()
         .replace("CONFIG", &rows)
         .unwrap();
+    let inconsistent = common::files(&db);
     refused(command(&["reset"]).output().unwrap());
+    refused(command(&["import"]).arg(&base).output().unwrap());
+    assert!(inconsistent == common::files(&db));
     assert!(!out.exists());
     // Switching back to the old mode ignores the same populated object store.
     rows[slot] = original;
@@ -463,7 +467,7 @@ fn classic_xml() -> PathBuf {
 }
 
 #[test]
-fn object_mode_and_mark_refuse_before_creation_staging_or_apply() {
+fn creation_classic_staging_and_unmeasured_markers_still_refuse() {
     use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
     use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
 
@@ -508,20 +512,12 @@ fn object_mode_and_mark_refuse_before_creation_staging_or_apply() {
             .args(["--platform=8.5.4.2072", "--no-prompt"])
             .output()
             .unwrap();
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("в файловой базе"),
-            "{result:?}"
-        );
         refused(result);
     };
     for (operation, input) in [("import", &xml), ("load", &cf)] {
         let before = common::files(&db);
-        run(&db, &["config", operation, input.to_str().unwrap()]);
-        if operation == "import" {
-            run(
-                &db,
-                &["config", operation, "--no-verify", input.to_str().unwrap()],
-            );
+        if operation == "load" {
+            run(&db, &["config", operation, input.to_str().unwrap()]);
         }
         assert!(before == common::files(&db));
         let new_db = dir.join(operation);
@@ -563,7 +559,69 @@ fn object_mode_and_mark_refuse_before_creation_staging_or_apply() {
 }
 
 #[test]
-fn classic_mode_import_warns_once_and_apply_makes_the_tree_exportable() {
+fn import_and_edit_use_main_head_and_preserve_the_database_generation() {
+    use ibcmd_filedb::ConfigHead;
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
+
+    let dir = common::temp_dir("storage-854-import");
+    let db = empty(&dir, "ru");
+    let tree = dir.join("source");
+    for (name, bytes) in common::files(&fixtures().join("tiny-xml")) {
+        let path = tree.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let module = tree.join("CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl");
+    let mut previous = None;
+    for (step, mode) in [("new", "base-free"), ("prepared", "patch")] {
+        if step == "prepared" {
+            let text = fs::read_to_string(&module).unwrap();
+            assert!(text.contains("Возврат 42;"));
+            fs::write(&module, text.replace("Возврат 42;", "Возврат 43;")).unwrap();
+        }
+        let report = dir.canonicalize().unwrap().join(format!("{step}.json"));
+        let prior = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["infobase", "config", "import", "--platform=8.5.1"])
+            .arg(db_path(&db))
+            .arg("--report")
+            .arg(&report)
+            .arg(&tree)
+            .output()
+            .unwrap();
+        ok(&result);
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        assert_eq!(value["backend"], "file-infobase-object-stage");
+        assert_eq!(value["stage_mode"], mode);
+        assert_eq!(value["staged_rows_before"], usize::from(previous.is_some()));
+        assert_eq!(value["staged_rows_after"], 1);
+        assert!(fs::read(value["backup"].as_str().unwrap()).unwrap() == prior);
+        let mut reader = FileDb::open(&db).unwrap();
+        let main = reader
+            .object_configuration(ConfigHead::Main)
+            .unwrap()
+            .unwrap();
+        let active = reader
+            .object_configuration(ConfigHead::Database)
+            .unwrap()
+            .unwrap();
+        assert!(main.pending && active.rows.is_empty());
+        assert!(main.blob_versions.is_some());
+        assert_ne!(previous.as_ref(), Some(&main.generation));
+        previous = Some(main.generation);
+        let version =
+            parse_version_plain(&inflate_complete_row(&main.rows["version"]).unwrap()).unwrap();
+        assert_eq!((version.format.code(), version.compatibility), (216, 80501));
+        assert!(reader.config_rows("CONFIG").unwrap().is_empty());
+        drop(reader);
+        let out = dir.join(step);
+        ok(&export(&db, &out));
+        super::assert_same_tree(&tree, &out, &["ConfigDumpInfo.xml"]);
+    }
+}
+
+#[test]
+fn classic_mode_import_is_visible_before_and_after_first_apply() {
     let dir = common::temp_dir("storage-854-roundtrip");
     let db = dir.join("ib");
     let source = classic_xml();
@@ -587,30 +645,79 @@ fn classic_mode_import_warns_once_and_apply_makes_the_tree_exportable() {
         );
     };
     run(&["create", "--locale=ru_RU"], None, 0);
-    run(&["config", "import"], Some(&source), 1);
-    {
+    run(&["config", "import"], Some(&source), 0);
+    let file_versions = {
         let mut reader = FileDb::open(&db).unwrap();
         let staged = reader.config_headers("CONFIGSAVE").unwrap();
-        assert!(!staged.is_empty());
-        assert_eq!(reader.object_pending().unwrap(), Some((true, staged.len())));
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].file_name, "version");
         let main = reader
             .object_configuration(ibcmd_filedb::ConfigHead::Main)
             .unwrap()
             .unwrap();
         assert!(main.pending);
-        assert!(main.rows.is_empty());
-    }
-    run(&["config", "export"], Some(&dir.join("before-apply")), 1);
-    run(&["config", "apply", "--force"], None, 0);
-    run(&["config", "export"], Some(&out), 0);
-    // Import renews generation IDs. Check the complete inventory and module
-    // payload independently of the XML writer's form serialization.
-    let expected = common::files(&source);
-    let actual = common::files(&out);
-    assert_eq!(
-        actual.keys().collect::<Vec<_>>(),
-        expected.keys().collect::<Vec<_>>()
+        assert!(!main.rows.is_empty());
+        assert_eq!(
+            reader.object_pending().unwrap(),
+            Some((true, main.rows.len()))
+        );
+        ibcmd_config_apply::mssql_config_apply::versions::parse_versions(&main.rows["versions"])
+            .unwrap()
+            .entries
+    };
+    let prepared = dir.join("before-apply");
+    run(&["config", "export"], Some(&prepared), 0);
+    let retained = FileDb::open(&db)
+        .unwrap()
+        .rows(REFS)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row[0] == Cell::String("main:head".into()))
+        .collect::<Vec<_>>();
+    let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let initial_files = common::files(&db);
+    refused(
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["infobase", "config", "apply", "--force", "--platform=8.5.1"])
+            .arg(db_path(&db))
+            .output()
+            .unwrap(),
     );
-    let module = "CommonModules/CovLegacyModule/Ext/Module.bsl";
-    assert_eq!(actual[module], expected[module]);
+    assert!(initial_files == common::files(&db));
+    run(&["config", "apply", "--force"], None, 0);
+    assert!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap() == before);
+    {
+        let mut reader = FileDb::open(&db).unwrap();
+        assert_eq!(
+            reader.configuration_storage().unwrap(),
+            ConfigStorage::Classic
+        );
+        assert_eq!(reader.rows(REFS).unwrap(), retained);
+        assert!(reader.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let rows = reader.config_rows("CONFIG").unwrap();
+        let versions = rows.iter().find(|row| row.file_name == "versions").unwrap();
+        let map =
+            ibcmd_config_apply::mssql_config_apply::versions::parse_versions(&versions.binary)
+                .unwrap();
+        assert_eq!(map.generation.get_version_num(), 4);
+        let entries = map
+            .entries
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(entries.len(), rows.len());
+        assert!(entries["root"].is_nil() && entries["version"].is_nil());
+        assert_eq!(entries["versions"].get_version_num(), 4);
+        for (file, id) in file_versions {
+            assert_eq!(entries[&file], id, "{file}");
+        }
+        let schema = fs::read(source.parent().unwrap().join("DBSchema.txt")).unwrap();
+        assert_eq!(
+            reader.rows("DBSCHEMA").unwrap(),
+            vec![vec![Cell::Binary(schema)]]
+        );
+        assert!(reader.rows("_Reference60").unwrap().is_empty());
+    }
+    run(&["config", "export"], Some(&out), 0);
+    super::assert_same_tree(&source, &prepared, &["ConfigDumpInfo.xml"]);
+    super::assert_same_tree(&source, &out, &["ConfigDumpInfo.xml"]);
 }
