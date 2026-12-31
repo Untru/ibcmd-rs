@@ -14,6 +14,7 @@ use anyhow::Result;
 use ibcmd_1c_text::{
     parse_1c_quoted_string_with_len, scan_1c_braced_value, split_1c_braced_fields,
 };
+use ibcmd_form_schema::{FormControlFramingSchema, FormControlKind};
 
 use crate::ParsedFormBodyBlob;
 use crate::form_body::{
@@ -131,7 +132,7 @@ pub fn adoption_event_name(identifier: &str) -> Option<&'static str> {
 /// form.
 #[derive(Debug)]
 pub struct FormAdoption {
-    /// Live bindings read directly from storage before any owner can drop events.
+    /// Live bindings in exportable collections, read before model filtering.
     pub stored_events: Vec<FormEventBinding>,
     /// Ordered records for dump validation, keyed by control name (empty for the root).
     pub event_blocks: RefCell<BTreeMap<String, Vec<FormBodyEvent>>>,
@@ -197,6 +198,15 @@ impl FormAdoption {
     /// menus, command bars and additions are items of it).
     fn mark_items(&self, items: &mut [FormChildItem]) {
         for item in items {
+            // The dedicated menu writer emits only its child items. The
+            // short bar writer emits no children at all.
+            if item.auto_command_bar_empty_element {
+                continue;
+            }
+            if FormControlKind::from_xml_tag(item.tag) == Some(FormControlKind::ContextMenu) {
+                self.mark_items(&mut item.child_items);
+                continue;
+            }
             self.mark_events(&item.name, &mut item.events);
             if let Some(tooltip) = item.extended_tooltip.as_mut() {
                 self.mark_events(&tooltip.name, &mut tooltip.events);
@@ -217,6 +227,107 @@ pub struct FormBaseForm {
     pub children: String,
 }
 
+/// The generic item reader sees direct collections. Only selected owners
+/// also read collections inside their options. Keep this inventory independent
+/// of the filtered model so losing a whole supported block still fails.
+#[derive(Clone, Copy, Default)]
+enum EventOwner {
+    #[default]
+    Root,
+    Control(FormControlKind),
+    Options(FormControlKind),
+    Unpublished,
+}
+
+impl EventOwner {
+    fn nested(self, fields: &[&str]) -> Self {
+        use ibcmd_format_schema::form::{FormWrapperKind, form_wrapper_kind};
+        let inside = match self {
+            Self::Control(kind) => Self::Options(kind),
+            other => other,
+        };
+        let Some(identity) = fields
+            .get(FormControlFramingSchema::IDENTITY_SLOT)
+            .and_then(|value| split_1c_braced_fields(value.trim(), 0))
+        else {
+            return inside;
+        };
+        let Some(class) = identity.get(FormControlFramingSchema::IDENTITY_NAMESPACE_SLOT) else {
+            return inside;
+        };
+        if !class
+            .trim()
+            .eq_ignore_ascii_case(crate::form_body::FORM_ITEM_TYPE_UUID)
+        {
+            return inside;
+        }
+        if identity
+            .get(FormControlFramingSchema::IDENTITY_ID_SLOT)
+            .is_none_or(|id| id.trim() == "0")
+        {
+            return Self::Unpublished;
+        }
+        let Some(wrapper) = fields.first().map(|field| field.trim()) else {
+            return inside;
+        };
+        // The discriminator is unchanged when 8.5 appends tail members.
+        let tag = crate::form_body::normalized_form_child_item_tag(fields).or_else(|| {
+            let (revision, _) = crate::layout_8_5_1::item_revision(wrapper)?;
+            crate::form_body::form_child_item_tag(revision, fields)
+        });
+        if let Some(kind) = tag.and_then(FormControlKind::from_xml_tag) {
+            return Self::Control(kind);
+        }
+        // A service tooltip has the decoration wrapper but no standalone tag.
+        if form_wrapper_kind(wrapper) == Some(FormWrapperKind::Decoration)
+            && !matches!(
+                self,
+                Self::Control(FormControlKind::ContextMenu | FormControlKind::AutoCommandBar)
+            )
+        {
+            return Self::Control(FormControlKind::ExtendedTooltip);
+        }
+        Self::Unpublished
+    }
+
+    fn requires(self, bindings: &[FormEventBinding]) -> bool {
+        use FormControlKind::*;
+        match self {
+            Self::Root => true,
+            // Nonempty nested bars still undergo owner/order checking in mark_items.
+            Self::Control(ContextMenu | AutoCommandBar) | Self::Unpublished => false,
+            Self::Control(_) => true,
+            Self::Options(
+                InputField | HTMLDocumentField | LabelDecoration | PictureDecoration
+                | ExtendedTooltip,
+            ) => true,
+            Self::Options(UsualGroup) => bindings
+                .iter()
+                .all(|b| group_event_name_8_5_1(&b.event).is_some()),
+            // Schema-backed collections are all-or-nothing. A field's
+            // OnChange, for example, lives on the field, outside this bag.
+            Self::Options(
+                kind @ (Pages
+                | LabelField
+                | PictureField
+                | SpreadSheetDocumentField
+                | CalendarField
+                | GraphicalSchemaField
+                | PlannerField
+                | ChartField
+                | GanttChartField),
+            ) => bindings.iter().all(|b| {
+                ibcmd_format_schema::form_events::form_child_collection_event_name(
+                    kind.xml_tag(),
+                    &b.event,
+                )
+                .is_some()
+            }),
+            Self::Options(_) => false,
+        }
+    }
+}
+
 /// The adoption facts of an adopted form that keeps no base form record
 /// (ServiceDesk's adopted `CommonForm.СвязанныеДокументы`, fixture
 /// `native-evidence/extension-form-interceptors`): the call types its event
@@ -225,6 +336,7 @@ pub struct FormBaseForm {
 /// read as `Before`.
 pub fn adoption_without_base_form(layout: &str) -> Result<FormAdoption> {
     let mut stored_events = Vec::new();
+    let mut parents = Vec::<(usize, EventOwner)>::new();
     for (start, _) in layout.match_indices('{') {
         let Some(end) = scan_1c_braced_value(layout, start) else {
             continue;
@@ -233,13 +345,18 @@ pub fn adoption_without_base_form(layout: &str) -> Result<FormAdoption> {
         let Some(fields) = split_1c_braced_fields(block, 0) else {
             continue;
         };
+        while parents.last().is_some_and(|(limit, _)| *limit <= start) {
+            parents.pop();
+        }
+        let owner = parents.last().map(|(_, owner)| *owner).unwrap_or_default();
+        parents.push((end, owner.nested(&fields)));
         let Some(identifier) = fields.get(1) else {
             continue;
         };
         let id = identifier.trim().trim_matches('"');
-        if !fields
+        if fields
             .first()
-            .is_some_and(|count| count.trim().parse::<usize>().is_ok())
+            .is_none_or(|count| count.trim().parse::<usize>().is_err())
         {
             continue;
         }
@@ -251,6 +368,9 @@ pub fn adoption_without_base_form(layout: &str) -> Result<FormAdoption> {
             continue;
         }
         if let Some(bindings) = parse_form_event_block(block) {
+            if !owner.requires(&bindings) {
+                continue;
+            }
             stored_events.extend(
                 bindings
                     .into_iter()
@@ -277,6 +397,97 @@ mod tests {
             handler: handler.to_owned(),
             stored_code,
             call_type: None,
+        }
+    }
+
+    #[test]
+    fn service_owners_do_not_hide_live_child_bindings() {
+        let id = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
+        let class = ibcmd_format_schema::form::FORM_ITEM_CLASS_UUID;
+        let block = |name: &str| format!(r#"{{1,{id},"{name}",1,0,{id},2,1}}"#);
+        let child = format!(r#"{{37,{{1,{class}}},0,0,0,2,"Field",{}}}"#, block("Keep"));
+        for (kind, tag, empty) in [
+            (8, "ContextMenu", false),
+            (9, "AutoCommandBar", true),
+            (9, "AutoCommandBar", false),
+        ] {
+            let children = if empty {
+                String::new()
+            } else {
+                format!(",{child}")
+            };
+            let service = format!(
+                r#"{{22,{{2,{class}}},0,0,0,{kind},"Service",{}{children}}}"#,
+                block("ServiceOnly")
+            );
+            let adoption = adoption_without_base_form(&service).unwrap();
+            if empty {
+                assert!(adoption.stored_events.is_empty());
+            } else {
+                assert_eq!(adoption.stored_events.len(), 1);
+                assert_eq!(adoption.stored_events[0].handler, "Keep");
+            }
+            let mut service = FormChildItem {
+                tag,
+                name: "Service".into(),
+                auto_command_bar_empty_element: empty,
+                events: vec![event("OnChange", "ServiceOnly", Some(2))],
+                ..Default::default()
+            };
+            if !empty {
+                service.child_items.push(FormChildItem {
+                    tag: "InputField",
+                    name: "Field".into(),
+                    events: vec![event("OnChange", "Keep", Some(2))],
+                    ..Default::default()
+                });
+            }
+            adoption.mark(&mut [], None, &mut [service], &mut []);
+            let owners = adoption.event_blocks.borrow();
+            assert_eq!(owners.contains_key("Service"), kind == 9 && !empty);
+            assert_eq!(owners.contains_key("Field"), !empty);
+        }
+    }
+
+    #[test]
+    fn only_exported_option_collections_are_required_in_addition_to_direct_events() {
+        let class = ibcmd_format_schema::form::FORM_ITEM_CLASS_UUID;
+        let field = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
+        let click = "da8dfb86-c5d1-4e35-a8a4-01b167a60ad3";
+        for revision in [37, 48] {
+            for kind in [7, 15, 16, 17, 20] {
+                let layout = format!(
+                    r#"{{{revision},{{1,{class}}},0,0,0,{kind},"Control",{{3,0,0,0,0,{{1,{click},"Clicked",1,0,{click},0,1}}}},{{1,{field},"Changed",1,0,{field},0,1}}}}"#
+                );
+                let adoption = adoption_without_base_form(&layout).unwrap();
+                let names = adoption
+                    .stored_events
+                    .iter()
+                    .map(|e| e.handler.as_str())
+                    .collect::<Vec<_>>();
+                assert!(names.contains(&"Changed"));
+                assert_eq!(names.contains(&"Clicked"), kind == 15, "{layout}");
+            }
+        }
+    }
+
+    #[test]
+    fn pages_options_are_checked_even_if_the_model_loses_the_entire_block() {
+        let class = ibcmd_format_schema::form::FORM_ITEM_CLASS_UUID;
+        let id = "526c501f-ed3f-4db4-8731-fd0324707501";
+        let block = format!(r#"{{1,{id},"Keep",1,0,{id},2,2,"",0}}"#);
+        let group =
+            |kind| format!(r#"{{22,{{1,{class}}},0,0,0,{kind},"Group",{{3,1,{block},2,0}}}}"#);
+        let pages = adoption_without_base_form(&group(3)).unwrap();
+        assert_eq!(pages.stored_events.len(), 1);
+        assert_eq!(pages.stored_events[0].handler, "Keep");
+        for kind in [0, 1, 2, 4, 5, 6, 8, 9] {
+            assert!(
+                adoption_without_base_form(&group(kind))
+                    .unwrap()
+                    .stored_events
+                    .is_empty()
+            );
         }
     }
 

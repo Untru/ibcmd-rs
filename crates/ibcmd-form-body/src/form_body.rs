@@ -4304,7 +4304,7 @@ pub(super) fn collect_form_body_events(
         let Some(nested) = split_1c_braced_fields(field, 0) else {
             continue;
         };
-        if is_form_child_item_fields(&nested) {
+        if normalized_form_child_item_tag(&nested).is_some() {
             continue;
         }
         // The whole event block, when the field is one: every handler of every
@@ -4339,12 +4339,10 @@ pub(super) fn collect_form_body_events(
     }
 }
 
-pub(super) fn is_form_child_item_fields(fields: &[&str]) -> bool {
+pub(super) fn normalized_form_child_item_tag(fields: &[&str]) -> Option<&'static str> {
     let revision_fields = normalize_form_item_record_revision(fields);
     let raw_fields = revision_fields.as_deref().unwrap_or(fields);
-    let Some(wrapper) = raw_fields.first().map(|value| value.trim()) else {
-        return false;
-    };
+    let wrapper = raw_fields.first()?.trim();
     // Same normalization the item reader applies, from the same source of
     // truth: a record whose conditional-`UserVisible` prefix shifts the
     // discriminator is still an item record, and answering otherwise here lets
@@ -4359,7 +4357,7 @@ pub(super) fn is_form_child_item_fields(fields: &[&str]) -> bool {
                 .collect::<Vec<_>>()
         });
     let fields = normalized_fields.as_deref().unwrap_or(raw_fields);
-    form_child_item_tag(wrapper, fields).is_some()
+    form_child_item_tag(wrapper, fields)
 }
 
 pub(super) fn parse_form_body_event_fields(
@@ -22942,7 +22940,7 @@ fn form_conditional_table_schema(
 /// positional reading of the record has to be taken with it removed. This is
 /// the single place that decides whether a record carries one: the reader that
 /// builds the item (`parse_form_child_item_fields`) and the recognizer that
-/// merely asks whether a nested record *is* an item (`is_form_child_item_fields`)
+/// merely asks whether a nested record *is* an item (`normalized_form_child_item_tag`)
 /// must not be able to disagree about it.
 ///
 /// They did disagree: the recognizer read the discriminator at its unshifted
