@@ -465,6 +465,18 @@ fn missing_root_reports_the_decoder_error_even_after_other_opaque_entries() {
     assert!(message.contains("field 40"), "{message}");
     assert!(!tree.join(".ibcmd/index.tsv").exists());
 
+    let base = temp.0.join("base.cf");
+    fs::write(&base, archive("Example", false)).unwrap();
+    let existing = temp.0.join("existing");
+    indexed(&base, &existing, "2.20");
+    let before = common::files(&existing);
+    let output = run(&input, &existing, "2.20", &["--overwrite", "--index"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(common::files(&existing), before);
+    success(run(&base, &existing, "2.20", &["--overwrite", "--index"]));
+    assert!(existing.join(".ibcmd/index.tsv").is_file());
+    assert!(!existing.join(".user").exists());
+
     let converted = temp.0.join("converted");
     let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .arg("convert")

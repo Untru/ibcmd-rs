@@ -112,7 +112,8 @@ pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDu
                 )),
             )
             .with_context(|| format!("failed to export extension {:?}", extension.name))?;
-            let storage_rows_complete = export.storage.failed == 0 && export.storage.opaque == 0;
+            let storage_rows_complete = check_extension_export(&export)
+                .with_context(|| format!("failed to export extension {:?}", extension.name))?;
             // Every converter reads fail-closed: a row it cannot state exactly
             // is reported as opaque or failed and never written approximately,
             // so a tree without such rows is the native one. Measured on the
@@ -166,6 +167,13 @@ pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDu
         all_extensions: args.all_extensions,
         extensions,
     })
+}
+
+fn check_extension_export(export: &StorageImageSourceExportReport) -> Result<bool> {
+    if let Some(reason) = export.missing_configuration_reason() {
+        bail!("{reason}");
+    }
+    Ok(export.storage.failed == 0 && export.storage.opaque == 0)
 }
 
 /// Which stored image of an extension was read.
@@ -305,7 +313,7 @@ pub(crate) fn prepare_atomic_staging_root(output: &Path) -> Result<PathBuf> {
     Ok(staging)
 }
 
-fn publish_atomic_tree(staging: &Path, output: &Path, overwrite: bool) -> Result<()> {
+pub(crate) fn publish_atomic_tree(staging: &Path, output: &Path, overwrite: bool) -> Result<()> {
     if !output.exists() {
         fs::rename(staging, output)?;
         return Ok(());
@@ -453,6 +461,31 @@ mod tests {
             update_timestamp: "2026-08-29T00:00:00".to_owned(),
             active_cas_root: "e1a4957cd700e47cea9ad20e66d489f9e5b0bac2".to_owned(),
         }
+    }
+
+    #[test]
+    fn extension_without_a_root_is_refused_before_publication() {
+        use ibcmd_cf::export::{StorageExportEntryReport, StorageExportReport};
+        let opaque = StorageExportEntryReport::opaque_packed("id", "id", 1, 10, "unreadable");
+        let mut report = StorageImageSourceExportReport {
+            output_dir: "out".into(),
+            source_version: "2.20".into(),
+            files_written: 0,
+            source_receipt: None,
+            storage: StorageExportReport::from_parts(None, 1, 1, vec![opaque.clone()]),
+        };
+        let error = check_extension_export(&report).unwrap_err();
+        assert!(error.to_string().contains("Configuration.xml"));
+
+        let root = StorageExportEntryReport::supported_packed(
+            "root",
+            "root",
+            1,
+            10,
+            vec!["Configuration.xml".into()],
+        );
+        report.storage = StorageExportReport::from_parts(None, 2, 2, vec![root, opaque]);
+        assert!(!check_extension_export(&report).unwrap());
     }
 
     #[test]

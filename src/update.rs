@@ -249,6 +249,11 @@ pub fn update_incrementally(
     };
     let report =
         crate::extension::export_entries_to_source(profile, subset, scratch, true, source_version)?;
+    // Both subsets retain the root. A refused descriptor can be opaque,
+    // so checking only failed rows would let the update advance its index.
+    if let Some(reason) = report.missing_configuration_reason() {
+        anyhow::bail!("{reason}; the tree is unchanged");
+    }
     // Nothing is written until every changed entry is exported: a failed
     // one would leave its old files removed and the index moved on. (The
     // partial export's own `versions` fails, lacking most entries; the
@@ -366,4 +371,69 @@ fn rewrite_config_versions(
         }
     }
     fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))
+}
+
+#[test]
+fn incremental_update_refuses_an_opaque_extension_root_before_marking_the_tree() -> Result<()> {
+    use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
+    use crate::module_blob::{deflate_raw, encode_base64, inflate_raw};
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_format_schema::configuration as cfg;
+    use sha1::{Digest, Sha1};
+
+    let _lock = crate::test_scratch::extension_export_lock();
+    let dir = crate::test_scratch::TestScratch::new("update-opaque-cfe");
+    let tree = dir.join("tree");
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/test_extension/input.cfe");
+    let profile = "storage:cf-cli";
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        fs::File::open(&input)?,
+        ResourceLimits::default(),
+        StorageProfileId::parse(profile).unwrap(),
+    )
+    .unwrap();
+    let entries = crate::external::export::entries_of(&archive);
+    let export =
+        crate::extension::export_packed_cf_archive_to_source(archive, &tree, false, version)?;
+    let versions = stored_config_versions(&entries).unwrap();
+    index::write_tree_index(&tree, &input, &export, version, &versions)?;
+    let before = fs::read(index::index_path(&tree))?;
+    let xml = fs::read(tree.join("Configuration.xml"))?;
+
+    // Keep the manifest valid so only the XML reader refuses the root.
+    let mut entries = entries.into_iter().collect::<BTreeMap<_, _>>();
+    let id = load::keys_by_output(&export)["Configuration.xml"].clone();
+    let mut row = parse_row(&inflate_raw(&entries[&id])?)?;
+    let fields = row.as_list_mut().unwrap()[3].as_list_mut().unwrap()[1]
+        .as_list_mut()
+        .unwrap()[1]
+        .as_list_mut()
+        .unwrap();
+    fields[cfg::property_slot(cfg::F_EXTENSION_PURPOSE).unwrap()] = Brace::num(999);
+    entries.insert(id.clone(), deflate_raw(&serialize_row(&row))?);
+    let digest = encode_base64(&Sha1::digest(&entries[&id]));
+    let manifest = String::from_utf8(inflate_raw(&entries["configinfo"])?)?;
+    let updated =
+        load::with_configinfo_digests(&manifest, &BTreeMap::from([(id.clone(), digest)]))?;
+    entries.insert("configinfo".into(), deflate_raw(updated.as_bytes())?);
+
+    // The planner normally routes UUID changes to a full export. Exercise
+    // the incremental writer directly with the root in the changed set.
+    let error = update_incrementally(
+        &input,
+        &tree,
+        profile,
+        entries.into_iter().collect(),
+        &BTreeSet::from([id]),
+        version,
+        &dir.join("scratch"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Configuration.xml"), "{error:#}");
+    assert!(!index::update_interrupted(&tree));
+    assert_eq!(fs::read(index::index_path(&tree))?, before);
+    assert_eq!(fs::read(tree.join("Configuration.xml"))?, xml);
+    Ok(())
 }

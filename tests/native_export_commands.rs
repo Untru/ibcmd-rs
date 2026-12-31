@@ -1923,6 +1923,25 @@ fn mutate_configuration(
 }
 
 #[test]
+fn sync_restores_a_missing_descriptor_even_with_current_versions() {
+    let (root, db) = lab("sync-missing-root");
+    let full = root.join("full");
+    ok(&run(&db, &[], &[full.clone().into_os_string()]));
+    let sync = root.join("sync");
+    fs::create_dir(&sync).unwrap();
+    fs::copy(
+        full.join("ConfigDumpInfo.xml"),
+        sync.join("ConfigDumpInfo.xml"),
+    )
+    .unwrap();
+    ok(&run(&db, &["--sync"], &[sync.clone().into_os_string()]));
+    assert_eq!(
+        fs::read(sync.join("Configuration.xml")).unwrap(),
+        fs::read(full.join("Configuration.xml")).unwrap()
+    );
+}
+
+#[test]
 fn refused_configuration_fails_full_sync_and_selected_exports() {
     use ibcmd_rs::metadata_model::brace::Brace;
     let (root, db) = lab("refused-configuration");
@@ -2864,6 +2883,15 @@ fn extension_export_info_status_objects_and_base_sync_match_native_8327_hashes()
         &[sync_dir.as_os_str().to_owned()],
     );
     ok(&sync_noop);
+    let descriptor = sync_dir.join("Configuration.xml");
+    let original = root.join("original.xml");
+    fs::rename(&descriptor, &original).unwrap();
+    ok(&run_ext(
+        &applied_db,
+        &["--extension", ext, "--sync"],
+        &[sync_dir.as_os_str().to_owned()],
+    ));
+    assert_eq!(fs::read(descriptor).unwrap(), fs::read(original).unwrap());
     let sync_update = run_ext(
         &mixed_db,
         &["--extension", ext, "--sync"],

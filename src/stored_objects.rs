@@ -1345,17 +1345,13 @@ impl StoredConfiguration {
         if rows.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let args = if let Some(selected) = selected {
+        let mut args = self.view_export_args(rows);
+        if let Some(selected) = selected {
             // Keep the already-resolved recursive closure, including a shallow
             // Configuration selection. Resolving the canonical objects again in
             // the engine installs the SQL main overlay before selected reads.
-            let mut args = export_args(&self.source, self.platform, rows.into_iter().collect());
-            args.main_configuration = self.main_configuration;
             args.objects = selected.to_vec();
-            args
-        } else {
-            self.view_export_args(rows)
-        };
+        }
         let sink = Arc::new(MemorySink {
             root: PathBuf::from(MEMORY_ROOT),
             files: Mutex::new(BTreeMap::new()),
@@ -1391,14 +1387,7 @@ impl StoredConfiguration {
 
     fn view_export_args(&self, rows: BTreeSet<String>) -> MssqlDumpConfigArgs {
         let mut args = export_args(&self.source, self.platform, rows.into_iter().collect());
-        if self.main_configuration {
-            args.main_configuration = true;
-            // Selected SQL rows cannot reconstruct the completed ConfigSave overlay.
-            // Read the shared whole main view, then partition its files by object.
-            if matches!(self.source, ConfigSource::Database { .. }) {
-                args.file_names.clear();
-            }
-        }
+        args.main_configuration = self.main_configuration;
         args
     }
 
@@ -2167,6 +2156,39 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         true
+    }
+
+    #[test]
+    fn sql_main_point_read_does_not_export_a_refused_configuration() {
+        if isolated_snapshot_test(
+            "stored_objects::tests::sql_main_point_read_does_not_export_a_refused_configuration",
+        ) {
+            return;
+        }
+        let (mut config, _root) = immutable_snapshot_after_rebinding();
+        config.source = ConfigSource::Database {
+            sql: SqlExec::detached("snapshot supplies the SQL main view"),
+            database: "snapshot".into(),
+        };
+        let rows = Arc::make_mut(config.rows_snapshot.as_mut().unwrap());
+        let root = parse_stored("root", &rows["root"]).unwrap();
+        let id = root_configuration(&root).unwrap();
+        let mut row = parse_stored(&id, &rows[&id]).unwrap();
+        let fields = row.as_list_mut().unwrap()[3].as_list_mut().unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        fields[40].as_list_mut().unwrap()[0] = Brace::num(0);
+        let plain = crate::metadata_model::brace::serialize_row(&row);
+        rows.insert(
+            id,
+            Arc::new(crate::module_blob::deflate_raw(&plain).unwrap()),
+        );
+        let mut main = config.main_view();
+        let (language, _) = main.read_file("Languages/English.xml").unwrap();
+        assert!(language.files.contains_key("Languages/English.xml"));
+        assert!(main.read_file("Configuration.xml").is_err());
     }
 
     #[test]

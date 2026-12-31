@@ -929,19 +929,25 @@ fn run_export(mut request: ExportRequest) -> i32 {
         args.base = Some(args.output_dir.join("ConfigDumpInfo.xml"));
     }
     if let Some(base_path) = &args.base {
-        let changes = (|| -> anyhow::Result<String> {
+        let changes = (|| -> anyhow::Result<_> {
+            use crate::native_export_status::ConfigDumpInfoSnapshot;
             let base = std::fs::read(base_path)?;
             let current = crate::infobase::export_commands::info(&args)?;
-            crate::infobase::export_commands::status(&current, &base, false)
+            let current = ConfigDumpInfoSnapshot::parse(&current)?;
+            let status = current.compare(&ConfigDumpInfoSnapshot::parse(&base)?);
+            let missing_root = request.sync
+                && !current.entries.is_empty()
+                && !args.output_dir.join("Configuration.xml").is_file();
+            Ok((status, missing_root))
         })();
         match changes {
-            Ok(changes) if changes == "modified: all\n" => {
+            Ok((status, _)) if status.full_required => {
                 let message = full_export_required_message(request.sync);
                 eprintln!("[ERROR] {message}");
                 report.record_failure(operation, &message);
                 return EXIT_FAILED;
             }
-            Ok(changes) if changes.is_empty() => {
+            Ok((status, false)) if status.changes.is_empty() => {
                 return report.succeed(operation, &serde_json::json!({ "unchanged": true }));
             }
             Ok(_) => {}

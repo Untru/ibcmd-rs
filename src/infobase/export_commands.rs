@@ -446,11 +446,20 @@ pub(crate) fn export_extension_incremental(
         return Err(NativeFullExportRequired.into());
     }
 
-    let changed_ids: BTreeSet<&str> = status
+    let mut changed_ids: BTreeSet<&str> = status
         .changes
         .iter()
         .map(|change| change.id.as_str())
         .collect();
+    if args.sync && !root.join("Configuration.xml").is_file() {
+        let descriptor = storage_report
+            .storage
+            .entries
+            .iter()
+            .find(|entry| entry.outputs.iter().any(|path| path == "Configuration.xml"))
+            .context("Configuration.xml missing from staged extension")?;
+        changed_ids.insert(&descriptor.logical_name);
+    }
     let total_entries = current_snapshot.entries.len();
     let changed_entries = changed_ids.len();
     let unchanged_entries = total_entries.saturating_sub(changed_entries);

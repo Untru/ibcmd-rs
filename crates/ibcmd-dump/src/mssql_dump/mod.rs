@@ -4302,22 +4302,31 @@ fn dump_table_rows_streamed(
     }
     let (inventory_scope, source_asset_scope) = inventory_scopes(inventory_plan);
     let headers_started = Instant::now();
-    let headers = fetch_row_headers(sql, database, table, selected_file_names)?;
+    // A point read needs the whole SQL inventory to resolve ConfigSave,
+    // but only the selected published rows belong to the conversion.
+    let whole_view = main_configuration
+        && sink.is_some()
+        && !selected_object_export
+        && !selected_file_names.is_empty()
+        && offline_rows::active().is_none();
+    let all = BTreeSet::new();
+    let filter = if whole_view {
+        &all
+    } else {
+        selected_file_names
+    };
+    let headers = fetch_row_headers(sql, database, table, filter)?;
     // Everything below reads the configuration an active dynamic generation
     // publishes; without one this leaves the headers and every later query
     // exactly as they were.
-    let headers = if selected_object_export && main_configuration {
+    let mut headers = if selected_object_export && main_configuration {
         headers
     } else {
-        install_storage_overlay(
-            sql,
-            database,
-            table,
-            selected_file_names,
-            headers,
-            main_configuration,
-        )?
+        install_storage_overlay(sql, database, table, filter, headers, main_configuration)?
     };
+    if whole_view {
+        headers.retain(|row| selected_file_names.contains(&row.file_name));
+    }
     let fetch_headers_ms = elapsed_ms(headers_started);
     let mut timings = MssqlDumpTimingReport {
         fetch_headers_ms,
@@ -5736,7 +5745,17 @@ fn dump_table_rows_streamed(
                 };
                 Some(incremental::ConfigurationNames { rows, parts })
             });
-            let selection = plan.select_for_export(&current, names.as_ref(), source_version)?;
+            let mut selection = plan.select_for_export(&current, names.as_ref(), source_version)?;
+            // Older exports could record the root version without writing its XML.
+            if plan.sync
+                && let Some(id) = model
+                    .as_ref()
+                    .and_then(model_export::ModelExport::configuration_id)
+                && !output_dir.join(CONFIGURATION_XML).is_file()
+                && selection.unchanged.remove(id)
+            {
+                selection.changed.insert(id.to_owned());
+            }
             // Native refusal must precede even creating the output directory.
             if plan.is_native() {
                 incremental::prepare_output_dir(output_dir)?;

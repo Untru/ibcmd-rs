@@ -1530,8 +1530,8 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     let overwrite = args.overwrite || args.update;
     let write_index = args.index || args.update;
     let mut update = None;
-    // A full update of an existing tree exports here first, then replaces
-    // the tree's exported files (`update::replace_tree`).
+    // Validate the new tree before an update replaces indexed files or
+    // an overwrite replaces the entire destination.
     let mut aside = None;
     if args.update {
         let fresh = crate::update::preflight(&args.output_dir)
@@ -1619,10 +1619,14 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             }
         }
     }
-    let target = aside
-        .as_ref()
-        .map(|scratch| scratch.0.join("tree"))
-        .unwrap_or_else(|| args.output_dir.clone());
+    let export_error = |source: anyhow::Error| {
+        export_failure(
+            &args,
+            profile.clone(),
+            "export_failed",
+            format!("{source:#}"),
+        )
+    };
     let versions = if write_index {
         crate::load::archive_versions(&archive)
     } else {
@@ -1639,16 +1643,18 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         ));
     }
     if let Some(base_source) = &args.base_source {
-        crate::extension::base_context::require_separate_destination(base_source, &target)
-            .map_err(|source| {
-                export_failure(
-                    &args,
-                    profile.clone(),
-                    "export_failed",
-                    format!("{source:#}"),
-                )
-            })?;
+        crate::extension::base_context::require_separate_destination(base_source, &args.output_dir)
+            .map_err(export_error)?;
     }
+    if args.overwrite && !args.update && args.output_dir.exists() {
+        let scratch = crate::mssql_extension_export::prepare_atomic_staging_root(&args.output_dir)
+            .map_err(export_error)?;
+        aside = Some(FullUpdateScratch(scratch));
+    }
+    let target = aside
+        .as_ref()
+        .map(|scratch| scratch.0.join("tree"))
+        .unwrap_or_else(|| args.output_dir.clone());
     let external = crate::external::export::export_if_external(
         &archive,
         &target,
@@ -1737,8 +1743,14 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         });
     }
     if aside.is_some() {
-        replace_from_aside(&args.output_dir, &target, &export)
-            .map_err(|message| export_failure(&args, profile.clone(), "update_failed", message))?;
+        if args.update {
+            replace_from_aside(&args.output_dir, &target, &export).map_err(|message| {
+                export_failure(&args, profile.clone(), "update_failed", message)
+            })?;
+        } else {
+            crate::mssql_extension_export::publish_atomic_tree(&target, &args.output_dir, true)
+                .map_err(export_error)?;
+        }
         export.output_dir = args.output_dir.clone();
     }
     if write_index
@@ -1757,7 +1769,8 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("failed to write the tree index: {source:#}"),
         ));
     }
-    if aside.is_some()
+    if args.update
+        && aside.is_some()
         && let Err(source) = crate::load::index::finish_update(&args.output_dir)
     {
         return Err(export_failure(
