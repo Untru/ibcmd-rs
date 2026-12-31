@@ -32,7 +32,7 @@ Not proven:
 - `Table.complexSettingsViewMode`: `8.3.27` omits it on export; both `8.5.x` builds export every value as `Show`.
 - `ColumnGroupExtInfo.fixInCard`, `FormField.fixInCard`, `Form.interfaceType`, `AutoCommandBar.appearanceMode`, `FormAttribute.comment`, `FormCommand.comment`, `FormParameter.comment`: no tried XML spelling was stored.
 
-The platform silently ignores unknown XML tags. An accepted import proves nothing: a value counts only when the body changes and the export returns it.
+The platform silently ignores unknown XML tags. An accepted import proves nothing: a value counts only when the body changes and the export returns it. The reports also keep a storage change that the export omits, for example `Visible.userVisible` on `Button`: the record is `region` with `exportOmitted` and `noRoundTrip` set in `crates/ibcmd-schema/data/form-oracle-rest-*.json`.
 
 ## 3. Records
 
@@ -112,8 +112,7 @@ Six of the ignored names on each host are stored when the event is written by it
 Python 3.10+ from the checkout root, a short dedicated local work directory, and `ROOT/<build>/bin/ibcmd.exe` for each build:
 
 ```text
-python tools/form_oracle_rest.py run --platforms 8.3.27.2214:2.20 8.5.1.1621:2.21 8.5.4.2145:2.22 \
-    --ibcmd-root ROOT --work WORK --edt-plugins-dir EDT_PLUGINS
+python tools/form_oracle_rest.py run --platforms 8.3.27.2214:2.20 8.5.1.1621:2.21 8.5.4.2145:2.22 --ibcmd-root ROOT --work WORK --edt-plugins-dir EDT_PLUGINS
 python tools/form_oracle_rest.py build --work WORK
 python tools/form_oracle_rest.py verify --ibcmd-root ROOT --work WORK
 ```
