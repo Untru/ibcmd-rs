@@ -13,7 +13,7 @@
 //!   - **Tier 2 (automatic fallback)**: when an object references another object
 //!     or generated type (e.g. `CatalogRef.*`, `CommonModule.*`, `Role` rights,
 //!     `Subsystem` content), builds `ConfigIndex` from `source_root` and compiles
-//!     only the selected object(s) via `empty_stage::prepare_empty_object`.
+//!     only the selected object(s) via `empty_stage::prepare_object`.
 //! - Patches only the affected top-level collection slot(s) in the active
 //!   `Configuration` root descriptor (via `patch_root_collections`) and/or the
 //!   affected owned-group slot (`FORMS`/`TEMPLATES`) on an existing parent object
@@ -30,8 +30,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::empty_stage::{
-    EmptyStageContext, EmptyStageObject, descriptor_xmls_of, prepare_empty_object,
-    read_descriptor_xmls,
+    EmptyStageContext, EmptyStageObject, descriptor_xmls_of, prepare_object, read_descriptor_xmls,
 };
 use super::files_stage::{FilesRefused, FilesSelection};
 use super::override_stage::StageOverrides;
@@ -291,6 +290,7 @@ pub(super) fn try_stage_new_objects(
     // the parent's descriptor row itself still comes from the in-place patch).
     let to_compile: Vec<&CandidateObject> = candidates.iter().collect();
 
+    let verify = stage_guard::wanted(args.verify);
     let (context, compiled_objects) = compile_candidates_two_tier(
         &args.source_root,
         version,
@@ -298,6 +298,7 @@ pub(super) fn try_stage_new_objects(
         &fallback_facts,
         Some(cfg_facts.module_group_uuid.clone()),
         &to_compile,
+        verify,
     )?;
 
     let mut metadata_objects: Vec<PreparedMetadataObjectStage> = Vec::new();
@@ -480,7 +481,9 @@ pub(super) fn try_stage_new_objects(
         .collect();
     let mut verify_descriptors: Vec<(&CandidateObject, Vec<u8>, Vec<(PathBuf, String, Vec<u8>)>)> =
         Vec::new();
-    for (candidate, empty_obj) in to_compile.iter().zip(compiled_objects) {
+    let mut warnings = Vec::new();
+    for (candidate, mut empty_obj) in to_compile.iter().zip(compiled_objects) {
+        let issues = std::mem::take(&mut empty_obj.warnings);
         let is_new = !existing_blobs.contains_key(&candidate.uuid);
         let is_patched_existing_parent =
             !is_new && existing_parent_rels.contains(&candidate.relative_xml.to_ascii_lowercase());
@@ -528,6 +531,15 @@ pub(super) fn try_stage_new_objects(
                             .is_some_and(|dir| listed.starts_with(&format!("{dir}/")))
                 })
             });
+        }
+        for issue in issues {
+            if issue.code == "form_handler_dropped"
+                && prepared.body_rows.iter().any(|body| {
+                    source_relative_path(&args.source_root, &body.path) == issue.element
+                })
+            {
+                warnings.push(issue.message);
+            }
         }
         if is_new {
             new_ids.insert(candidate.uuid.clone());
@@ -578,7 +590,9 @@ pub(super) fn try_stage_new_objects(
     }
 
     // 4. Round-trip verification before writing anything to ConfigSave.
-    let verification = if stage_guard::wanted(args.verify) {
+    let verification = if verify {
+        warnings.sort();
+        warnings.dedup();
         let started = Instant::now();
         let mut checked_files = 0usize;
         let mut identical_files = 0usize;
@@ -637,7 +651,7 @@ pub(super) fn try_stage_new_objects(
         }
         let elapsed = started.elapsed().as_secs_f64();
         Some(StageVerification {
-            warnings: Vec::new(),
+            warnings,
             checked_files,
             identical_files,
             state_rows: metadata_objects
@@ -742,6 +756,7 @@ fn compile_candidates_two_tier(
     fallback_facts: &ConfigurationFacts,
     fallback_module_group: Option<String>,
     candidates: &[&CandidateObject],
+    verify: bool,
 ) -> Result<(EmptyStageContext, Vec<EmptyStageObject>)> {
     // Tier 1: minimal context without walking the source tree.
     if let Ok(ctx) = EmptyStageContext::for_incremental(
@@ -754,7 +769,7 @@ fn compile_candidates_two_tier(
     ) {
         let compiled: Vec<EmptyStageObject> = candidates
             .iter()
-            .map(|c| prepare_empty_object(&ctx, &c.xml_path, true))
+            .map(|c| prepare_object(&ctx, &c.xml_path, true, false, verify))
             .collect();
         if compiled.iter().all(|obj| obj.failures.is_empty()) {
             return Ok((ctx, compiled));
@@ -777,7 +792,7 @@ fn compile_candidates_two_tier(
     drop(files);
     let compiled: Vec<EmptyStageObject> = candidates
         .iter()
-        .map(|c| prepare_empty_object(&ctx, &c.xml_path, true))
+        .map(|c| prepare_object(&ctx, &c.xml_path, true, false, verify))
         .collect();
     let failures: Vec<ObjectFailure> = compiled
         .iter()
@@ -1526,7 +1541,7 @@ mod tests {
                 "Roles/AddedRole.xml",
             ),
         ] {
-            let empty_obj = prepare_empty_object(&ctx, path, true);
+            let empty_obj = prepare_object(&ctx, path, true, false, true);
             assert!(
                 empty_obj.failures.is_empty(),
                 "{kind}: {:?}",

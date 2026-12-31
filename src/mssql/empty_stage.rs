@@ -522,8 +522,32 @@ pub(crate) fn prepare_empty_object(
     prepare_object(context, path, keep_plain, false, false)
 }
 
-/// Bootstrap has no readback comparison. Inspect the very bytes passed to
-/// the form writer, including the dialect inherited from the descriptor.
+// Scan borrowed tags only. The projection decides whether slots actually collide.
+fn multiple_form_handlers(xml: &[u8]) -> bool {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut action = false;
+    let mut event = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag) | Event::Empty(tag)) => match tag.name().as_ref() {
+                b"Command" => action = false,
+                b"Events" => event = false,
+                b"Action" if action => return true,
+                b"Event" if event => return true,
+                b"Action" => action = true,
+                b"Event" => event = true,
+                _ => {}
+            },
+            Ok(Event::Eof) => return false,
+            Err(_) => return true,
+            _ => {}
+        }
+    }
+}
+
+/// Bootstrap and incremental additions have no form readback. Inspect the
+/// writer input, including the dialect inherited from the descriptor.
 pub(super) struct BootstrapWarnings<'a> {
     pub root: &'a Path,
     pub issues: &'a mut Vec<crate::extension::build::BuildIssue>,
@@ -531,13 +555,16 @@ pub(super) struct BootstrapWarnings<'a> {
 
 impl BootstrapWarnings<'_> {
     pub(super) fn form(self, path: &Path, xml: &[u8], adopted: bool) {
+        if !multiple_form_handlers(xml) {
+            return;
+        }
         let Some(projection) =
             ibcmd_form_writer::project_form_handler_slots_with_losses(xml, adopted)
         else {
             return;
         };
         let element = relative_of(self.root, path);
-        if let Some(message) = super::stage_guard::handler_warning(&element, &projection) {
+        if let Some(message) = super::stage_guard::handler_warning(&element, &projection.dropped) {
             self.issues.push(crate::extension::build::BuildIssue {
                 code: "form_handler_dropped",
                 element,
@@ -547,12 +574,12 @@ impl BootstrapWarnings<'_> {
     }
 }
 
-fn prepare_object(
+pub(super) fn prepare_object(
     context: &EmptyStageContext,
     path: &Path,
     keep_plain: bool,
     stream_template: bool,
-    bootstrap: bool,
+    collect_warnings: bool,
 ) -> EmptyStageObject {
     let relative = relative_of(&context.root, path);
     // The writers' existence probes answer from the tree's list.
@@ -711,7 +738,7 @@ fn prepare_object(
                     &properties,
                     source,
                     &axes,
-                    bootstrap.then_some(BootstrapWarnings {
+                    collect_warnings.then_some(BootstrapWarnings {
                         root: &context.root,
                         issues: &mut object.warnings,
                     }),
@@ -2461,6 +2488,19 @@ fn measure_stub(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handler_scan_resets_for_each_command_and_event_list() {
+        assert!(!multiple_form_handlers(
+            b"<Form><Command><Action>A</Action></Command><Command><Action>B</Action></Command><Events><Event/></Events><Events><Event/></Events></Form>"
+        ));
+        assert!(multiple_form_handlers(
+            b"<Command><Action>A</Action><Action/></Command>"
+        ));
+        assert!(multiple_form_handlers(
+            b"<Events><Event/><Event>B</Event></Events>"
+        ));
+    }
 
     #[test]
     fn explicit_xml_selector_cannot_admit_an_unsupported_tree() {

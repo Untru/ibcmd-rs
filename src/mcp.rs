@@ -742,6 +742,7 @@ impl Bound {
 
     fn publish_import(&self, prepared: PreparedImport) -> Result<Value> {
         let PreparedImport { plan, source } = prepared;
+        let warnings = plan.summary().warnings.clone();
         // The actual descriptor is checked before metadata parsing and again
         // INSIDE the atomic publication callback. Model parameters never enter
         // target, policy, settings, source root, or opt-in selection.
@@ -754,7 +755,7 @@ impl Bound {
                 self.authorize_write(metadata)
             },
         );
-        match result {
+        let mut response = match result {
             Ok(report) => {
                 self.invalidated.store(true, Ordering::SeqCst);
                 Ok(
@@ -776,7 +777,11 @@ impl Bound {
                 )
             }
             Err(error) => Err(error),
+        }?;
+        if !warnings.is_empty() {
+            response["warnings"] = json!(warnings);
         }
+        Ok(response)
     }
 
     #[cfg(any(unix, windows))]
