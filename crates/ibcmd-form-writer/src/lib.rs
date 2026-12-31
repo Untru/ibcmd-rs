@@ -10141,7 +10141,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     slot.get_or_insert_with(String::new)
                         .push_str(chunk.as_ref());
                 }
-                if form_nested_text_element(&path) {
+                if form_nested_text_element(&path, &current_child_items) {
                     nested_text.push_str(&form_text_chunk(&text, &path)?);
                 }
                 // A scalar child of a child item -- `<LabelDecoration><TextColor>`
@@ -10705,7 +10705,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     slot.get_or_insert_with(String::new)
                         .push_str(chunk.as_ref());
                 }
-                if form_nested_text_element(&path) {
+                if form_nested_text_element(&path, &current_child_items) {
                     let text = quick_xml::events::BytesText::from_escaped(text.decode()?);
                     nested_text.push_str(&form_text_chunk(&text, &path)?);
                 }
@@ -11119,7 +11119,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         &path,
                         &["Form", "Attributes", "Attribute", "Settings", "QueryText"],
                     )
-                    || form_nested_text_element(&path)
+                    || form_nested_text_element(&path, &current_child_items)
                 {
                     let value = if let Some(ch) = reference.resolve_char_ref()? {
                         ch.to_string()
@@ -11129,7 +11129,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                             .ok_or_else(|| anyhow!("unrecognized XML entity: {entity}"))?
                             .to_string()
                     };
-                    if form_nested_text_element(&path) {
+                    if form_nested_text_element(&path, &current_child_items) {
                         nested_text.push_str(&value);
                     } else {
                         text_value.push_str(&value);
@@ -11408,8 +11408,16 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                                 FormChoiceListPart::Literal => {
                                     choice.literal = Some(nested_text.to_string());
                                 }
-                                FormChoiceListPart::PeriodMember => {
-                                    if choice
+                                FormChoiceListPart::PeriodMember
+                                | FormChoiceListPart::ArrayPeriodMember => {
+                                    let period = if part == FormChoiceListPart::ArrayPeriodMember {
+                                        choice.array.last_mut().ok_or_else(|| {
+                                            anyhow!("a period has no array member")
+                                        })?
+                                    } else {
+                                        choice
+                                    };
+                                    if period
                                         .period_members
                                         .insert(local.clone(), nested_text.trim().to_owned())
                                         .is_some()
@@ -14721,10 +14729,10 @@ fn path_ends_with_for_choice_list(path: &[String], items: &[FormXmlChildItem]) -
 /// these two, the navigation panel's `<Item>` and a command's
 /// `<FunctionalOptions><Item>`. Neither of the last two carries a
 /// `<Presentation>`, a `<CheckState>` or a `<Value>`.
-fn form_nested_text_element(path: &[String]) -> bool {
-    if ["variant", "startDate", "endDate"]
-        .into_iter()
-        .any(|member| path_ends_with(path, &["ChoiceList", "Item", "Value", "Value", member]))
+fn form_nested_text_element(path: &[String], items: &[FormXmlChildItem]) -> bool {
+    if let Some(local) = path.last()
+        && ibcmd_form_schema::form_choice_period_member(local)
+        && form_choice_list_part(path, items, local).is_some()
     {
         return true;
     }
@@ -14816,6 +14824,7 @@ enum FormChoiceListPart {
     PeriodMember,
     /// The literal and the title of a value inside a `v8:FixedArray`.
     ArrayLiteral,
+    ArrayPeriodMember,
     ArrayTitleLang,
     ArrayTitleContent,
     ArrayTitleItem,
@@ -14854,8 +14863,14 @@ fn form_choice_list_part(
             }
             "CheckState" if list && ends(&["CheckState"]) => Some(FormChoiceListPart::CheckState),
             "Value" if ends(&[outer, "Value"]) => Some(FormChoiceListPart::Literal),
-            "variant" | "startDate" | "endDate" if list && ends(&[outer, "Value", local]) => {
-                Some(FormChoiceListPart::PeriodMember)
+            _ if ibcmd_form_schema::form_choice_period_member(local) => {
+                if ends(&[outer, "Value", local]) {
+                    Some(FormChoiceListPart::PeriodMember)
+                } else if ends(&[outer, "Value", "Value", "Value", local]) {
+                    Some(FormChoiceListPart::ArrayPeriodMember)
+                } else {
+                    None
+                }
             }
             "lang" if ends(&[outer, "Presentation", "item", "lang"]) => {
                 Some(FormChoiceListPart::TitleLang)
@@ -14931,10 +14946,15 @@ fn apply_form_choice_list_part(
         {
             return Ok(());
         }
-        if outer == "Value"
-            && choice.literal_type.as_deref() == Some("v8:StandardPeriod")
-            && opens(&[outer, "Value"])
-            && matches!(local, "variant" | "startDate" | "endDate")
+        let literal = if opens(&[outer, "Value"]) {
+            Some(&*choice)
+        } else if opens(&[outer, "Value", "Value", "Value"]) {
+            choice.array.last()
+        } else {
+            None
+        };
+        if literal.and_then(|item| item.literal_type.as_deref()) == Some("v8:StandardPeriod")
+            && ibcmd_form_schema::form_choice_period_member(local)
         {
             if local == "variant"
                 && xml_attribute_value(event, "type")?.as_deref()
@@ -26214,6 +26234,88 @@ mod tests {
         let emitted = ibcmd_xml::emit_form_choice_parameters(&parsed, 0).unwrap();
         let lines = |text: &str| text.lines().map(str::trim).collect::<String>();
         assert_eq!(lines(&emitted), lines(parameters));
+        Ok(())
+    }
+
+    #[test]
+    fn choice_parameter_literals_round_trip_alone_and_in_arrays() -> anyhow::Result<()> {
+        let mut literals = vec![
+            r#"<Value xsi:type="xs:boolean">true</Value>"#.to_owned(),
+            r#"<Value xsi:type="xs:decimal">-12.75</Value>"#.to_owned(),
+            r#"<Value xsi:type="xs:string">A &amp; B</Value>"#.to_owned(),
+            r#"<Value xsi:type="xs:dateTime">2025-03-04T05:06:07</Value>"#.to_owned(),
+            r#"<Value xsi:nil="true"/>"#.to_owned(),
+            r#"<Value xsi:type="xr:DesignTimeRef"/>"#.to_owned(),
+            r#"<Value xsi:type="xr:DesignTimeRef">11111111-1111-4111-8111-111111111111.22222222-2222-4222-8222-222222222222</Value>"#.to_owned(),
+            r#"<Value xsi:type="xr:ValueList"/>"#.to_owned(),
+            r#"<Value xsi:type="v8:FixedArray"/>"#.to_owned(),
+            r#"<Value xsi:type="v8:StandardPeriod"><v8:variant xsi:type="v8:StandardPeriodVariant">Custom</v8:variant><v8:startDate>0001-01-01T00:00:00</v8:startDate><v8:endDate>0001-01-01T00:00:00</v8:endDate></Value>"#.to_owned(),
+        ];
+        for (kind, members) in [
+            (
+                "ent:AccountType",
+                &["Active", "Passive", "ActivePassive"][..],
+            ),
+            (
+                "dcsset:DataCompositionComparisonType",
+                &[
+                    "Equal",
+                    "NotEqual",
+                    "InList",
+                    "InListByHierarchy",
+                    "InHierarchy",
+                    "NotInList",
+                    "Filled",
+                    "NotFilled",
+                ][..],
+            ),
+        ] {
+            for member in members {
+                literals.push(format!(r#"<Value xsi:type="{kind}">{member}</Value>"#));
+            }
+        }
+        let mut parameters = String::from(
+            r#"<ChoiceParameters><app:item name="Missing"><app:value xsi:nil="true"/></app:item>"#,
+        );
+        for (index, value) in literals.iter().enumerate() {
+            parameters.push_str(&format!(
+                r#"<app:item name="Single{index}"><app:value xsi:type="FormChoiceListDesTimeValue"><Presentation/>{value}</app:value></app:item>"#
+            ));
+            parameters.push_str(&format!(
+                r#"<app:item name="Array{index}"><app:value xsi:type="FormChoiceListDesTimeValue"><Presentation/><Value xsi:type="v8:FixedArray"><v8:Value xsi:type="FormChoiceListDesTimeValue"><Presentation/>{value}</v8:Value></Value></app:value></app:item>"#
+            ));
+        }
+        parameters.push_str("</ChoiceParameters>");
+        let xml = format!(
+            r#"{FORM_XML_HEAD}<ChildItems><InputField name="Probe" id="1" xmlns:app="http://v8.1c.ru/8.2/managed-application/core">{parameters}</InputField></ChildItems></Form>"#
+        );
+        let properties = super::parse_writable_form(xml.as_bytes())?;
+        let stored = super::native_choice_parameters(&properties.child_items[0], None)?;
+        let parse = |raw: &str| {
+            ibcmd_schema::parse_form_choice_parameters_with_platform_values(
+                raw,
+                |owner, value| Some(format!("{owner}.{value}")),
+                ibcmd_form_schema::form_choice_list_design_time_platform_value,
+            )
+        };
+        let parsed = parse(&stored).unwrap();
+        let emitted = ibcmd_xml::emit_form_choice_parameters(&parsed, 0).unwrap();
+        assert_eq!(
+            emitted.lines().map(str::trim).collect::<String>(),
+            parameters
+        );
+        for bad in [
+            stored.replace(
+                "dcbf2698-3c1f-4a22-997f-48070ae9bd64,",
+                "dcbf2698-3c1f-4a22-997f-48070ae9bd64,99",
+            ),
+            stored.replace(
+                "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88",
+                "33333333-3333-4333-8333-333333333333",
+            ),
+        ] {
+            assert!(parse(&bad).is_none());
+        }
         Ok(())
     }
 

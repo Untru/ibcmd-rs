@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 use ibcmd_schema::{
-    FormChoiceParameterArrayItemValue, FormChoiceParameterLink, FormChoiceParameterValue,
+    FormChoiceListValue, FormChoiceParameterLink, FormChoiceParameterValue,
     FormChoiceParameterValuePart, FormChoiceParameters, FormChoiceParametersEmptyCollection,
     SchemaError, WriterPolicy, WriterRuleKey, WriterRuleLookupError, bundled_writer_rules,
     canonical_form_choice_parameters_qname, form_choice_parameter_cluster_order,
@@ -227,42 +227,41 @@ fn preflight(
     for parameter in parameters.items() {
         validate_value("name", parameter.name())?;
         validate_presentation(parameter.presentation())?;
-        match parameter.value() {
-            FormChoiceParameterValue::Undefined
-            | FormChoiceParameterValue::Boolean(_)
-            | FormChoiceParameterValue::Nil => {}
-            FormChoiceParameterValue::String(text) => {
-                validate_value("string", text)?;
-            }
-            FormChoiceParameterValue::Decimal(value) => {
-                validate_value("decimal", value)?;
-            }
-            FormChoiceParameterValue::DateTime(value) => {
-                validate_value("date-time", value)?;
-            }
-            FormChoiceParameterValue::DesignTimeRef(reference) => {
-                validate_value("design-time reference", reference)?;
-            }
-            FormChoiceParameterValue::FixedArray(values) => {
-                for value in values {
-                    validate_presentation(value.presentation())?;
-                    match value.value() {
-                        FormChoiceParameterArrayItemValue::DesignTimeRef(reference) => {
-                            validate_value("design-time reference", reference)?;
-                        }
-                        FormChoiceParameterArrayItemValue::String(value) => {
-                            validate_value("string", value)?;
-                        }
-                        FormChoiceParameterArrayItemValue::Decimal(value) => {
-                            validate_value("decimal", value)?;
-                        }
-                        FormChoiceParameterArrayItemValue::Boolean(_) => {}
-                    }
-                }
-            }
-        }
+        validate_parameter_value(parameter.value())?;
     }
     Ok(())
+}
+
+fn validate_parameter_value(
+    value: &FormChoiceParameterValue,
+) -> Result<(), FormChoiceParametersEmitError> {
+    match value {
+        FormChoiceParameterValue::Undefined
+        | FormChoiceParameterValue::Boolean(_)
+        | FormChoiceParameterValue::EmptyCustomStandardPeriod
+        | FormChoiceParameterValue::EmptyValueList
+        | FormChoiceParameterValue::Nil => Ok(()),
+        FormChoiceParameterValue::String(text) => validate_value("string", text),
+        FormChoiceParameterValue::Decimal(value) => validate_value("decimal", value),
+        FormChoiceParameterValue::DateTime(value) => validate_value("date-time", value),
+        FormChoiceParameterValue::DesignTimeRef(reference) => {
+            validate_value("design-time reference", reference)
+        }
+        FormChoiceParameterValue::PlatformValue {
+            type_reference,
+            member,
+        } => {
+            validate_value("platform type", type_reference)?;
+            validate_value("platform member", member)
+        }
+        FormChoiceParameterValue::FixedArray(values) => {
+            for entry in values {
+                validate_presentation(entry.presentation())?;
+                validate_parameter_value(entry.value())?;
+            }
+            Ok(())
+        }
+    }
 }
 
 fn validate_presentation(values: &[(String, String)]) -> Result<(), FormChoiceParametersEmitError> {
@@ -354,7 +353,7 @@ fn emit_into(
                     emit_presentation(sink, parameter.presentation(), indent + 3, policy)?;
                 }
                 FormChoiceParameterValuePart::Value => {
-                    emit_value(sink, parameter.value(), indent, policy)?;
+                    emit_value(sink, parameter.value(), indent, policy, false)?;
                 }
             }
         }
@@ -378,8 +377,21 @@ fn emit_value(
     value: &FormChoiceParameterValue,
     indent: usize,
     policy: &ResolvedPolicy,
+    array_member: bool,
 ) -> Result<(), FormChoiceParametersEmitError> {
     push_indent(sink, indent, 3)?;
+    if matches!(value, FormChoiceParameterValue::EmptyCustomStandardPeriod) {
+        let period = FormChoiceListValue::EmptyCustomStandardPeriod;
+        let shape = period.wire_shape();
+        for (index, line) in shape.xml_opening().lines().enumerate() {
+            if index != 0 {
+                push_indent(sink, indent, 3)?;
+            }
+            sink.push(line)?;
+            sink.push("\r\n")?;
+        }
+        return Ok(());
+    }
     sink.push("<")?;
     sink.push(&policy.scalar_value)?;
     // The nil value is the one shape whose element carries no `xsi:type` at
@@ -395,6 +407,19 @@ fn emit_value(
         FormChoiceParameterValue::Undefined => Err(FormChoiceParametersEmitError::InvalidValue(
             "undefined value",
         )),
+        FormChoiceParameterValue::EmptyCustomStandardPeriod => unreachable!(),
+        FormChoiceParameterValue::EmptyValueList => sink.push("xr:ValueList\"/>\r\n"),
+        FormChoiceParameterValue::PlatformValue {
+            type_reference,
+            member,
+        } => {
+            push_escaped(sink, type_reference, EscapeMode::Attribute)?;
+            sink.push("\">")?;
+            push_escaped(sink, member, EscapeMode::Text)?;
+            sink.push("</")?;
+            sink.push(&policy.scalar_value)?;
+            sink.push(">\r\n")
+        }
         FormChoiceParameterValue::Decimal(number) => {
             push_escaped(sink, XML_SCHEMA_DECIMAL_TYPE, EscapeMode::Attribute)?;
             sink.push("\">")?;
@@ -410,6 +435,11 @@ fn emit_value(
             sink.push("</")?;
             sink.push(&policy.scalar_value)?;
             sink.push(">\r\n")
+        }
+        // Only array members use the self-closing spelling for empty strings.
+        FormChoiceParameterValue::String(text) if array_member && text.is_empty() => {
+            push_escaped(sink, XML_SCHEMA_STRING_TYPE, EscapeMode::Attribute)?;
+            sink.push("\"/>\r\n")
         }
         FormChoiceParameterValue::String(text) => {
             push_escaped(sink, XML_SCHEMA_STRING_TYPE, EscapeMode::Attribute)?;
@@ -474,50 +504,7 @@ fn emit_value(
                             emit_presentation(sink, entry.presentation(), indent + 5, policy)?;
                         }
                         FormChoiceParameterValuePart::Value => {
-                            push_indent(sink, indent, 5)?;
-                            sink.push("<")?;
-                            sink.push(&policy.scalar_value)?;
-                            sink.push(" xsi:type=\"")?;
-                            let (xsi_type, value) = match entry.value() {
-                                FormChoiceParameterArrayItemValue::DesignTimeRef(reference) => {
-                                    (policy.design_time_ref_xsi_type.as_str(), reference.as_str())
-                                }
-                                FormChoiceParameterArrayItemValue::String(value) => {
-                                    (XML_SCHEMA_STRING_TYPE, value.as_str())
-                                }
-                                FormChoiceParameterArrayItemValue::Decimal(value) => {
-                                    (XML_SCHEMA_DECIMAL_TYPE, value.as_str())
-                                }
-                                FormChoiceParameterArrayItemValue::Boolean(value) => (
-                                    policy.boolean_xsi_type.as_str(),
-                                    if *value { "true" } else { "false" },
-                                ),
-                            };
-                            push_escaped(sink, xsi_type, EscapeMode::Attribute)?;
-                            // An empty string value is written as an empty
-                            // element: over the whole UT 11.5.27.75 native
-                            // tree a `<Value xsi:type="xs:string">` with no
-                            // text occurs 49 times and always self-closed,
-                            // and the open/close spelling with empty text
-                            // never occurs. An empty design-time reference
-                            // (both ids nil, see `exact_nil_pair` in
-                            // ibcmd-schema) self-closes the same way: WMS5's
-                            // `МодульWebОбмена_ERP25.cf` writes
-                            // `<Value xsi:type="xr:DesignTimeRef"/>` for
-                            // both blank entries of the `СкладГруппа`
-                            // InputField's `ChoiceParameters` fixed array.
-                            if (xsi_type == XML_SCHEMA_STRING_TYPE
-                                || xsi_type == policy.design_time_ref_xsi_type)
-                                && value.is_empty()
-                            {
-                                sink.push("\"/>\r\n")?;
-                            } else {
-                                sink.push("\">")?;
-                                push_escaped(sink, value, EscapeMode::Text)?;
-                                sink.push("</")?;
-                                sink.push(&policy.scalar_value)?;
-                                sink.push(">\r\n")?;
-                            }
+                            emit_value(sink, entry.value(), indent + 2, policy, true)?;
                         }
                     }
                 }

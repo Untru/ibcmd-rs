@@ -122,7 +122,7 @@ use ibcmd_schema::{
     bundled_writer_rules, form_choice_parameter_cluster_order,
     form_text_document_context_menu_owner_fields, parse_form_choice_list,
     parse_form_choice_parameter_links_with_optional_mirror as parse_schema_form_choice_parameter_links_with_optional_mirror,
-    parse_form_choice_parameters,
+    parse_form_choice_parameters_with_platform_values,
     parse_form_text_document_context_menu as parse_schema_form_text_document_context_menu,
     parse_generated_metadata_owner, parse_metadata_data_path,
 };
@@ -19975,16 +19975,19 @@ pub(super) fn parse_form_input_field_choice_parameters(
     type_index_collisions: &BTreeSet<String>,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FormChoiceParameters> {
-    let parameters = parse_form_choice_parameters(field, |type_id, value_id| {
-        parse_form_choice_parameter_design_time_reference(
-            type_id,
-            value_id,
-            type_index,
-            type_index_collisions,
-            object_refs,
-        )
-    })?;
-    Some(parameters)
+    parse_form_choice_parameters_with_platform_values(
+        field,
+        |type_id, value_id| {
+            parse_form_choice_parameter_design_time_reference(
+                type_id,
+                value_id,
+                type_index,
+                type_index_collisions,
+                object_refs,
+            )
+        },
+        form_choice_list_design_time_platform_value,
+    )
 }
 
 /// The name a choice-parameter design-time reference carries, or -- when the

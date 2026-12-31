@@ -252,6 +252,11 @@ pub fn form_attribute_column_builtin_type_reference(type_id: &str) -> Option<&'s
         })
 }
 
+/// Children of a StandardPeriod literal in a choice list or choice parameter.
+pub fn form_choice_period_member(name: &str) -> bool {
+    matches!(name, "variant" | "startDate" | "endDate")
+}
+
 // A `ChoiceList` item whose value is a design-time value of a platform-defined
 // type names the type by identifier and the member by ordinal, and the platform
 // writes both out: the type's QName as the `xsi:type` of the `<Value>` element
@@ -2635,7 +2640,7 @@ pub const FORM_EXTENDED_TOOLTIP_XML_ORDER: &[FormExtendedTooltipXmlProperty] = &
     // three remaining pairs never share a tooltip, so their order is fixed by
     // the two that do rather than by the field family's opposite run.
     FormExtendedTooltipXmlProperty::GroupVerticalAlign,
-    // Native tooltips place the title height after group alignment.
+    // One measured form places TitleHeight after GroupVerticalAlign in a tooltip.
     FormExtendedTooltipXmlProperty::TitleHeight,
     FormExtendedTooltipXmlProperty::HorizontalAlign,
     FormExtendedTooltipXmlProperty::VerticalAlign,
