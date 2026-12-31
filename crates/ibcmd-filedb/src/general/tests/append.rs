@@ -433,12 +433,14 @@ fn copy_rejects_a_self_consistent_plan_with_wrong_values_or_index_routes() {
         .unwrap();
         let work = session.path.with_file_name(format!("bad-{fault}"));
         let mut copy = session.paths.create_new(&work, true).unwrap();
+        session.initialize_copy(&mut copy).unwrap();
         let error = session
             .write_mutation_copy(
                 &[Mutation::Append { table, rows }],
                 BTreeMap::from([(table, bad)]),
                 &mut copy,
                 &backup_file(&path),
+                None,
                 None,
             )
             .unwrap_err();
