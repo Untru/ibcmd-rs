@@ -588,6 +588,19 @@ fn classic_mode_import_warns_once_and_apply_makes_the_tree_exportable() {
     };
     run(&["create", "--locale=ru_RU"], None, 0);
     run(&["config", "import"], Some(&source), 1);
+    {
+        let mut reader = FileDb::open(&db).unwrap();
+        let staged = reader.config_headers("CONFIGSAVE").unwrap();
+        assert!(!staged.is_empty());
+        assert_eq!(reader.object_pending().unwrap(), Some((true, staged.len())));
+        let main = reader
+            .object_configuration(ibcmd_filedb::ConfigHead::Main)
+            .unwrap()
+            .unwrap();
+        assert!(main.pending);
+        assert!(main.rows.is_empty());
+    }
+    run(&["config", "export"], Some(&dir.join("before-apply")), 1);
     run(&["config", "apply", "--force"], None, 0);
     run(&["config", "export"], Some(&out), 0);
     // Import renews generation IDs. Check the complete inventory and module

@@ -172,7 +172,7 @@ pub(super) fn write_config_dump_info(
     inventory: ConfigDumpInfoInventory<'_>,
 ) -> Result<bool> {
     let versions = without_unstored_nil_versions(
-        parse_versions_blob(versions_blob, versions_blob_origin)?,
+        export_versions(versions_blob, versions_blob_origin)?,
         inventory.file_names,
     );
     validate_versions_inventory(&versions, inventory.file_names, versions_blob_origin)?;
@@ -496,11 +496,30 @@ pub(super) fn current_config_versions(
     file_names: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, String>> {
     Ok(
-        without_unstored_nil_versions(parse_versions_blob(blob, origin)?, file_names)
+        without_unstored_nil_versions(export_versions(blob, origin)?, file_names)
             .into_iter()
             .map(|entry| (entry.id, entry.version))
             .collect(),
     )
+}
+
+// Full export, inventory and incremental selection must see identical stamps.
+// The projected classic row carries only UUIDs for saving a .cf.
+fn export_versions(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<ConfigVersionEntry>> {
+    if origin == VersionsBlobOrigin::MssqlConfigTable
+        && let Some(rows) = offline_rows::active()
+        && let Some(ids) = &rows.blob_versions
+    {
+        return Ok(ids
+            .iter()
+            .map(|(id, version)| ConfigVersionEntry {
+                id: id.clone(),
+                version: version.clone(),
+                counted: true,
+            })
+            .collect());
+    }
+    parse_versions_blob(blob, origin)
 }
 
 fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<ConfigVersionEntry>> {
@@ -1710,7 +1729,16 @@ pub(super) fn native_rows_digest(rows: &[ConfigRow]) -> [u8; 32] {
 
 pub(super) fn native_versions_digest(row: &BinaryConfigRow) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    Sha256::digest(&row.binary).into()
+    let mut digest = Sha256::new();
+    digest.update(&row.binary);
+    // A classic row alone cannot identify XML carrying full object IDs.
+    if let Some(rows) = offline_rows::active()
+        && rows.blob_versions.is_some()
+        && let Some(tree) = &rows.object_generation
+    {
+        digest.update(tree.as_bytes());
+    }
+    digest.finalize().into()
 }
 
 pub(super) fn profile_native_inventory() -> bool {
