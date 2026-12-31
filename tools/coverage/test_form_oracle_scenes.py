@@ -20,9 +20,10 @@ import form_oracle_scenes as scenes
 STAGE1_VERSION = "2.20"
 
 #: Digest of the stage 1 plan and inputs: case names, control and variant
-#: hashes of `rest.generate` for `STAGE1_VERSION` (8822 cases). Taken on the
-#: merge base; a scene must not change it.
-EXPECTED_STAGE1_DIGEST = "90d64c84051ab9a85f5f4af71426e85be84693e95b4e13433a574da6eb2ba95d"
+#: hashes of `rest.generate` for `STAGE1_VERSION` (8854 cases: the 8822 of the
+#: measured run and 32 for the events registered in #1646, none changed). A
+#: scene must not change it.
+EXPECTED_STAGE1_DIGEST = "b2715478df156742e22f2dc029996dcb5e035be5eebdfd65ecf32271ddff7ad6"
 
 
 def stage1_digest(version=STAGE1_VERSION):

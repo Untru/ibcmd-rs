@@ -302,8 +302,8 @@ impl EventOwner {
             Self::Options(UsualGroup) => bindings
                 .iter()
                 .all(|b| group_event_name_8_5_1(&b.event).is_some()),
-            // Schema-backed collections are all-or-nothing. A field's
-            // OnChange, for example, lives on the field, outside this bag.
+            // The collection reader emits unknown canonical UUIDs verbatim.
+            // Field-level bindings such as OnChange live outside this bag.
             Self::Options(
                 kind @ (Pages
                 | LabelField
@@ -320,6 +320,7 @@ impl EventOwner {
                     &b.event,
                 )
                 .is_some()
+                    || ibcmd_format_schema::form::is_canonical_uuid(&b.event)
             }),
             Self::Options(_) => false,
         }
@@ -392,6 +393,23 @@ mod tests {
             stored_code,
             call_type: None,
         }
+    }
+
+    #[test]
+    fn borrowed_collection_requires_unknown_event_uuids() {
+        let class = ibcmd_format_schema::form::FORM_ITEM_CLASS_UUID;
+        let known = "526c501f-ed3f-4db4-8731-fd0324707501";
+        let unknown = "11111111-2222-4333-8444-555555555555";
+        let read = |id: &str| {
+            let block = format!(r#"{{2,{known},"First",{id},"Keep",1,0,{known},0,1,{id},2,1}}"#);
+            let layout = format!(r#"{{22,{{1,{class}}},0,0,0,3,"Group",{{3,1,{block},2,0}}}}"#);
+            adoption_without_base_form(&layout).unwrap().stored_events
+        };
+        let bindings = read(unknown);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[1].event, unknown);
+        assert_eq!(bindings[1].handler, "Keep");
+        assert!(read("invalid").is_empty());
     }
 
     #[test]
