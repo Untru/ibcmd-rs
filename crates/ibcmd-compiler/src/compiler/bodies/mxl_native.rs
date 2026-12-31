@@ -3141,7 +3141,7 @@ mod tests {
             .unwrap()
             .to_vec();
         members[8..12].copy_from_slice(&["3", "50", "1", "1"]);
-        members[30..].copy_from_slice(&["1", "0", "2"]);
+        members[32] = "2";
         let field = format!("{{{{{}}}}}", members.join(","));
         let render = |field: &str, modern| {
             ibcmd_moxel::render_moxel_chart_object_for_layout(
@@ -3153,6 +3153,12 @@ mod tests {
             .unwrap()
         };
         let modern = render(&field, true);
+        members[0] = "20";
+        members.extend(["0", "0", "0"]);
+        assert_eq!(
+            render(&format!("{{{{{}}}}}", members.join(",")), true),
+            modern
+        );
         let old = render(&field, false);
         assert!(modern.contains("<d3p1:intervalEditStep>Auto</d3p1:intervalEditStep>"));
         assert!(old.contains("<d3p1:intervalTextRepresentation>DontShow<"));

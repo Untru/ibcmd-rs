@@ -3251,6 +3251,51 @@ fn embedded_spreadsheet_attribute_fixture() -> &'static str {
 }
 
 #[test]
+fn embedded_spreadsheet_gantt_follows_form_layout() {
+    let seed = include_str!(
+        "../../../../tests/fixtures/native-evidence/8.3.27.2214/moxel-gantt-multiple-levels/object-payload.txt"
+    );
+    let mut members = ibcmd_moxel::split_1c_braced_fields(seed.trim(), 0)
+        .unwrap()
+        .to_vec();
+    members[8..12].copy_from_slice(&["3", "50", "1", "1"]);
+    members[0] = "20";
+    members.extend(["0", "0", "4"]);
+    let drawing = format!(
+        "{{{{0,0}},10,0,0,0,0,1,1,0,0,1,e5fdc112-5c84-4a16-9728-72b85692b6e2,{{{{{}}}}},0}}",
+        members.join(",")
+    );
+    let end = "{0},0,0,0,1,0,0,0}";
+    let raw =
+        embedded_spreadsheet_attribute_fixture().replacen(end, &format!("{drawing},{end}"), 1);
+    for modern in [false, true] {
+        let attribute = parse_form_attribute_with_dcs_type_index(
+            &raw,
+            &BTreeMap::new(),
+            &DcsTypeIndex::new(),
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            false,
+            modern,
+        )
+        .unwrap();
+        let Some(FormSpreadsheetDocumentSettings::Xml(xml)) =
+            attribute.spreadsheet_document_settings
+        else {
+            panic!("embedded Gantt drawing must decode");
+        };
+        assert!(xml.contains("GanttChart"));
+        if modern {
+            assert!(xml.contains("<d3p1:intervalEditStep>Day</d3p1:intervalEditStep>"));
+        } else {
+            assert!(!xml.contains("intervalEditStep"));
+        }
+    }
+}
+
+#[test]
 fn extracts_form_attribute_spreadsheet_document_type_and_settings() {
     let attribute = parse_form_attribute(
         embedded_spreadsheet_attribute_fixture(),

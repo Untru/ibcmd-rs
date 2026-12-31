@@ -1,6 +1,8 @@
 //! Gantt wrappers in spreadsheet drawings and form attributes. Native
-//! 8.3.27.2214 and 8.5.1.1621 write revision 19. On 8.5.4.2145 the
-//! XML 2.22 import/export probes measured the same codes in both hosts.
+//! 8.3.27.2214 and 8.5.1.1621 write revision 19, where only the position
+//! of intervalTextRepresentation (member 32) is confirmed. XML 2.22
+//! import/export probes on 8.5.4.2145 measured its text codes and the
+//! intervalEditStep codes in both hosts for revision 20.
 //! Patching just the wrapper to revision 20 preserved the nested chart.
 
 pub const EDIT_STEP_ELEMENT: &str = "intervalEditStep";
@@ -53,8 +55,13 @@ impl GanttTail {
             ("18", 31) => ("0", "0", "0"),
             ("19", 33) => (member(31), member(32), "0"),
             ("20", 36) => {
-                for (index, expected) in [(30, "1"), (33, "0"), (34, "0")] {
-                    if member(index) != expected {
+                // Keep the revision 19 readers' marker range. The 8.3.27.2214
+                // multiple-level drawing has 0, the 8.5.4.2145 probes have 1.
+                if !matches!(member(30), "0" | "1") {
+                    return Err(format!("Gantt member 30 contains {}", member(30)));
+                }
+                for index in [33, 34] {
+                    if member(index) != "0" {
                         return Err(format!("Gantt member {index} contains {}", member(index)));
                     }
                 }
@@ -106,10 +113,12 @@ mod tests {
         fields.extend(["1", "2"]);
         assert_eq!(GanttTail::read(&fields).unwrap().text, "DontShow");
         fields[0] = "20";
-        fields[30] = "1";
         assert!(GanttTail::read(&fields).is_err());
         fields.extend(["0", "0", "3"]);
         assert_eq!(GanttTail::read(&fields).unwrap().step, "Hour");
+        let mut marked = fields.clone();
+        marked[30] = "1";
+        assert_eq!(GanttTail::read(&marked).unwrap().step, "Hour");
         for index in [30, 31, 32, 33, 34, 35] {
             let mut invalid = fields.clone();
             invalid[index] = "99";

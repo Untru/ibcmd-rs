@@ -2139,24 +2139,31 @@ pub fn extract_moxel_body_xml_with_layout(
         trace_sink,
     )?;
     if xml_2_22 {
-        apply_xml_2_22(&mut decoded.spreadsheet);
+        apply_gantt_xml_2_22(&mut decoded.spreadsheet);
+        apply_font_xml_2_22(&mut decoded.spreadsheet);
     }
     write_moxel_spreadsheet_xml_with_policy(&decoded, policy)
 }
 
-fn apply_xml_2_22(spreadsheet: &mut MoxelSpreadsheet) {
+pub fn apply_gantt_xml_2_22(spreadsheet: &mut MoxelSpreadsheet) {
     for drawing in &mut spreadsheet.drawings {
         if let MoxelDrawingKind::GanttChart(chart) = &mut drawing.kind {
             chart.xml_2_22 = true;
         }
     }
+    if let Some(base_sheet) = spreadsheet.base_sheet.as_deref_mut() {
+        apply_gantt_xml_2_22(base_sheet);
+    }
+}
+
+fn apply_font_xml_2_22(spreadsheet: &mut MoxelSpreadsheet) {
     for font in &mut spreadsheet.fonts {
         if font.kind == "Absolute" {
             font.scale.get_or_insert(100);
         }
     }
     if let Some(base_sheet) = spreadsheet.base_sheet.as_deref_mut() {
-        apply_xml_2_22(base_sheet);
+        apply_font_xml_2_22(base_sheet);
     }
 }
 
@@ -8440,10 +8447,8 @@ fn parse_moxel_gantt_chart(
     if links_line.width != 1 {
         return None;
     }
-    // Member 30 is `1` in every version-19 record and `0` in the two
-    // version-18 records of the Библиотека стандартных подсистем release
-    // (fixture `moxel-ganttchart-v18`); the platform publishes `Auto` for
-    // both.
+    // Member 30 can also be 0 in revision 19 (8.3.27.2214,
+    // moxel-gantt-multiple-levels).
     if compact_moxel_chart_token(fields.get(27)?) != "{0,0,0}"
         || fields.get(29)?.trim() != "0"
         || !matches!(fields.get(30)?.trim(), "0" | "1")

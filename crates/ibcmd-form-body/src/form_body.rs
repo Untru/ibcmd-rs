@@ -5174,7 +5174,12 @@ fn parse_form_attribute_with_dcs_type_index(
     });
     let settings = settings.map(normalize_form_dynamic_list_settings);
     let spreadsheet_document_settings = settings_bag.and_then(|field| {
-        parse_form_spreadsheet_document_settings(field, &value_types, object_refs)
+        parse_form_spreadsheet_document_settings_for_layout(
+            field,
+            &value_types,
+            object_refs,
+            xml_2_22,
+        )
     });
     let mut gantt_error = None;
     let design_time_settings = settings_bag.and_then(|field| {
@@ -10008,6 +10013,15 @@ pub fn parse_form_spreadsheet_document_settings(
     value_types: &[ConstantValueType],
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FormSpreadsheetDocumentSettings> {
+    parse_form_spreadsheet_document_settings_for_layout(field, value_types, object_refs, false)
+}
+
+fn parse_form_spreadsheet_document_settings_for_layout(
+    field: &str,
+    value_types: &[ConstantValueType],
+    object_refs: &BTreeMap<String, String>,
+    xml_2_22: bool,
+) -> Option<FormSpreadsheetDocumentSettings> {
     let is_spreadsheet_document = value_types.iter().any(|value_type| {
         matches!(
             value_type,
@@ -10042,6 +10056,11 @@ pub fn parse_form_spreadsheet_document_settings(
     // standalone decoder intact and apply the distinction at this contextual
     // boundary.
     spreadsheet.group_header_colors = [None, None, None, None];
+    // 8.5.4.2145 exports intervalEditStep for template drawings in XML 2.22.
+    // Embedded spreadsheets use the same drawing record. This host was not measured.
+    if xml_2_22 {
+        ibcmd_moxel::apply_gantt_xml_2_22(&mut spreadsheet);
+    }
     let document_xml = match format_moxel_spreadsheet_xml(&spreadsheet) {
         Ok(document_xml) => document_xml,
         Err(diagnostic) => {
