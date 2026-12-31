@@ -37,8 +37,8 @@
 //! make up a full export, each file written by exactly one entry.
 //!
 //! Predefined items have no individual entries in `ConfigDumpInfo.xml`.
-//! The previous export supplies these and generated type ids. If a changed
-//! owner cannot be compared safely, sync reports why it converts every row.
+//! Only a verified export supplies these and generated type ids. A missing
+//! manifest or a file changed since publication requires full conversion.
 //!
 //! `--sync` touches only the export's own part of the folder:
 //! `Configuration.xml`, `ConfigDumpInfo.xml`, `Ext/` and the metadata
@@ -73,6 +73,8 @@ use ibcmd_schema::metadata_kind::CONFIGURATION_KIND;
 use ibcmd_schema::metadata_storage_facts::{PREDEFINED_DATA_TAG, PREDEFINED_ITEM_TAG};
 use rayon::prelude::*;
 use uuid::Uuid;
+
+pub(super) use checkpoint::Checkpoint;
 
 #[cfg(test)]
 mod reference_tests;
@@ -274,6 +276,10 @@ impl IncrementalExport {
         self.native_versions
     }
 
+    pub(super) fn native_sync(&self) -> bool {
+        self.native_versions && self.sync
+    }
+
     /// Validate the inventory used by this export, independently of CLI preflight.
     /// Custom exports retain their full-export fallback and deletion semantics.
     pub(crate) fn select_for_export(
@@ -405,15 +411,16 @@ impl IncrementalExport {
         selection
     }
 
-    /// After the export: removes what `--sync` removes and sums up. `written`
-    /// holds the files the export wrote, `ConfigDumpInfo.xml` among them.
+    /// The output paths include identical files kept by native sync.
+    /// Only actual writes count towards the report.
     pub(crate) fn finish(
         &self,
         output_dir: &Path,
         written: &[PathBuf],
+        written_files: usize,
         selection: &RowSelection,
     ) -> Result<IncrementalExportSummary> {
-        let removed_files = if self.sync {
+        let removed_files = if self.sync && (!self.native_versions || written_files != 0) {
             let current = DumpInfo::read(&output_dir.join(CONFIG_DUMP_INFO)).context(
                 "the export wrote no readable ConfigDumpInfo.xml, which --sync needs to tell \
                  what belongs to the configuration",
@@ -441,10 +448,128 @@ impl IncrementalExport {
             changed_entries: selection.changed.len(),
             unchanged_entries: selection.unchanged.len(),
             removed_entries: selection.removed.len(),
-            written_files: written.len(),
+            written_files,
             reads: Some(selection.reads),
             removed_files,
         })
+    }
+}
+
+mod checkpoint {
+    //! The diagnostic manifest is written only after all writers succeeded.
+    //! Bind the inventory and each output to the bytes handed to those writers.
+    //! A patch-only export cannot certify a tree, even in an existing directory.
+
+    use super::{CONFIG_DUMP_INFO, DumpInfo, in_export_territory, relative_string, written_key};
+    use anyhow::{Context, Result, ensure};
+    use rayon::prelude::*;
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeMap, fs, path::Path};
+
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    pub(in crate::mssql_dump) struct Checkpoint {
+        files: BTreeMap<String, String>,
+        pub(in crate::mssql_dump) tail: BTreeMap<String, String>,
+        pub(in crate::mssql_dump) vendors: BTreeMap<String, String>,
+    }
+
+    impl Checkpoint {
+        pub(in crate::mssql_dump) fn record(&mut self, relative: &Path, digest: String) {
+            let name = relative_string(relative);
+            if in_export_territory(&name) {
+                self.files.insert(written_key(&name), digest);
+            }
+        }
+
+        pub(in crate::mssql_dump) fn forget(&mut self, removed: &[String]) {
+            for name in removed {
+                self.files.remove(&written_key(name));
+            }
+        }
+
+        pub(in crate::mssql_dump) fn contains(&self, relative: &Path) -> bool {
+            self.files
+                .contains_key(&written_key(&relative_string(relative)))
+        }
+
+        pub(in crate::mssql_dump) fn complete(&self) -> bool {
+            self.contains(Path::new(CONFIG_DUMP_INFO))
+        }
+
+        pub(super) fn verify(root: &Path, base: &DumpInfo) -> Result<Self> {
+            #[derive(Deserialize)]
+            struct Manifest {
+                sync_checkpoint: Checkpoint,
+            }
+            let manifest = fs::File::open(root.join("manifest.json"))
+                .context("no previous export manifest")?;
+            let Manifest { sync_checkpoint } =
+                serde_json::from_reader(std::io::BufReader::new(manifest))
+                    .context("missing or invalid export fingerprints")?;
+            let bytes = sync_checkpoint.read(root, &root.join(CONFIG_DUMP_INFO))?;
+            ensure!(
+                DumpInfo::parse(&bytes)? == *base,
+                "the export does not match --base"
+            );
+
+            // Walk the output directory, never paths supplied by the manifest.
+            // A failed run may have published a dependent before its descriptor.
+            let mut paths = BTreeMap::new();
+            for entry in walkdir::WalkDir::new(root)
+                .min_depth(1)
+                .into_iter()
+                .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            {
+                let entry = entry?;
+                if entry.file_type().is_file() {
+                    let name = relative_string(entry.path().strip_prefix(root)?);
+                    if in_export_territory(&name) {
+                        let key = written_key(&name);
+                        ensure!(
+                            sync_checkpoint.files.contains_key(&key),
+                            "no export fingerprint for {name}"
+                        );
+                        paths.insert(key, entry.into_path());
+                    }
+                }
+            }
+            ibcmd_parallel::install_io_bound(|| {
+                sync_checkpoint
+                    .files
+                    .par_iter()
+                    .try_for_each(|(name, expected)| {
+                        let path = paths
+                            .get(name)
+                            .with_context(|| format!("missing export file {name}"))?;
+                        let mut file = fs::File::open(path)?;
+                        let mut hash = Sha256::new();
+                        std::io::copy(&mut file, &mut hash)?;
+                        ensure!(
+                            format!("{:x}", hash.finalize()) == *expected,
+                            "export file changed: {}",
+                            relative_string(path.strip_prefix(root)?)
+                        );
+                        Ok::<_, anyhow::Error>(())
+                    })
+            })??;
+            Ok(sync_checkpoint)
+        }
+
+        // Check the bytes actually parsed, even if the file changed after the walk.
+        pub(super) fn read(&self, root: &Path, path: &Path) -> Result<Vec<u8>> {
+            let name = relative_string(path.strip_prefix(root)?);
+            let expected = self
+                .files
+                .get(&written_key(&name))
+                .with_context(|| format!("no export fingerprint for {name}"))?;
+            let bytes = fs::read(path)?;
+            ensure!(
+                format!("{:x}", Sha256::digest(&bytes)) == *expected,
+                "export file changed: {name}"
+            );
+            Ok(bytes)
+        }
     }
 }
 
@@ -455,6 +580,7 @@ impl IncrementalExport {
 pub(super) struct ReferenceInputs<'a> {
     pub(super) render: &'a dyn Fn(&MetadataTextRow) -> Result<Vec<u8>>,
     pub(super) output_dir: &'a Path,
+    pub(super) checkpoint: &'a Checkpoint,
     pub(super) names: &'a ConfigurationNames,
     pub(super) descriptors: &'a BTreeMap<&'a str, &'a MetadataTextRow>,
     pub(super) predefined: &'a [ConfigRow],
@@ -463,6 +589,37 @@ pub(super) struct ReferenceInputs<'a> {
 }
 
 impl IncrementalExport {
+    pub(super) fn previous_export(
+        &self,
+        selection: &mut RowSelection,
+        output_dir: &Path,
+        current: &super::config_dump_info::CurrentVersions,
+    ) -> Checkpoint {
+        let Some(base) = self
+            .base()
+            .filter(|_| self.sync && selection.full_reason.is_none())
+        else {
+            return Checkpoint::default();
+        };
+        match Checkpoint::verify(output_dir, base) {
+            Ok(previous) => {
+                // A whole object may be outside the counted prefix. The
+                // platform gives us no previous name or child inventory for it.
+                if previous.tail != current.tail {
+                    selection.require_full("uncounted inventory changed".to_owned());
+                } else if !previous.vendors.keys().eq(current.vendors.keys()) {
+                    selection.require_full("parent configuration inventory changed".to_owned());
+                } else {
+                    return previous;
+                }
+            }
+            Err(error) => {
+                selection.require_full(format!("cannot verify previous export: {error:#}"))
+            }
+        }
+        Checkpoint::default()
+    }
+
     pub(super) fn refresh_references(
         &self,
         selection: &mut RowSelection,
@@ -478,10 +635,7 @@ impl IncrementalExport {
         let (targets, shared) = match inputs.changed_targets(base, selection) {
             Ok(changes) => changes,
             Err(error) => {
-                selection.full_reason =
-                    Some(format!("cannot compare reference targets: {error:#}"));
-                selection.changed.append(&mut selection.unchanged);
-                selection.role_hints.clear();
+                selection.require_full(format!("cannot compare reference targets: {error:#}"));
                 return Ok(());
             }
         };
@@ -569,6 +723,12 @@ impl IncrementalExport {
 }
 
 impl RowSelection {
+    fn require_full(&mut self, reason: String) {
+        self.full_reason = Some(reason);
+        self.changed.append(&mut self.unchanged);
+        self.role_hints.clear();
+    }
+
     fn include(&mut self, id: &str) {
         if let Some(id) = self.unchanged.take(id) {
             self.role_hints.remove(&id);
@@ -716,12 +876,12 @@ impl ReferenceInputs<'_> {
 
     fn previous_descriptor(&self, name: &str) -> Result<MetadataXml> {
         let path = self.descriptor_path(name)?;
-        MetadataXml::parse(&fs::read(path)?)
+        MetadataXml::parse(&self.checkpoint.read(self.output_dir, &path)?)
     }
 
     fn previous_items(&self, name: &str) -> Result<TargetNames> {
         let path = predefined_path(&self.descriptor_path(name)?);
-        let root = parse_element_tree(&fs::read(path)?)?;
+        let root = parse_element_tree(&self.checkpoint.read(self.output_dir, &path)?)?;
         ensure!(root.name == PREDEFINED_DATA_TAG, "invalid predefined list");
         let mut items = TargetNames::new();
         collect_items(&root, &mut items)?;
@@ -1743,6 +1903,7 @@ mod tests {
             ReferenceInputs {
                 render: &|_| panic!("no descriptor edit"),
                 output_dir: &dir,
+                checkpoint: &Checkpoint::default(),
                 names: &refs,
                 descriptors: &BTreeMap::new(),
                 predefined: &[],

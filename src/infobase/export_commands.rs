@@ -161,7 +161,13 @@ impl ObjectSink {
                 }
             }
         }
-        for relative in files.iter() {
+        // An interrupted sync must still advertise the previous versions.
+        let info = Path::new(crate::mssql_dump::incremental::CONFIG_DUMP_INFO);
+        for relative in files
+            .iter()
+            .filter(|path| path.as_path() != info)
+            .chain(files.get(info))
+        {
             crate::cancel::check()?;
             let mut source = std::fs::File::open(self.staging.join(relative))?;
             guarded_write_with(&self.root.join(relative), |file| {
@@ -455,24 +461,72 @@ pub(crate) fn export_extension_incremental(
     let changed_entries = changed_ids.len();
     let unchanged_entries = total_entries.saturating_sub(changed_entries);
 
-    if changed_entries == 0 {
-        report.output_dir = root.clone();
-        report.temp_dump_dir = root;
-        report.exported_files = Some(0);
-        report.incremental = Some(IncrementalExportSummary {
-            reads: None,
-            mode: "incremental".into(),
-            reason: None,
-            base: Some(base_path),
-            sync: args.sync,
-            changed_entries: 0,
-            unchanged_entries,
-            removed_entries: 0,
-            written_files: 0,
-            removed_files: Vec::new(),
-        });
-        return Ok(report);
-    }
+    let written_files = if args.sync {
+        // Inherited names can change without moving any extension version.
+        // The complete staged tree already includes every such projection.
+        let sink = ObjectSink::new(root.clone())?;
+        let mut count = 0;
+        for relative in crate::load::relative_files(&payload)? {
+            crate::cancel::check()?;
+            let path = root.join(&relative);
+            validate_unlinked_path(&path)?;
+            let bytes = std::fs::read(payload.join(&relative))?;
+            match std::fs::read(&path) {
+                Ok(old) if old == bytes => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to read {}", path.display()));
+                }
+            }
+            sink.accept(&path, &bytes)?;
+            count += 1;
+        }
+        sink.publish()?;
+        count
+    } else if changed_entries == 0 {
+        0
+    } else {
+        // --base writes a patch, possibly into an empty directory.
+        let selected_files =
+            extension_patch_files(&current_snapshot, &storage_report, &changed_ids);
+        std::fs::create_dir_all(&root)?;
+        let sink = ObjectSink::new(root.clone())?;
+        for relative in &selected_files {
+            crate::cancel::check()?;
+            let bytes = std::fs::read(payload.join(relative))
+                .with_context(|| format!("missing staged extension output {relative}"))?;
+            sink.accept(&root.join(relative), &bytes)?;
+        }
+        sink.accept(&root.join(CONFIG_DUMP_INFO), &current_bytes)?;
+        sink.publish()?;
+        selected_files.len() + 1
+    };
+    report.output_dir = root.clone();
+    report.temp_dump_dir = root;
+    report.exported_files = Some(written_files);
+    report.incremental = Some(IncrementalExportSummary {
+        reads: None,
+        mode: "incremental".into(),
+        reason: None,
+        base: Some(base_path),
+        sync: args.sync,
+        changed_entries,
+        unchanged_entries,
+        removed_entries: 0,
+        written_files,
+        removed_files: Vec::new(),
+    });
+    Ok(report)
+}
+
+fn extension_patch_files(
+    current_snapshot: &crate::native_export_status::ConfigDumpInfoSnapshot,
+    storage_report: &crate::mssql_dump::StorageImageSourceExportReport,
+    changed_ids: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    use crate::mssql_dump::incremental::CONFIG_DUMP_INFO;
 
     let owners = current_snapshot.owners();
     let mut selected_files = BTreeSet::<String>::new();
@@ -508,35 +562,7 @@ pub(crate) fn export_extension_incremental(
             }
         }
     }
-
-    std::fs::create_dir_all(&root)?;
-    let sink = ObjectSink::new(root.clone())?;
-    for relative in &selected_files {
-        crate::cancel::check()?;
-        let bytes = std::fs::read(payload.join(relative))
-            .with_context(|| format!("missing staged extension output {relative}"))?;
-        sink.accept(&root.join(relative), &bytes)?;
-    }
-    sink.accept(&root.join(CONFIG_DUMP_INFO), &current_bytes)?;
-    sink.publish()?;
-
-    let written_files = selected_files.len() + 1;
-    report.output_dir = root.clone();
-    report.temp_dump_dir = root;
-    report.exported_files = Some(written_files);
-    report.incremental = Some(IncrementalExportSummary {
-        reads: None,
-        mode: "incremental".into(),
-        reason: None,
-        base: Some(base_path),
-        sync: args.sync,
-        changed_entries,
-        unchanged_entries,
-        removed_entries: 0,
-        written_files,
-        removed_files: Vec::new(),
-    });
-    Ok(report)
+    selected_files
 }
 
 #[cfg(test)]

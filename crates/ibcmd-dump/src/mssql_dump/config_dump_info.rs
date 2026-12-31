@@ -369,17 +369,17 @@ fn write_config_dump_info_entries(
         // of a row a native import staged, at most a few, which may be a whole
         // object -- is left out with its children. Its files are written all
         // the same.
-        if !entry.counted {
-            children_by_owner.remove(&entry.id);
-            continue;
-        }
+        //
         // A configuration under vendor support stores each parent
         // configuration's full `.cf` as a row named by the configuration root
         // and the parent's uuid. The platform writes it out as
         // `Ext/ParentConfigurations/<name>.cf` and lists it nowhere in
         // `ConfigDumpInfo.xml` (8.5.1.1150 BSP 3.2.1.356: the versions blob
         // names `66193438-….81401d17-…`, the native file does not).
-        if is_parent_configuration_body_id(&entry.id, &canonical_refs) {
+        let vendor = is_parent_configuration_body_id(&entry.id, &canonical_refs);
+        if vendor || !entry.counted {
+            children_by_owner.remove(&entry.id);
+            output.record_unlisted(entry.id, entry.version, vendor);
             continue;
         }
         let name = match config_dump_top_name(
@@ -485,22 +485,33 @@ pub fn stored_config_versions(entries: &[(String, Vec<u8>)]) -> Option<BTreeMap<
     )
 }
 
-/// Row id -> the `configVersion` ConfigDumpInfo.xml gives it, for every entry
-/// of a `Config` table's `versions` row (the ones beyond its stated count
-/// included: they are rows of the configuration all the same, see
-/// [`VersionsBlobOrigin`]). Nil versions of rows not stored are left out, as
-/// [`write_config_dump_info`] leaves them out.
+/// The same partition as write_config_dump_info_entries. Unlisted rows
+/// still belong to the conversion batches, including whole tail objects.
+#[derive(Default)]
+pub(super) struct CurrentVersions {
+    pub(super) listed: BTreeMap<String, String>,
+    pub(super) tail: BTreeMap<String, String>,
+    pub(super) vendors: BTreeMap<String, String>,
+}
+
 pub(super) fn current_config_versions(
     blob: &[u8],
-    origin: VersionsBlobOrigin,
     file_names: &BTreeSet<String>,
-) -> Result<BTreeMap<String, String>> {
-    Ok(
-        without_unstored_nil_versions(parse_versions_blob(blob, origin)?, file_names)
-            .into_iter()
-            .map(|entry| (entry.id, entry.version))
-            .collect(),
-    )
+    canonical_refs: &BTreeMap<String, String>,
+) -> Result<CurrentVersions> {
+    let mut current = CurrentVersions::default();
+    let entries = parse_versions_blob(blob, VersionsBlobOrigin::MssqlConfigTable)?;
+    for entry in without_unstored_nil_versions(entries, file_names) {
+        let group = if is_parent_configuration_body_id(&entry.id, canonical_refs) {
+            &mut current.vendors
+        } else if !entry.counted {
+            &mut current.tail
+        } else {
+            &mut current.listed
+        };
+        group.insert(entry.id, entry.version);
+    }
+    Ok(current)
 }
 
 fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<ConfigVersionEntry>> {
@@ -1660,6 +1671,19 @@ mod tests {
                 .map(|entry| entry.id.as_str())
                 .collect::<Vec<_>>(),
             ["kept"]
+        );
+        let current = current_config_versions(&row, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        assert_eq!(
+            current
+                .listed
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
+        assert_eq!(
+            current.tail.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["kept.0", "other"]
         );
         // Native CF archives exported by 8.3.27.2214 and 8.5.1.1529 can carry
         // the same uncounted tail (e.g. 48 for 49 in corpus-managed-forms and

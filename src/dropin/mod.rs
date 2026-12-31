@@ -928,20 +928,34 @@ fn run_export(mut request: ExportRequest) -> i32 {
         }
         args.base = Some(args.output_dir.join("ConfigDumpInfo.xml"));
     }
-    if let Some(base_path) = &args.base {
-        let changes = (|| -> anyhow::Result<String> {
-            let base = std::fs::read(base_path)?;
+    // Extension sync compares the fully staged files itself. A change in
+    // the main configuration alone is invisible to extension status.
+    if let Some(base_path) = &args.base
+        && !(request.sync && args.extension.is_some())
+    {
+        let changes = (|| -> anyhow::Result<_> {
+            use crate::native_export_status::ConfigDumpInfoSnapshot;
+            let base = ConfigDumpInfoSnapshot::parse(&std::fs::read(base_path)?)?;
             let current = crate::infobase::export_commands::info(&args)?;
-            crate::infobase::export_commands::status(&current, &base, false)
+            let current = ConfigDumpInfoSnapshot::parse(&current)?;
+            let inventory_only = request.sync
+                && current.entries.is_empty()
+                && !args.output_dir.join("Configuration.xml").try_exists()?
+                && !args.output_dir.join("Languages").try_exists()?;
+            Ok((current.compare(&base), inventory_only))
         })();
         match changes {
-            Ok(changes) if changes == "modified: all\n" => {
+            Ok((status, _)) if status.full_required => {
                 let message = full_export_required_message(request.sync);
                 eprintln!("[ERROR] {message}");
                 report.record_failure(operation, &message);
                 return EXIT_FAILED;
             }
-            Ok(changes) if changes.is_empty() => {
+            // Keep the empty inventory-only no-op. Once files exist, equal
+            // versions cannot rule out local edits, even for synthetic defaults.
+            Ok((status, inventory_only))
+                if status.changes.is_empty() && (!request.sync || inventory_only) =>
+            {
                 return report.succeed(operation, &serde_json::json!({ "unchanged": true }));
             }
             Ok(_) => {}
@@ -956,6 +970,13 @@ fn run_export(mut request: ExportRequest) -> i32 {
         }
     }
     match crate::infobase::export_config_native(&args) {
+        Ok(value)
+            if value.incremental.as_ref().is_some_and(|summary| {
+                summary.sync && summary.written_files == 0 && summary.removed_files.is_empty()
+            }) =>
+        {
+            report.succeed(operation, &serde_json::json!({ "unchanged": true }))
+        }
         Ok(value) => {
             if let (Some(dest), Some(staging)) = (archive_dest.as_deref(), archive_staging.as_ref())
                 && let Err(error) = xml_archive::pack_directory_to_zip(staging.path(), dest)

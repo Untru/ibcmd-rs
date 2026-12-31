@@ -171,4 +171,67 @@ pub(crate) fn form_with_predefined_choice(dir: &Path) -> Result<()> {
     rows.pair(dir, FORM, after.as_bytes())
 }
 
+/// Add an own catalog to the measured empty extension. Its attribute's
+/// FillValue names the list item while only the packed list changes.
+pub(crate) fn extension_with_renamed_item(dir: &Path) -> Result<String> {
+    use ibcmd_format_schema::configuration_root::CATALOG_CLASS_ID;
+    use ibcmd_mssql_extensions::mssql_extension_stage::{
+        ConfigInfoIdentity, ExtensionStageRow, generate_container_configinfo_manifest,
+    };
+
+    const ROOT: &str = "6a5f6dac-3040-4142-b853-482f745e1e4b";
+    const LANGUAGE: &str = "efc14f05-e4ab-4235-8c63-9082143c3ca9";
+    let seed = super::fixture("native-evidence/extension-empty/rows");
+    let (id, catalog, _) = reference_catalog(dir)?;
+    let body = format!("{id}.1c");
+    let root = String::from_utf8(inflate_raw(&fs::read(seed.join(format!("{ROOT}.bin")))?)?)?;
+    let slot = format!("{{{CATALOG_CLASS_ID},0}}");
+    assert_eq!(root.matches(&slot).count(), 1);
+    let root = root.replace(&slot, &format!("{{{CATALOG_CLASS_ID},1,{id}}}"));
+    let language = fs::read(seed.join(format!("{LANGUAGE}.bin")))?;
+    let identity = ConfigInfoIdentity {
+        storage_format: 80_327,
+        configuration_id: Uuid::parse_str(ROOT)?,
+        descriptor: Vec::new(),
+        features: Vec::new(),
+    };
+    let list = String::from_utf8(super::reference_list(dir, ITEM)?)?;
+    for (step, name) in [("old", "First"), ("new", "Renamed")] {
+        let mut rows = BTreeMap::from([
+            (ROOT.to_owned(), deflate_raw(root.as_bytes())?),
+            (LANGUAGE.to_owned(), language.clone()),
+            (id.clone(), deflate_raw(&catalog)?),
+            (
+                body.clone(),
+                deflate_raw(list.replace("First", name).as_bytes())?,
+            ),
+        ]);
+        let stage = rows
+            .iter()
+            .map(|(name, bytes)| ExtensionStageRow::new(name, bytes.clone()))
+            .collect::<Vec<_>>();
+        let manifest = generate_container_configinfo_manifest(&identity, &stage)?;
+        rows.insert("configinfo".into(), deflate_raw(&manifest)?);
+        let elements = rows
+            .into_iter()
+            .map(|(id, bytes)| Format15Element::named(&id, Some(bytes)))
+            .collect();
+        fs::write(
+            dir.join(format!("{step}.cfe")),
+            write_format15_to_vec(&Format15Document::new(7, elements))?,
+        )?;
+    }
+    Ok(body)
+}
+
+const LIST: &str = "Catalogs/CorpusList/Ext/Predefined.xml";
+
+fn change_code_length(dir: &Path) -> Result<()> {
+    let (mut rows, id, xml) = catalog(dir)?;
+    add_list(&mut rows, dir, &id)?;
+    let new = xml.replace("<CodeLength>9", "<CodeLength>3");
+    rows.pair(dir, &id, &compile_catalog(dir, &new)?)
+}
+
 mod cases;
+mod checkpoint;

@@ -1,13 +1,52 @@
 use super::*;
 
+fn check_incremental(dir: &Path, consumers: &[&str]) -> Result<()> {
+    let report = compare(dir, consumers, |_| Ok(()))?;
+    assert_eq!(report["mode"], "incremental", "{report}");
+    Ok(())
+}
+
 #[test]
 fn code_length_changes_retained_predefined_codes() -> Result<()> {
     let dir = common::temp_dir("sync-code-length");
+    change_code_length(&dir)?;
+    check_incremental(&dir, &[LIST])
+}
+
+#[test]
+fn vendor_body_is_exported_without_invalidating_listed_rows() -> Result<()> {
+    const VENDOR: &str = "11111111-2222-4333-8444-555555555555";
+    let dir = common::temp_dir("sync-vendor");
     let (mut rows, id, xml) = catalog(&dir)?;
-    add_list(&mut rows, &dir, &id)?;
+    let supplier = fs::read(common::fixture("choice_list_dates").join("input.cf"))?;
+    let list = format!(
+        r#"{{6,0,1,{VENDOR},0,11111111-2222-4333-8444-666666666666,"1.0","Vendor","Supplier"}}"#
+    );
+    rows.insert(&format!("{CONFIG}.4"), list.as_bytes())?;
+    // The vendor file itself is deflated inside the packed Config row.
+    rows.insert(&format!("{CONFIG}.{VENDOR}"), &deflate_raw(&supplier)?)?;
     let new = xml.replace("<CodeLength>9", "<CodeLength>3");
     rows.pair(&dir, &id, &compile_catalog(&dir, &new)?)?;
-    check(&dir, &["Catalogs/CorpusList/Ext/Predefined.xml"])
+    check_incremental(&dir, &[CATALOG_XML])?;
+    let tree = dir.join("synced");
+    let base = tree.join("ConfigDumpInfo.xml");
+    assert!(!fs::read_to_string(&base)?.contains(VENDOR));
+    let report = dump(
+        &dir.join("new"),
+        &tree,
+        &["--base".as_ref(), base.as_os_str(), "--sync".as_ref()],
+    );
+    let summary = &report["incremental"];
+    assert_eq!(summary["mode"], "incremental", "{summary}");
+    assert_eq!(summary["changed_entries"], 0, "{summary}");
+    assert_eq!(summary["reads"]["reference_rows"], 0, "{summary}");
+    assert_eq!(summary["reads"]["conversion_rows"], 0, "{summary}");
+    assert_eq!(summary["written_files"], 1, "{summary}");
+    assert_eq!(
+        fs::read(tree.join("Ext/ParentConfigurations/Supplier.cf"))?,
+        supplier
+    );
+    Ok(())
 }
 
 fn add_interface(rows: &mut Rows, id: &str) -> Result<()> {
@@ -16,30 +55,6 @@ fn add_interface(rows: &mut Rows, id: &str) -> Result<()> {
         "00000000-0000-0000-0000-000000000002.a",
         interface.as_bytes(),
     )
-}
-
-#[test]
-fn missing_previous_code_length_requires_a_reported_full_export() -> Result<()> {
-    let dir = common::temp_dir("sync-no-previous-length");
-    let (mut rows, id, xml) = catalog(&dir)?;
-    add_list(&mut rows, &dir, &id)?;
-    let new = xml.replace("<CodeLength>9", "<CodeLength>3");
-    rows.pair(&dir, &id, &compile_catalog(&dir, &new)?)?;
-    let report = compare(&dir, &["Catalogs/CorpusList/Ext/Predefined.xml"], |tree| {
-        let path = tree.join(CATALOG_XML);
-        let old = fs::read_to_string(&path)?;
-        fs::write(path, old.replace("<CodeLength>9</CodeLength>", ""))?;
-        Ok(())
-    })?;
-    assert_eq!(report["mode"], "full", "{report}");
-    assert!(
-        report["reason"]
-            .as_str()
-            .unwrap()
-            .contains("missing previous CodeLength"),
-        "{report}"
-    );
-    Ok(())
 }
 
 #[test]
@@ -74,7 +89,7 @@ fn standard_commands_change_both_command_interfaces() -> Result<()> {
     add_interface(&mut rows, &id)?;
     let new = xml.replace("<UseStandardCommands>true", "<UseStandardCommands>false");
     rows.pair(&dir, &id, &compile_catalog(&dir, &new)?)?;
-    check(&dir, &[FORM_XML, "Ext/CommandInterface.xml"])
+    check_incremental(&dir, &[FORM_XML, "Ext/CommandInterface.xml"])
 }
 
 #[test]
@@ -234,5 +249,5 @@ fn master_dimension_changes_retained_navigation_command() -> Result<()> {
         ID,
         &compile(&xml.replacen("<Master>true", "<Master>false", 1))?,
     )?;
-    check(&dir, &[FORM_XML])
+    check_incremental(&dir, &[FORM_XML])
 }

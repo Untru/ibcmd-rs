@@ -141,6 +141,38 @@ fn deleted_members_survive_descriptor_and_body_updates() -> anyhow::Result<()> {
 }
 
 #[test]
+fn a_renamed_extension_item_rewrites_the_retained_catalog_and_its_index() -> anyhow::Result<()> {
+    const CATALOG: &str = "Catalogs/CorpusList.xml";
+    let dir = common::temp_dir("update-cfe-predefined");
+    let list = crate::export_base_sync::properties::extension_with_renamed_item(&dir)?;
+    let tree = dir.join("tree");
+    export_indexed(&dir.join("old.cfe"), &tree);
+    assert!(
+        fs::read_to_string(tree.join(CATALOG))?.contains(">Catalog.CorpusList.First</FillValue>")
+    );
+    let new = dir.join("new.cfe");
+    let (ok, report) = update_status(&new, &tree);
+    assert!(ok, "{report}");
+    let summary = &report["update"];
+    assert_eq!(summary["mode"], "incremental", "{report}");
+    assert_eq!(summary["changed_entries"], serde_json::json!([list]));
+    assert_eq!(
+        summary["rewritten"],
+        serde_json::json!([CATALOG, "Catalogs/CorpusList/Ext/Predefined.xml"])
+    );
+    assert!(
+        fs::read_to_string(tree.join(CATALOG))?.contains(">Catalog.CorpusList.Renamed</FillValue>")
+    );
+    assert_like_full_export(&tree, &new, "update-cfe-predefined");
+    assert_eq!(update(&new, &tree)["update"]["mode"], "unchanged");
+    // A different input forces preflight to check both refreshed digests.
+    let (ok, reversed) = update_status(&dir.join("old.cfe"), &tree);
+    assert!(ok, "{reversed}");
+    assert_eq!(reversed["update"]["rewritten"], summary["rewritten"]);
+    Ok(())
+}
+
+#[test]
 fn an_extension_module_changed_is_rewritten_alone() {
     let base = common::fixture("test_extension").join("input.cfe");
     let newer = newer(&base, "update-cfe", |tree| {

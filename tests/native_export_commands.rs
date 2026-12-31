@@ -839,6 +839,24 @@ fn object_root_and_ancestor_links_are_rejected_before_any_target_file_changes() 
 }
 
 #[test]
+fn sync_repairs_local_edits_even_when_all_versions_match() {
+    let (root, db) = lab("sync-edited-descriptor");
+    let out = root.join("tree");
+    ok(&run(&db, &[], &[out.clone().into_os_string()]));
+    let expected = tree(&out);
+    let info = out.join("ConfigDumpInfo.xml");
+    let stamp = fs::metadata(&info).unwrap().modified().unwrap();
+    fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    ok(&run(
+        &db,
+        &[],
+        &["--sync".into(), out.clone().into_os_string()],
+    ));
+    assert_eq!(tree(&out), expected);
+    assert_eq!(fs::metadata(info).unwrap().modified().unwrap(), stamp);
+}
+
+#[test]
 fn native_empty_base_and_sync_noops_preserve_their_output_contracts() {
     let (root, db) = lab("empty-incremental-noop");
     let mut bytes = Vec::new();
@@ -2744,6 +2762,18 @@ fn extension_export_info_status_objects_and_base_sync_match_native_8327_hashes()
         &[sync_dir.as_os_str().to_owned()],
     );
     ok(&sync_noop);
+    // An inherited name may change the projection while every extension
+    // row keeps its version. Reproduce the stale bytes with that same base.
+    let descriptor = sync_dir.join("Configuration.xml");
+    let expected = fs::read(&descriptor).unwrap();
+    fs::write(&descriptor, b"stale projection").unwrap();
+    ok(&run_ext(
+        &applied_db,
+        &["--extension", ext, "--sync"],
+        &[sync_dir.as_os_str().to_owned()],
+    ));
+    assert_eq!(fs::read(&descriptor).unwrap(), expected);
+    fs::write(&descriptor, b"stale projection").unwrap();
     let sync_update = run_ext(
         &mixed_db,
         &["--extension", ext, "--sync"],

@@ -3543,6 +3543,7 @@ mod tests {
                     None,
                     false,
                     DescriptorScope::Export,
+                    None,
                 )
                 .err()
                 .unwrap(),

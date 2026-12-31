@@ -33,6 +33,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 
+use super::incremental::Checkpoint;
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
 /// Writer threads when `IBCMD_RS_OUTPUT_WRITERS` does not say.
@@ -118,8 +119,14 @@ pub fn native_module_file_bytes(bytes: &[u8]) -> Vec<u8> {
 }
 
 enum Job {
-    Write { path: PathBuf, bytes: Vec<u8> },
-    CreateDir { path: PathBuf },
+    Write {
+        path: PathBuf,
+        bytes: Vec<u8>,
+        preserve_identical: bool,
+    },
+    CreateDir {
+        path: PathBuf,
+    },
 }
 
 impl Job {
@@ -150,7 +157,7 @@ pub(crate) struct OutputWriteStats {
     pub(crate) busy_ms: u64,
     /// Time the converting workers waited for room in the queue.
     pub(crate) wait_ms: u64,
-    /// Wall time [`OutputWriter::finish`] waited for the queue to drain.
+    /// Wall time spent draining the queue, including the inventory barrier.
     pub(crate) drain_ms: u64,
 }
 
@@ -276,15 +283,31 @@ impl Shared {
 
     fn run(&self, job: &Job) -> Result<()> {
         match job {
-            Job::Write { path, bytes } => {
+            Job::Write {
+                path,
+                bytes,
+                preserve_identical,
+            } => {
                 if let Some(sink) = &self.sink {
                     sink.accept(path, bytes)?;
                 } else {
                     if let Some(parent) = path.parent() {
                         self.ensure_folder(parent)?;
                     }
-                    fs::write(path, bytes)
-                        .with_context(|| format!("failed to write {}", path.display()))?;
+                    // Even a byte-identical projection belongs to this export
+                    // and must survive the subsequent sync cleanup.
+                    let keep = *preserve_identical && fs::read(path).is_ok_and(|old| old == *bytes);
+                    if !keep {
+                        let result = if path
+                            .file_name()
+                            .is_some_and(|name| name == super::incremental::CONFIG_DUMP_INFO)
+                        {
+                            publish_inventory(path, bytes)
+                        } else {
+                            fs::write(path, bytes)
+                        };
+                        result.with_context(|| format!("failed to write {}", path.display()))?;
+                    }
                     if let Some(written) = self
                         .written
                         .lock()
@@ -292,6 +315,9 @@ impl Shared {
                         .as_mut()
                     {
                         written.push(path.clone());
+                    }
+                    if keep {
+                        return Ok(());
                     }
                 }
                 self.files.fetch_add(1, Ordering::Relaxed);
@@ -343,12 +369,29 @@ impl Shared {
     }
 }
 
+/// A short write must leave a readable base for the next sync.
+fn publish_inventory(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temporary = path.with_file_name(format!(".ibcmd-inventory-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create_new(&temporary)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
 /// The export's files, written by a small pool of threads (or inline).
 pub(crate) struct OutputWriter {
     senders: Vec<Sender<Job>>,
     handles: Vec<JoinHandle<()>>,
     threads: usize,
     shared: Arc<Shared>,
+    checkpoint: Option<(PathBuf, Mutex<Checkpoint>)>,
+    preserve_identical: bool,
+    drain_ms: u64,
 }
 
 impl OutputWriter {
@@ -477,14 +520,57 @@ impl OutputWriter {
             handles,
             threads,
             shared,
+            checkpoint: None,
+            preserve_identical: false,
+            drain_ms: 0,
         }
+    }
+
+    pub(super) fn preserve_identical(&mut self) {
+        self.preserve_identical = true;
+    }
+
+    pub(super) fn record_checkpoint(&mut self, root: &Path, mut previous: Checkpoint) {
+        previous.tail.clear();
+        previous.vendors.clear();
+        self.checkpoint = Some((root.to_owned(), Mutex::new(previous)));
+    }
+
+    pub(super) fn record_unlisted(&self, id: String, version: String, vendor: bool) {
+        if let Some((_, checkpoint)) = &self.checkpoint {
+            let mut checkpoint = checkpoint.lock().unwrap_or_else(|error| error.into_inner());
+            if vendor {
+                checkpoint.vendors.insert(id, version);
+            } else {
+                checkpoint.tail.insert(id, version);
+            }
+        }
+    }
+
+    pub(super) fn take_checkpoint(&mut self) -> Option<Checkpoint> {
+        self.checkpoint.take().map(|(_, checkpoint)| {
+            checkpoint
+                .into_inner()
+                .unwrap_or_else(|error| error.into_inner())
+        })
     }
 
     /// Writes `bytes` to `path`, creating its folder.
     pub(crate) fn write(&self, path: impl Into<PathBuf>, bytes: impl OutputBytes) -> Result<()> {
+        let path = path.into();
+        let bytes = bytes.into_output_bytes();
+        if let Some((root, checkpoint)) = &self.checkpoint {
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            checkpoint
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .record(path.strip_prefix(root)?, digest);
+        }
         self.submit(Job::Write {
-            path: path.into(),
-            bytes: bytes.into_output_bytes(),
+            path,
+            bytes,
+            preserve_identical: self.preserve_identical,
         })
     }
 
@@ -572,9 +658,25 @@ impl OutputWriter {
 
     /// Waits for every queued write; the first failure, if any.
     pub(crate) fn finish(mut self) -> Result<OutputWriteStats> {
+        self.drain()?;
+        Ok(OutputWriteStats {
+            threads: self.threads as u64,
+            files: self.shared.files.load(Ordering::Relaxed),
+            bytes: self.shared.bytes.load(Ordering::Relaxed),
+            folders: self.shared.folder_count.load(Ordering::Relaxed),
+            folder_ms: self.shared.folder_ns.load(Ordering::Relaxed) / 1_000_000,
+            busy_ms: self.shared.busy_ns.load(Ordering::Relaxed) / 1_000_000,
+            wait_ms: self.shared.wait_ns.load(Ordering::Relaxed) / 1_000_000,
+            drain_ms: self.drain_ms,
+        })
+    }
+
+    /// After this barrier all further writes are inline. In particular,
+    /// a failed data write cannot be overtaken by ConfigDumpInfo.xml.
+    pub(super) fn drain(&mut self) -> Result<()> {
         let started = Instant::now();
         let panicked = self.join();
-        let drain_ms = started.elapsed().as_millis() as u64;
+        self.drain_ms += started.elapsed().as_millis() as u64;
         if let Some(error) = self
             .shared
             .failure
@@ -587,16 +689,7 @@ impl OutputWriter {
         if panicked {
             return Err(anyhow!("an output writer thread panicked"));
         }
-        Ok(OutputWriteStats {
-            threads: self.threads as u64,
-            files: self.shared.files.load(Ordering::Relaxed),
-            bytes: self.shared.bytes.load(Ordering::Relaxed),
-            folders: self.shared.folder_count.load(Ordering::Relaxed),
-            folder_ms: self.shared.folder_ns.load(Ordering::Relaxed) / 1_000_000,
-            busy_ms: self.shared.busy_ns.load(Ordering::Relaxed) / 1_000_000,
-            wait_ms: self.shared.wait_ns.load(Ordering::Relaxed) / 1_000_000,
-            drain_ms,
-        })
+        Ok(())
     }
 
     /// Closes the queues and waits for the threads; whether one panicked.

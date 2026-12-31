@@ -1,10 +1,10 @@
 //! Incremental export (`cf export <file> <tree> --update`): a tree exported
 //! with `--index` from an earlier version of a configuration or extension is
-//! brought up to the new file by rewriting only the entries whose
-//! `configVersion` moved.
+//! brought up to the new file. For an extension every staged file is
+//! compared, including dependents whose own versions did not move.
 //!
-//! Only module, form, template and other body entries (`<uuid>.<n>`) are
-//! rewritten in place. A changed metadata row (`<uuid>`) may rename what other
+//! Only changes to module, form, template and other body entries (`<uuid>.<n>`)
+//! qualify for this path. A changed metadata row (`<uuid>`) may rename what other
 //! objects' XML names, an added or removed entry changes the configuration's
 //! child lists, and an external object keeps no versions at all: each of
 //! those takes a full export. The rewritten entries come out of an export of
@@ -48,7 +48,7 @@ pub struct UpdateSummary {
     pub changed_entries: Vec<String>,
     /// Files written again.
     pub rewritten: Vec<String>,
-    /// Files of the changed entries the new file no longer produces.
+    /// Indexed files the new export no longer produces.
     pub removed: Vec<String>,
 }
 
@@ -215,8 +215,7 @@ pub fn plan(
     Ok(changed)
 }
 
-/// Brings `tree` up to `input` (its `entries`, of `profile`) by rewriting the
-/// `changed` body entries; `scratch` receives the partial export.
+/// Export a CF subset or a complete CFE to `scratch` before updating `tree`.
 pub fn update_incrementally(
     input: &Path,
     tree: &Path,
@@ -238,7 +237,9 @@ pub fn update_incrementally(
         changed_entries: changed.iter().cloned().collect(),
         ..UpdateSummary::default()
     };
-    if changed.is_empty() {
+    let is_extension = entries.iter().any(|(name, _)| name == "configinfo")
+        && !entries.iter().any(|(name, _)| name == "root");
+    if changed.is_empty() && !is_extension {
         // Another file with the same versions (resaved): only the index
         // moves on to it.
         index::update_tree_index(tree, input, &index, &new_versions, &[], &[])?;
@@ -247,8 +248,6 @@ pub fn update_incrementally(
     // A CFE manifest binds every packed row. Retain the full extension while
     // decoding into scratch so its graph and digests can be validated; only
     // the changed outputs below are copied to the indexed source tree.
-    let is_extension = entries.iter().any(|(name, _)| name == "configinfo")
-        && !entries.iter().any(|(name, _)| name == "root");
     let report = if is_extension {
         crate::extension::export_entries_to_source(
             profile,
@@ -275,7 +274,7 @@ pub fn update_incrementally(
         .entries
         .iter()
         .filter(|entry| {
-            changed.contains(&entry.logical_key)
+            (is_extension || changed.contains(&entry.logical_key))
                 && entry.disposition == ibcmd_cf::export::StorageExportDisposition::Failed
         })
         .map(|entry| {
@@ -298,38 +297,56 @@ pub fn update_incrementally(
         );
     }
 
+    let mut outputs = BTreeMap::new();
+    let removed = if is_extension {
+        // A predefined list can change a descriptor or form without moving
+        // its version. Compare the complete image before marking the tree.
+        let diff = load::diff_trees(tree, scratch)?;
+        let mut keys = load::keys_by_output(&report);
+        for path in diff.changed.into_iter().chain(diff.added) {
+            // Companion files need a digest even without an individual key.
+            let key = keys.remove(&path).unwrap_or_default();
+            outputs.insert(path, key);
+        }
+        let indexed = index.paths().map(String::as_str).collect::<BTreeSet<_>>();
+        diff.removed
+            .into_iter()
+            .filter(|path| indexed.contains(path.as_str()))
+            .collect::<Vec<_>>()
+    } else {
+        for entry in &report.storage.entries {
+            if changed.contains(&entry.logical_key) {
+                for path in &entry.outputs {
+                    outputs.insert(path.replace('\\', "/"), entry.logical_key.clone());
+                }
+            }
+        }
+        index
+            .keys()
+            .into_iter()
+            .filter(|(path, key)| changed.contains(key) && !outputs.contains_key(path))
+            .map(|(path, _)| path)
+            .collect()
+    };
+
     index::begin_update(tree)?;
     let mut rewritten = Vec::new();
-    for entry in &report.storage.entries {
-        if !changed.contains(&entry.logical_key) {
-            continue;
+    for (path, key) in outputs {
+        let target = tree.join(&path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
         }
-        for output in &entry.outputs {
-            let output = output.replace('\\', "/");
-            let target = tree.join(&output);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(scratch.join(&output), &target)
-                .with_context(|| format!("failed to write {}", target.display()))?;
-            rewritten.push((output, entry.logical_key.clone()));
-        }
+        fs::copy(scratch.join(&path), &target)
+            .with_context(|| format!("failed to write {}", target.display()))?;
+        rewritten.push((path, key));
     }
-    let written = rewritten
-        .iter()
-        .map(|(path, _)| path.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut removed = Vec::new();
-    for (path, key) in index.keys() {
-        if changed.contains(&key) && !written.contains(path.as_str()) {
-            remove_if_present(&tree.join(&path))?;
-            removed.push(path);
-        }
+    for path in &removed {
+        remove_if_present(&tree.join(path))?;
     }
     // A tree whose export skipped entries has no ConfigDumpInfo.xml; the
     // index keeps the versions either way.
     let dump_info = tree.join("ConfigDumpInfo.xml");
-    if !changed.is_empty() && dump_info.exists() {
+    if !is_extension && dump_info.exists() {
         rewrite_config_versions(&dump_info, changed, &old_versions, &new_versions)?;
         rewritten.push(("ConfigDumpInfo.xml".to_owned(), String::new()));
     }
@@ -339,6 +356,9 @@ pub fn update_incrementally(
     summary.rewritten.sort();
     summary.rewritten.dedup();
     summary.removed = removed;
+    if !summary.rewritten.is_empty() || !summary.removed.is_empty() {
+        summary.mode = "incremental";
+    }
     Ok((Some(report), summary))
 }
 
