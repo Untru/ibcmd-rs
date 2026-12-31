@@ -2608,6 +2608,8 @@ where
         // type at all; the platform writes it as an empty
         // `<Value xsi:type="xr:DesignTimeRef"/>` (ЛИМС КОРП, 3 items in 3 forms,
         // e.g. `Catalogs/СертификатыНоменклатуры/Forms/ФормаСписка`).
+        // An array holds the same blank slot: the platform writes such a member
+        // as an empty `<Value xsi:type="xr:DesignTimeRef"/>`.
         [kind] if kind.trim() == r#""U""# && payload[1].trim() == "0" && nil_ids(&payload) => {
             FormChoiceParameterValue::DesignTimeRef(String::new())
         }
