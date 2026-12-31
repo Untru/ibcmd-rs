@@ -2706,10 +2706,13 @@ fn write_source_asset_inner(
                         ),
                         None => (xml, Vec::new()),
                     };
-                    if let Some(adoption) = &adoption
+                    if let (Some(adoption), Some(extension)) = (&adoption, &extension)
                         && adoption.base_form.is_none()
+                        && let Err(error) = super::extension::form::check_call_types(&xml, adoption)
                     {
-                        super::extension::form::check_call_types(&xml, adoption)?;
+                        // Check while the model is available. The extension pass
+                        // fails the entry and removes all its recorded outputs.
+                        extension.note_diagnostic(file_name, format!("{error:#}"));
                     }
                     diagnostics = extraction_diagnostics;
                     let form_write_started = Instant::now();

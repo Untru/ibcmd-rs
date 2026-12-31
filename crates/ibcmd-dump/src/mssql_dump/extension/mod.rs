@@ -483,7 +483,7 @@ pub struct ExtensionContext {
     /// The uuid of the md header of the extension's root object: the owner
     /// of the root's module and command-interface rows.
     root_header: Option<String>,
-    /// Why the ordinary converters printed nothing for a row, by row name.
+    /// Converter refusals and adopted form event errors, by row name.
     diagnostics: Mutex<BTreeMap<String, String>>,
     /// The references the export resolved: type id -> `cfg:` name, and
     /// object id -> metadata reference. The projection prints values that
@@ -604,7 +604,7 @@ impl ExtensionContext {
         self.base_indexes()?.compatibility_mode.as_deref()
     }
 
-    /// Remembers why the converters printed nothing for `row`.
+    /// Remembers the first diagnostic for `row`.
     pub(crate) fn note_diagnostic(&self, row: &str, text: String) {
         if let Ok(mut diagnostics) = self.diagnostics.lock() {
             diagnostics.entry(row.to_owned()).or_insert(text);
@@ -2339,6 +2339,11 @@ fn adjust_form_files(
         if !normalized.ends_with("/Ext/Form.xml") {
             continue;
         }
+        if adopted.is_some()
+            && let Some(reason) = context.diagnostic(&entry.logical_name)
+        {
+            bail!("{reason}");
+        }
         let path = output_dir.join(output);
         let bytes = std::fs::read(&path).with_context(|| format!("failed to read {output}"))?;
         let text = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
@@ -2705,6 +2710,115 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         false
+    }
+
+    #[test]
+    fn a_2_20_dump_checks_the_down_converted_events() -> Result<()> {
+        if !alone("mssql_dump::extension::tests::a_2_20_dump_checks_the_down_converted_events") {
+            return Ok(());
+        }
+        let _engine = ibcmd_cancel::engine();
+        let out =
+            std::env::temp_dir().join(format!("ibcmd-adopted-events-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&out);
+        use ibcmd_form_writer::form::load_8_5_1::{
+            down_convert_xml_2_21_form, up_convert_form_body_8_5_1,
+        };
+
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+    <Events><Event name="OnOpen">Keep</Event></Events>
+    <ChildItems>
+        <UsualGroup name="Clickable" id="1">
+            <ExtendedTooltip name="ClickableExtendedTooltip" id="2"/>
+            <Events>
+                <Event name="Click">GroupClick</Event>
+            </Events>
+        </UsualGroup>
+    </ChildItems>
+    <Attributes/>
+</Form>"#;
+        let (source, facts) = down_convert_xml_2_21_form(source, None, None)?;
+        let raw = ibcmd_form_writer::compile_native_form_body_through(
+            source.as_bytes(),
+            None,
+            None,
+            None,
+        )?;
+        let body = up_convert_form_body_8_5_1(&raw, &facts)?;
+        let original = ibcmd_form_body::parse_form_body_plain(&body)?;
+        assert!(
+            ibcmd_form_body::adoption_without_base_form(&original.layout)?
+                .stored_events
+                .iter()
+                .any(|event| event.handler == "GroupClick")
+        );
+
+        let bad = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let good = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let mut records = Vec::new();
+        // A well-framed stored handler with whitespace is dropped by the XML reader.
+        for (uuid, name, body) in [
+            (bad, "Broken", body.replace("Keep", "Bad Handler")),
+            (good, "Good", body),
+        ] {
+            let descriptor = format!(
+                r##"{{1,{{4,{{14,{{3,{{1,0,{uuid}}},"{name}",{{1,"en","{name}"}},"",1,0,{NIL_UUID},0}},0,1,{{2,{{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},{{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,2}}}},0}},{{0}},{{0}},0}},0}}"##
+            );
+            for (key, plain) in [(uuid.to_owned(), descriptor), (format!("{uuid}.0"), body)] {
+                let packed = ibcmd_module_blob::deflate_raw(plain.as_bytes())?;
+                records.push((
+                    DirectStorageExportRecord {
+                        logical_name: key.clone(),
+                        logical_key: key,
+                        part_count: 1,
+                        packed_bytes: packed.len(),
+                    },
+                    packed,
+                ));
+            }
+        }
+        let report = export_extension_records_to_source(
+            records,
+            None,
+            4,
+            &out,
+            false,
+            InfobaseConfigSourceVersion::V2_20,
+            None,
+            false,
+        )?;
+        assert_eq!(report.storage.failed, 1, "{:?}", report.storage.entries);
+        let failed = report
+            .storage
+            .entries
+            .iter()
+            .find(|e| e.logical_name == format!("{bad}.0"))
+            .unwrap();
+        assert_eq!(failed.disposition, StorageExportDisposition::Failed);
+        assert!(failed.outputs.is_empty());
+        let message = failed.message.as_deref().unwrap();
+        assert!(
+            message.contains("missing stored event") && message.contains("Bad Handler"),
+            "{message}"
+        );
+        let removed = Path::new("CommonForms/Broken/Ext/Form.xml");
+        assert!(
+            report
+                .source_receipt
+                .as_ref()
+                .unwrap()
+                .paths
+                .contains(removed)
+        );
+        assert!(!out.join(removed).exists());
+        let xml = std::fs::read_to_string(out.join("CommonForms/Good/Ext/Form.xml"))?;
+        assert!(
+            xml.contains(r#"<Event name="OnOpen" callType="Before">Keep</Event>"#)
+                && !xml.contains("GroupClick"),
+            "{xml}"
+        );
+        Ok(())
     }
 
     #[test]
