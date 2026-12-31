@@ -122,13 +122,27 @@ pub fn program_name() -> String {
         .unwrap_or_else(|| "ibcmd".to_string())
 }
 
+/// Archive staging and an all-skipped partial selection can precede the
+/// ordinary storage read. Admit the report first so refusals use its normal
+/// protection and failure path. Leave open errors to the command itself.
+fn preflight_file_output(common: &Common) -> ibcmd_filedb::Result<()> {
+    if common.extension.is_none()
+        && let Some(path) = common.db_path.as_deref()
+        && let Ok(mut db) = ibcmd_filedb::FileDb::open(path)
+    {
+        db.require_main_config()?;
+    }
+    Ok(())
+}
+
 /// `ibcmd infobase ...`: returns the exit code.
 pub fn run_infobase(args: &[OsString]) -> i32 {
     #[cfg(feature = "platform-oracle")]
     if let Some(code) = oracle::run(args) {
         return finish(code);
     }
-    let code = match parse::parse_infobase(args) {
+    let parsed = parse::parse_infobase(args);
+    let code = match parsed {
         Ok(Invocation::Help) => {
             print!("{}", help::overview(&program_name()));
             0
@@ -724,7 +738,12 @@ fn run_create(mut request: CreateRequest) -> i32 {
     }
     match crate::infobase_create::create_infobase(&args) {
         Ok(value) if request.apply => create_apply::finish(&request, value),
-        Ok(value) => CREATE.succeed(report.as_deref(), &value),
+        Ok(value) => {
+            if let Some(storage) = value.import.as_ref().and_then(|stage| stage.file_storage) {
+                crate::file_infobase::warn_after_stage(storage);
+            }
+            CREATE.succeed(report.as_deref(), &value)
+        }
         Err(error) => CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
     }
 }
@@ -872,6 +891,12 @@ fn run_export(mut request: ExportRequest) -> i32 {
         Ok(report) => report,
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
+    if request.archive
+        && let Err(error) = preflight_file_output(&request.common)
+    {
+        operation.start();
+        return report.fail(operation, &error.to_string());
+    }
     if let Err(message) = read_requested_password(&mut request.common) {
         operation.start();
         return report.fail(operation, &message);
@@ -1024,6 +1049,12 @@ fn run_import(mut request: ImportRequest) -> i32 {
         Ok(report) => report,
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
+    if (request.source_format == ImportSourceFormat::Edt || source.is_file())
+        && let Err(error) = preflight_file_output(&request.common)
+    {
+        operation.start();
+        return report.fail(operation, &error.to_string());
+    }
     if let Err(message) = read_requested_password(&mut request.common) {
         operation.start();
         return report.fail(operation, &message);
@@ -1059,7 +1090,12 @@ fn run_import(mut request: ImportRequest) -> i32 {
     let args = import_args(&request);
     operation.start();
     match crate::infobase::import_config(&args) {
-        Ok(value) => report.succeed(operation, &value),
+        Ok(value) => {
+            if let Some(storage) = value.file_storage {
+                crate::file_infobase::warn_after_stage(storage);
+            }
+            report.succeed(operation, &value)
+        }
         Err(error) => report.fail(operation, &format!("{error:#}")),
     }
 }
@@ -1071,6 +1107,12 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
         Ok(report) => report,
         Err(error) => return IMPORT_FILES.fail_with(&format!("{error:#}"), None),
     };
+    if (request.partial || request.archive.is_some())
+        && let Err(error) = preflight_file_output(&request.common)
+    {
+        IMPORT_FILES.start();
+        return report.fail(IMPORT_FILES, &error.to_string());
+    }
     if let Err(message) = read_requested_password(&mut request.common) {
         IMPORT_FILES.start();
         return report.fail(IMPORT_FILES, &message);
@@ -1195,7 +1237,12 @@ fn run_load(mut request: LoadRequest) -> i32 {
         };
     }
     match crate::infobase::load_config(&args) {
-        Ok(value) => report.succeed(LOAD, &value),
+        Ok(value) => {
+            if let Some(storage) = value.file_storage {
+                crate::file_infobase::warn_after_stage(storage);
+            }
+            report.succeed(LOAD, &value)
+        }
         Err(error) => report.fail(LOAD, &format!("{error:#}")),
     }
 }

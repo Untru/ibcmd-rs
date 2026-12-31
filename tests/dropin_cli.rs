@@ -3033,14 +3033,22 @@ fn failed_config_load_can_refresh_a_separate_report() {
     let input = root.path().join("invalid.cf");
     let report = root.path().join("out.json");
     fs::write(&input, b"invalid cf").unwrap();
-    for _ in 0..2 {
+    let db = root.path().join("base.1CD");
+    for data in [
+        None,
+        Some(&b"damaged"[..]),
+        Some(&b"1CDBMSV8\x08\x02\x00\x00............"[..]),
+    ] {
+        if let Some(bytes) = data {
+            fs::write(&db, bytes).unwrap();
+        }
         fs::write(&report, b"old").unwrap();
         let output = run(&[
             "--telemetry",
             "infobase",
             "config",
             "load",
-            &format!("--db-path={}", root.path().join("missing-db").display()),
+            &format!("--db-path={}", db.display()),
             &format!("--report={}", report.display()),
             input.to_str().unwrap(),
         ]);

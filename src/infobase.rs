@@ -93,6 +93,9 @@ pub struct InfobaseConfigImportReport {
     /// from a possibly replaced ConfigSave for combined creation/application.
     #[serde(skip)]
     pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
+    /// The CLI warns only when the command leaves the file stage unapplied.
+    #[serde(skip)]
+    pub(crate) file_storage: Option<ibcmd_filedb::ConfigStorage>,
     pub scripts: Vec<PathBuf>,
     /// What the guard compared with the tree before the stage was written
     /// (absent when it did not run: a stage compiled from the tree, or
@@ -528,12 +531,16 @@ fn export_config_report_policy(
         .flatten();
     let source_version = config.legacy_source_version()?;
     let output_dir = absolute_path(output_dir_arg)?;
-    if base.is_some() || sync {
-        if !native_versions {
-            crate::mssql_dump::incremental::prepare_output_dir(&output_dir)?;
+    // The dump prepares its destination after loading the File snapshot.
+    // Keep the typed nonempty-directory refusal without creating a directory here.
+    if config.file_infobase.is_none() || output_dir.exists() {
+        if base.is_some() || sync {
+            if !native_versions {
+                crate::mssql_dump::incremental::prepare_output_dir(&output_dir)?;
+            }
+        } else if !overwrite {
+            prepare_output_dir(&output_dir, false)?;
         }
-    } else if !overwrite {
-        prepare_output_dir(&output_dir, false)?;
     }
     let mut dump_args = dump_args(
         config,
@@ -875,6 +882,7 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         staged_rows_before: loaded.config_save_rows_before,
         staged_rows_after: loaded.config_save_rows_after,
         expected_stage: Some(loaded.expected_stage),
+        file_storage: None,
         scripts: Vec::new(),
         verification: None,
         overrides: None,
@@ -1013,6 +1021,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         staged_rows_before: report.before.row_count,
         staged_rows_after: report.after.row_count,
         expected_stage: report.expected_stage,
+        file_storage: None,
         scripts: report.scripts,
         verification: report.verification,
         overrides: report.overrides,
@@ -1479,7 +1488,10 @@ fn settle_platform(
                     // files is refused first, as the export always did
                     // before reading it (`--base`/`--sync` update one).
                     if !incremental {
-                        prepare_output_dir(&absolute_path(output_dir)?, overwrite)?;
+                        let path = absolute_path(output_dir)?;
+                        if known.file_infobase.is_none() || (!overwrite && path.exists()) {
+                            prepare_output_dir(&path, overwrite)?;
+                        }
                     }
                     let (compatible, snapshot) = ibcmd_cancel::exclusive(|| {
                         crate::mssql_dump::model_export::configuration_compatibility_with_snapshot(
