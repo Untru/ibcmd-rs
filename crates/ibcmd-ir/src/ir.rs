@@ -965,9 +965,14 @@ pub trait RefResolver {
         false
     }
 
-    /// The owner was fully enumerated and no index knows the value.
+    /// The owner lookup missed, its list is complete and no global ID conflicts.
     fn absent_value(&self, _owner: &str, _value: &str) -> bool {
         false
+    }
+
+    /// Explain why a missing value cannot be treated as deleted.
+    fn value_diagnostic(&self, _owner: &str) -> String {
+        self.name_pass_diagnostic()
     }
 
     /// Extra context only for refusals under an incomplete full-export index.

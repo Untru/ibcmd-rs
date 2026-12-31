@@ -4868,7 +4868,7 @@ fn dump_table_rows_streamed(
                 source_version,
                 false,
                 std::mem::take(&mut descriptor_inputs),
-                full_export.then_some(&metadata_file_names),
+                full_export.then_some(&file_names),
             )
         });
     timings.prepare_model_index_ms += elapsed_ms(plan_started);

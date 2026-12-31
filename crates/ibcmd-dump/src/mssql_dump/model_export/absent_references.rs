@@ -525,7 +525,7 @@ fn assert_wrong_owner(error: anyhow::Error, kind: Kind) {
 }
 
 #[test]
-fn missing_or_unreadable_lists_cannot_prove_a_value_absent() -> Result<()> {
+fn unreadable_lists_cannot_prove_a_value_absent() -> Result<()> {
     for (version, profile) in DIALECTS {
         let refuse = |kind: Kind, ty: &str, tree: &Brace, body: Option<ConfigRow>| -> Result<()> {
             let mut rows = vec![
@@ -547,6 +547,11 @@ fn missing_or_unreadable_lists_cannot_prove_a_value_absent() -> Result<()> {
             )
             .err()
             .expect("unverified value list");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("owner's value list is missing or was not read in full"),
+                "{message}"
+            );
             assert_wrong_owner(error, kind);
             assert!(!out.join("Constants/Flag.xml").exists());
             Ok(())
@@ -562,7 +567,6 @@ fn missing_or_unreadable_lists_cannot_prove_a_value_absent() -> Result<()> {
 
         let (ty, tree) = value_owner(profile, Kind::Catalog)?;
         for body in [
-            None,
             Some(predefined_body(version, NIL)?),
             Some(descriptor_row(format!("{OTHER}.1c"), &parse_row(b"{0}")?)),
         ] {
@@ -573,27 +577,96 @@ fn missing_or_unreadable_lists_cannot_prove_a_value_absent() -> Result<()> {
 }
 
 #[test]
-fn another_owners_nested_item_is_not_a_deleted_enum_value() -> Result<()> {
+fn predefined_ids_are_local_to_their_owner() -> Result<()> {
     for (version, profile) in DIALECTS {
-        let (ty, tree) = value_owner(profile, Kind::Enum)?;
-        let mut body = predefined_body(version, GONE)?;
-        body.file_name = format!("{CATALOG}.1c");
+        for kind in [Kind::Catalog, Kind::Enum] {
+            let (ty, tree) = value_owner(profile, kind)?;
+            let mut body = predefined_body(version, GONE)?;
+            body.file_name = format!("{CATALOG}.1c");
+            let mut rows = vec![
+                configuration(
+                    version,
+                    &[
+                        ("Catalog", "Items", CATALOG),
+                        (kind.xml_name(), "Targets", OTHER),
+                    ],
+                )?,
+                descriptor_row(OTHER.into(), &tree),
+                body,
+                catalog(profile, &ty, GONE)?,
+            ];
+            if kind == Kind::Catalog {
+                rows.push(predefined_body(version, LIVE)?);
+            }
+            let model = full_model(version, &rows)?;
+            assert_eq!(
+                model.names().predefined_in("Catalog.Items", GONE),
+                Some("Open")
+            );
+            let out = TestScratch::new("owner-local-item");
+            dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+            let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
+            assert!(xml.contains(&format!(">{ty}.{GONE}</FillValue>")), "{xml}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn global_ids_still_block_a_missing_predefined_value() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let (enum_type, tree) = value_owner(profile, Kind::Enum)?;
+        let items = object(Kind::Catalog, profile, CATALOG, "Items")?;
+        let ty = &items.generated_type("Ref").unwrap().type_id;
+        for value in [OTHER, enum_type.as_str(), LIVE, GONE] {
+            let mut rows = vec![
+                configuration(
+                    version,
+                    &[("Catalog", "Items", CATALOG), ("Enum", "Targets", OTHER)],
+                )?,
+                descriptor_row(OTHER.into(), &tree),
+                catalog(profile, ty, value)?,
+            ];
+            if value == GONE {
+                rows.push(binary_row(GONE, vec![0xff; 4]));
+            }
+            assert_catalog_omitted(version, rows)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_an_absent_inventory_entry_proves_an_empty_catalog() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let (ty, tree) = value_owner(profile, Kind::Catalog)?;
         let rows = vec![
             configuration(
                 version,
-                &[("Catalog", "Items", CATALOG), ("Enum", "Targets", OTHER)],
+                &[
+                    ("Catalog", "Targets", OTHER),
+                    ("Constant", "Flag", CONSTANT),
+                ],
             )?,
             descriptor_row(OTHER.into(), &tree),
-            body,
-            catalog(profile, &ty, GONE)?,
+            constant(profile, &ty)?,
         ];
-        assert_eq!(
-            full_model(version, &rows)?
-                .names()
-                .predefined_in("Catalog.Items", GONE),
-            Some("Open")
-        );
-        assert_catalog_omitted(version, rows)?;
+        // Simulate a listed body skipped by the fetch. The same descriptors
+        // must refuse the pair until the inventory rules out the body.
+        let (audit, inputs) = audit_for_model(&rows, true);
+        let mut stored: BTreeSet<_> = rows.iter().map(|row| row.file_name.clone()).collect();
+        stored.insert(format!("{OTHER}.1c"));
+        let plan = ModelPlan::from_rows(&rows, &audit.rows, version, true, inputs, Some(&stored));
+        let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
+        let flag = constant(profile, &ty)?;
+        let error =
+            export_descriptor("Constant", &raw_row_text(&flag)?, &model.context).unwrap_err();
+        assert_wrong_owner(error, Kind::Catalog);
+
+        let out = TestScratch::new("empty-catalog");
+        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        let xml = std::fs::read_to_string(out.join("Constants/Flag.xml"))?;
+        assert!(xml.contains(&format!(">{ty}.{GONE}</app:value>")), "{xml}");
     }
     Ok(())
 }

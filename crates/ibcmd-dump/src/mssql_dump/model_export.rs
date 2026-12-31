@@ -401,16 +401,11 @@ impl ModelPlan {
             }
         }
         pending.reverse();
-        // Header names include rows that never reached the text audit. Only
-        // UUIDs can be metadata targets. A rootless selection or external
-        // package has no configuration roster against which to prove absence.
-        let full_inventory = full_inventory.filter(|_| root.is_some()).map(|files| {
-            files
-                .iter()
-                .filter(|id| is_uuid_text(id))
-                .map(|id| id.to_ascii_lowercase())
-                .collect()
-        });
+        // Keep dotted body names as well as UUIDs, including rows that never
+        // reached the decoder. A rootless package has no configuration roster.
+        let full_inventory = full_inventory
+            .filter(|_| root.is_some())
+            .map(|files| files.iter().map(|id| id.to_ascii_lowercase()).collect());
         let mut owned = Vec::new();
         let mut owned_kinds = HashMap::new();
         while let Some((owner, list)) = pending.pop() {
@@ -1306,7 +1301,7 @@ impl ModelExport {
         });
         for (owner, result) in items {
             let Ok(names) = result else {
-                // A failed or missing body contributes no proof of absence.
+                // An unreadable body contributes no proof of absence.
                 continue;
             };
             report.predefined_bodies += 1;
@@ -1324,6 +1319,16 @@ impl ModelExport {
         if extension_context.is_none()
             && let Some(inventory) = plan.full_inventory.take()
         {
+            // Only the complete header inventory distinguishes an empty list
+            // from a body that was present but skipped or unreadable.
+            for (uuid, kind) in &plan.kinds {
+                if let Some(suffix) = predefined_suffix(kind)
+                    && !inventory.contains(&format!("{uuid}.{suffix}"))
+                    && let Some(owner) = index.name(uuid)
+                {
+                    value_owners.insert(owner.to_owned());
+                }
+            }
             let pass = plan.name_pass(&decoded, value_owners, &raw_by_name)?;
             index.set_absent_targets(inventory, pass);
         }

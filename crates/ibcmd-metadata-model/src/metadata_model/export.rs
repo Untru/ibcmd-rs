@@ -77,7 +77,7 @@ pub struct NameIndex {
 
 #[derive(Debug)]
 struct AbsentTargets {
-    /// Stored UUIDs, including unreadable rows.
+    /// Stored filenames, including unreadable rows.
     inventory: HashSet<String>,
     pass: NamePass,
 }
@@ -86,7 +86,7 @@ struct AbsentTargets {
 #[derive(Debug)]
 pub enum NamePass {
     /// Each row supplied its own identity and generated types. The set
-    /// contains only owners whose value lists were also read in full.
+    /// contains owners whose lists were read in full or proven empty.
     Complete(HashSet<String>),
     Incomplete {
         first_kind: &'static str,
@@ -213,7 +213,7 @@ impl NameIndex {
         self.raw_unresolved_refs
     }
 
-    /// Take ownership of the full export's lowercase UUID inventory.
+    /// Take ownership of the full export's lowercase filename inventory.
     /// Missing owners can hide both child identities and generated types.
     pub fn set_absent_targets(&mut self, inventory: HashSet<String>, pass: NamePass) {
         self.absent_targets = Some(std::sync::Arc::new(AbsentTargets { inventory, pass }));
@@ -240,7 +240,8 @@ impl NameIndex {
         Some(
             matches!(targets.pass, NamePass::Complete(_))
                 && !targets.inventory.contains(uuid)
-                && !self.known_reference_id(uuid),
+                && !self.predefined.contains_key(uuid)
+                && !self.known_global_id(uuid),
         )
     }
 
@@ -253,15 +254,26 @@ impl NameIndex {
             matches!(&targets.pass, NamePass::Complete(owners) if owners.contains(owner))
                 && !targets.inventory.contains(value)
                 && !self.has_name(value)
-                && !self.known_reference_id(value)
+                // The caller already checked predefined_in(owner, value).
+                // Other owners may reuse this predefined UUID.
+                && !self.known_global_id(value)
         })
     }
 
-    fn known_reference_id(&self, id: &str) -> bool {
+    pub(crate) fn value_diagnostic(&self, owner: &str) -> String {
+        if let Some(NamePass::Complete(owners)) =
+            self.absent_targets.as_ref().map(|targets| &targets.pass)
+            && !owners.contains(owner)
+        {
+            return " (owner's value list is missing or was not read in full)".into();
+        }
+        self.name_pass_diagnostic()
+    }
+
+    fn known_global_id(&self, id: &str) -> bool {
         self.has_type(id)
             || self.type_overrides.contains_key(id)
             || self.string_types.contains(id)
-            || self.predefined.contains_key(id)
             || self.base_known_ids.contains(id)
             || self.base_design_time_owners.contains_key(id)
             || self.base_enum_types.contains_key(id)

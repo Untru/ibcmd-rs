@@ -754,6 +754,10 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
         self.0.absent_value(owner, value)
     }
 
+    fn value_diagnostic(&self, owner: &str) -> String {
+        self.0.value_diagnostic(owner)
+    }
+
     fn name_pass_diagnostic(&self) -> String {
         self.0.name_pass_diagnostic()
     }

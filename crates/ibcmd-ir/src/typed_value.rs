@@ -699,7 +699,7 @@ pub fn decode_design_time_ref(
         {
             bail!(
                 "design-time value {value} does not belong to {owner} (type {type_id}){}",
-                resolver.name_pass_diagnostic()
+                resolver.value_diagnostic(&owner)
             );
         }
     } else if !resolver.allow_raw_unresolved_db_refs()
