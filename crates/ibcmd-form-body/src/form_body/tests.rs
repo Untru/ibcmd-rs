@@ -15237,6 +15237,10 @@ fn extended_tooltip_keeps_title_color_and_typed_click() {
         ("Override", format!(r#"{click},"Open",1,0,{click},2,1"#)),
         (
             "ChangeAndValidate",
+            format!(r#"{click},"Open",1,0,{click},3,2,"",0"#),
+        ),
+        (
+            "ChangeAndValidate",
             format!(r#"{click},"First",1,0,{click},0,2,"Open",3"#),
         ),
     ] {

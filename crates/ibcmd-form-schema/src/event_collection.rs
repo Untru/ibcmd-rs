@@ -23,24 +23,17 @@ impl FormEventCollectionSchema {
     const TAIL_WIDTH: usize = 3;
     const EXTRA_WIDTH: usize = 2;
     pub fn native(fields: &[&str], call_types: usize) -> Option<Self> {
-        Self::parse_native(
-            fields,
-            call_types,
-            call_types.min(Self::CHANGE_AND_VALIDATE),
-        )
+        Self::parse_native(fields, call_types, false)
     }
 
     /// A previously stored collection can also have a later binding with
     /// code 3. Initial publication still requires the native layout.
     pub fn stored(fields: &[&str], call_types: usize) -> Option<Self> {
-        Self::parse_native(
-            fields,
-            call_types,
-            call_types.min(Self::CHANGE_AND_VALIDATE + 1),
-        )
+        Self::parse_native(fields, call_types, true)
     }
 
-    fn parse_native(fields: &[&str], call_types: usize, later_types: usize) -> Option<Self> {
+    fn parse_native(fields: &[&str], call_types: usize, stored: bool) -> Option<Self> {
+        let later_types = call_types.min(Self::CHANGE_AND_VALIDATE + usize::from(stored));
         let n = fields.get(Self::COUNT)?.trim().parse::<usize>().ok()?;
         let head_end = Self::FIRST.checked_add(n.checked_mul(Self::HEAD_WIDTH)?)?;
         let mut at = head_end.checked_add(Self::NATIVE_SECTION_HEADER)?;
@@ -79,7 +72,9 @@ impl FormEventCollectionSchema {
             while at < end {
                 let code = at.checked_add(1)?;
                 let later = fields.get(code)?.trim().parse::<usize>().ok()?;
-                if later >= later_types || (change_and_validate && later != 1) {
+                let cleared =
+                    stored && count == 1 && crate::is_cleared_after(fields[at], fields[code]);
+                if later >= later_types || (change_and_validate && later != 1 && !cleared) {
                     return None;
                 }
                 bindings.push(FormEventHandlerSlots {
@@ -230,4 +225,24 @@ fn initial_admission_checks_later_event_call_types() {
     record[9] = "3";
     assert!(FormEventCollectionSchema::stored(&record, 4).is_some());
     assert!(FormEventCollectionSchema::native(&record, 4).is_none());
+}
+
+#[test]
+fn only_a_stored_cleared_pair_can_follow_change_and_validate_with_code_zero() {
+    let mut record = [
+        "1",
+        "event",
+        r#""Keep""#,
+        "1",
+        "0",
+        "event",
+        "3",
+        "2",
+        r#""""#,
+        "0",
+    ];
+    assert!(FormEventCollectionSchema::stored(&record, 4).is_some());
+    assert!(FormEventCollectionSchema::native(&record, 4).is_none());
+    record[8] = r#""Named""#;
+    assert!(FormEventCollectionSchema::stored(&record, 4).is_none());
 }
