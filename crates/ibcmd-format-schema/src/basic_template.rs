@@ -18,14 +18,15 @@ use crate::{
 pub const TEMPLATE_CLASS: &str = TEMPLATES_COLLECTION_CLASS;
 
 /// Template types that affect reference discovery are also used by the export index.
+pub const SPREADSHEET_DOCUMENT: &str = "SpreadsheetDocument";
 pub const DATA_COMPOSITION_SCHEMA: &str = "DataCompositionSchema";
 
 /// `TemplateType` (`SpreadsheetDocument` 0 .. `AddIn` 9).
 pub const TEMPLATE_TYPE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
-        xml: Some("SpreadsheetDocument"),
-        edt: Some("SpreadsheetDocument"),
+        xml: Some(SPREADSHEET_DOCUMENT),
+        edt: Some(SPREADSHEET_DOCUMENT),
     },
     EnumEntry {
         brace: "1",
@@ -84,8 +85,8 @@ const BASIC_TEMPLATE_FIELDS: &[FieldSpec] = &[enum_field(
     &TEMPLATE_TYPE_VALUES,
     "TemplateType",
     "templateType",
-    "SpreadsheetDocument",
-    "SpreadsheetDocument",
+    SPREADSHEET_DOCUMENT,
+    SPREADSHEET_DOCUMENT,
 )];
 
 const BASIC_TEMPLATE_XML_ORDER: &[FieldId] = &[
