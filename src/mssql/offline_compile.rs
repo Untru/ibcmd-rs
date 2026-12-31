@@ -830,6 +830,59 @@ use ibcmd_form_writer::adopted_form;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn xml_221_falls_back_only_for_recognized_older_form_roots() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("form-root-patch");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        std::fs::create_dir_all(form.parent().unwrap())?;
+        let id = "aaaaaaaa-0000-4000-8000-000000000001";
+        let key = format!("{id}.0");
+        let stage = |version: &str, marker: &str| -> anyhow::Result<Vec<u8>> {
+            let descriptor = format!(
+                r#"<MetaDataObject version="{version}"><CommonForm uuid="{id}"><Properties>
+                <Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
+            );
+            std::fs::write(&metadata, &descriptor)?;
+            std::fs::write(
+                &form,
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ReadOnly>true</ReadOnly></Form>"#,
+            )?;
+            // A partial root exercises range dispatch without an export upgrade.
+            let plain = format!(
+                r#"{{4,{{{marker},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}},"stored",{{0}},{{0}},{{0}},{{0}},{{0}},0,0}}"#
+            );
+            let base = crate::module_blob::deflate_raw(plain.as_bytes())?;
+            let session = super::session::Session::new(&root, [(key.clone(), base)].into());
+            let xml = descriptor.as_bytes();
+            let rows = session.run(|| {
+                super::prepare_form_body_row(
+                    &crate::sql::SqlExec::detached(super::DETACHED),
+                    super::OFFLINE_DATABASE,
+                    &metadata,
+                    xml,
+                    &super::parse_simple_metadata_xml_properties(xml)?,
+                    None,
+                    &super::mssql_compile_axes_from_metadata_xml(xml)?,
+                )
+            })?;
+            crate::module_blob::inflate_raw(&rows[0].blob)
+        };
+        let updated = stage("2.21", "48")?;
+        assert_eq!(
+            updated.as_slice(),
+            br#"{4,{48,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1},"stored",{0},{0},{0},{0},{0},0,0}"#
+        );
+        for (version, marker) in [("2.22", "48"), ("2.21", "59"), ("2.21", "99")] {
+            let error = stage(version, marker).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("stored Form root"),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn offline_extension_update_compiles_adopted_form_role_and_schema_together()
     -> anyhow::Result<()> {
         const CHILD: &str = "IBCMD_TEST_ADOPTED_FORM_WITHOUT_BODY_CHILD";

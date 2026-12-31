@@ -246,15 +246,25 @@ pub(super) fn compile_adopted_form_body_with_inherited(
     let compile = |xml: &str, module| {
         let mut defaults = crate::RootPatchDefaults::for_adopted_form()
             .with_command_slots(xml.as_bytes(), adopted);
-        defaults.anonymous_skeleton_services = anonymous_skeleton_services;
-        crate::compile_form_with_bindings(
-            xml.as_bytes(),
-            module,
-            source,
-            items_root,
-            inherited_form,
-            defaults,
-        )
+        if inherited_form.is_some() && !crate::writes_8_5_layout(xml.as_bytes()) {
+            defaults.anonymous_skeleton_services = anonymous_skeleton_services;
+            crate::compile_native_form_body_8_3_inner(
+                xml.as_bytes(),
+                module,
+                source,
+                items_root,
+                inherited_form,
+                defaults,
+            )
+        } else {
+            crate::compile_native_form_body_ordinary_with_defaults(
+                xml.as_bytes(),
+                module,
+                source,
+                items_root,
+                defaults,
+            )
+        }
     };
     let own = compile(&own_xml, module_text)?;
     let own = with_call_type_blocks(&own, &call_types)?;
@@ -817,36 +827,50 @@ mod tests {
         assert!(xml.contains("<CommandName>Form.Command.Run</CommandName>"));
         assert!(!xml.contains("<Attribute name=\"Flag\""));
         assert!(!xml.contains("<Command name=\"Run\""));
+        let modern = |version: &str| {
+            crate::pack_native_adopted_form_with_bindings(
+                sparse.replace("2.20", version).as_bytes(),
+                None,
+                None,
+                None,
+                declarations.replace("2.20", version).as_bytes(),
+            )
+        };
+        // The 2.21 native writer cannot resolve these references locally.
+        assert!(modern("2.21").is_err());
+        let error = modern("2.22").unwrap_err();
+        assert!(error.to_string().contains("2.22 inherited"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn local_snapshots_compile_without_external_declarations() -> anyhow::Result<()> {
         for version in ["2.21", "2.22"] {
-            let modern = |xml: &str| {
-                xml.replace("2.20", version).replace(
-                    "<AutoCommandBar",
-                    "<Group>AutoScreenTypeSensitive</Group><AutoCommandBar",
-                )
-            };
-            let packed = crate::pack_native_adopted_form_with_bindings(
-                modern(&sparse).as_bytes(),
-                None,
-                None,
-                None,
-                modern(&declarations).as_bytes(),
-            )?;
+            let xml = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}">
+                <Group>AutoScreenTypeSensitive</Group><AutoCommandBar name="OwnBar" id="-1"/>
+                <BaseForm version="{version}"><AutoCommandBar name="BaseBar" id="-1"/></BaseForm>
+                </Form>"#
+            );
+            let packed =
+                crate::pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;
             let own = crate::parse_form_body_blob(&packed.blob)?;
             let slot = ibcmd_form_body::adopted_base_record_slot(&own).unwrap();
             let base = ibcmd_form_body::parse_form_body_plain(own.trailing[slot].trim())?;
             for part in [&own, &base] {
                 assert!(ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(part));
             }
-            let layout = ibcmd_form_body::layout_8_5_1::parse_raw_node(&own.layout)?.to_text();
-            assert!(layout.contains("{1,{7}}"));
-            assert!(layout.contains(&format!(
-                "{{4,{}}}",
-                ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID
-            )));
-            assert!(!own.trailing[0].contains("Flag"));
-            assert!(!own.trailing[2].contains("Run"));
-            if version == "2.22" {
-                let edited = modern(&sparse).replace("</BaseForm>", "<FutureSetting/></BaseForm>");
+            if version == "2.21" {
+                let direct = crate::pack_native_adopted_form_with_bindings(
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None,
+                    b"<unread",
+                )?;
+                assert_eq!(direct.blob, packed.blob);
+            } else {
+                let edited = xml.replace("</BaseForm>", "<FutureSetting/></BaseForm>");
                 let error =
                     super::adopted_form_body(edited.as_bytes(), None, None, None, &packed.blob)
                         .unwrap_err();

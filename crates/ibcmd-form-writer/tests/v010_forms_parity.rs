@@ -1334,7 +1334,50 @@ mod layout_85 {
     }
 
     #[test]
-    fn page_and_root_group_survive_a_legacy_patch() -> Result<()> {
+    fn overlay_preserves_unmentioned_form_data_or_refuses_the_edit() -> Result<()> {
+        for version in ["2.21", "2.22"] {
+            let source = form(version, "<Group>AutoScreenTypeSensitive</Group>", "");
+            let stored = pack_native_form_body_blob_for_patch(
+                source.as_bytes(),
+                Some(b"// stored module"),
+                None,
+                None,
+                None,
+            )?;
+            let header = FORM_HEADER.replace("2.20", version);
+            let xml = format!("{header}<ReadOnly>true</ReadOnly></Form>");
+            let overlay = |module: Option<&[u8]>| {
+                pack_form_body_blob_from_form_xml_through(
+                    &stored.blob,
+                    xml.as_bytes(),
+                    module,
+                    None,
+                    None,
+                )
+            };
+            if version == "2.22" {
+                for module in [None, Some(b"// new".as_slice())] {
+                    let error = overlay(module).unwrap_err();
+                    assert!(error.to_string().contains("2.22 Form overlay"), "{error:#}");
+                }
+                continue;
+            }
+            let mut expected = parse_form_body_blob(&stored.blob)?;
+            let fields = ibcmd_form_body::record_text::scan_braced_fields(&expected.layout, 0)?;
+            assert_eq!(&expected.layout[fields[16].clone()], "0");
+            expected.layout.replace_range(fields[16].clone(), "1");
+            assert_eq!(parse_form_body_blob(&overlay(None)?.blob)?, expected);
+            expected.module_text = "// new".to_owned();
+            assert_eq!(
+                parse_form_body_blob(&overlay(Some(b"// new"))?.blob)?,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_import_can_upgrade_a_legacy_group_but_overlay_cannot() -> Result<()> {
         let base = form("2.20", "", "");
         let pack = |xml: &str, previous: Option<&[u8]>| {
             pack_native_form_body_blob_for_patch(xml.as_bytes(), None, None, None, previous)
@@ -1353,15 +1396,17 @@ mod layout_85 {
                 &items,
             );
             let packed = pack(&source, Some(&old.blob))?;
-            let through = pack_form_body_blob_from_form_xml_through(
-                &old.blob,
-                source.as_bytes(),
-                None,
-                None,
-                None,
-            )?;
+            assert!(
+                pack_form_body_blob_from_form_xml_through(
+                    &old.blob,
+                    source.as_bytes(),
+                    None,
+                    None,
+                    None,
+                )
+                .is_err()
+            );
             let body = parse_form_body_blob(&packed.blob)?;
-            assert_eq!(parse_form_body_blob(&through.blob)?.layout, body.layout);
             let layout = parse_raw_node(&body.layout)?;
             let root = members(&layout);
             let n = root.len();

@@ -7268,8 +7268,7 @@ fn prepare_form_body_row(
             "Config row not found: {body_id}; the form has no valid inherited form reference"
         );
     }
-    // Only 8.3.27 forms can fall back to the range patcher below.
-    // IBCMD_RS_NATIVE_FORM_WRITER=never restores the older order there.
+    // IBCMD_RS_NATIVE_FORM_WRITER=never restores the older order for 8.3.27.
     let native_items_root = form_path.with_file_name("Form").join("Items");
     let edt_stage = source.is_some_and(MetadataSourceContext::uses_edt_form_projection);
     let (inherited_form, adopted_extended) = if let Some(source) =
@@ -7311,21 +7310,32 @@ fn prepare_form_body_row(
             )
         }
     };
-    // Imports on 8.5.1.1621 and 8.5.4.2145 always rebuild the layout.
-    // A marker-50 fallback would discard the 8.5 facts or keep stale ones.
-    if ibcmd_form_writer::form::load_8_5_1::writes_8_5_layout(&form_xml) {
-        let packed = pack_from_source()
-            .with_context(|| format!("failed to compile 8.5 form {}", form_path.display()))?;
-        return Ok(vec![PreparedMetadataBodyStage {
-            body_id,
-            path: form_path,
-            blob: packed.blob,
-            blob_sha256: packed.output_sha256,
-        }]);
+    // Rebuild known layouts on 8.5. Only a recognized historical root can
+    // take the existing 2.21 patch path. Keep all other refusals terminal.
+    let modern = ibcmd_form_writer::form::load_8_5_1::writes_8_5_layout(&form_xml);
+    if modern {
+        match pack_from_source() {
+            Ok(packed) => {
+                return Ok(vec![PreparedMetadataBodyStage {
+                    body_id,
+                    path: form_path,
+                    blob: packed.blob,
+                    blob_sha256: packed.output_sha256,
+                }]);
+            }
+            Err(error)
+                if error.is::<ibcmd_form_writer::LegacyFormRoot>()
+                    && ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml) => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to compile 8.5 form {}", form_path.display())
+                });
+            }
+        }
     }
     let mut admission_refusal = None;
     let mut native = || {
-        if form_xml.is_empty() || admission_refusal.is_some() {
+        if modern || form_xml.is_empty() || admission_refusal.is_some() {
             return None;
         }
         match pack_from_source() {

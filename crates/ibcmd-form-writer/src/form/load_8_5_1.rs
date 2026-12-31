@@ -358,6 +358,14 @@ fn localized_member(edits: &XmlEdits<'_>, element: usize) -> Result<String> {
     Ok(out)
 }
 
+// A writer without an Items directory must still reject missing files.
+// A declaration lookup discards the storage facts and needs no image data.
+#[derive(Clone, Copy)]
+enum PictureAssets<'a> {
+    Write(Option<&'a Path>),
+    Lookup,
+}
+
 /// A `<Picture>` element as the picture member of a body.
 fn picture_member(
     edits: &XmlEdits<'_>,
@@ -365,8 +373,11 @@ fn picture_member(
     holder: &str,
     item_name: &str,
     source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
+    assets: PictureAssets<'_>,
 ) -> Result<String> {
+    let PictureAssets::Write(items_root) = assets else {
+        return Ok(EMPTY_PICTURE.to_owned());
+    };
     let mut abs = None;
     let mut reference = None;
     let mut load_transparent = None;
@@ -465,6 +476,23 @@ fn down_convert_xml_2_21_form_as(
     items_root: Option<&Path>,
     layout: FormLayout,
 ) -> Result<(String, FormLoadFactsV8_5_1)> {
+    project_form(xml, source, PictureAssets::Write(items_root), layout)
+}
+
+pub(crate) fn project_inherited_form(
+    xml: &str,
+    source: Option<&dyn MetadataSource>,
+) -> Result<String> {
+    let (projected, _) = project_form(xml, source, PictureAssets::Lookup, FormLayout::V8_5_1)?;
+    Ok(projected)
+}
+
+fn project_form(
+    xml: &str,
+    source: Option<&dyn MetadataSource>,
+    assets: PictureAssets<'_>,
+    layout: FormLayout,
+) -> Result<(String, FormLoadFactsV8_5_1)> {
     let (version, span) =
         form_root_version(xml.as_bytes()).context("missing version on the Form root")?;
     let profile = profile_8_5(&version)
@@ -478,7 +506,9 @@ fn down_convert_xml_2_21_form_as(
     if profile == ProfileId::V8_5_4 {
         validate_2_22_properties(&edits)?;
     }
-    facts.report_state = report_state_of(&edits, root, source, items_root)?;
+    if let PictureAssets::Write(items_root) = assets {
+        facts.report_state = report_state_of(&edits, root, source, items_root)?;
+    }
     load_root(&mut edits, root, &mut facts, layout, profile)?;
 
     // Items by id outside the attribute, command and parameter sections,
@@ -532,11 +562,11 @@ fn down_convert_xml_2_21_form_as(
             ..ItemFacts::default()
         };
         load_item(
-            &mut edits, element, &tag, &name, &mut item, source, items_root, layout,
+            &mut edits, element, &tag, &name, &mut item, source, assets, layout,
         )
         .with_context(|| format!("{version} form item <{tag}> {name} (id {id})"))?;
-        // 8.5.4.2145 reads 8.5.1.1621 bags 6/12. We do not emit its
-        // newer 8/14 bags. After dropping the 2.22 PictureColor input,
+        // Only the 8.5.1 bags 6/12 have complete measured layouts here.
+        // After dropping the 2.22 PictureColor input,
         // fill the older alias from TextColor alone, or leave it unset.
         if profile == ProfileId::V8_5_4
             && let Some(rule) = FACT_OBJECT_RULES
@@ -560,12 +590,12 @@ fn down_convert_xml_2_21_form_as(
             None,
             Some(&mut tail),
             source,
-            items_root,
+            assets,
             layout,
         )?;
         facts.commands.insert(id, tail);
     }
-    load_choice_value_pictures(&mut edits, &mut facts, source, items_root)?;
+    load_choice_value_pictures(&mut edits, &mut facts, source, assets)?;
     // All edits start after the root opening tag. Only rewrite its version,
     // after selecting command slots from the original document.
     let mut xml20 = super::xml_2_21_writer::finish_xml_2_21_edits(edits)?;
@@ -703,7 +733,7 @@ fn apply_declarative_load_rules(
     mut item: Option<&mut ItemFacts>,
     mut command_tail: Option<&mut BTreeMap<usize, String>>,
     source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
+    assets: PictureAssets<'_>,
     layout: FormLayout,
 ) -> Result<()> {
     for rule in FACT_OBJECT_RULES {
@@ -716,7 +746,7 @@ fn apply_declarative_load_rules(
                 None => None,
             },
             FactObject::Picture => match take_subtree(edits, element, rule.element)? {
-                Some(sub) => Some(picture_member(edits, sub, tag, name, source, items_root)?),
+                Some(sub) => Some(picture_member(edits, sub, tag, name, source, assets)?),
                 None => None,
             },
             FactObject::Color => {
@@ -847,7 +877,7 @@ fn load_root(
         None,
         None,
         None,
-        None,
+        PictureAssets::Write(None),
         layout,
     )?;
     // WindowOpeningMode: 8.5 keeps `LockOwnerWindow` and `LockWholeInterface`
@@ -915,7 +945,7 @@ fn load_item(
     name: &str,
     item: &mut ItemFacts,
     source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
+    assets: PictureAssets<'_>,
     layout: FormLayout,
 ) -> Result<()> {
     apply_declarative_load_rules(
@@ -927,7 +957,7 @@ fn load_item(
         Some(item),
         None,
         source,
-        items_root,
+        assets,
         layout,
     )?;
     if FIELD_TAGS.contains(&tag) {
@@ -1234,7 +1264,7 @@ fn load_choice_value_pictures(
     edits: &mut XmlEdits<'_>,
     facts: &mut FormLoadFactsV8_5_1,
     source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
+    assets: PictureAssets<'_>,
 ) -> Result<()> {
     let values = edits
         .elements
@@ -1251,7 +1281,7 @@ fn load_choice_value_pictures(
         .collect::<Vec<_>>();
     for value in values {
         let picture = match take_subtree(edits, value, "Picture")? {
-            Some(picture) => picture_member(edits, picture, "ChoiceList", "", source, items_root)?,
+            Some(picture) => picture_member(edits, picture, "ChoiceList", "", source, assets)?,
             None => EMPTY_PICTURE.to_owned(),
         };
         facts.choice_value_pictures.push(picture);
@@ -2076,7 +2106,6 @@ pub(crate) fn compile_form_8_5_with_defaults(
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
-    inherited: Option<&crate::FormXmlBodyProperties>,
     layout: FormLayout,
     mut defaults: crate::RootPatchDefaults,
 ) -> Result<String> {
@@ -2088,7 +2117,7 @@ pub(crate) fn compile_form_8_5_with_defaults(
         module_text,
         source,
         items_root,
-        inherited,
+        None,
         defaults,
     )?;
     match layout {
