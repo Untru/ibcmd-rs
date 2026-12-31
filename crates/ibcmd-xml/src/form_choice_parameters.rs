@@ -11,7 +11,7 @@ use ibcmd_schema::{
 };
 
 const MAX_INDENT: usize = 64;
-const MAX_VALUE_BYTES: usize = 32 * 1024;
+const MAX_VALUE_BYTES: usize = ibcmd_schema::MAX_FORM_CHOICE_PARAMETERS_RAW_BYTES;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const XML_SCHEMA_STRING_TYPE: &str = "xs:string";
 const XML_SCHEMA_DATE_TIME_TYPE: &str = "xs:dateTime";
@@ -877,8 +877,10 @@ mod tests {
         );
         let oversized = "x".repeat(MAX_VALUE_BYTES + 1);
         assert_eq!(
-            emit_form_choice_parameters(&boolean(&oversized, &[]), 0),
-            Err(FormChoiceParametersEmitError::LimitExceeded("name"))
+            emit_form_choice_parameters(&design_ref(&[], &oversized), 0),
+            Err(FormChoiceParametersEmitError::LimitExceeded(
+                "design-time reference"
+            ))
         );
     }
 

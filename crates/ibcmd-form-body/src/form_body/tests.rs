@@ -15,6 +15,14 @@ use ibcmd_core::value::CanonicalText;
 
 use super::*;
 
+fn format_form_child_items_xml(items: &[FormChildItem], indent: usize) -> String {
+    super::format_form_child_items_xml(items, indent).unwrap()
+}
+
+fn format_form_child_item_xml(item: &FormChildItem, indent: usize, addition: bool) -> String {
+    super::format_form_child_item_xml(item, indent, addition).unwrap()
+}
+
 #[test]
 fn review_profile_omission_preserves_table_command_ownership() {
     let bindings = BTreeMap::new();

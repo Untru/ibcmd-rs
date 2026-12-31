@@ -2543,6 +2543,10 @@ pub enum FormSchemaWriteError {
     /// re-wrapped on a guess.
     UnexpectedAvailableTypesBlockShape,
     ChoiceParametersEmit(FormChoiceParametersEmitError),
+    ChoiceParameterCollection {
+        names: Vec<String>,
+        error: FormChoiceParametersEmitError,
+    },
     OpaqueDcsOrder {
         reason: &'static str,
     },
@@ -2852,8 +2856,8 @@ pub(super) fn validate_canonical_form_choice_parameters(
 ) -> Result<(), FormSchemaWriteError> {
     match value {
         CanonicalFormChoiceParameters::Absent => Ok(()),
-        CanonicalFormChoiceParameters::OpaqueSameProfile { slot, .. } => {
-            Err(FormSchemaWriteError::OpaqueChoiceParameters { slot: *slot })
+        CanonicalFormChoiceParameters::OpaqueSameProfile { slot, raw } => {
+            Err(rejected_choice_parameters(*slot, raw))
         }
         CanonicalFormChoiceParameters::Empty { .. }
         | CanonicalFormChoiceParameters::Typed { .. } => {
@@ -32755,7 +32759,7 @@ fn format_form_body_open_xml_with_dcs_profiles(
             if command_bar.autofill == Some(false) {
                 xml.push_str("\t\t<Autofill>false</Autofill>\r\n");
             }
-            xml.push_str(&format_form_child_items_xml(&command_bar.child_items, 2));
+            xml.push_str(&format_form_child_items_xml(&command_bar.child_items, 2)?);
             xml.push_str("\t</AutoCommandBar>\r\n");
         } else {
             xml.push_str(&format!(
@@ -32777,7 +32781,7 @@ fn format_form_body_open_xml_with_dcs_profiles(
         }
         xml.push_str("\t</Events>\r\n");
     }
-    xml.push_str(&format_form_child_items_xml(child_items, 1));
+    xml.push_str(&format_form_child_items_xml(child_items, 1)?);
     xml.push_str(&format_form_attributes_section_xml_with_dcs_profiles(
         attributes,
         attributes_section,
@@ -32908,17 +32912,20 @@ fn format_form_body_open_xml_with_dcs_profiles(
     Ok(xml)
 }
 
-pub fn format_form_child_items_xml(items: &[FormChildItem], indent: usize) -> String {
+pub fn format_form_child_items_xml(
+    items: &[FormChildItem],
+    indent: usize,
+) -> Result<String, FormSchemaWriteError> {
     if items.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let tab = "\t".repeat(indent);
     let mut xml = format!("{tab}<ChildItems>\r\n");
     for item in items {
-        xml.push_str(&format_form_child_item_xml(item, indent + 1, false));
+        xml.push_str(&format_form_child_item_xml(item, indent + 1, false)?);
     }
     xml.push_str(&format!("{tab}</ChildItems>\r\n"));
-    xml
+    Ok(xml)
 }
 
 fn format_form_input_field_button_options_xml(item: &FormChildItem, indent: usize) -> String {
@@ -33936,7 +33943,7 @@ pub(super) fn format_form_child_item_xml(
     item: &FormChildItem,
     indent: usize,
     table_addition_child: bool,
-) -> String {
+) -> Result<String, FormSchemaWriteError> {
     if item.tag == "ContextMenu" {
         return format_form_context_menu_xml(item, indent);
     }
@@ -33946,11 +33953,11 @@ pub(super) fn format_form_child_item_xml(
         .map(|value| format!(" DisplayImportance=\"{}\"", escape_xml_text(value)))
         .unwrap_or_default();
     if item.tag == "AutoCommandBar" && item.auto_command_bar_empty_element {
-        return format!(
-            "{tab}<AutoCommandBar name=\"{}\" id=\"{}\"{display_importance}/>\r\n",
-            escape_xml_text(&item.name),
-            escape_xml_text(&item.id)
-        );
+        return Ok(empty_form_service_item_xml(
+            item,
+            &tab,
+            Some(&display_importance),
+        ));
     }
     let early_title_for_field = matches!(
         item.tag,
@@ -34002,7 +34009,7 @@ pub(super) fn format_form_child_item_xml(
                     child,
                     indent + 1,
                     false,
-                ));
+                )?);
             } else {
                 direct_regular_children.push(child.clone());
             }
@@ -35631,10 +35638,10 @@ pub(super) fn format_form_child_item_xml(
     // `ChoiceParameterLinks` before `ChoiceList` (1) and `ChoiceListButton` (3) —
     // with no counter-example.
     if let Some(cluster) = &item.choice_parameter_cluster {
-        xml.push_str(
-            &format_form_choice_parameter_cluster_xml(cluster, indent + 1)
-                .expect("ChoiceParameters must pass the Form writer tree typed preflight"),
-        );
+        xml.push_str(&format_form_choice_parameter_cluster_xml(
+            cluster,
+            indent + 1,
+        )?);
     }
     if !item.choice_list.is_empty() {
         let choice_list_xml = format_form_choice_list_xml(&item.choice_list, indent + 1)
@@ -36928,7 +36935,7 @@ pub(super) fn format_form_child_item_xml(
     // there, and none of the 20 writes a `<ChildItems>` element at all.
     if item.tag == "GanttChartField" {
         for child in &direct_regular_children {
-            xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+            xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
     }
     if item.tag != "Table" && !item.events.is_empty() {
@@ -36992,10 +36999,10 @@ pub(super) fn format_form_child_item_xml(
             }
         }
         for child in &context_menu_children {
-            xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+            xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
         for child in &auto_command_bar_children {
-            xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+            xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
         if let Some(extended_tooltip) = &item.extended_tooltip {
             xml.push_str(&format_form_extended_tooltip_xml(
@@ -37004,7 +37011,7 @@ pub(super) fn format_form_child_item_xml(
             ));
         }
         for child in &addition_children {
-            xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+            xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
         if !item.events.is_empty() {
             xml.push_str(&format!("{tab}\t<Events>\r\n"));
@@ -37018,10 +37025,10 @@ pub(super) fn format_form_child_item_xml(
             }
             xml.push_str(&format!("{tab}\t</Events>\r\n"));
         }
-        xml.push_str(&format_form_child_items_xml(&regular_children, indent + 1));
+        xml.push_str(&format_form_child_items_xml(&regular_children, indent + 1)?);
     } else if item.tag.ends_with("Addition") && !is_form_field_direct_service_parent(item.tag) {
         for child in &item.child_items {
-            xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+            xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
     } else if is_form_field_direct_service_parent(item.tag) {
         if !table_addition_child {
@@ -37032,7 +37039,7 @@ pub(super) fn format_form_child_item_xml(
             // `<ChildItems>` element at all.
             if item.tag == "PDFDocumentField" {
                 for child in &direct_regular_children {
-                    xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+                    xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
                 }
             } else if item.tag == "GanttChartField" {
                 // Already written above, ahead of `<Events>`.
@@ -37040,14 +37047,14 @@ pub(super) fn format_form_child_item_xml(
                 xml.push_str(&format_form_child_items_xml(
                     &direct_regular_children,
                     indent + 1,
-                ));
+                )?);
             }
         }
     } else if !table_addition_child {
-        xml.push_str(&format_form_child_items_xml(&item.child_items, indent + 1));
+        xml.push_str(&format_form_child_items_xml(&item.child_items, indent + 1)?);
     }
     xml.push_str(&format!("{tab}</{}>\r\n", item.tag));
-    xml
+    Ok(xml)
 }
 
 fn format_form_page_properties_xml(item: &FormChildItem, indent: usize) -> String {
@@ -38224,6 +38231,16 @@ pub(super) fn format_form_choice_parameter_cluster_xml(
     Ok(xml)
 }
 
+fn rejected_choice_parameters(slot: usize, raw: &str) -> FormSchemaWriteError {
+    if raw.len() > ibcmd_schema::MAX_FORM_CHOICE_PARAMETERS_RAW_BYTES {
+        return FormSchemaWriteError::ChoiceParameterCollection {
+            names: ibcmd_schema::form_choice_parameter_names_for_diagnostic(raw),
+            error: FormChoiceParametersEmitError::LimitExceeded("raw collection"),
+        };
+    }
+    FormSchemaWriteError::OpaqueChoiceParameters { slot }
+}
+
 pub(super) fn format_form_choice_parameters_xml(
     parameters: &CanonicalFormChoiceParameters,
     indent: usize,
@@ -38233,10 +38250,19 @@ pub(super) fn format_form_choice_parameters_xml(
             Ok(String::new())
         }
         CanonicalFormChoiceParameters::Typed { parameters, .. } => {
-            emit_form_choice_parameters(parameters, indent).map_err(Into::into)
+            emit_form_choice_parameters(parameters, indent).map_err(|error| {
+                FormSchemaWriteError::ChoiceParameterCollection {
+                    names: parameters
+                        .items()
+                        .iter()
+                        .map(|item| item.name().to_owned())
+                        .collect(),
+                    error,
+                }
+            })
         }
-        CanonicalFormChoiceParameters::OpaqueSameProfile { slot, .. } => {
-            Err(FormSchemaWriteError::OpaqueChoiceParameters { slot: *slot })
+        CanonicalFormChoiceParameters::OpaqueSameProfile { slot, raw } => {
+            Err(rejected_choice_parameters(*slot, raw))
         }
     }
 }
@@ -38261,7 +38287,29 @@ pub(super) fn should_emit_explicit_table_skip_on_input(item: &FormChildItem) -> 
                 && (item.row_picture_data_path.is_some() || item.rows_picture_ref.is_some())))
 }
 
-pub(super) fn format_form_context_menu_xml(item: &FormChildItem, indent: usize) -> String {
+fn empty_form_service_item_xml(
+    item: &FormChildItem,
+    tab: &str,
+    command_bar_importance: Option<&str>,
+) -> String {
+    if let Some(display_importance) = command_bar_importance {
+        return format!(
+            "{tab}<AutoCommandBar name=\"{}\" id=\"{}\"{display_importance}/>\r\n",
+            escape_xml_text(&item.name),
+            escape_xml_text(&item.id)
+        );
+    }
+    format!(
+        "{tab}<ContextMenu name=\"{}\" id=\"{}\"/>\r\n",
+        escape_xml_text(&item.name),
+        escape_xml_text(&item.id)
+    )
+}
+
+pub(super) fn format_form_context_menu_xml(
+    item: &FormChildItem,
+    indent: usize,
+) -> Result<String, FormSchemaWriteError> {
     let tab = "\t".repeat(indent);
     if item.autofill == Some(false) || !item.child_items.is_empty() {
         let mut xml = format!(
@@ -38272,15 +38320,11 @@ pub(super) fn format_form_context_menu_xml(item: &FormChildItem, indent: usize) 
         if item.autofill == Some(false) {
             xml.push_str(&format!("{tab}\t<Autofill>false</Autofill>\r\n"));
         }
-        xml.push_str(&format_form_child_items_xml(&item.child_items, indent + 1));
+        xml.push_str(&format_form_child_items_xml(&item.child_items, indent + 1)?);
         xml.push_str(&format!("{tab}</ContextMenu>\r\n"));
-        xml
+        Ok(xml)
     } else {
-        format!(
-            "{tab}<ContextMenu name=\"{}\" id=\"{}\"/>\r\n",
-            escape_xml_text(&item.name),
-            escape_xml_text(&item.id)
-        )
+        Ok(empty_form_service_item_xml(item, &tab, None))
     }
 }
 

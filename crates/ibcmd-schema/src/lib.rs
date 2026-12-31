@@ -1943,11 +1943,30 @@ const FORM_CHOICE_PARAMETER_FIXED_ARRAY_TYPE: &str = "4500381b-db30-4a10-9db4-99
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 /// The bare 1C `Undefined` value marker as the raw slot spells it.
 const UNDEFINED_VALUE_KIND: &str = r#""U""#;
-const MAX_FORM_CHOICE_PARAMETERS_RAW_BYTES: usize = 64 * 1024;
+pub const MAX_FORM_CHOICE_PARAMETERS_RAW_BYTES: usize = 64 * 1024;
 const MAX_FORM_CHOICE_PARAMETERS_ITEMS: usize = 512;
 const MAX_FORM_CHOICE_PARAMETERS_PRESENTATION_ITEMS: usize = 128;
 const MAX_FORM_CHOICE_PARAMETERS_FIXED_ARRAY_ITEMS: usize = 512;
 const MAX_FORM_CHOICE_PARAMETER_LINKS: usize = 512;
+
+/// Recover only bounded names for diagnostics when the collection exceeds
+/// the raw byte budget. Never decode the rejected values.
+pub fn form_choice_parameter_names_for_diagnostic(raw: &str) -> Vec<String> {
+    let Some(fields) = braced_fields_bounded(raw, MAX_FORM_CHOICE_PARAMETERS_ITEMS * 2 + 2) else {
+        return Vec::new();
+    };
+    let mut remaining = MAX_FORM_CHOICE_PARAMETERS_RAW_BYTES;
+    let mut names = Vec::new();
+    for pair in fields.get(2..).unwrap_or_default().chunks_exact(2) {
+        if pair[0].len() <= remaining
+            && let Some(name) = exact_1c_string(pair[0])
+        {
+            remaining -= pair[0].len();
+            names.push(name);
+        }
+    }
+    names
+}
 
 /// Render a verified Form choice-parameters QName from strict Clark notation.
 ///
