@@ -326,8 +326,18 @@ fn prototype_ids_on_empty_template() {
         }
         let repeated = open_for_write(&path)
             .unwrap()
-            .prepare_object_configuration(source, rows.into_iter().rev().map(Ok))
-            .unwrap();
+            .prepare_object_configuration(source, rows.into_iter().rev().map(Ok));
+        if source == ObjectConfigSource::CfLoad {
+            assert!(
+                repeated
+                    .unwrap_err()
+                    .to_string()
+                    .contains("CONFIGSAVE.version")
+            );
+            verify(&path, &first, &db, marker);
+            continue;
+        }
+        let repeated = repeated.unwrap();
         assert_eq!(repeated.commit, first.commit);
         assert_eq!(repeated.objects_appended, 0);
         assert!(!repeated.generation_appended);
@@ -503,6 +513,14 @@ fn measured_import_modes_on_english_template() {
         ),
         (MARKER_854, "80504"),
         (
+            b"{{217,0,{80504,2,{3b294bed-fed0-4338-ba85-4a9e4d03f4ed},{d9a36878-00ca-4552-aca4-ca39ced07242}}}}",
+            "80504",
+        ),
+        (
+            b"{{217,0,{80501,1,{2dd2d9e1-40c8-430b-a433-a81ec6856ab0}}}}",
+            "80501",
+        ),
+        (
             b"{{217,0,{80505,1,{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}}}}",
             "80505",
         ),
@@ -625,7 +643,7 @@ fn replacement_retains_first_marker_but_apply_and_reset_use_main() {
         .prepare_object_configuration(CfLoad, with_version(b"{{216,0,{1,0}}}").into_iter().map(Ok))
         .unwrap_err();
     assert!(error.to_string().contains("Version8_1"));
-    let third = write(CfLoad, lower);
+    let third = write(Import, lower);
     assert!(!third.requires_native_apply);
     let ObjectApplyStage::First { rows, .. } = open_for_write(&path)
         .unwrap()
@@ -641,9 +659,7 @@ fn replacement_retains_first_marker_but_apply_and_reset_use_main() {
     );
     assert_eq!(saved(), retained);
     let restored = write(Import, MARKER_854);
-    // XML inherits the CF versions tree, so the earlier XML-only commit
-    // cannot represent this generation even with identical live data.
-    assert_ne!(restored.commit, second.commit);
+    assert_eq!(restored.commit, second.commit);
     assert_eq!(write(Import, MARKER_854).commit, restored.commit);
     assert_eq!(saved(), retained);
 }
@@ -869,6 +885,8 @@ fn invalid_markers_and_modes_refuse_before_copy() {
         (Some(CLASSIC), Import, CLASSIC, "216"),
         (Some(MARKER), Import, b"{{216,0,{80503,0}}}", "80503"),
         (Some(MARKER_854), CfLoad, b"{{217,0,{80502,0}}}", "80502"),
+        (Some(MARKER), CfLoad, CLASSIC, "80327"),
+        (Some(MARKER), CfLoad, b"{{216,0,{80501,0}}}", "80501"),
         (None, CfLoad, b"{{216,0,{80216,0}}}", "80216"),
         (None, CfLoad, MARKER_854, "80504"),
         (
@@ -1147,6 +1165,11 @@ fn unsupported_or_incomplete_input_is_not_published() {
     ] {
         reject(ObjectConfigSource::Import, with_version(version), mode);
     }
+    reject(
+        ObjectConfigSource::Import,
+        with_version(b"{{217,0,{80504,2,{3b294bed-fed0-4338-ba85-4a9e4d03f4ed},{00000000-0000-0000-0000-000000000001}}}}"),
+        "00000000-0000-0000-0000-000000000001",
+    );
     reject(ObjectConfigSource::CfLoad, with_version(MARKER), "80327");
     let mut rows = input(b"one");
     rows.retain(|r| r.name != "versions");

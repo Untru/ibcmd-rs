@@ -3670,7 +3670,7 @@ pub(super) fn configuration_modes(
     let platform = ibcmd_platform_spec::platform::for_xml_version(source_version).ok()?;
     let mode = |id| {
         let field = fields.get(cfg::property_slot(id)?)?;
-        configuration_compatibility_mode_xml_under(field.trim(), platform.compatibility_packed())
+        configuration_compatibility_mode_xml_for(field.trim(), source_version)
     };
     // Native configurations export the reader's own extension mode, even
     // when the two stored settings differ (config_compat). An adopted root
@@ -4239,10 +4239,6 @@ pub(super) fn configuration_compatibility_mode_xml_for(
     let ceiling = ibcmd_platform_spec::platform::for_xml_version(source_version)
         .ok()?
         .compatibility_packed();
-    configuration_compatibility_mode_xml_under(value, ceiling)
-}
-
-fn configuration_compatibility_mode_xml_under(value: &str, ceiling: u32) -> Option<String> {
     if let Some(value) = parse_1c_quoted_string(value) {
         return if value.is_empty() { None } else { Some(value) };
     }
@@ -4250,9 +4246,9 @@ fn configuration_compatibility_mode_xml_under(value: &str, ceiling: u32) -> Opti
     if version > ceiling {
         return None;
     }
-    let mode =
-        ibcmd_restructure::configuration_service::CompatibilityMode::from_packed(version).ok()?;
-    Some(mode.xml_name())
+    let profile = ibcmd_format_schema::ProfileId::from_xml_version(source_version.as_str())?;
+    ibcmd_restructure::configuration_service::CompatibilityMode::stored_xml_name(version, profile)
+        .ok()
 }
 
 /// The first compatibility mode whose forms declare the data-composition

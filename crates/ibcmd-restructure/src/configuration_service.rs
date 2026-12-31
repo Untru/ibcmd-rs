@@ -9,6 +9,7 @@
 use crate::brace::{Brace, parse_row, parse_row_strict};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Decompress, FlushDecompress, Status};
+use ibcmd_format_schema::ProfileId;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Native configuration root-v2 envelope. Its supplier signature is opaque
@@ -113,7 +114,13 @@ impl CompatibilityMode {
     ];
 
     pub fn from_xml(name: &str) -> Option<Self> {
-        if let Some(&(_, mode, _)) = Self::EXCEPTIONS.iter().find(|entry| entry.0 == name) {
+        Self::from_xml_for(name, ProfileId::V8_5_4)
+    }
+
+    pub fn from_xml_for(name: &str, profile: ProfileId) -> Option<Self> {
+        if let Some(&(_, mode, (minor, _))) = Self::EXCEPTIONS.iter().find(|entry| entry.0 == name)
+            && (minor != 2 || profile == ProfileId::V8_5_4)
+        {
             return Some(mode);
         }
         let (minor, patch) = name.strip_prefix("Version8_")?.split_once('_')?;
@@ -123,7 +130,36 @@ impl CompatibilityMode {
             }
             text.parse::<u32>().ok()
         };
-        Self::from_packed(80000 + part(minor)? * 100 + part(patch)?).ok()
+        let value = 80000 + part(minor)? * 100 + part(patch)?;
+        if profile == ProfileId::V8_5_4 {
+            Self::from_packed(value).ok()
+        } else {
+            Self::from_stored(value).ok()
+        }
+    }
+
+    /// Profile-independent descriptor and archive inspection.
+    pub fn from_stored(value: u32) -> Result<Self> {
+        if (80000..=89999).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Self::from_packed(value)
+        }
+    }
+
+    pub fn stored_xml_name(value: u32, profile: ProfileId) -> Result<String> {
+        if profile == ProfileId::V8_5_4 {
+            return Self::from_packed(value).map(Self::xml_name);
+        }
+        // 8.3.27 and 8.5.1 retain ordinary release numbers for 8.2.
+        if value == Self::ORDINARY_ONLY.packed() {
+            return Ok(Self::ORDINARY_ONLY.xml_name());
+        }
+        ensure!(
+            (80000..=89999).contains(&value),
+            "unsupported packed compatibility mode {value} for {profile:?}"
+        );
+        Ok(format!("Version8_{}_{}", value / 100 % 100, value % 100))
     }
 
     pub fn from_packed(value: u32) -> Result<Self> {
@@ -243,6 +279,52 @@ impl CompatibilityMode {
 }
 
 impl ConfigurationVersion {
+    fn validate_features(&self, platform: &ibcmd_platform::Platform) -> Result<()> {
+        for feature in &self.features {
+            ensure!(
+                platform
+                    .features()
+                    .iter()
+                    .any(|known| known.uuid().eq_ignore_ascii_case(feature)),
+                "configuration version has an unknown platform feature {feature}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Shared by the archive checker and the 8.5.4 configuration blobs.
+    pub fn validate_layout(&self, platform: &ibcmd_platform::Platform) -> Result<()> {
+        self.validate_features(platform)?;
+        let compatibility = self.compatibility;
+        let mode = if platform.xml_format() == ibcmd_platform::XmlFormat::V2_22 {
+            CompatibilityMode::from_packed(compatibility)?
+        } else {
+            CompatibilityMode::from_stored(compatibility)?
+        };
+        ensure!(
+            self.format == mode.archive_format()
+                || (self.format == mode.file_format() && self.features.is_empty()),
+            "configuration version format differs from its compatibility {compatibility}"
+        );
+        ensure!(
+            mode.uses_objects()
+                == self
+                    .features
+                    .iter()
+                    .any(|id| id == CompatibilityMode::OBJECT_FEATURE),
+            "configuration object feature differs from compatibility {compatibility}"
+        );
+        Ok(())
+    }
+
+    /// A storage selector can predate both heads. Check its registry
+    /// independently of the applied mode and the marker layout.
+    pub fn validate_file_features(&self) -> Result<()> {
+        self.validate_features(&ibcmd_platform::for_xml_format(
+            ibcmd_platform::XmlFormat::V2_22,
+        )?)
+    }
+
     pub fn file_mode(&self, object_marker: bool) -> Result<CompatibilityMode> {
         let mode = CompatibilityMode::from_packed(self.compatibility)?;
         ensure!(
@@ -250,19 +332,24 @@ impl ConfigurationVersion {
             "unmeasured file import mode {} on 8.5.4",
             self.compatibility
         );
-        let (format, features) = mode.file_layout(object_marker);
-        let valid = self.format == format
-            && self
-                .features
-                .iter()
-                .map(String::as_str)
-                .eq(features.iter().copied());
-        ensure!(
-            valid,
-            "unsupported version format {} or features for mode {}",
-            self.format.code(),
-            self.compatibility
-        );
+        let platform = ibcmd_platform::for_xml_format(ibcmd_platform::XmlFormat::V2_22)?;
+        if object_marker {
+            self.validate_features(&platform)?;
+            let (format, features) = mode.file_layout(true);
+            ensure!(
+                self.format == format
+                    && self
+                        .features
+                        .iter()
+                        .map(String::as_str)
+                        .eq(features.iter().copied()),
+                "unsupported marker format {} or features for mode {}",
+                self.format.code(),
+                self.compatibility
+            );
+        } else {
+            self.validate_layout(&platform)?;
+        }
         Ok(mode)
     }
 }

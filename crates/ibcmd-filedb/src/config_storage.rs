@@ -113,21 +113,23 @@ impl ConfigStorage {
 
     /// A Version8_1 import can be prepared, but 8.5.4 refuses its apply.
     pub fn require_classic_apply(bytes: &[u8]) -> Result<()> {
+        Self::require_measured_apply(Self::classic_version_mode(bytes)?.packed())
+    }
+
+    /// The same check for a raw-DEFLATE version row from a CF or a stage.
+    pub fn require_classic_version(bytes: &[u8]) -> Result<()> {
+        Self::classic_version_mode(bytes).map(|_| ())
+    }
+
+    fn classic_version_mode(bytes: &[u8]) -> Result<CompatibilityMode> {
         let version = decode_version(bytes)?;
         Self::require_classic_mode(
             version.compatibility,
             version.features.iter().map(String::as_str),
         )?;
-        Self::require_measured_apply(version.compatibility)
-    }
-
-    /// The same check for a raw-DEFLATE version row from a CF or a stage.
-    pub fn require_classic_version(bytes: &[u8]) -> Result<()> {
-        let version = decode_version(bytes)?;
-        Self::require_classic_mode(
-            version.compatibility,
-            version.features.iter().map(String::as_str),
-        )
+        version
+            .file_mode(false)
+            .map_err(|e| Error::Refused(format!("version: {e}. Используйте штатный ibcmd 8.5.4.")))
     }
 }
 
@@ -239,6 +241,9 @@ pub(crate) fn storage(
     let Some(version) = table_version(pager, &table, locale)? else {
         return Ok((ConfigStorage::Objects, None));
     };
+    version
+        .validate_file_features()
+        .map_err(|e| Error::Refused(format!("CONFIG.version: {e}")))?;
     let mode = checked_mode(version.compatibility)?;
     let selected = ConfigStorage::for_version(mode, version.features.iter().map(String::as_str));
     Ok((selected, Some(mode)))

@@ -637,6 +637,28 @@ fn applied_then_prepared_selects_the_requested_head() {
 }
 
 #[test]
+fn applied_queue_feature_is_read_and_an_unknown_peer_feature_is_named() {
+    let dir = common::temp_dir("storage-854-features");
+    let db = empty(&dir, "en");
+    let mut values = modern();
+    let queue = "d9a36878-00ca-4552-aca4-ca39ced07242";
+    let row = "{{217,0,{80504,2,{3b294bed-fed0-4338-ba85-4a9e4d03f4ed},{d9a36878-00ca-4552-aca4-ca39ced07242}}}}";
+    values.insert("version".into(), row.as_bytes().to_vec());
+    install(&db, &values, true, false);
+    assert_values(&values, &read(&db, ConfigHead::Database).rows);
+    ok(&command(&db, &["check"]).output().unwrap());
+
+    let unknown = "00000000-0000-0000-0000-000000000001";
+    values.insert("version".into(), row.replace(queue, unknown).into_bytes());
+    install(&db, &values, false, false);
+    let error = FileDb::open(&db)
+        .unwrap()
+        .object_configuration(ConfigHead::Database)
+        .unwrap_err();
+    assert!(error.to_string().contains(unknown), "{error}");
+}
+
+#[test]
 fn applied_object_switch_keeps_selector_but_reads_the_database_blob() {
     let marker = "\u{feff}{\r\n{217,0,\r\n{80504,1,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}\r\n}\r\n}\r\n}";
     for (old, new, name) in [
@@ -710,10 +732,14 @@ fn applied_object_switch_keeps_selector_but_reads_the_database_blob() {
         let archive = dir.join("prepared.cf");
         ok(&save(&db, &archive, false));
         check_object_reset(&db);
-        ok(&command(&db, &["load", "--platform=8.5.4"])
-            .arg(&archive)
-            .output()
-            .unwrap());
+        let before = common::files(&db);
+        refused(
+            command(&db, &["load", "--platform=8.5.4"])
+                .arg(&archive)
+                .output()
+                .unwrap(),
+        );
+        assert!(before == common::files(&db));
         assert_values(&applied, &read(&db, ConfigHead::Database).rows);
         assert_eq!(
             FileDb::open(&db)
@@ -722,8 +748,7 @@ fn applied_object_switch_keeps_selector_but_reads_the_database_blob() {
                 .unwrap(),
             saved
         );
-        assert!(read(&db, ConfigHead::Main).blob_versions.is_none());
-        check_object_reset(&db);
+        assert!(!read(&db, ConfigHead::Main).pending);
     }
 }
 
@@ -785,7 +810,51 @@ fn unmeasured_create_apply_refuses_before_creation_and_reset_clears_a_classic_st
 }
 
 #[test]
-fn repeated_import_and_cf_load_keep_the_first_object_marker() {
+fn classic_80501_create_and_module_edit_apply_with_the_same_version() {
+    let dir = common::temp_dir("storage-854-classic-edit");
+    let db = dir.join("ib");
+    let tree = dir.join("source");
+    for (name, bytes) in common::files(&fixtures().join("tiny-xml")) {
+        let path = tree.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    ok(&Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "infobase",
+            "create",
+            "--platform=8.5.4",
+            "--locale=en_US",
+            "--no-prompt",
+        ])
+        .arg(db_path(&db))
+        .arg(format!("--import={}", tree.display()))
+        .args(["--apply", "--force"])
+        .output()
+        .unwrap());
+    let applied = tiny(&db);
+    assert_eq!(
+        applied["version"],
+        b"\xef\xbb\xbf{\r\n{216,0,\r\n{80501,0}\r\n}\r\n}"
+    );
+    let module = tree.join("CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl");
+    let text = fs::read_to_string(&module).unwrap();
+    assert!(text.contains("Возврат 42;"));
+    fs::write(module, text.replace("Возврат 42;", "Возврат 43;")).unwrap();
+    ok(&command(&db, &["import", "--platform=8.5.4"])
+        .arg(&tree)
+        .output()
+        .unwrap());
+    ok(&command(&db, &["apply", "--force", "--platform=8.5.4"])
+        .output()
+        .unwrap());
+    let updated = tiny(&db);
+    assert_eq!(updated["version"], applied["version"]);
+    assert_ne!(updated["versions"], applied["versions"]);
+}
+
+#[test]
+fn repeated_import_keeps_the_first_marker_and_cf_replacement_is_refused() {
     let dir = common::temp_dir("storage-854-chain");
     let db = empty(&dir, "en");
     let (_source, tree) = export_empty("8.5.4", "en");
@@ -839,12 +908,16 @@ fn repeated_import_and_cf_load_keep_the_first_object_marker() {
     ok(&save(&db, &archive, false));
     import("Version8_5_2");
     assert_eq!(blob(), b"\xef\xbb\xbf{\r\n{216,0,\r\n{80502,0}\r\n}\r\n}");
-    ok(&command(&db, &["load", "--platform=8.5.4"])
-        .arg(&archive)
-        .output()
-        .unwrap());
+    let before = common::files(&db);
+    refused(
+        command(&db, &["load", "--platform=8.5.4"])
+            .arg(&archive)
+            .output()
+            .unwrap(),
+    );
+    assert!(before == common::files(&db));
     assert_eq!(saved(), first);
-    assert_eq!(blob(), second);
+    assert_eq!(blob(), b"\xef\xbb\xbf{\r\n{216,0,\r\n{80502,0}\r\n}\r\n}");
     check_object_reset(&db);
 
     // A reset keeps the first marker. First apply must publish the current

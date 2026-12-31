@@ -570,16 +570,20 @@ impl WriteSession {
         {
             return Err(refused("8.5.4 refuses CF load in mode Version8_1"));
         }
-        // Never replace a marker retained by an earlier preparation or reset.
-        // The initial CF capture differs from the XML import sequence.
-        let marker_mode = match (existing, source) {
-            (Some(marker), _) => marker,
-            (None, ObjectConfigSource::Import) => input.incoming,
-            (None, ObjectConfigSource::CfLoad) => {
-                let initial = selector.is_none() && history.main.commit == history.database.commit;
+        let config_rows = general::count(&mut pager, &self.tables["CONFIG"])?;
+        // Only XML replacement has a measured retained-marker rule.
+        let marker_mode = match source {
+            ObjectConfigSource::Import => existing.unwrap_or(input.incoming),
+            ObjectConfigSource::CfLoad => {
+                let initial = selector.is_none()
+                    && config_rows == 0
+                    && rows_before == 0
+                    && existing.is_none()
+                    && history.generations.len() == 1
+                    && history.main.commit == history.database.commit;
                 input.incoming.initial_cf_marker().filter(|_| initial).ok_or_else(|| {
                     refused(format!(
-                        "unmeasured CONFIGSAVE.version for CF mode {} without a retained marker. Use native ibcmd 8.5.4.",
+                        "unmeasured CONFIGSAVE.version for CF mode {}. Only an initial 80327 load is supported. Use native ibcmd 8.5.4.",
                         input.incoming.packed()
                     ))
                 })?
@@ -588,7 +592,7 @@ impl WriteSession {
         let requires_native_apply = selector.is_some()
             || !input.incoming.can_apply_classic()
             || rows_before != usize::from(existing.is_some())
-            || general::count(&mut pager, &self.tables["CONFIG"])? != 0;
+            || config_rows != 0;
         let inventory = Inventory::open(&mut pager, &self.tables[BLOBS], self.collation)?;
         drop(pager);
         self.publish_copy(Some(&source_identity), check, |session, copy, backup| {

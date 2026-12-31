@@ -154,19 +154,13 @@ fn code<'a>(name: &str, field: &str, spellings: &[&'a str]) -> Result<&'a str> {
 }
 
 /// `80327` → `Version8_3_27`.
-fn compatibility_mode(field: &str) -> Result<String> {
+fn compatibility_mode(field: &str, source: InfobaseConfigSourceVersion) -> Result<String> {
     let version: u32 = field
         .parse()
         .map_err(|_| anyhow!("compatibility mode `{field}`"))?;
-    if !(80000..90000).contains(&version) {
-        bail!("compatibility mode `{field}`");
-    }
-    Ok(format!(
-        "Version{}_{}_{}",
-        version / 10000,
-        (version / 100) % 100,
-        version % 100
-    ))
+    let profile = ibcmd_format_schema::ProfileId::from_xml_version(source.as_str())
+        .context("unknown extension XML profile")?;
+    ibcmd_restructure::configuration_service::CompatibilityMode::stored_xml_name(version, profile)
 }
 
 /// `{N,{"#",<class>,<value>},…}`.
@@ -250,6 +244,7 @@ fn properties(
     adoption: &Adoption,
     name_of: &dyn Fn(&str) -> Option<String>,
     captions: Option<(&str, &str)>,
+    source: InfobaseConfigSourceVersion,
 ) -> Result<String> {
     // A listed property at state 0 is not controlled (see `adopted`).
     let controlled = |uuid: &str| adoption.state(uuid).is_some_and(|state| state != 0);
@@ -277,7 +272,7 @@ fn properties(
     simple(
         &mut out,
         "ConfigurationExtensionCompatibilityMode",
-        &compatibility_mode(tuple[43])?,
+        &compatibility_mode(tuple[43], source)?,
     );
     if controlled(DEFAULT_RUN_MODE) {
         simple(
@@ -351,7 +346,7 @@ fn properties(
         simple(
             &mut out,
             "CompatibilityMode",
-            &compatibility_mode(tuple[26])?,
+            &compatibility_mode(tuple[26], source)?,
         );
     }
     Ok(out)
@@ -478,7 +473,14 @@ pub fn rewrite(
     let close = xml.find("\t\t</Properties>").context("no </Properties>")?;
     let mut out = String::with_capacity(xml.len() + 1024);
     out.push_str(&xml[..open]);
-    out.push_str(&properties(xml, &tuple, &header, name_of, captions)?);
+    out.push_str(&properties(
+        xml,
+        &tuple,
+        &header,
+        name_of,
+        captions,
+        source_version,
+    )?);
     out.push_str(&xml[close..]);
 
     let states = property_states(&header);
@@ -514,8 +516,13 @@ mod tests {
 
     #[test]
     fn spells_compatibility_modes() {
-        assert_eq!(compatibility_mode("80310").unwrap(), "Version8_3_10");
-        assert_eq!(compatibility_mode("80327").unwrap(), "Version8_3_27");
-        assert!(compatibility_mode("0").is_err());
+        use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+        assert_eq!(compatibility_mode("80310", V2_20).unwrap(), "Version8_3_10");
+        assert_eq!(compatibility_mode("80327", V2_21).unwrap(), "Version8_3_27");
+        assert_eq!(compatibility_mode("80216", V2_21).unwrap(), "Version8_2_16");
+        assert_eq!(compatibility_mode("80214", V2_22).unwrap(), "Version8_2_16");
+        assert_eq!(compatibility_mode("1", V2_22).unwrap(), "Version8_1");
+        assert_eq!(compatibility_mode("2", V2_22).unwrap(), "Version8_2_13");
+        assert!(compatibility_mode("0", V2_22).is_err());
     }
 }

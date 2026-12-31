@@ -121,7 +121,7 @@ impl BootstrapProfile {
             "configuration compatibility {compatibility} is newer than selected platform {newest}"
         );
         let (major, minor, patch) =
-            ibcmd_restructure::configuration_service::CompatibilityMode::from_packed(
+            ibcmd_restructure::configuration_service::CompatibilityMode::from_stored(
                 compatibility,
             )?
             .components();

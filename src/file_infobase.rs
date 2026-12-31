@@ -69,6 +69,19 @@ fn apply_warning(mode: CompatibilityMode, fallback: Option<&'static str>) -> Opt
     }
 }
 
+fn classic_warning(mode: CompatibilityMode, current: Option<u32>) -> Option<&'static str> {
+    let warning = if mode.uses_objects() {
+        Some(CONVERSION_WARNING)
+    } else if current.is_some_and(|old| old != mode.packed()) {
+        Some(
+            "ibcmd-rs не применит смену режима совместимости. Используйте штатный ibcmd 8.5.4 (infobase config apply).",
+        )
+    } else {
+        None
+    };
+    apply_warning(mode, warning)
+}
+
 struct Publication {
     backend: &'static str,
     counts: (usize, usize),
@@ -232,13 +245,22 @@ pub(crate) fn import(
             require_classic_xml(&source_root)?;
         }
         let target = crate::mssql_dump::file_infobase_config(session.config_rows("CONFIG")?)?;
-        let staging = if file_854 && purpose == StagePurpose::Command {
+        let staging = if file_854 {
             StageStorage::Classic854
         } else {
             StageStorage::Classic
         };
+        let current_mode = if staging == StageStorage::Classic854 {
+            target
+                .published
+                .get("version")
+                .map(|bytes| decode_file_version(bytes).map(|row| row.compatibility))
+                .transpose()?
+        } else {
+            None
+        };
         let (stage, mode) = plan_target(target, &source_root, source_version, args, staging)?;
-        if staging == StageStorage::Classic {
+        if staging == StageStorage::Classic || purpose == StagePurpose::Creation {
             session.require_config_write(&stage.rows)?;
         }
         let written = session
@@ -247,9 +269,8 @@ pub(crate) fn import(
         let mut publication = Publication::classic(written, storage);
         if storage == ConfigStorage::Objects && !mode.can_apply_classic() {
             publication.warning = apply_warning(mode, Some(HIDDEN_STAGE_WARNING));
-        } else if staging == StageStorage::Classic854 {
-            publication.warning =
-                apply_warning(mode, mode.uses_objects().then_some(CONVERSION_WARNING));
+        } else if staging == StageStorage::Classic854 && purpose == StagePurpose::Command {
+            publication.warning = classic_warning(mode, current_mode);
         }
         (stage, publication)
     };
@@ -336,20 +357,26 @@ fn decode_file_version(packed: &[u8]) -> Result<ConfigurationVersion> {
 fn normalize_file_version(
     packed: &mut Vec<u8>,
     service: &ConfigurationVersion,
+    current: Option<&[u8]>,
 ) -> Result<CompatibilityMode> {
-    let mode = CompatibilityMode::from_packed(service.compatibility)?;
-    if service.format == mode.archive_format()
-        && service.format != mode.file_format()
-        && service.features.is_empty()
-    {
+    let mode = service.file_mode(false).map_err(|error| {
+        anyhow!(
+            "Строка version режима {} не поддерживается в файловой базе 8.5.4 ({error}). Используйте штатный ibcmd.",
+            service.compatibility
+        )
+    })?;
+    // Apply compares the entire version text. Preserve an earlier writer's
+    // 217 row only when the incoming configuration has the same features.
+    if let Some(bytes) = current {
+        let old = decode_file_version(bytes)?;
+        old.file_mode(false)?;
+        if old.compatibility == service.compatibility && old.features == service.features {
+            *packed = bytes.to_vec();
+            return Ok(mode);
+        }
+    }
+    if service.format != mode.file_format() && service.features.is_empty() {
         *packed = ibcmd_restructure::names::deflate(&mode.file_version(false))?;
-    } else {
-        service
-            .file_mode(false)
-            .with_context(|| format!(
-                "Строка version режима {} не поддерживается в файловой базе 8.5.4. Используйте штатный ibcmd.",
-                mode.packed()
-            ))?;
     }
     Ok(mode)
 }
@@ -383,7 +410,11 @@ fn plan_target(
 ) -> Result<(Stage, CompatibilityMode)> {
     let objects = storage == StageStorage::Objects;
     let facts = tree_configuration_facts(source_root, storage != StageStorage::Classic)?;
-    let mode = CompatibilityMode::from_packed(facts.compatibility)?;
+    let mode = if storage == StageStorage::Classic {
+        CompatibilityMode::from_stored(facts.compatibility)?
+    } else {
+        CompatibilityMode::from_packed(facts.compatibility)?
+    };
     let configuration = facts.uuid;
     let target_name = if objects { "main:head" } else { "CONFIG" };
     let (base_free, reason) = match args.stage_mode {
@@ -402,10 +433,14 @@ fn plan_target(
                         .published
                         .get("version")
                         .context("missing target version")?;
-                    decode_file_version(current)?.compatibility != facts.compatibility
+                    let old = decode_file_version(current)?;
+                    old.compatibility != facts.compatibility || old.features != facts.features
                 };
                 if changed {
-                    (true, "configuration compatibility changed".to_string())
+                    (
+                        true,
+                        "configuration compatibility or features changed".to_string(),
+                    )
                 } else {
                     (
                         false,
@@ -436,6 +471,11 @@ fn plan_target(
         stored_names,
     } = target;
 
+    let current = if storage == StageStorage::Classic854 {
+        published.get("version").cloned()
+    } else {
+        None
+    };
     let mut entries = if base_free {
         crate::mssql::base_free_cf::base_free_entries(source_root, source_version)?
     } else {
@@ -460,7 +500,7 @@ fn plan_target(
             "stage version differs from Configuration.xml (expected mode {})",
             facts.compatibility
         );
-        normalize_file_version(version, &service)?;
+        normalize_file_version(version, &service, current.as_deref())?;
     }
 
     // The rows of the target the configuration no longer has: the apply
@@ -552,6 +592,7 @@ fn load_cf_with_check(
     let mut entries = cf_entries(input)?;
     let mut mode = None;
     let mut hidden_unmeasured = false;
+    let mut current_mode = None;
     if session.has_object_tables()? || config.targets_file_854()? {
         let version = entries
             .get_mut("version")
@@ -561,11 +602,24 @@ fn load_cf_with_check(
             service.compatibility != crate::metadata_model::root::VERSION_8_1_PACKED,
             "Несоответствие режима совместимости информационной базы. Для изменения режима совместимости используйте платформу 1С:Предприятие версии 8.2 или 8.3."
         );
+        let current = if source.storage == ConfigStorage::Classic {
+            source
+                .configuration
+                .active
+                .iter()
+                .find(|row| row.name.eq_ignore_ascii_case("version"))
+                .map(|row| row.bytes.as_slice())
+        } else {
+            None
+        };
+        let incoming = normalize_file_version(version, &service, current)?;
         if purpose == StagePurpose::Command {
-            mode = Some(normalize_file_version(version, &service)?);
-        } else if source.storage == ConfigStorage::Objects
-            && !CompatibilityMode::from_packed(service.compatibility)?.can_apply_classic()
-        {
+            current_mode = current
+                .map(decode_file_version)
+                .transpose()?
+                .map(|v| v.compatibility);
+            mode = Some(incoming);
+        } else if source.storage == ConfigStorage::Objects && !incoming.can_apply_classic() {
             hidden_unmeasured = true;
         }
     }
@@ -625,9 +679,7 @@ fn load_cf_with_check(
         Some(written.backup),
     );
     report.file_warning = match mode {
-        Some(mode) if !objects => {
-            apply_warning(mode, mode.uses_objects().then_some(CONVERSION_WARNING))
-        }
+        Some(mode) if !objects => classic_warning(mode, current_mode),
         Some(mode) => apply_warning(mode, written.warning),
         None if hidden_unmeasured => Some(HIDDEN_STAGE_WARNING),
         None => written.warning,
@@ -951,6 +1003,39 @@ fn tree_configuration_facts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_854_warns_when_apply_will_refuse_a_mode_change() {
+        let incoming = CompatibilityMode::from_packed(80501).unwrap();
+        assert!(
+            classic_warning(incoming, Some(80327))
+                .unwrap()
+                .contains("штатный ibcmd")
+        );
+        assert_eq!(classic_warning(incoming, Some(80501)), None);
+        assert_eq!(classic_warning(incoming, None), None);
+    }
+
+    #[test]
+    fn file_854_keeps_matching_80501_rows_and_creates_featureless_216() {
+        use ibcmd_restructure::names::deflate;
+        let archive = deflate(b"{{217,0,{80501,0}}}").unwrap();
+        let native = deflate(b"\xef\xbb\xbf{\r\n{216,0,\r\n{80501,0}\r\n}\r\n}").unwrap();
+        let palette =
+            deflate(b"{{217,0,{80501,1,{2dd2d9e1-40c8-430b-a433-a81ec6856ab0}}}}").unwrap();
+        for (input, current, expected) in [
+            (&archive, None, &native),
+            (&archive, Some(native.as_slice()), &native),
+            (&native, Some(archive.as_slice()), &archive),
+            (&palette, Some(native.as_slice()), &palette),
+            (&archive, Some(palette.as_slice()), &native),
+        ] {
+            let mut packed = input.clone();
+            normalize_file_version(&mut packed, &decode_file_version(input).unwrap(), current)
+                .unwrap();
+            assert_eq!(&packed, expected);
+        }
+    }
 
     #[test]
     fn cf_load_cancelled_at_final_file_gate_preserves_previous_image_and_backup() {

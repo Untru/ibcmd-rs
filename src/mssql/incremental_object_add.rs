@@ -604,7 +604,7 @@ pub(super) fn try_stage_new_objects(
         }
 
         let (major, minor, patch) =
-            ibcmd_restructure::configuration_service::CompatibilityMode::from_packed(
+            ibcmd_restructure::configuration_service::CompatibilityMode::from_stored(
                 cfg_facts.compatibility,
             )?
             .components();

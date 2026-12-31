@@ -834,7 +834,7 @@ fn include_help_flag(tuple: &[Brace]) -> Result<&'static str> {
 /// `80324` -> `Version8_3_24`, `1` -> `Version8_1`.
 #[doc(hidden)]
 pub fn version_text(value: u32) -> String {
-    CompatibilityMode::from_packed(value)
+    CompatibilityMode::from_stored(value)
         .map(CompatibilityMode::xml_name)
         .unwrap_or_else(|_| value.to_string())
 }
@@ -844,7 +844,7 @@ fn packed(tuple: &[Brace], index: usize) -> Result<u32> {
     value
         .parse::<u32>()
         .ok()
-        .filter(|value| CompatibilityMode::from_packed(*value).is_ok())
+        .filter(|value| CompatibilityMode::from_stored(*value).is_ok())
         .ok_or_else(|| anyhow!("Configuration field {index} holds {value}, not a platform version"))
 }
 
@@ -1236,11 +1236,12 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     } else {
         &schema.revision
     };
-    let mut model = ibcmd_ir::brace_codec::decode_tuple_members(
+    let mut model = ibcmd_ir::brace_codec::decode_tuple_members_for_profile(
         t,
         schema,
         revision,
         &RootResolver(&context.names),
+        crate::metadata_model::profile_for_version(&context.version)?,
     )?;
     // The 60-field V67 tuple predates BinaryDataBlockStorageUseMode; use its
     // schema-declared default when the revision did not populate it.
