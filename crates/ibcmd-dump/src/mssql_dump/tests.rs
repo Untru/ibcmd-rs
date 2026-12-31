@@ -4484,8 +4484,18 @@ fn chart_refusal_names_the_attribute_and_collect_all_keeps_the_diagnostic() {
         dump_table_rows_with_collect_all_source_asset_diagnostics(&root, "Config", rows(), true)
             .unwrap();
     assert!(!root.join("CommonForms/BrokenChart/Ext/Form.xml").exists());
-    let [entry] = dumped.source_assets.affected_assets.as_slice() else {
-        panic!("expected one chart diagnostic");
+    // The report also carries an entry without a property for the inventory.
+    let refused = dumped
+        .source_assets
+        .affected_assets
+        .iter()
+        .filter(|entry| entry.family == "form" && !entry.property.is_empty())
+        .collect::<Vec<_>>();
+    let [entry] = refused.as_slice() else {
+        panic!(
+            "expected one chart diagnostic, got {:?}",
+            dumped.source_assets.affected_assets
+        );
     };
     assert_eq!(entry.asset_path, "CommonForms/BrokenChart/Ext/Form.xml");
     assert_eq!(entry.form_item_id, "Schedule");
