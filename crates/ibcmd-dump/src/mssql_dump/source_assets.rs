@@ -2943,6 +2943,16 @@ fn write_source_asset_inner(
                             diagnostics: extraction_diagnostics,
                         });
                     }
+                    if let super::FormSchemaWriteError::UnsupportedChartSettings {
+                        attribute,
+                        reason,
+                    } = &error
+                    {
+                        bail!(
+                            "form source asset {} was rejected: attribute {attribute}, {reason}",
+                            asset.primary_path.display()
+                        );
+                    }
                     let diagnostic_codes = extraction_diagnostics
                         .iter()
                         .map(|diagnostic| diagnostic.code)
