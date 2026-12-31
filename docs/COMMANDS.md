@@ -1064,12 +1064,16 @@ ibcmd-rs --telemetry mssql-dump-config --server sql01 --database MyBase ^
 С этими номерами сборок ibcmd-rs отклоняет `infobase config apply`
 и `infobase create --apply` до записи в базу.
 
-**Файловая база на 8.5.4.2145.** Команда `infobase config import`
-не подходит для этой сборки. Платформа хранит подготовленную конфигурацию
-в таблице `METADATABLOBSTORAGE`. ibcmd-rs записывает её в `CONFIGSAVE`,
-поэтому после импорта платформа видит пустую конфигурацию.
-Команда `infobase config export` читает только применённую конфигурацию.
-Оба ограничения сохраняются и при `--platform 8.5.4`.
+**Файловая база на 8.5.4.2145.** При выборе этой сборки ibcmd-rs отклоняет
+`infobase config import`, `infobase config load`, `infobase create --import`
+и `infobase create --load` до создания или изменения базы. Для этих команд
+нужен штатный `ibcmd`. Сборка хранит подготовленную конфигурацию в
+`METADATABLOBSTORAGE` и не видит записи ibcmd-rs в `CONFIGSAVE`.
+Выбор выпуска `--platform 8.5.4` без номера сборки не устраняет эту
+несовместимость. Команда `infobase config export` читает только применённую
+конфигурацию. Для работы с файлами доступны `cf bootstrap` и `cf export`.
+
+На `8.5.1.1621` импорт XML и загрузка `.cf` в файловую базу по-прежнему доступны.
 
 [Что проверили на этих сборках](../README.md#как-указать-платформу).
 
