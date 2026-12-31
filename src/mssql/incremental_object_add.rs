@@ -532,15 +532,12 @@ pub(super) fn try_stage_new_objects(
                 })
             });
         }
-        for issue in issues {
-            if issue.code == "form_handler_dropped"
-                && prepared.body_rows.iter().any(|body| {
-                    source_relative_path(&args.source_root, &body.path) == issue.element
-                })
-            {
-                warnings.push(issue.message);
-            }
-        }
+        collect_form_warnings(
+            &args.source_root,
+            &prepared.body_rows,
+            issues,
+            &mut warnings,
+        );
         if is_new {
             new_ids.insert(candidate.uuid.clone());
             built_files.push(format!("new {}", candidate.relative_xml));
@@ -814,6 +811,23 @@ fn compile_candidates_two_tier(
         return Err(patch_refusal::refusal(source_root, failures));
     }
     Ok((ctx, compiled))
+}
+
+fn collect_form_warnings(
+    root: &Path,
+    bodies: &[PreparedMetadataBodyStage],
+    issues: Vec<crate::extension::build::BuildIssue>,
+    warnings: &mut Vec<String>,
+) {
+    for issue in issues {
+        if issue.code == "form_handler_dropped"
+            && bodies
+                .iter()
+                .any(|body| source_relative_path(root, &body.path) == issue.element)
+        {
+            warnings.push(issue.message);
+        }
+    }
 }
 
 fn into_prepared(root: &Path, object: EmptyStageObject) -> Result<PreparedMetadataObjectStage> {
@@ -1423,6 +1437,74 @@ mod tests {
             2
         );
         assert_eq!(stripped, active_tree);
+    }
+
+    #[test]
+    fn incremental_form_addition_warns_only_for_a_dropped_action() {
+        const BODY: &str = "CommonForms/Item/Ext/Form.xml";
+        for extra in ["<Action>Old</Action>", ""] {
+            let root = crate::test_scratch::TestScratch::new("ibcmd-inc-form");
+            let body = root.join(BODY);
+            std::fs::create_dir_all(body.parent().unwrap()).unwrap();
+            std::fs::write(
+                &body,
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+<AutoCommandBar name="FormCommandBar" id="-1"/>
+<Commands><Command name="Run" id="1000001">{extra}<Action>New</Action></Command></Commands>
+</Form>"#
+                ),
+            )
+            .unwrap();
+            let descriptor = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+<CommonForm uuid="{FORM_NEW}"><Properties><Name>Item</Name><Synonym/><Comment/><FormType>Managed</FormType></Properties></CommonForm>
+</MetaDataObject>"#
+            );
+            let candidate = CandidateObject {
+                xml_path: root.join("CommonForms/Item.xml"),
+                relative_xml: "CommonForms/Item.xml".into(),
+                uuid: FORM_NEW.into(),
+                kind: "CommonForm".into(),
+                name: "Item".into(),
+                raw_xml: Arc::new(descriptor.into_bytes()),
+                is_top_level: true,
+                parent_relative_xml: None,
+            };
+            std::fs::write(&candidate.xml_path, candidate.raw_xml.as_slice()).unwrap();
+            let files = [(candidate.xml_path.clone(), candidate.raw_xml.clone())];
+            let facts = ConfigurationFacts {
+                uuid: "66193438-abc5-410b-a1f1-a204102d1a62".to_owned(),
+                compatibility: 80327,
+                shape: ConfigurationShape::V68,
+                features: Vec::new(),
+            };
+            let (_, mut objects) = compile_candidates_two_tier(
+                &root,
+                Some("2.20"),
+                &files,
+                &facts,
+                None,
+                &[&candidate],
+                true,
+            )
+            .unwrap();
+            let mut object = objects.pop().unwrap();
+            let issues = std::mem::take(&mut object.warnings);
+            let prepared = into_prepared(&root, object).unwrap();
+            assert!(prepared.body_rows.iter().any(|row| row.path == body));
+            let mut warnings = Vec::new();
+            collect_form_warnings(&root, &prepared.body_rows, issues, &mut warnings);
+            if extra.is_empty() {
+                assert!(warnings.is_empty());
+            } else {
+                assert_eq!(warnings.len(), 1);
+                for part in [BODY, "Run", "Old"] {
+                    assert!(warnings[0].contains(part));
+                }
+                assert!(!warnings[0].contains("New"));
+            }
+        }
     }
 
     #[test]
