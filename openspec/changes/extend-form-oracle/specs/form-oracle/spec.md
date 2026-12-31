@@ -237,6 +237,8 @@ a full local report and a compact report without probe histories.
 - **AND** root insertion points and nested shifts are distinguished
 - **AND** child_identity records keep wires and measured and multi_slot records have nonempty slotPaths
 - **AND** attempt counts distinguish ignored input from classified refusals
+- **AND** in a measured or multi_slot record a rewritten probe beside accepted measurements keeps its edits as regions, apart from the confirmed wires
+- **AND** a region record keeps only structural edits
 
 #### Scenario: Portable XML rewrites
 
@@ -265,6 +267,7 @@ a full local report and a compact report without probe histories.
 - **WHEN** only another host stores the feature and tag or this host stores them in another supplied build
 - **THEN** the result is respectively not_applicable_to_host or absent_in_build
 - **AND** without such evidence it remains shape_unproven
+- **AND** a trial that did not succeed on its own, including an ambiguous one beside a refused literal, is not such evidence
 
 #### Scenario: Unproven event
 
@@ -363,6 +366,7 @@ reports SHALL retain per-name storage outcomes and measured coordinates.
 - **WHEN** the operator extends its event coverage
 - **THEN** by default only missing event pairs require collection and the count is printed per build
 - **AND** a changed native executable prevents collection before any launch
+- **AND** a rerun that would write another base index is refused before it writes anything or launches a process, names the build and leaves its event collection untouched
 
 #### Scenario: Retrying failed pairs
 
@@ -401,4 +405,4 @@ reports SHALL retain per-name storage outcomes and measured coordinates.
 - **GIVEN** a root insertion before a later edit on the same host
 - **WHEN** either report is assembled
 - **THEN** afterInsertion covers every status including region and normalized
-- **AND** the compact report retains rewritten edit coordinates separately from confirmed wires
+- **AND** except in region records the compact report retains rewritten edit coordinates separately from confirmed wires

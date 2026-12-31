@@ -32,7 +32,7 @@ Not proven:
 - `Table.complexSettingsViewMode`: `8.3.27` omits it on export; both `8.5.x` builds export every value as `Show`.
 - `ColumnGroupExtInfo.fixInCard`, `FormField.fixInCard`, `Form.interfaceType`, `AutoCommandBar.appearanceMode`, `FormAttribute.comment`, `FormCommand.comment`, `FormParameter.comment`: no tried XML spelling was stored.
 
-The platform silently ignores unknown XML tags. An accepted import proves nothing: a value counts only when the body changes and the export returns it.
+The platform silently ignores unknown XML tags. An accepted import proves nothing: a value counts only when the body changes and the export returns it. The reports also keep a storage change that the export omits, for example `Visible.userVisible` on `Button`: the record is `region` with `exportOmitted` and `noRoundTrip` set in `crates/ibcmd-schema/data/form-oracle-rest-*.json`.
 
 ## 3. Records
 
@@ -56,7 +56,7 @@ A record is one property on one host, so these numbers are not feature coverage.
 
 ## 4. Slot Numbers Are Relative to the Minimal Control Form
 
-`UserVisible`, child elements, `Table.viewMode`, `Table.rowFilter` and attribute columns insert members and shift everything after them on real forms. **Do not apply a slot number to a real form as it is.** The same holds for the slots in the phase 0 matrix, and so for any schema generated from it (`#1626`).
+`UserVisible`, child elements and attribute columns insert members and shift everything after them on real forms. So do `Table.viewMode` and `Table.rowFilter`, but they are not members with a place of their own: each is a `key,value` pair in the table's property bag (count at `[54]`; keys 3 and 13), so find them by key. **Do not apply a slot number to a real form as it is.** The same holds for the slots in the phase 0 matrix, and so for any schema generated from it (`#1626`).
 
 Example, all three builds: on a minimal button `Visible.visible` is at `[26]`. With `UserVisible` set, the one member at `[3]` becomes two (`insertionPoints.Button`: `start` 3, `controlLength` 1, `probeLength` 2), so the same value is at `[27]`.
 
@@ -112,8 +112,7 @@ Six of the ignored names on each host are stored when the event is written by it
 Python 3.10+ from the checkout root, a short dedicated local work directory, and `ROOT/<build>/bin/ibcmd.exe` for each build:
 
 ```text
-python tools/form_oracle_rest.py run --platforms 8.3.27.2214:2.20 8.5.1.1621:2.21 8.5.4.2145:2.22 \
-    --ibcmd-root ROOT --work WORK --edt-plugins-dir EDT_PLUGINS
+python tools/form_oracle_rest.py run --platforms 8.3.27.2214:2.20 8.5.1.1621:2.21 8.5.4.2145:2.22 --ibcmd-root ROOT --work WORK --edt-plugins-dir EDT_PLUGINS
 python tools/form_oracle_rest.py build --work WORK
 python tools/form_oracle_rest.py verify --ibcmd-root ROOT --work WORK
 ```

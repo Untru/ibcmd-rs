@@ -40,6 +40,12 @@ class PlanTests(unittest.TestCase):
         check(report)
         return report
 
+    def test_slim_message_string(self):
+        record = dict(status="control_refused", message=r"relative src\module\file.h")
+        self.assertEqual(rest.slim_record(record)["message"], ["relative src/module/file.h"])
+        both = rest.slim_record(dict(status="refused", message=[r"a\b", "c"]))
+        self.assertEqual(both["message"], ["a/b", "c"])
+
     def test_slim_rewrites(self):
         supplied = '<V xmlns="urn:v" xmlns:t="urn:t" t:type="T"> a &amp; b <Item id="1" /> tail</V>'
         exported = supplied.replace('id="1" />', 'id="2"> new </Item><Item />')
@@ -439,6 +445,100 @@ class PipelineTests(unittest.TestCase):
                 self.assertNotIn("error", archive.load(after["pairs"][case.name])[0])
             with patch.object(rest, "open_session", side_effect=AssertionError):
                 rest.main([*args, "--retry-errors"])
+
+    @patch.object(rest, "event_names", return_value=("OnActivate", "Selection", "Drag", "DragEnd", "OnChange"))
+    def test_retry_refuses_to_replace_the_event_base(self, _names):
+        plan = {rest.EVENT_NAME: dict(hosts=["ChartField"], xmlTag="Events", modelType="Event",
+                                      account="supplement")}
+        cases = rest.generate(plan, "2.22", {})
+        first, *_ = cases
+        directory = self.work / self.spec.split(":")[0]
+        events = directory / "events/index.json"
+        manifest = self.work / "manifest.json"
+        original = FakeIbcmd.run_batch
+        errors = {first.name: rest.NativeError("export", "failed")}
+
+        def stall(session, forms):
+            ok, bad = original(session, {n: xml for n, xml in forms.items() if n not in errors})
+            bad.update({n: errors[n] for n in forms.keys() & errors.keys()})
+            return ok, bad
+
+        def refuse(command):
+            calls = []
+            with patch.object(rest, "inventory", return_value=plan), \
+                    patch.object(FakeIbcmd, "run_batch", lambda *args: calls.append(args)), \
+                    patch.object(rest, "open_session", side_effect=AssertionError):
+                with self.assertRaisesRegex(ValueError, "move .*events away") as caught:
+                    rest.main(command)
+            self.assertIn(self.spec.split(":")[0], str(caught.exception))
+            self.assertEqual(calls, [])
+
+        with patch.object(rest, "inventory", return_value=plan), patch.object(FakeIbcmd, "run_batch", stall):
+            rest.main(["run", *self.native, "--platforms", self.spec])
+            index = (directory / "index.json").read_bytes()
+            # Every run below generates the same cases; only the native error differs.
+            self.assertEqual(set(rest.read(directory / "names.json")), {c.name for c in cases})
+            errors.clear()
+            with patch("sys.stdout", new_callable=io.StringIO):
+                rest.main(["events", *self.native, "--retry-errors"])
+        collected = events.read_bytes()
+        self.assertEqual((directory / "index.json").read_bytes(), index)
+        command = ["run", *self.native, "--platforms", self.spec]
+        refuse([*command, "--retry-errors"])
+        self.assertEqual((directory / "index.json").read_bytes(), index)
+        self.assertEqual(events.read_bytes(), collected)
+        # Without the flag the failed pair is reused, so both indexes stay as they are.
+        with patch.object(rest, "inventory", return_value=plan):
+            rest.main(command)
+        self.assertEqual((directory / "index.json").read_bytes(), index)
+        self.assertEqual(events.read_bytes(), collected)
+        rest.collection_index(directory)
+        # A refused run writes nothing, a missing manifest included.
+        manifest.rename(manifest.with_name("manifest.saved"))
+        refuse([*command, "--retry-errors"])
+        self.assertFalse(manifest.exists())
+        self.assertFalse(manifest.with_suffix(".partial").exists())
+        manifest.with_name("manifest.saved").rename(manifest)
+        # An interrupted first collection leaves a schedule without an index.
+        rest.save(events.with_name("schedule.json"), {})
+        events.rename(events.with_name("index.saved"))
+        refuse([*command, "--retry-errors"])
+        events.with_name("index.saved").rename(events)
+        # Another batch size does not match the checkpoints: nothing is written.
+        manifest.rename(manifest.with_name("manifest.saved"))
+        names = (directory / "names.json").read_bytes()
+        with patch.object(rest, "inventory", return_value=plan), \
+                patch.object(rest, "open_session", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "checkpoint inputs changed"):
+                rest.main([*command, "--batch-size", "2"])
+        self.assertFalse(manifest.exists())
+        self.assertEqual((directory / "names.json").read_bytes(), names)
+        manifest.with_name("manifest.saved").rename(manifest)
+        # The digest covers the bytes, so another line ending is a replacement.
+        crlf = index.replace(b"\n", b"\r\n")
+        (directory / "index.json").write_bytes(crlf)
+        rest.save(events, dict(rest.read(events), base=rest.fo.sha256_file(directory / "index.json")))
+        updated = events.read_bytes()
+        refuse(command)
+        self.assertEqual((directory / "index.json").read_bytes(), crlf)
+        self.assertEqual(events.read_bytes(), updated)
+
+    def test_retry_keeps_an_unchanged_base_index(self):
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        directory = self.work / self.spec.split(":")[0]
+        index = (directory / "index.json").read_bytes()
+        # A genuine event collection needs a missing pair, or a failed one with
+        # --retry-errors, so record a readable index by hand here.
+        events = directory / "events"
+        events.mkdir()
+        rest.save(events / "index.json", dict(base=rest.fo.sha256_file(directory / "index.json"),
+                                              sources={}, inputs=["OnChange"], noise={},
+                                              names={"OnChange": [rest.EVENT_NAME, "ChartField", "OnChange"]},
+                                              pairs={"OnChange": "0" * 64}))
+        rest.collection_index(directory)
+        rest.main(["run", *self.native, "--platforms", self.spec, "--retry-errors"])
+        self.assertEqual((directory / "index.json").read_bytes(), index)
+        rest.collection_index(directory)
 
     def test_changed_collector_rejected(self):
         args = ["run", *self.native, "--platforms", self.spec]
@@ -1651,6 +1751,54 @@ class EvidenceTests(unittest.TestCase):
         edits = result["regions"][row["label"]]
         self.assertEqual([d["path"] for d in edits], ["[0][0]", "[0][1]"])
         self.assertTrue(all(d["base"] == "record" for d in edits))
+
+    def test_slim_mixed_rewrite_keeps_edits(self):
+        def probe(label, before, after, exported):
+            xml = f"<Value>{label}</Value>"
+            case = rest.Case("Fake.value", "Form", "String", "Value", label, xml,
+                             "<Form/>", "<Form>" + xml + "</Form>")
+            control = dict(raw_body=before, exported_xml=case.control)
+            variant = dict(raw_body=after, exported_xml="<Form>" + exported + "</Form>")
+            return rest.measure(case, control, variant, None)
+
+        accepted = probe("A", "{r,{1,1}}", "{r,{2,3}}", "<Value>A</Value>")
+        rewritten = probe("B", "{r,{1,1}}", "{r,{4,5}}", "<Value>C</Value>")
+        self.assertIn("normalized", rewritten)
+        result = rest.slim_record(rest.summarize([accepted, rewritten]))
+        self.assertEqual(result["status"], "multi_slot")
+        self.assertNotIn("probes", result)
+        self.assertEqual(sorted(result["wireValuesByPath"]), sorted(e["path"] for e in accepted["diffs"]))
+        # The rewritten probe is not accepted, so its edits are not in the wire
+        # maps; they survive as regions instead of disappearing with the probes.
+        self.assertEqual(set(result["regions"]), {rewritten["label"]})
+        edits = result["regions"][rewritten["label"]]
+        self.assertEqual([edit["path"] for edit in edits], [e["path"] for e in rewritten["diffs"]])
+        self.assertTrue(all(edit["base"] == "record" for edit in edits))
+        region = self.mode("A", "{r,{0,x}}", "{r,{1,{a},x}}")
+        unchanged = rest.slim_record(rest.summarize([region]))
+        self.assertEqual(unchanged["status"], "region")
+        self.assertEqual(set(unchanged["regions"]), {region["label"]})
+        self.assertTrue(all(edit["base"] == "record" for edit in unchanged["regions"][region["label"]]))
+
+    def test_omission_needs_a_successful_probe(self):
+        missing = self.mode("A", "{r,{0}}", "{r,{0}}", "omitted")
+        body = '{rev,{bag,{41,"ProbeTarget",a}},module,{tail}}'
+        ambiguous = BodyTests().row(body, body.replace("tail", "other").replace(",a}", ",b}"))
+        self.assertEqual(ambiguous["status"], "ambiguous")
+        self.assertTrue(ambiguous["diffs"])
+        old = rest.assemble({}, [missing])
+        rest.classify_omissions([old, rest.assemble({}, [ambiguous])])
+        self.assertEqual(old["records"][0]["status"], "shape_unproven")
+        accepted = self.mode("A", "{r,{0}}", "{r,{1}}")
+        xml = "<Value>B</Value>"
+        case = rest.Case("Fake.value", "Form", "String", "Value", "B", xml,
+                         "<Form/>", "<Form>" + xml + "</Form>")
+        item = dict(raw_body="{r,{1}}", exported_xml=case.control)
+        refused = rest.measure(case, item, item, "unknown element")
+        self.assertEqual(refused["status"], "refused")
+        old = rest.assemble({}, [missing])
+        rest.classify_omissions([old, rest.assemble({}, [accepted, refused])])
+        self.assertEqual(old["records"][0]["status"], "absent_in_build")
 
     def test_host_proof_across_builds(self):
         missing = self.mode("A", "{r,{0}}", "{r,{0}}", "omitted")

@@ -47,7 +47,14 @@ and may split batches. The space threshold is a reserve checked before each
 call. Allow extra space for a scratch database, a single export, checkpoints
 and the assembled report. A hard interruption can leave scratch data. Use
 --retry-errors on run or verify to repeat batches containing native failures.
-Failed health checks stop collection before the batch checkpoint. Candidate
+A rerun that would write another base index for a build whose supplementary
+event collection records the current one is refused before it writes anything,
+because the collection index checks that hash; move the events directory of that
+build away, run again, then collect the events again. Without --retry-errors a
+rerun reuses recorded host checks, calibration and checkpoints, failed or not,
+so it writes the same bytes and keeps working; with --retry-errors only a run
+that would repeat a native error is refused. Failed health checks stop
+collection before the batch checkpoint. Candidate
 values stay together even when a domain exceeds the target batch size. A
 different export or a storage change on an omitted property can establish the
 representation for a domain. A refused literal remains visible alongside valid
@@ -61,7 +68,8 @@ form-oracle-rest-BUILD.json is local and needed by verify. The slim-BUILD.json
 retains the inventory, counts, provenance, coordinates and value summaries
 without controls, calibration or probe histories. Its source block names the
 native tool, build and method. Relative source files in native diagnostics use
-forward slashes. Copy the marked directory
+forward slashes, and each native message stays one entry, a lone diagnostic as
+well as a list of them. Copy the marked directory
 intact for offline analysis. Each platform has a name index, per-attempt input
 and output references, numbered process logs and a completed pair index. Keep
 this directory private. The objects directory stores gzip streams keyed by the
@@ -236,7 +244,9 @@ incomplete for failed labels when at least two accepted values survive a
 native failure. A measured_container summary identifies the nearest stable
 parent member in containerSlot. Read its complete values from containerControl
 and containerValues. For region and normalized records the compact report
-groups edits by probe label in regions. Structural edits include the record
+groups edits by probe label in regions. A measured or multi_slot record keeps
+the edits of a rewritten probe there as well, apart from the confirmed wires;
+a region record keeps only structural edits. Structural edits include the record
 or envelope base, path, start, both lengths and both wire values. Rewritten
 scalar edits retain their path and both values. The full report retains
 the original edits under probes. outsideRecord groups envelope edits by

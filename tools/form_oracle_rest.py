@@ -3350,12 +3350,77 @@ def check_hosts(session, cases, directory, retry=False):
         save(cache, checks)
     if sorted(checks) != hosts:
         raise ValueError("incomplete host checks")
-    dropped = {h for h, item in checks.items()
-               if "message" in item or host_missing(h, session.archive.restore(item))}
+    dropped = unusable_hosts(checks, session.archive)
     return checks, [c for c in cases if c.host not in dropped]
 
 
 SEPARATE_SCENES = "run each scene separately: cells requires its own collector"
+
+
+def unusable_hosts(checks, archive):
+    """Hosts whose control was refused or whose target record the writer dropped."""
+    return {h for h, item in checks.items()
+            if "message" in item or host_missing(h, archive.restore(item))}
+
+
+def scheduled_cases(cases, checks, directory):
+    """Group cases by the directory that holds their calibration and checkpoints."""
+    schedules = {}
+    for case in cases:
+        path = directory / case.host if case.host in checks else directory
+        schedules.setdefault(path, []).append(case)
+    return schedules
+
+
+def index_would_change(info, plan, meta, directory, retry):
+    """Report whether this run would write a base index other than the recorded one.
+
+    A supplementary event collection records the SHA-256 of the base index bytes,
+    so a replacement invalidates it. Rebuild the index from the state the run
+    would reuse, with the same retry rules as check_hosts, load_calibration and
+    collect: without --retry-errors a recorded host check, calibration or
+    checkpoint is reused as it is, failed or not; with it, a native error is
+    repeated. A missing calibration or checkpoint always produces new evidence,
+    and a checkpoint of another length belongs to other inputs.
+    """
+    cases = generate(plan, info["xmlVersion"], meta["enums"])
+    index = directory / "index.json"
+    if not index.exists():
+        return True
+    hosts = sorted(CHECK_HOSTS.intersection(c.host for c in cases))
+    cache = directory / "hosts.json"
+    # check_hosts ignores the cache when the inventory asks for no host check.
+    checks = read(cache) if cache.exists() and hosts else {}
+    if sorted(checks) != hosts or any(h not in checks or (retry and "stage" in checks[h])
+                                      for h in hosts):
+        return True
+    archive = Archive(directory)
+    cases = [c for c in cases if c.host not in unusable_hosts(checks, archive)]
+    noise, pairs = {}, {}
+    for path, group in scheduled_cases(cases, checks, directory).items():
+        calibration = path / "noise.json"
+        cached = read(calibration) if calibration.exists() else None
+        if not cached or (retry and has_native_error(cached)):
+            return True
+        noise.update(cached)
+        offset = 0
+        for chunk in batches(group, meta["batchSize"]):
+            checkpoint = path / f"{offset}.json"
+            offset += len(chunk)
+            if not checkpoint.exists():
+                return True
+            rows = read(checkpoint)
+            if len(rows) != len(chunk):
+                # collect refuses it too, but only after the manifest and names are written.
+                raise ValueError("checkpoint inputs changed")
+            if retry and has_native_error(rows):
+                return True
+            for case, row in zip(chunk, rows, strict=True):
+                if "evidence" not in row:
+                    return True
+                pairs[case.name] = row["evidence"]
+    candidate = dict(noise=fo.sha256_text(encode(noise).decode()), hostChecks=checks, pairs=pairs)
+    return index.read_bytes() != encode(candidate)
 
 
 def run(args, meta, plan):
@@ -3363,14 +3428,27 @@ def run(args, meta, plan):
         raise ValueError(SEPARATE_SCENES)
     meta = dict(meta, inventory=plan, evidenceVersion=1)
     file = args.work / "manifest.json"
-    if file.exists():
-        previous = read(file)
+    previous = read(file) if file.exists() else None
+    if previous is not None:
         # Freeze the original schedule even if the source collection is still running.
         if "isolationHints" in previous:
             meta["isolationHints"] = previous["isolationHints"]
         if previous != meta:
             raise ValueError("different inputs, use a new work directory")
-    else:
+    # The guard below needs only the inventory, the platform profiles and the
+    # batch size; isolation hints from --isolation-from shape screening alone.
+    replaced = [info["platform"] for info in meta["platforms"]
+                # An interrupted first collection has a schedule but no index yet.
+                if any((args.work / info["platform"] / "events" / name).exists()
+                       for name in ("index.json", "schedule.json"))
+                and index_would_change(info, plan, meta, args.work / info["platform"],
+                                       args.retry_errors)]
+    if replaced:
+        raise ValueError("; ".join(
+            f"{platform}: this run would replace the base index that the supplementary event "
+            f"collection refers to; move {args.work / platform / 'events'} away, run again, "
+            f"then collect the events again" for platform in replaced))
+    if previous is None:
         if args.isolation_from:
             meta["isolationHints"] = isolation_hints(args.isolation_from, plan)
         save(file, meta)
@@ -3392,10 +3470,7 @@ def run(args, meta, plan):
                 continue
             checks, cases = check_hosts(session, cases, directory, args.retry_errors)
             # A host admitted on retry must not change completed batch boundaries.
-            schedules = {}
-            for case in cases:
-                path = directory / case.host if case.host in checks else directory
-                schedules.setdefault(path, []).append(case)
+            schedules = scheduled_cases(cases, checks, directory)
             save(directory / "names.json", {c.name: [c.key, c.host, c.label] for c in cases})
             noise = {}
             for path, group in schedules.items():
@@ -3802,7 +3877,14 @@ def classify_omissions(platforms):
             for row in probes:
                 for side in (row, row.get("control", {})):
                     exported.update((host, n) for n in side.get("exportedEvents", ()))
-            if any(row.get("diffs") or row.get("bagDiffs") for row in probes):
+            # Only a probe that succeeded on its own proves storage. A probe row
+            # stands for its last attempt; earlier attempts in `attempts` feed
+            # the shape list only. `measured` and `region` carry edits, while
+            # `no_storage_change` has none. `ambiguous` keeps partial edits (an
+            # export failure or overlapping calibration noise), and `refused`,
+            # `control_refused`, `native_error` and `not_probed` never edit
+            # storage, so none of them may serve as proof.
+            if any((row.get("diffs") or row.get("bagDiffs")) and row["status"] in SUCCESSFUL for row in probes):
                 for key, role in rec["features"].items():
                     if role == "owner":
                         stored.setdefault((key, rec["xmlTag"]), set()).add((host, build_id))
@@ -3911,7 +3993,10 @@ def slim_record(record):
         ]
     if "message" in record:
         # Native diagnostics cite relative source files with backslashes.
-        compact["message"] = [text.replace("\\", "/") for text in record["message"]]
+        # A failed host check keeps one string, a summary keeps a list.
+        message = record["message"]
+        texts = [message] if isinstance(message, str) else message
+        compact["message"] = [text.replace("\\", "/") for text in texts]
     if "typeChanges" in record:
         compact["typeChanges"] = {
             label: [dict(edit, path=edit["path"].removeprefix("/").replace("]/", "].")) for edit in edits]
@@ -3928,10 +4013,18 @@ def slim_record(record):
                 refusals[trial["reasonClass"]] += 1
         if row.get("normalized") and row.get("bagDiffs"):
             compact.setdefault("normalizedBagDiffs", {})[label] = row["bagDiffs"]
-        if record["status"] in ("region", "normalized"):
+        # A rewritten literal is not accepted, so its probe is absent from the
+        # wire maps; beside accepted measurements the record status stays
+        # measured or multi_slot and the edits would be lost with the probes.
+        rewritten = "normalized" in row
+        mixed = rewritten and record["status"] not in ("region", "normalized")
+        if record["status"] in ("region", "normalized") or mixed:
+            # A normalized record keeps every edit, a region record only
+            # structural ones, and a rewritten probe all of its own edits.
+            every_edit = record["status"] == "normalized" or mixed
             for field, base in (("diffs", "record"), ("outsideRecord", "envelope")):
                 for edit in row.get(field, []):
-                    if "kind" not in edit and record["status"] != "normalized":
+                    if "kind" not in edit and not every_edit:
                         continue
                     region = dict(edit, base=base)
                     if edit.get("kind") == "replacement":
