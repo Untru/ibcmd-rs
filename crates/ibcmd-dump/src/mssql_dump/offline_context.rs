@@ -163,6 +163,7 @@ impl OfflineFormContextFactory {
                 }
             }
         }
+        validate_index_header_revisions(&metadata)?;
         let indexes = build_metadata_type_indexes_from_texts(&metadata);
         if !indexes.reference_collisions.is_empty() {
             bail!(

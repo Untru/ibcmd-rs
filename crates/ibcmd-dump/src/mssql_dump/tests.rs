@@ -19,12 +19,54 @@ use ibcmd_metadata_blob::parse_simple_metadata_xml_properties;
 use ibcmd_module_blob::pack_module_blob_bytes;
 
 #[test]
-fn dimension_v1_keeps_the_master_flag() {
+fn indexes_read_each_header_revision_in_a_mixed_descriptor() {
+    use ibcmd_restructure::brace::NIL_UUID;
+
+    let owner = "10000000-1111-4111-8111-111111111111";
+    let child = "20000000-1111-4111-8111-111111111111";
+    let header = |tag: &str, id: &str, name: &str, tail: &str| {
+        format!(r#"{{{tag},{{1,0,{id}}},"{name}",{{0}},"",0,0,{NIL_UUID}{tail}}}"#)
+    };
+    let old = header("3", owner, "Source", ",0");
+    let new = header("4", child, "Related", ",0,0,3");
+    let ty = "30000000-1111-4111-8111-111111111111";
+    let types = BTreeMap::from([(ty.to_owned(), "cfg:CatalogRef.Target".to_owned())]);
+    let row = |nested: &str| {
+        let pattern = format!(r##"{{"Pattern",{{"#",{ty}}}}}"##);
+        let body = format!("{{27,{{2,{nested},{pattern}}}}}");
+        let text = format!("{{1,{{33,{old}}},1,{{3,{body}}}}}");
+        metadata_text_row_from_text(owner, text).unwrap()
+    };
+    let rows = [row(&new)];
+    validate_index_header_revisions(&rows).unwrap();
+    let refs = build_metadata_object_reference_index_from_texts(&rows);
+    assert_eq!(refs[child], "Task.Source.Attribute.Related");
+    let fields =
+        build_metadata_field_type_reference_index_from_texts(&rows, &types, &BTreeMap::new());
+    assert_eq!(fields[child], "cfg:CatalogRef.Target");
+    let parsed = parse_information_register_owner_header(&new).unwrap();
+    assert_eq!(parsed.uuid, child);
+    assert!(parse_information_register_owner_header(&new.replace(",0,3}", ",0,9}")).is_none());
+    let future = header("94", child, "Related", ",0,0,3");
+    for nested in [future.clone(), future.replace("{1,0,", "{0,0,")] {
+        let error = validate_index_header_revisions(&[row(&nested)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("94") && error.contains(child), "{error}");
+    }
+    // A reference with no name, synonym and comment is not a header.
+    validate_index_header_revisions(&[row(&format!("{{94,{{1,0,{child}}},0}}"))]).unwrap();
+}
+
+#[test]
+fn dimension_v1_and_v4_keep_the_master_flag() {
     let uuid = "11111111-2222-4222-8222-111111111111";
     let row = r#"{10,{27,{2,{1,{0,0,UUID},"Product",{0},"",0,0},{"Pattern",{"S",100,1}}},0,{0},{0},0,"",0,{"U"},{"U"},0,00000000-0000-0000-0000-000000000000,2,0,{5006,0},{3,0,0},{0,0},0,{0},{"S",""},0,0,0},1,0,0,1,1,1,0}"#.replace("UUID",uuid);
     let master = |text: &str| {
         let child = parse_metadata_header_from_text(text, uuid).unwrap();
-        let marker = text.find("{0,0,").unwrap();
+        let marker = text
+            .find(&format!("{{1,0,{uuid}}}"))
+            .or_else(|| text.find("{0,0,"))?;
         parse_information_register_dimension_payload(
             text,
             marker,
@@ -36,6 +78,11 @@ fn dimension_v1_keeps_the_master_flag() {
             false,
         )
     };
+    let v4 = row.replace("{1,{0,0,", "{4,{1,0,").replace(
+        r#""",0,0},{"Pattern""#,
+        r#""",0,0,00000000-0000-0000-0000-000000000000,0,0,3},{"Pattern""#,
+    );
+    assert_eq!(master(&v4), Some(true));
     assert_eq!(master(&row), Some(true));
     assert_eq!(
         master(&row.replace("},1,0,0,1,1,1,0}", "},0,0,0,1,1,1,0}")),

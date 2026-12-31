@@ -21869,6 +21869,30 @@ fn reads_field_footer_data_path_from_the_second_bound_slot() {
     );
 }
 
+#[test]
+fn unresolved_reference_member_cannot_take_the_item_name_or_footer() {
+    let field = "11111111-2222-4333-8444-555555555555";
+    let refs = BTreeMap::from([(
+        field.to_owned(),
+        "Catalog.Source.Attribute.Related".to_owned(),
+    )]);
+    let attributes = [
+        data_path_form_attribute("6", "Object", None),
+        data_path_form_attribute("7", "Total", None),
+    ];
+    let raw = footer_family_field_layout().replacen(
+        "{2,{6},{8}},{0}",
+        &format!("{{3,{{6}},{{0,{field}}},{{-2}}}},{{1,{{7}}}}"),
+        1,
+    );
+    let xml = footer_family_child_items_xml(&[&raw], &attributes, &refs);
+    assert!(
+        xml.contains("<FooterDataPath>Total</FooterDataPath>"),
+        "{xml}"
+    );
+    assert!(!xml.contains("<DataPath>"), "{xml}");
+}
+
 /// The footer's own colour and font sit two and four slots past the title font,
 /// and `FooterTextColor` is written ahead of `FooterFont`.
 ///

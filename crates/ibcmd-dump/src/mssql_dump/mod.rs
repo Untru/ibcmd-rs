@@ -3323,6 +3323,7 @@ fn dump_table_rows_with_options_mode(
             .retain(|name, _| !verified.service_rows.contains(name));
     }
     let metadata_texts = &metadata_audit.rows;
+    validate_index_header_revisions(metadata_texts)?;
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
         validate_interfaces_with_inputs(
             metadata_texts,
@@ -4821,6 +4822,7 @@ fn dump_table_rows_streamed(
     } else {
         Cow::Borrowed(selected_metadata_texts.as_slice())
     };
+    validate_index_header_revisions(&index_metadata_texts)?;
     timings.prepare_metadata_texts_ms += elapsed_ms(metadata_texts_started);
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
         validate_interfaces_with_inputs(
@@ -10211,14 +10213,19 @@ fn attribute_header_and_pattern<'a>(fields: &[&'a str]) -> Option<(&'a str, &'a 
 
     let body = feature::attribute_body_revision(fields.first()?.trim(), fields.len())?;
     let node = body.slot(fields, SlotAccounting::TypedHeader(feature::F_TYPE))?;
-    let typed = split_1c_braced_fields(node, 0)?;
+    typed_header_and_pattern(&split_1c_braced_fields(node, 0)?)
+}
+
+fn typed_header_and_pattern<'a>(typed: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    use ibcmd_format_schema::{SlotAccounting, basic_feature as feature};
+
     let layout = feature::TYPED_HEADER;
     if typed.len() != layout.arity || typed.first()?.trim() != layout.revision_tag {
         return None;
     }
     Some((
-        *layout.slot(&typed, SlotAccounting::Header)?,
-        *layout.slot(&typed, SlotAccounting::Field(feature::F_TYPE))?,
+        *layout.slot(typed, SlotAccounting::Header)?,
+        *layout.slot(typed, SlotAccounting::Field(feature::F_TYPE))?,
     ))
 }
 
@@ -12487,7 +12494,28 @@ fn parse_information_register_owner_localized_value(value: &str) -> Option<Vec<(
 }
 
 fn parse_information_register_owner_header(value: &str) -> Option<MetadataHeader> {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+
     let fields = split_information_register_braced_fields(value)?;
+    match MdHeaderRevision::from_tag(fields.first()?.trim())? {
+        MdHeaderRevision::V4 if metadata::is_metadata_header_text(value) => {}
+        MdHeaderRevision::V2 | MdHeaderRevision::V3 => validate_register_owner_tail(&fields)?,
+        _ => return None,
+    }
+    // Compare the original spelling and line endings against the audit row.
+    let identity = split_information_register_braced_fields(fields.get(1)?)?;
+    if identity.len() != 3 || identity.first()?.trim() != "1" || identity.get(1)?.trim() != "0" {
+        return None;
+    }
+    Some(MetadataHeader {
+        uuid: parse_information_register_non_zero_uuid(identity.get(2)?)?,
+        name: parse_information_register_quoted_string(fields.get(2)?)?,
+        synonyms: parse_information_register_owner_localized_value(fields.get(3)?)?,
+        comment: parse_information_register_quoted_string(fields.get(4)?)?,
+    })
+}
+
+fn validate_register_owner_tail(fields: &[&str]) -> Option<()> {
     // Mirrors the header-wrapper shape `enclosing_counted_block_start`
     // (mssql_dump::mod, `ab58c3f`) already closed for the marker/rfind
     // parsers: the platform omits the trailing default `0` (and drops the
@@ -12532,16 +12560,7 @@ fn parse_information_register_owner_header(value: &str) -> Option<MetadataHeader
         parse_information_register_uuid(fields.get(7 + 2 * pair)?)?;
         fields.get(8 + 2 * pair)?.trim().parse::<u8>().ok()?;
     }
-    let identity = split_information_register_braced_fields(fields.get(1)?)?;
-    if identity.len() != 3 || identity.first()?.trim() != "1" || identity.get(1)?.trim() != "0" {
-        return None;
-    }
-    Some(MetadataHeader {
-        uuid: parse_information_register_non_zero_uuid(identity.get(2)?)?,
-        name: parse_information_register_quoted_string(fields.get(2)?)?,
-        synonyms: parse_information_register_owner_localized_value(fields.get(3)?)?,
-        comment: parse_information_register_quoted_string(fields.get(4)?)?,
-    })
+    Some(())
 }
 
 fn information_register_root_collection_is_valid(value: &str) -> bool {
@@ -12912,6 +12931,13 @@ pub(super) fn parse_metadata_child_value_types_with_builtin(
         return Vec::new();
     };
 
+    if let Some((header, pattern)) = typed_header_and_pattern(&fields)
+        && metadata_header_field_index(&[header], child_uuid).is_some()
+    {
+        return parse_metadata_type_pattern_with_builtin(pattern, type_index, builtin_reference)
+            .unwrap_or_default();
+    }
+
     fields
         .iter()
         .filter_map(|field| {
@@ -13151,14 +13177,21 @@ fn information_register_child_types(
     let (header, pattern) = attribute_header_and_pattern(common_fields)?;
     let fields = split_1c_braced_fields(header, 0)?;
     let revision = MdHeaderRevision::from_tag(fields.first()?.trim())?;
-    // A short dimension header uses the same master flag in the enclosing
-    // wrapper. Require the complete header codec to prove its identity.
-    let short_dimension = kind == ibcmd_format_schema::ObjectKind::InformationRegisterDimension
-        && revision == MdHeaderRevision::V1
-        && metadata::is_metadata_header_text(header);
-    // Compare original strings before the header codec normalizes line endings.
-    if (!short_dimension && !matches!(revision, MdHeaderRevision::V2 | MdHeaderRevision::V3))
-        || fields.len() != revision.spec()?.fixed_arity()
+    // Only dimensions support V1. Check the counted V4 tail with the
+    // shared codec before comparing the original (unnormalized) strings.
+    let valid = match revision {
+        MdHeaderRevision::V1 => {
+            kind == ibcmd_format_schema::ObjectKind::InformationRegisterDimension
+                && fields.len() == revision.spec()?.fixed_arity()
+                && metadata::is_metadata_header_text(header)
+        }
+        MdHeaderRevision::V2 | MdHeaderRevision::V3 => {
+            fields.len() == revision.spec()?.fixed_arity()
+        }
+        MdHeaderRevision::V4 => metadata::is_metadata_header_text(header),
+        _ => false,
+    };
+    if !valid
         || metadata_header_field_index(&fields, &child_header.uuid) != Some(HEADER_IDENTITY_SLOT)
         || parse_metadata_header_from_text(header, &child_header.uuid)? != *child_header
     {
@@ -13955,20 +13988,7 @@ fn metadata_object_field_candidates_around_header<'a>(
         };
         match fields.first().map(|field| field.trim()) {
             Some("1") => continue,
-            // `{3,{1,0,uuid},…}` is the child's own header record and never an
-            // envelope around it, so it stays excluded. `{3,{27,…},…}` is the
-            // wrapper a BusinessProcess writes for a direct attribute - the
-            // same leading code in a different grammar - and excluding it
-            // together with the header record left every BusinessProcess
-            // attribute with no layout at all, so no BusinessProcess could be
-            // decoded even once its collection was read.
-            Some("3")
-                if fields
-                    .get(1)
-                    .is_some_and(|field| field.trim() == format!("{{1,0,{uuid}}}")) =>
-            {
-                continue;
-            }
+            _ if is_index_header(&fields, uuid) => continue,
             _ => {}
         }
         if metadata_header_field_index(&fields, uuid).is_none() {
@@ -14423,35 +14443,9 @@ fn innermost_metadata_object_fields_around_header<'a>(
         let Some(fields) = split_1c_braced_fields(text, start) else {
             continue;
         };
-        let discriminator = fields.first().map(|field| field.trim());
-        // Skip the identity marker (`"1"`, always `{1,0,<uuid>}`) and the
-        // child-object header wrapper itself -- full form (`"3"`, 9
-        // members: `{1,0,<uuid>},Name,Synonym,Comment,0,0,NilUuid,0`) or
-        // short form (`"2"`, 8 members: same shape minus the trailing
-        // default `0`, exactly the omission `parse_information_register_
-        // owner_header` and `parse_metadata_code27_payload_fields` already
-        // document for this grammar production) -- to reach the *next*
-        // enclosing wrapper the caller actually wants (`detail` for the
-        // code27 attribute-Pattern payload, or the analogous outer record
-        // for tabular-section/HTTPService candidates).
-        //
-        // Before this fix, only the full form was skipped: a short header
-        // also opens with `"2"`, indistinguishable by leading digit alone
-        // from `detail`'s own unrelated `"2"`-tagged 3-member wrapper, so
-        // the walk stopped one level too early at the header itself,
-        // leaving no `"Pattern"` field for the caller to find (rendering an
-        // empty `<Type/>`). Confirmed on real ERP УХ 3.2.12.6 bytes: over
-        // 3,000 short-header attributes hit exactly this stop-too-early
-        // case in one `uh` corpus pass (docs/evidence/
-        // uh-missing-root-cause-map-20260825.md). Length, not just the
-        // digit, is what makes the short header (8) and `detail` (3)
-        // distinguishable; the full header keeps its existing bare-digit
-        // skip (unchanged, already validated by the whole corpus) since no
-        // evidence has surfaced of a non-9-member `"3"` collision here.
-        if matches!(discriminator, Some("1"))
-            || discriminator == Some("3")
-            || (discriminator == Some("2") && fields.len() == 8)
-        {
+        // A revision tag can also name an enclosing record (notably
+        // revision 2 of the typed field). Only skip the header itself.
+        if is_index_header(&fields, uuid) {
             continue;
         }
         if metadata_header_field_index(&fields, uuid).is_none() {

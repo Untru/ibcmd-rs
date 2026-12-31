@@ -25042,6 +25042,12 @@ pub(super) fn parse_form_child_item_data_path(
         if !matches!(chain, FormOwnerScopedDataPath::Unknown) {
             return chain;
         }
+        // A standard member belongs to the reference reached by the
+        // preceding UUID. Its marker alone cannot identify a field. Stop
+        // before the table, item-name and footer fallbacks can reuse it.
+        if is_reference_standard_member_chain(field) {
+            return FormOwnerScopedDataPath::Ambiguous;
+        }
         let scoped = if strict_field_data_path {
             FormOwnerScopedDataPath::from_option(resolve_form_strict_field_model_data_path(
                 field,
@@ -26036,6 +26042,23 @@ fn resolve_form_dynamic_list_chain_data_path(
         Default::default()
     };
     FormOwnerScopedDataPath::Resolved(format!("{marker}{}.{}", attribute.name, field_name))
+}
+
+fn is_reference_standard_member_chain(field: &str) -> bool {
+    let Some(segments) = parse_form_bound_chain_segments(field) else {
+        return false;
+    };
+    let [root, .., reference, member] = segments.as_slice() else {
+        return false;
+    };
+    matches!(
+        (root.as_slice(), reference.as_slice(), member.as_slice()),
+        ([attribute], [marker, uuid], [standard])
+            if parse_form_chain_numeric_id(attribute).is_some()
+                && marker.trim().parse::<i64>().is_ok()
+                && parse_non_zero_uuid(uuid.trim()).is_some()
+                && standard.trim().parse::<i64>().is_ok_and(|id| id < 0)
+    )
 }
 
 /// Splits a bound slot `{K,s1,…,sK}` into its `K` segments, each already split
