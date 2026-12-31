@@ -13443,16 +13443,21 @@ mod tests {
 
     #[test]
     fn maps_additional_indexes_body_suffixes_for_load() {
+        // The three suffixes the repository has native evidence for:
+        // `docs/evidence/issue-625-catalog-additional-indexes-20261108.md`
+        // and `docs/sfc-coverage-assessment.md` name Catalog `.1d`,
+        // Document `.3` and AccumulationRegister `.4`, and
+        // `tests/fixtures/coverage/*/corpus-catalog-additional-index/` records
+        // the re-exported Catalog body. The other families of the closed map,
+        // InformationRegister included, have no committed native evidence and
+        // are deliberately not asserted here.
         assert_eq!(super::additional_indexes_body_suffix("Document"), Some("3"));
         assert_eq!(
             super::additional_indexes_body_suffix("AccumulationRegister"),
             Some("4")
         );
         assert_eq!(super::additional_indexes_body_suffix("Catalog"), Some("1d"));
-        assert_eq!(
-            super::additional_indexes_body_suffix("InformationRegister"),
-            None
-        );
+        assert_eq!(super::additional_indexes_body_suffix("CommonModule"), None);
         assert_eq!(
             super::infer_additional_indexes_body_path(
                 native_path(r"Documents\Order.xml").as_path()
@@ -15860,28 +15865,31 @@ mod tests {
             uuid::Uuid::new_v4().hyphenated()
         ));
         let _scratch = crate::test_scratch::TestScratch::adopt(&root);
-        let register_xml = root.join("InformationRegisters").join("Prices.xml");
-        let register_ext = root.join("InformationRegisters").join("Prices").join("Ext");
-        fs::create_dir_all(&register_ext).unwrap();
+        // A Subsystem cannot own additional indexes, so the readiness report
+        // walks it (it is a root metadata XML) but the body has no mapping and
+        // must stay a precise fail-closed blocker.
+        let subsystem_xml = root.join("Subsystems").join("Sales.xml");
+        let subsystem_ext = root.join("Subsystems").join("Sales").join("Ext");
+        fs::create_dir_all(&subsystem_ext).unwrap();
         fs::write(
-            &register_xml,
+            &subsystem_xml,
             br#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21">
-  <InformationRegister uuid="abababab-abab-4bab-abab-abababababab">
-    <Properties><Name>Prices</Name></Properties>
-  </InformationRegister>
+  <Subsystem uuid="abababab-abab-4bab-abab-abababababab">
+    <Properties><Name>Sales</Name></Properties>
+  </Subsystem>
 </MetaDataObject>"#,
         )
         .unwrap();
         fs::write(
-            register_ext.join("AdditionalIndexes.xml"),
+            subsystem_ext.join("AdditionalIndexes.xml"),
             b"<AdditionalIndexes/>",
         )
         .unwrap();
 
         let report = super::source_bootstrap_readiness_report(
             &root,
-            std::slice::from_ref(&register_xml),
+            std::slice::from_ref(&subsystem_xml),
             &[],
         )
         .unwrap();
@@ -15898,10 +15906,10 @@ mod tests {
         );
         assert_eq!(
             row.source_path,
-            "InformationRegisters/Prices/Ext/AdditionalIndexes.xml"
+            "Subsystems/Sales/Ext/AdditionalIndexes.xml"
         );
         assert!(!row.current_staging_fetches_base_blob);
-        assert!(row.reason.contains("InformationRegister"));
+        assert!(row.reason.contains("Subsystem"));
         assert!(row.reason.contains("confirmed Config.FileName suffix"));
         assert!(row.reason.contains("current staging skips"));
     }
@@ -16249,25 +16257,28 @@ mod tests {
             uuid::Uuid::new_v4().hyphenated()
         ));
         let _scratch = crate::test_scratch::TestScratch::adopt(&root);
-        let register_xml = root.join("InformationRegisters").join("Prices.xml");
+        // A Subsystem cannot own additional indexes: its body file still
+        // reaches the staging path, which must refuse it rather than guess a
+        // Config.FileName suffix or read the active Config row.
+        let subsystem_xml = root.join("Subsystems").join("Sales.xml");
         let body_path = root
-            .join("InformationRegisters")
-            .join("Prices")
+            .join("Subsystems")
+            .join("Sales")
             .join("Ext")
             .join("AdditionalIndexes.xml");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
-        fs::write(&register_xml, b"<InformationRegister/>").unwrap();
+        fs::write(&subsystem_xml, b"<Subsystem/>").unwrap();
         fs::write(&body_path, b"<AdditionalIndexes/>").unwrap();
         let properties = test_simple_metadata_properties(
-            "InformationRegister",
+            "Subsystem",
             "abababab-abab-4bab-abab-abababababab",
-            "Prices",
+            "Sales",
         );
 
         let error = super::prepare_additional_indexes_body_row(
             &test_sql(),
             "missing-database",
-            &register_xml,
+            &subsystem_xml,
             &properties,
             &test_compile_axes(),
         )

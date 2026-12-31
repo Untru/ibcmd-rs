@@ -31,6 +31,9 @@ mod tests {
         use std::collections::{BTreeMap, HashMap};
         use std::sync::Arc;
 
+        // The readback decodes with the process-wide extension-export state.
+        let _export = crate::test_scratch::extension_export_lock();
+
         let id = "11111111-1111-4111-8111-111111111111";
         let read = ibcmd_1c_vocab::role_right_uuid("Read").unwrap();
         let block = r#"{1,"WHERE FALSE",2,"Ref",{{0},{-2}}}"#;
@@ -59,6 +62,8 @@ mod tests {
         use crate::module_blob::{
             MetadataSourceContext, inflate_raw, pack_role_rights_blob_base_free,
         };
+        // The readback decodes with the process-wide extension-export state.
+        let _export = crate::test_scratch::extension_export_lock();
         let temp =
             std::env::temp_dir().join(format!("ibcmd-adopted-rights-{}", uuid::Uuid::new_v4()));
         let _scratch = crate::test_scratch::TestScratch::adopt(&temp);
@@ -154,6 +159,8 @@ mod tests {
         use std::collections::HashMap;
         use std::sync::Arc;
 
+        // The readback decodes with the process-wide extension-export state.
+        let _export = crate::test_scratch::extension_export_lock();
         let root = std::env::temp_dir().join(format!("ibcmd-rights-{}", uuid::Uuid::new_v4()));
         let catalog = root.join("Catalogs/Owned.xml");
         let owned_id = "aaaaaaaa-0000-4000-8000-000000000001";
@@ -287,6 +294,8 @@ mod tests {
         };
         use std::io::Write;
 
+        // The readback decodes with the process-wide extension-export state.
+        let _export = crate::test_scratch::extension_export_lock();
         for flag in [false, true] {
             for explicit_modes in [false, true] {
                 for termination_value in [false, true] {
