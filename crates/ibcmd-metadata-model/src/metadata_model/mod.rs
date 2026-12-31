@@ -683,21 +683,6 @@ impl ibcmd_ir::RefResolver for ContextResolver<'_> {
         self.0.index.generated_type_id(full_name)
     }
 
-    fn local_reference_names(&self, type_id: &str, value_id: &str) -> Option<(&str, &str)> {
-        let index = &self.0.index;
-        let ty = index
-            .generated_types
-            .values()
-            .find(|ty| ty.type_id == type_id)?;
-        let value = self.name_of(value_id).or_else(|| {
-            index
-                .children
-                .iter()
-                .find_map(|(name, id)| (id == value_id).then_some(name.as_str()))
-        })?;
-        Some((&ty.name, value))
-    }
-
     fn predefined_item_id(&self, kind: &str, name: &str, item: &str) -> Result<Option<String>> {
         types::predefined_item_id(kind, name, item, self.0).map(Some)
     }
@@ -727,6 +712,10 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
         self.0.name(uuid)
     }
 
+    fn design_time_value_name(&self, owner: &str, uuid: &str) -> Option<&str> {
+        self.0.design_time_value_name(owner, uuid)
+    }
+
     fn type_name_of(&self, type_id: &str) -> Option<&str> {
         self.0.type_name(type_id)
     }
@@ -740,6 +729,26 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
 
     fn allow_raw_unresolved_db_refs(&self) -> bool {
         self.0.raw_unresolved_refs()
+    }
+
+    fn absent_object(&self, uuid: &str) -> Option<bool> {
+        self.0.absent_object(uuid)
+    }
+
+    fn absent_type(&self, type_id: &str) -> bool {
+        self.0.absent_type(type_id)
+    }
+
+    fn absent_value(&self, owner: &str, _value: &str) -> bool {
+        self.0.absent_value(owner)
+    }
+
+    fn value_diagnostic(&self, owner: &str) -> String {
+        self.0.value_diagnostic(owner)
+    }
+
+    fn name_pass_diagnostic(&self) -> String {
+        self.0.name_pass_diagnostic()
     }
 
     fn inherits_tabular_line_length(&self, ts_uuid: &str) -> bool {
