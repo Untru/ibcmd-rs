@@ -1231,29 +1231,50 @@ def measure(case, control, variant, error, noise=()):
         positional, bags = bag_diff(a, b, host=case.host) if case.bags else (diff(a, b), [])
         changes = [d for d in positional if left + d["path"] not in ignored]
         bags = [d for d in bags if left + d["path"] not in ignored]
-        # A positional region can still contain an encoded document. Keep its
-        # bytes out of the report and publish the elements that differ inside
-        # it as structures, like a document held by a bag pair.
+        # A document can sit in a region of a record or in a value compared by
+        # position. Keep its bytes out of the report and publish the elements
+        # that differ inside it as structures, like a document held by a bag
+        # pair.
         document_region = False
         documents = []
         for change in changes:
-            if case.bags and change.get("kind") == "region":
-                framed = {}
-                for side in ("control", "probe"):
-                    members = fo.parse_brace_ast(change[side])
+            if not case.bags:
+                break
+            region = change.get("kind") == "region"
+            framed = {}
+            for side in ("control", "probe"):
+                node = fo.parse_brace_ast(change[side])
+                if region:
                     found = []
-                    for i, member in enumerate(members):
+                    for i, member in enumerate(node):
                         if value_document(member):
                             found.append(member)
-                            members[i] = fo.BraceString("sha256:" + fo.sha256_text(wire(member)))
-                    change[side] = wire(members)
+                            node[i] = fo.BraceString("sha256:" + fo.sha256_text(wire(member)))
+                    change[side] = wire(node)
                     framed[side] = found
-                if any(framed.values()):
-                    document_region = True
-                # One document on each side is the pair that differs.
-                if all(len(found) == 1 for found in framed.values()):
-                    change["document"] = value_documents(framed["control"][0], framed["probe"][0])
-                    documents.append(dict(change["document"], label=case.label))
+                    continue
+                # A document compared position by position differs in the token
+                # that carries it, so the change itself holds the bytes.
+                value = [node] if isinstance(node, str) and node.startswith(BASE64_TOKEN) else node
+                if value_document(value):
+                    framed[side] = [value]
+                    change[side] = wire(fo.BraceString("sha256:" + fo.sha256_text(change[side])))
+            if any(framed.values()):
+                document_region = True
+            # One document on each side is the pair that differs. A document
+            # the other side does not frame is published on its own.
+            if len(framed) == 2 and all(len(found) == 1 for found in framed.values()):
+                change["document"] = value_documents(framed["control"][0], framed["probe"][0])
+                documents.append(dict(change["document"], label=case.label))
+            elif sum(len(found) for found in framed.values()) == 1:
+                side, (node,) = next((side, found) for side, found in framed.items() if found)
+                header, tree = value_document(node)
+                change["document"] = dict(
+                    header={side: framing(header),
+                            ("probe" if side == "control" else "control"): None},
+                    elements=element_changes(tree if side == "control" else None,
+                                             tree if side == "probe" else None))
+                documents.append(dict(change["document"], label=case.label))
         result.update(outsideRecord=outside, diffs=changes)
         if documents:
             result["documents"] = documents
@@ -1755,15 +1776,17 @@ def diagnostic(text, root=None, *, multiline=False):
     start = r"(?i)(?:\bfile:(?=/|[a-z]:)/{0,3}(?:[a-z]:)?|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
     # A path with a known extension is a token of its own. A path without one
     # ends at a position (`:7`), a colon and a space, or a quote, a line break
-    # or the end of the line. Only a path that holds a space goes that far: a
-    # plain directory at the end of a line stays, as it did before, and the
-    # words that follow a directory are never read as part of its last name.
-    end = (r"""(?:[^:\r\n"'<>]*?\.(?:xml|bsl|1cd|cfe?|exe|log)\b(?![\\/])"""
+    # or the end of the line. Only a path that holds a space goes that far:
+    # the words after a directory are never read as part of its last name.
+    end = (r"""(?:[^:\r\n"'<>]*?\.(?:xml|bsl|1cd|cfe?|exe|log)\b"""
            r"""|[^:\r\n"'<>]*?(?=:\s|:\d)"""
            r"""|(?=[^:\r\n"'<>]* )(?:[^:\r\n"'<>\\/]*[\\/])*[^:\r\n"'<>\\/ ]+(?=[\r\n"'<>]|$))""")
     text = re.sub(start + end, "<path>", text)
     if root:
         text = re.sub(re.escape(str(root)), "<path>", text, flags=re.I)
+    # Whatever is left of a path without an extension: the run up to the first
+    # space, quote or bracket, so the words after the path stay as they are.
+    text = re.sub(start + r"""[^\s"'<>]*""", "<path>", text)
     for key in ("USERNAME", "USER", "COMPUTERNAME", "HOSTNAME", "USERDOMAIN"):
         if os.environ.get(key):
             text = re.sub(re.escape(os.environ[key]), "<private>", text, flags=re.I)
@@ -4133,11 +4156,37 @@ def build(work, meta, out, additional=()):
     if (additional or out.resolve() != work.resolve()) and os.path.lexists(out / MARKER):
         raise ValueError("output is another work directory")
     builder = sources(meta.get("scene"))
+    # Every collection of one build names the same scene, and every report it
+    # would write keeps its own: nothing is published before that holds.
+    collections = [meta]
+    for source in additional:
+        prepare(source, 0, create=False)
+        collections.append(read(source / "manifest.json"))
+    for source, inputs in zip(additional, collections[1:]):
+        if inputs.get("scene") != meta.get("scene"):
+            raise ValueError(f"{source.name} is the collection of "
+                             f"{inputs.get('scene') or 'stage 1'}, "
+                             f"not of {meta.get('scene') or 'stage 1'}")
+    for inputs in collections:
+        for info in inputs["platforms"]:
+            for target in (result_file(out, info), out / f"slim-{info['platform']}.json"):
+                if not target.exists():
+                    continue
+                held = report_scene(target)
+                if held != inputs.get("scene"):
+                    raise ValueError(f"{target.name} is the report of {held or 'stage 1'}, "
+                                     f"not of {inputs.get('scene') or 'stage 1'}")
+    # The directory says whose reports it holds: its manifest is not replaced
+    # by a build of another scene either.
+    if out.resolve() != work.resolve() and (out / "manifest.json").exists():
+        held = read(out / "manifest.json").get("scene")
+        if held != meta.get("scene"):
+            raise ValueError(f"the output directory holds the reports of "
+                             f"{held or 'stage 1'}, not of {meta.get('scene') or 'stage 1'}")
     summary = ["# Managed form measurements", "", f"Catalogue features: {len(meta['inventory'])}", ""]
     reports, manifests = {}, []
-    for source in (work, *additional):
+    for source, inputs in zip((work, *additional), collections):
         prepare(source, 0, create=False)
-        inputs = meta if source == work else read(source / "manifest.json")
         if inputs.get("evidenceVersion") != 1:
             raise ValueError("collection lacks portable evidence")
         manifests.append(inputs)
@@ -4184,17 +4233,6 @@ def build(work, meta, out, additional=()):
                                     provenance=inputs["sources"], builder=builder, controls=controls,
                                     enumSources=enum_sources, enumDomains=inputs["enums"],
                                     literalSources=inputs["literalSources"])
-    # A scene report never replaces a stage 1 reference or another scene's
-    # report, even in a directory a build may otherwise write to.
-    if meta.get("scene"):
-        for version, report in reports.items():
-            platform, = report["platforms"]
-            for target in (result_file(out, platform), out / f"slim-{version}.json"):
-                if target.exists():
-                    owner = report_scene(target)
-                    if owner != meta["scene"]:
-                        raise ValueError(f"{target.name} is the report of {owner or 'stage 1'}, "
-                                         f"not of scene {meta['scene']}")
     classify_omissions([r["platforms"][0] for r in reports.values()])
     if out.resolve() != work.resolve():
         out.mkdir(parents=True, exist_ok=True)

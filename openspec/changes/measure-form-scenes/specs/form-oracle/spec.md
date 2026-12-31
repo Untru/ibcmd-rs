@@ -152,6 +152,20 @@ the documents as trees and SHALL publish the changed elements as structures.
 - **THEN** the document's bytes are replaced by a digest in the container values
 - **AND** the elements that differ are published as structures, never as base64
 
+#### Scenario: Document compared by position
+
+- **GIVEN** two documents of one shape, whose tokens differ and whose lists do not
+- **WHEN** the pair is measured
+- **THEN** the change carries a digest instead of the token
+- **AND** the elements that differ are published as structures, never as base64
+
+#### Scenario: Document on one side only
+
+- **GIVEN** a control that frames no document and a probe that frames one
+- **WHEN** the pair is measured
+- **THEN** the document's elements are published with the other side empty
+- **AND** the report carries neither the document text nor the base64 that holds it
+
 ### Requirement: Scene evidence
 
 A scene SHALL reuse the stage 1 collection, archive, reconstruction and report,
@@ -177,8 +191,8 @@ exactly one record for every declared feature and host of that scene.
 
 #### Scenario: Scene report over a foreign report
 
-- **GIVEN** an output directory that already holds a stage 1 report or the report of another scene
-- **WHEN** a scene report is built into it
+- **GIVEN** an output directory holding a stage 1 report, another scene's report or its manifest
+- **WHEN** a report is built into it, alone or together with a collection of another scene
 - **THEN** the build refuses before anything is written
 - **AND** a repeated build of the same scene into its own directory still works
 

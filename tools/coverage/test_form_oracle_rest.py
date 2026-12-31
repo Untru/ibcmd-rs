@@ -616,6 +616,38 @@ class PipelineTests(unittest.TestCase):
                          sorted(["manifest.json", "summary.md", stage1.name,
                                  next(out.glob("slim-*.json")).name]))
 
+    def test_build_refuses_two_collections_of_different_scenes(self):
+        """One build publishes one scene: a second collection is not mixed in."""
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        other = self.work.parent / "other"
+        rest.main(["run", "--work", str(other), "--ibcmd-root", str(self.work.parent),
+                   "--min-free-gb", "0", "--platforms", self.spec])
+        manifest = other / "manifest.json"
+        rest.save(manifest, dict(rest.read(manifest), scene="values"))
+        out = self.work.parent / "mixed"
+        with self.assertRaisesRegex(ValueError, "not of stage 1"):
+            rest.main(["build", "--work", str(self.work), str(other), "--out", str(out)])
+        self.assertFalse(out.exists())
+
+    def test_build_refuses_a_directory_of_another_scene(self):
+        """A directory says whose reports it holds, not only by their names."""
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        out = self.work.parent / "out"
+        rest.main(["build", *self.common, "--out", str(out)])
+        # The same reports under another build: no name collides with the
+        # build below, the directory still belongs to stage 1.
+        version = self.spec.split(":")[0]
+        older = "8.3.27.2214"
+        next(out.glob("form-oracle-rest-*.json")).rename(out / f"form-oracle-rest-{older}.json")
+        next(out.glob("slim-*.json")).rename(out / f"slim-{older}.json")
+        self.assertFalse((out / f"form-oracle-rest-{version}.json").exists())
+        manifest = self.work / "manifest.json"
+        rest.save(manifest, dict(rest.read(manifest), scene="values"))
+        before = {p.name: p.read_bytes() for p in out.iterdir()}
+        with self.assertRaisesRegex(ValueError, "stage 1"):
+            rest.main(["build", *self.common, "--out", str(out)])
+        self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
+
     def test_failed_host_checks_are_local(self):
         refused, stalled = "RowActionsPanel", "SelectedItemsActionsPanel"
         rest.inventory()["Visible.visible"]["hosts"].extend([refused, stalled])
@@ -1089,9 +1121,9 @@ class XmlTests(unittest.TestCase):
             self.assertEqual(rest.reason_class(message), reason)
 
     def test_a_directory_before_prose_keeps_the_prose(self):
-        """A path with no known extension ends at a position, not at prose."""
+        """A path with no known extension ends where its own name ends."""
         message = r"[ERROR] C:\work\src invalid value"
-        self.assertEqual(rest.diagnostic(message), message)
+        self.assertEqual(rest.diagnostic(message), "[ERROR] <path> invalid value")
         self.assertEqual(rest.reason_class(rest.diagnostic(message)), "bad value")
         # A directory with spaces still loses its path: at a position, at the
         # end of a line and before a quote.
@@ -1102,6 +1134,19 @@ class XmlTests(unittest.TestCase):
                                ('[INFO] importing "' + path + '" now',
                                 '[INFO] importing "<path>" now')):
             self.assertEqual(rest.diagnostic(text), expected)
+        # A share, a URI and a directory whose last name holds a space lose
+        # the private part and keep the words after the path.
+        for text, expected in (
+                (r"[ERROR] \\srv\share\alice\db refused", "[ERROR] <path> refused"),
+                ("[ERROR] file:" + "/" * 3 + "C:/Users/alice/db refused",
+                 "[ERROR] <path> refused"),
+                (r"[ERROR] C:\Users\alice\My Work", "[ERROR] <path> Work")):
+            with self.subTest(text=text):
+                self.assertEqual(rest.diagnostic(text), expected)
+        # A directory name that reads like a reason does not classify the entry.
+        reason = r"[ERROR] C:\invalid\db XML parse error"
+        self.assertEqual(rest.diagnostic(reason), "[ERROR] <path> XML parse error")
+        self.assertEqual(rest.reason_class(rest.diagnostic(reason)), "other")
 
     def test_shapes(self):
         for key, expected in {

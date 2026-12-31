@@ -528,10 +528,18 @@ class Refused(Exception):
     def __init__(self, stage, message, code, root=None):
         # Windows ibcmd reports a diagnostic refusal as unsigned -1.
         normal_exit = 0 < code < 2**31 or (code == 0xffffffff and "[ERROR]" in message)
-        if (stage not in ("load", "export") or not normal_exit or not rest.error_entries(message)
+        entries = rest.error_entries(message)
+        # An archive of an earlier version keeps the whole diagnostic on one
+        # line, where only the first marker is read: the entry is still there.
+        if not entries and "[ERROR]" in message:
+            entries = [message]
+        if (stage not in ("load", "export") or not normal_exit or not entries
                 or re.search(r"crash|unexpected termination|timed? ?out", message, re.I)):
             raise rest.NativeError(stage, rest.diagnostic(message, root) or f"exit {code}")
-        super().__init__(rest.diagnostic(message, root))
+        # The lines of the diagnostic are its entries: joining them would leave
+        # one line that reads as informational, and the archive would then
+        # unpack the refusal as a native failure.
+        super().__init__(rest.diagnostic(message, root, multiline=True))
         self.stage, self.code = stage, code
 
 
