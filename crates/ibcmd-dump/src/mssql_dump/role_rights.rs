@@ -231,9 +231,7 @@ fn parse_role_rights_blob_with_owners(
                     .get(object_uuid)
                     .map(String::as_str)
             });
-        if configuration_only
-            && !resolved.is_some_and(|name| is_configuration_root_rights_object(name))
-        {
+        if configuration_only && !resolved.is_some_and(is_configuration_root_rights_object) {
             return None;
         }
         let Some(base_name) = resolved else {
