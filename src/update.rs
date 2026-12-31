@@ -192,8 +192,11 @@ pub fn plan(
     // changed ones. Check the whole archive while all its rows are available.
     if let Some((_, blob)) = entries.iter().find(|(name, _)| name == "versions") {
         let names = entries.iter().map(|(name, _)| name.clone()).collect();
-        crate::mssql_dump::validate_cf_inventory(blob, &names)
-            .map_err(|error| format!("{error:#}"))?;
+        if !crate::mssql_dump::validate_cf_inventory(blob, &names)
+            .map_err(|error| format!("{error:#}"))?
+        {
+            return Err("the archive lists unstored nil-stamped objects".to_owned());
+        }
     }
     let new = stored_config_versions(entries).ok_or("the file records no versions")?;
     let old_ids = old.keys().collect::<BTreeSet<_>>();
