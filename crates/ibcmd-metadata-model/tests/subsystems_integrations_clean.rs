@@ -27,7 +27,7 @@ use ibcmd_ir::si_project::project_subsystem_si;
 use ibcmd_ir::xml_codec::{decode_metadata_xml_with_resolver, encode_metadata_xml_with_resolver};
 use ibcmd_metadata_model::metadata_model::brace::{parse_row, serialize_row};
 use ibcmd_metadata_model::metadata_model::export::{
-    DeferredDescriptor, ExportContext, NameIndex, export_descriptor, object_names,
+    DeferredDescriptor, ExportContext, NameIndex, NamePass, export_descriptor, object_names,
     owned_object_names,
 };
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
@@ -1282,7 +1282,7 @@ fn subsystem_content_keeps_uuid_of_a_deleted_object() -> anyhow::Result<()> {
         // Standalone direct inspection historically preserves raw content.
         assert!(direct(names.clone())?.contains(gone_id));
         assert!(prepared.render(&names).is_err());
-        names.set_absent_targets(Default::default(), true);
+        names.set_absent_targets(Default::default(), NamePass::Complete(Default::default()));
         let xml = prepared.render(&names)?;
         assert_eq!(direct(names.clone())?, xml);
         assert!(
@@ -1299,7 +1299,10 @@ fn subsystem_content_keeps_uuid_of_a_deleted_object() -> anyhow::Result<()> {
         // A stored row that failed the name pass hides an object the export
         // cannot rule out: the refusal stays.
         let mut failed = names;
-        failed.set_absent_targets([gone_id.to_owned()].into(), true);
+        failed.set_absent_targets(
+            [gone_id.to_owned()].into(),
+            NamePass::Complete(Default::default()),
+        );
         let error = prepared.render(&failed).unwrap_err();
         assert!(error.to_string().contains(gone_id), "{error}");
 
@@ -1395,7 +1398,7 @@ fn constant_choice_parameter_keeps_absent_type_pair() -> anyhow::Result<()> {
             // An empty inventory whose name pass named every row it covers: the
             // type id is provably absent, so the pair is written.
             let mut absent = NameIndex::default();
-            absent.set_absent_targets(Default::default(), true);
+            absent.set_absent_targets(Default::default(), NamePass::Complete(Default::default()));
             let xml = prepared.render(&absent)?;
             assert!(
                 xml.contains(&format!(
@@ -1410,7 +1413,14 @@ fn constant_choice_parameter_keeps_absent_type_pair() -> anyhow::Result<()> {
 
             // A failed name pass hides the generated types: the refusal stays.
             let mut failed = NameIndex::default();
-            failed.set_absent_targets(Default::default(), false);
+            failed.set_absent_targets(
+                Default::default(),
+                NamePass::Incomplete {
+                    first_kind: "Catalog",
+                    first_uuid: "55555555-5555-4555-8555-555555555555".into(),
+                    count: 1,
+                },
+            );
             let error = prepared.render(&failed).unwrap_err();
             assert!(
                 error.to_string().contains("unknown design-time type"),

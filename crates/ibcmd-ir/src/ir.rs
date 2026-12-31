@@ -965,6 +965,16 @@ pub trait RefResolver {
         false
     }
 
+    /// The owner was fully enumerated and no index knows the value.
+    fn absent_value(&self, _owner: &str, _value: &str) -> bool {
+        false
+    }
+
+    /// Extra context only for refusals under an incomplete full-export index.
+    fn name_pass_diagnostic(&self) -> String {
+        String::new()
+    }
+
     /// Whether an adopted tabular section inherits `LineNumberLength` when stored as `0`.
     fn inherits_tabular_line_length(&self, _ts_uuid: &str) -> bool {
         false

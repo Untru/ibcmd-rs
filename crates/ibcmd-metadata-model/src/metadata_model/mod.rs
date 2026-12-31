@@ -750,6 +750,14 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
         self.0.absent_type(type_id)
     }
 
+    fn absent_value(&self, owner: &str, value: &str) -> bool {
+        self.0.absent_value(owner, value)
+    }
+
+    fn name_pass_diagnostic(&self) -> String {
+        self.0.name_pass_diagnostic()
+    }
+
     fn inherits_tabular_line_length(&self, ts_uuid: &str) -> bool {
         self.0.inherits_tabular_line_length(ts_uuid)
     }

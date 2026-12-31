@@ -205,7 +205,7 @@ pub(crate) fn subsystem_member(
             None if resolver.allow_raw_unresolved_db_refs() => Ok(uuid.to_owned()),
             None => bail!("no name for uuid {uuid}"),
         },
-        _ => bail!("no name for uuid {uuid}"),
+        _ => bail!("no name for uuid {uuid}{}", resolver.name_pass_diagnostic()),
     }
 }
 

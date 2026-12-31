@@ -843,6 +843,26 @@ pub struct IndexedDescriptor {
 }
 
 impl IndexedDescriptor {
+    /// The indexed DB decoder already required the enum collection and
+    /// checked its count and child headers. Finish any deferred color before
+    /// certifying the list. A failed field stays pending for normal reporting.
+    pub fn finish_enum_values(&mut self, names: &export::NameIndex) -> bool {
+        if self.object.kind != ObjectKind::Enum {
+            return false;
+        }
+        let resolver = super::ExportResolver(names);
+        self.object
+            .children
+            .iter_mut()
+            .filter(|child| child.kind == ObjectKind::EnumValue)
+            .all(|child| {
+                child.uuid != super::brace::NIL_UUID
+                    && ibcmd_ir::typed_value::is_uuid(&child.uuid)
+                    && !child.name().trim().is_empty()
+                    && db_object_codec::resolve_indexed_fields(child, &resolver).is_ok()
+            })
+    }
+
     #[cfg(feature = "test-fixtures")]
     pub fn pending_count(&self) -> usize {
         fn count(object: &IrObject) -> usize {

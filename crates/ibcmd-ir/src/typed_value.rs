@@ -690,8 +690,17 @@ pub fn decode_design_time_ref(
         if let Some(base_enum) = resolver.resolve_base_enum_value(&type_id, &owner, &value)? {
             return Ok(base_enum);
         }
-        if local.is_some() || !resolver.allow_raw_unresolved_db_refs() {
-            bail!("design-time value {value} does not belong to {owner} (type {type_id})");
+        if local.is_some()
+            || (!resolver.allow_raw_unresolved_db_refs()
+                && (type_id == NIL_UUID
+                    || !is_uuid(&type_id)
+                    || !is_uuid(&value)
+                    || !resolver.absent_value(&owner, &value)))
+        {
+            bail!(
+                "design-time value {value} does not belong to {owner} (type {type_id}){}",
+                resolver.name_pass_diagnostic()
+            );
         }
     } else if !resolver.allow_raw_unresolved_db_refs()
         && (type_id == NIL_UUID
@@ -699,7 +708,10 @@ pub fn decode_design_time_ref(
             || !is_uuid(&value)
             || !resolver.absent_type(&type_id))
     {
-        bail!("unknown design-time type {type_id} for value {value}");
+        bail!(
+            "unknown design-time type {type_id} for value {value}{}",
+            resolver.name_pass_diagnostic()
+        );
     }
     Ok(format!("{type_id}.{value}"))
 }
@@ -2401,7 +2413,7 @@ pub(crate) fn common_attribute_target(
     if resolver.allow_raw_unresolved_db_refs() {
         return Ok(Some(uuid.to_owned()));
     }
-    bail!("no name for uuid {uuid}")
+    bail!("no name for uuid {uuid}{}", resolver.name_pass_diagnostic())
 }
 
 pub fn decode_common_attribute_content_brace(

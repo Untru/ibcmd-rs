@@ -28,6 +28,8 @@ const ATTRIBUTE: &str = "20000000-0000-4000-8000-000000000004";
 const OTHER: &str = "50000000-0000-4000-8000-000000000005";
 const GONE: &str = "30000000-0000-4000-8000-000000000009";
 const TYPE: &str = "40000000-0000-4000-8000-000000000001";
+const CONSTANT: &str = "60000000-0000-4000-8000-000000000002";
+const LIVE: &str = "70000000-0000-4000-8000-000000000003";
 const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
 pub(super) fn configuration(
@@ -220,10 +222,16 @@ fn catalog(profile: ProfileId, type_id: &str, value_id: &str) -> Result<ConfigRo
     );
     attr.set(
         basic_feature::F_CHOICE_PARAMETERS,
-        IrValue::ChoiceParameters(vec![ChoiceParameterIr {
-            name: "Filter.State".into(),
-            value: pair,
-        }]),
+        IrValue::ChoiceParameters(vec![
+            ChoiceParameterIr {
+                name: "Filter.State".into(),
+                value: pair.clone(),
+            },
+            ChoiceParameterIr {
+                name: "Filter.States".into(),
+                value: TypedValueIr::FixedArray(vec![pair]),
+            },
+        ]),
     );
     catalog.children.push(attr);
     catalog_row(profile, &catalog)
@@ -304,6 +312,349 @@ fn full_export_keeps_objects_and_projects_only_the_missing_references() -> Resul
     Ok(())
 }
 
+fn value_owner(profile: ProfileId, kind: Kind) -> Result<(String, Brace)> {
+    let mut owner = object(kind, profile, OTHER, "Targets")?;
+    if kind == Kind::Enum {
+        let mut child = IrObject::new(Kind::EnumValue, LIVE);
+        child.set(F_NAME, IrValue::Str("Open".into()));
+        if profile == ProfileId::V8_5_1 {
+            child.set(
+                ibcmd_format_schema::enum_object::F_ENUM_VALUE_COLOR,
+                IrValue::Str("auto".into()),
+            );
+        }
+        owner.children.push(child);
+    }
+    let tree = encode_db_object_row(
+        &owner,
+        db_wire_spec(kind).unwrap(),
+        profile,
+        DbWriteCompat::Modern8_3_27,
+        &MapResolver::default(),
+    )?;
+    Ok((owner.generated_type("Ref").unwrap().type_id.clone(), tree))
+}
+
+fn predefined_body(version: InfobaseConfigSourceVersion, id: &str) -> Result<ConfigRow> {
+    use ibcmd_metadata_model::metadata_model::{bodies_predefined, xml::parse_element_tree};
+    let fixture = TestScratch::new("nested-predefined");
+    let path = fixture.join("Targets.xml");
+    let body_path = bodies_predefined::predefined_path(&path);
+    std::fs::create_dir_all(body_path.parent().unwrap())?;
+    let xml = format!(
+        r#"<PredefinedData><Item id="70000000-0000-4000-8000-000000000004">
+        <Name>Group</Name><IsFolder>true</IsFolder><ChildItems>
+        <Item id="{id}"><Name>Open</Name></Item></ChildItems></Item></PredefinedData>"#
+    );
+    std::fs::write(body_path, xml)?;
+    let owner =
+        parse_element_tree(b"<Catalog><Properties><Name>Targets</Name></Properties></Catalog>")?;
+    let body = bodies_predefined::predefined_row(
+        "Catalog",
+        &owner,
+        &path,
+        &DescriptorContext::standalone(version.as_str()),
+    )?
+    .unwrap();
+    Ok(descriptor_row(format!("{OTHER}.1c"), &body))
+}
+
+fn constant(profile: ProfileId, type_id: &str) -> Result<ConfigRow> {
+    let mut flag = object(Kind::Constant, profile, CONSTANT, "Flag")?;
+    flag.set(
+        basic_feature::F_TYPE,
+        IrValue::TypePattern(parse_row(br#"{"Pattern",{"N",10,0,0}}"#)?),
+    );
+    flag.set(
+        basic_feature::F_CHOICE_PARAMETERS,
+        IrValue::ChoiceParameters(vec![ChoiceParameterIr {
+            name: "Filter.State".into(),
+            value: TypedValueIr::StoredDesignTimeRef {
+                type_id: type_id.into(),
+                value_id: GONE.into(),
+            },
+        }]),
+    );
+    let tree = ibcmd_ir::brace_codec::encode_constant_row(&flag, profile, &MapResolver::default())?;
+    Ok(descriptor_row(CONSTANT.into(), &tree))
+}
+
+fn assert_catalog_import(xml: &str, profile: ProfileId, kind: Kind, type_id: &str) -> Result<()> {
+    use ibcmd_metadata_model::metadata_model::index::GeneratedType;
+    let mut context = DescriptorContext::standalone(profile.xml_version());
+    let name = format!("{}Ref.Targets", kind.xml_name());
+    context.index.generated_types.insert(
+        name.clone(),
+        GeneratedType {
+            name,
+            category: "Ref".into(),
+            type_id: type_id.into(),
+            value_id: NIL.into(),
+        },
+    );
+    let bytes = compile_descriptor(
+        "Catalog",
+        Path::new("Catalogs/Items.xml"),
+        xml.as_bytes(),
+        &context,
+    )?;
+    let stored = ibcmd_ir::db_object_codec::decode_db_object_row(
+        &parse_row(&bytes)?,
+        db_wire_spec(Kind::Catalog).unwrap(),
+        profile,
+        &MapResolver::default(),
+    )?;
+    let expected = TypedValueIr::StoredDesignTimeRef {
+        type_id: type_id.into(),
+        value_id: GONE.into(),
+    };
+    let attr = stored
+        .children
+        .iter()
+        .find(|child| child.uuid == ATTRIBUTE)
+        .unwrap();
+    assert_eq!(
+        attr.get(basic_feature::F_FILL_VALUE),
+        Some(&IrValue::TypedValue(expected.clone()))
+    );
+    let Some(IrValue::Characteristics(items)) = stored.get(basic_db_object::F_CHARACTERISTICS)
+    else {
+        panic!("missing characteristics")
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].types_filter_value, expected);
+    Ok(())
+}
+
+#[test]
+fn deleted_enum_and_nested_predefined_values_keep_both_ids() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        for kind in [Kind::Enum, Kind::Catalog] {
+            let (ty, tree) = value_owner(profile, kind)?;
+            let mut rows = vec![
+                configuration(
+                    version,
+                    &[
+                        ("Catalog", "Items", CATALOG),
+                        (kind.xml_name(), "Targets", OTHER),
+                        ("Constant", "Flag", CONSTANT),
+                    ],
+                )?,
+                descriptor_row(OTHER.into(), &tree),
+                catalog(profile, &ty, GONE)?,
+                constant(profile, &ty)?,
+            ];
+            if kind == Kind::Catalog {
+                rows.push(predefined_body(version, LIVE)?);
+            }
+            let model = full_model(version, &rows)?;
+            let live = if kind == Kind::Enum {
+                "Enum.Targets.EnumValue.Open"
+            } else {
+                "Catalog.Targets.Open"
+            };
+            let render = |value, context: &ExportContext| {
+                let row = catalog(profile, &ty, value)?;
+                export_descriptor("Catalog", &raw_row_text(&row)?, context)
+            };
+            assert!(render(LIVE, &model.context)?.contains(&format!(">{live}</FillValue>")));
+            let direct = render(GONE, &model.context)?;
+            let out = TestScratch::new("deleted-value");
+            dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+            let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
+            for tag in [
+                "xr:FillValue",
+                "FillValue",
+                "app:value",
+                "v8:Value",
+                "xr:TypesFilterValue",
+            ] {
+                let expected = format!(r#"<{tag} xsi:type="xr:DesignTimeRef">{ty}.{GONE}</{tag}>"#);
+                assert!(xml.contains(&expected), "{xml}");
+                assert!(direct.contains(&expected), "{direct}");
+            }
+            let flag = std::fs::read_to_string(out.join("Constants/Flag.xml"))?;
+            assert!(
+                flag.contains(&format!(">{ty}.{GONE}</app:value>")),
+                "{flag}"
+            );
+            assert_catalog_import(&xml, profile, kind, &ty)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selected_constant_refuses_deleted_values_even_with_the_owner_present() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    for (version, profile) in DIALECTS {
+        for kind in [Kind::Enum, Kind::Catalog] {
+            let (ty, tree) = value_owner(profile, kind)?;
+            let mut rows = vec![
+                configuration(
+                    version,
+                    &[
+                        (kind.xml_name(), "Targets", OTHER),
+                        ("Constant", "Flag", CONSTANT),
+                    ],
+                )?,
+                descriptor_row(OTHER.into(), &tree),
+                constant(profile, &ty)?,
+            ];
+            if kind == Kind::Catalog {
+                rows.push(predefined_body(version, LIVE)?);
+            }
+            let out = TestScratch::new("selected-constant");
+            let mut args = stream_args(&out.join("selected"), version)?;
+            args.file_names.push(CONSTANT.into());
+            let error = dump_config_with(&args, stream_hooks(snapshot(&rows)?)).unwrap_err();
+            assert_wrong_owner(error, kind);
+            assert!(!args.output_dir.join("Constants/Flag.xml").exists());
+        }
+    }
+    Ok(())
+}
+
+fn assert_wrong_owner(error: anyhow::Error, kind: Kind) {
+    let message = format!("{error:#}");
+    let expected = format!(
+        "design-time value {GONE} does not belong to {}.Targets",
+        kind.xml_name()
+    );
+    assert!(message.contains(&expected), "{message}");
+}
+
+#[test]
+fn missing_or_unreadable_lists_cannot_prove_a_value_absent() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let refuse = |kind: Kind, ty: &str, tree: &Brace, body: Option<ConfigRow>| -> Result<()> {
+            let mut rows = vec![
+                configuration(
+                    version,
+                    &[
+                        (kind.xml_name(), "Targets", OTHER),
+                        ("Constant", "Flag", CONSTANT),
+                    ],
+                )?,
+                descriptor_row(OTHER.into(), tree),
+                constant(profile, ty)?,
+            ];
+            rows.extend(body);
+            // Constants are checked before the body writer can reject a bad asset.
+            let out = TestScratch::new("unreadable-values");
+            let error = dump_table_rows_with_options(
+                &out, "Config", rows, false, false, false, true, version,
+            )
+            .err()
+            .expect("unverified value list");
+            assert_wrong_owner(error, kind);
+            assert!(!out.join("Constants/Flag.xml").exists());
+            Ok(())
+        };
+        let (ty, tree) = value_owner(profile, Kind::Enum)?;
+        // Keep the generated types and the header, lose just the value collection.
+        let raw = ibcmd_metadata_model::metadata_model::brace::serialize_row(&tree);
+        let text = String::from_utf8(raw)?;
+        let class = ibcmd_format_schema::enum_object::ENUM_VALUES_COLLECTION_CLASS;
+        assert!(text.contains(class));
+        let broken = parse_row(text.replace(class, TYPE).as_bytes())?;
+        refuse(Kind::Enum, &ty, &broken, None)?;
+
+        let (ty, tree) = value_owner(profile, Kind::Catalog)?;
+        for body in [
+            None,
+            Some(predefined_body(version, NIL)?),
+            Some(descriptor_row(format!("{OTHER}.1c"), &parse_row(b"{0}")?)),
+        ] {
+            refuse(Kind::Catalog, &ty, &tree, body)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn another_owners_nested_item_is_not_a_deleted_enum_value() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let (ty, tree) = value_owner(profile, Kind::Enum)?;
+        let mut body = predefined_body(version, GONE)?;
+        body.file_name = format!("{CATALOG}.1c");
+        let rows = vec![
+            configuration(
+                version,
+                &[("Catalog", "Items", CATALOG), ("Enum", "Targets", OTHER)],
+            )?,
+            descriptor_row(OTHER.into(), &tree),
+            body,
+            catalog(profile, &ty, GONE)?,
+        ];
+        assert_eq!(
+            full_model(version, &rows)?
+                .names()
+                .predefined_in("Catalog.Items", GONE),
+            Some("Open")
+        );
+        assert_catalog_omitted(version, rows)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn complete_enum_cannot_override_an_incomplete_name_pass() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let (ty, tree) = value_owner(profile, Kind::Enum)?;
+        let rows = vec![
+            configuration(
+                version,
+                &[
+                    ("Enum", "Targets", OTHER),
+                    ("Catalog", "Items", CATALOG),
+                    ("Constant", "Flag", CONSTANT),
+                ],
+            )?,
+            descriptor_row(OTHER.into(), &tree),
+            constant(profile, &ty)?,
+        ];
+        let out = TestScratch::new("missing-unrelated-owner");
+        let error =
+            dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)
+                .err()
+                .expect("incomplete name pass");
+        let message = format!("{error:#}");
+        let detail = format!("failed to decode 1 declared row, first Catalog {CATALOG}");
+        assert!(message.contains(&detail), "{message}");
+        assert_wrong_owner(error, Kind::Enum);
+        assert!(!out.join("Constants/Flag.xml").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn refusal_identifies_the_first_undecoded_declaration_and_count() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let rows = vec![
+            configuration(
+                version,
+                &[
+                    ("Catalog", "First", OTHER),
+                    ("Catalog", "Second", CATALOG),
+                    ("Subsystem", "Root", SUBSYSTEM),
+                ],
+            )?,
+            subsystem(profile, &[GONE])?,
+        ];
+        let out = TestScratch::new("incomplete-name-pass");
+        let error =
+            dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)
+                .err()
+                .expect("incomplete name pass");
+        let message = format!("{error:#}");
+        let detail = format!("failed to decode 2 declared rows, first Catalog {OTHER}");
+        assert!(message.contains(&detail), "{message}");
+        assert_missing_member(error, GONE);
+    }
+    Ok(())
+}
+
 #[test]
 fn direct_common_attribute_checks_only_the_content_target() -> Result<()> {
     for (version, profile) in DIALECTS {
@@ -320,7 +671,9 @@ fn direct_common_attribute_checks_only_the_content_target() -> Result<()> {
             export_descriptor("CommonAttribute", &bytes, context)
         };
         assert!(render("", &context).unwrap_err().to_string().contains(GONE));
-        context.names.set_absent_targets(Default::default(), true);
+        context
+            .names
+            .set_absent_targets(Default::default(), NamePass::Complete(Default::default()));
         assert_common(&render("", &context)?);
         assert!(
             render(GONE, &context)
@@ -328,9 +681,10 @@ fn direct_common_attribute_checks_only_the_content_target() -> Result<()> {
                 .to_string()
                 .contains(GONE)
         );
-        context
-            .names
-            .set_absent_targets([GONE.to_owned()].into(), true);
+        context.names.set_absent_targets(
+            [GONE.to_owned()].into(),
+            NamePass::Complete(Default::default()),
+        );
         assert!(render("", &context).unwrap_err().to_string().contains(GONE));
     }
     Ok(())
@@ -468,7 +822,7 @@ fn full_model(version: InfobaseConfigSourceVersion, rows: &[ConfigRow]) -> Resul
     let (audit, inputs) = audit_for_model(rows, true);
     let stored = rows.iter().map(|row| row.file_name.clone()).collect();
     let plan = ModelPlan::from_rows(rows, &audit.rows, version, true, inputs, Some(&stored));
-    ModelExport::build(plan, rows, &audit.rows, &[], None, None, None)
+    ModelExport::build(plan, rows, &audit.rows, rows, None, None, None)
 }
 
 fn assert_unknown_type(rows: &[ConfigRow], model: &ModelExport) -> Result<()> {

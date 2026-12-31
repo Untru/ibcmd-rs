@@ -79,8 +79,20 @@ pub struct NameIndex {
 struct AbsentTargets {
     /// Stored UUIDs, including unreadable rows.
     inventory: HashSet<String>,
-    /// Every declared row decoded its own identity and generated types.
-    name_pass_complete: bool,
+    pass: NamePass,
+}
+
+/// Evidence collected while decoding the full configuration's declared rows.
+#[derive(Debug)]
+pub enum NamePass {
+    /// Each row supplied its own identity and generated types. The set
+    /// contains only owners whose value lists were also read in full.
+    Complete(HashSet<String>),
+    Incomplete {
+        first_kind: &'static str,
+        first_uuid: String,
+        count: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -203,29 +215,45 @@ impl NameIndex {
 
     /// Take ownership of the full export's lowercase UUID inventory.
     /// Missing owners can hide both child identities and generated types.
-    pub fn set_absent_targets(&mut self, inventory: HashSet<String>, name_pass_complete: bool) {
-        self.absent_targets = Some(std::sync::Arc::new(AbsentTargets {
-            inventory,
-            name_pass_complete,
-        }));
+    pub fn set_absent_targets(&mut self, inventory: HashSet<String>, pass: NamePass) {
+        self.absent_targets = Some(std::sync::Arc::new(AbsentTargets { inventory, pass }));
+    }
+
+    pub(crate) fn name_pass_diagnostic(&self) -> String {
+        if let Some(NamePass::Incomplete {
+            first_kind,
+            first_uuid,
+            count,
+        }) = self.absent_targets.as_ref().map(|targets| &targets.pass)
+        {
+            let rows = if *count == 1 { "row" } else { "rows" };
+            return format!(
+                " (incomplete name pass, failed to decode {count} declared {rows}, first {first_kind} {first_uuid})"
+            );
+        }
+        String::new()
     }
 
     /// Called only after the ordinary name lookup missed.
     pub(crate) fn absent_object(&self, uuid: &str) -> Option<bool> {
         let targets = self.absent_targets.as_ref()?;
         Some(
-            targets.name_pass_complete
+            matches!(targets.pass, NamePass::Complete(_))
                 && !targets.inventory.contains(uuid)
                 && !self.known_reference_id(uuid),
         )
     }
 
     pub(crate) fn absent_type(&self, type_id: &str) -> bool {
+        !self.has_name(type_id) && self.absent_object(type_id) == Some(true)
+    }
+
+    pub(crate) fn absent_value(&self, owner: &str, value: &str) -> bool {
         self.absent_targets.as_ref().is_some_and(|targets| {
-            targets.name_pass_complete
-                && !targets.inventory.contains(type_id)
-                && !self.has_name(type_id)
-                && !self.known_reference_id(type_id)
+            matches!(&targets.pass, NamePass::Complete(owners) if owners.contains(owner))
+                && !targets.inventory.contains(value)
+                && !self.has_name(value)
+                && !self.known_reference_id(value)
         })
     }
 

@@ -17,12 +17,12 @@ use ibcmd_ir::md_header::IndexedHeaders;
 use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row};
 use ibcmd_metadata_model::metadata_model::export::names::{
     IndexComparison, compare, has_decoder, has_names, has_owned_names, may_own_objects,
-    owned_objects, predefined_items, predefined_suffix, root_kinds,
+    owned_objects, predefined_names_from_row, predefined_suffix, root_kinds, visit_root_members,
 };
 use ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue;
 use ibcmd_metadata_model::metadata_model::export::{
     CommonCommandDescriptor, DeferredDescriptor, ExportContext, IndexedDescriptor, NameIndex,
-    ObjectNames, PreparedConfiguration, decode_object, has_ir_codec, is_independent_leaf,
+    NamePass, ObjectNames, PreparedConfiguration, decode_object, has_ir_codec, is_independent_leaf,
     object_names, owned_object_names, prepare_independent_xml, qualify_prepared_names,
     try_decode_descriptor_ir, try_export_descriptor_xml, write_document,
 };
@@ -498,6 +498,49 @@ impl ModelPlan {
                 .all(|row| self.kind_of(&row.file_name).is_some())
     }
 
+    fn name_pass(
+        &self,
+        decoded: &std::collections::HashSet<&str>,
+        value_owners: std::collections::HashSet<String>,
+        raw: &HashMap<&str, &ConfigRow>,
+    ) -> Result<NamePass> {
+        let mut missing = self
+            .root
+            .iter()
+            .chain(self.kinds.keys())
+            .chain(self.owned.iter().map(|(_, _, id)| id))
+            .filter(|id| !decoded.contains(id.as_str()));
+        let Some(first) = missing.next() else {
+            return Ok(NamePass::Complete(value_owners));
+        };
+        let count = 1 + missing.count();
+        let mut first_uuid = first.clone();
+        // The top-level map is unordered. Only on failure, consult the
+        // original declarations to report the first one in stored order.
+        if count > 1 && self.kinds.contains_key(first) {
+            let root = self.root.as_deref().context("missing configuration root")?;
+            let row = raw.get(root).context("missing configuration row")?;
+            let tree = parse_row(&raw_row_text(row)?)?;
+            let mut found = None;
+            visit_root_members(&tree, &mut |_, id| {
+                if found.is_none() {
+                    let id = id.to_ascii_lowercase();
+                    if !decoded.contains(id.as_str()) {
+                        found = Some(id);
+                    }
+                }
+            });
+            if let Some(id) = found {
+                first_uuid = id;
+            }
+        }
+        Ok(NamePass::Incomplete {
+            first_kind: self.kind_of(&first_uuid).context("missing declared kind")?,
+            first_uuid,
+            count,
+        })
+    }
+
     /// The predefined-data bodies the index reads: `<owner>.<suffix>` of every
     /// top-level object whose kind stores predefined items.
     pub(super) fn predefined_body_file_names(&self) -> BTreeSet<String> {
@@ -846,7 +889,12 @@ impl ModelExport {
                                                 // index as in an ordinary export.
                                                 let checked_without_input = input.is_none()
                                                     && PreparedDescriptor::checked(kind);
-                                                if (selected || checked_without_input)
+                                                let check_values = plan.full_inventory.is_some()
+                                                    && kind
+                                                        == ibcmd_format_schema::enum_object::KIND;
+                                                if (selected
+                                                    || checked_without_input
+                                                    || check_values)
                                                     && !upgraded
                                                     && let Some((names, descriptor)) =
                                                         PreparedDescriptor::prepare(
@@ -936,6 +984,7 @@ impl ModelExport {
         // Recovered headers, inline child names and legacy indexes still
         // resolve references, but cannot vouch for a row's generated types.
         let mut decoded = std::collections::HashSet::new();
+        let mut enum_owners = Vec::new();
         let proves_identity = |id: &str, kind: &str, names: &ObjectNames| {
             plan.full_inventory.is_some()
                 && names.uuid.eq_ignore_ascii_case(id)
@@ -947,6 +996,9 @@ impl ModelExport {
                 Ok((names, prepared)) => {
                     if proves_identity(file_name, kind, &names) {
                         decoded.insert(file_name);
+                        if kind == ibcmd_format_schema::enum_object::KIND {
+                            enum_owners.push(file_name);
+                        }
                     }
                     *report.rows_by_kind.entry(kind.to_string()).or_default() += 1;
                     index.add(&names);
@@ -1224,6 +1276,20 @@ impl ModelExport {
             }
         }
 
+        // Header-only recovery can skip an absent collection. Only the
+        // indexed decoder required every enum value. Resolve deferred colors
+        // now that the names are available regardless of descriptor order.
+        let mut value_owners = std::collections::HashSet::new();
+        for id in enum_owners {
+            if let Some(row) = prepared_rows.get_mut(id)
+                && let PreparedDescriptor::Indexed(descriptor) = &mut row.descriptor
+                && descriptor.finish_enum_values(&index)
+                && let Some(owner) = index.name(id)
+            {
+                value_owners.insert(owner.to_owned());
+            }
+        }
+
         // Predefined items, from the bodies, under their owner's full name.
         let items = parallel::install_memory_bound_or_inline(|| {
             predefined_rows
@@ -1232,36 +1298,34 @@ impl ModelExport {
                     let (owner, suffix) = row.file_name.split_once('.')?;
                     let kind = *plan.kinds.get(owner)?;
                     (predefined_suffix(kind) == Some(suffix)).then_some(())?;
-                    let text = raw_row_text(row).ok()?;
-                    if text.is_empty() {
-                        return None;
-                    }
-                    let body = parse_row(&text).ok()?;
-                    Some((owner, predefined_items(kind, &body).ok()?))
+                    let names =
+                        raw_row_text(row).and_then(|text| predefined_names_from_row(kind, &text));
+                    Some((owner, names))
                 })
                 .collect::<Vec<_>>()
         });
-        report.predefined_bodies = items.len();
-        for (owner, owner_items) in items {
+        for (owner, result) in items {
+            let Ok(names) = result else {
+                // A failed or missing body contributes no proof of absence.
+                continue;
+            };
+            report.predefined_bodies += 1;
             let Some(owner) = index.name(owner).map(str::to_string) else {
                 continue;
             };
-            for (uuid, name) in owner_items {
+            for (uuid, name) in names.items {
                 index.insert_predefined(&owner, &uuid, &name);
+            }
+            if names.complete && plan.full_inventory.is_some() {
+                value_owners.insert(owner);
             }
         }
 
         if extension_context.is_none()
             && let Some(inventory) = plan.full_inventory.take()
         {
-            let complete = plan.has_root()
-                && plan
-                    .root
-                    .iter()
-                    .chain(plan.kinds.keys())
-                    .chain(plan.owned.iter().map(|(_, _, id)| id))
-                    .all(|id| decoded.contains(id.as_str()));
-            index.set_absent_targets(inventory, complete);
+            let pass = plan.name_pass(&decoded, value_owners, &raw_by_name)?;
+            index.set_absent_targets(inventory, pass);
         }
 
         drop(decoded);
