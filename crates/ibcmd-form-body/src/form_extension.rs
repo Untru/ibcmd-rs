@@ -143,6 +143,16 @@ pub struct FormAdoption {
 }
 
 impl FormAdoption {
+    /// The embedded base spells call types on both commands and events.
+    pub fn for_base_form() -> Self {
+        Self {
+            stored_events: Vec::new(),
+            event_blocks: Default::default(),
+            command_call_type: Some(CALL_TYPES[0]),
+            base_form: None,
+        }
+    }
+
     /// Hands every event handler of the form's model its call type, and every
     /// command handler the form's: the writer then spells `callType` where
     /// the model says so.
@@ -252,10 +262,7 @@ pub fn adoption_without_base_form(layout: &str) -> Result<FormAdoption> {
     }
     Ok(FormAdoption {
         stored_events,
-        event_blocks: Default::default(),
-        // `Before`.
-        command_call_type: Some(CALL_TYPES[0]),
-        base_form: None,
+        ..FormAdoption::for_base_form()
     })
 }
 

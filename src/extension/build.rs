@@ -1909,14 +1909,26 @@ mod tests {
             assert_eq!(compare(&source, &adopted)?, status == "Adopted");
             assert_eq!(compare(&source, &own)?, status == "Own");
         }
-        let with_base = |xml: &str| {
-            xml.replace("</Form>", r#"<BaseForm version="2.22"><Events><Event name="OnOpen">BaseOpen</Event></Events></BaseForm></Form>"#)
+        let with_base = |xml: &str, events: &str, actions: &str| {
+            let base = format!(
+                r#"<BaseForm version="2.22"><Events>{events}</Events><Commands><Command name="BaseRun" id="2">{actions}</Command></Commands></BaseForm>"#
+            );
+            xml.replace("</Form>", &format!("{base}</Form>"))
         };
-        assert!(compare(&with_base(&source), &with_base(&adopted))?);
-        assert!(!compare(
-            &with_base(&source),
-            &with_base(&adopted).replace("BaseOpen", "Other")
-        )?);
+        let source = with_base(
+            &source,
+            r#"<Event name="OnOpen">Old</Event><Event name="OnOpen">BaseOpen</Event>"#,
+            "<Action>Old</Action><Action>Keep</Action>",
+        );
+        let expected = with_base(
+            &adopted,
+            r#"<Event name="OnOpen" callType="Before">BaseOpen</Event>"#,
+            r#"<Action callType="Before">Keep</Action>"#,
+        );
+        assert!(compare(&source, &expected)?);
+        for handler in ["BaseOpen", "Keep"] {
+            assert!(!compare(&source, &expected.replace(handler, "Other"))?);
+        }
         Ok(())
     }
 

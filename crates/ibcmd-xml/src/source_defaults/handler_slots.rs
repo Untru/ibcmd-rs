@@ -1,5 +1,5 @@
 //! Compare the expected form with the platform's exported handler lists.
-//! Preserve BaseForm and any collection with unknown handler content.
+//! Preserve any collection with unknown handler content.
 
 use super::*;
 use ibcmd_form_schema::embedded_spreadsheet::FORM_NAMESPACE;
@@ -76,7 +76,7 @@ impl HandlerList {
 }
 
 fn event_owner(tag: &str) -> bool {
-    matches!(tag, "Form" | "Column") || FormControlKind::from_xml_tag(tag).is_some()
+    matches!(tag, "Form" | "BaseForm" | "Column") || FormControlKind::from_xml_tag(tag).is_some()
 }
 
 // Only descend along form paths. Every ancestor already has the form's
@@ -87,7 +87,9 @@ fn form_child(parent: &str, child: &XmlElement) -> bool {
     }
     let tag = child.name().raw();
     match (parent, tag) {
-        ("Form", "Commands" | "AutoCommandBar") | ("Commands", "Command") => true,
+        ("Form", "BaseForm")
+        | ("Form" | "BaseForm", "Commands" | "AutoCommandBar")
+        | ("Commands", "Command") => true,
         ("ChildItems", _) => FormControlKind::from_xml_tag(tag).is_some(),
         ("Table", "Columns") | ("Columns", "Column") => true,
         (_, "ChildItems" | "Events") => event_owner(parent),
@@ -99,7 +101,7 @@ fn form_child(parent: &str, child: &XmlElement) -> bool {
             | "SearchStringAddition"
             | "ViewStatusAddition"
             | "SearchControlAddition",
-        ) => parent != "Form" && event_owner(parent),
+        ) => !matches!(parent, "Form" | "BaseForm") && event_owner(parent),
         _ => false,
     }
 }

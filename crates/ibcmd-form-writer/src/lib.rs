@@ -3401,14 +3401,6 @@ pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
     !adopted && crate::form::load_8_5_1::is_xml_2_22_form(form_xml)
 }
 
-#[derive(Clone, Copy, Default)]
-enum CommandLayout {
-    #[default]
-    TwoSlots,
-    LastAction,
-    BaseSnapshot,
-}
-
 /// The keyed property bag of the form's `{50,…}` root record.
 ///
 /// Which keys a form carries is decided by the class of its main attribute,
@@ -3422,7 +3414,7 @@ enum CommandLayout {
 #[derive(Default)]
 pub(crate) struct RootPatchDefaults {
     adopted_form: bool,
-    command_layout: CommandLayout,
+    one_slot_commands: bool,
     anonymous_skeleton_services: bool,
     native_8_5_layout: bool,
     empty_group_list: bool,
@@ -3458,11 +3450,7 @@ impl RootPatchDefaults {
     }
 
     fn with_command_slots(mut self, form_xml: &[u8], adopted: bool) -> Self {
-        self.command_layout = if commands_keep_one_slot(form_xml, adopted) {
-            CommandLayout::LastAction
-        } else {
-            CommandLayout::TwoSlots
-        };
+        self.one_slot_commands = commands_keep_one_slot(form_xml, adopted);
         self
     }
 
@@ -7544,7 +7532,7 @@ fn format_native_form_body_with_bindings(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
-    let command_layout = defaults.command_layout;
+    let one_slot_commands = defaults.one_slot_commands;
     let root_bag = native_root_property_bag(
         properties,
         &bindings.attributes,
@@ -7825,21 +7813,10 @@ fn format_native_form_body_with_bindings(
             .actions
             .iter()
             .map(|(call_type, handler)| (*call_type, handler.as_str()));
-        let actions = match (command_layout, command.actions.as_slice()) {
-            // BaseForm is an export. Its two live slots have no callType
-            // attributes, so their position is the only remaining distinction.
-            (CommandLayout::BaseSnapshot, [(None, primary), (None, after)])
-                if !primary.is_empty() && !after.is_empty() =>
-            {
-                ibcmd_form_schema::FormHandlerSlots::with_after(
-                    Some((FormCommandActionCallType::Before, primary.as_str())),
-                    after.as_str(),
-                )
-            }
-            (CommandLayout::LastAction, _) => {
-                ibcmd_form_schema::FormHandlerSlots::from_last_action(actions)
-            }
-            _ => ibcmd_form_schema::FormHandlerSlots::from_command_actions(actions),
+        let actions = if one_slot_commands {
+            ibcmd_form_schema::FormHandlerSlots::from_last_action(actions)
+        } else {
+            ibcmd_form_schema::FormHandlerSlots::from_command_actions(actions)
         };
         commands.push_str(
             &ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {

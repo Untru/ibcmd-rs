@@ -1,4 +1,4 @@
-//! All 1080 native answers: stored slots, exported document and source projection.
+//! All 1188 native answers: stored slots, exported document and source projection.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,6 +61,10 @@ impl Cell {
         self.form == "extension"
     }
 
+    fn base(&self) -> bool {
+        matches!(self.holder.as_str(), "base command" | "base OnOpen")
+    }
+
     fn url_input(&self) -> &[Binding] {
         self.url_processing.as_ref().map_or(&[], |r| &r.input)
     }
@@ -71,8 +75,8 @@ impl Cell {
 
     fn event_name(&self) -> Option<&'static str> {
         match self.holder.as_str() {
-            "command" => None,
-            "form OnOpen" => Some(FORM_EVENT),
+            "command" | "base command" => None,
+            "form OnOpen" | "base OnOpen" => Some(FORM_EVENT),
             "field OnChange" => Some("OnChange"),
             "field StartChoice" => Some("StartChoice"),
             "tooltip Click" => Some("Click"),
@@ -161,12 +165,21 @@ fn form_xml(version: &str, cell: &Cell, input: &[Binding], url: &[Binding]) -> S
         ),
         Some(_) => String::new(),
     };
-    let base = if cell.extension() {
-        format!(
-            "<BaseForm version=\"{version}\"><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/><Attributes/></BaseForm>"
+    let (events, commands, base) = if cell.base() {
+        let base = format!(
+            r#"<BaseForm version="{version}"><AutoCommandBar name="FormCommandBar" id="-1"/>{events}{commands}</BaseForm>"#
+        );
+        (String::new(), String::new(), base)
+    } else if cell.extension() {
+        (
+            events,
+            commands,
+            format!(
+                "<BaseForm version=\"{version}\"><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/><Attributes/></BaseForm>"
+            ),
         )
     } else {
-        String::new()
+        (events, commands, String::new())
     };
     format!(
         r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="{version}"><AutoCommandBar name="FormCommandBar" id="-1"/>{events}{commands}{base}</Form>"#
@@ -189,7 +202,13 @@ fn compile(cell: &Cell, xml: &str, context: &str) -> ParsedFormBodyBlob {
     }
     let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)
         .unwrap_or_else(|error| panic!("{context} cannot be compiled: {error:#}\n{xml}"));
-    parse_form_body_plain(&body)
+    let own = parse_form_body_plain(&body)
+        .unwrap_or_else(|error| panic!("{context} does not parse: {error:#}"));
+    if !cell.base() {
+        return own;
+    }
+    let slot = ibcmd_form_body::adopted_base_record_slot(&own).expect("stored BaseForm");
+    parse_form_body_plain(own.trailing[slot].trim())
         .unwrap_or_else(|error| panic!("{context} does not parse: {error:#}"))
 }
 
@@ -335,7 +354,7 @@ fn each_row(mut check: impl FnMut(&Cell, &str, &Row, &str)) {
             }
         }
     }
-    assert_eq!(walked, 1080);
+    assert_eq!(walked, 1188);
 }
 
 #[test]
@@ -369,7 +388,7 @@ fn every_command_row_is_stored_as_measured() {
         }
         walked += 1;
     });
-    assert_eq!(walked, 240);
+    assert_eq!(walked, 294);
 }
 
 #[test]
@@ -442,7 +461,7 @@ fn every_event_row_is_stored_as_measured() {
         assert_eq!(members, block, "{context}: complete stored event block");
         assert_eq!(bindings.unwrap(), expected, "{context}");
     });
-    assert_eq!(walked, 840);
+    assert_eq!(walked, 894);
 }
 
 #[test]
@@ -490,8 +509,12 @@ fn every_row_is_exported_as_measured() {
     each_row(|cell, version, row, context| {
         let readback = |input: &[Binding], url: &[Binding]| {
             let body = compile(cell, &form_xml(version, cell, input, url), context);
-            let adoption = (cell.extension() || cell.form == "nobase")
-                .then(|| adoption_without_base_form(&body.layout).unwrap());
+            let adoption = if cell.base() {
+                Some(FormAdoption::for_base_form())
+            } else {
+                (cell.extension() || cell.form == "nobase")
+                    .then(|| adoption_without_base_form(&body.layout).unwrap())
+            };
             export(&body, adoption.as_ref(), context)
         };
         let key = (cell.form.clone(), cell.holder.clone(), version.to_owned());
@@ -658,7 +681,7 @@ fn projection_leaves_foreign_and_misplaced_handler_lists_intact() {
         r#"<Payload><Commands><Command><Action/></Command></Commands></Payload>"#,
         r#"<Commands><Command xmlns="urn:other"><Action/></Command></Commands>"#,
         r#"<Commands><Command><Action xmlns="urn:other"/></Command></Commands>"#,
-        r#"<BaseForm><Events><Event name="X"/></Events></BaseForm>"#,
+        r#"<BaseForm xmlns="urn:other"><Events><Event name="X"/></Events></BaseForm>"#,
     ] {
         let source = format!(
             r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{payload}</Form>"#

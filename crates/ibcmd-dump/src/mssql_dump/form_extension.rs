@@ -93,12 +93,7 @@ pub(super) fn form_adoption(
     };
     // The base form's own handlers are interceptors too (fixture
     // `adopted/form_events`: every event of the base form says `Before`).
-    let base_adoption = FormAdoption {
-        stored_events: Vec::new(),
-        event_blocks: Default::default(),
-        command_call_type: None,
-        base_form: None,
-    };
+    let base_adoption = FormAdoption::for_base_form();
     let base_xml = match extract_form_body_xml_from_body_detailed_timed(
         &base,
         context,

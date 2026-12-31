@@ -14,6 +14,8 @@
 //! On each build, 100 forms of each kind confirmed that an adopted form
 //! without BaseForm behaves like one with BaseForm and an extension's own
 //! form follows the ordinary rule, including one slot per command on 8.5.4.
+//! On each build, 18 command and 18 OnOpen probes inside BaseForm confirmed
+//! the same two-slot rule as on the adopted form itself.
 //! ExtendedTooltip events follow the same slot rule as other events.
 
 /// The stored call type of a primary `ChangeAndValidate` command action.

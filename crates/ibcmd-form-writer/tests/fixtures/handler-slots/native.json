@@ -508,6 +508,56 @@
         {"input": [["After", "First"], ["Before", ""]], "stored": {"handler": "", "code": 0, "later": [["First", 1]]}, "export": [[null, "First"]]},
         {"input": [["After", "First"], ["After", ""]], "stored": {"handler": "", "code": 0, "later": [["First", 1]]}, "export": [[null, "First"]]}
       ]
+    },
+    {
+      "form": "extension",
+      "holder": "base command",
+      "xmlVersions": ["2.20", "2.21", "2.22"],
+      "rows": [
+        {"input": [[null, "BaseFirst"]], "stored": {"handler": "BaseFirst", "code": 0, "later": []}, "export": [["Before", "BaseFirst"]]},
+        {"input": [[null, "BaseFirst"], [null, "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 0, "later": []}, "export": [["Before", "BaseSecond"]]},
+        {"input": [[null, "BaseFirst"], [null, "BaseSecond"], [null, "BaseThird"]], "stored": {"handler": "BaseThird", "code": 0, "later": []}, "export": [["Before", "BaseThird"]]},
+        {"input": [[null, "BaseFirst"], [null, "BaseFirst"]], "stored": {"handler": "BaseFirst", "code": 0, "later": []}, "export": [["Before", "BaseFirst"]]},
+        {"input": [[null, "BaseFirst"], [null, ""]], "stored": {"handler": "", "code": 0, "later": []}, "export": []},
+        {"input": [[null, ""], [null, "BaseFirst"]], "stored": {"handler": "BaseFirst", "code": 0, "later": []}, "export": [["Before", "BaseFirst"]]},
+        {"input": [[null, "BaseFirst"], ["After", "BaseSecond"]], "stored": {"handler": "BaseFirst", "code": 0, "later": [["BaseSecond", 1]]}, "export": [["Before", "BaseFirst"], ["After", "BaseSecond"]]},
+        {"input": [["After", "BaseFirst"], [null, "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 0, "later": [["BaseFirst", 1]]}, "export": [["Before", "BaseSecond"], ["After", "BaseFirst"]]},
+        {"input": [[null, "BaseFirst"], ["Override", "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 2, "later": []}, "export": [["Override", "BaseSecond"]]},
+        {"input": [["Before", "BaseFirst"], ["After", "BaseSecond"]], "stored": {"handler": "BaseFirst", "code": 0, "later": [["BaseSecond", 1]]}, "export": [["Before", "BaseFirst"], ["After", "BaseSecond"]]},
+        {"input": [["After", "BaseFirst"], ["Before", "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 0, "later": [["BaseFirst", 1]]}, "export": [["Before", "BaseSecond"], ["After", "BaseFirst"]]},
+        {"input": [["After", "BaseFirst"]], "stored": {"handler": "", "code": 0, "later": [["BaseFirst", 1]]}, "export": [["After", "BaseFirst"]]},
+        {"input": [["Before", "BaseFirst"], ["Before", "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 0, "later": []}, "export": [["Before", "BaseSecond"]]},
+        {"input": [["Before", "BaseFirst"], ["Override", "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 2, "later": []}, "export": [["Override", "BaseSecond"]]},
+        {"input": [["Override", "BaseFirst"], ["After", "BaseSecond"]], "stored": {"handler": "BaseFirst", "code": 2, "later": [["BaseSecond", 1]]}, "export": [["Override", "BaseFirst"], ["After", "BaseSecond"]]},
+        {"input": [["ChangeAndValidate", "BaseFirst"], ["After", "BaseSecond"]], "stored": {"handler": "BaseFirst", "code": 3, "later": [["BaseSecond", 1]]}, "export": [["ChangeAndValidate", "BaseFirst"], ["After", "BaseSecond"]]},
+        {"input": [["Before", "BaseFirst"], ["After", "BaseSecond"], ["After", "BaseThird"]], "stored": {"handler": "BaseFirst", "code": 0, "later": [["BaseThird", 1]]}, "export": [["Before", "BaseFirst"], ["After", "BaseThird"]]},
+        {"input": [], "stored": {"handler": "", "code": 0, "later": []}, "export": []}
+      ]
+    },
+    {
+      "form": "extension",
+      "holder": "base OnOpen",
+      "xmlVersions": ["2.20", "2.21", "2.22"],
+      "rows": [
+        {"input": [[null, "BaseFirst"]], "stored": {"handler": "BaseFirst", "code": 0, "later": []}, "export": [["Before", "BaseFirst"]]},
+        {"input": [[null, "BaseFirst"], [null, "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 0, "later": []}, "export": [["Before", "BaseSecond"]]},
+        {"input": [[null, "BaseFirst"], [null, "BaseSecond"], [null, "BaseThird"]], "stored": {"handler": "BaseThird", "code": 0, "later": []}, "export": [["Before", "BaseThird"]]},
+        {"input": [[null, "BaseFirst"], [null, "BaseFirst"]], "stored": {"handler": "BaseFirst", "code": 0, "later": []}, "export": [["Before", "BaseFirst"]]},
+        {"input": [[null, "BaseFirst"], [null, ""]], "stored": {"handler": "BaseFirst", "code": 0, "later": []}, "export": [["Before", "BaseFirst"]]},
+        {"input": [[null, ""], [null, "BaseFirst"]], "stored": {"handler": "BaseFirst", "code": 0, "later": []}, "export": [["Before", "BaseFirst"]]},
+        {"input": [[null, "BaseFirst"], ["After", "BaseSecond"]], "stored": {"handler": "BaseFirst", "code": 0, "later": [["BaseSecond", 1]]}, "export": [["Before", "BaseFirst"], ["After", "BaseSecond"]]},
+        {"input": [["After", "BaseFirst"], [null, "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 0, "later": [["BaseFirst", 1]]}, "export": [["Before", "BaseSecond"], ["After", "BaseFirst"]]},
+        {"input": [[null, "BaseFirst"], ["Override", "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 2, "later": []}, "export": [["Override", "BaseSecond"]]},
+        {"input": [["Before", "BaseFirst"], ["After", "BaseSecond"]], "stored": {"handler": "BaseFirst", "code": 0, "later": [["BaseSecond", 1]]}, "export": [["Before", "BaseFirst"], ["After", "BaseSecond"]]},
+        {"input": [["After", "BaseFirst"], ["Before", "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 0, "later": [["BaseFirst", 1]]}, "export": [["Before", "BaseSecond"], ["After", "BaseFirst"]]},
+        {"input": [["After", "BaseFirst"]], "stored": {"handler": "", "code": 0, "later": [["BaseFirst", 1]]}, "export": [["After", "BaseFirst"]]},
+        {"input": [["Before", "BaseFirst"], ["Before", "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 0, "later": []}, "export": [["Before", "BaseSecond"]]},
+        {"input": [["Before", "BaseFirst"], ["Override", "BaseSecond"]], "stored": {"handler": "BaseSecond", "code": 2, "later": []}, "export": [["Override", "BaseSecond"]]},
+        {"input": [["Override", "BaseFirst"], ["After", "BaseSecond"]], "stored": {"handler": "BaseFirst", "code": 2, "later": [["BaseSecond", 1]]}, "export": [["Override", "BaseFirst"], ["After", "BaseSecond"]]},
+        {"input": [["ChangeAndValidate", "BaseFirst"], ["After", "BaseSecond"]], "stored": {"handler": "BaseFirst", "code": 3, "later": [["BaseSecond", 1]]}, "export": [["ChangeAndValidate", "BaseFirst"], ["After", "BaseSecond"]]},
+        {"input": [["Before", "BaseFirst"], ["After", "BaseSecond"], ["After", "BaseThird"]], "stored": {"handler": "BaseFirst", "code": 0, "later": [["BaseThird", 1]]}, "export": [["Before", "BaseFirst"], ["After", "BaseThird"]]},
+        {"input": [], "stored": null, "export": []}
+      ]
     }
   ]
 }
