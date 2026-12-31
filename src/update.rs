@@ -188,6 +188,13 @@ pub fn plan(
     if old.is_empty() {
         return Err("the index records no versions".to_owned());
     }
+    // An incremental export drops unchanged bodies and removes old files for
+    // changed ones. Check the whole archive while all its rows are available.
+    if let Some((_, blob)) = entries.iter().find(|(name, _)| name == "versions") {
+        let names = entries.iter().map(|(name, _)| name.clone()).collect();
+        crate::mssql_dump::validate_cf_inventory(blob, &names)
+            .map_err(|error| format!("{error:#}"))?;
+    }
     let new = stored_config_versions(entries).ok_or("the file records no versions")?;
     let old_ids = old.keys().collect::<BTreeSet<_>>();
     let new_ids = new.keys().collect::<BTreeSet<_>>();
@@ -240,7 +247,13 @@ pub fn update_incrementally(
     let is_extension = entries.iter().any(|(name, _)| name == "configinfo")
         && !entries.iter().any(|(name, _)| name == "root");
     let report = if is_extension {
-        crate::extension::export_entries_to_source(profile, entries, scratch, true, source_version)?
+        crate::extension::export_entries_to_source(
+            profile,
+            entries,
+            scratch,
+            false,
+            source_version,
+        )?
     } else {
         crate::mssql_dump::export_cf_update_to_source(
             profile,

@@ -252,7 +252,7 @@ pub(super) struct ModelPlan {
     version: String,
     compatibility_mode: Option<String>,
     compat: Compat,
-    /// Only a full main export can rule out stored but unreadable targets.
+    /// Main configuration rows checked against their own versions inventory.
     full_inventory: Option<std::collections::HashSet<String>>,
     /// The configuration's own row.
     root: Option<String>,
@@ -1320,7 +1320,7 @@ impl ModelExport {
         if extension_context.is_none()
             && let Some(inventory) = plan.full_inventory.take()
         {
-            // Only the complete header inventory distinguishes an empty list
+            // Only a verified inventory distinguishes an empty list
             // from a body that was present but skipped or unreadable.
             for (uuid, kind) in &plan.kinds {
                 if let Some(suffix) = predefined_suffix(kind)
@@ -2795,9 +2795,7 @@ mod tests {
             }
             rows.push(absent_references::configuration(version, &members)?);
             let out = TestScratch::new("ir-1481-publication");
-            let report = dump_table_rows_with_options(
-                &out, "Config", rows, false, false, false, true, version,
-            )?;
+            let report = absent_references::dump_full_rows(&out, rows, version)?;
             assert_eq!(report.metadata_xml_rows, members.len() + 1);
             let written = std::fs::read_to_string(out.join(constant))?;
             let expected = if valid { violet } else { foreign_pair.as_str() };
