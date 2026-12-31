@@ -206,25 +206,34 @@ fn xml_2_21_bootstraps_into_the_cf_8_5_saved() {
     export_v85(&original, &tree);
 
     let built = scratch.join("built.cf");
-    let report = ok(&ibcmd_rs(&[
-        "cf".as_ref(),
-        "bootstrap".as_ref(),
-        "--base-free".as_ref(),
-        "--platform".as_ref(),
-        "8.5.1.1150".as_ref(),
-        tree.as_os_str(),
-        built.as_os_str(),
-    ]));
-    assert_eq!(report["source_version"], "2.21");
-    assert_eq!(report["target_profile"], "platform-8.5.1.1150");
-    assert_eq!(report["revision"], "format15");
+    let newer = scratch.join("1621.cf");
+    for (platform, archive) in [("8.5.1.1150", &built), ("8.5.1.1621", &newer)] {
+        let report = ok(&ibcmd_rs(&[
+            "cf".as_ref(),
+            "bootstrap".as_ref(),
+            "--base-free".as_ref(),
+            "--platform".as_ref(),
+            platform.as_ref(),
+            tree.as_os_str(),
+            archive.as_os_str(),
+        ]));
+        assert_eq!(report["source_version"], "2.21");
+        assert_eq!(report["target_profile"], "platform-8.5.1.1150");
+        assert_eq!(report["revision"], "format15");
 
-    // (a) the built file exports to the same tree
-    let rebuilt = scratch.join("rebuilt");
-    export_v85(&built, &rebuilt);
-    assert_same_tree(&tree, &rebuilt);
+        let rebuilt = scratch.join(format!("rebuilt-{platform}"));
+        ok(&ibcmd_rs(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            archive.as_os_str(),
+            rebuilt.as_os_str(),
+            "--platform".as_ref(),
+            platform.as_ref(),
+        ]));
+        assert_same_tree(&tree, &rebuilt);
+    }
 
-    // (b) the platform's records
+    // The platform's records
     let (theirs, ours) = (records(&original), records(&built));
     assert_eq!(
         theirs.keys().collect::<Vec<_>>(),
@@ -586,6 +595,13 @@ fn file_854_cf_profile_selects_native_loadable_container() {
         (
             "build",
             "8.5.4.2072",
+            &[][..],
+            "format15",
+            "platform-8.5.4.2072",
+        ),
+        (
+            "release-profile",
+            "8.5.4.2145",
             &[][..],
             "format15",
             "platform-8.5.4.2072",

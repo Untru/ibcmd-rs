@@ -1864,9 +1864,12 @@ mod tests {
         assert_eq!(default.xml_dialect().to_string(), "2.20");
         assert_eq!(default.version_axes().platform_build(), None);
 
-        // The explicit mapping of the platform registry: 8.3.x -> 2.20,
-        // 8.5.x -> 2.21.
-        for (build, xml) in [("8.5.1.1150", "2.21"), ("8.3.27.2214", "2.20")] {
+        for (build, xml) in [
+            ("8.3.27.2214", "2.20"),
+            ("8.5.1.1150", "2.21"),
+            ("8.5.1.1621", "2.21"),
+            ("8.5.4.2145", "2.22"),
+        ] {
             let platform_only = Some(serde_json::json!({
                 "ibcmd-rs": { "platform-version": build }
             }));

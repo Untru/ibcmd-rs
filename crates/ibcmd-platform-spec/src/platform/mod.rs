@@ -4,7 +4,7 @@
 //!
 //! One place answers "what does platform X do":
 //!
-//! - its XML format: 8.3.x reads and writes 2.20, 8.5.x 2.21
+//! - its XML format: 8.3.27 uses 2.20, 8.5.1 uses 2.21 and 8.5.4 uses 2.22
 //!   ([`PlatformSpec::xml_version`]);
 //! - the stored layout of its managed forms and of the colours and fonts of
 //!   other rows: the 8.3 one, or the one 8.5.1 introduced
@@ -14,9 +14,10 @@
 //! - whether direct MSSQL activation is evidenced for it
 //!   ([`PlatformSpec::live_activation`]).
 //!
-//! The builds and what they declare live in `profiles/platform/*.json`: the
-//! bundled profiles `profile_registry` compiles in, whose MSSQL write
-//! capabilities `MssqlNativePlatformProfile` checks. The `ibcmd-platform`
+//! Builds verified only for the release format inherit its settings in
+//! `ibcmd-platform` and have no native profile. `MssqlNativePlatformProfile`
+//! checks the MSSQL write capabilities of the profiles bundled from
+//! `profiles/platform/*.json` by `profile_registry`. The `ibcmd-platform`
 //! crate reads the same declarations -- the constants `platform.xml_format`,
 //! `platform.form_layout` and `platform.feature.<name>` -- instead of
 //! repeating them in code, and owns the registry of builds and releases; its
@@ -74,7 +75,7 @@ pub use ibcmd_platform::{
 };
 
 /// Help text of the `--platform` flag.
-pub const PLATFORM_FLAG_HELP: &str = "Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21";
+pub const PLATFORM_FLAG_HELP: &str = "Platform release or exact build. XML 2.20 for 8.3.27, 2.21 for 8.5.1 and 2.22 for 8.5.4. Builds 8.5.1.1621 and 8.5.4.2145 use their release formats only.";
 
 /// One portable platform with what the root adds to it.
 struct Entry {
@@ -223,8 +224,7 @@ impl PlatformSpec {
         self.entry.platform
     }
 
-    /// The XML format the platform reads and writes: 2.20 for 8.3.x, 2.21 for
-    /// 8.5.x.
+    /// The XML format the platform reads and writes.
     pub fn xml_version(&self) -> InfobaseConfigSourceVersion {
         self.entry.xml
     }

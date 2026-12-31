@@ -1080,6 +1080,10 @@ mod tests {
                 .require_config_apply_dynamic_supported()
                 .is_err()
         );
+        for build in ["8.5.1.1621", "8.5.4.2145"] {
+            let error = profile_of(crate::platform::parse(build).unwrap()).unwrap_err();
+            assert!(error.to_string().contains(build), "{error}");
+        }
         assert!(crate::platform::parse("8.5.1.1151").is_err());
     }
 
