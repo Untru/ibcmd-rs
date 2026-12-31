@@ -50,7 +50,7 @@ mod source_seam_tests;
 use ibcmd_form_writer::{
     ALWAYS_USED_CONSTANTS_CLEAR, ALWAYS_USED_CONSTANTS_SOURCE, NATIVE_ZERO_UUID,
     StyleBodyReference, compact_1c_value, format_1c_synonyms, format_schedule_date,
-    format_schedule_time, format_style_body_color_value, one_c_values_equal_ignoring_ws,
+    format_schedule_time, one_c_values_equal_ignoring_ws,
     pack_form_body_blob_from_form_xml_base_free_through, pack_form_body_blob_from_form_xml_through,
     parse_optional_xml_bool, parse_xml_bool_text, path_ends_with, resolve_style_body_reference,
     style_body_key_for_name, style_body_ref_key, style_body_standard_code_for_name, xml_attrs_map,
@@ -1894,11 +1894,22 @@ fn style_body_ref_node(
     expected: Option<ibcmd_1c_vocab::style_item::Kind>,
     source: Option<&MetadataSourceContext>,
 ) -> Result<StyleNode> {
-    let reference = resolve_style_body_reference(
-        reference,
-        expected,
-        source.map(|source| source as &dyn MetadataSource),
-    )?;
+    use ibcmd_schema::metadata_storage_facts::StyleBodyLayout;
+    let reference = if expected == Some(ibcmd_1c_vocab::style_item::Kind::Color)
+        && let Some(id) = reference.strip_prefix(StyleBodyLayout::COLOR_UUID_PREFIX)
+    {
+        let uuid = normalize_uuid_text(id)?;
+        if uuid == NATIVE_ZERO_UUID || !id.eq_ignore_ascii_case(&uuid) {
+            anyhow::bail!("invalid Style colour reference: {reference}");
+        }
+        StyleBodyReference::Custom(uuid)
+    } else {
+        resolve_style_body_reference(
+            reference,
+            expected,
+            source.map(|source| source as &dyn MetadataSource),
+        )?
+    };
     let values = match reference {
         StyleBodyReference::Standard(code) => vec![StyleNode::token(code.to_string())],
         StyleBodyReference::Custom(uuid) => vec![StyleNode::token("0"), StyleNode::token(uuid)],
@@ -1983,6 +1994,7 @@ fn style_body_brand_node(
 }
 
 fn style_body_color_node(value: &str, source: Option<&MetadataSourceContext>) -> Result<StyleNode> {
+    use ibcmd_schema::metadata_storage_facts::StyleBodyLayout;
     let value = value.trim();
     let (variant, code) = if let Some(hex) = value.strip_prefix('#') {
         if hex.len() != 6 {
@@ -2004,7 +2016,9 @@ fn style_body_color_node(value: &str, source: Option<&MetadataSourceContext>) ->
             "2",
             StyleNode::List(vec![StyleNode::token(code.to_string())]),
         )
-    } else if value.starts_with("style:") {
+    } else if value.starts_with(StyleBodyLayout::COLOR_NAME_PREFIX)
+        || value.starts_with(StyleBodyLayout::COLOR_UUID_PREFIX)
+    {
         (
             "3",
             style_body_ref_node(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?,
@@ -2458,13 +2472,12 @@ fn format_style_body_item(
         source.map(|source| source as &dyn MetadataSource),
     )?;
     let (kind, value) = match &item.value {
-        StyleBodyXmlValue::Color(value) => (
-            "0",
-            format_style_body_color_value(
-                value,
-                source.map(|source| source as &dyn MetadataSource),
-            )?,
-        ),
+        StyleBodyXmlValue::Color(value) => {
+            let node = style_body_value_85(style_body_color_node(value, source)?, false);
+            let mut text = String::new();
+            node.write_platform(&mut text, true);
+            ("0", compact_1c_value(&text))
+        }
         StyleBodyXmlValue::Font(attrs) => {
             let node = style_body_value_85(style_body_font_node(attrs, source)?, true);
             let mut text = String::new();

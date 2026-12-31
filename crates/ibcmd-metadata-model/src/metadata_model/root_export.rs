@@ -755,6 +755,15 @@ impl PreparedConfiguration {
         ))
     }
 
+    /// Custom colours in Style.xml lose their names when the selected
+    /// default style has been deleted. An unset default has no such effect.
+    pub fn default_style_uuid(&self) -> Option<&str> {
+        self.0
+            .tuple
+            .get(cfg::property_slot(cfg::F_DEFAULT_STYLE)?)?
+            .as_atom()
+    }
+
     pub fn render(&self, context: &ExportContext) -> Result<String> {
         let element = decode_parts(&self.0, context)?;
         Ok(crate::metadata_model::export::write_document(

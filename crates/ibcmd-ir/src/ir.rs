@@ -20,6 +20,7 @@ pub enum InvalidWireValue {
     Enumeration(i64),
     NonNumericEnumeration(String),
     FieldReference { owner: String, target: String },
+    UnresolvedPicture(String),
 }
 
 impl fmt::Display for InvalidWireValue {
@@ -30,6 +31,7 @@ impl fmt::Display for InvalidWireValue {
             Self::NonNumericEnumeration(value) => {
                 write!(f, "expected an integer enum code, got {value}")
             }
+            Self::UnresolvedPicture(uuid) => write!(f, "unresolved CommonPicture reference {uuid}"),
             Self::FieldReference { owner, target } => {
                 write!(f, "field {target} does not belong to {owner}")
             }

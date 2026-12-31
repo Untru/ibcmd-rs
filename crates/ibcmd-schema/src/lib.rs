@@ -19319,6 +19319,10 @@ pub mod metadata_storage_facts {
     impl StyleBodyLayout {
         pub const KIND: &'static str = "Style";
         pub const ITEM_KIND: &'static str = "StyleItem";
+        pub const ITEM_PREFIX: &'static str = "StyleItem.";
+        pub const COLOR_NAME_PREFIX: &'static str = "style:";
+        pub const COLOR_UUID_PREFIX: &'static str = "0:";
+
         pub const SUFFIX: &'static str = "0";
         pub const XML_DIALECT_83: &'static str = "2.20";
         pub const XML_DIALECT_85: &'static str = "2.21";
@@ -19357,6 +19361,11 @@ pub mod metadata_storage_facts {
         pub const FONT_STRIKEOUT: u32 = 32;
         pub const FONT_SCALE: u32 = 512;
         pub const DIRECT_BORDER_APPEARANCE: &'static str = "00000000-0000-0000-0000-000000000000";
+
+        pub fn color_xml(escaped: &str) -> String {
+            let tag = Self::XML_COLOR;
+            format!("<{tag}>{escaped}</{tag}>")
+        }
     }
 
     pub fn style_color_85_layout(fields: &[&str]) -> bool {

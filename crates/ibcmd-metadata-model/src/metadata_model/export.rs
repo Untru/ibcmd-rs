@@ -241,7 +241,8 @@ impl NameIndex {
     }
 
     /// Only a complete inventory can prove a non-nil identity absent.
-    pub(crate) fn absent_object(&self, uuid: &str) -> Option<bool> {
+    /// Returns None outside full exports so existing readers keep their policy.
+    pub fn absent_object(&self, uuid: &str) -> Option<bool> {
         let targets = self.absent_targets.as_ref()?;
         let id = uuid.to_ascii_lowercase();
         Some(

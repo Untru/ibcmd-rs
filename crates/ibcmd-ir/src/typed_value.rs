@@ -268,9 +268,9 @@ impl FieldSegment {
                 standard_attribute_name(base, *code)?
             )),
             Self::Reference { tag, uuid } if tag == "0" => {
-                let name = resolver
-                    .name_of(uuid)
-                    .ok_or_else(|| invalid_field(base, uuid))?;
+                let Some(name) = field_target(base, uuid, resolver)? else {
+                    return Ok(format!("0:{}", uuid.to_ascii_lowercase()));
+                };
                 require_field_owner(base, name)?;
                 Ok(name.to_owned())
             }
@@ -296,6 +296,20 @@ pub fn encode_field_ref(path: &str, resolver: &dyn RefResolver) -> Result<Brace>
     }
     let uuid = resolve_uuid_or_explicit(path, resolver)?;
     Ok(brace_list![Brace::num(0), Brace::uuid(&uuid)])
+}
+
+/// A missing field on a live owner keeps its tag. A known identity still
+/// goes through the caller's owner and path checks.
+fn field_target<'a>(
+    base: &str,
+    uuid: &str,
+    resolver: &'a dyn RefResolver,
+) -> Result<Option<&'a str>> {
+    match resolver.name_of(uuid) {
+        Some(name) => Ok(Some(name)),
+        None if resolver.absent_object(uuid) == Some(true) => Ok(None),
+        None => Err(invalid_field(base, uuid).into()),
+    }
 }
 
 fn invalid_field(owner: &str, target: &str) -> InvalidWireValue {
@@ -350,6 +364,11 @@ pub(crate) fn validate_field_input(
         && base != owner
     {
         return Err(invalid_field(owner, field).into());
+    }
+    if let Some(uuid) = field.strip_prefix("0:")
+        && explicit_unbound_uuid(uuid, resolver)
+    {
+        return Ok(());
     }
     let id = field.strip_prefix("0:").unwrap_or(field);
     let name = if is_uuid(id) {
@@ -613,11 +632,11 @@ fn project_data_path(
                 {
                     return Ok(raw());
                 }
-                let Some(name) = resolver.name_of(uuid) else {
-                    if resolver.allow_raw_unresolved_db_refs() {
-                        return Ok(raw());
-                    }
-                    return Err(invalid_field(base, uuid).into());
+                let name = match field_target(base, uuid, resolver) {
+                    Ok(Some(name)) => name,
+                    Ok(None) => return Ok(raw()),
+                    Err(_) if resolver.allow_raw_unresolved_db_refs() => return Ok(raw()),
+                    Err(error) => return Err(error),
                 };
                 // A foreign field stays raw, while a whole foreign object is named.
                 if !name.starts_with(&inside) && name.matches('.').count() != 1 {

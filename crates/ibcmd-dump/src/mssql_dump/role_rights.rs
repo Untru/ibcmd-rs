@@ -112,7 +112,24 @@ pub fn parse_role_rights_blob(
     object_refs: &BTreeMap<String, String>,
     field_refs: &BTreeMap<String, String>,
 ) -> Option<RoleRights> {
-    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |_| false)
+    // Asset discovery only needs the record shape. Publication also
+    // checks the inventory before dropping any unresolved grant.
+    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |_| true, |_| false)
+}
+
+pub(super) fn parse_role_rights_for_export(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    field_refs: &BTreeMap<String, String>,
+    names: Option<&NameIndex>,
+) -> Option<RoleRights> {
+    parse_role_rights_blob_with_owners(
+        bytes,
+        object_refs,
+        field_refs,
+        |id| names.and_then(|index| index.absent_object(id)) == Some(true),
+        |_| false,
+    )
 }
 
 pub(super) fn ambiguous_adopted_field(
@@ -144,6 +161,7 @@ fn parse_role_rights_blob_with_owners(
     bytes: &[u8],
     object_refs: &BTreeMap<String, String>,
     field_refs: &BTreeMap<String, String>,
+    may_omit: impl Fn(&str) -> bool,
     source_adopts_owner: impl Fn(&str) -> bool,
 ) -> Option<RoleRights> {
     let inflated = ibcmd_compiler::compiler::bodies::rights::decode_role_rights_for_export(
@@ -215,6 +233,9 @@ fn parse_role_rights_blob_with_owners(
             return None;
         }
         let Some(base_name) = resolved else {
+            if !may_omit(object_uuid) {
+                return None;
+            }
             // A reference to metadata that no longer exists. The platform
             // drops the whole `<object>` rather than printing the bare uuid:
             // measured on ERP УХ 3.2.12.6 (2026-08-25), 578 such uuids occur
@@ -345,9 +366,13 @@ pub fn role_rights_xml_from_blob_with_source(
     field_refs: &BTreeMap<String, String>,
     source: &dyn ibcmd_metadata_blob::role_rights_writer::RoleRightsSource,
 ) -> Option<String> {
-    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |owner| {
-        source.is_adopted_object(owner).unwrap_or(false)
-    })
+    parse_role_rights_blob_with_owners(
+        bytes,
+        object_refs,
+        field_refs,
+        |_| true,
+        |owner| source.is_adopted_object(owner).unwrap_or(false),
+    )
     .map(|rights| format_role_rights_xml(&rights))
 }
 

@@ -13,7 +13,7 @@ use super::{
     build_role_rights_object_reference_index, decode_base64_mime, dedup_form_item_assets,
     elapsed_ms, escape_xml_element_text, escape_xml_text, ext_picture_file_name,
     extract_base64_payload, extract_form_body_xml_from_body_detailed_timed,
-    extract_form_item_assets, extract_form_item_assets_from_text, extract_style_body_xml,
+    extract_form_item_assets, extract_form_item_assets_from_text, extract_style_body_with_model,
     form_help_asset_paths, form_owner_reference_name, format_business_process_flowchart_xml,
     format_client_application_interface_xml, format_command_interface_xml,
     format_exchange_plan_content_xml_with_extension, format_home_page_work_area_xml,
@@ -2437,6 +2437,9 @@ fn write_source_asset_inner(
     let output_dir = context.output_dir;
     let mut diagnostics = Vec::new();
     let mut opaque_not_emitted = false;
+    let names = context
+        .model_export
+        .map(super::model_export::ModelExport::names);
     match &asset.kind {
         SourceAssetKind::ExtPicture => {
             let picture = extract_ext_picture(bytes).with_context(|| {
@@ -2513,11 +2516,12 @@ fn write_source_asset_inner(
                 .write_xml(&path, xml, context.source_version)?;
         }
         SourceAssetKind::StyleBody => {
-            let xml = extract_style_body_xml(
+            let xml = extract_style_body_with_model(
                 bytes,
                 context.object_refs,
                 context.configuration_root_child_order,
                 context.source_version,
+                context.model_export,
             )
             .with_context(|| {
                 format!(
@@ -3268,9 +3272,7 @@ fn write_source_asset_inner(
             let xml = format_predefined_data_xml(
                 *model,
                 &items,
-                context
-                    .model_export
-                    .map(super::model_export::ModelExport::names),
+                names,
                 context.predefined_item_refs,
                 chart_names.as_ref(),
             )
@@ -3292,14 +3294,18 @@ fn write_source_asset_inner(
                 .write_xml(&path, xml, context.source_version)?;
         }
         SourceAssetKind::RoleRights => {
-            let rights =
-                parse_role_rights_blob(bytes, context.role_rights_object_refs, context.field_refs)
-                    .with_context(|| {
-                        format!(
-                            "failed to extract role rights from source asset {}",
-                            asset.primary_path.display()
-                        )
-                    })?;
+            let rights = super::parse_role_rights_for_export(
+                bytes,
+                context.role_rights_object_refs,
+                context.field_refs,
+                names,
+            )
+            .with_context(|| {
+                format!(
+                    "failed to extract role rights from source asset {}",
+                    asset.primary_path.display()
+                )
+            })?;
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {
                 context
@@ -3319,6 +3325,7 @@ fn write_source_asset_inner(
                 context.command_refs,
                 context.metadata_refs,
                 context.subsystem_refs,
+                names,
             )
             .with_context(|| {
                 format!(
@@ -3354,6 +3361,7 @@ fn write_source_asset_inner(
                 context.type_index,
                 context.metadata_order,
                 base,
+                names,
             )
             .with_context(|| {
                 format!(

@@ -89,6 +89,7 @@ use ibcmd_platform_spec::adapters::mssql_legacy::{
 };
 
 use ibcmd_dump_readers::additional_indexes;
+use ibcmd_metadata_model::metadata_model::export::NameIndex;
 #[doc(hidden)]
 pub mod args;
 pub mod cas;
@@ -7549,6 +7550,7 @@ fn parse_exchange_plan_content_blob(
     type_index: &BTreeMap<String, String>,
     _metadata_order: &BTreeMap<String, usize>,
     base: Option<&extension::ResolvedIndexes>,
+    names: Option<&NameIndex>,
 ) -> Result<Vec<ExchangePlanContentItem>> {
     let inflated = inflate_raw_deflate(bytes).context("failed to inflate ExchangePlanContent")?;
     let text = String::from_utf8(inflated).context("ExchangePlanContent is not valid UTF-8")?;
@@ -7600,6 +7602,9 @@ fn parse_exchange_plan_content_blob(
             .or_else(|| base.and_then(|index| index.type_index.get(&object_id)))
             .cloned()
         else {
+            if names.and_then(|index| index.absent_object(&object_id)) != Some(true) {
+                bail!("ExchangePlanContent item {item_index}: no name for uuid {object_id}");
+            }
             index += 2;
             continue;
         };
@@ -14652,9 +14657,25 @@ pub fn extract_style_body_xml(
     configuration_root_child_order: &BTreeMap<String, usize>,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<String> {
+    extract_style_body_with_model(
+        bytes,
+        object_refs,
+        configuration_root_child_order,
+        source_version,
+        None,
+    )
+}
+
+fn extract_style_body_with_model(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    configuration_root_child_order: &BTreeMap<String, usize>,
+    source_version: InfobaseConfigSourceVersion,
+    model: Option<&model_export::ModelExport>,
+) -> Result<String> {
     let inflated = inflate_raw_deflate(bytes)?;
     let text = String::from_utf8(inflated)?;
-    let mut items = parse_style_body_items(text.trim_start_matches('\u{feff}'), object_refs)
+    let mut items = parse_style_body_items(text.trim_start_matches('\u{feff}'), object_refs, model)
         .context("failed to parse style body")?;
     items.sort_by(|left, right| {
         let configuration_order = |item: &StyleBodyItem| {
@@ -14681,7 +14702,9 @@ pub fn extract_style_body_xml(
 fn parse_style_body_items(
     text: &str,
     object_refs: &BTreeMap<String, String>,
+    model: Option<&model_export::ModelExport>,
 ) -> Option<Vec<StyleBodyItem>> {
+    use ibcmd_schema::metadata_storage_facts::StyleBodyLayout;
     let fields = split_1c_braced_fields(text, 0)?;
     let layout_8_5_1 = match fields.first()?.trim() {
         STYLE_BODY_TAG => false,
@@ -14699,23 +14722,33 @@ fn parse_style_body_items(
         return None;
     }
     let mut items = Vec::new();
+    let color = |value: &str| {
+        let text = parse_style_body_color_value(value, object_refs, layout_8_5_1, model)?;
+        Some(StyleBodyLayout::color_xml(&escape_xml_text(&text)))
+    };
     for field in fields.iter().skip(2).take(declared_count) {
         let entry = split_1c_braced_fields(field, 0)?;
         let (name, standard_order, uuid) = style_body_item_name(entry.first()?, object_refs)?;
         let value = entry.get(2)?;
         let value_xml = match entry.get(1)?.trim() {
-            "0" => format!(
-                "<Color>{}</Color>",
-                escape_xml_text(&parse_style_body_color_value(
-                    value,
-                    object_refs,
-                    layout_8_5_1
-                )?)
-            ),
-            "1" => parse_style_body_font_xml(value, object_refs, layout_8_5_1)?,
-            "2" => parse_style_body_border_xml(value, object_refs)?,
+            StyleBodyLayout::VALUE_COLOR => color(value)?,
+            StyleBodyLayout::VALUE_FONT => {
+                parse_style_body_font_xml(value, object_refs, layout_8_5_1)?
+            }
+            StyleBodyLayout::VALUE_BORDER => parse_style_body_border_xml(value, object_refs)?,
             _ => return None,
         };
+        // The stored count was checked above. Omit only after decoding
+        // the complete entry, so a bad value cannot hide behind a lost key.
+        if let Some(id) = uuid.as_deref()
+            && !object_refs.contains_key(id)
+        {
+            match model.and_then(|model| model.names().absent_object(id)) {
+                Some(true) => continue,
+                Some(false) => return None,
+                None => {}
+            }
+        }
         items.push(StyleBodyItem {
             name,
             standard_order,
@@ -14723,9 +14756,6 @@ fn parse_style_body_items(
             value_xml,
             trailing: false,
         });
-    }
-    if items.len() != declared_count {
-        return None;
     }
     // `{0}` is a brand record with no colour (`Styles/Основной` of a
     // configuration stored by 8.5), which writes nothing.
@@ -14745,14 +14775,7 @@ fn parse_style_body_items(
             name: "FirstBrand".to_string(),
             standard_order: None,
             uuid: None,
-            value_xml: format!(
-                "<Color>{}</Color>",
-                escape_xml_text(&parse_style_body_color_value(
-                    entry.get(1)?,
-                    object_refs,
-                    true
-                )?)
-            ),
+            value_xml: color(entry.get(1)?)?,
             trailing: true,
         });
     }
@@ -14806,7 +14829,9 @@ fn parse_style_body_color_value(
     value: &str,
     object_refs: &BTreeMap<String, String>,
     layout_8_5_1: bool,
+    model: Option<&model_export::ModelExport>,
 ) -> Option<String> {
+    use ibcmd_schema::metadata_storage_facts::StyleBodyLayout;
     let fields = split_1c_braced_fields(value, 0)?;
     if layout_8_5_1 {
         // `{4,<variant>,{<code>},0}`, or with the variant repeated in the
@@ -14825,7 +14850,27 @@ fn parse_style_body_color_value(
     match variant {
         0 => parse_moxel_direct_color(&code.to_string()),
         2 => spellings::web(code),
-        3 => style_body_ref_name(fields.get(2)?, object_refs, style_item::color_by_code),
+        3 => {
+            if let [tag, id] = code_fields.as_slice()
+                && tag.trim() == StyleBodyLayout::ZERO
+                && let Some(model) = model
+            {
+                let uuid = parse_non_zero_uuid(id)?.to_ascii_lowercase();
+                // Losing the default style also detaches a live custom colour.
+                // A different kind or an unreadable declaration still fails.
+                let detached = match object_refs.get(&uuid) {
+                    Some(name) if name.starts_with(StyleBodyLayout::ITEM_PREFIX) => {
+                        model.absent_default_style()
+                    }
+                    Some(_) => return None,
+                    None => model.names().absent_object(&uuid) == Some(true),
+                };
+                if detached {
+                    return Some(format!("{}{uuid}", StyleBodyLayout::COLOR_UUID_PREFIX));
+                }
+            }
+            style_body_ref_name(fields.get(2)?, object_refs, style_item::color_by_code)
+        }
         _ => None,
     }
 }

@@ -884,12 +884,17 @@ impl ModelExport {
                                                 // index as in an ordinary export.
                                                 let checked_without_input = input.is_none()
                                                     && PreparedDescriptor::checked(kind);
-                                                let check_values = plan.full_inventory.is_some()
-                                                    && kind
-                                                        == ibcmd_format_schema::enum_object::KIND;
+                                                // The enum list and the default style affect
+                                                // references in other rows of a full export.
+                                                let check_references = plan.full_inventory.is_some()
+                                                    && matches!(
+                                                        kind,
+                                                        ibcmd_format_schema::enum_object::KIND
+                                                            | ibcmd_schema::metadata_kind::CONFIGURATION_KIND
+                                                    );
                                                 if (selected
                                                     || checked_without_input
-                                                    || check_values)
+                                                    || check_references)
                                                     && !upgraded
                                                     && let Some((names, descriptor)) =
                                                         PreparedDescriptor::prepare(
@@ -1409,6 +1414,18 @@ impl ModelExport {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn absent_default_style(&self) -> bool {
+        self.plan
+            .root
+            .as_ref()
+            .and_then(|id| self.prepared_rows.get(id))
+            .and_then(|row| match &row.descriptor {
+                PreparedDescriptor::Configuration(root) => root.default_style_uuid(),
+                _ => None,
+            })
+            .is_some_and(|uuid| self.names().absent_object(uuid) == Some(true))
     }
 
     pub(super) fn names(&self) -> &NameIndex {

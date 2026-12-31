@@ -240,7 +240,7 @@ fn top_level_target(name: &str, prefix: &str) -> bool {
     })
 }
 
-fn named_reference(
+pub(crate) fn named_reference(
     uuid: &str,
     name: Option<&str>,
     prefix: &str,
@@ -322,7 +322,9 @@ impl StoredPicture {
                             &uuid,
                             resolver.picture_name_of(&uuid),
                             pictures::COMMON_PICTURE_PREFIX,
-                            resolver.allow_raw_unresolved_refs(),
+                            resolver
+                                .absent_object(&uuid)
+                                .unwrap_or_else(|| resolver.allow_raw_unresolved_refs()),
                         )?
                     }
                 } else {
