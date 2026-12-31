@@ -101,9 +101,7 @@ use ibcmd_form_schema::{
     form_text_document_context_menu_child_is_valid, form_tooltip_representation_schema,
     form_tooltip_representation_xml_order,
 };
-use ibcmd_moxel::{
-    format_moxel_spreadsheet_xml, moxel_style_ref_for_uuid, parse_moxel_style_ref_slot,
-};
+use ibcmd_moxel::{format_moxel_spreadsheet_xml, moxel_style_ref_for_uuid};
 #[cfg(test)]
 use ibcmd_schema::parse_form_choice_list_item as parse_schema_form_choice_list_item;
 #[cfg(test)]
@@ -15979,7 +15977,7 @@ fn parse_form_child_item_with_metadata_owners(
         } else if tag == "PictureDecoration" {
             fields
                 .get(14)
-                .and_then(|field| parse_form_label_field_text_color(field, object_refs))
+                .and_then(|field| parse_form_control_color(field, object_refs))
         } else {
             None
         },
@@ -17962,7 +17960,7 @@ pub(super) fn parse_form_label_field_options(
             .and_then(|field| parse_form_font_tuple_xml(field, object_refs)),
         text_color: options
             .get(LabelFieldSlot::TextColor.index())
-            .and_then(|field| parse_form_label_field_text_color(field, object_refs)),
+            .and_then(|field| parse_form_control_color(field, object_refs)),
         password_mode: match options
             .get(LabelFieldSlot::PasswordMode.index())
             .map(|field| field.trim())
@@ -18000,34 +17998,6 @@ fn parse_form_label_field_stretch(options: &[&str], slot: LabelFieldSlot) -> Opt
     match options.get(slot.index()).map(|field| field.trim()) {
         Some("0") => Some(false),
         Some("1") => Some(true),
-        _ => None,
-    }
-}
-
-pub(super) fn parse_form_label_field_text_color(
-    field: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
-    if let Some(name) = layout_8_5_1::palette_color_8_5_1(field) {
-        return Some(name.to_owned());
-    }
-    let fields = split_1c_braced_fields(field.trim(), 0)?;
-    if fields.first().map(|value| value.trim()) != Some("3") {
-        return None;
-    }
-    match fields.get(1).map(|value| value.trim()) {
-        Some("3") => {
-            if let Some(reference) = parse_moxel_style_ref_slot(field, object_refs).flatten() {
-                return Some(reference);
-            }
-            parse_form_object_reference(fields.get(2)?.trim(), object_refs).map(|reference| {
-                reference
-                    .strip_prefix("StyleItem.")
-                    .map(|name| format!("style:{name}"))
-                    .unwrap_or(reference)
-            })
-        }
-        Some("2") | Some("0") => parse_moxel_style_ref_slot(field, object_refs).flatten(),
         _ => None,
     }
 }
@@ -23901,7 +23871,7 @@ pub(super) fn parse_form_child_item_extended_tooltip(
         };
         tooltip.text_color = nested
             .get(schema.text_color_slot())
-            .and_then(|field| parse_form_label_field_text_color(field, object_refs));
+            .and_then(|field| parse_form_control_color(field, object_refs));
         tooltip.font_xml = nested
             .get(schema.font_slot())
             .and_then(|field| parse_form_font_tuple_xml(field, object_refs));
@@ -32131,18 +32101,6 @@ pub(super) fn form_information_register_open_by_value_reference(reference: &str)
         "{}.{}.StandardCommand.OpenByValue.{}",
         parts[0], parts[1], parts[3]
     ))
-}
-
-pub(super) fn parse_form_object_reference(
-    field: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
-    let fields = split_1c_braced_fields(field.trim(), 0)?;
-    if fields.first().map(|value| value.trim()) != Some("0") {
-        return None;
-    }
-    let uuid = parse_non_zero_uuid(fields.get(1)?.trim())?;
-    object_refs.get(&uuid).cloned()
 }
 
 /// The `<CommandGroup>` a command-interface item names, or `None` when the

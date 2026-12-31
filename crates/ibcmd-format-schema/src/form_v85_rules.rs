@@ -112,6 +112,8 @@ fn stored_property(tag: &str, property: &str) -> bool {
         (tag, property),
         ("Form", "ReadOnly")
             | ("Button" | "ColumnGroup", "Shortcut")
+            // The tooltip shares the label decoration's revision 5 payload.
+            | ("ExtendedTooltip", "Border")
             | ("PictureDecoration", "UserVisible")
             | (
                 "ButtonGroup" | "CommandBar",

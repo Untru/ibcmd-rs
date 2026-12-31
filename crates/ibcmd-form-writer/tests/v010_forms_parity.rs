@@ -1499,6 +1499,66 @@ mod layout_85 {
     }
 
     #[test]
+    fn stored_text_colours_use_form_namespaces() -> Result<()> {
+        for version in ["2.21", "2.22"] {
+            for colour in ["web:Red", "style:ToolTipBackColor", "#112233"] {
+                let text = format!("<TextColor>{colour}</TextColor>");
+                let items = format!(
+                    r#"<PictureDecoration name="Logo" id="1">
+                    {text}
+                    <ContextMenu name="LogoMenu" id="2"/>
+                    <ExtendedTooltip name="LogoTip" id="3">{text}</ExtendedTooltip>
+                    </PictureDecoration>
+                    <LabelField name="Caption" id="4">
+                    {text}
+                    <ContextMenu name="CaptionMenu" id="5"/>
+                    <ExtendedTooltip name="CaptionTip" id="6"/>
+                    </LabelField>"#
+                );
+                let xml = form(version, "", &items);
+                let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+                let (legacy, modern) = readback(&body)?;
+                for exported in [legacy, modern] {
+                    assert_eq!(exported.matches(text.as_str()).count(), 3, "{exported}");
+                    assert!(!exported.contains("d3p1:Red"), "{exported}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tooltip_border_round_trips_in_the_label_payload() -> Result<()> {
+        let item = r#"<LabelDecoration name="Caption" id="1">
+            <ContextMenu name="Menu" id="2"/>
+            <ExtendedTooltip name="Tip" id="3">
+                <Border width="1">
+                    <v8ui:style xsi:type="v8ui:ControlBorderType">Double</v8ui:style>
+                </Border>
+            </ExtendedTooltip>
+            </LabelDecoration>"#;
+        let xml = form("2.22", "", item);
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let layout = parse_raw_node(&parse_form_body_plain(&body)?.layout)?;
+        let tip = record(&layout, r#""Tip""#).unwrap();
+        let options = members(&tip[18]);
+        assert_eq!(options[0].as_leaf(), Some("5"));
+        assert_eq!(codes(members(&options[8]), [3, 4]), ["200", "1"]);
+        let (legacy, modern) = readback(&body)?;
+        for exported in [legacy, modern] {
+            let (_, tip) = exported
+                .split_once(r#"<ExtendedTooltip name="Tip""#)
+                .unwrap();
+            let (tip, _) = tip.split_once("</ExtendedTooltip>").unwrap();
+            assert!(tip.contains(r#"<Border width="1">"#), "{tip}");
+            assert!(tip.contains(">Double</v8ui:style>"), "{tip}");
+        }
+        let invalid = xml.replace(">Double<", ">Unknown<");
+        assert!(compile_native_form_body_through(invalid.as_bytes(), None, None, None).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn picture_records_use_the_851_colour_in_both_dialects() -> Result<()> {
         for (text, expected) in [
             ("", "{4,4,{0},4}"),
