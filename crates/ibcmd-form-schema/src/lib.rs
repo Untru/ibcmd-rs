@@ -11350,7 +11350,8 @@ pub struct FormGanttLevel<'a> {
 }
 
 impl<'a> FormGanttLevel<'a> {
-    pub const DAY_RULES: &[(&str, &str)] = &[("MonthDay", "1"), ("MonthDayWeekDay", "3")];
+    pub const DAY_RULES: &'static [(&'static str, &'static str)] =
+        &[("MonthDay", "1"), ("MonthDayWeekDay", "3")];
 
     pub fn emit(&self, xml: &mut String, inner: &str, measure: &str, line: &str, format: &str) {
         let leaf = format!("{inner}\t");
