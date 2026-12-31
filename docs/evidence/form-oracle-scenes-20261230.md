@@ -2,7 +2,7 @@
 
 The 136 features that stage 1 (`form-oracle-rest-20261230.md`) did not place (101 left for later, 26 marked transient, 9 not proven), measured through native `ibcmd.exe` inside small synthetic configurations ("scenes"). Each has a place in the form body or a verdict. The data also holds two properties of the phase 0 matrix that were measured again, `FormField.showInCard` and `ColumnGroupExtInfo.showInCard`: the matrix calls them unchanged, but `8.5` stores and exports them.
 
-- **Tools:** `tools/form_oracle_scenes.py`, `tools/form_oracle_scenes_forms.py`, `tools/form_oracle_extension.py`, `tools/form_oracle_settings.py` (with `form_oracle_settings_shapes/`), `tools/form_oracle_cells.py`, run through `tools/form_oracle_rest.py` (offline tests: `tools/coverage/test_form_oracle_scenes*.py`, `test_form_oracle_extension.py`, `tools/test_form_oracle.py`; design: `openspec/changes/measure-form-scenes/`)
+- **Tools:** `tools/form_oracle_scenes.py`, `tools/form_oracle_scenes_forms.py`, `tools/form_oracle_extension.py`, `tools/form_oracle_settings.py` (with `form_oracle_settings_shapes/`), `tools/form_oracle_cells.py`, run through `tools/form_oracle_rest.py` (offline tests: `tools/coverage/test_form_oracle_scenes*.py`, `test_form_oracle_extension.py`, `test_form_oracle_probes.py`; design: `openspec/changes/measure-form-scenes/`)
 - **Data:** `crates/ibcmd-schema/data/form-oracle-scenes-<build>.json`, one merged report per build, one block per scene under `platforms[0].scenes`.
 
 **Read this first:** most of these properties have no slot number. Many live in property bags and must be found by key (sections 3 and 6).
