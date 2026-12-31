@@ -17,6 +17,8 @@
 use crate::error::{Result, corrupt};
 use crate::pager::Pager;
 
+pub(crate) mod patch;
+
 pub(crate) const OBJECT_SIGNATURE: u16 = 0xFD1C;
 const HEADER: usize = 24;
 
@@ -252,6 +254,10 @@ impl Object {
     }
 
     fn write_header(&mut self, pager: &mut Pager<'_>) -> Result<()> {
+        self.write_header_from(pager, 0)
+    }
+
+    fn write_header_from(&mut self, pager: &mut Pager<'_>, first_table: usize) -> Result<()> {
         let ps = pager.page_size();
         let direct = direct_capacity(ps);
         let need = (self.len.div_ceil(ps as u64)) as usize;
@@ -277,11 +283,13 @@ impl Object {
                 self.tables.push(page);
             }
             for (t, chunk) in pages.chunks(per).enumerate() {
-                let mut list = vec![0u8; ps];
-                for (i, p) in chunk.iter().enumerate() {
-                    list[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+                if t >= first_table {
+                    let mut list = vec![0u8; ps];
+                    for (i, p) in chunk.iter().enumerate() {
+                        list[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+                    }
+                    pager.write_page(self.tables[t], &list)?;
                 }
-                pager.write_page(self.tables[t], &list)?;
                 header[HEADER + t * 4..HEADER + t * 4 + 4]
                     .copy_from_slice(&self.tables[t].to_le_bytes());
             }
