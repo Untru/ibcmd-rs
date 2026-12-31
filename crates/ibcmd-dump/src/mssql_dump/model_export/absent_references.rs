@@ -1182,8 +1182,7 @@ fn staged_descriptors_and_cf_subsets_cannot_rule_out_an_unchanged_body() -> Resu
             version,
             None,
         )
-        .err()
-        .expect("a CF update omits unchanged bodies");
+        .expect_err("a CF update omits unchanged bodies");
         assert_wrong_owner(error, Kind::Catalog);
 
         let base = snapshot(&[predefined_body(version, GONE)?])?;
