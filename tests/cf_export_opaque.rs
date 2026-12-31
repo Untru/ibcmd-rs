@@ -435,6 +435,54 @@ fn strict_successful_update_replaces_metadata_and_moves_the_index() {
 }
 
 #[test]
+fn overwrite_replaces_the_contents_of_the_current_directory() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("input.cf");
+    fs::write(&input, archive("OfflineDemo", false)).unwrap();
+    let tree = temp.0.join("out");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("stale"), "old").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .current_dir(&tree)
+        .args(["cf", "export"])
+        .arg(input.canonicalize().unwrap())
+        .args([".", "--overwrite"])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    success(output);
+    assert!(tree.join("Configuration.xml").is_file());
+    assert!(!tree.join("stale").exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn overwrite_keeps_the_directory_link_and_replaces_its_contents() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("input.cf");
+    fs::write(&input, archive("OfflineDemo", false)).unwrap();
+    let tree = temp.0.join("out");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("stale"), "old").unwrap();
+    let link = temp.0.join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("out", &link).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_dir("out", &link) {
+        if error.raw_os_error() == Some(1314) {
+            return; // ERROR_PRIVILEGE_NOT_HELD
+        }
+        panic!("failed to create directory link: {error}");
+    }
+
+    success(run(&input, &link, "2.20", &["--overwrite"]));
+    assert!(link.is_symlink());
+    assert!(tree.join("Configuration.xml").is_file());
+    assert!(!tree.join("stale").exists());
+}
+
+#[test]
 fn missing_root_reports_the_decoder_error_even_after_other_opaque_entries() {
     use ibcmd_rs::metadata_model::brace::{Brace, parse_row, serialize_row};
 

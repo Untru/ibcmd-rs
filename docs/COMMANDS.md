@@ -1212,7 +1212,7 @@ ibcmd-rs --telemetry mssql-dump-config --database MyBase --extract-metadata-xml 
 | `--main-configuration` | Выгрузить основную конфигурацию, как `infobase config export`: строки законченной подготовки из ConfigSave вместо строк Config с теми же именами и `versions` подготовки (по умолчанию — только таблица Config). Не сочетается с `--include-config-save` и `--rows-dir`. |
 | `--file-name <имя>`, `--file-name-list <файл>` | Выгрузить только указанные строки Config (по `FileName`). |
 | `--object <полное имя>` | Выгрузить только этот объект (`Catalog.Банки`, `Catalog.Банки.Form.ФормаЭлемента`, `Configuration`): его строки и строки его форм, макетов, перерасчётов, вложенных подсистем. Можно повторять. Файлы объекта такие же, как в полной выгрузке; `ConfigDumpInfo.xml` не пишется. |
-| `--rows-dir <каталог>` | Читать строки Config из файлов `<FileName>__part<N>.bin` без сервера. |
+| `--rows-dir <каталог>` | Читать строки Config из файлов `<FileName>__part<N>.bin` без сервера. Если в каталоге есть строки Config, но нет строки конфигурации, полная выгрузка с `--extract-metadata-xml` завершится ошибкой. |
 | `--file-infobase <каталог>` | Читать строки Config (и законченную подготовку в ConfigSave) из файловой базы `1Cv8.1CD` без сервера и платформы. |
 | `--base <файл>`, `--sync` | Собственная [инкрементальная выгрузка](#инкрементальная-выгрузка-custom-api---base---sync), не штатный контракт. Нужны `--extract-metadata-xml --extract-module-text --no-binary-rows`; не сочетаются с `--overwrite`, `--file-name`, `--include-config-save` и строгими проверками `--require-complete-*`. Работают и с `--rows-dir`. В отчёте — раздел `incremental`. |
 | `--sqlcmd <путь>`, `--bcp-executable <путь>` | Работать через `sqlcmd` и `bcp`, как версия 0.2. |

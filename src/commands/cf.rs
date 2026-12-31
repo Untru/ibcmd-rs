@@ -1463,11 +1463,10 @@ fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> 
     }
 }
 
-/// A full update may fail before the exporter returns a report. Own only
-/// the directory created here and clean it on every exit.
-struct FullUpdateScratch(PathBuf);
+/// Own only the staging directory and clean it on every exit.
+struct ExportScratch(PathBuf);
 
-impl Drop for FullUpdateScratch {
+impl Drop for ExportScratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -1531,7 +1530,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     let write_index = args.index || args.update;
     let mut update = None;
     // Validate the new tree before an update replaces indexed files or
-    // an overwrite replaces the entire destination.
+    // an overwrite clears the destination's contents.
     let mut aside = None;
     if args.update {
         let fresh = crate::update::preflight(&args.output_dir)
@@ -1614,7 +1613,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                             format!("failed to create update directory: {source}"),
                         )
                     })?;
-                    aside = Some(FullUpdateScratch(scratch));
+                    aside = Some(ExportScratch(scratch));
                 }
             }
         }
@@ -1647,9 +1646,12 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             .map_err(export_error)?;
     }
     if args.overwrite && !args.update && args.output_dir.exists() {
-        let scratch = crate::mssql_extension_export::prepare_atomic_staging_root(&args.output_dir)
-            .map_err(export_error)?;
-        aside = Some(FullUpdateScratch(scratch));
+        // Stage on the destination filesystem, even for a mount point or
+        // directory link. Publication needs no access to the parent directory.
+        let output = fs::canonicalize(&args.output_dir).map_err(|e| export_error(e.into()))?;
+        let scratch = output.join(format!(".ibcmd-export-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&scratch).map_err(|e| export_error(e.into()))?;
+        aside = Some(ExportScratch(scratch));
     }
     let target = aside
         .as_ref()
@@ -1742,14 +1744,13 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             })),
         });
     }
-    if aside.is_some() {
+    if let Some(scratch) = &aside {
         if args.update {
             replace_from_aside(&args.output_dir, &target, &export).map_err(|message| {
                 export_failure(&args, profile.clone(), "update_failed", message)
             })?;
         } else {
-            crate::mssql_extension_export::publish_atomic_tree(&target, &args.output_dir, true)
-                .map_err(export_error)?;
+            publish_overwrite(&scratch.0, &target).map_err(export_error)?;
         }
         export.output_dir = args.output_dir.clone();
     }
@@ -1803,6 +1804,30 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         });
     }
     Ok(CfCommandReport::Export(report))
+}
+
+/// Keep the output directory itself in place. Only a validated export reaches
+/// this point. As with a direct overwrite, I/O errors can leave a partial tree.
+fn publish_overwrite(scratch: &Path, staged: &Path) -> anyhow::Result<()> {
+    let output = scratch
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing output directory"))?;
+    let entries = fs::read_dir(staged)?.collect::<std::io::Result<Vec<_>>>()?;
+    let previous = fs::read_dir(output)?.collect::<std::io::Result<Vec<_>>>()?;
+    for entry in previous {
+        if entry.path() == scratch {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    for entry in entries {
+        fs::rename(entry.path(), output.join(entry.file_name()))?;
+    }
+    Ok(())
 }
 
 /// A full update's tree replaced by the export made aside; refused, the tree

@@ -313,7 +313,7 @@ pub(crate) fn prepare_atomic_staging_root(output: &Path) -> Result<PathBuf> {
     Ok(staging)
 }
 
-pub(crate) fn publish_atomic_tree(staging: &Path, output: &Path, overwrite: bool) -> Result<()> {
+fn publish_atomic_tree(staging: &Path, output: &Path, overwrite: bool) -> Result<()> {
     if !output.exists() {
         fs::rename(staging, output)?;
         return Ok(());
