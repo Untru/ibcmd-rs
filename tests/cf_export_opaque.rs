@@ -146,19 +146,29 @@ fn versioned_archive(
     config_version: &str,
     body_version: &str,
 ) -> Vec<u8> {
+    let mut elements = versioned_entries(name, generation, config_version, body_version);
+    elements.push(packed(
+        SECOND_OPAQUE,
+        &format!("unrecognized clean-room body {body_version}"),
+    ));
+    write_format15_to_vec(&Format15Document::new(7, elements)).unwrap()
+}
+
+fn versioned_entries(
+    name: &str,
+    generation: u32,
+    config_version: &str,
+    body_version: &str,
+) -> Vec<Format15Element> {
     let versions = format!(
         "{{1,4,\"\",00000000-0000-0000-0000-{generation:012},\"{CONFIG}\",{config_version},\"{OPAQUE}\",{FIRST_VERSION},\"{SECOND_OPAQUE}\",{body_version}}}"
     );
     let mut elements = canonical_configuration_entries(name);
     elements.extend([
         packed(OPAQUE, "unrecognized unchanged clean-room body"),
-        packed(
-            SECOND_OPAQUE,
-            &format!("unrecognized clean-room body {body_version}"),
-        ),
         packed("versions", &versions),
     ]);
-    write_format15_to_vec(&Format15Document::new(7, elements)).unwrap()
+    elements
 }
 
 fn run(input: &Path, tree: &Path, profile: &str, flags: &[&str]) -> Output {
@@ -310,6 +320,34 @@ fn same_file_update_cannot_skip_strict_accounting_or_change_the_existing_tree() 
         before,
         "including index, .git and unindexed files"
     );
+}
+
+#[test]
+fn missing_listed_body_preserves_the_tree_and_index_on_overwrite_and_update() {
+    let temp = TempDirectory::new();
+    let base = temp.0.join("base.cf");
+    fs::write(
+        &base,
+        versioned_archive("OfflineDemo", 1, FIRST_VERSION, FIRST_VERSION),
+    )
+    .unwrap();
+    let input = temp.0.join("incomplete.cf");
+    let entries = versioned_entries("OfflineDemo", 2, FIRST_VERSION, NEXT_VERSION);
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    for flag in ["--overwrite", "--update"] {
+        let tree = temp.0.join(flag);
+        indexed(&base, &tree, "2.21");
+        let before = common::files(&tree);
+        let output = run(&input, &tree, "2.21", &[flag]);
+        assert!(!output.status.success(), "{flag}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(SECOND_OPAQUE), "{flag} {error}");
+        assert_eq!(common::files(&tree), before, "{flag}");
+    }
 }
 
 #[test]

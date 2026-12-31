@@ -161,7 +161,12 @@ impl NameIndex {
             self.type_definitions.entry(name).or_insert(definition);
         }
         for (uuid, name) in other.names {
-            self.names.entry(uuid).or_insert(name);
+            self.add_named_child(name, uuid);
+        }
+        for (uuid, aliases) in other.child_aliases {
+            for name in aliases {
+                self.add_named_child(name, &uuid);
+            }
         }
         for (type_id, name) in other.types {
             self.types.entry(type_id).or_insert(name);
@@ -212,7 +217,8 @@ pub fn root_members(root: &Brace) -> Vec<(&'static str, String)> {
     out
 }
 
-fn visit_root_members(node: &Brace, visit: &mut impl FnMut(&'static str, &str)) {
+/// Visit declarations in stored order without copying the root inventory.
+pub fn visit_root_members(node: &Brace, visit: &mut impl FnMut(&'static str, &str)) {
     let Some(members) = node.as_list() else {
         return;
     };
@@ -526,6 +532,30 @@ pub fn predefined_suffix(kind: &str) -> Option<&'static str> {
 /// A tree's top row is its root (`Элементы`, `Характеристики`, `Счета`), never
 /// an item, even when an edited tree stores a reference in it.
 pub fn predefined_items(kind: &str, body: &Brace) -> Result<Vec<(String, String)>> {
+    Ok(predefined_names(kind, body)?.items)
+}
+
+/// A damaged list can still supply ordinary names. Only a complete list
+/// proves that an unlisted item was deleted.
+pub struct PredefinedNames {
+    pub items: Vec<(String, String)>,
+    pub complete: bool,
+}
+
+/// Preserve names from permissively framed rows for ordinary resolution,
+/// but require strict framing before using a missing value as evidence.
+pub fn predefined_names_from_row(kind: &str, text: &[u8]) -> Result<PredefinedNames> {
+    use super::super::brace::{parse_row, parse_row_strict};
+    match parse_row_strict(text) {
+        Ok(body) => predefined_names(kind, &body),
+        Err(_) => Ok(PredefinedNames {
+            items: predefined_items(kind, &parse_row(text)?)?,
+            complete: false,
+        }),
+    }
+}
+
+fn predefined_names(kind: &str, body: &Brace) -> Result<PredefinedNames> {
     let (container, reference_column, name_column, tree) = match kind {
         "Catalog" => (tagged(body, 0)?, 0, 3, true),
         "ChartOfCharacteristicTypes" => (tagged(body, 1)?, 1, 3, true),
@@ -553,27 +583,68 @@ pub fn predefined_items(kind: &str, body: &Brace) -> Result<Vec<(String, String)
             .copied()
             .ok_or_else(|| anyhow::anyhow!("no column {id}"))
     };
-    let reference_at = position(reference_column)?;
-    let name_at = position(name_column)?;
+    let layout = PredefinedLayout {
+        reference_at: position(reference_column)?,
+        name_at: position(name_column)?,
+        columns,
+        tree,
+    };
     let rows = item(row_data, 2 + 2 * columns)?;
-    let mut out = Vec::new();
-    if tree {
-        for root in list(rows)?.iter().skip(2) {
-            let fields = list(root)?;
-            let count = atom(item(fields, 2)?)?
-                .parse::<usize>()
-                .map_err(|_| anyhow::anyhow!("bad value count"))?;
-            if let Some(flag) = fields.get(3 + count)
-                && flag.as_atom() == Some("1")
-                && let Some(children) = fields.get(4 + count)
-            {
-                collect_rows(children, reference_at, name_at, &mut out)?;
-            }
-        }
-    } else {
-        collect_rows(rows, reference_at, name_at, &mut out)?;
-    }
+    let mut out = PredefinedNames {
+        items: Vec::new(),
+        complete: complete_columns(members, row_data, &positions, columns, tree)
+            && (!tree || list(body)?.len() == 2),
+    };
+    collect_rows(rows, &layout, tree, &mut out)?;
     Ok(out)
+}
+
+fn complete_columns(
+    container: &[Brace],
+    data: &[Brace],
+    positions: &HashMap<String, usize>,
+    columns: usize,
+    tree: bool,
+) -> bool {
+    let definitions = match container {
+        [tag, definitions, _] if tree && tag.as_atom() == Some("1") => definitions,
+        [tag, definitions, _, tail]
+            if !tree
+                && tag.as_atom() == Some("9")
+                && matches!(tail.as_list(), Some([a, b]) if super::number(a).ok() == Some(0) && super::number(b).ok() == Some(0)) =>
+        {
+            definitions
+        }
+        _ => return false,
+    };
+    let Some([count, fields @ ..]) = definitions.as_list() else {
+        return false;
+    };
+    let [version, _, pairs @ .., _, x, y] = data else {
+        return false;
+    };
+    if version.as_atom() != Some("2")
+        || pairs.len() != columns * 2
+        || super::number(x).is_err()
+        || super::number(y).is_err()
+        || fields.len() != columns
+        || super::number(count).ok() != Some(columns as i64)
+        || positions.len() != columns
+    {
+        return false;
+    }
+    let mut seen = vec![false; columns];
+    fields.iter().all(|field| {
+        let Some([id, _, pattern, _, _]) = field.as_list() else {
+            return false;
+        };
+        let Some(offset) = id.as_atom().and_then(|id| positions.get(id)) else {
+            return false;
+        };
+        pattern.as_list().is_some()
+            && *offset < columns
+            && !std::mem::replace(&mut seen[*offset], true)
+    })
 }
 
 /// `{<tag>,<container>}` -> the container.
@@ -585,30 +656,60 @@ fn tagged(body: &Brace, tag: i64) -> Result<&Brace> {
     item(members, 1)
 }
 
-fn collect_rows(
-    rows: &Brace,
+struct PredefinedLayout {
     reference_at: usize,
     name_at: usize,
-    out: &mut Vec<(String, String)>,
+    columns: usize,
+    tree: bool,
+}
+
+fn collect_rows(
+    rows: &Brace,
+    layout: &PredefinedLayout,
+    root: bool,
+    out: &mut PredefinedNames,
 ) -> Result<()> {
-    let members = list(rows)?;
-    for row in members.iter().skip(2) {
-        let fields = list(row)?;
-        let count = atom(item(fields, 2)?)?
-            .parse::<usize>()
-            .map_err(|_| anyhow::anyhow!("bad value count"))?;
-        let value = |at: usize| (at < count).then(|| fields.get(3 + at)).flatten();
-        if let Some(uuid) = value(reference_at).and_then(predefined_ref_uuid)
-            && !super::is_nil(uuid)
-            && let Some(name) = value(name_at).and_then(string_value)
+    let [tag, count, entries @ ..] = list(rows)? else {
+        out.complete = false;
+        return Ok(());
+    };
+    out.complete &= tag.as_atom() == Some("1")
+        && super::number(count).ok() == Some(entries.len() as i64)
+        && (!root || entries.len() == 1);
+    for row in entries {
+        let [version, index, size, rest @ ..] = list(row)? else {
+            bail!("missing predefined row header");
+        };
+        let size = atom(size)?.parse::<usize>().context("bad value count")?;
+        out.complete &= version.as_atom() == Some("2")
+            && super::number(index).is_ok()
+            && size <= layout.columns;
+        let (values, tail) = rest.split_at(size.min(rest.len()));
+        let reference = values.get(layout.reference_at);
+        let text = values.get(layout.name_at);
+        if let Some(uuid) = reference.and_then(predefined_ref_uuid)
+            && (root || !super::is_nil(uuid))
+            && let Some(name) = text.and_then(string_value)
         {
-            out.push((uuid.to_ascii_lowercase(), name.to_string()));
+            out.complete &= ibcmd_ir::typed_value::is_uuid(uuid)
+                && !name.trim().is_empty()
+                && matches!(text.and_then(Brace::as_list), Some([_, _]))
+                && matches!(reference.and_then(Brace::as_list), Some([_, _, payload])
+                    if matches!(payload.as_list(), Some([tag, _]) if super::number(tag).ok() == Some(1)));
+            if !root {
+                out.items
+                    .push((uuid.to_ascii_lowercase(), name.to_string()));
+            }
+        } else {
+            out.complete = false;
         }
-        if let Some(flag) = fields.get(3 + count)
-            && flag.as_atom() == Some("1")
-            && let Some(children) = fields.get(4 + count)
-        {
-            collect_rows(children, reference_at, name_at, out)?;
+        match tail {
+            [flag] if flag.as_atom() == Some("0") => {}
+            [flag, children, extra @ ..] if flag.as_atom() == Some("1") => {
+                out.complete &= layout.tree && extra.is_empty();
+                collect_rows(children, layout, false, out)?;
+            }
+            _ => out.complete = false,
         }
     }
     Ok(())
@@ -768,6 +869,15 @@ mod tests {
             "{\"#\",ae135932-4f94-44df-92c1-c91f15a92848,{1,00000000-0000-0000-0000-000000000000}},{\"S\",\"Элемент\"},{\"S\",\"\"},{\"S\",\"\"},{\"N\",0},0}}}}}},-1,2}}}"
         );
         let body = parse_row(text.as_bytes()).unwrap();
+        assert!(
+            predefined_names_from_row("Catalog", text.as_bytes())
+                .unwrap()
+                .complete
+        );
+        let short = text.replace("{1,1,{2,2,7,", "{1,2,{2,2,7,");
+        let recovered = predefined_names_from_row("Catalog", short.as_bytes()).unwrap();
+        assert!(!recovered.complete);
+        assert_eq!(recovered.items.len(), 2);
         assert_eq!(
             predefined_items("Catalog", &body).unwrap(),
             vec![
@@ -781,6 +891,30 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn an_emptied_predefined_body_proves_an_empty_list_for_each_owner_kind() -> Result<()> {
+        use crate::metadata_model::{
+            DescriptorContext, bodies_predefined::emptied_predefined_row, brace::serialize_row,
+            xml::parse_element_tree,
+        };
+        for kind in [
+            "Catalog",
+            "ChartOfCharacteristicTypes",
+            "ChartOfAccounts",
+            "ChartOfCalculationTypes",
+        ] {
+            let xml = format!("<{kind}><Properties><Name>Targets</Name></Properties></{kind}>");
+            let owner = parse_element_tree(xml.as_bytes())?;
+            for version in ["2.20", "2.21"] {
+                let context = DescriptorContext::standalone(version);
+                let row = emptied_predefined_row(kind, &owner, &context)?.unwrap();
+                let names = predefined_names_from_row(kind, &serialize_row(&row))?;
+                assert!(names.complete && names.items.is_empty(), "{kind} {version}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
