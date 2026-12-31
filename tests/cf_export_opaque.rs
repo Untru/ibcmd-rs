@@ -323,6 +323,80 @@ fn same_file_update_cannot_skip_strict_accounting_or_change_the_existing_tree() 
 }
 
 #[test]
+fn unstored_nil_body_allows_full_export_and_overwrite() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("nil.cf");
+    let rows = temp.0.join("rows");
+    fs::create_dir(&rows).unwrap();
+    let mut entries = canonical_configuration_entries("OfflineDemo");
+    let versions = format!(
+        r#"{{1,3,"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION},"{OPAQUE}",00000000-0000-0000-0000-000000000000}}"#
+    );
+    entries.push(packed("versions", &versions));
+    for (name, entry) in ["root", "version", CONFIG, "versions"].iter().zip(&entries) {
+        fs::write(
+            rows.join(format!("{name}__part0.bin")),
+            entry.data.as_ref().unwrap(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let cf = temp.0.join("cf");
+    let db = temp.0.join("db");
+    for flags in [&[][..], &["--overwrite"][..]] {
+        success(run(&input, &cf, "2.20", flags));
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["mssql-dump-config", "--rows-dir"])
+            .arg(&rows)
+            .args([
+                "--extract-metadata-xml",
+                "--extract-module-text",
+                "--no-binary-rows",
+                "--platform",
+                "8.3.27",
+                "-o",
+            ])
+            .arg(&db)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for tree in [&cf, &db] {
+            assert!(tree.join("Configuration.xml").is_file());
+            let info = fs::read_to_string(tree.join("ConfigDumpInfo.xml")).unwrap();
+            assert!(info.contains(CONFIG) && !info.contains(OPAQUE), "{info}");
+        }
+    }
+
+    // Same stored versions, different inventory. Reusing the old tree
+    // would also reuse any absence proofs made before the nil entry.
+    let base = temp.0.join("base.cf");
+    let mut entries = canonical_configuration_entries("OfflineDemo");
+    entries.push(packed(
+        "versions",
+        &format!(r#"{{1,2,"",{FIRST_VERSION},"{CONFIG}",{FIRST_VERSION}}}"#),
+    ));
+    fs::write(
+        &base,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let tree = temp.0.join("indexed");
+    indexed(&base, &tree, "2.20");
+    let report = success(run(&input, &tree, "2.20", &["--update"]));
+    assert_eq!(report["update"]["mode"], "full", "{report}");
+}
+
+#[test]
 fn missing_listed_body_preserves_the_tree_and_index_on_overwrite_and_update() {
     let temp = TempDirectory::new();
     let base = temp.0.join("base.cf");
