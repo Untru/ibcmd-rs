@@ -246,25 +246,15 @@ pub(super) fn compile_adopted_form_body_with_inherited(
     let compile = |xml: &str, module| {
         let mut defaults = crate::RootPatchDefaults::for_adopted_form()
             .with_command_slots(xml.as_bytes(), adopted);
-        if inherited_form.is_some() && !crate::form::load_8_5_1::is_xml_2_21_form(xml.as_bytes()) {
-            defaults.anonymous_skeleton_services = anonymous_skeleton_services;
-            crate::compile_native_form_body_8_3_inner(
-                xml.as_bytes(),
-                module,
-                source,
-                items_root,
-                inherited_form,
-                defaults,
-            )
-        } else {
-            crate::compile_native_form_body_ordinary_with_defaults(
-                xml.as_bytes(),
-                module,
-                source,
-                items_root,
-                defaults,
-            )
-        }
+        defaults.anonymous_skeleton_services = anonymous_skeleton_services;
+        crate::compile_form_with_bindings(
+            xml.as_bytes(),
+            module,
+            source,
+            items_root,
+            inherited_form,
+            defaults,
+        )
     };
     let own = compile(&own_xml, module_text)?;
     let own = with_call_type_blocks(&own, &call_types)?;
@@ -302,6 +292,13 @@ pub fn adopted_form_body(
     base_body: &[u8],
 ) -> Result<Vec<u8>> {
     let xml = String::from_utf8(form_xml.to_vec()).context("Form.xml is not UTF-8")?;
+    // A patch reuses the stored snapshot. Check the supplied properties
+    // before removing the snapshot from the XML sent to the writer.
+    if crate::form::load_8_5_1::is_xml_2_22_form(form_xml)
+        && let Some((_, base)) = split_form_base_xml(&xml)?
+    {
+        crate::form::load_8_5_1::validate_2_22_properties(&ibcmd_xml::XmlEdits::new(&base)?)?;
+    }
     let (own, call_types) = without_adoption(&xml)?;
     let compile = |xml: &str| -> Result<String> {
         let packed =
@@ -820,12 +817,48 @@ mod tests {
         assert!(xml.contains("<CommandName>Form.Command.Run</CommandName>"));
         assert!(!xml.contains("<Attribute name=\"Flag\""));
         assert!(!xml.contains("<Command name=\"Run\""));
+        for version in ["2.21", "2.22"] {
+            let modern = |xml: &str| {
+                xml.replace("2.20", version).replace(
+                    "<AutoCommandBar",
+                    "<Group>AutoScreenTypeSensitive</Group><AutoCommandBar",
+                )
+            };
+            let packed = crate::pack_native_adopted_form_with_bindings(
+                modern(&sparse).as_bytes(),
+                None,
+                None,
+                None,
+                modern(&declarations).as_bytes(),
+            )?;
+            let own = crate::parse_form_body_blob(&packed.blob)?;
+            let slot = ibcmd_form_body::adopted_base_record_slot(&own).unwrap();
+            let base = ibcmd_form_body::parse_form_body_plain(own.trailing[slot].trim())?;
+            for part in [&own, &base] {
+                assert!(ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(part));
+            }
+            let layout = ibcmd_form_body::layout_8_5_1::parse_raw_node(&own.layout)?.to_text();
+            assert!(layout.contains("{1,{7}}"));
+            assert!(layout.contains(&format!(
+                "{{4,{}}}",
+                ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID
+            )));
+            assert!(!own.trailing[0].contains("Flag"));
+            assert!(!own.trailing[2].contains("Run"));
+            if version == "2.22" {
+                let edited = modern(&sparse).replace("</BaseForm>", "<FutureSetting/></BaseForm>");
+                let error =
+                    super::adopted_form_body(edited.as_bytes(), None, None, None, &packed.blob)
+                        .unwrap_err();
+                assert!(format!("{error:#}").contains("FutureSetting"), "{error:#}");
+            }
+        }
         Ok(())
     }
 
     #[test]
     fn compiles_interceptors_without_a_separate_base_form() {
-        for dialect in ["2.20", "2.21"] {
+        for dialect in ["2.20", "2.21", "2.22"] {
             let source = format!(
                 r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}">
     <AutoCommandBar name="FormCommandBar" id="-1"/>

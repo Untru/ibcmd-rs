@@ -1223,3 +1223,383 @@ fn manual_query_dynamic_list_preserves_explicitly_shadowed_duplicate_path() -> R
     );
     Ok(())
 }
+
+// Stored members measured on 8.5.1.1621 and 8.5.4.2145, including imports
+// with Version8_3_27. Check the physical values independently of readback.
+mod layout_85 {
+    use super::*;
+    use ibcmd_form_body::layout_8_5_1::{Node, down_convert_form_body_8_5_1, parse_raw_node};
+    use ibcmd_form_writer::form::xml_2_21_writer::apply_form_facts_8_5_1;
+    use ibcmd_form_writer::{
+        pack_form_body_blob_from_form_xml_through, pack_native_form_body_blob_for_patch,
+        parse_form_body_blob, with_container_settings,
+    };
+
+    fn form(version: &str, root: &str, items: &str) -> String {
+        let header = FORM_HEADER.replace("2.20", version);
+        format!(
+            r#"{header}{root}<AutoCommandBar name="Bar" id="-1"/>
+            <ChildItems>{items}</ChildItems><Attributes/></Form>"#
+        )
+    }
+
+    fn record<'a>(node: &'a Node, name: &str) -> Option<&'a [Node]> {
+        let Node::List(fields) = node else {
+            return None;
+        };
+        if fields.iter().any(|field| field.as_leaf() == Some(name)) {
+            return Some(fields);
+        }
+        fields.iter().find_map(|child| record(child, name))
+    }
+
+    fn members(node: &Node) -> &[Node] {
+        let Node::List(fields) = node else {
+            panic!("expected a tuple")
+        };
+        fields
+    }
+
+    fn codes<const N: usize>(fields: &[Node], slots: [usize; N]) -> [&str; N] {
+        slots.map(|slot| fields[slot].as_leaf().unwrap())
+    }
+
+    fn readback(body: &str) -> Result<(String, String)> {
+        let (legacy, facts) = down_convert_form_body_8_5_1(&parse_form_body_plain(body)?)?;
+        let names = BTreeMap::new();
+        let xml = extract_form_body_xml_from_body_timed(
+            &legacy,
+            &FormParseContext::new(
+                &names,
+                &Default::default(),
+                &Default::default(),
+                &names,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                None,
+                None,
+            ),
+            None,
+        )
+        .ok_or_else(|| anyhow!("cannot export the 2.20 projection"))?;
+        let (modern, _) = apply_form_facts_8_5_1(xml.clone(), &facts, &names, None, false)?;
+        Ok((xml, modern))
+    }
+
+    #[test]
+    fn group_members_and_both_xml_readings() -> Result<()> {
+        for version in ["2.21", "2.22"] {
+            for (properties, expected) in [
+                ("", ["1", "2", "0", "1", "2", "4", "4"]),
+                (
+                    "<Group>HorizontalIfPossible</Group><ControlRepresentation>Button</ControlRepresentation><Representation>WeakSeparation</Representation>",
+                    ["1", "2", "1", "2", "2", "2", "2"],
+                ),
+                (
+                    "<Group>AutoScreenTypeSensitive</Group>",
+                    ["1", "2", "0", "1", "2", "4", "5"],
+                ),
+            ] {
+                let item = format!(
+                    r#"<UsualGroup name='Section' id='1'>{properties}
+                    <ExtendedTooltip name="SectionTip" id="2"/></UsualGroup>"#
+                );
+                let source = form(version, "", &item);
+                let body = with_container_settings(Vec::new, true, || {
+                    compile_native_form_body_through(source.as_bytes(), None, None, None)
+                })?;
+                let layout = parse_raw_node(&parse_form_body_plain(&body)?.layout)?;
+                let group = record(&layout, r#""Section""#).unwrap();
+                let bag = members(&group[20]);
+                assert_eq!((bag[0].as_leaf(), bag.len()), (Some("38"), 42));
+                assert_eq!(codes(bag, [1, 3, 11, 22, 27, 35, 36]), expected);
+                let (old, modern) = readback(&body)?;
+                assert!(!old.contains("<Group>") && !old.contains("<Representation>"));
+                assert_eq!(
+                    old.contains("<ControlRepresentation>Picture</ControlRepresentation>"),
+                    expected[2] == "1"
+                );
+                for tag in ["Group", "ControlRepresentation", "Representation"] {
+                    let open = format!("<{tag}>");
+                    let value = |text: &str| {
+                        text.split_once(&open)
+                            .map(|(_, rest)| rest.split('<').next().unwrap().to_owned())
+                    };
+                    assert_eq!(value(&modern), value(properties), "{version} {tag}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn page_and_root_group_survive_a_legacy_patch() -> Result<()> {
+        let base = form("2.20", "", "");
+        let pack = |xml: &str, previous: Option<&[u8]>| {
+            pack_native_form_body_blob_for_patch(xml.as_bytes(), None, None, None, previous)
+        };
+        let old = pack(&base, None)?;
+        let group = "<Group>AutoScreenTypeSensitive</Group>";
+        for version in ["2.21", "2.22"] {
+            let items = format!(
+                r#"<Pages name="Tabs" id="1"><ExtendedTooltip name="TabsTip" id="2"/>
+                <ChildItems><Page name="Sheet" id="3">{group}
+                <ExtendedTooltip name="SheetTip" id="4"/></Page></ChildItems></Pages>"#
+            );
+            let source = form(
+                version,
+                &format!("<WindowOpeningMode>LockOwner</WindowOpeningMode>{group}"),
+                &items,
+            );
+            let packed = pack(&source, Some(&old.blob))?;
+            let through = pack_form_body_blob_from_form_xml_through(
+                &old.blob,
+                source.as_bytes(),
+                None,
+                None,
+                None,
+            )?;
+            let body = parse_form_body_blob(&packed.blob)?;
+            assert_eq!(parse_form_body_blob(&through.blob)?.layout, body.layout);
+            let layout = parse_raw_node(&body.layout)?;
+            let root = members(&layout);
+            let n = root.len();
+            assert_eq!(
+                codes(root, [0, 11, n - 22, n - 15, n - 8, n - 5]),
+                ["59", "1", "1", "0", "1", "5"]
+            );
+            let page = record(&layout, r#""Sheet""#).unwrap();
+            assert_eq!(
+                codes(members(&page[20]), [2, 16, 17, 20]),
+                ["1", "1", "0", "5"]
+            );
+            let plain = String::from_utf8(ibcmd_module_blob::inflate_raw(&packed.blob)?)?;
+            let (legacy, modern) = readback(&plain)?;
+            assert_eq!(modern.matches(group).count(), 2);
+            assert!(modern.contains("<WindowOpeningMode>LockOwner</WindowOpeningMode>"));
+            assert!(!legacy.contains(group));
+            assert!(legacy.contains("<WindowOpeningMode>LockOwnerWindow</WindowOpeningMode>"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn table_flags_store_independent_legacy_and_tail_members() -> Result<()> {
+        let tags = [
+            "HorizontalLinesBWA",
+            "VerticalLinesBWA",
+            "UseAlternationRowColorBWA",
+        ];
+        for version in ["2.21", "2.22"] {
+            for (values, old, tail) in [
+                ([Some("true"); 3], ["1"; 3], ["1"; 3]),
+                ([Some("false"); 3], ["0"; 3], ["0"; 3]),
+                ([None; 3], ["1", "0", "1"], ["2"; 3]),
+                (
+                    [Some("true"), None, Some("false")],
+                    ["1", "0", "0"],
+                    ["1", "2", "0"],
+                ),
+            ] {
+                let properties = tags
+                    .into_iter()
+                    .zip(values)
+                    .map(|(tag, value)| {
+                        value.map_or_else(String::new, |v| format!("<{tag}>{v}</{tag}>"))
+                    })
+                    .collect::<Vec<_>>();
+                let item = format!(
+                    r#"<Table name="Rows" id="1">{}<DataPath>Entries</DataPath>
+                    <ContextMenu name="Menu" id="2"/><AutoCommandBar name="Tools" id="3"/>
+                    <ExtendedTooltip name="Tip" id="4"/>{}</Table>"#,
+                    properties.concat(),
+                    table_additions("Rows", 5)
+                );
+                let source = form(version, "", &item).replace(
+                    "<Attributes/>",
+                    r#"<Attributes><Attribute name="Entries" id="1"><Type><v8:Type>v8:ValueTable</v8:Type></Type></Attribute></Attributes>"#,
+                );
+                let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+                let layout = parse_raw_node(&parse_form_body_plain(&body)?.layout)?;
+                let table = record(&layout, r#""Rows""#).unwrap();
+                let n = table.len();
+                assert_eq!(table[0].as_leaf(), Some("73"));
+                assert_eq!(codes(table, [32, 33, 36]), old);
+                assert_eq!(codes(table, [n - 28, n - 27, n - 18]), tail);
+                let (legacy, modern) = readback(&body)?;
+                assert_eq!(
+                    legacy.contains("<HorizontalLines>false</HorizontalLines>"),
+                    old[0] == "0"
+                );
+                assert_eq!(
+                    legacy.contains("<VerticalLines>false</VerticalLines>"),
+                    old[1] == "0"
+                );
+                assert_eq!(
+                    legacy.contains("<UseAlternationRowColor>true</UseAlternationRowColor>"),
+                    old[2] == "1"
+                );
+                for (tag, property) in tags.into_iter().zip(properties) {
+                    assert!(!legacy.contains(tag));
+                    if property.is_empty() {
+                        assert!(!modern.contains(tag), "{modern}");
+                    } else {
+                        assert!(modern.contains(&property), "{modern}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn picture_records_use_the_851_colour_in_both_dialects() -> Result<()> {
+        for (text, expected) in [
+            ("", "{4,4,{0},4}"),
+            ("<TextColor>#112233</TextColor>", "{4,0,{3351057},0}"),
+            (
+                "<TextColor>style:ToolTipBackColor</TextColor>",
+                "{4,3,{-23},3}",
+            ),
+        ] {
+            let compile = |version: &str, text: &str, picture: &str| -> Result<Node> {
+                let items = format!(
+                    r#"<PictureDecoration name="Logo" id="1">
+                    {text}{picture}
+                    <ContextMenu name="LogoMenu" id="2"/>
+                    <ExtendedTooltip name="LogoTip" id="3"/>
+                    </PictureDecoration>
+                    <PictureField name="Preview" id="4">
+                    {text}{picture}
+                    <ContextMenu name="PreviewMenu" id="5"/>
+                    <ExtendedTooltip name="PreviewTip" id="6"/>
+                    </PictureField>"#
+                );
+                let xml = form(version, "", &items);
+                let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+                parse_raw_node(&parse_form_body_plain(&body)?.layout)
+            };
+            let reference = compile("2.21", text, "")?;
+            for picture in ["", "<PictureColor>#445566</PictureColor>"] {
+                let layout = compile("2.22", text, picture)?;
+                for (name, slot, revision, colour) in
+                    [(r#""Logo""#, 18, "6", 14), (r#""Preview""#, 39, "12", 25)]
+                {
+                    let item = record(&layout, name).unwrap();
+                    assert_eq!(item, record(&reference, name).unwrap(), "{name} {text}");
+                    let bag = members(&item[slot]);
+                    assert_eq!(bag[0].as_leaf(), Some(revision));
+                    assert_eq!(bag[colour].to_text(), expected, "{name} {text}");
+                    let original = if revision == "6" { &item[14] } else { &bag[10] };
+                    assert_eq!(original, &bag[colour]);
+                }
+            }
+            if !text.is_empty() {
+                let alias = text.replace("TextColor", "PictureColor");
+                for original in ["", "<TextColor>#445566</TextColor>"] {
+                    assert_eq!(compile("2.21", original, &alias)?, reference);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_field_properties_need_no_insertion_anchor() -> Result<()> {
+        for (tag, property, slot, value) in [
+            (
+                "InputField",
+                "<AutofillHint>PhoneNumber</AutofillHint>",
+                63,
+                "17",
+            ),
+            (
+                "CalendarField",
+                "<CalendarNavigation>false</CalendarNavigation>",
+                7,
+                "0",
+            ),
+            ("ProgressBarField", "<MinWidth>5</MinWidth>", 13, "5"),
+        ] {
+            let item = format!(
+                r#"<{tag} name="Probe" id="1"><Enabled>false</Enabled>{property}
+                <ContextMenu name="Menu" id="2"/>
+                <ExtendedTooltip name="Tip" id="3"/></{tag}>"#
+            );
+            let xml = form("2.22", "", &item);
+            let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+            let layout = parse_raw_node(&parse_form_body_plain(&body)?.layout)?;
+            let field = record(&layout, r#""Probe""#).unwrap();
+            assert_eq!(field[13].as_leaf(), Some("0"), "{tag} Enabled");
+            assert_eq!(members(&field[39])[slot].as_leaf(), Some(value), "{tag}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_222_properties_cannot_reach_the_legacy_patcher() -> Result<()> {
+        let old = pack_native_form_body_blob_for_patch(
+            form("2.20", "", "").as_bytes(),
+            None,
+            None,
+            None,
+            None,
+        )?;
+        for (root, item, name) in [
+            ("<FutureSetting/>", "", "FutureSetting"),
+            ("<ScaleVariant>Compact</ScaleVariant>", "", "ScaleVariant"),
+            (
+                "",
+                r#"<PictureField name="Image" id="1"><MinWidth>5</MinWidth></PictureField>"#,
+                "MinWidth",
+            ),
+            (
+                "",
+                r#"<Table name="Rows" id="1"><FutureBWA>true</FutureBWA></Table>"#,
+                "FutureBWA",
+            ),
+            (
+                "",
+                r#"<Table name="Rows" id="1"><HorizontalLinesBWA>maybe</HorizontalLinesBWA></Table>"#,
+                "maybe",
+            ),
+            (
+                "",
+                r#"<Table name="Rows" id="1"><HorizontalLinesBWA extra="x">true</HorizontalLinesBWA></Table>"#,
+                "HorizontalLinesBWA",
+            ),
+            (
+                "",
+                r#"<UsualGroup name="Section" id="1"><Group>UnknownGroup</Group></UsualGroup>"#,
+                "UnknownGroup",
+            ),
+            (
+                "",
+                r#"<PictureDecoration name="Image" id="1"><FutureColor/></PictureDecoration>"#,
+                "FutureColor",
+            ),
+            (
+                "<WindowOpeningMode>UnknownMode</WindowOpeningMode>",
+                "",
+                "UnknownMode",
+            ),
+        ] {
+            let xml = form("2.22", root, item);
+            let error =
+                compile_native_form_body_through(xml.as_bytes(), None, None, None).unwrap_err();
+            assert!(format!("{error:#}").contains(name), "{error:#}");
+            assert!(
+                pack_form_body_blob_from_form_xml_through(
+                    &old.blob,
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+}

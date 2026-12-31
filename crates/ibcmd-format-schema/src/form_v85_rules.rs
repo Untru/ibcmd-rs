@@ -1,4 +1,4 @@
-//! Single-source bidirectional 8.5.1 (XML 2.21) managed-form fact rules.
+//! Bidirectional 8.5 managed-form fact rules shared by XML 2.21 and 2.22.
 //!
 //! Shared between forward export (`ibcmd-form-writer::xml_2_21_writer`: 8.5.1
 //! body -> XML 2.21) and reverse compilation (`ibcmd-form-writer::load_8_5_1`:
@@ -10,6 +10,221 @@ use crate::form::{
     FormTableHierarchyPanelLocationSchema, FormTableMarkRequiredCompleteSchema,
 };
 use crate::{EnumEntry, ValueMap};
+
+/// Property containers of managed form XML. Embedded values (DCS,
+/// spreadsheets, localized strings, etc.) have separate vocabularies.
+pub fn is_property_container(tag: &str) -> bool {
+    form_schema::is_form_child_item_xml_tag(tag)
+        || matches!(
+            tag,
+            "ChildItems"
+                | "AdditionSource"
+                | "CommandSet"
+                | "ExtendedTooltip"
+                | "Attributes"
+                | "Attribute"
+                | "Columns"
+                | "AdditionalColumns"
+                | "Column"
+                | "Commands"
+                | "Command"
+                | "Parameters"
+                | "Parameter"
+                | "Events"
+                | "CommandInterface"
+                | "NavigationPanel"
+        )
+}
+
+pub fn has_item_or_command_facts(tag: &str) -> bool {
+    form_schema::is_form_child_item_xml_tag(tag) || matches!(tag, "Command" | "ExtendedTooltip")
+}
+
+pub fn requires_child_identity(tag: &str) -> bool {
+    matches!(tag, "ChildItems" | "Commands")
+}
+
+/// ChildItems is heterogeneous. Its ordering table only lists insertion
+/// anchors. Property owners also accept the deltas taken by the fact rules.
+pub fn admits_property(tag: &str, property: &str) -> bool {
+    if tag == "ChildItems" {
+        return form_schema::is_form_child_item_xml_tag(property);
+    }
+    crate::form_xml_order::child_order(tag).is_some_and(|order| order.contains(&property))
+        || stored_property(tag, property)
+        || FACT_RULES
+            .iter()
+            .any(|rule| rule.element == property && rule.tags.contains(&tag))
+        || FACT_OBJECT_RULES
+            .iter()
+            .any(|rule| rule.element == property && rule.tags.contains(&tag))
+}
+
+/// The 8.5.4.2072 and 8.5.4.2145 form oracles contain properties outside
+/// the 2.21 insertion order. Admit those written by the common record or
+/// its kind-specific payload. PeriodField has its own restricted schema.
+fn stored_property(tag: &str, property: &str) -> bool {
+    if tag != "PeriodField"
+        && (FORM_FIELD_TAGS.contains(&tag) || matches!(tag, "GanttChartField" | "DendrogramField"))
+        && matches!(
+            property,
+            "AutoCellHeight"
+                | "CellHyperlink"
+                | "ContextMenu"
+                | "DataPath"
+                | "DefaultItem"
+                | "Enabled"
+                | "Events"
+                | "ExtendedTooltip"
+                | "FixingInTable"
+                | "FooterDataPath"
+                | "FooterFont"
+                | "FooterHorizontalAlign"
+                | "FooterPicture"
+                | "FooterText"
+                | "FooterTextColor"
+                | "GroupHorizontalAlign"
+                | "GroupVerticalAlign"
+                | "HeaderHorizontalAlign"
+                | "HeaderPicture"
+                | "HorizontalAlign"
+                | "ReadOnly"
+                | "Shortcut"
+                | "ShowInFooter"
+                | "ShowInHeader"
+                | "SkipOnInput"
+                | "Title"
+                | "TitleBackColor"
+                | "TitleFont"
+                | "TitleHeight"
+                | "TitleLocation"
+                | "TitleTextColor"
+                | "ToolTip"
+                | "UserVisible"
+                | "VerticalAlign"
+                | "Visible"
+                | "WarningOnEditRepresentation"
+        )
+    {
+        return true;
+    }
+    matches!(
+        (tag, property),
+        ("Form", "ReadOnly")
+            | ("Button" | "ColumnGroup", "Shortcut")
+            | ("PictureDecoration", "UserVisible")
+            | (
+                "ButtonGroup" | "CommandBar",
+                "Shortcut" | "TitleFont" | "TitleTextColor" | "UserVisible"
+            )
+            | ("ButtonGroup" | "Popup", "Height")
+            | ("Pages", "CurrentRowUse" | "Shortcut" | "TitleTextColor")
+            | (
+                "Popup",
+                "GroupHorizontalAlign" | "GroupVerticalAlign" | "Shortcut"
+            )
+            | (
+                "SearchControlAddition" | "ViewStatusAddition",
+                "GroupHorizontalAlign" | "ToolTip" | "Visible"
+            )
+            | ("SearchStringAddition" | "ViewStatusAddition", "ChildItems")
+            | ("ViewStatusAddition", "HorizontalStretch" | "Title")
+            | (
+                "CalendarField"
+                    | "FormattedDocumentField"
+                    | "GeographicalSchemaField"
+                    | "GraphicalSchemaField"
+                    | "HTMLDocumentField"
+                    | "PictureField"
+                    | "SpreadSheetDocumentField"
+                    | "TextDocumentField",
+                "WarningOnEdit"
+            )
+            | ("ChartField", "ToolTipRepresentation")
+            | (
+                "GeographicalSchemaField" | "PlannerField" | "PDFDocumentField",
+                "EditMode"
+            )
+            | (
+                "InputField",
+                "AllowMultipleValuesDuplicates"
+                    | "AutoCapitalizationOnTextInput"
+                    | "AutofillHint"
+                    | "MultipleValuePictureDataPath"
+                    | "MultipleValuesBackColor"
+                    | "MultipleValuesFont"
+                    | "MultipleValuesHyperlink"
+                    | "OnScreenKeyboardReturnKeyText"
+            )
+            | ("CheckBoxField", "BorderColor" | "Font" | "TextColor")
+            | ("RadioButtonField", "BackColor" | "BorderColor")
+            | (
+                "CalendarField",
+                "CalendarNavigation"
+                    | "EnableDrag"
+                    | "EnableStartDrag"
+                    | "Font"
+                    | "HorizontalStretch"
+                    | "MaxHeight"
+                    | "SelectionMode"
+                    | "VerticalStretch"
+            )
+            | (
+                "PlannerField",
+                "EnableDrag"
+                    | "EnableStartDrag"
+                    | "Height"
+                    | "HorizontalStretch"
+                    | "VerticalStretch"
+                    | "Width"
+            )
+            | (
+                "ProgressBarField",
+                "BorderColor" | "Height" | "MaxHeight" | "MinValue" | "MinWidth"
+            )
+            | (
+                "ProgressBarField" | "TrackBarField",
+                "Orientation" | "VerticalStretch"
+            )
+            | ("TrackBarField", "AutoMaxHeight" | "MaxWidth")
+            | (
+                "FormattedDocumentField",
+                "MaxHeight" | "Output" | "TextColor"
+            )
+            | (
+                "TextDocumentField" | "GeographicalSchemaField" | "PDFDocumentField",
+                "BorderColor" | "Output"
+            )
+            | ("PDFDocumentField", "CommandSet" | "ViewStatusLocation")
+            | (
+                "GanttChartField",
+                "IntervalsSelectionMode"
+                    | "ShowHorizontalLinesFlag"
+                    | "ShowVerticalLinesFlag"
+                    | "TableLocation"
+                    | "ValuesSelectionMode"
+            )
+            | (
+                "DendrogramField" | "GeographicalSchemaField",
+                "Height" | "Width"
+            )
+            | (
+                "DendrogramField"
+                    | "GeographicalSchemaField"
+                    | "GraphicalSchemaField"
+                    | "PDFDocumentField",
+                "HorizontalStretch" | "VerticalStretch"
+            )
+            | (
+                "DendrogramField"
+                    | "GanttChartField"
+                    | "GeographicalSchemaField"
+                    | "GraphicalSchemaField"
+                    | "PDFDocumentField",
+                "AutoMaxHeight" | "AutoMaxWidth" | "MaxHeight" | "MaxWidth"
+            )
+    )
+}
 
 /// All managed-form field XML tags served by the rev-37 / rev-48 field record.
 pub const FORM_FIELD_TAGS: &[&str] = &[
@@ -141,6 +356,12 @@ pub enum FactLoadBehavior {
     /// Peek the element, map via `rule.values_for(tag)` into the `FactSource`
     /// slot, and keep the element in 8.3.27 XML only when its value is in this list.
     KeepOnly(&'static [&'static str]),
+    /// On 8.5.1.1621 and 8.5.4.2145 an absent BWA value stores 2 in the
+    /// tail. The corresponding old member has its own import default.
+    TableFlag {
+        when_absent: bool,
+        legacy_default: bool,
+    },
     /// Handled by a custom multi-slot / cross-field hook in `load_8_5_1`.
     Custom,
 }
@@ -575,7 +796,10 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "HorizontalLinesBWA",
         replaces: &["HorizontalLines"],
         values: &form_schema::TRI_STATE_VALUES,
-        load: FactLoadBehavior::Custom,
+        load: FactLoadBehavior::TableFlag {
+            when_absent: true,
+            legacy_default: true,
+        },
     },
     FactRule {
         tags: &["Table"],
@@ -583,7 +807,10 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "VerticalLinesBWA",
         replaces: &["VerticalLines"],
         values: &form_schema::TRI_STATE_VALUES,
-        load: FactLoadBehavior::Custom,
+        load: FactLoadBehavior::TableFlag {
+            when_absent: false,
+            legacy_default: true,
+        },
     },
     FactRule {
         tags: &["Table"],
@@ -607,7 +834,10 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "UseAlternationRowColorBWA",
         replaces: &["UseAlternationRowColor"],
         values: &form_schema::TRI_STATE_VALUES,
-        load: FactLoadBehavior::Custom,
+        load: FactLoadBehavior::TableFlag {
+            when_absent: true,
+            legacy_default: false,
+        },
     },
     FactRule {
         tags: &["Table"],

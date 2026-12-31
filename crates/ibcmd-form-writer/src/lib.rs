@@ -1,7 +1,7 @@
 //! The native form body writer: a managed form's `Form.xml` (with its
 //! module text and the configuration's source tree read through
 //! [`MetadataSource`]) compiled into the stored form body, as the platform
-//! writes it -- the 8.3.27 (dialect 2.20) writer, its 2.21 (platform 8.5)
+//! writes it -- the 8.3.27 (dialect 2.20) writer, its 2.21/2.22 (platform 8.5)
 //! route in [`form`], an extension's adopted form in [`adopted_form`], and
 //! the dynamic-list, chart and planner writers it calls: [`dynamic_list`],
 //! [`form_chart`], [`form_planner`].
@@ -24,12 +24,14 @@ mod embedded_spreadsheet;
 pub mod form_chart;
 pub mod form_planner;
 
-/// The 2.21 (platform 8.5) route of the writer.
+/// The 2.21/2.22 (platform 8.5) route of the writer.
 pub mod form {
     pub mod load_8_5_1;
     pub mod xml_2_21_order;
     pub mod xml_2_21_writer;
 }
+
+use form::load_8_5_1::writes_8_5_layout;
 
 pub mod adopted_form;
 mod source_handler_slots;
@@ -1191,6 +1193,17 @@ pub fn pack_form_body_blob_from_form_xml_through(
     source: Option<&dyn MetadataSource>,
     form_item_assets_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
+    // The range patcher cannot update revision 59 tails or add them to a
+    // revision 50 base. Imports on 8.5.1.1621 and 8.5.4.2145 rebuild the layout.
+    if writes_8_5_layout(form_xml) {
+        return pack_native_form_body_blob_for_patch(
+            form_xml,
+            module_text,
+            source,
+            form_item_assets_root,
+            Some(base_blob),
+        );
+    }
     let inflated = inflate_raw(base_blob).context("failed to inflate base Form body blob")?;
     let mut plain =
         String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
@@ -7887,12 +7900,8 @@ fn format_native_form_body_with_bindings(
     ))
 }
 
-/// Builds the body text of one Form.xml in the shape the platform stores it.
-/// Set by a base-free stage whose tree is dialect 2.21 while its
-/// configuration keeps an 8.3 compatibility mode: the bodies are then stored
-/// in the 8.3.27 layouts, as every form and spreadsheet of the ERP УХ 8.5
-/// clone (`Version8_3_27`) is. The layouts follow `CompatibilityMode`, not
-/// the XML dialect; a load onto a database leaves this off.
+/// Layout hint for configuration and template rows. Managed form imports
+/// on 8.5.1.1621 and 8.5.4.2145 always write the platform's own layout.
 pub static XML_2_21_TREE_IN_LAYOUT_8_3: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -8004,14 +8013,34 @@ fn inherited_form_bindings(
     bindings
 }
 
+// Lookup alone does not need the main form's item assets. When its
+// presentation uses 8.5-only spellings, project those before parsing the
+// declarations. Never resolve pictures against the extension's Items path.
+fn parse_inherited_form(
+    xml: &[u8],
+    source: Option<&dyn MetadataSource>,
+) -> Result<FormXmlBodyProperties> {
+    validate_form_xml_document(xml)?;
+    match parse_form_xml_body_properties(xml) {
+        Err(_) if writes_8_5_layout(xml) => {
+            let (projected, _) = form::load_8_5_1::down_convert_xml_2_21_form(
+                std::str::from_utf8(xml)?,
+                source,
+                None,
+            )?;
+            parse_form_xml_body_properties(projected.as_bytes())
+        }
+        result => result,
+    }
+}
+
 /// The symbol tables needed to name stored references to inherited form
 /// declarations. Only identity, type and list-layout facts are carried here.
 pub fn inherited_form_binding_records(
     form_xml: &[u8],
     source: &dyn MetadataSource,
 ) -> Result<ibcmd_form_body::form_body::InheritedFormBindingRecords> {
-    validate_form_xml_document(form_xml)?;
-    let properties = parse_form_xml_body_properties(form_xml)?;
+    let properties = parse_inherited_form(form_xml, Some(source))?;
     let form_text = std::str::from_utf8(form_xml)?;
     let lists = native_dynamic_list_field_maps(None, &properties, None).unwrap_or_default();
     let declarations = properties
@@ -8052,9 +8081,8 @@ pub fn inherited_form_binding_records(
 pub fn inherited_form_table_bindings(
     form_xml: &[u8],
 ) -> Result<BTreeMap<String, ibcmd_form_body::form_body::InheritedFormTable>> {
-    validate_form_xml_document(form_xml)?;
-    Ok(inherited_form_tables(&parse_form_xml_body_properties(
-        form_xml,
+    Ok(inherited_form_tables(&parse_inherited_form(
+        form_xml, None,
     )?))
 }
 
@@ -8266,6 +8294,9 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
 ) -> Result<PackedRawDeflatedBlob> {
+    if writes_8_5_layout(form_xml) {
+        return pack_native_form_body_blob_through(form_xml, module_text, source, None);
+    }
     validate_form_xml_document(form_xml)?;
     let properties = adopted_form::parse_template_form(form_xml)?;
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
@@ -25339,26 +25370,36 @@ fn compile_native_form_body_ordinary_with_defaults(
     items_root: Option<&Path>,
     defaults: RootPatchDefaults,
 ) -> Result<String> {
-    // A 2.21 Form.xml is a platform 8.5 form: it is compiled through its
-    // 8.3.27 reading and stored in the 8.5 layout -- or in the 8.3.27 one,
-    // for a configuration kept in an 8.3 compatibility mode.
-    if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
-        use ibcmd_form_body::FormLayout;
-        let layout = if xml_2_21_in_layout_8_3() {
-            FormLayout::V8_3
-        } else {
-            FormLayout::V8_5_1
-        };
-        return crate::form::load_8_5_1::compile_xml_2_21_form_body_with_defaults(
+    compile_form_with_bindings(form_xml, module_text, source, items_root, None, defaults)
+}
+
+fn compile_form_with_bindings(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    inherited: Option<&FormXmlBodyProperties>,
+    defaults: RootPatchDefaults,
+) -> Result<String> {
+    if writes_8_5_layout(form_xml) {
+        return form::load_8_5_1::compile_form_8_5_with_defaults(
             form_xml,
             module_text,
             source,
             items_root,
-            layout,
+            inherited,
+            ibcmd_form_body::FormLayout::V8_5_1,
             defaults,
         );
     }
-    compile_native_form_body_8_3_inner(form_xml, module_text, source, items_root, None, defaults)
+    compile_native_form_body_8_3_inner(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        inherited,
+        defaults,
+    )
 }
 
 /// The root's `pack_native_form_body_blob`, the source read through
@@ -25408,8 +25449,8 @@ pub fn pack_native_form_body_blob_options(
     {
         return pack_native_compiled_form_body(&body);
     }
-    let xml_2_21 = form::load_8_5_1::is_xml_2_21_form(form_xml);
-    let mut defaults = match base {
+    let modern = writes_8_5_layout(form_xml);
+    let defaults = match base {
         Some(base) => {
             RootPatchDefaults::read_base(base)?.context("cannot read stored Form root defaults")?
         }
@@ -25417,8 +25458,9 @@ pub fn pack_native_form_body_blob_options(
     };
     // Admit the destination before any unrelated compilation error could
     // choose a legacy path. The writer repeats this check with its bindings.
-    if !defaults.stored_keys.is_empty() {
-        defaults.native_8_5_layout = xml_2_21;
+    // Modern forms never fall back to a range patch. Validate their stored
+    // defaults in the writer after projecting Group and the other 8.5 facts.
+    if !modern && !defaults.stored_keys.is_empty() {
         let properties = parse_writable_form(form_xml)?;
         let declared = form_main_attribute_class(&properties);
         let class = effective_form_attribute_class(&properties, &declared);
@@ -25431,7 +25473,7 @@ pub fn pack_native_form_body_blob_options(
         items_root,
         defaults.with_command_slots(form_xml, adopted),
     )?;
-    let body = if xml_2_21 {
+    let body = if modern {
         body
     } else {
         form::load_8_5_1::format_8_3_form_storage(&body)?
@@ -25440,8 +25482,6 @@ pub fn pack_native_form_body_blob_options(
 }
 
 /// Compile an adopted form using the declarations of its matching main form.
-/// Source 2.21 continues to use its native writer until that layout supports
-/// separate declaration tables.
 pub fn pack_native_adopted_form_with_bindings(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
@@ -25471,11 +25511,7 @@ pub fn pack_native_adopted_form_with_bindings_options(
     edt_stage: bool,
     adopted_extended: bool,
 ) -> Result<PackedRawDeflatedBlob> {
-    if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
-        return pack_native_form_body_blob_through(form_xml, module_text, source, items_root);
-    }
-    validate_form_xml_document(inherited_xml)?;
-    let inherited = parse_form_xml_body_properties(inherited_xml)?;
+    let inherited = parse_inherited_form(inherited_xml, source)?;
     // Zero XML IDs in this skeleton stand for the native anonymous identity
     // `{0}`. A normal item identity with ID zero is omitted on export.
     let anonymous_skeleton_services = edt_stage
@@ -25529,15 +25565,15 @@ pub fn form_body_base_free_blockers_with_resolver(
                 .to_string(),
         ]);
     }
-    if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
-        let xml = std::str::from_utf8(form_xml).context("2.21 Form.xml is not valid UTF-8")?;
+    if writes_8_5_layout(form_xml) {
+        let xml = std::str::from_utf8(form_xml).context("8.5 Form.xml is not valid UTF-8")?;
         // Read without a configuration: what needs one (a style colour, a
         // common picture) is a blocker of this model, not an error.
         let xml20 = match crate::form::load_8_5_1::down_convert_xml_2_21_form(xml, None, None) {
             Ok((xml20, _)) => xml20,
             Err(error) => {
                 return Ok(vec![format!(
-                    "the 2.21 form reads into 8.3.27 terms only with the configuration at hand: {error:#}"
+                    "cannot project the 8.5 form to 8.3.27: {error:#}"
                 )]);
             }
         };
@@ -27891,9 +27927,7 @@ mod tests {
     #[test]
     fn incomplete_auto_fill_check_is_never_overwritten_when_editing_catalog() -> anyhow::Result<()>
     {
-        use super::{
-            RootPatchDefaults, form::load_8_5_1::compile_xml_2_21_form_body_with_defaults,
-        };
+        use super::{RootPatchDefaults, form::load_8_5_1::compile_form_8_5_with_defaults};
         use ibcmd_form_body::FormLayout;
 
         let head = FORM_XML_HEAD.replace("2.20", "2.21");
@@ -27903,8 +27937,9 @@ mod tests {
         let edited = xml.replace("</Form>", "<AutoFillCheck>false</AutoFillCheck></Form>");
         for layout in [FormLayout::V8_3, FormLayout::V8_5_1] {
             let compile = |xml: &str, defaults| {
-                compile_xml_2_21_form_body_with_defaults(
+                compile_form_8_5_with_defaults(
                     xml.as_bytes(),
+                    None,
                     None,
                     None,
                     None,
@@ -27977,9 +28012,7 @@ mod tests {
 
     #[test]
     fn two_twenty_one_keeps_defaults_in_both_storage_layouts() -> anyhow::Result<()> {
-        use super::{
-            RootPatchDefaults, form::load_8_5_1::compile_xml_2_21_form_body_with_defaults,
-        };
+        use super::{RootPatchDefaults, form::load_8_5_1::compile_form_8_5_with_defaults};
         use ibcmd_form_body::FormLayout;
 
         let head = FORM_XML_HEAD.replace("2.20", "2.21");
@@ -27988,14 +28021,7 @@ mod tests {
         );
         let patched = xml.replace("</Form>", "<AutoFillCheck>false</AutoFillCheck></Form>");
         let compile = |xml: &str, layout, defaults| {
-            compile_xml_2_21_form_body_with_defaults(
-                xml.as_bytes(),
-                None,
-                None,
-                None,
-                layout,
-                defaults,
-            )
+            compile_form_8_5_with_defaults(xml.as_bytes(), None, None, None, None, layout, defaults)
         };
         let values = |body: &str| {
             Ok::<_, anyhow::Error>(

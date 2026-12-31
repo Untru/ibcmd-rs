@@ -233,12 +233,9 @@ impl EmptyStageContext {
             crate::metadata_model::xml::MetadataXml::parse(&configuration)?.object()?,
         );
         let mut facts = configuration_facts(&configuration)?;
-        // Body layouts follow the configuration, not the XML dialect: a 2.21
-        // tree of an 8.3-compatible configuration stores 8.3 bodies (the
-        // layout the registry's `FormLayout::stored` gives it) unless its
-        // forms show it is stored the 8.5 way
-        // (`metadata_model::common::tree_stores_layout_8_5_1`); the
-        // Configuration tuple takes the same layout.
+        // Existing tree layout still selects the Configuration tuple and
+        // templates. Imports on 8.5.1.1621 and 8.5.4.2145 write revision 59
+        // for managed forms independently of that choice.
         let platform = crate::platform::of_xml_dialect(&version);
         let xml_2_21 = platform.xml_version() == crate::cli::InfobaseConfigSourceVersion::V2_21;
         let layout_8_5_1 = if super::offline_compile::active() {
