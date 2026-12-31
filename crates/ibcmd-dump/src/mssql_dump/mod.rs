@@ -2585,7 +2585,7 @@ pub fn export_storage_image_to_source(
         output_dir,
         overwrite,
         source_version,
-        DirectSource::Configuration,
+        SourceOrigin::FullCf,
         true,
     )
 }
@@ -2610,7 +2610,7 @@ pub fn export_packed_cf_archive_to_source(
         output_dir,
         overwrite,
         source_version,
-        DirectSource::Configuration,
+        SourceOrigin::FullCf,
     )
 }
 
@@ -2707,10 +2707,31 @@ pub fn export_verified_ordinary_cf_entries_to_source(
         output_dir,
         false,
         source_version,
-        DirectSource::VerifiedCf(&verified),
+        SourceOrigin::VerifiedCf(&verified),
     )?;
     let paths = report.complete_source_paths()?.clone();
     Ok((report, paths))
+}
+
+#[derive(Clone, Copy)]
+enum SourceOrigin<'a> {
+    FullInfobase,
+    /// Restricted database rows or a database extension.
+    Infobase,
+    FullCf,
+    VerifiedCf(&'a VerifiedOrdinaryCf),
+    /// Detached CF entries or a standalone CFE.
+    Standalone,
+    External(&'a ForeignReferences),
+}
+
+impl SourceOrigin<'_> {
+    fn has_inventory(self) -> bool {
+        matches!(
+            self,
+            Self::FullInfobase | Self::FullCf | Self::VerifiedCf(_)
+        )
+    }
 }
 
 /// References into a configuration that is not part of the exported
@@ -2748,16 +2769,8 @@ pub fn export_packed_entries_to_source(
         output_dir,
         overwrite,
         source_version,
-        DirectSource::Entries(foreign),
+        foreign.map_or(SourceOrigin::Standalone, SourceOrigin::External),
     )
-}
-
-#[derive(Clone, Copy)]
-enum DirectSource<'a> {
-    Configuration,
-    VerifiedCf(&'a VerifiedOrdinaryCf),
-    Entries(Option<&'a ForeignReferences>),
-    Extension,
 }
 
 fn export_packed_rows(
@@ -2766,7 +2779,7 @@ fn export_packed_rows(
     output_dir: &Path,
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
-    source: DirectSource<'_>,
+    source: SourceOrigin<'_>,
 ) -> Result<StorageImageSourceExportReport> {
     let physical_entries = entries.len();
     let mut rows = Vec::with_capacity(physical_entries);
@@ -2814,7 +2827,7 @@ fn export_direct_storage_rows_to_source(
     output_dir: &Path,
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
-    source: DirectSource<'_>,
+    source: SourceOrigin<'_>,
     write_dump_info: bool,
 ) -> Result<StorageImageSourceExportReport> {
     if !overwrite {
@@ -2874,7 +2887,7 @@ fn export_direct_storage_rows_to_source(
         // Only the verified ordinary CF path has independently proved these
         // complete non-source service rows. An invalid or unknown row keeps
         // the normal writer's opaque/refusal classification.
-        if let DirectSource::VerifiedCf(verified) = source
+        if let SourceOrigin::VerifiedCf(verified) = source
             && verified.service_rows.contains(&record.logical_name)
         {
             entries.push(StorageExportEntryReport::supported_packed(
@@ -3175,6 +3188,7 @@ struct DumpRowContext<'a> {
     forms_declare_dcs_schema_namespace: bool,
     /// What written forms spell by the configuration's compatibility mode.
     form_compatibility: FormCompatibility,
+    template_font_scale: AbsoluteFontScale,
 }
 
 #[cfg(test)]
@@ -3251,9 +3265,9 @@ fn dump_table_rows_with_options(
         false,
         false,
         if table == MssqlConfigurationTableRole::Current.sql_name() {
-            DirectSource::Configuration
+            SourceOrigin::FullInfobase
         } else {
-            DirectSource::Entries(None)
+            SourceOrigin::Infobase
         },
     )
 }
@@ -3280,7 +3294,7 @@ fn dump_table_rows_with_collect_all_source_asset_diagnostics(
         false,
         true,
         false,
-        DirectSource::Entries(None),
+        SourceOrigin::Infobase,
     )
 }
 
@@ -3300,13 +3314,15 @@ fn dump_table_rows_with_options_mode(
     continue_on_row_error: bool,
     collect_all_source_asset_diagnostics: bool,
     generate_config_dump_info: bool,
-    source: DirectSource<'_>,
+    source: SourceOrigin<'_>,
 ) -> Result<DumpedTable> {
-    let (foreign, verified_cf, complete_configuration) = match source {
-        DirectSource::Configuration => (None, None, true),
-        DirectSource::VerifiedCf(receipt) => (None, Some(receipt), true),
-        DirectSource::Entries(foreign) => (foreign, None, false),
-        DirectSource::Extension => (None, None, false),
+    let foreign = match source {
+        SourceOrigin::External(refs) => Some(refs),
+        _ => None,
+    };
+    let verified_cf = match source {
+        SourceOrigin::VerifiedCf(receipt) => Some(receipt),
+        _ => None,
     };
     let file_names_owned = rows
         .iter()
@@ -3837,7 +3853,7 @@ fn dump_table_rows_with_options_mode(
             source_version,
             true,
             descriptor_inputs,
-            (complete_configuration && active_extension.is_none()).then_some(&file_names_owned),
+            (source.has_inventory() && active_extension.is_none()).then_some(&file_names_owned),
         );
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
@@ -3900,6 +3916,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         output
     };
+    let mode = configuration_compatibility_mode_from_texts(metadata_texts, source_version);
     let context = DumpRowContext {
         output: &output,
         fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
@@ -3950,9 +3967,8 @@ fn dump_table_rows_with_options_mode(
         file_names: &file_names_owned,
         body_owners: &body_owners,
         configuration_module_groups: &configuration_module_groups,
-        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(
-            configuration_compatibility_mode_from_texts(metadata_texts, source_version).as_deref(),
-        ),
+        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(mode.as_deref()),
+        template_font_scale: template_font_scale(source, metadata_texts, source_version),
         form_compatibility: form_compatibility_from_texts(metadata_texts, source_version),
     };
     let dumped_rows = parallel::install(|| {
@@ -4855,26 +4871,31 @@ fn dump_table_rows_streamed(
     // a run that fetched part of it stays legacy.
     let plan_started = Instant::now();
     let plan_cpu = process_cpu_ms();
-    let mut model_plan =
-        (!inventory_only && extract_metadata_xml && broad_metadata_indexes).then(|| {
-            // Only Current has the applied or merged rows. A separate
-            // ConfigSave read can omit unchanged bodies even with every
-            // descriptor present. Selections and sync also stay strict.
-            let full_export = inventory_scope == RootMetadataInventoryScope::Full
-                && selected_file_names.is_empty()
-                && !selected_object_export
-                && matches!(scope, DescriptorScope::Export)
-                && incremental.is_none()
-                && extension::active().is_none();
-            model_export::ModelPlan::from_rows(
-                &metadata_rows,
-                &index_metadata_texts,
-                source_version,
-                false,
-                std::mem::take(&mut descriptor_inputs),
-                full_export.then_some(&file_names),
-            )
-        });
+    let build_plan = !inventory_only && extract_metadata_xml && broad_metadata_indexes;
+    // Only Current has the applied or merged rows. A separate ConfigSave
+    // can omit unchanged bodies. Selections and sync also stay strict.
+    let source = if build_plan
+        && inventory_scope == RootMetadataInventoryScope::Full
+        && selected_file_names.is_empty()
+        && !selected_object_export
+        && matches!(scope, DescriptorScope::Export)
+        && incremental.is_none()
+        && extension::active().is_none()
+    {
+        SourceOrigin::FullInfobase
+    } else {
+        SourceOrigin::Infobase
+    };
+    let mut model_plan = build_plan.then(|| {
+        model_export::ModelPlan::from_rows(
+            &metadata_rows,
+            &index_metadata_texts,
+            source_version,
+            false,
+            std::mem::take(&mut descriptor_inputs),
+            source.has_inventory().then_some(&file_names),
+        )
+    });
     timings.prepare_model_index_ms += elapsed_ms(plan_started);
     cpu_add(&mut timings, "prepare.model_plan", plan_cpu);
     let reference_indexes_started = Instant::now();
@@ -5776,6 +5797,7 @@ fn dump_table_rows_streamed(
     } else {
         output
     };
+    let mode = configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version);
     let context = DumpRowContext {
         output: &output,
         fail_on_model_fallback: model_writer_enabled && model_export::fail_on_fallback(),
@@ -5826,10 +5848,8 @@ fn dump_table_rows_streamed(
         file_names: &file_names,
         body_owners: &body_owners,
         configuration_module_groups: &configuration_module_groups,
-        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(
-            configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version)
-                .as_deref(),
-        ),
+        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(mode.as_deref()),
+        template_font_scale: template_font_scale(source, &index_metadata_texts, source_version),
         form_compatibility: form_compatibility_from_texts(&index_metadata_texts, source_version),
     };
 

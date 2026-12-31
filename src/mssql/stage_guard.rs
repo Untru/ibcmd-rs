@@ -977,6 +977,11 @@ fn content_kind(relative: &str) -> ContentKind {
     }
 }
 
+fn template_scale_matches(relative: &str, state: &[u8], tree: &[u8]) -> bool {
+    (relative.ends_with("/Ext/Template.xml") || relative.ends_with(r"\Ext\Template.xml"))
+        && ibcmd_xml::source_defaults::spreadsheet_font_scale_equal(tree, state)
+}
+
 /// `None` when the two contents are the same file; otherwise where they
 /// differ (a few lines of text for a message).
 fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
@@ -986,6 +991,9 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
     match content_kind(relative) {
         ContentKind::Xml => {
             compare_xml(state, tree)?;
+            if template_scale_matches(relative, state, tree) {
+                return None;
+            }
             let normalized = normalize_native_import_tree_xml(relative, tree);
             if state == normalized.as_ref() {
                 return None;
@@ -1010,7 +1018,9 @@ pub(crate) fn strict_source_content_equal(relative: &str, state: &[u8], tree: &[
     }
     match content_kind(relative) {
         ContentKind::Xml => {
-            if ibcmd_xml::equal_ignoring_source_formatting(state, tree) {
+            if ibcmd_xml::equal_ignoring_source_formatting(state, tree)
+                || template_scale_matches(relative, state, tree)
+            {
                 return true;
             }
             let normalized = normalize_native_import_tree_xml(relative, tree);
@@ -1481,6 +1491,34 @@ fn refusal_text(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn template_readback_allows_only_the_default_absolute_font_scale() {
+        use super::{compare_content, strict_source_content_equal};
+
+        let path = "CommonTemplates/Example/Ext/Template.xml";
+        let source = r#"<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet"><font kind="Absolute"/></document>"#;
+        let explicit = source.replace("/>", r#" scale="100"/>"#);
+        for (left, right, equal) in [
+            (explicit.clone(), source.to_owned(), true),
+            (source.to_owned(), explicit.clone(), true),
+            (explicit.replace("100", "110"), source.to_owned(), false),
+            (
+                explicit.replace("Absolute", "AutoFont"),
+                source.replace("Absolute", "AutoFont"),
+                false,
+            ),
+            (
+                explicit.replace("font", "drawing"),
+                source.replace("font", "drawing"),
+                false,
+            ),
+        ] {
+            let (state, tree) = (left.as_bytes(), right.as_bytes());
+            assert_eq!(compare_content(path, state, tree).is_none(), equal);
+            assert_eq!(strict_source_content_equal(path, state, tree), equal);
+        }
+    }
+
     #[test]
     fn strict_source_proof_preserves_significant_xml_and_utf8_data() {
         use super::{compare_content, strict_source_content_equal};
