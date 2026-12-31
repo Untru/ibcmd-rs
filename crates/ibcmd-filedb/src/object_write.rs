@@ -34,8 +34,8 @@ pub struct ObjectConfigRow {
     pub version: Option<Uuid>,
 }
 
-/// Only CF loads retain a config/versions tree. An import can also carry
-/// classic version metadata, so UUID presence alone cannot select the format.
+/// CF loads supply a new config/versions tree. XML imports retain the
+/// current tree, independently of the incoming classic inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectConfigSource {
     Import,
@@ -166,7 +166,7 @@ impl Generation {
         })
     }
 
-    fn check(&self, store: &mut Store<'_, '_>, history: &[Generation]) -> Result<()> {
+    fn check(&self, store: &mut Store<'_, '_>, history: &[Generation]) -> Result<Oid> {
         let body = store.body(&self.commit, Kind::Commit)?;
         let mut prefix = format!("tree {}\n", hex(&self.root));
         if self.prepared {
@@ -178,8 +178,11 @@ impl Generation {
         if !body.starts_with(prefix.as_bytes()) {
             return Err(corrupt("generation differs from commit"));
         }
-        store.body(&self.root, Kind::Tree)?;
-        Ok(())
+        let root = store.body(&self.root, Kind::Tree)?;
+        match config_storage::tree(&root)?.get(b"config".as_slice()) {
+            Some(&(true, config)) => Ok(config),
+            _ => Err(corrupt("missing generation config tree")),
+        }
     }
 }
 
@@ -272,12 +275,18 @@ impl History {
     }
 }
 
-/// First publication from object storage into classic tables. Apply must
-/// include the reference replacement with all ordinary plan mutations.
+/// A settled object generation must never enter the classic planner.
+/// First publication includes the reference change with the schema changes.
 #[derive(Clone, Debug)]
-pub struct ObjectApplyStage {
-    pub rows: BTreeMap<String, Vec<u8>>,
-    pub references: ObjectReferences,
+pub enum ObjectApplyStage {
+    Settled {
+        generation: String,
+        rows: BTreeMap<String, Vec<u8>>,
+    },
+    First {
+        rows: BTreeMap<String, Vec<u8>>,
+        references: ObjectReferences,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -403,6 +412,11 @@ impl WriteSession {
             return Ok(None);
         };
         version.file_mode(true).map(Some).map_err(|e| {
+            if version.file_mode(false).is_ok() {
+                return refused(format!(
+                    "CONFIGSAVE.version: {e}. To discard a classic create --import stage, run ibcmd-rs infobase config reset before importing again. For other layouts use native ibcmd 8.5.4."
+                ));
+            }
             refused(format!(
                 "CONFIGSAVE.version: {e}. Preserve the staged rows and use native ibcmd 8.5.4."
             ))
@@ -420,6 +434,12 @@ impl WriteSession {
             return Ok(None);
         }
         self.object_write_layout()?;
+        if !main.pending && !main.database_empty {
+            return Ok(Some(ObjectApplyStage::Settled {
+                generation: main.generation,
+                rows: main.rows,
+            }));
+        }
         if !main.database_empty || self.record_count("CONFIG")? != 0 {
             return Err(refused(
                 "unmeasured applied object schema or retained CONFIG rows",
@@ -432,11 +452,6 @@ impl WriteSession {
         }
         if main.pending {
             let mode = preparation(&main, &history, marker)?;
-            if mode == CompatibilityMode::ORDINARY_ONLY {
-                return Err(refused(
-                    "Version8_1: Несоответствие режима совместимости информационной базы.",
-                ));
-            }
             if mode.is_future() {
                 return Err(refused(format!(
                     "{} ({}) requires a platform newer than 8.5.4",
@@ -444,19 +459,14 @@ impl WriteSession {
                     mode.packed()
                 )));
             }
-            if !mode.can_apply_classic() {
-                return Err(refused(format!(
-                    "object schema publication for mode {} requires native ibcmd 8.5.4",
-                    mode.packed()
-                )));
-            }
+            ConfigStorage::require_measured_apply(mode.packed())?;
             history.refs.retain(
                 |row| matches!(row.first(), Some(Cell::String(name)) if name == "main:head"),
             );
         } else if !main.rows.is_empty() || history.main.commit != history.database.commit {
             return Err(refused("unexpected settled object references"));
         }
-        Ok(Some(ObjectApplyStage {
+        Ok(Some(ObjectApplyStage::First {
             rows: main.rows,
             references: ObjectReferences(history.refs),
         }))
@@ -589,11 +599,11 @@ impl WriteSession {
                 session.collation,
                 inventory,
             );
-            history.main.check(&mut store, &history.generations)?;
+            let previous = history.main.check(&mut store, &history.generations)?;
             if history.database.commit != history.main.commit {
                 history.database.check(&mut store, &history.generations)?;
             }
-            let config = tree::build(&mut store, source, input)?;
+            let config = tree::build(&mut store, previous, source, input)?;
             let (commit, generations) = history.prepare(&mut store, config.root)?;
             let (objects_appended, pages) = store.finish()?;
             let mut appends = BTreeMap::new();

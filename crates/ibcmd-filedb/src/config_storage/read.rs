@@ -98,13 +98,22 @@ impl WriteSession {
         let mut pager = self.pager(&self.file)?;
         let (storage, selector) = super::storage(&mut pager, &self.tables, &self.locale)?;
         let config = project(storage, &mut pager, &self.tables, head, Payload::All)?;
-        if let Some(main) = &config
-            && (main.database_empty != selector.is_none()
-                || selector.is_some_and(|mode| !mode.uses_objects()))
-        {
-            return Err(Error::Refused(
-                "В хранилище 8.5.4 db:head не согласуется с CONFIG.version. Используйте штатный ibcmd.".into(),
-            ));
+        if let Some(main) = &config {
+            // CONFIG.version records entry into object storage. Both 80503
+            // and 80504 remain valid across a later switch in either direction.
+            let reason = match selector {
+                Some(mode) if !mode.uses_objects() => {
+                    "CONFIG.version задаёт прежний режим хранения"
+                }
+                Some(_) if main.database_empty => "в CONFIG есть version, но db:head пуст",
+                None if !main.database_empty => {
+                    "у db:head есть конфигурация, но в CONFIG нет version"
+                }
+                _ => return Ok(config),
+            };
+            return Err(Error::Refused(format!(
+                "Хранилище 8.5.4: {reason}. Используйте штатный ibcmd."
+            )));
         }
         Ok(config)
     }
@@ -569,28 +578,13 @@ impl Store<'_, '_, '_> {
         }
         if let Some(&(_, version_tree)) = entries.get(b"versions".as_slice()) {
             let files = self.body("config/versions", &version_tree, "tree")?;
-            let mut ids = BTreeMap::new();
-            for (name, (directory, value)) in tree(&files)? {
-                let name =
-                    std::str::from_utf8(name).map_err(|_| corrupt("invalid version name"))?;
-                let (uuid, padding) = value.split_first_chunk::<16>().expect("20 byte OID");
-                if directory || padding != [0; 4] {
-                    return Err(corrupt(format!("config/versions/{name}: invalid version")));
-                }
-                // Converted stores retain version leaves for removed files.
-                // Native XML lists only live objects and externals.
-                if !versions.contains_key(name) {
-                    if !valid_file_name(name) || !config.names.insert(name.to_ascii_lowercase()) {
-                        return Err(corrupt(format!("config/versions/{name}: invalid version")));
-                    }
-                    continue;
-                }
-                ids.insert(name.to_owned(), Uuid::from_bytes_le(*uuid));
+            // Retired leaves remain in storage, outside the live inventory.
+            let ids = version_leaves(&files)?;
+            for (name, version) in &mut versions {
+                *version = *ids
+                    .get(name.as_str())
+                    .ok_or_else(|| corrupt(format!("config/versions/{name}: missing version")))?;
             }
-            if let Some(name) = versions.keys().find(|name| !ids.contains_key(*name)) {
-                return Err(corrupt(format!("config/versions/{name}: missing version")));
-            }
-            versions = ids;
         }
         // Preserve the authoritative spelling in the returned inventory.
         config.names = versions.keys().cloned().collect();
@@ -612,6 +606,24 @@ impl Store<'_, '_, '_> {
         }
         Ok(config)
     }
+}
+
+pub(crate) fn version_leaves(files: &[u8]) -> Result<BTreeMap<&str, Uuid>> {
+    let mut ids = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    for (name, (directory, value)) in tree(files)? {
+        let name = std::str::from_utf8(name).map_err(|_| corrupt("invalid version name"))?;
+        let (uuid, padding) = value.split_first_chunk::<16>().expect("20 byte OID");
+        if directory
+            || padding != [0; 4]
+            || !valid_file_name(name)
+            || !names.insert(name.to_ascii_lowercase())
+        {
+            return Err(corrupt(format!("config/versions/{name}: invalid version")));
+        }
+        ids.insert(name, Uuid::from_bytes_le(*uuid));
+    }
+    Ok(ids)
 }
 
 fn valid_file_name(name: &str) -> bool {

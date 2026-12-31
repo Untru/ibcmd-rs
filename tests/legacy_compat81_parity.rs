@@ -884,28 +884,35 @@ fn file_854_stages_legacy_xml_but_only_applies_after_upgrade() {
             let xml = fs::read_to_string(&root).unwrap();
             fs::write(&root, xml.replace(">Version8_1<", ">Version8_3_27<")).unwrap();
         }
-        let output = ibcmd_rs()
-            .args([
-                "infobase",
-                "create",
-                "--locale=ru_RU",
-                "--platform=8.5.4",
-                "--no-prompt",
-                "--apply",
-                "--force",
-            ])
-            .arg(format!("--db-path={}", path.display()))
-            .arg(format!("--import={}", input.display()))
-            .output()
-            .unwrap();
+        let create = |extra: &[&str]| {
+            ibcmd_rs()
+                .args([
+                    "infobase",
+                    "create",
+                    "--locale=ru_RU",
+                    "--platform=8.5.4",
+                    "--no-prompt",
+                ])
+                .args(extra)
+                .arg(format!("--db-path={}", path.display()))
+                .arg(format!("--import={}", input.display()))
+                .output()
+                .unwrap()
+        };
+        let output = create(&["--apply", "--force"]);
         assert_eq!(output.status.success(), !legacy, "{output:?}");
-        let mut database = ibcmd_filedb::FileDb::open(&path).unwrap();
         if legacy {
             assert!(
                 String::from_utf8_lossy(&output.stderr)
                     .contains("Несоответствие режима совместимости"),
                 "{output:?}"
             );
+            assert!(!path.exists());
+            let staged = create(&[]);
+            assert!(staged.status.success(), "{staged:?}");
+        }
+        let mut database = ibcmd_filedb::FileDb::open(&path).unwrap();
+        if legacy {
             assert!(database.config_rows("CONFIG").unwrap().is_empty());
             assert!(!database.config_rows("CONFIGSAVE").unwrap().is_empty());
         } else {

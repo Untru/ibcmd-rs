@@ -177,8 +177,10 @@ impl CompatibilityMode {
         (self.0 == 80327).then_some(Self::PLATFORM_854)
     }
 
+    /// Only these 8.5.4 transitions have a measured classic schema.
+    /// Format 216 alone is insufficient: DontUse drops 21 service tables.
     pub fn can_apply_classic(self) -> bool {
-        self != Self::ORDINARY_ONLY && !self.uses_objects()
+        matches!(self.0, 80327 | 80501)
     }
 
     pub fn file_format(self) -> ConfigurationVersionFormat {
@@ -733,6 +735,8 @@ mod tests {
             ("Version8_2_16", 80214, "Version8_2_16"),
             ("DontUse", 80308, "Version8_3_8"),
             ("Version8_3_24", 80324, "Version8_3_24"),
+            ("Version8_3_27", 80327, "Version8_3_27"),
+            ("Version8_5_1", 80501, "Version8_5_1"),
             ("Version8_3_30", 80330, "Version8_3_30"),
             ("Version8_4_1", 80401, "Version8_4_1"),
             ("Version8_5_2", 80502, "Version8_5_2"),
@@ -753,7 +757,7 @@ mod tests {
                 let row = parse_version_plain(text.as_bytes()).unwrap();
                 assert_eq!(row.file_mode(saved).unwrap(), mode);
             }
-            assert_eq!(mode.can_apply_classic(), (2..80503).contains(&expected));
+            assert_eq!(mode.can_apply_classic(), matches!(expected, 80327 | 80501));
         }
         for patch in 1..=27 {
             let name = format!("Version8_3_{patch}");

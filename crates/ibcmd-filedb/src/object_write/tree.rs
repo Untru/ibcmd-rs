@@ -14,6 +14,7 @@ use super::objects::{BATCH_BYTES, Kind, Store};
 use super::{
     MAX_STORAGE_PAYLOAD_BYTES, ObjectConfigRow, ObjectConfigSource, Oid, refused, unpacked_limit,
 };
+use crate::config_storage;
 use crate::pager::Pager;
 use crate::{ConfigRow, ConfigStorage, Result, Timestamp};
 
@@ -141,6 +142,7 @@ pub(super) struct Configuration {
 
 pub(super) fn build(
     store: &mut Store<'_, '_>,
+    previous: Oid,
     source: ObjectConfigSource,
     input: Input<impl Iterator<Item = Result<ObjectConfigRow>>>,
 ) -> Result<Configuration> {
@@ -200,6 +202,28 @@ pub(super) fn build(
     inventory
         .validate_initial_inventory(&names)
         .map_err(|e| refused(format!("versions: {e:#}")))?;
+    if source == ObjectConfigSource::Import {
+        let body = store.body(&previous, Kind::Tree)?;
+        if let Some(&(directory, id)) = config_storage::tree(&body)?.get(b"versions".as_slice()) {
+            if !directory {
+                return Err(refused("config/versions is not a tree"));
+            }
+            // Native XML import reuses the entire tree, including retired
+            // names. No measured rule assigns UUIDs to additional files.
+            let files = store.body(&id, Kind::Tree)?;
+            let ids = config_storage::version_leaves(&files)?;
+            if objects
+                .keys()
+                .chain(externals.keys())
+                .any(|name| !ids.contains_key(name.as_str()))
+            {
+                return Err(refused(
+                    "new file without a config/versions entry. Use native ibcmd 8.5.4.",
+                ));
+            }
+            config.insert("versions/".into(), id);
+        }
+    }
     config.insert("objects/".into(), tree(store, objects)?);
     if !externals.is_empty() {
         config.insert("externals/".into(), tree(store, externals)?);

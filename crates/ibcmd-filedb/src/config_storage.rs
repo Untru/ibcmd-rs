@@ -4,8 +4,8 @@
 
 mod read;
 
-pub(crate) use read::decode_framed;
 pub use read::{ConfigHead, ObjectConfiguration};
+pub(crate) use read::{decode_framed, version_leaves};
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -30,7 +30,7 @@ const REFUSAL: &str = "Конфигурация этой базы находит
 // It never inflates the objects tree or the configuration's module blobs.
 const SERVICE_LIMIT: usize = 64 * 1024;
 type Oid = [u8; 20];
-type Tree<'a> = BTreeMap<&'a [u8], (bool, Oid)>;
+pub(crate) type Tree<'a> = BTreeMap<&'a [u8], (bool, Oid)>;
 type Fields<'a> = BTreeMap<&'a str, Cell>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,18 +95,30 @@ impl ConfigStorage {
         )))
     }
 
+    /// The preflight for combined create/apply and the locked classic
+    /// stage must enforce the same schema boundary as object publication.
+    pub fn require_measured_apply(mode: u32) -> Result<()> {
+        if mode == CompatibilityMode::ORDINARY_ONLY.packed() {
+            return Err(Error::Refused(
+                "Несоответствие режима совместимости. Платформа 8.5.4 не применяет конфигурации в режиме Version8_1.".into(),
+            ));
+        }
+        if !checked_mode(mode)?.can_apply_classic() {
+            return Err(Error::Refused(format!(
+                "Для применения конфигурации в режиме {mode} используйте штатный ibcmd 8.5.4 (infobase config apply)."
+            )));
+        }
+        Ok(())
+    }
+
     /// A Version8_1 import can be prepared, but 8.5.4 refuses its apply.
     pub fn require_classic_apply(bytes: &[u8]) -> Result<()> {
         let version = decode_version(bytes)?;
-        if version.compatibility == CompatibilityMode::ORDINARY_ONLY.packed() {
-            return Err(Error::Refused(
-                "Платформа 8.5.4 не применяет конфигурации в режиме Version8_1.".into(),
-            ));
-        }
         Self::require_classic_mode(
             version.compatibility,
             version.features.iter().map(String::as_str),
-        )
+        )?;
+        Self::require_measured_apply(version.compatibility)
     }
 
     /// The same check for a raw-DEFLATE version row from a CF or a stage.
@@ -336,7 +348,7 @@ fn object(pager: &mut Pager<'_>, table: &Table, id: &Oid, kind: &str) -> Result<
     Ok(body)
 }
 
-fn tree(mut bytes: &[u8]) -> Result<Tree<'_>> {
+pub(crate) fn tree(mut bytes: &[u8]) -> Result<Tree<'_>> {
     let mut entries = BTreeMap::new();
     while !bytes.is_empty() {
         let end = bytes

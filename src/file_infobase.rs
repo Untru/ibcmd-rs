@@ -50,6 +50,9 @@ enum StageStorage {
 const CREATION_WARNING: &str = "Платформа 8.5.4 и команды чтения ibcmd-rs увидят конфигурацию только после выполнения команды ibcmd-rs infobase config apply.";
 const APPLY_WARNING: &str = "Конфигурация подготовлена в хранилище 8.5.4. Для применения изменений используйте штатный ibcmd 8.5.4 (infobase config apply).";
 
+const NATIVE_APPLY_WARNING: &str =
+    "Для применения этой конфигурации используйте штатный ibcmd 8.5.4 (infobase config apply).";
+const HIDDEN_STAGE_WARNING: &str = "Штатный ibcmd 8.5.4 не видит подготовку в CONFIGSAVE. Чтобы заменить её, выполните ibcmd-rs infobase config reset. Затем повторите импорт или загрузку и примените конфигурацию штатным ibcmd 8.5.4.";
 const CONVERSION_WARNING: &str = "Конфигурация подготовлена в CONFIGSAVE. Для перехода в хранилище объектов используйте штатный ibcmd 8.5.4 (infobase config apply).";
 
 fn apply_warning(mode: CompatibilityMode, fallback: Option<&'static str>) -> Option<&'static str> {
@@ -59,6 +62,8 @@ fn apply_warning(mode: CompatibilityMode, fallback: Option<&'static str>) -> Opt
         )
     } else if mode.is_future() {
         Some("Конфигурация подготовлена. Для применения нужна версия платформы новее 8.5.4.")
+    } else if !mode.can_apply_classic() {
+        fallback.or(Some(NATIVE_APPLY_WARNING))
     } else {
         fallback
     }
@@ -155,10 +160,10 @@ fn publish_objects(
 
 /// Check the input before compilation or creation. The actual version row
 /// is also checked under the writer lock before publishing CONFIGSAVE.
-pub(crate) fn require_classic_xml(root: &Path) -> Result<()> {
+pub(crate) fn require_classic_xml(root: &Path) -> Result<u32> {
     let facts = tree_configuration_facts(root, true)?;
     ConfigStorage::require_classic_mode(facts.compatibility, facts.features)?;
-    Ok(())
+    Ok(facts.compatibility)
 }
 
 pub(crate) fn import(
@@ -185,6 +190,10 @@ pub(crate) fn import(
         let main = session
             .object_configuration(ConfigHead::Main)?
             .context("File configuration storage changed")?;
+        ensure!(
+            main.classic_staged_rows == 0,
+            "В CONFIGSAVE уже есть подготовленная конфигурация. Чтобы заменить её, выполните ibcmd-rs infobase config reset и повторите импорт."
+        );
         let target = crate::mssql_dump::FileInfobaseConfig {
             published: main.rows,
             stored_names: main.names,
@@ -236,7 +245,9 @@ pub(crate) fn import(
             .replace("CONFIGSAVE", &stage.rows)
             .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
         let mut publication = Publication::classic(written, storage);
-        if staging == StageStorage::Classic854 {
+        if storage == ConfigStorage::Objects && !mode.can_apply_classic() {
+            publication.warning = apply_warning(mode, Some(HIDDEN_STAGE_WARNING));
+        } else if staging == StageStorage::Classic854 {
             publication.warning =
                 apply_warning(mode, mode.uses_objects().then_some(CONVERSION_WARNING));
         }
@@ -540,6 +551,7 @@ fn load_cf_with_check(
     let objects = purpose == StagePurpose::Command && source.storage == ConfigStorage::Objects;
     let mut entries = cf_entries(input)?;
     let mut mode = None;
+    let mut hidden_unmeasured = false;
     if session.has_object_tables()? || config.targets_file_854()? {
         let version = entries
             .get_mut("version")
@@ -551,6 +563,10 @@ fn load_cf_with_check(
         );
         if purpose == StagePurpose::Command {
             mode = Some(normalize_file_version(version, &service)?);
+        } else if source.storage == ConfigStorage::Objects
+            && !CompatibilityMode::from_packed(service.compatibility)?.can_apply_classic()
+        {
+            hidden_unmeasured = true;
         }
     }
     let (mut stage, _) = plan_cf_stage_entries(&source.configuration.active, entries)?;
@@ -613,6 +629,7 @@ fn load_cf_with_check(
             apply_warning(mode, mode.uses_objects().then_some(CONVERSION_WARNING))
         }
         Some(mode) => apply_warning(mode, written.warning),
+        None if hidden_unmeasured => Some(HIDDEN_STAGE_WARNING),
         None => written.warning,
     };
     if objects {

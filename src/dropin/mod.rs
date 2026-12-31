@@ -736,7 +736,7 @@ fn run_create(mut request: CreateRequest) -> i32 {
     {
         args.platform = cli_platform;
     }
-    match crate::infobase_create::create_infobase(&args) {
+    match crate::infobase_create::create_with_apply_preflight(&args, request.apply) {
         Ok(value) if request.apply => create_apply::finish(&request, value),
         Ok(value) => {
             if let Some(warning) = value.import.as_ref().and_then(|stage| stage.file_warning) {

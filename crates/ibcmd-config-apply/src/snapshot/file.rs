@@ -250,21 +250,35 @@ fn classic_versions(rows: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read_for_apply(session: &mut WriteSession) -> Result<FileSnapshot> {
+pub(crate) fn read_for_apply(session: &mut WriteSession) -> Result<(FileSnapshot, Option<String>)> {
     if session.configuration_storage()? != ConfigStorage::Objects {
-        return read_physical(session);
+        return Ok((read_physical(session)?, None));
     }
     let identity = session.snapshot()?;
-    let Some(mut stage) = session
+    let Some(stage) = session
         .first_object_apply()
         .context("Для применения этой конфигурации в хранилище 8.5.4 используйте штатный ibcmd.")?
     else {
-        return read_physical(session);
+        return Ok((read_physical(session)?, None));
     };
-    if !stage.rows.is_empty() {
-        classic_versions(&mut stage.rows)?;
+    let (mut rows, references) = match stage {
+        ibcmd_filedb::ObjectApplyStage::Settled { generation, rows } => {
+            let active = object_rows(rows)?;
+            let source = read_services(
+                session,
+                ConfigStorage::Objects,
+                identity,
+                active,
+                Vec::new(),
+            )?;
+            return Ok((source, Some(generation)));
+        }
+        ibcmd_filedb::ObjectApplyStage::First { rows, references } => (rows, references),
+    };
+    if !rows.is_empty() {
+        classic_versions(&mut rows)?;
     }
-    let staged = object_rows(stage.rows)?;
+    let staged = object_rows(rows)?;
     let mut source = read_services(
         session,
         ConfigStorage::Objects,
@@ -273,9 +287,9 @@ pub(crate) fn read_for_apply(session: &mut WriteSession) -> Result<FileSnapshot>
         staged,
     )?;
     if !source.configuration.staged.is_empty() {
-        source.object_stage = Some(stage.references);
+        source.object_stage = Some(references);
     }
-    Ok(source)
+    Ok((source, None))
 }
 
 /// Reset discards a complete prepared stage, rather than applying it. Its

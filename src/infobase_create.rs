@@ -227,7 +227,7 @@ fn creation_storage_error(error: anyhow::Error) -> anyhow::Error {
 /// Read just the service element before creating a database from the 8.5.4
 /// template. The ordinary load still validates the complete archive and
 /// checks the actual stage under the database lock.
-fn require_classic_cf(path: &Path) -> Result<()> {
+fn require_classic_cf(path: &Path, apply: bool) -> Result<()> {
     use ibcmd_core::limits::ResourceLimits;
     use ibcmd_core::source_policy::SourceOperationPolicy;
     use ibcmd_core::storage::StorageBuildError;
@@ -254,7 +254,11 @@ fn require_classic_cf(path: &Path) -> Result<()> {
     let version = reader
         .read_entry_data_checked(index, &mut check)?
         .context("empty CF version")?;
-    ibcmd_filedb::ConfigStorage::require_classic_version(&version)?;
+    if apply {
+        ibcmd_filedb::ConfigStorage::require_classic_apply(&version)?;
+    } else {
+        ibcmd_filedb::ConfigStorage::require_classic_version(&version)?;
+    }
     Ok(())
 }
 
@@ -270,6 +274,15 @@ fn wants_platform_8_5(args: &InfobaseCreateArgs) -> bool {
 
 /// Executes `infobase create` on File (`.1CD`), MSSQLServer, or PostgreSQL.
 pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport> {
+    create_with_apply_preflight(args, false)
+}
+
+/// Reject unsupported combined File transitions before creating the target.
+/// The executor independently checks the staged bytes under the write lock.
+pub(crate) fn create_with_apply_preflight(
+    args: &InfobaseCreateArgs,
+    apply: bool,
+) -> Result<InfobaseCreateReport> {
     if args.import_dir.is_some() && args.load_cf.is_some() {
         bail!("Параметры --import и --load нельзя указывать вместе");
     }
@@ -338,9 +351,13 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             .map(|stage| stage.stage_root())
             .or(args.import_dir.as_deref())
         {
-            crate::file_infobase::require_classic_xml(root).map_err(creation_storage_error)?;
+            let mode =
+                crate::file_infobase::require_classic_xml(root).map_err(creation_storage_error)?;
+            if apply {
+                ibcmd_filedb::ConfigStorage::require_measured_apply(mode)?;
+            }
         } else if let Some(path) = args.load_cf.as_deref() {
-            require_classic_cf(path).map_err(creation_storage_error)?;
+            require_classic_cf(path, apply).map_err(creation_storage_error)?;
         }
         initial.ibparams_profile = "8.5.4";
         for (name, value) in &mut initial.params {

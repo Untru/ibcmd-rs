@@ -546,6 +546,9 @@ fn check_object_reset(db: &Path) {
     assert_eq!(main.generation, active.generation);
     let settled = common::files(db);
     ok(&command(db, &["reset"]).output().unwrap());
+    ok(&command(db, &["apply", "--force", "--platform=8.5.4"])
+        .output()
+        .unwrap());
     assert!(settled == common::files(db));
 }
 
@@ -637,6 +640,7 @@ fn applied_then_prepared_selects_the_requested_head() {
 fn applied_object_switch_keeps_selector_but_reads_the_database_blob() {
     let marker = "\u{feff}{\r\n{217,0,\r\n{80504,1,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}\r\n}\r\n}\r\n}";
     for (old, new, name) in [
+        (80503, 80503, "Version8_5_3"),
         (80503, 80504, "Version8_5_4"),
         (80504, 80503, "Version8_5_3"),
     ] {
@@ -662,6 +666,19 @@ fn applied_object_switch_keeps_selector_but_reads_the_database_blob() {
         assert!(!current.pending);
         drop(session);
         ok(&command(&db, &["check"]).output().unwrap());
+
+        let before = common::files(&db);
+        let report = dir.join("settled.json");
+        ok(&command(&db, &["apply", "--force", "--platform=8.5.4"])
+            .arg("--report")
+            .arg(&report)
+            .output()
+            .unwrap());
+        let result: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        assert_eq!(result["nothing_to_apply"], true);
+        assert_eq!(result["generation"], current.generation);
+        assert!(result["backup"].is_null());
+        assert!(before == common::files(&db));
 
         // A complete replacement must not read stale CONFIG rows as the
         // active inventory, nor use the selector for the new marker.
@@ -708,6 +725,63 @@ fn applied_object_switch_keeps_selector_but_reads_the_database_blob() {
         assert!(read(&db, ConfigHead::Main).blob_versions.is_none());
         check_object_reset(&db);
     }
+}
+
+#[test]
+fn unmeasured_create_apply_refuses_before_creation_and_reset_clears_a_classic_stage() {
+    let dir = common::temp_dir("storage-854-create-stage");
+    let db = dir.join("ib");
+    let (_source, tree) = export_empty("8.5.4", "en");
+    let root = tree.join("Configuration.xml");
+    let xml = fs::read_to_string(&root).unwrap();
+    fs::write(
+        root,
+        xml.replace(
+            "<CompatibilityMode>Version8_5_4<",
+            "<CompatibilityMode>Version8_3_24<",
+        ),
+    )
+    .unwrap();
+    let create = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["infobase", "create", "--platform=8.5.4", "--no-prompt"])
+            .arg(db_path(&db))
+            .arg(format!("--import={}", tree.display()))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let denied = create(&["--apply", "--force"]);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("80324"));
+    refused(denied);
+    assert!(!db.exists());
+    ok(&create(&[]));
+    let before = common::files(&db);
+    let import = || {
+        command(&db, &["import", "--platform=8.5.4"])
+            .arg(&tree)
+            .output()
+            .unwrap()
+    };
+    let failure = import();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("config reset"));
+    refused(
+        command(&db, &["apply", "--force", "--platform=8.5.4"])
+            .output()
+            .unwrap(),
+    );
+    assert!(before == common::files(&db));
+    ok(&command(&db, &["reset"]).output().unwrap());
+    assert!(
+        FileDb::open(&db)
+            .unwrap()
+            .config_rows("CONFIGSAVE")
+            .unwrap()
+            .is_empty()
+    );
+    ok(&import());
+    assert!(read(&db, ConfigHead::Main).pending);
 }
 
 #[test]
@@ -775,7 +849,18 @@ fn repeated_import_and_cf_load_keep_the_first_object_marker() {
 
     // A reset keeps the first marker. First apply must publish the current
     // blob and clear the retained marker in the same transaction.
-    import("Version8_5_2");
+    for name in ["DontUse", "Version8_3_24", "Version8_5_2"] {
+        import(name);
+        assert_eq!(saved(), first);
+        let before = common::files(&db);
+        refused(
+            command(&db, &["apply", "--force", "--platform=8.5.4"])
+                .output()
+                .unwrap(),
+        );
+        assert!(before == common::files(&db));
+    }
+    import("Version8_5_1");
     assert_eq!(saved(), first);
     ok(&command(&db, &["apply", "--force", "--platform=8.5.4"])
         .output()
@@ -793,7 +878,7 @@ fn repeated_import_and_cf_load_keep_the_first_object_marker() {
         .unwrap();
     assert_eq!(
         inflate_complete_row(&version.binary).unwrap(),
-        b"\xef\xbb\xbf{\r\n{216,0,\r\n{80502,0}\r\n}\r\n}"
+        b"\xef\xbb\xbf{\r\n{216,0,\r\n{80501,0}\r\n}\r\n}"
     );
     let refs = reader.rows(REFS).unwrap();
     assert_eq!(refs.len(), 1);

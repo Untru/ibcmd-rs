@@ -336,6 +336,77 @@ fn prototype_ids_on_empty_template() {
 }
 
 #[test]
+fn xml_keeps_the_exact_cf_versions_tree_even_for_removed_files() {
+    let path = fixture();
+    let loaded = open_for_write(&path)
+        .unwrap()
+        .prepare_object_configuration(
+            ObjectConfigSource::CfLoad,
+            input(b"module").into_iter().map(Ok),
+        )
+        .unwrap();
+    let db = database_head(&path);
+    let repeated = prepare(&path, b"module");
+    assert_eq!(repeated.commit, loaded.commit);
+    verify(&path, &repeated, &db, MARKER_854);
+
+    let mut rows = input(b"changed");
+    rows.retain(|r| !r.name.ends_with(".1c") && r.name != "versions");
+    let shorter = format!(
+        r#"{{1,3,"",aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa,"{NAME}",00112233-4455-6677-8899-aabbccddeeff,"{NAME}.0",10112233-4455-6677-8899-aabbccddeeff}}"#
+    );
+    rows.push(row("versions", shorter.as_bytes()));
+    let changed = open_for_write(&path)
+        .unwrap()
+        .prepare_object_configuration(ObjectConfigSource::Import, rows.into_iter().map(Ok))
+        .unwrap();
+    let mut reader = FileDb::open(&path).unwrap();
+    let images = reader.rows(BLOBS).unwrap();
+    let versions = |root: &Oid| {
+        let raw = stored_bytes(&images, root);
+        let config = raw.strip_prefix(b"tree 33\x0040000 config\0").unwrap();
+        let body = stored_bytes(&images, config.try_into().unwrap());
+        let suffix = body.last_chunk::<35>().unwrap();
+        assert!(suffix.starts_with(b"40000 versions\0"));
+        *suffix.last_chunk::<20>().unwrap()
+    };
+    assert_eq!(versions(&changed.genid), versions(&loaded.genid));
+    let main = reader
+        .object_configuration(crate::ConfigHead::Main)
+        .unwrap()
+        .unwrap();
+    assert!(!main.rows.contains_key(&format!("{NAME}.1c")));
+    assert!(main.blob_versions.is_none());
+    drop(reader);
+    assert_eq!(prepare(&path, b"module").commit, loaded.commit);
+}
+
+#[test]
+fn xml_refuses_an_unmeasured_addition_to_explicit_versions() {
+    let path = fixture();
+    open_for_write(&path)
+        .unwrap()
+        .prepare_object_configuration(
+            ObjectConfigSource::CfLoad,
+            input(b"module").into_iter().map(Ok),
+        )
+        .unwrap();
+    let mut rows = input(b"module");
+    rows.retain(|r| !r.name.ends_with(".1c") && r.name != "versions");
+    rows.push(row(&format!("{NAME}.2"), b"added"));
+    rows.push(row("versions", VERSIONS.replace(".1c", ".2").as_bytes()));
+    let original = fs::read(data_file(&path)).unwrap();
+    let backup = fs::read(backup_file(&path)).unwrap();
+    let error = open_for_write(&path)
+        .unwrap()
+        .prepare_object_configuration(ObjectConfigSource::Import, rows.into_iter().map(Ok))
+        .unwrap_err();
+    assert!(error.to_string().contains("config/versions"), "{error}");
+    assert_eq!(fs::read(data_file(&path)).unwrap(), original);
+    assert_eq!(fs::read(backup_file(&path)).unwrap(), backup);
+}
+
+#[test]
 fn change_and_return_reuse_the_original_commit_and_parent() {
     let path = fixture();
     let db = database_head(&path);
@@ -422,6 +493,7 @@ fn measured_import_modes_on_english_template() {
         (b"{{216,0,{2,0}}}", "2"),
         (b"{{216,0,{80214,0}}}", "80214"),
         (b"{{216,0,{80308,0}}}", "80308"),
+        (b"{{216,0,{80324,0}}}", "80324"),
         (CLASSIC, "80327"),
         (b"{{216,0,{80501,0}}}", "80501"),
         (b"{{216,0,{80502,0}}}", "80502"),
@@ -448,11 +520,14 @@ fn measured_import_modes_on_english_template() {
             .unwrap();
         let expected = std::str::from_utf8(MARKER).unwrap().replace("80327", mode);
         verify(&path, &prepared, &db, expected.as_bytes());
-        let supported = !matches!(mode, "1" | "80503" | "80504" | "80505");
+        let supported = matches!(mode, "80327" | "80501");
         assert_eq!(prepared.requires_native_apply, !supported);
         let stage = open_for_write(&path).unwrap().first_object_apply();
         if supported {
-            assert!(stage.unwrap().is_some());
+            assert!(matches!(
+                stage.unwrap(),
+                Some(ObjectApplyStage::First { .. })
+            ));
         } else {
             assert!(matches!(stage, Err(Error::Refused(_))));
         }
@@ -466,6 +541,47 @@ fn measured_import_modes_on_english_template() {
             inflate_complete_row(&main.rows["version"]).unwrap(),
             version
         );
+    }
+}
+
+#[test]
+fn xml_mode_switches_retain_the_first_marker_and_stage_the_latest_blob() {
+    for (first, second, expected) in [
+        (CLASSIC, b"{{216,0,{80501,0}}}".as_slice(), MARKER),
+        (CLASSIC, MARKER_854, MARKER),
+        (MARKER_854, CLASSIC, MARKER_854),
+    ] {
+        let path = fixture();
+        let db = database_head(&path);
+        let write = |version: &[u8]| {
+            open_for_write(&path)
+                .unwrap()
+                .prepare_object_configuration(
+                    ObjectConfigSource::Import,
+                    with_version(version).into_iter().map(Ok),
+                )
+                .unwrap()
+        };
+        verify(&path, &write(first), &db, expected);
+        let saved = || {
+            FileDb::open(&path)
+                .unwrap()
+                .config_rows("CONFIGSAVE")
+                .unwrap()
+        };
+        let retained = saved();
+        verify(&path, &write(second), &db, expected);
+        assert_eq!(saved(), retained);
+        let mut session = open_for_write(&path).unwrap();
+        let main = session
+            .object_configuration(crate::ConfigHead::Main)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inflate_complete_row(&main.rows["version"]).unwrap(), second);
+        assert!(matches!(
+            session.object_reset().unwrap(),
+            ObjectReset::Prepared(_)
+        ));
     }
 }
 
@@ -503,7 +619,7 @@ fn replacement_retains_first_marker_but_apply_and_reset_use_main() {
     ));
     drop(session);
 
-    let lower = b"\xef\xbb\xbf{\r\n{216,0,\r\n{80502,0}\r\n}\r\n}";
+    let lower = b"\xef\xbb\xbf{\r\n{216,0,\r\n{80501,0}\r\n}\r\n}";
     let error = open_for_write(&path)
         .unwrap()
         .prepare_object_configuration(CfLoad, with_version(b"{{216,0,{1,0}}}").into_iter().map(Ok))
@@ -511,18 +627,24 @@ fn replacement_retains_first_marker_but_apply_and_reset_use_main() {
     assert!(error.to_string().contains("Version8_1"));
     let third = write(CfLoad, lower);
     assert!(!third.requires_native_apply);
-    let stage = open_for_write(&path)
+    let ObjectApplyStage::First { rows, .. } = open_for_write(&path)
         .unwrap()
         .first_object_apply()
         .unwrap()
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected a pending first application");
+    };
     assert_eq!(
-        inflate_complete_row(&stage.rows["version"]).unwrap(),
+        inflate_complete_row(&rows["version"]).unwrap(),
         lower.as_slice()
     );
     assert_eq!(saved(), retained);
     let restored = write(Import, MARKER_854);
-    assert_eq!(restored.commit, second.commit);
+    // XML inherits the CF versions tree, so the earlier XML-only commit
+    // cannot represent this generation even with identical live data.
+    assert_ne!(restored.commit, second.commit);
+    assert_eq!(write(Import, MARKER_854).commit, restored.commit);
     assert_eq!(saved(), retained);
 }
 
