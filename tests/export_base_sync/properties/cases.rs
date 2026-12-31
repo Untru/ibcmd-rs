@@ -40,8 +40,10 @@ fn vendor_body_is_exported_without_invalidating_listed_rows() -> Result<()> {
     assert_eq!(summary["mode"], "incremental", "{summary}");
     assert_eq!(summary["changed_entries"], 0, "{summary}");
     assert_eq!(summary["reads"]["reference_rows"], 0, "{summary}");
-    assert_eq!(summary["reads"]["conversion_rows"], 0, "{summary}");
-    assert_eq!(summary["written_files"], 1, "{summary}");
+    // The platform inventory never records the vendor version. Only its
+    // body needs conversion, even with every listed version unchanged.
+    assert_eq!(summary["reads"]["conversion_rows"], 1, "{summary}");
+    assert_eq!(summary["written_files"], 2, "{summary}");
     assert_eq!(
         fs::read(tree.join("Ext/ParentConfigurations/Supplier.cf"))?,
         supplier

@@ -265,10 +265,10 @@ pub fn update_incrementally(
             source_version,
         )?
     };
-    // Nothing is written until every changed entry is exported: a failed
-    // one would leave its old files removed and the index moved on. (The
-    // partial export's own `versions` fails, lacking most entries; the
-    // update rewrites ConfigDumpInfo.xml itself.)
+    // A complete CFE comparison treats absent outputs as obsolete. Any
+    // failed entry, including a retained one, invalidates that comparison.
+    // A partial CF export checks only the changed entries. Its versions row
+    // lacks the omitted entries and the update rewrites the inventory itself.
     let failed = report
         .storage
         .entries

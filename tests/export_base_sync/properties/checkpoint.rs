@@ -3,33 +3,34 @@
 use super::*;
 
 #[test]
-fn an_export_without_fingerprints_is_rebuilt() -> Result<()> {
-    let dir = common::temp_dir("sync-no-fingerprints");
+fn sync_needs_no_diagnostic_manifest() -> Result<()> {
+    let dir = common::temp_dir("sync-no-manifest");
     change_code_length(&dir)?;
     let report = compare(&dir, &[LIST], |tree| {
         fs::rename(tree.join("manifest.json"), dir.join("previous-manifest"))?;
         Ok(())
     })?;
-    assert_eq!(report["mode"], "full", "{report}");
-    assert!(report["reason"].as_str().unwrap().contains("manifest"));
+    assert_eq!(report["mode"], "incremental", "{report}");
     Ok(())
 }
 
 #[test]
-fn an_edited_file_with_an_unchanged_version_is_restored() -> Result<()> {
-    let dir = common::temp_dir("sync-edited-retained");
+fn full_fallback_keeps_unowned_files_inside_the_changed_object() -> Result<()> {
+    let dir = common::temp_dir("sync-foreign");
     change_code_length(&dir)?;
     let report = compare(&dir, &[LIST], |tree| {
-        fs::write(tree.join("Configuration.xml"), b"local edit")?;
+        let expected = dir.join("expected");
+        fs::copy(expected.join(CATALOG_XML), tree.join(CATALOG_XML))?;
+        for folder in [tree, expected.as_path()] {
+            let ext = folder.join(LIST).parent().unwrap().to_owned();
+            fs::write(ext.parent().unwrap().join("notes.md"), b"mine")?;
+            fs::write(ext.join("Predefined.xml.orig"), b"backup")?;
+            fs::write(ext.join("Predefined.md"), b"mine")?;
+        }
         Ok(())
     })?;
     assert_eq!(report["mode"], "full", "{report}");
-    assert!(
-        report["reason"]
-            .as_str()
-            .unwrap()
-            .contains("Configuration.xml")
-    );
+    assert_eq!(report["removed_files"], serde_json::json!([]));
     Ok(())
 }
 
@@ -75,7 +76,6 @@ fn retry_after_publishing_the_catalog_but_failing_to_write_its_list() -> Result<
     change_code_length(&dir)?;
     let report = compare(&dir, &[LIST], |tree| {
         let base = tree.join("ConfigDumpInfo.xml");
-        let before = fs::read(&base)?;
         let list = tree.join(LIST);
         let saved = dir.join("saved-list");
         fs::rename(&list, &saved)?;
@@ -101,7 +101,7 @@ fn retry_after_publishing_the_catalog_but_failing_to_write_its_list() -> Result<
             .output()?;
         assert!(!failed.status.success(), "{failed:?}");
         assert!(String::from_utf8_lossy(&failed.stderr).contains("Predefined.xml"));
-        assert_eq!(fs::read(&base)?, before);
+        assert!(!base.exists());
         assert_eq!(
             fs::read(tree.join(CATALOG_XML))?,
             fs::read(dir.join("expected").join(CATALOG_XML))?
@@ -112,6 +112,12 @@ fn retry_after_publishing_the_catalog_but_failing_to_write_its_list() -> Result<
         Ok(())
     })?;
     assert_eq!(report["mode"], "full", "{report}");
+    assert!(
+        report["reason"]
+            .as_str()
+            .unwrap()
+            .contains("ConfigDumpInfo.xml")
+    );
     Ok(())
 }
 

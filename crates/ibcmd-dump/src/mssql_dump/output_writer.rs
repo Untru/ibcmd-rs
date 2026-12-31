@@ -33,7 +33,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 
-use super::incremental::Checkpoint;
+use super::incremental::SyncPublication;
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
 /// Writer threads when `IBCMD_RS_OUTPUT_WRITERS` does not say.
@@ -179,7 +179,7 @@ struct Shared {
     /// most files share theirs with others.
     folders: Mutex<HashSet<PathBuf>>,
     /// The paths written, when asked for ([`OutputWriter::recording_written`]):
-    /// an export with `--sync` keeps what it wrote and removes the rest.
+    /// cleanup excludes every output, including identical files.
     written: Mutex<Option<Vec<PathBuf>>>,
     files: AtomicU64,
     bytes: AtomicU64,
@@ -369,8 +369,8 @@ impl Shared {
     }
 }
 
-/// A short write must leave a readable base for the next sync.
-fn publish_inventory(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Publish complete inventory bytes or leave the destination absent.
+pub(super) fn publish_inventory(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let temporary = path.with_file_name(format!(".ibcmd-inventory-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = fs::File::create_new(&temporary)?;
@@ -389,7 +389,6 @@ pub(crate) struct OutputWriter {
     handles: Vec<JoinHandle<()>>,
     threads: usize,
     shared: Arc<Shared>,
-    checkpoint: Option<(PathBuf, Mutex<Checkpoint>)>,
     preserve_identical: bool,
     drain_ms: u64,
 }
@@ -520,7 +519,6 @@ impl OutputWriter {
             handles,
             threads,
             shared,
-            checkpoint: None,
             preserve_identical: false,
             drain_ms: 0,
         }
@@ -530,46 +528,11 @@ impl OutputWriter {
         self.preserve_identical = true;
     }
 
-    pub(super) fn record_checkpoint(&mut self, root: &Path, mut previous: Checkpoint) {
-        previous.tail.clear();
-        previous.vendors.clear();
-        self.checkpoint = Some((root.to_owned(), Mutex::new(previous)));
-    }
-
-    pub(super) fn record_unlisted(&self, id: String, version: String, vendor: bool) {
-        if let Some((_, checkpoint)) = &self.checkpoint {
-            let mut checkpoint = checkpoint.lock().unwrap_or_else(|error| error.into_inner());
-            if vendor {
-                checkpoint.vendors.insert(id, version);
-            } else {
-                checkpoint.tail.insert(id, version);
-            }
-        }
-    }
-
-    pub(super) fn take_checkpoint(&mut self) -> Option<Checkpoint> {
-        self.checkpoint.take().map(|(_, checkpoint)| {
-            checkpoint
-                .into_inner()
-                .unwrap_or_else(|error| error.into_inner())
-        })
-    }
-
-    /// Writes `bytes` to `path`, creating its folder.
+    /// Writes bytes to path, creating its folder.
     pub(crate) fn write(&self, path: impl Into<PathBuf>, bytes: impl OutputBytes) -> Result<()> {
-        let path = path.into();
-        let bytes = bytes.into_output_bytes();
-        if let Some((root, checkpoint)) = &self.checkpoint {
-            use sha2::{Digest, Sha256};
-            let digest = format!("{:x}", Sha256::digest(&bytes));
-            checkpoint
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .record(path.strip_prefix(root)?, digest);
-        }
         self.submit(Job::Write {
-            path,
-            bytes,
+            path: path.into(),
+            bytes: bytes.into_output_bytes(),
             preserve_identical: self.preserve_identical,
         })
     }
@@ -671,9 +634,28 @@ impl OutputWriter {
         })
     }
 
+    /// Complete data writes and cleanup before publishing ConfigDumpInfo.xml.
+    pub(super) fn finish_data(
+        &mut self,
+        publication: Option<SyncPublication>,
+    ) -> Result<Vec<String>> {
+        self.drain()?;
+        if let Some(publication) = publication {
+            let written = self
+                .shared
+                .written
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+                .ok_or_else(|| anyhow!("missing publication output list"))?;
+            return publication.cleanup(&written);
+        }
+        Ok(Vec::new())
+    }
+
     /// After this barrier all further writes are inline. In particular,
     /// a failed data write cannot be overtaken by ConfigDumpInfo.xml.
-    pub(super) fn drain(&mut self) -> Result<()> {
+    fn drain(&mut self) -> Result<()> {
         let started = Instant::now();
         let panicked = self.join();
         self.drain_ms += started.elapsed().as_millis() as u64;

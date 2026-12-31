@@ -92,18 +92,9 @@ pub mod incremental {
     pub use ibcmd_dump::mssql_dump::incremental::*;
 
     pub(crate) use ibcmd_dump::mssql_dump::incremental::{
-        DumpInfo, NativeFullExportRequired, Ownership, prepare_output_dir,
+        CONFIG_DUMP_INFO, DumpInfo, NativeFullExportRequired, Ownership, SyncPublication,
+        prepare_output_dir,
     };
-    // Read by the root's `infobase` tests; outside tests it still hides the
-    // widened item from the glob.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unused_imports,
-            reason = "the re-export hides a widened item from the public glob"
-        )
-    )]
-    pub(crate) use ibcmd_dump::mssql_dump::incremental::CONFIG_DUMP_INFO;
     // The root reads it only through `DumpInfo::entries`; it still hides the
     // widened type from the glob.
     #[expect(

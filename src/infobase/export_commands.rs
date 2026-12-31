@@ -144,6 +144,14 @@ impl ObjectSink {
     }
 
     fn publish(&self) -> Result<()> {
+        self.publish_files(None).map(|_| ())
+    }
+
+    // A complete extension lists even the files kept byte-for-byte. A patch
+    // has no authority to prune, but must also publish its inventory last.
+    fn publish_files(&self, complete: Option<&[PathBuf]>) -> Result<Vec<String>> {
+        use crate::mssql_dump::incremental::{CONFIG_DUMP_INFO, SyncPublication};
+
         let files = self.files.lock().unwrap_or_else(|error| error.into_inner());
         // Check the complete set before replacing even its first file.
         for relative in files.iter() {
@@ -161,20 +169,27 @@ impl ObjectSink {
                 }
             }
         }
-        // An interrupted sync must still advertise the previous versions.
-        let info = Path::new(crate::mssql_dump::incremental::CONFIG_DUMP_INFO);
-        for relative in files
-            .iter()
-            .filter(|path| path.as_path() != info)
-            .chain(files.get(info))
-        {
+        let info = Path::new(CONFIG_DUMP_INFO);
+        let publish = |relative: &Path| -> Result<()> {
             crate::cancel::check()?;
             let mut source = std::fs::File::open(self.staging.join(relative))?;
             guarded_write_with(&self.root.join(relative), |file| {
                 std::io::copy(&mut source, file).map(|_| ())
-            })?;
+            })
+        };
+        let publication = files
+            .contains(info)
+            .then(|| SyncPublication::begin(&self.root, complete.is_some(), &BTreeSet::new()))
+            .transpose()?;
+        for relative in files.iter().filter(|path| path.as_path() != info) {
+            publish(relative)?;
         }
-        Ok(())
+        if let Some(publication) = publication {
+            let removed = publication.cleanup(complete.unwrap_or_default())?;
+            publish(info)?;
+            return Ok(removed);
+        }
+        Ok(Vec::new())
     }
 }
 impl Drop for ObjectSink {
@@ -431,9 +446,13 @@ pub(crate) fn export_extension_incremental(
             .clone()
             .context("incremental extension export requires --base or --sync")?
     };
-    let base_bytes = std::fs::read(&base_path)
-        .with_context(|| format!("failed to read {}", base_path.display()))?;
-    let base_snapshot = ConfigDumpInfoSnapshot::parse(&base_bytes)?;
+    let base_snapshot = match std::fs::read(&base_path) {
+        Ok(bytes) => Some(ConfigDumpInfoSnapshot::parse(&bytes)?),
+        Err(error) if args.sync && error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", base_path.display()));
+        }
+    };
 
     let staging = PrivateStagingDir::new("ibcmd-ext-incremental")?;
     let payload = staging.path().join("payload");
@@ -447,46 +466,34 @@ pub(crate) fn export_extension_incremental(
     )?;
     let current_bytes = std::fs::read(payload.join(CONFIG_DUMP_INFO))?;
     let current_snapshot = ConfigDumpInfoSnapshot::parse(&current_bytes)?;
-    let status = current_snapshot.compare(&base_snapshot);
-    if status.full_required {
+    let status = base_snapshot
+        .as_ref()
+        .map(|base| current_snapshot.compare(base));
+    if status.as_ref().is_some_and(|status| status.full_required) {
         return Err(NativeFullExportRequired.into());
     }
 
     let changed_ids: BTreeSet<&str> = status
-        .changes
         .iter()
+        .flat_map(|status| &status.changes)
         .map(|change| change.id.as_str())
         .collect();
     let total_entries = current_snapshot.entries.len();
-    let changed_entries = changed_ids.len();
+    let reason = base_snapshot
+        .is_none()
+        .then(|| format!("missing {CONFIG_DUMP_INFO} in the output directory"));
+    let changed_entries = if reason.is_some() {
+        total_entries
+    } else {
+        changed_ids.len()
+    };
     let unchanged_entries = total_entries.saturating_sub(changed_entries);
 
-    let written_files = if args.sync {
-        // Inherited names can change without moving any extension version.
-        // The complete staged tree already includes every such projection.
-        let sink = ObjectSink::new(root.clone())?;
-        let mut count = 0;
-        for relative in crate::load::relative_files(&payload)? {
-            crate::cancel::check()?;
-            let path = root.join(&relative);
-            validate_unlinked_path(&path)?;
-            let bytes = std::fs::read(payload.join(&relative))?;
-            match std::fs::read(&path) {
-                Ok(old) if old == bytes => continue,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("failed to read {}", path.display()));
-                }
-            }
-            sink.accept(&path, &bytes)?;
-            count += 1;
-        }
-        sink.publish()?;
-        count
-    } else if changed_entries == 0 {
-        0
+    let (written_files, removed_files) = if reason.is_none() && changed_entries == 0 {
+        // Version equality leaves local edits alone, including for extensions.
+        (0, Vec::new())
+    } else if args.sync {
+        sync_extension_files(&root, &payload)?
     } else {
         // --base writes a patch, possibly into an empty directory.
         let selected_files =
@@ -501,24 +508,60 @@ pub(crate) fn export_extension_incremental(
         }
         sink.accept(&root.join(CONFIG_DUMP_INFO), &current_bytes)?;
         sink.publish()?;
-        selected_files.len() + 1
+        (selected_files.len() + 1, Vec::new())
     };
     report.output_dir = root.clone();
     report.temp_dump_dir = root;
     report.exported_files = Some(written_files);
     report.incremental = Some(IncrementalExportSummary {
         reads: None,
-        mode: "incremental".into(),
-        reason: None,
-        base: Some(base_path),
+        mode: if reason.is_some() {
+            "full"
+        } else {
+            "incremental"
+        }
+        .into(),
+        reason,
+        base: base_snapshot.map(|_| base_path),
         sync: args.sync,
         changed_entries,
         unchanged_entries,
         removed_entries: 0,
         written_files,
-        removed_files: Vec::new(),
+        removed_files,
     });
     Ok(report)
+}
+
+/// A changed extension may project inherited names into retained rows.
+fn sync_extension_files(root: &Path, payload: &Path) -> Result<(usize, Vec<String>)> {
+    use crate::mssql_dump::incremental::CONFIG_DUMP_INFO;
+
+    let sink = ObjectSink::new(root.to_owned())?;
+    let mut complete = Vec::new();
+    let mut count = 0;
+    for relative in crate::load::relative_files(payload)? {
+        crate::cancel::check()?;
+        let path = root.join(&relative);
+        validate_unlinked_path(&path)?;
+        let bytes = std::fs::read(payload.join(&relative))?;
+        complete.push(path.clone());
+        if relative != CONFIG_DUMP_INFO {
+            match std::fs::read(&path) {
+                Ok(old) if old == bytes => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to read {}", path.display()));
+                }
+            }
+        }
+        sink.accept(&path, &bytes)?;
+        count += 1;
+    }
+    let removed = sink.publish_files(Some(&complete))?;
+    Ok((count, removed))
 }
 
 fn extension_patch_files(
@@ -630,6 +673,59 @@ mod publication_tests {
         assert!(blocked.is_dir());
         drop(sink);
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn extension_sync_removes_only_the_old_picture_even_after_interruption() -> Result<()> {
+        use crate::mssql_dump::incremental::{CONFIG_DUMP_INFO, SyncPublication};
+
+        for interrupted in [false, true] {
+            let lab = root();
+            let tree = lab.join("tree");
+            let payload = lab.join("payload");
+            let folder = "CommonPictures/Icon/Ext/Picture";
+            for (destination, version, file, bytes) in [
+                (&tree, "v1", "Picture.png", b"\x89PNG\r\n\x1a\n".as_slice()),
+                (&payload, "v2", "Picture.gif", b"GIF89a".as_slice()),
+            ] {
+                fs::create_dir_all(destination.join(folder))?;
+                fs::write(
+                    destination.join(CONFIG_DUMP_INFO),
+                    format!(
+                        r#"<ConfigDumpInfo format="Hierarchical" version="2.20"><ConfigVersions>
+                        <Metadata name="CommonPicture.Icon.Picture" id="p.0" configVersion="{version}"/>
+                        </ConfigVersions></ConfigDumpInfo>"#
+                    ),
+                )?;
+                fs::write(
+                    destination.join(folder).with_extension("xml"),
+                    format!("<ExtPicture><Picture><Abs>{file}</Abs></Picture></ExtPicture>"),
+                )?;
+                fs::write(destination.join(folder).join(file), bytes)?;
+            }
+            let notes = tree.join(folder).join("Picture.orig");
+            fs::write(&notes, "keep")?;
+            if interrupted {
+                let publication = SyncPublication::begin(&tree, true, &BTreeSet::new())?;
+                fs::copy(
+                    payload.join(folder).with_extension("xml"),
+                    tree.join(folder).with_extension("xml"),
+                )?;
+                // Stop after replacing the only XML naming the old payload.
+                drop(publication);
+                assert!(!tree.join(CONFIG_DUMP_INFO).exists());
+            }
+            let (_, removed) = sync_extension_files(&tree, &payload)?;
+            assert_eq!(removed, [format!("{folder}/Picture.png")]);
+            assert_eq!(fs::read(&notes)?, b"keep");
+            for relative in crate::load::relative_files(&payload)? {
+                assert_eq!(
+                    fs::read(tree.join(&relative))?,
+                    fs::read(payload.join(relative))?
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

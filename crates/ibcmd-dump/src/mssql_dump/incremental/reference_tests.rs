@@ -24,15 +24,6 @@ fn sync(base: DumpInfo) -> IncrementalExport {
     }
 }
 
-fn enum_checkpoint(dir: &Path) -> Result<Checkpoint> {
-    use sha2::{Digest, Sha256};
-    let mut checkpoint = Checkpoint::default();
-    let path = Path::new("Enums/State.xml");
-    let bytes = fs::read(dir.join(path))?;
-    checkpoint.record(path, format!("{:x}", Sha256::digest(bytes)));
-    Ok(checkpoint)
-}
-
 #[test]
 fn removed_enum_selects_object_type_and_value_mentions_in_retained_bodies() -> Result<()> {
     let dir = TestScratch::new("sync-enum-bodies");
@@ -106,7 +97,6 @@ fn removed_enum_selects_object_type_and_value_mentions_in_retained_bodies() -> R
         ReferenceInputs {
             render: &|_| panic!("no descriptor edit"),
             output_dir: &dir,
-            checkpoint: &enum_checkpoint(&dir)?,
             names: &ConfigurationNames::default(),
             descriptors: &BTreeMap::new(),
             predefined: &[],
@@ -179,7 +169,6 @@ fn moving_a_module_version_reads_no_retained_bodies() -> Result<()> {
         ReferenceInputs {
             render: &|_| panic!("no descriptor edit"),
             output_dir: Path::new("."),
-            checkpoint: &Checkpoint::default(),
             names: &ConfigurationNames::default(),
             descriptors: &BTreeMap::new(),
             predefined: &[],
@@ -221,7 +210,6 @@ fn missing_old_parts_force_full_conversion_even_when_the_last_child_is_gone() ->
         ReferenceInputs {
             render: &|_| panic!("no descriptor edit"),
             output_dir: &dir,
-            checkpoint: &enum_checkpoint(&dir)?,
             names: &ConfigurationNames::default(),
             descriptors: &BTreeMap::new(),
             predefined: &[],

@@ -450,6 +450,7 @@ configVersion=\"0123456789abcdef0123456789abcdef00000000\"/>\r\n";
 
     // --base --sync: the folder ends as the full export, the user's files stay
     let synced = make_folder("synced");
+    fs::write(synced.join("ConfigDumpInfo.xml"), &base_text).unwrap();
     let report = dump(
         &exported.rows,
         &synced,
@@ -460,11 +461,11 @@ configVersion=\"0123456789abcdef0123456789abcdef00000000\"/>\r\n";
         serde_json::json!([
             "Catalogs/Удалённый.xml",
             "Catalogs/Удалённый/Ext/ObjectModule.bsl",
-            "CommonForms/Лишняя.xml",
         ]),
         "{report}"
     );
     let mut ours = tree(&synced);
+    assert_eq!(ours.remove("CommonForms/Лишняя.xml").unwrap(), b"stray");
     assert_eq!(ours.remove("README.md").as_deref(), Some(&b"mine"[..]));
     assert_eq!(
         ours.remove(".git/HEAD").as_deref(),
@@ -475,13 +476,12 @@ configVersion=\"0123456789abcdef0123456789abcdef00000000\"/>\r\n";
 }
 
 #[test]
-fn sync_without_a_base_leaves_the_full_export() {
+fn sync_without_a_base_keeps_unlisted_files() {
     let tag = "base-sync-full";
     let exported = exported(HOME_PAGE, tag);
     let folder = common::temp_dir(&format!("{tag}-folder"));
     copy_tree(&exported.full, &folder);
-    // an object removed since, a file of a form that lost its module, a stale
-    // file of the configuration, and the user's own
+    // Neither the inventory nor any old object names these files.
     put(&folder, "CommonForms/Старая.xml", "old");
     put(&folder, "CommonForms/Старая/Ext/Form.xml", "old");
     put(&folder, "Ext/Splash.xml", "old");
@@ -492,16 +492,15 @@ fn sync_without_a_base_leaves_the_full_export() {
     let incremental = &report["incremental"];
     assert_eq!(incremental["mode"], "full", "{report}");
     assert_eq!(incremental["unchanged_entries"], 0, "{report}");
-    assert_eq!(
-        incremental["removed_files"],
-        serde_json::json!([
-            "CommonForms/Старая.xml",
-            "CommonForms/Старая/Ext/Form.xml",
-            "Ext/Splash.xml",
-        ]),
-        "{report}"
-    );
+    assert_eq!(incremental["removed_files"], serde_json::json!([]));
     let mut ours = tree(&folder);
+    for path in [
+        "CommonForms/Старая.xml",
+        "CommonForms/Старая/Ext/Form.xml",
+        "Ext/Splash.xml",
+    ] {
+        assert_eq!(ours.remove(path).unwrap(), b"old");
+    }
     assert!(ours.remove("notes.txt").is_some());
     assert!(ours.remove(".ibcmd/index.tsv").is_some());
     // every file written again, the edited one too

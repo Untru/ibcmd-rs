@@ -291,6 +291,7 @@ fn sync_failure_has_no_success_period_before_error_suffix() {
     let (root, db) = lab("sync-failure-punctuation");
     let target = root.join("out");
     fs::create_dir(&target).unwrap();
+    fs::write(target.join("ConfigDumpInfo.xml"), b"invalid").unwrap();
     let output = run(&db, &[], &["--sync".into(), target.into_os_string()]);
     assert_eq!(output.status.code(), Some(FAILED));
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -839,21 +840,62 @@ fn object_root_and_ancestor_links_are_rejected_before_any_target_file_changes() 
 }
 
 #[test]
-fn sync_repairs_local_edits_even_when_all_versions_match() {
+fn sync_with_equal_versions_skips_conversion_and_preserves_local_edits() {
     let (root, db) = lab("sync-edited-descriptor");
     let out = root.join("tree");
     ok(&run(&db, &[], &[out.clone().into_os_string()]));
-    let expected = tree(&out);
+    assert!(!out.join("manifest.json").exists());
     let info = out.join("ConfigDumpInfo.xml");
     let stamp = fs::metadata(&info).unwrap().modified().unwrap();
     fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    let before = tree(&out);
+    let report = root.join("sync.json");
     ok(&run(
         &db,
         &[],
-        &["--sync".into(), out.clone().into_os_string()],
+        &[
+            "--sync".into(),
+            opt("report", &report),
+            out.clone().into_os_string(),
+        ],
     ));
-    assert_eq!(tree(&out), expected);
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(value["unchanged"], true);
+    assert_eq!(value["incremental"]["mode"], "incremental");
+    assert_eq!(value["incremental"]["reads"]["conversion_rows"], 0);
+    assert_eq!(tree(&out), before);
     assert_eq!(fs::metadata(info).unwrap().modified().unwrap(), stamp);
+}
+
+#[test]
+fn sync_without_inventory_reports_full_and_keeps_foreign_files() {
+    let (root, db) = lab("sync-full");
+    let out = root.join("tree");
+    ok(&run(&db, &[], &[out.clone().into_os_string()]));
+    let expected = tree(&out);
+    fs::rename(out.join("ConfigDumpInfo.xml"), root.join("old.xml")).unwrap();
+    let notes = "Catalogs/Local/notes.md";
+    fs::create_dir_all(out.join("Catalogs/Local")).unwrap();
+    fs::write(out.join(notes), b"mine").unwrap();
+    let report = root.join("sync.json");
+    let output = run(
+        &db,
+        &[],
+        &[
+            "--sync".into(),
+            opt("report", &report),
+            out.clone().into_os_string(),
+        ],
+    );
+    ok(&output);
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(value["incremental"]["mode"], "full");
+    let reason = value["incremental"]["reason"].as_str().unwrap();
+    assert!(reason.contains("ConfigDumpInfo.xml"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(reason));
+    let mut after = tree(&out);
+    assert_eq!(after.remove(notes).unwrap(), b"mine");
+    assert_eq!(after, expected);
 }
 
 #[test]
@@ -2762,18 +2804,15 @@ fn extension_export_info_status_objects_and_base_sync_match_native_8327_hashes()
         &[sync_dir.as_os_str().to_owned()],
     );
     ok(&sync_noop);
-    // An inherited name may change the projection while every extension
-    // row keeps its version. Reproduce the stale bytes with that same base.
+    // A local edit alone does not change the extension inventory.
     let descriptor = sync_dir.join("Configuration.xml");
-    let expected = fs::read(&descriptor).unwrap();
-    fs::write(&descriptor, b"stale projection").unwrap();
+    fs::write(&descriptor, b"local edit").unwrap();
     ok(&run_ext(
         &applied_db,
         &["--extension", ext, "--sync"],
         &[sync_dir.as_os_str().to_owned()],
     ));
-    assert_eq!(fs::read(&descriptor).unwrap(), expected);
-    fs::write(&descriptor, b"stale projection").unwrap();
+    assert_eq!(fs::read(&descriptor).unwrap(), b"local edit");
     let sync_update = run_ext(
         &mixed_db,
         &["--extension", ext, "--sync"],

@@ -1008,8 +1008,6 @@ struct DirectStorageExportRecord {
 
 #[derive(Debug, Serialize)]
 struct MssqlDumpManifest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sync_checkpoint: Option<incremental::Checkpoint>,
     server: String,
     database: String,
     source_assets: SourceAssetCompletenessReport,
@@ -1024,7 +1022,6 @@ mod subprocess_manifest_tests {
     #[test]
     fn manifest_serializes_sanitized_subprocess_journal() {
         let manifest = MssqlDumpManifest {
-            sync_checkpoint: None,
             server: "localhost".to_owned(),
             database: "test".to_owned(),
             source_assets: SourceAssetCompletenessReport::default(),
@@ -1843,13 +1840,14 @@ fn dump_config_inner(
     // `--base`/`--sync` (#362), read before anything is written: the base may
     // be the folder's own ConfigDumpInfo.xml.
     let incremental =
-        incremental::IncrementalExport::load(args.base.as_deref(), args.sync)?.map(|plan| {
-            if hooks.native_versions {
-                plan.use_native_versions()
-            } else {
-                plan
-            }
-        });
+        incremental::IncrementalExport::load(args.base.as_deref(), args.sync, &args.output_dir)?
+            .map(|plan| {
+                if hooks.native_versions {
+                    plan.use_native_versions()
+                } else {
+                    plan
+                }
+            });
     if incremental.is_some() {
         if !to_disk {
             bail!("--base and --sync update an output folder; an export into memory has none");
@@ -1926,7 +1924,6 @@ fn dump_config_inner(
     let mut total_timings = MssqlDumpTimingReport::default();
     let mut incremental_summary = None;
     let write_manifest = to_disk && args.write_manifest;
-    let mut sync_checkpoint = None;
     for role in table_roles {
         let inventory_plan = MssqlExportInventoryPlan::new(
             role,
@@ -1938,13 +1935,6 @@ fn dump_config_inner(
             !args.include_config_save,
         );
         let table = role.sql_name();
-        // A --base patch may be published into an empty folder.
-        if write_manifest
-            && inventory_plan.config_dump_info_eligible()
-            && (args.base.is_none() || args.sync)
-        {
-            sync_checkpoint = Some(incremental::Checkpoint::default());
-        }
         let dumped = dump_table_rows_streamed(
             &sql,
             &args.database,
@@ -1967,7 +1957,6 @@ fn dump_config_inner(
                 .filter(|_| role == MssqlConfigurationTableRole::Current),
             hooks.object_recursion.is_some() && !args.objects.is_empty(),
             scope,
-            sync_checkpoint.as_mut(),
         )?;
         let mut dumped = dumped;
         if dumped.incremental.is_some() {
@@ -2016,7 +2005,7 @@ fn dump_config_inner(
         source_assets.merge(&report.source_assets);
     }
 
-    // Keep diagnostics even on a strict refusal, but never certify its files.
+    // Keep diagnostics even on a strict refusal.
     let checks = if args.collect_all_source_asset_diagnostics {
         let root_metadata_inventory = reports
             .iter()
@@ -2036,7 +2025,6 @@ fn dump_config_inner(
 
     if write_manifest {
         let manifest = MssqlDumpManifest {
-            sync_checkpoint: sync_checkpoint.filter(|proof| checks.is_ok() && proof.complete()),
             server: args.server.clone(),
             database: args.database.clone(),
             source_assets: source_assets.clone(),
@@ -2242,7 +2230,6 @@ pub fn export_staged_state(
             // The overlay is the complete post-import state. The platform accepts
             // references to removed objects even in descriptors outside the patch.
             DescriptorScope::Export,
-            None,
         )
     };
     dumped?;
@@ -4417,7 +4404,6 @@ fn dump_table_rows_streamed(
     incremental: Option<&incremental::IncrementalExport>,
     selected_object_export: bool,
     scope: DescriptorScope<'_>,
-    checkpoint: Option<&mut incremental::Checkpoint>,
 ) -> Result<DumpedTable> {
     let requested_descriptor = match scope {
         DescriptorScope::Export => None,
@@ -4468,17 +4454,24 @@ fn dump_table_rows_streamed(
     if let Some(language) = default_language {
         // Empty storage still owns native full-export validation. A reference
         // containing removed rows must refuse before publishing defaults.
-        let selection = incremental
-            .map(|plan| {
-                plan.select_for_export(
-                    &BTreeMap::new(),
-                    Some(&incremental::ConfigurationNames::default()),
-                    source_version,
-                )
-            })
-            .transpose()?;
-        if incremental.is_some_and(|plan| plan.is_native()) {
-            incremental::prepare_output_dir(output_dir)?;
+        let mut selection = incremental::RowSelection::default();
+        let mut publication = None;
+        if let Some(plan) = incremental {
+            selection = plan.select_for_export(
+                &BTreeMap::new(),
+                Some(&incremental::ConfigurationNames::default()),
+                source_version,
+            )?;
+            plan.check_previous(output_dir, &mut selection)?;
+            if plan.native_sync() && selection.full_reason.is_none() {
+                let mut report = native_inventory_table_report(timings);
+                report.incremental = Some(plan.summary(0, Vec::new(), &selection));
+                return Ok(report);
+            }
+            if plan.is_native() {
+                incremental::prepare_output_dir(output_dir)?;
+            }
+            publication = Some(plan.begin(output_dir, &selection)?);
         }
         prepare_dump_output(
             output_dir,
@@ -4492,26 +4485,18 @@ fn dump_table_rows_streamed(
             Some(sink) => OutputWriter::from_env_to_sink(sink),
             None => OutputWriter::from_env().with_existing_folder(output_dir),
         };
-        let output = if incremental.is_some() {
+        let mut output = if incremental.is_some() {
             output.recording_written()
         } else {
             output
         };
-        empty_configuration::write(&output, output_dir, source_version, language)?;
-        let (written, written_paths) = output.finish_with_written()?;
+        let inventory = empty_configuration::write(&output, output_dir, source_version, language)?;
+        let removed = output.finish_data(publication)?;
+        output.write(output_dir.join(incremental::CONFIG_DUMP_INFO), inventory)?;
+        let written = output.finish()?;
         timings.add_output_write(&written);
-        let incremental = incremental
-            .map(|plan| {
-                plan.finish(
-                    output_dir,
-                    &written_paths,
-                    written.files as usize,
-                    selection
-                        .as_ref()
-                        .expect("incremental selection prepared above"),
-                )
-            })
-            .transpose()?;
+        let incremental =
+            incremental.map(|plan| plan.summary(written.files as usize, removed, &selection));
         let mut source_assets = SourceAssetCompletenessReport::default();
         source_assets.finish_inventory(source_asset_scope, true, 0);
         let metadata_root_inventory = RootMetadataInventoryReport {
@@ -5850,8 +5835,6 @@ fn dump_table_rows_streamed(
     // `--base`/`--sync` (#362): the rows of the entries the base lists with
     // their version and name are not converted. The batches below leave
     // out the versions row already checked against the effective headers.
-    let mut previous = incremental::Checkpoint::default();
-    let mut retained_vendors = BTreeMap::new();
     let mut selection = match incremental {
         Some(plan) => {
             let started = PartClock::start();
@@ -5907,13 +5890,27 @@ fn dump_table_rows_streamed(
             });
             let mut selection =
                 plan.select_for_export(&current.listed, names.as_ref(), source_version)?;
-            previous = plan.previous_export(&mut selection, output_dir, &current);
+            plan.check_previous(output_dir, &mut selection)?;
+            // A tail may contain an entire object with no previous name,
+            // version or parts in the platform inventory. Vendor bodies have
+            // no referrers and are always emitted separately.
+            if plan.sync && !current.tail.is_empty() && selection.full_reason.is_none() {
+                selection.require_full("uncounted rows have no previous versions".to_owned());
+            }
+            if plan.native_sync()
+                && selection.full_reason.is_none()
+                && selection.changed.is_empty()
+                && current.vendors.is_empty()
+            {
+                let mut report = native_inventory_table_report(timings);
+                report.incremental = Some(plan.summary(0, Vec::new(), &selection));
+                return Ok(report);
+            }
             if let Some(names) = &names {
                 plan.refresh_references(
                     &mut selection,
                     incremental::ReferenceInputs {
                         output_dir,
-                        checkpoint: &previous,
                         render: &|row| {
                             let bytes = write_rows_by_file_name
                                 .get(row.file_name.as_str())
@@ -5938,21 +5935,6 @@ fn dump_table_rows_streamed(
                     |ids| fetch_binary_rows(sql, database, table, ids, false),
                 )?;
             }
-            // Only a verified tree can retain an unlisted vendor file. A
-            // patch or a changed parent list still emits it in full.
-            if selection.full_reason.is_none() {
-                for (id, version) in current.vendors {
-                    if previous.vendors.get(&id) == Some(&version)
-                        && let Some(asset) = source_assets.get(&id)
-                        && matches!(asset.kind, SourceAssetKind::ParentConfigurationFile)
-                        && previous.contains(&asset.primary_path)
-                    {
-                        retained_vendors.insert(id, output_dir.join(&asset.primary_path));
-                    }
-                }
-            } else {
-                previous = incremental::Checkpoint::default();
-            }
             // Native refusal must precede even creating the output directory.
             if plan.is_native() {
                 incremental::prepare_output_dir(output_dir)?;
@@ -5971,24 +5953,20 @@ fn dump_table_rows_streamed(
             .filter(|name| {
                 name.as_str() != configuration_rows::VERSIONS
                     && !selection.unchanged.contains(*name)
-                    && !retained_vendors.contains_key(*name)
             })
             .cloned()
             .collect::<BTreeSet<_>>(),
         None => file_names.clone(),
     };
-    // A verified no-op needs no conversion batch. These service rows have
-    // no source files, but a request for inflated raw rows still needs them.
-    if previous.complete()
-        && !inflate
-        && convert_file_names.iter().all(|id| {
-            matches!(
-                id.as_str(),
-                configuration_rows::ROOT | configuration_rows::VERSION
-            )
+    // With no listed changes, only unlisted payloads need conversion.
+    // Raw row output still needs the service records.
+    if !inflate
+        && selection.as_ref().is_some_and(|s| {
+            s.full_reason.is_none() && s.changed.is_empty() && s.removed.is_empty()
         })
     {
-        convert_file_names.clear();
+        convert_file_names.remove(configuration_rows::ROOT);
+        convert_file_names.remove(configuration_rows::VERSION);
     }
     if model_writer_enabled && let Some(model) = &model {
         if inventory_scope == RootMetadataInventoryScope::Scoped && extension::active().is_none() {
@@ -6002,6 +5980,10 @@ fn dump_table_rows_streamed(
         }
         validate_selected_fields(model, &field_rows, &convert_file_names)?;
     }
+    let publication = incremental
+        .zip(selection.as_ref())
+        .map(|(plan, selection)| plan.begin(output_dir, selection))
+        .transpose()?;
     prepare_dump_output(
         output_dir,
         table,
@@ -6010,11 +5992,7 @@ fn dump_table_rows_streamed(
         inflate,
         extract_module_text,
     )?;
-    let use_range_filter = selected_file_names.is_empty()
-        && retained_vendors.is_empty()
-        && selection
-            .as_ref()
-            .is_none_or(|selection| selection.unchanged.is_empty());
+    let use_range_filter = selected_file_names.is_empty() && incremental.is_none();
     // This path indexes no foreign references: every type it sees belongs to
     // the configuration being written.
     let foreign_type_ids = BTreeSet::new();
@@ -6033,9 +6011,6 @@ fn dump_table_rows_streamed(
     };
     if incremental.is_some_and(incremental::IncrementalExport::native_sync) {
         output.preserve_identical();
-    }
-    if checkpoint.is_some() {
-        output.record_checkpoint(output_dir, previous);
     }
     let mode = configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version);
     let context = DumpRowContext {
@@ -6317,10 +6292,8 @@ fn dump_table_rows_streamed(
     );
 
     drop(context);
+    let removed_files = output.finish_data(publication)?;
     if generate_config_dump_info {
-        if incremental.is_some() {
-            output.drain()?;
-        }
         let started = Instant::now();
         let mut emitted_source_asset_paths = BTreeMap::<String, PathBuf>::new();
         for manifest in &manifests {
@@ -6394,28 +6367,11 @@ fn dump_table_rows_streamed(
     } else {
         RootMetadataInventoryReport::default()
     };
-    // Every queued file lands before the table is reported; a failed write
-    // fails the export here.
-    let recorded = output.take_checkpoint();
-    let (written, mut written_paths) = output.finish_with_written()?;
-    // Unlisted files have no inventory owner for sync cleanup to consult.
-    written_paths.extend(retained_vendors.into_values());
+    let written = output.finish()?;
     timings.add_output_write(&written);
-    let incremental = match (incremental, &selection) {
-        (Some(plan), Some(selection)) => Some(plan.finish(
-            output_dir,
-            &written_paths,
-            written.files as usize,
-            selection,
-        )?),
-        _ => None,
-    };
-    if let (Some(checkpoint), Some(mut recorded)) = (checkpoint, recorded) {
-        if let Some(summary) = &incremental {
-            recorded.forget(&summary.removed_files);
-        }
-        *checkpoint = recorded;
-    }
+    let incremental = incremental
+        .zip(selection.as_ref())
+        .map(|(plan, selection)| plan.summary(written.files as usize, removed_files, selection));
     Ok(DumpedTable {
         rows: manifests,
         failed_rows: Vec::new(),

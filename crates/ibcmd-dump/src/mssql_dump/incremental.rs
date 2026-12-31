@@ -1,9 +1,8 @@
 //! `--base` and `--sync` of a configuration export (Untru/ibcmd-rs#362): the
 //! options of the platform's `config export` that write only what changed
 //! since an earlier export and bring a folder in line with the configuration.
-//! The semantics are the issue's; no run of the platform's own export with
-//! these options is captured in the repository yet, so nothing here is
-//! measured against it.
+//! The native command takes its sync base from the output directory. Only
+//! the custom exporter accepts an explicit base together with sync.
 //!
 //! What changed is read off the versions of the stored rows, as the issue
 //! asks. The `versions` row of the Config table holds one version per row,
@@ -21,10 +20,8 @@
 //!   by its id, so the rows whose files name a renamed object or attribute
 //!   need not change their version while their files change
 //!   (`Configuration.xml` lists every object by name).
-//! - `--sync`: what a fresh full export would not leave in the folder is
-//!   removed -- files of objects that are gone, files a changed object no
-//!   longer produces, files left under an old name. Without `--base` every
-//!   row is converted and every file the export did not write is removed.
+//! - `--sync` removes only obsolete outputs attributable to the previous
+//!   inventory. A custom sync without a base converts every row.
 //!   Shared inputs are compared before looking for UUIDs. Rebuild users
 //!   of changed indexes even when their rows contain no affected id.
 //!   An unknown dependency requires a full conversion with a reason.
@@ -37,8 +34,8 @@
 //! make up a full export, each file written by exactly one entry.
 //!
 //! Predefined items have no individual entries in `ConfigDumpInfo.xml`.
-//! Only a verified export supplies these and generated type ids. A missing
-//! manifest or a file changed since publication requires full conversion.
+//! Compare their names and generated type ids before withdrawing the old
+//! inventory. A missing inventory forces a full conversion.
 //!
 //! `--sync` touches only the export's own part of the folder:
 //! `Configuration.xml`, `ConfigDumpInfo.xml`, `Ext/` and the metadata
@@ -74,8 +71,10 @@ use ibcmd_schema::metadata_storage_facts::{PREDEFINED_DATA_TAG, PREDEFINED_ITEM_
 use rayon::prelude::*;
 use uuid::Uuid;
 
-pub(super) use checkpoint::Checkpoint;
+pub use publication::SyncPublication;
 
+#[cfg(test)]
+mod publication_tests;
 #[cfg(test)]
 mod reference_tests;
 
@@ -164,7 +163,7 @@ impl DumpInfo {
 #[derive(Clone, Debug)]
 pub(crate) struct IncrementalExport {
     base: Option<(PathBuf, DumpInfo)>,
-    sync: bool,
+    pub(super) sync: bool,
     native_versions: bool,
 }
 
@@ -241,11 +240,21 @@ pub(crate) struct RowSelection {
 
 impl IncrementalExport {
     /// `None` when neither option is given.
-    pub(crate) fn load(base: Option<&Path>, sync: bool) -> Result<Option<Self>> {
+    pub(crate) fn load(base: Option<&Path>, sync: bool, output_dir: &Path) -> Result<Option<Self>> {
         if base.is_none() && !sync {
             return Ok(None);
         }
         let base = match base {
+            // A failed publication deliberately leaves no local inventory.
+            // A misspelled external --base remains an error.
+            Some(path)
+                if sync
+                    && !path.try_exists()?
+                    && std::path::absolute(path)?
+                        == std::path::absolute(output_dir.join(CONFIG_DUMP_INFO))? =>
+            {
+                None
+            }
             Some(path) => {
                 let info = DumpInfo::read(path).with_context(|| {
                     format!("--base {} is not a ConfigDumpInfo.xml", path.display())
@@ -411,31 +420,42 @@ impl IncrementalExport {
         selection
     }
 
-    /// The output paths include identical files kept by native sync.
-    /// Only actual writes count towards the report.
-    pub(crate) fn finish(
+    pub(super) fn check_previous(
         &self,
         output_dir: &Path,
-        written: &[PathBuf],
-        written_files: usize,
+        selection: &mut RowSelection,
+    ) -> Result<()> {
+        if self.sync {
+            let path = output_dir.join(CONFIG_DUMP_INFO);
+            if !path.try_exists()? {
+                selection.require_full(format!(
+                    "missing {CONFIG_DUMP_INFO} in the output directory"
+                ));
+            } else if let Some(base) = self.base()
+                && selection.full_reason.is_none()
+                && DumpInfo::read(&path)? != *base
+            {
+                selection.require_full(format!("{CONFIG_DUMP_INFO} does not match --base"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin(
+        &self,
+        output_dir: &Path,
         selection: &RowSelection,
-    ) -> Result<IncrementalExportSummary> {
-        let removed_files = if self.sync && (!self.native_versions || written_files != 0) {
-            let current = DumpInfo::read(&output_dir.join(CONFIG_DUMP_INFO)).context(
-                "the export wrote no readable ConfigDumpInfo.xml, which --sync needs to tell \
-                 what belongs to the configuration",
-            )?;
-            sync_output_dir(
-                output_dir,
-                written,
-                &current,
-                self.base(),
-                &selection.unchanged,
-            )?
-        } else {
-            Vec::new()
-        };
-        Ok(IncrementalExportSummary {
+    ) -> Result<SyncPublication> {
+        SyncPublication::begin(output_dir, self.sync, &selection.unchanged)
+    }
+
+    pub(super) fn summary(
+        &self,
+        written_files: usize,
+        removed_files: Vec<String>,
+        selection: &RowSelection,
+    ) -> IncrementalExportSummary {
+        IncrementalExportSummary {
             mode: if selection.full_reason.is_some() {
                 "full"
             } else {
@@ -451,124 +471,6 @@ impl IncrementalExport {
             written_files,
             reads: Some(selection.reads),
             removed_files,
-        })
-    }
-}
-
-mod checkpoint {
-    //! The diagnostic manifest is written only after all writers succeeded.
-    //! Bind the inventory and each output to the bytes handed to those writers.
-    //! A patch-only export cannot certify a tree, even in an existing directory.
-
-    use super::{CONFIG_DUMP_INFO, DumpInfo, in_export_territory, relative_string, written_key};
-    use anyhow::{Context, Result, ensure};
-    use rayon::prelude::*;
-    use serde::{Deserialize, Serialize};
-    use sha2::{Digest, Sha256};
-    use std::{collections::BTreeMap, fs, path::Path};
-
-    #[derive(Debug, Default, Serialize, Deserialize)]
-    pub(in crate::mssql_dump) struct Checkpoint {
-        files: BTreeMap<String, String>,
-        pub(in crate::mssql_dump) tail: BTreeMap<String, String>,
-        pub(in crate::mssql_dump) vendors: BTreeMap<String, String>,
-    }
-
-    impl Checkpoint {
-        pub(in crate::mssql_dump) fn record(&mut self, relative: &Path, digest: String) {
-            let name = relative_string(relative);
-            if in_export_territory(&name) {
-                self.files.insert(written_key(&name), digest);
-            }
-        }
-
-        pub(in crate::mssql_dump) fn forget(&mut self, removed: &[String]) {
-            for name in removed {
-                self.files.remove(&written_key(name));
-            }
-        }
-
-        pub(in crate::mssql_dump) fn contains(&self, relative: &Path) -> bool {
-            self.files
-                .contains_key(&written_key(&relative_string(relative)))
-        }
-
-        pub(in crate::mssql_dump) fn complete(&self) -> bool {
-            self.contains(Path::new(CONFIG_DUMP_INFO))
-        }
-
-        pub(super) fn verify(root: &Path, base: &DumpInfo) -> Result<Self> {
-            #[derive(Deserialize)]
-            struct Manifest {
-                sync_checkpoint: Checkpoint,
-            }
-            let manifest = fs::File::open(root.join("manifest.json"))
-                .context("no previous export manifest")?;
-            let Manifest { sync_checkpoint } =
-                serde_json::from_reader(std::io::BufReader::new(manifest))
-                    .context("missing or invalid export fingerprints")?;
-            let bytes = sync_checkpoint.read(root, &root.join(CONFIG_DUMP_INFO))?;
-            ensure!(
-                DumpInfo::parse(&bytes)? == *base,
-                "the export does not match --base"
-            );
-
-            // Walk the output directory, never paths supplied by the manifest.
-            // A failed run may have published a dependent before its descriptor.
-            let mut paths = BTreeMap::new();
-            for entry in walkdir::WalkDir::new(root)
-                .min_depth(1)
-                .into_iter()
-                .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
-            {
-                let entry = entry?;
-                if entry.file_type().is_file() {
-                    let name = relative_string(entry.path().strip_prefix(root)?);
-                    if in_export_territory(&name) {
-                        let key = written_key(&name);
-                        ensure!(
-                            sync_checkpoint.files.contains_key(&key),
-                            "no export fingerprint for {name}"
-                        );
-                        paths.insert(key, entry.into_path());
-                    }
-                }
-            }
-            ibcmd_parallel::install_io_bound(|| {
-                sync_checkpoint
-                    .files
-                    .par_iter()
-                    .try_for_each(|(name, expected)| {
-                        let path = paths
-                            .get(name)
-                            .with_context(|| format!("missing export file {name}"))?;
-                        let mut file = fs::File::open(path)?;
-                        let mut hash = Sha256::new();
-                        std::io::copy(&mut file, &mut hash)?;
-                        ensure!(
-                            format!("{:x}", hash.finalize()) == *expected,
-                            "export file changed: {}",
-                            relative_string(path.strip_prefix(root)?)
-                        );
-                        Ok::<_, anyhow::Error>(())
-                    })
-            })??;
-            Ok(sync_checkpoint)
-        }
-
-        // Check the bytes actually parsed, even if the file changed after the walk.
-        pub(super) fn read(&self, root: &Path, path: &Path) -> Result<Vec<u8>> {
-            let name = relative_string(path.strip_prefix(root)?);
-            let expected = self
-                .files
-                .get(&written_key(&name))
-                .with_context(|| format!("no export fingerprint for {name}"))?;
-            let bytes = fs::read(path)?;
-            ensure!(
-                format!("{:x}", Sha256::digest(&bytes)) == *expected,
-                "export file changed: {name}"
-            );
-            Ok(bytes)
         }
     }
 }
@@ -580,7 +482,6 @@ mod checkpoint {
 pub(super) struct ReferenceInputs<'a> {
     pub(super) render: &'a dyn Fn(&MetadataTextRow) -> Result<Vec<u8>>,
     pub(super) output_dir: &'a Path,
-    pub(super) checkpoint: &'a Checkpoint,
     pub(super) names: &'a ConfigurationNames,
     pub(super) descriptors: &'a BTreeMap<&'a str, &'a MetadataTextRow>,
     pub(super) predefined: &'a [ConfigRow],
@@ -589,37 +490,6 @@ pub(super) struct ReferenceInputs<'a> {
 }
 
 impl IncrementalExport {
-    pub(super) fn previous_export(
-        &self,
-        selection: &mut RowSelection,
-        output_dir: &Path,
-        current: &super::config_dump_info::CurrentVersions,
-    ) -> Checkpoint {
-        let Some(base) = self
-            .base()
-            .filter(|_| self.sync && selection.full_reason.is_none())
-        else {
-            return Checkpoint::default();
-        };
-        match Checkpoint::verify(output_dir, base) {
-            Ok(previous) => {
-                // A whole object may be outside the counted prefix. The
-                // platform gives us no previous name or child inventory for it.
-                if previous.tail != current.tail {
-                    selection.require_full("uncounted inventory changed".to_owned());
-                } else if !previous.vendors.keys().eq(current.vendors.keys()) {
-                    selection.require_full("parent configuration inventory changed".to_owned());
-                } else {
-                    return previous;
-                }
-            }
-            Err(error) => {
-                selection.require_full(format!("cannot verify previous export: {error:#}"))
-            }
-        }
-        Checkpoint::default()
-    }
-
     pub(super) fn refresh_references(
         &self,
         selection: &mut RowSelection,
@@ -723,7 +593,7 @@ impl IncrementalExport {
 }
 
 impl RowSelection {
-    fn require_full(&mut self, reason: String) {
+    pub(super) fn require_full(&mut self, reason: String) {
         self.full_reason = Some(reason);
         self.changed.append(&mut self.unchanged);
         self.role_hints.clear();
@@ -817,6 +687,15 @@ impl ReferenceInputs<'_> {
                 } else {
                     TargetNames::new()
                 };
+                // The user may have loaded the edited file into the base.
+                // Equal projected names then hide the old UUID/name mapping.
+                if old.is_some() && present && before == after {
+                    let path = predefined_path(&self.descriptor_path(name)?);
+                    bail!(
+                        "{} already has the new predefined names, previous names unknown",
+                        relative_string(path.strip_prefix(self.output_dir)?)
+                    );
+                }
                 compare_targets(&before, &after, &mut ids);
                 shared.predefined = true;
                 continue;
@@ -830,12 +709,24 @@ impl ReferenceInputs<'_> {
                 .or_else(|| self.names.rows.get(id).map(String::as_str))
                 .context("missing descriptor name")?;
             let kind = name.rsplit('.').nth(1).context("missing descriptor kind")?;
+            let path = self.descriptor_path(name)?;
+            let relative = relative_string(path.strip_prefix(self.output_dir)?);
             let previous = old
-                .map(|_| self.previous_descriptor(name))
+                .map(|_| fs::read(&path))
                 .transpose()
                 .with_context(|| format!("previous {kind} descriptor {id} unavailable"))?;
-            let object = previous.as_ref().map(MetadataXml::object).transpose()?;
-            shared.descriptor(self, base, selection, id, kind, object)?;
+            let xml = previous.as_deref().map(MetadataXml::parse).transpose()?;
+            let object = xml.as_ref().map(MetadataXml::object).transpose()?;
+            shared
+                .descriptor(
+                    self,
+                    base,
+                    selection,
+                    id,
+                    kind,
+                    object.zip(previous.as_deref()),
+                )
+                .with_context(|| format!("cannot compare {relative}"))?;
             if kind == CONFIGURATION_KIND {
                 continue;
             }
@@ -874,14 +765,9 @@ impl ReferenceInputs<'_> {
         Ok(self.output_dir.join(format!("{dir}.xml")))
     }
 
-    fn previous_descriptor(&self, name: &str) -> Result<MetadataXml> {
-        let path = self.descriptor_path(name)?;
-        MetadataXml::parse(&self.checkpoint.read(self.output_dir, &path)?)
-    }
-
     fn previous_items(&self, name: &str) -> Result<TargetNames> {
         let path = predefined_path(&self.descriptor_path(name)?);
-        let root = parse_element_tree(&self.checkpoint.read(self.output_dir, &path)?)?;
+        let root = parse_element_tree(&fs::read(path)?)?;
         ensure!(root.name == PREDEFINED_DATA_TAG, "invalid predefined list");
         let mut items = TargetNames::new();
         collect_items(&root, &mut items)?;
@@ -936,7 +822,7 @@ impl ReferenceInputs<'_> {
 mod shared {
     //! The version of a descriptor fingerprints *all* of its contributions to
     //! DumpRowContext. Only narrow a changed version when both projections expose
-    //! the facts needed for that comparison. No sidecar or native XML changes.
+    //! the facts needed for that comparison. Only the live inventory can select rows.
     //!
     //! - ModelExport and EDS read names, type definitions (including aliases),
     //!   owner relationships and compatibility. A UUID scan cannot follow a
@@ -1021,9 +907,10 @@ mod shared {
             selection: &RowSelection,
             id: &str,
             kind: &str,
-            previous: Option<&Element>,
+            previous: Option<(&Element, &[u8])>,
         ) -> Result<()> {
-            let Some(previous) = previous.filter(|_| !selection.removed.contains(id)) else {
+            let Some((previous, bytes)) = previous.filter(|_| !selection.removed.contains(id))
+            else {
                 if !matches!(kind, COMMON_MODULE_KIND | ENUM_KIND) {
                     bail!("{kind} membership changed shared metadata indexes");
                 }
@@ -1047,10 +934,13 @@ mod shared {
                 .descriptors
                 .get(id)
                 .context("missing current descriptor")?;
+            let rendered = (inputs.render)(row)?;
+            ensure!(
+                bytes != rendered.as_slice(),
+                "descriptor already matches the new version, previous properties unknown"
+            );
             let mut before = previous.clone();
-            let mut after = MetadataXml::parse(&(inputs.render)(row)?)?
-                .object()?
-                .clone();
+            let mut after = MetadataXml::parse(&rendered)?.object()?.clone();
             ensure!(
                 before.name == kind
                     && after.name == kind
@@ -1575,71 +1465,444 @@ pub(crate) fn in_export_territory(relative: &str) -> bool {
     }
 }
 
-/// Whether `--sync` removes the file `relative` that the export did not
-/// write. `unchanged` are the rows the export did not convert.
-fn stale(
-    relative: &str,
-    current: &Ownership<'_>,
-    base: Option<&Ownership<'_>>,
-    unchanged: &BTreeSet<String>,
-) -> bool {
-    // Every row was converted: what the export did not write, a fresh export
-    // does not hold.
-    if unchanged.is_empty() {
-        return true;
+mod publication {
+    //! ConfigDumpInfo.xml is the commit point for a tree. The temporary copy
+    //! records ownership only. It must never supply versions for row selection.
+
+    use super::{
+        BTreeMap, BTreeSet, CONFIG_DUMP_INFO, Context, Deserialize, DumpInfo, HashSet, MetadataXml,
+        Path, PathBuf, Result, Serialize, SourceAssetKind, SourceAssetRegistry, SourceAssetRole,
+        ensure, fs, object_dir, sync_output_dir,
+    };
+    use crate::mssql_dump::{
+        output_writer::publish_inventory,
+        source_assets::{parent_configuration_entry, template_body_source_asset},
+    };
+    use ibcmd_1c_text::is_source_path_segment;
+    use ibcmd_compiler_families::compiler::families::assets::SourceAssetCodec;
+    use ibcmd_format_schema::basic_form::{FORM_TYPE_VALUES, MANAGED_FORM, ORDINARY_FORM};
+    use ibcmd_format_schema::exchange_plan::KIND as EXCHANGE_PLAN_KIND;
+    use ibcmd_metadata_blob::{parse_ext_picture_file_name_from_xml, parse_help_pages_from_xml};
+    use ibcmd_schema::metadata_kind::{
+        BUSINESS_PROCESS_KIND, COMMON_TEMPLATE_KIND, FORM_KIND, SCHEDULED_JOB_KIND, STYLE_KIND,
+        TEMPLATE_BODY_SUFFIX, TEMPLATE_KIND, WS_REFERENCE_KIND,
+    };
+
+    const PENDING: &str = ".ibcmd-sync-pending.json";
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Previous {
+        inventory: String,
+        // The role alone does not identify a template format or a picture
+        // payload. Preserve those facts before their descriptors are replaced.
+        variants: BTreeMap<String, Variant>,
     }
-    // A file of an entry of the configuration: kept when the entry was left
-    // as it is, stale when the entry was exported again and did not write it.
-    if let Some(id) = current.exact(relative) {
-        return !unchanged.contains(id);
+
+    #[derive(Serialize, Deserialize)]
+    pub(super) enum Variant {
+        Unknown,
+        Form(String),
+        Template { kind: String, pages: Vec<String> },
+        Parent(String),
+        Picture(String),
+        Pages(Vec<String>),
     }
-    // A file the base gives an entry at a path the configuration gives no
-    // entry: the entry is gone or named otherwise now.
-    if base.is_some_and(|base| base.exact(relative).is_some()) {
-        return true;
+
+    #[derive(Default)]
+    pub(super) struct Candidates {
+        files: HashSet<String>,
+        pictures: HashSet<String>,
     }
-    // Anything else in an existing object's folder is kept (it cannot be
-    // told from the versions); outside every object's folder it is stale.
-    current.folder(relative).is_none()
+
+    impl Candidates {
+        pub(super) fn paths(&self) -> impl Iterator<Item = &String> {
+            self.files.iter().chain(&self.pictures)
+        }
+
+        pub(super) fn owns(&self, root: &Path, relative: &str) -> bool {
+            if self.files.contains(relative) {
+                return true;
+            }
+            // A user-edited Picture.xml can name any file. Check only obsolete
+            // payloads, against the same format detector that named them.
+            self.pictures.contains(relative)
+                && old_file(root, relative).is_some_and(|bytes| {
+                    Path::new(relative)
+                        .file_name()
+                        .is_some_and(|name| name == ibcmd_1c_vocab::ext_picture_file_name(&bytes))
+                })
+        }
+    }
+
+    /// A publication in progress. Dropping it on error leaves the backup intact.
+    #[doc(hidden)]
+    pub struct SyncPublication {
+        root: PathBuf,
+        pending: Option<PathBuf>,
+        candidates: Candidates,
+    }
+
+    impl SyncPublication {
+        pub fn begin(root: &Path, sync: bool, unchanged: &BTreeSet<String>) -> Result<Self> {
+            let inventory = root.join(CONFIG_DUMP_INFO);
+            let pending = root.join(PENDING);
+            let mut publication = Self {
+                root: root.to_owned(),
+                pending: None,
+                candidates: Candidates::default(),
+            };
+            let live = regular_file(&inventory)?;
+            let mut previous = if regular_file(&pending)? {
+                let saved: Previous = serde_json::from_slice(&fs::read(&pending)?)
+                    .with_context(|| format!("invalid interrupted export backup {PENDING}"))?;
+                ensure!(sync, "interrupted export requires --sync");
+                // A stop between making the backup and withdrawing the inventory
+                // has not changed a data file yet.
+                ensure!(
+                    !live || fs::read(&inventory)? == saved.inventory.as_bytes(),
+                    "conflicting {CONFIG_DUMP_INFO} and {PENDING}"
+                );
+                saved
+            } else if live {
+                Previous {
+                    inventory: fs::read_to_string(&inventory)?,
+                    variants: BTreeMap::new(),
+                }
+            } else {
+                return Ok(publication);
+            };
+            let info = DumpInfo::parse(previous.inventory.as_bytes())?;
+            // After interruption, files in the tree may already be new.
+            // Only a live inventory lets us collect old descriptor evidence.
+            let candidates = old_outputs(
+                live.then_some(root),
+                &info,
+                unchanged,
+                &mut previous.variants,
+            );
+            if sync {
+                publication.candidates = candidates;
+            }
+            if live {
+                publish_inventory(&pending, &serde_json::to_vec(&previous)?).with_context(
+                    || format!("cannot save {CONFIG_DUMP_INFO} before publication"),
+                )?;
+                fs::remove_file(&inventory)
+                    .with_context(|| format!("cannot withdraw {CONFIG_DUMP_INFO}"))?;
+            }
+            publication.pending = Some(pending);
+            Ok(publication)
+        }
+
+        /// Call after all data files have landed, before publishing the new inventory.
+        pub fn cleanup(self, written: &[PathBuf]) -> Result<Vec<String>> {
+            let removed = sync_output_dir(&self.root, written, &self.candidates)?;
+            if let Some(pending) = self.pending {
+                fs::remove_file(pending)?;
+            }
+            Ok(removed)
+        }
+    }
+
+    fn linked(meta: &fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return true;
+            }
+        }
+        meta.is_symlink()
+    }
+
+    pub(super) fn walk_entry(entry: &walkdir::DirEntry) -> bool {
+        // A junction can otherwise look like a regular directory on Windows.
+        #[cfg(windows)]
+        if !entry.metadata().is_ok_and(|meta| !linked(&meta)) {
+            return false;
+        }
+        !entry.file_name().to_string_lossy().starts_with('.')
+    }
+
+    fn regular_file(path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_file() && !linked(&meta),
+                    "expected a regular file: {}",
+                    path.display()
+                );
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    // Missing or unrecognised evidence grants no permission to delete a file.
+    fn old_file(root: &Path, relative: &str) -> Option<Vec<u8>> {
+        let path = root.join(relative);
+        for ancestor in path.ancestors().take_while(|p| *p != root) {
+            if linked(&fs::symlink_metadata(ancestor).ok()?) {
+                return None;
+            }
+        }
+        if !path.is_file() {
+            return None;
+        }
+        fs::read(path).ok()
+    }
+
+    fn descriptor_property(root: &Path, dir: &str, family: &str, key: &str) -> Option<String> {
+        let xml = MetadataXml::parse(&old_file(root, &format!("{dir}.xml"))?).ok()?;
+        let object = xml.object().ok()?;
+        if object.name != family {
+            return None;
+        }
+        let value = object.child("Properties")?.explicit_scalar(key).ok()??;
+        Some(value.to_owned())
+    }
+
+    fn companion(root: &Path, primary: &str, codec: SourceAssetCodec) -> Option<Variant> {
+        let bytes = old_file(root, primary)?;
+        if codec == SourceAssetCodec::OpaqueSupport {
+            let (_, name) = parent_configuration_entry(std::str::from_utf8(&bytes).ok()?)?;
+            return Some(Variant::Parent(name));
+        }
+        match codec {
+            SourceAssetCodec::Picture => parse_ext_picture_file_name_from_xml(&bytes)
+                .ok()
+                .map(Variant::Picture),
+            SourceAssetCodec::Help => parse_help_pages_from_xml(&bytes).ok().map(Variant::Pages),
+            _ => None,
+        }
+    }
+
+    // Some roles are discovered by the asset writer outside the suffix
+    // registry. Accept only their documented family and exact output name.
+    fn xml_role(family: &str, role: &str, suffix: &str) -> bool {
+        match (family, role) {
+            (EXCHANGE_PLAN_KIND, "Content")
+            | (SCHEDULED_JOB_KIND, "Schedule")
+            | (STYLE_KIND, "Style")
+            | (WS_REFERENCE_KIND, "WSDefinition") => true,
+            (BUSINESS_PROCESS_KIND, "Flowchart") => {
+                suffix == ibcmd_schema::business_task::FLOWCHART_SUFFIX
+            }
+            (_, "AdditionalIndexes") => {
+                SourceAssetRegistry.additional_indexes_suffix(family) == Some(suffix)
+            }
+            _ => false,
+        }
+    }
+
+    fn add_pages(paths: &mut Candidates, folder: &str, pages: &[String]) {
+        for page in pages.iter().filter(|s| is_source_path_segment(s)) {
+            paths.files.insert(format!("{folder}/{page}.html"));
+        }
+    }
+
+    fn template(root: &Path, dir: &str, family: &str) -> Option<Variant> {
+        let kind = descriptor_property(root, dir, family, "TemplateType")?;
+        let (file, asset) = template_body_source_asset(&kind)?;
+        let pages = if matches!(asset, SourceAssetKind::Help) {
+            let bytes = old_file(root, &format!("{dir}/Ext/{file}"))?;
+            parse_help_pages_from_xml(&bytes).ok()?
+        } else {
+            Vec::new()
+        };
+        Some(Variant::Template { kind, pages })
+    }
+
+    fn add_companion(
+        paths: &mut Candidates,
+        folder: &str,
+        variant: &Variant,
+        codec: SourceAssetCodec,
+    ) {
+        match (codec, variant) {
+            (SourceAssetCodec::Picture, Variant::Picture(name)) if is_source_path_segment(name) => {
+                paths.pictures.insert(format!("{folder}/{name}"));
+            }
+            (SourceAssetCodec::Help, Variant::Pages(pages)) => {
+                add_pages(paths, folder, pages);
+            }
+            (SourceAssetCodec::OpaqueSupport, Variant::Parent(name))
+                if is_source_path_segment(name) =>
+            {
+                paths.files.insert(format!("{folder}/{name}.cf"));
+            }
+            _ => {}
+        }
+    }
+
+    /// Enumerate exact producer paths. Ownership::exact also recognises arbitrary
+    /// descendants for import selection, which is too broad for deletion.
+    pub(super) fn old_outputs(
+        root: Option<&Path>,
+        info: &DumpInfo,
+        unchanged: &BTreeSet<String>,
+        variants: &mut BTreeMap<String, Variant>,
+    ) -> Candidates {
+        let mut paths = Candidates::default();
+        if info.layout.as_deref() != Some(super::HIERARCHICAL) {
+            return paths;
+        }
+        for entry in &info.entries {
+            if unchanged.contains(&entry.id) {
+                continue;
+            }
+            let mut segments = entry.name.split('.').collect::<Vec<_>>();
+            if segments.len() < 2 || !segments.iter().all(|s| is_source_path_segment(s)) {
+                continue;
+            }
+            let role = if segments.len().is_multiple_of(2) {
+                None
+            } else {
+                segments.pop()
+            };
+            let Some(dir) = object_dir(&segments) else {
+                continue;
+            };
+            let Some(role) = role else {
+                if dir.is_empty() {
+                    paths.files.insert("Configuration.xml".to_owned());
+                } else {
+                    paths.files.insert(format!("{dir}.xml"));
+                }
+                continue;
+            };
+            let Some((_, suffix)) = entry.id.rsplit_once('.') else {
+                continue;
+            };
+            let &[.., family, _] = segments.as_slice() else {
+                continue;
+            };
+            let prefix = if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            };
+            if role == TEMPLATE_KIND
+                && suffix == TEMPLATE_BODY_SUFFIX
+                && matches!(family, TEMPLATE_KIND | COMMON_TEMPLATE_KIND)
+            {
+                let variant = variants.entry(entry.id.clone()).or_insert_with(|| {
+                    root.and_then(|root| template(root, &dir, family))
+                        .unwrap_or(Variant::Unknown)
+                });
+                if let Variant::Template { kind, pages } = variant
+                    && let Some((file, asset)) = template_body_source_asset(kind)
+                {
+                    paths.files.insert(format!("{prefix}Ext/{file}"));
+                    if matches!(asset, SourceAssetKind::Help) {
+                        add_pages(&mut paths, &format!("{prefix}Ext/{role}"), pages);
+                    }
+                }
+                continue;
+            }
+            if xml_role(family, role, suffix) {
+                paths.files.insert(format!("{prefix}Ext/{role}.xml"));
+                continue;
+            }
+            let Some(route) = SourceAssetRegistry.route_by_suffix(family, suffix) else {
+                continue;
+            };
+            if route.role() == SourceAssetRole::FormModule && role == FORM_KIND {
+                let variant = variants.entry(entry.id.clone()).or_insert_with(|| {
+                    root.and_then(|root| descriptor_property(root, &dir, family, "FormType"))
+                        .map(Variant::Form)
+                        .unwrap_or(Variant::Unknown)
+                });
+                let Variant::Form(kind) = variant else {
+                    continue;
+                };
+                match FORM_TYPE_VALUES.from_xml(Some(kind.as_str())) {
+                    Some(ORDINARY_FORM) => {
+                        paths.files.insert(format!("{prefix}Ext/Form.bin"));
+                    }
+                    Some(MANAGED_FORM) => {
+                        paths.files.insert(format!("{prefix}Ext/Form.xml"));
+                        paths
+                            .files
+                            .insert(format!("{prefix}{}", route.relative_path()));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if Path::new(route.file_name())
+                .file_stem()
+                .and_then(|s| s.to_str())
+                != Some(role)
+            {
+                continue;
+            }
+            let primary = format!("{prefix}{}", route.relative_path());
+            let codec = route.codec();
+            if matches!(codec, SourceAssetCodec::Picture | SourceAssetCodec::Help)
+                || route.role() == SourceAssetRole::ParentConfigurations
+            {
+                let variant = variants.entry(entry.id.clone()).or_insert_with(|| {
+                    root.and_then(|root| companion(root, &primary, codec))
+                        .unwrap_or(Variant::Unknown)
+                });
+                add_companion(&mut paths, &format!("{prefix}Ext/{role}"), variant, codec);
+            }
+            paths.files.insert(primary);
+        }
+        paths
+    }
 }
 
-/// `--sync`: removes the files of the export's part of `output_dir` that a
-/// fresh export would not hold, and the folders that leaves empty. Returns
-/// the files removed, `/`-separated and relative to `output_dir`.
-pub(crate) fn sync_output_dir(
+/// Only a file reached by walking the output directory can be removed.
+/// In particular, do not follow paths supplied by an inventory or sidecar.
+fn sync_output_dir(
     output_dir: &Path,
     written: &[PathBuf],
-    current: &DumpInfo,
-    base: Option<&DumpInfo>,
-    unchanged: &BTreeSet<String>,
+    candidates: &publication::Candidates,
 ) -> Result<Vec<String>> {
+    if candidates.paths().next().is_none() {
+        return Ok(Vec::new());
+    }
     let written = written
         .iter()
-        .filter_map(|path| path.strip_prefix(output_dir).ok())
-        .map(|path| written_key(&relative_string(path)))
-        .collect::<HashSet<_>>();
-    let current_owners = Ownership::new(&current.entries);
-    let base_owners = base.map(|base| Ownership::new(&base.entries));
+        .map(|path| {
+            let relative = path
+                .strip_prefix(output_dir)
+                .context("output outside the sync directory")?;
+            Ok(written_key(&relative_string(relative)))
+        })
+        .collect::<Result<HashSet<_>>>()?;
+    // A module edit normally replaces its one old output. No directory
+    // walk is needed when every candidate is still part of the export.
+    if candidates
+        .paths()
+        .all(|path| written.contains(&written_key(path)))
+    {
+        return Ok(Vec::new());
+    }
     let mut removed = Vec::new();
     let walk = walkdir::WalkDir::new(output_dir)
         .min_depth(1)
         .into_iter()
-        .filter_entry(|entry| !entry.file_name().to_string_lossy().starts_with('.'));
+        .filter_entry(publication::walk_entry);
     for entry in walk {
         let entry = entry.with_context(|| format!("failed to walk {}", output_dir.display()))?;
         if !entry.file_type().is_file() {
             continue;
         }
-        let relative = relative_string(
-            entry
-                .path()
-                .strip_prefix(output_dir)
-                .context("a walked path left the output directory")?,
-        );
-        if relative == CONFIG_DUMP_INFO
-            || !in_export_territory(&relative)
+        let path = entry.path().strip_prefix(output_dir)?;
+        let Some(name) = path.to_str() else {
+            continue;
+        };
+        // On Unix a literal backslash in a foreign filename is not a separator.
+        let relative = name.replace(std::path::MAIN_SEPARATOR, "/");
+        if !in_export_territory(&relative)
             || written.contains(&written_key(&relative))
-            || !stale(&relative, &current_owners, base_owners.as_ref(), unchanged)
+            || !candidates.owns(output_dir, &relative)
         {
             continue;
         }
@@ -1668,12 +1931,10 @@ fn relative_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// How a written file is told from the folder's: on Windows a file written
-/// over an existing one keeps the existing name's case (NTFS does not rename
-/// it), so after an object renamed in case only the folder lists the old
-/// spelling of the file just written.
+/// On case-insensitive volumes the directory can retain the old spelling
+/// even after a case-only rename. Protect either spelling of a new output.
 fn written_key(relative: &str) -> String {
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         relative.to_lowercase()
     } else {
         relative.to_owned()
@@ -1903,7 +2164,6 @@ mod tests {
             ReferenceInputs {
                 render: &|_| panic!("no descriptor edit"),
                 output_dir: &dir,
-                checkpoint: &Checkpoint::default(),
                 names: &refs,
                 descriptors: &BTreeMap::new(),
                 predefined: &[],
@@ -2219,19 +2479,6 @@ mod tests {
                 entry("Document.Д.ObjectModule", "d.0", V1),
             ],
         );
-        let current = dump_info(
-            "2.20",
-            vec![
-                entry("Configuration.К", "c", V1),
-                entry("Catalog.Товары", "a", V1),
-                entry("Catalog.Товары.ObjectModule", "a.0", V1),
-                entry("Catalog.Товары.Form.Форма", "f", V1),
-                entry("Catalog.Товары.Form.Форма.Form", "f.0", V2),
-                // the document is renamed
-                entry("Document.Новый", "d", V2),
-                entry("Document.Новый.ObjectModule", "d.0", V1),
-            ],
-        );
         for path in [
             "ConfigDumpInfo.xml",
             "Configuration.xml",
@@ -2266,11 +2513,17 @@ mod tests {
         ]
         .map(|path| dir.put(path));
         let unchanged = BTreeSet::from(["c", "a", "a.0", "f"].map(str::to_owned));
-        let removed = sync_output_dir(&dir.0, &written, &current, Some(&base), &unchanged).unwrap();
+        fs::write(
+            dir.0.join("Catalogs/Товары/Forms/Форма.xml"),
+            "<MetaDataObject><Form><Properties><FormType>Managed</FormType></Properties></Form></MetaDataObject>",
+        )
+        .unwrap();
+        let candidates =
+            publication::old_outputs(Some(&dir.0), &base, &unchanged, &mut BTreeMap::new());
+        let removed = sync_output_dir(&dir.0, &written, &candidates).unwrap();
         assert_eq!(
             removed,
             vec![
-                "Catalogs/Лишний.xml",
                 "Catalogs/Старый.xml",
                 "Catalogs/Старый/Ext/ManagerModule.bsl",
                 "Catalogs/Товары/Forms/Форма/Ext/Form/Module.bsl",
@@ -2284,6 +2537,7 @@ mod tests {
                 [
                     ".git/HEAD",
                     "Catalogs/.gitkeep",
+                    "Catalogs/Лишний.xml",
                     "Catalogs/Товары.xml",
                     "Catalogs/Товары/Ext/ObjectModule.bsl",
                     "Catalogs/Товары/Ext/Predefined.xml",
@@ -2306,15 +2560,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_without_a_base_keeps_only_what_the_export_wrote() {
+    fn sync_without_a_previous_inventory_cannot_prove_ownership() {
         let dir = Scratch::new("sync-full");
-        let current = dump_info(
-            "2.20",
-            vec![
-                entry("Configuration.К", "c", V1),
-                entry("Catalog.Товары", "a", V1),
-            ],
-        );
         for path in [
             "Catalogs/Товары/Ext/Predefined.xml",
             "Catalogs/Лишний.xml",
@@ -2329,17 +2576,11 @@ mod tests {
             "Catalogs/Товары.xml",
         ]
         .map(|path| dir.put(path));
-        let removed = sync_output_dir(&dir.0, &written, &current, None, &BTreeSet::new()).unwrap();
-        assert_eq!(
-            removed,
-            vec![
-                "Catalogs/Лишний.xml",
-                "Catalogs/Товары/Ext/Predefined.xml",
-                "Ext/Splash.xml",
-            ]
-        );
-        assert!(dir.0.join("README.md").exists());
-        assert!(!dir.0.join("Ext").exists());
+        let before = dir.files();
+        let removed =
+            sync_output_dir(&dir.0, &written, &publication::Candidates::default()).unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(dir.files(), before);
     }
 
     #[test]

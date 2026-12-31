@@ -1121,7 +1121,6 @@ fn assert_saved_stream_refuses(
         None,
         false,
         DescriptorScope::Export,
-        None,
     )
     .err()
     .expect("ConfigSave alone cannot prove an empty catalog");

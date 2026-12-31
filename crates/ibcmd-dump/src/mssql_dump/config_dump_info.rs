@@ -379,7 +379,6 @@ fn write_config_dump_info_entries(
         let vendor = is_parent_configuration_body_id(&entry.id, &canonical_refs);
         if vendor || !entry.counted {
             children_by_owner.remove(&entry.id);
-            output.record_unlisted(entry.id, entry.version, vendor);
             continue;
         }
         let name = match config_dump_top_name(
