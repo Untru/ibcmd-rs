@@ -179,7 +179,14 @@ pub(super) fn run_import(request: &ImportRequest, report: &OutputReport) -> i32 
         };
     }
     match load_args(request).and_then(|args| crate::mssql_extension_load::load_extensions(&args)) {
-        Ok(value) => report.succeed(IMPORT, &value),
+        Ok(value) => {
+            for entry in &value.extensions {
+                for warning in &entry.warnings {
+                    eprintln!("[WARN] {}: {warning}", entry.name);
+                }
+            }
+            report.succeed(IMPORT, &value)
+        }
         Err(error) => report.fail(IMPORT, &format!("{error:#}")),
     }
 }

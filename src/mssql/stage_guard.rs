@@ -1002,7 +1002,7 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
     compare_import_content(relative, state, tree, &mut None)
 }
 
-pub(super) fn handler_warning(
+pub(crate) fn handler_warning(
     relative: &str,
     losses: &[ibcmd_xml::source_defaults::DroppedHandler],
 ) -> Option<String> {
@@ -1102,6 +1102,16 @@ fn compare_import_content(
 /// equivalence contract for publishing a newly compiled artifact.
 pub(crate) fn strict_source_content_equal(relative: &str, state: &[u8], tree: &[u8]) -> bool {
     strict_content_equal(relative, state, tree, None)
+}
+
+/// External forms have a separate descriptor-aware slot check. Never collapse
+/// untyped events a second time after two distinct slots lost their call types.
+pub(crate) fn external_form_equal(relative: &str, state: &[u8], source: &[u8]) -> bool {
+    ibcmd_xml::equal_ignoring_source_formatting(state, source)
+        || ibcmd_xml::equal_ignoring_source_formatting(
+            state,
+            &normalize_import_xml(relative, source, None),
+        )
 }
 
 pub(crate) fn strict_import_content_equal(

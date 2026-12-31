@@ -274,6 +274,7 @@ pub(crate) fn stage_xml_first(
         selection: "tree",
         changed_files: vec![],
         compiled_objects: vec![],
+        warnings: captured.plan.warnings.clone(),
     };
     publish_capture(client, &args.database, &captured, &mut || tree.verify())?;
     Ok(MssqlExtensionLoadReport {

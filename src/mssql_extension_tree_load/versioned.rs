@@ -271,7 +271,8 @@ for folder, tree in [("base", trials.register_base()), ("before", cases["control
                         String::from_utf8_lossy(&payload).contains(type_id),
                         "form references a different record set ID than the adopted register"
                     );
-                    verify_export(image, expected, version, Some(provider()), Some(&main))?;
+                    let warnings =
+                        verify_export(image, expected, version, Some(provider()), Some(&main))?;
                     let mut diff = diff_trees_normalized(&back, input)?;
                     assert!(diff.changed.iter().any(|path| path == register));
                     let repeat = compile_tree_edit_from_export(
@@ -303,7 +304,7 @@ for folder, tree in [("base", trials.register_base()), ("before", cases["control
                     diff.omit_restored_register_types(&back, input, &mut ctx, version);
                     assert!(ctx.restored.is_empty());
                     assert!(diff.changed.iter().any(|path| path == register));
-                    Ok(())
+                    Ok(warnings)
                 },
             )?
             .context("empty edit")?;

@@ -61,6 +61,7 @@ fn copy_rows(rows: &BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<String, Vec<u8
 
 #[derive(Debug)]
 pub(super) struct Archive {
+    pub(super) warnings: Vec<String>,
     register: Option<Box<file_register::Update>>,
     pub(super) rows: BTreeMap<String, Vec<u8>>,
     pub(super) manifest: CasManifest,
@@ -148,6 +149,7 @@ impl Archive {
         }
         Ok(Self {
             register: None,
+            warnings: Vec::new(),
             rows,
             manifest,
             version,
@@ -193,6 +195,7 @@ struct Member {
 /// ConfigCASSave postimage, with exact namespace/census and no deletes.
 #[derive(Debug, Default)]
 pub(super) struct StagePlan {
+    warnings: Vec<String>,
     rows: BTreeMap<String, Vec<u8>>,
     changed: Vec<String>,
     unchanged: Vec<String>,
@@ -227,6 +230,7 @@ impl StagePlan {
             );
             self.rows.insert(physical, data);
         }
+        self.warnings.extend(candidate.warnings);
         self.changed.push(name);
         Ok(())
     }

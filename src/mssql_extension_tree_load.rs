@@ -62,6 +62,7 @@ pub(crate) struct TreeEdit {
     pub compiled_objects: Vec<String>,
     /// The rows that replace or add an active row.
     pub replaced_rows: usize,
+    pub warnings: Vec<String>,
 }
 
 /// A directory removed when dropped, on a panic too.
@@ -171,7 +172,7 @@ fn compile_tree_edit_from_export(
         &crate::mssql_dump::extension::ResolvedIndexes,
         InfobaseConfigSourceVersion,
     )>,
-    verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<()>,
+    verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<Vec<String>>,
 ) -> Result<Option<TreeEdit>> {
     let mut full_diff = diff_trees_normalized(base_export, input_dir)?;
     let compile_context = context.map(|(main, version)| {
@@ -316,7 +317,7 @@ fn compile_tree_edit_from_export(
     }
 
     let image = proposed_image(active, &edit.rows, &edit.dropped)?;
-    verify(&image, &expected)?;
+    let warnings = verify(&image, &expected)?;
 
     let rows = image
         .entries()
@@ -341,6 +342,7 @@ fn compile_tree_edit_from_export(
         changed_files,
         compiled_objects: edit.prefixes.into_iter().collect(),
         replaced_rows: edit.rows.len(),
+        warnings,
     }))
 }
 
@@ -1038,6 +1040,7 @@ fn exported_form_matches(
     output: &[u8],
     files: &Expected<'_>,
     relative: &str,
+    warnings: &mut Vec<String>,
 ) -> bool {
     let document = relative.starts_with("Documents/");
     let active = files.active_export.join(relative);
@@ -1054,7 +1057,13 @@ fn exported_form_matches(
             && crate::extension::build::project_extension_handler_slots(
                 files.tree, relative, source,
             )
-            .is_some_and(|projected| equal(&projected)))
+            .is_some_and(|projected| {
+                if !equal(&projected.xml) {
+                    return false;
+                }
+                warnings.extend(crate::mssql::handler_warning(relative, &projected.dropped));
+                true
+            }))
 }
 
 /// The proposed image exported back must be the tree, file for file.
@@ -1064,7 +1073,7 @@ fn verify_export(
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<crate::mssql_dump::extension::BaseIndexProvider>,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let scratch = Scratch::new("proposed");
     crate::mssql_dump::extension::export_extension_image_to_source(
         image,
@@ -1080,6 +1089,7 @@ fn verify_export(
         paths.extend(relative_files(expected.active_export)?);
     }
     let mut differ = Vec::new();
+    let mut warnings = Vec::new();
     let mut source_context = None;
     let mut rights_source = None;
     for path in &paths {
@@ -1110,7 +1120,7 @@ fn verify_export(
                         source_version,
                     )
                     || (path.ends_with("/Ext/Form.xml")
-                        && exported_form_matches(&left, &right, expected, path))
+                        && exported_form_matches(&left, &right, expected, path, &mut warnings))
                     || expected.preserves_common_form_state(path, &left, &right, &back)
                     || (path.ends_with(".xml")
                         && descriptor_readback(path, &left, &right, expected, &back))
@@ -1190,7 +1200,7 @@ fn verify_export(
         }
     }
     if differ.is_empty() {
-        return Ok(());
+        return Ok(warnings);
     }
     let kept = if scratch.keep_if_asked() {
         format!(" (the export is kept in {})", scratch.0.display())
@@ -1719,10 +1729,31 @@ mod tests {
                 preserved_common_forms: BTreeMap::new(),
                 register_updates: BTreeMap::new(),
             };
+            let mut warnings = Vec::new();
             assert_eq!(
-                exported_form_matches(source.as_bytes(), lost.as_bytes(), &expected, path),
+                exported_form_matches(
+                    source.as_bytes(),
+                    lost.as_bytes(),
+                    &expected,
+                    path,
+                    &mut warnings,
+                ),
                 submitted
             );
+            assert_eq!(warnings.len(), usize::from(submitted));
+            if submitted {
+                assert!(warnings[0].contains(path));
+                assert!(warnings[0].contains("First"));
+            }
+            let mut rejected = Vec::new();
+            assert!(!exported_form_matches(
+                source.as_bytes(),
+                lost.replace("Second", "Other").as_bytes(),
+                &expected,
+                path,
+                &mut rejected,
+            ));
+            assert!(rejected.is_empty());
         }
         Ok(())
     }
@@ -1757,7 +1788,16 @@ mod tests {
             "<MetaDataObject><CommonForm><Properties><ObjectBelonging>Adopted</ObjectBelonging></Properties></CommonForm></MetaDataObject>",
         )?;
         let compare = |input: &str, output: &str| {
-            exported_form_matches(input.as_bytes(), output.as_bytes(), &files, path)
+            let mut warnings = Vec::new();
+            let same = exported_form_matches(
+                input.as_bytes(),
+                output.as_bytes(),
+                &files,
+                path,
+                &mut warnings,
+            );
+            assert!(warnings.is_empty());
+            same
         };
         assert!(!compare(&source, &actual));
         std::fs::write(
@@ -2693,7 +2733,7 @@ mod tests {
             keys_by_output(&report),
             None,
             |image, expected| {
-                verify_export(image, expected, version, None, None)?;
+                let warnings = verify_export(image, expected, version, None, None)?;
                 let native_check = Scratch::new("dialog-native-compare");
                 let report = crate::mssql_dump::extension::export_extension_image_to_source(
                     image,
@@ -2721,7 +2761,7 @@ mod tests {
                     differ.is_empty(),
                     "{platform}/{case} native source differences: {differ:?}"
                 );
-                Ok(())
+                Ok(warnings)
             },
         )
         .unwrap()

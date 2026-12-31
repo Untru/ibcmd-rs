@@ -117,8 +117,9 @@ mod stage_guard;
 // For the import into a file infobase (`crate::file_infobase`).
 pub(crate) use override_stage::deleted_row as stage_deleted_row;
 pub(crate) use stage_guard::{
-    GuardRequest, StageKind, TreeFiles, strict_import_content_equal, strict_source_content_equal,
-    verify_staged_state, verify_staged_state_locked, wanted as stage_guard_wanted,
+    GuardRequest, StageKind, TreeFiles, external_form_equal, handler_warning,
+    strict_import_content_equal, strict_source_content_equal, verify_staged_state,
+    verify_staged_state_locked, wanted as stage_guard_wanted,
 };
 mod stage_timing;
 

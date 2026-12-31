@@ -156,7 +156,14 @@ pub(super) fn compile_tree(
         };
         entries.push((target.key().as_str().to_owned(), payload.into_bytes()));
     }
-    Archive::admit_requested(entries, Some(dialect))
+    let mut archive = Archive::admit_requested(entries, Some(dialect))?;
+    archive.warnings = compilation
+        .warnings
+        .into_iter()
+        .filter(|issue| issue.code == "form_handler_dropped")
+        .map(|issue| issue.message)
+        .collect();
+    Ok(archive)
 }
 
 pub(super) fn verify_authored_identity(path: &Path, archive: &Archive) -> Result<()> {

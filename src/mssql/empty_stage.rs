@@ -1029,7 +1029,7 @@ fn prepare_stage(
             path,
             false,
             streams_body(path),
-            bootstrap_templates.is_some(),
+            bootstrap_templates.is_some() || context.extension,
         )
     })?;
     if stage_timing::enabled() {

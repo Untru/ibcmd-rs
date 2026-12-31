@@ -84,6 +84,8 @@ pub struct MssqlExtensionLoadEntry {
     /// Whole-tree load: the objects compiled, as source prefixes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub compiled_objects: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,6 +115,7 @@ struct PreparedLoad {
     selection: &'static str,
     changed_files: Vec<String>,
     compiled_objects: Vec<String>,
+    warnings: Vec<String>,
 }
 
 /// Read-only precheck for callers that stage and publish in one command.
@@ -275,6 +278,7 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
                 selection: "bounded",
                 changed_files: Vec::new(),
                 compiled_objects: Vec::new(),
+                warnings: Vec::new(),
             });
             continue;
         }
@@ -352,6 +356,7 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             selection: "tree",
             changed_files: edit.changed_files,
             compiled_objects: edit.compiled_objects,
+            warnings: edit.warnings,
         });
     }
 
@@ -406,6 +411,7 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             selection: item.selection,
             changed_files: item.changed_files,
             compiled_objects: item.compiled_objects,
+            warnings: item.warnings,
         });
     }
     Ok(MssqlExtensionLoadReport {
