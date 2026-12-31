@@ -965,7 +965,7 @@ pub trait RefResolver {
         false
     }
 
-    /// The owner lookup missed, its list is complete and no global ID conflicts.
+    /// After an owner lookup misses, was this owner's list proven complete?
     fn absent_value(&self, _owner: &str, _value: &str) -> bool {
         false
     }

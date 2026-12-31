@@ -379,10 +379,17 @@ fn constant(profile: ProfileId, type_id: &str) -> Result<ConfigRow> {
     Ok(descriptor_row(CONSTANT.into(), &tree))
 }
 
-fn assert_catalog_import(xml: &str, profile: ProfileId, kind: Kind, type_id: &str) -> Result<()> {
+fn assert_catalog_import(
+    xml: &str,
+    profile: ProfileId,
+    kind: Kind,
+    type_id: &str,
+    value_id: &str,
+) -> Result<()> {
     use ibcmd_metadata_model::metadata_model::index::GeneratedType;
     let mut context = DescriptorContext::standalone(profile.xml_version());
-    let name = format!("{}Ref.Targets", kind.xml_name());
+    let owner = if value_id == LIVE { "Items" } else { "Targets" };
+    let name = format!("{}Ref.{owner}", kind.xml_name());
     context.index.generated_types.insert(
         name.clone(),
         GeneratedType {
@@ -392,6 +399,12 @@ fn assert_catalog_import(xml: &str, profile: ProfileId, kind: Kind, type_id: &st
             value_id: NIL.into(),
         },
     );
+    if value_id == LIVE {
+        context
+            .index
+            .children
+            .insert("Enum.Targets.EnumValue.Open".into(), LIVE.into());
+    }
     let bytes = compile_descriptor(
         "Catalog",
         Path::new("Catalogs/Items.xml"),
@@ -406,7 +419,7 @@ fn assert_catalog_import(xml: &str, profile: ProfileId, kind: Kind, type_id: &st
     )?;
     let expected = TypedValueIr::StoredDesignTimeRef {
         type_id: type_id.into(),
-        value_id: GONE.into(),
+        value_id: value_id.into(),
     };
     let attr = stored
         .children
@@ -478,7 +491,7 @@ fn deleted_enum_and_nested_predefined_values_keep_both_ids() -> Result<()> {
                 flag.contains(&format!(">{ty}.{GONE}</app:value>")),
                 "{flag}"
             );
-            assert_catalog_import(&xml, profile, kind, &ty)?;
+            assert_catalog_import(&xml, profile, kind, &ty, GONE)?;
         }
     }
     Ok(())
@@ -579,7 +592,11 @@ fn unreadable_lists_cannot_prove_a_value_absent() -> Result<()> {
 #[test]
 fn predefined_ids_are_local_to_their_owner() -> Result<()> {
     for (version, profile) in DIALECTS {
-        for kind in [Kind::Catalog, Kind::Enum] {
+        for (kind, with_body) in [
+            (Kind::Catalog, true),
+            (Kind::Catalog, false),
+            (Kind::Enum, false),
+        ] {
             let (ty, tree) = value_owner(profile, kind)?;
             let mut body = predefined_body(version, GONE)?;
             body.file_name = format!("{CATALOG}.1c");
@@ -595,7 +612,7 @@ fn predefined_ids_are_local_to_their_owner() -> Result<()> {
                 body,
                 catalog(profile, &ty, GONE)?,
             ];
-            if kind == Kind::Catalog {
+            if with_body {
                 rows.push(predefined_body(version, LIVE)?);
             }
             let model = full_model(version, &rows)?;
@@ -613,7 +630,7 @@ fn predefined_ids_are_local_to_their_owner() -> Result<()> {
 }
 
 #[test]
-fn global_ids_still_block_a_missing_predefined_value() -> Result<()> {
+fn empty_catalog_keeps_pairs_that_match_objects_types_enum_values_or_rows() -> Result<()> {
     for (version, profile) in DIALECTS {
         let (enum_type, tree) = value_owner(profile, Kind::Enum)?;
         let items = object(Kind::Catalog, profile, CATALOG, "Items")?;
@@ -630,7 +647,22 @@ fn global_ids_still_block_a_missing_predefined_value() -> Result<()> {
             if value == GONE {
                 rows.push(binary_row(GONE, vec![0xff; 4]));
             }
-            assert_catalog_omitted(version, rows)?;
+            let out = TestScratch::new("owner-local-value");
+            dump_table_rows_with_options(
+                &out,
+                "ConfigSave",
+                rows,
+                false,
+                false,
+                false,
+                true,
+                version,
+            )?;
+            let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
+            assert!(xml.contains(&format!(">{ty}.{value}</FillValue>")), "{xml}");
+            if value == LIVE {
+                assert_catalog_import(&xml, profile, Kind::Catalog, ty, value)?;
+            }
         }
     }
     Ok(())

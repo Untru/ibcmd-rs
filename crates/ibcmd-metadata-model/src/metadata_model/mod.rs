@@ -750,8 +750,8 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
         self.0.absent_type(type_id)
     }
 
-    fn absent_value(&self, owner: &str, value: &str) -> bool {
-        self.0.absent_value(owner, value)
+    fn absent_value(&self, owner: &str, _value: &str) -> bool {
+        self.0.absent_value(owner)
     }
 
     fn value_diagnostic(&self, owner: &str) -> String {

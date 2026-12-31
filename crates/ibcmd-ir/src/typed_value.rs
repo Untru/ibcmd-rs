@@ -690,13 +690,12 @@ pub fn decode_design_time_ref(
         if let Some(base_enum) = resolver.resolve_base_enum_value(&type_id, &owner, &value)? {
             return Ok(base_enum);
         }
-        if local.is_some()
-            || (!resolver.allow_raw_unresolved_db_refs()
-                && (type_id == NIL_UUID
-                    || !is_uuid(&type_id)
-                    || !is_uuid(&value)
-                    || !resolver.absent_value(&owner, &value)))
-        {
+        // A complete owner list proves the miss even if another owner uses this ID.
+        let absent = type_id != NIL_UUID
+            && is_uuid(&type_id)
+            && is_uuid(&value)
+            && resolver.absent_value(&owner, &value);
+        if !absent && (local.is_some() || !resolver.allow_raw_unresolved_db_refs()) {
             bail!(
                 "design-time value {value} does not belong to {owner} (type {type_id}){}",
                 resolver.value_diagnostic(&owner)
@@ -953,17 +952,8 @@ fn bind_design_time_ref(text: &str, resolver: &dyn RefResolver) -> Result<TypedV
     if resolver.defer_command_names() {
         return Ok(TypedValueIr::DesignTimeRef(text.to_owned()));
     }
+    // An explicit pair carries both stored IDs even when the value is named elsewhere.
     let (type_id, value_id) = encode_design_time_ref(text, resolver)?;
-    if value_id != NIL_UUID
-        && explicit_design_time_pair(text).is_some()
-        && let Some((ty, target)) = resolver.local_reference_names(&type_id, &value_id)
-        && (ty.starts_with("EnumRef.") || target.starts_with("Enum."))
-    {
-        let owner = design_time_owner(ty).unwrap_or_else(|| ty.to_owned());
-        if !target.starts_with(&format!("{owner}.EnumValue.")) {
-            bail!("design-time value {value_id} does not belong to {owner} (type {type_id})");
-        }
-    }
     Ok(TypedValueIr::StoredDesignTimeRef { type_id, value_id })
 }
 

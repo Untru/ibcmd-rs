@@ -2719,7 +2719,7 @@ mod tests {
     }
 
     #[test]
-    fn constant_choice_parameter_publication_rejects_foreign_enum_uuid() -> Result<()> {
+    fn constant_choice_parameter_round_trips_foreign_enum_pair() -> Result<()> {
         use crate::test_scratch::TestScratch;
         use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
 
@@ -2747,23 +2747,17 @@ mod tests {
             r#"<ChoiceParameters><app:item name="Filter.Status"><app:value xsi:type="xr:DesignTimeRef">{pair}</app:value></app:item></ChoiceParameters>"#
         ));
         assert!(xml.contains(&pair));
-        let bad_xml = xml.replace(&pair, &format!("{foreign}.{value}"));
-        let error = compile_descriptor(
-            "Constant",
-            &root.join(constant),
-            bad_xml.as_bytes(),
-            &context,
-        )
-        .unwrap_err();
-        let detail = format!("{error:#}");
-        assert!(
-            detail.contains("does not belong to") && detail.contains(value),
-            "{detail}"
-        );
+        let foreign_pair = format!("{foreign}.{value}");
         for (valid, missing_type) in [(true, false), (false, false), (false, true)] {
+            let source = if valid {
+                xml.clone()
+            } else {
+                xml.replace(&pair, &foreign_pair)
+            };
             let mut rows = Vec::new();
+            let mut members = Vec::new();
             for (kind, name, source) in [
-                ("Constant", "CovExtendedEdit_true", xml.clone()),
+                ("Constant", "CovExtendedEdit_true", source),
                 (
                     "Enum",
                     "CovPaletteEnum",
@@ -2779,58 +2773,23 @@ mod tests {
                     continue;
                 }
                 let path = root.join(format!("{kind}s/{name}.xml"));
-                let mut bytes = compile_descriptor(kind, &path, source.as_bytes(), &context)?;
-                if kind == "Constant" && !valid {
-                    let stored = String::from_utf8(bytes)?;
-                    assert_eq!(stored.matches(correct).count(), 1);
-                    bytes = stored.replace(correct, foreign).into_bytes();
-                }
+                let bytes = compile_descriptor(kind, &path, source.as_bytes(), &context)?;
                 let id = index.uuid_of(&format!("{kind}.{name}")).unwrap();
+                members.push((kind, name, id));
                 rows.push(descriptor_row(id.into(), &parse_row(&bytes)?));
             }
-            if missing_type {
-                rows.push(absent_references::configuration(
-                    version,
-                    &[
-                        (
-                            "Constant",
-                            "CovExtendedEdit_true",
-                            index.uuid_of("Constant.CovExtendedEdit_true").unwrap(),
-                        ),
-                        (
-                            "Enum",
-                            "CovPaletteEnum",
-                            index.uuid_of("Enum.CovPaletteEnum").unwrap(),
-                        ),
-                    ],
-                )?);
-            }
+            rows.push(absent_references::configuration(version, &members)?);
             let out = TestScratch::new("ir-1481-publication");
-            let result = dump_table_rows_with_options(
+            let report = dump_table_rows_with_options(
                 &out, "Config", rows, false, false, false, true, version,
+            )?;
+            assert_eq!(report.metadata_xml_rows, members.len() + 1);
+            let written = std::fs::read_to_string(out.join(constant))?;
+            let expected = if valid { violet } else { foreign_pair.as_str() };
+            assert!(
+                written.contains(&format!(">{expected}</app:value>")),
+                "{written}"
             );
-            let path = out.join(constant);
-            if valid {
-                let report = result?;
-                assert_eq!(report.metadata_xml_rows, 3);
-                assert!(std::fs::read_to_string(path)?.contains(violet));
-            } else if missing_type {
-                // The value's type is not in the configuration: the native
-                // export writes the constant whole and the pair as-is.
-                let report = result?;
-                assert_eq!(report.metadata_xml_rows, 3);
-                let written = std::fs::read_to_string(path)?;
-                let pair = format!("{foreign}.{value}");
-                assert!(written.contains(&pair), "{written}");
-            } else {
-                let error = result.err().expect("mismatched enum reference");
-                let detail = format!("{error:#}");
-                assert!(detail.contains("does not belong to"), "{detail}");
-                assert!(detail.contains(foreign), "{detail}");
-                assert!(detail.contains(value), "{detail}");
-                assert!(!path.exists());
-                assert!(!out.join("Enums").exists());
-            }
         }
         Ok(())
     }

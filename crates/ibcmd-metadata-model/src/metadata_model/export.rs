@@ -249,15 +249,11 @@ impl NameIndex {
         !self.has_name(type_id) && self.absent_object(type_id) == Some(true)
     }
 
-    pub(crate) fn absent_value(&self, owner: &str, value: &str) -> bool {
-        self.absent_targets.as_ref().is_some_and(|targets| {
-            matches!(&targets.pass, NamePass::Complete(owners) if owners.contains(owner))
-                && !targets.inventory.contains(value)
-                && !self.has_name(value)
-                // The caller already checked predefined_in(owner, value).
-                // Other owners may reuse this predefined UUID.
-                && !self.known_global_id(value)
-        })
+    pub(crate) fn absent_value(&self, owner: &str) -> bool {
+        matches!(
+            self.absent_targets.as_ref().map(|targets| &targets.pass),
+            Some(NamePass::Complete(owners)) if owners.contains(owner)
+        )
     }
 
     pub(crate) fn value_diagnostic(&self, owner: &str) -> String {
