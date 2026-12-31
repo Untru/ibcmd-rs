@@ -63,8 +63,12 @@ pub(super) fn adopted_base_form(body: &ParsedFormBodyBlob) -> Option<ParsedFormB
     ibcmd_form_body::parse_form_body_plain(base).ok()
 }
 
-/// The 2.20 writer stops at the converted layout. Only the 8.5 pass
-/// restores appended members such as UsualGroup.Click.
+/// The 2.20 dialect is 8.3.27's reading of an 8.5 body: the down-conversion
+/// alone, without the members only 8.5 has, such as `UsualGroup.Click` (a form
+/// saved by 8.5 and dumped by 8.3.27.2214 has no `ShowCommandBar`,
+/// `ButtonImportance` and `WindowOpeningMode LockOwnerWindow`; fixture
+/// `v85_form`). Diagnostic: `IBCMD_RS_XML_2_21_FORM_PASS=off` stops there in
+/// every dialect, which is the XML a 2.21 load hands the 8.3.27 form writer.
 pub(super) fn form_export_layout<'a>(
     version: InfobaseConfigSourceVersion,
     original: &'a ParsedFormBodyBlob,
