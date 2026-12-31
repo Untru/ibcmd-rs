@@ -246,6 +246,10 @@ impl OfflineRows {
         self.rows.len()
     }
 
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.rows.contains_key(name)
+    }
+
     /// The configuration a stage of `staged` rows leaves in this storage once
     /// it is applied: what the storage publishes (an active dynamic
     /// generation's aliases under their plain names, see
