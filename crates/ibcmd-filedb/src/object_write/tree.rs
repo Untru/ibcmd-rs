@@ -2,6 +2,7 @@
 //! sort key also orders a directory correctly against a file with its prefix.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Seek, Write};
 
 use ibcmd_restructure::configuration_service::{
     inflate_complete_row_bounded, parse_native_database_versions_plain, parse_root_plain,
@@ -9,12 +10,13 @@ use ibcmd_restructure::configuration_service::{
 };
 use uuid::Uuid;
 
-use super::objects::{Kind, Store};
+use super::objects::{BATCH_BYTES, Kind, Store};
 use super::{
-    ConfigurationVersionFormat, LARGEST_MEASURED_UNPACKED, OBJECT_FEATURE, OBJECT_MODE,
+    ConfigurationVersionFormat, MAX_STORAGE_PAYLOAD_BYTES, OBJECT_FEATURE, OBJECT_MODE,
     ObjectConfigRow, ObjectConfigSource, Oid, refused, unpacked_limit,
 };
-use crate::{ConfigRow, Result, Timestamp};
+use crate::pager::Pager;
+use crate::{ConfigRow, ConfigStorage, Result, Timestamp};
 
 type Tree = BTreeMap<String, Oid>;
 
@@ -25,7 +27,9 @@ fn tree(store: &mut Store<'_, '_>, entries: Tree) -> Result<Oid> {
             Some(name) => (b"40000 ".as_slice(), name),
             None => (b"100600 ".as_slice(), key.as_str()),
         };
-        unpacked_limit(body.len() + mode.len() + name.len() + 1 + id.len())?;
+        let added = mode.len() + name.len() + 1 + id.len();
+        unpacked_limit(body.len() + added)?;
+        store.pager.materialize_object(added as u64)?;
         body.extend_from_slice(mode);
         body.extend_from_slice(name.as_bytes());
         body.push(0);
@@ -46,7 +50,7 @@ fn compatibility(body: &[u8]) -> Result<u32> {
             Ok(OBJECT_MODE)
         }
         (mode, _) => Err(refused(format!(
-            "unsupported version mode or features for {mode}"
+            "unsupported version mode or features for {mode}. Use native ibcmd for that platform."
         ))),
     }
 }
@@ -58,10 +62,90 @@ fn marker_mode(source: ObjectConfigSource, applied: Option<u32>, incoming: u32) 
         (ObjectConfigSource::Import, None, mode) => Ok(mode),
         (ObjectConfigSource::Import, Some(OBJECT_MODE), 80327 | OBJECT_MODE)
         | (ObjectConfigSource::CfLoad, None, 80327) => Ok(OBJECT_MODE),
-        _ => Err(refused(format!(
-            "unmeasured CONFIGSAVE.version for {source:?} mode {incoming} with applied mode {applied:?}"
-        ))),
+        _ => {
+            let base =
+                applied.map_or_else(|| "no applied mode".into(), |m| format!("applied mode {m}"));
+            Err(refused(format!(
+                "unmeasured CONFIGSAVE.version for {source:?} mode {incoming} with {base}. Use native ibcmd 8.5.4 for this operation."
+            )))
+        }
     }
+}
+
+fn inflate(pager: &mut Pager<'_>, bytes: &[u8], maximum: usize) -> Result<Vec<u8>> {
+    let limit = pager.object_limit(maximum)?;
+    let body = inflate_complete_row_bounded(bytes, limit).map_err(|e| {
+        refused(format!(
+            "invalid configuration row (limit {limit} bytes): {e:#}"
+        ))
+    })?;
+    pager.materialize_object(body.len() as u64)?;
+    Ok(body)
+}
+
+pub(super) struct Input<I> {
+    pub(super) marker_mode: u32,
+    version: Vec<u8>,
+    pub(super) rows: I,
+}
+
+// The producer is single-pass and version may be last. Keep only the
+// compressed prefix in the spool. Never open a database copy to find it.
+pub(super) fn preflight<I>(
+    pager: &mut Pager<'_>,
+    source: ObjectConfigSource,
+    applied: Option<u32>,
+    existing: Option<u32>,
+    mut rows: I,
+) -> Result<Input<impl Iterator<Item = Result<ObjectConfigRow>> + use<I>>>
+where
+    I: Iterator<Item = Result<ObjectConfigRow>>,
+{
+    let mut spool = tempfile::spooled_tempfile(BATCH_BYTES);
+    let mut prefix = Vec::new();
+    let version = loop {
+        let row = rows.next().ok_or_else(|| refused("missing version"))??;
+        if row.name == "version" {
+            break inflate(
+                pager,
+                &row.binary,
+                ConfigStorage::MAX_VERSION_BYTES as usize,
+            )?;
+        }
+        if row.name.len() > crate::config::FILE_NAME_UNITS {
+            return Err(refused("invalid configuration file name"));
+        }
+        spool.write_all(&row.binary)?;
+        prefix.push((row.name, row.version, row.binary.len()));
+    };
+    let incoming = compatibility(&version)?;
+    let marker_mode = marker_mode(source, applied, incoming)?;
+    if let Some(previous) = existing
+        && previous != marker_mode
+    {
+        return Err(refused(format!(
+            "CONFIGSAVE.version mode {previous} conflicts with {source:?} mode {incoming} (expected marker {marker_mode}). Use native ibcmd 8.5.4 for this transition."
+        )));
+    }
+    spool.rewind()?;
+    let replay = prefix.into_iter().map(move |(name, version, len)| {
+        let mut binary = Vec::new();
+        binary
+            .try_reserve_exact(len)
+            .map_err(|_| refused("cannot allocate compressed configuration row"))?;
+        binary.resize(len, 0);
+        spool.read_exact(&mut binary)?;
+        Ok(ObjectConfigRow {
+            name,
+            version,
+            binary,
+        })
+    });
+    Ok(Input {
+        marker_mode,
+        version,
+        rows: replay.chain(rows),
+    })
 }
 
 pub(super) fn version_marker(mode: u32) -> Result<ConfigRow> {
@@ -98,24 +182,22 @@ fn external(name: &str) -> Result<bool> {
 pub(super) struct Configuration {
     pub(super) config: Oid,
     pub(super) root: Oid,
-    pub(super) marker_mode: u32,
 }
 
 pub(super) fn build(
     store: &mut Store<'_, '_>,
     source: ObjectConfigSource,
-    applied: Option<u32>,
-    rows: impl IntoIterator<Item = Result<ObjectConfigRow>>,
+    input: Input<impl Iterator<Item = Result<ObjectConfigRow>>>,
 ) -> Result<Configuration> {
-    let mut names = BTreeSet::new();
-    let mut config = Tree::new();
+    let mut names = BTreeSet::from(["version".to_owned()]);
+    let mut config = Tree::from([("version".into(), store.put(Kind::Blob, &input.version)?)]);
     let mut objects = Tree::new();
     let mut externals = Tree::new();
     let mut versions = BTreeMap::new();
     let mut inventory = None;
     let mut root = None;
-    let mut mode = None;
-    for row in rows {
+    for row in input.rows {
+        store.pager.check_read()?;
         let ObjectConfigRow {
             name,
             binary,
@@ -126,20 +208,13 @@ pub(super) fn build(
         }
         // Input rows are raw DEFLATE. PACKED measures the zlib object
         // after framing, so it only applies to the stored representation.
-        let body = inflate_complete_row_bounded(&binary, LARGEST_MEASURED_UNPACKED)
-            .map_err(|e| refused(format!(
-                "invalid configuration row (largest measured UNPACKED {LARGEST_MEASURED_UNPACKED} bytes): {e:#}"
-            )))?;
+        let body = inflate(store.pager, &binary, MAX_STORAGE_PAYLOAD_BYTES)?;
         drop(binary);
         match name.as_str() {
             "root" => {
                 let info = parse_root_plain(&body).map_err(|e| refused(format!("root: {e:#}")))?;
                 root = Some(info.configuration_uuid);
                 config.insert("info".into(), store.put(Kind::Blob, &body)?);
-            }
-            "version" => {
-                mode = Some(compatibility(&body)?);
-                config.insert(name, store.put(Kind::Blob, &body)?);
             }
             "versions" => {
                 inventory = Some(
@@ -161,18 +236,15 @@ pub(super) fn build(
             }
         }
     }
-    let mode = mode.ok_or_else(|| refused("missing version"))?;
     let root = root.ok_or_else(|| refused("missing root"))?;
     if root == ibcmd_restructure::brace::NIL_UUID || !objects.contains_key(&root) {
         return Err(refused("missing root descriptor"));
     }
     names.remove("deleted");
-    if let Some(map) = &inventory {
-        map.validate_initial_inventory(&names)
-            .map_err(|e| refused(format!("versions: {e:#}")))?;
-    } else if source == ObjectConfigSource::Import {
-        return Err(refused("missing versions inventory for import"));
-    }
+    let inventory = inventory.ok_or_else(|| refused("missing versions inventory"))?;
+    inventory
+        .validate_initial_inventory(&names)
+        .map_err(|e| refused(format!("versions: {e:#}")))?;
     config.insert("objects/".into(), tree(store, objects)?);
     if !externals.is_empty() {
         config.insert("externals/".into(), tree(store, externals)?);
@@ -180,18 +252,14 @@ pub(super) fn build(
     if !versions.is_empty() {
         let mut leaves = Tree::new();
         for (name, supplied) in versions {
-            let listed = inventory
-                .as_ref()
-                .and_then(|map| map.entries.get(&name.to_ascii_lowercase()))
-                .map(|value| Uuid::parse_str(value))
-                .transpose()
-                .map_err(|_| refused("invalid CF version"))?;
-            if supplied.is_some() && listed.is_some() && supplied != listed {
+            let value = inventory
+                .entries
+                .get(&name.to_ascii_lowercase())
+                .ok_or_else(|| refused("missing CF version"))?;
+            let version = Uuid::parse_str(value).map_err(|_| refused("invalid CF version"))?;
+            if supplied.is_some_and(|id| id != version) {
                 return Err(refused("conflicting CF versions"));
             }
-            let version = supplied
-                .or(listed)
-                .ok_or_else(|| refused("missing CF version"))?;
             let mut id = [0; 20];
             id[..16].copy_from_slice(&version.to_bytes_le());
             leaves.insert(name, id);
@@ -200,9 +268,5 @@ pub(super) fn build(
     }
     let config = tree(store, config)?;
     let root = tree(store, Tree::from([("config/".into(), config)]))?;
-    Ok(Configuration {
-        config,
-        root,
-        marker_mode: marker_mode(source, applied, mode)?,
-    })
+    Ok(Configuration { config, root })
 }

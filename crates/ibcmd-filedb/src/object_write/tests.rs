@@ -308,11 +308,8 @@ fn prototype_ids_on_empty_template() {
         verify(&path, &first, &db, marker);
         check_prototype_objects(&path, source, root);
 
-        // Only a CF load can supply the UUIDs on individual rows instead.
+        // Per-file UUIDs agree with the required inventory.
         let mut rows = input(b"module");
-        if source == ObjectConfigSource::CfLoad {
-            rows.retain(|r| r.name != "versions");
-        }
         for r in &mut rows {
             let prefix = if r.name == NAME {
                 "00"
@@ -645,21 +642,129 @@ fn future_active_mode_and_unmeasured_marker_change_preserve_both_files() {
 }
 
 #[test]
-fn measured_sizes_have_separate_inclusive_bounds() {
-    assert!(packed_limit(29_734_093).is_ok());
-    assert!(unpacked_limit(40_000_850).is_ok());
-    assert!(
-        packed_limit(29_734_094)
-            .unwrap_err()
-            .to_string()
-            .contains("29734093")
-    );
-    assert!(
-        unpacked_limit(40_000_851)
-            .unwrap_err()
-            .to_string()
-            .contains("40000850")
-    );
+fn conflicting_markers_and_modes_refuse_before_copy() {
+    use ObjectConfigSource::{CfLoad, Import};
+    let mode_851 = b"{{216,0,{80501,0}}}".as_slice();
+    for (applied, previous, source, incoming, reason) in [
+        (false, Some(CLASSIC), Import, CLASSIC, "216"),
+        (false, Some(MARKER), Import, mode_851, "80501"),
+        (false, Some(MARKER), Import, MARKER_854, "80504"),
+        (false, Some(MARKER_854), Import, CLASSIC, "80327"),
+        (false, Some(MARKER), CfLoad, CLASSIC, "80504"),
+        (true, None, CfLoad, CLASSIC, "80504"),
+        (true, None, Import, mode_851, "80501"),
+        (false, None, CfLoad, MARKER_854, "80504"),
+    ] {
+        let path = fixture();
+        let config = applied.then(|| physical(row("version", MARKER_854)));
+        let save = previous.map(|body| physical(row("version", body)));
+        open_for_write(&path)
+            .unwrap()
+            .mutate(&[
+                Mutation::Config {
+                    table: "CONFIG",
+                    rows: config.as_slice(),
+                },
+                Mutation::Config {
+                    table: "CONFIGSAVE",
+                    rows: save.as_slice(),
+                },
+            ])
+            .unwrap();
+        // A call to publish_copy would fail on the existing work file.
+        let work = crate::sibling(&data_file(&path), crate::WORK_SUFFIX);
+        fs::write(&work, b"occupied").unwrap();
+        let original = fs::read(data_file(&path)).unwrap();
+        let backup = fs::read(backup_file(&path)).unwrap();
+        let rows = with_version(incoming)
+            .into_iter()
+            .map(Ok)
+            .chain([Err(refused("read past version"))]);
+        let error = open_for_write(&path)
+            .unwrap()
+            .prepare_object_configuration(source, rows)
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(reason), "{message}");
+        assert!(message.contains("native ibcmd"), "{message}");
+        assert_eq!(fs::read(work).unwrap(), b"occupied");
+        assert_eq!(fs::read(data_file(&path)).unwrap(), original);
+        assert_eq!(fs::read(backup_file(&path)).unwrap(), backup);
+    }
+}
+
+#[test]
+fn sample_sizes_do_not_limit_inline_objects() {
+    packed_limit(60_822_647).unwrap();
+    unpacked_limit(86_663_587).unwrap();
+    packed_limit(MAX_STORAGE_PAYLOAD_BYTES).unwrap();
+    unpacked_limit(MAX_STORAGE_PAYLOAD_BYTES).unwrap();
+    assert!(packed_limit(MAX_STORAGE_PAYLOAD_BYTES + 1).is_err());
+    assert!(unpacked_limit(MAX_STORAGE_PAYLOAD_BYTES + 1).is_err());
+}
+
+#[test]
+fn large_body_can_be_stored_and_reused() {
+    let path = fixture();
+    let compressed = deflate(&vec![0; 40_000_851]).unwrap();
+    let rows = || {
+        let mut rows = input(b"small");
+        rows[0].binary.clone_from(&compressed);
+        rows.into_iter().map(Ok)
+    };
+    let original = fs::read(data_file(&path)).unwrap();
+    let limits = crate::ReadLimits {
+        max_records: usize::MAX,
+        max_binary_bytes: u64::MAX,
+        max_object_bytes: 16 * 1024 * 1024,
+    };
+    let err = crate::open_for_write_with_limits(&path, limits, || Ok(()), &mut |_| Ok(()))
+        .unwrap()
+        .prepare_object_configuration(ObjectConfigSource::Import, rows())
+        .unwrap_err();
+    assert!(err.to_string().contains("planned length"), "{err}");
+    assert_eq!(fs::read(data_file(&path)).unwrap(), original);
+    assert!(!backup_file(&path).exists());
+
+    let write = || {
+        open_for_write(&path)
+            .unwrap()
+            .prepare_object_configuration(ObjectConfigSource::Import, rows())
+            .unwrap()
+    };
+    let first = write();
+    let repeated = write();
+    assert_eq!(first.commit, repeated.commit);
+    assert_eq!(repeated.objects_appended, 0);
+}
+
+#[test]
+fn late_version_replays_a_spilled_prefix_and_the_remaining_stream() {
+    let path = fixture();
+    let session = open_for_write(&path).unwrap();
+    let mut pager = session.pager(&session.file).unwrap();
+    let first = ObjectConfigRow {
+        name: NAME.into(),
+        binary: vec![7; objects::BATCH_BYTES + 1],
+        version: Some(Uuid::from_u128(1)),
+    };
+    let rows = [first, row("version", CLASSIC), row("root", b"tail")];
+    let input = tree::preflight(
+        &mut pager,
+        ObjectConfigSource::Import,
+        None,
+        None,
+        rows.into_iter().map(Ok),
+    )
+    .unwrap();
+    let mut replay = input.rows;
+    let first = replay.next().unwrap().unwrap();
+    assert_eq!(first.name, NAME);
+    assert_eq!(first.version, Some(Uuid::from_u128(1)));
+    assert_eq!(first.binary.len(), objects::BATCH_BYTES + 1);
+    assert!(first.binary.iter().all(|&b| b == 7));
+    assert_eq!(replay.next().unwrap().unwrap().name, "root");
+    assert!(replay.next().is_none());
 }
 
 #[test]
@@ -697,7 +802,8 @@ fn failed_stream_and_final_guard_preserve_both_files() {
     let original = fs::read(data_file(&path)).unwrap();
     let backup = fs::read(backup_file(&path)).unwrap();
     // Force the first batch to disk before the producer fails.
-    let rows = (0..2050).map(|n| Ok(row(&format!("{NAME}.{n}"), n.to_string().as_bytes())));
+    let rows = std::iter::once(Ok(row("version", CLASSIC)))
+        .chain((0..2050).map(|n| Ok(row(&format!("{NAME}.{n}"), n.to_string().as_bytes()))));
     let failure = Err(refused("producer stopped"));
     let err = open_for_write(&path)
         .unwrap()
@@ -762,17 +868,26 @@ fn unsupported_or_incomplete_input_is_not_published() {
     rows.retain(|r| r.name != NAME);
     reject(ObjectConfigSource::Import, rows, "missing root descriptor");
     let mut rows = input(b"one");
-    rows.retain(|r| r.name != "versions");
-    reject(ObjectConfigSource::CfLoad, rows, "missing CF version");
+    rows.retain(|r| r.name != "versions" && !r.name.ends_with(".1c"));
+    for file in &mut rows {
+        file.version = Some(Uuid::from_u128(1));
+    }
+    reject(ObjectConfigSource::CfLoad, rows, "missing versions");
+    let mut rows = input(b"one");
+    rows.retain(|r| !r.name.ends_with(".1c"));
+    reject(ObjectConfigSource::CfLoad, rows, "unbound");
+    let mut rows = input(b"one");
+    rows[0].version = Some(Uuid::from_u128(1));
+    reject(ObjectConfigSource::CfLoad, rows, "conflicting CF versions");
     let mut rows = input(b"one");
     rows.push(row(NAME, b"different"));
     reject(ObjectConfigSource::Import, rows, "duplicate");
     let mut rows = input(b"one");
+    rows.push(row("version", MARKER_854));
+    reject(ObjectConfigSource::Import, rows, "duplicate");
+    let mut rows = input(b"one");
     rows[0].binary.push(0);
     reject(ObjectConfigSource::Import, rows, "trailing");
-    let mut rows = input(b"one");
-    rows[0].binary = deflate(&vec![0; 40_000_851]).unwrap();
-    reject(ObjectConfigSource::Import, rows, "40000850");
 }
 
 #[test]

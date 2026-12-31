@@ -4,6 +4,7 @@
 
 mod read;
 
+pub(crate) use read::decode_framed;
 pub use read::{ConfigHead, ObjectConfiguration};
 
 use std::collections::BTreeMap;

@@ -2,10 +2,10 @@
 //! size. Follow DATA only for an object that the new generation will use.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::Read;
 
-use flate2::write::ZlibEncoder;
-use flate2::{Compression, Decompress, FlushDecompress, Status};
+use flate2::Compression;
+use flate2::bufread::ZlibEncoder;
 use sha1::{Digest, Sha1};
 
 use super::{Oid, packed_limit, unpacked_limit};
@@ -23,13 +23,12 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    fn header(self, len: usize) -> String {
-        let name = match self {
+    fn name(self) -> &'static str {
+        match self {
             Self::Commit => "commit",
             Self::Tree => "tree",
             Self::Blob => "blob",
-        };
-        format!("{name} {len}\0")
+        }
     }
 }
 
@@ -126,35 +125,26 @@ impl Inventory {
         unpacked_limit(image.unpacked)?;
         pager.materialize_record(image.packed as u64)?;
         let packed = blob::read_object_chain(&self.data, pager, image.start, image.packed as u64)?;
-        let header = kind.header(image.unpacked);
-        let size = header.len() + image.unpacked;
-        pager.materialize_object((size + 1) as u64)?;
-        let mut raw = vec![0; size + 1];
-        let mut decoder = Decompress::new(true);
-        let status = decoder
-            .decompress(&packed, &mut raw, FlushDecompress::Finish)
-            .map_err(|_| corrupt("invalid zlib object"))?;
-        raw.truncate(size);
-        if status != Status::StreamEnd
-            || decoder.total_in() != packed.len() as u64
-            || decoder.total_out() != size as u64
-            || !raw.starts_with(header.as_bytes())
-            || Sha1::digest(&raw)[..] != id[..]
-        {
-            return Err(corrupt("invalid stored object header, length or SHA-1"));
-        }
-        raw.drain(..header.len());
-        Ok(raw)
+        let mut body = Vec::new();
+        crate::config_storage::decode_framed(
+            pager,
+            &packed,
+            id,
+            kind.name(),
+            image.unpacked,
+            &mut body,
+        )?;
+        Ok(body)
     }
 }
 
 // Flush before adding a value that would overflow the batch. A single
 // larger value is staged alone. Bound row overhead for tiny blobs too.
-const BATCH_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const BATCH_BYTES: usize = 8 * 1024 * 1024;
 const BATCH_ROWS: usize = 2048;
 
 pub(super) struct Store<'a, 'p> {
-    pager: &'a mut Pager<'p>,
+    pub(super) pager: &'a mut Pager<'p>,
     table: &'a Table,
     collation: Collation,
     original: Inventory,
@@ -190,7 +180,7 @@ impl<'a, 'p> Store<'a, 'p> {
     pub(super) fn put(&mut self, kind: Kind, body: &[u8]) -> Result<Oid> {
         self.pager.check_read()?;
         unpacked_limit(body.len())?;
-        let header = kind.header(body.len());
+        let header = format!("{} {}\0", kind.name(), body.len());
         let id: Oid = Sha1::new()
             .chain_update(header.as_bytes())
             .chain_update(body)
@@ -205,11 +195,21 @@ impl<'a, 'p> Store<'a, 'p> {
         if !self.new.insert(id) {
             return Ok(id);
         }
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(header.as_bytes())?;
-        encoder.write_all(body)?;
-        let packed = encoder.finish()?;
-        packed_limit(packed.len())?;
+        let mut encoder = ZlibEncoder::new(header.as_bytes().chain(body), Compression::default());
+        let mut packed = Vec::new();
+        let mut buffer = [0; 32 * 1024];
+        loop {
+            self.pager.check_read()?;
+            let n = encoder.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            packed_limit(packed.len() + n)?;
+            packed
+                .try_reserve(n)
+                .map_err(|_| super::refused("cannot allocate packed object"))?;
+            packed.extend_from_slice(&buffer[..n]);
+        }
         if self.bytes + packed.len() > BATCH_BYTES || self.batch.len() >= BATCH_ROWS {
             self.flush()?;
         }
@@ -229,10 +229,12 @@ impl<'a, 'p> Store<'a, 'p> {
 
     fn flush(&mut self) -> Result<()> {
         if !self.batch.is_empty() {
-            let plan = general::append::plan(self.pager, self.table, &self.batch, self.collation)?;
+            let mut plan =
+                general::append::plan(self.pager, self.table, &self.batch, self.collation)?;
+            self.pages.extend(plan.apply(self.pager)?);
+            plan.verify(self.pager, self.table, &self.batch, self.collation)?;
             self.batch.clear();
             self.bytes = 0;
-            self.pages.extend(plan.apply(self.pager)?);
         }
         Ok(())
     }

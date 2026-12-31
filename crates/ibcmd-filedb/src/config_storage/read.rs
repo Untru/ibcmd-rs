@@ -128,6 +128,17 @@ pub(super) fn decode(
         return Err(corrupt("incorrect TYPE or PACKED"));
     }
     let len = number(row, "UNPACKED")?;
+    decode_framed(pager, data, id, kind, len, out)
+}
+
+pub(crate) fn decode_framed(
+    pager: &mut Pager<'_>,
+    data: &[u8],
+    id: &Oid,
+    kind: &str,
+    len: usize,
+    out: &mut impl Write,
+) -> Result<()> {
     let header = format!("{kind} {len}\0");
     let size = len
         .checked_add(header.len())

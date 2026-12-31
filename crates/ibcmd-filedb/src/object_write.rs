@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
 
+use ibcmd_core::storage::MAX_STORAGE_PAYLOAD_BYTES;
 use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
 use uuid::Uuid;
 
@@ -22,11 +23,6 @@ use crate::{
     general,
 };
 
-// Largest exactly measured inline object in the 8.5.4 size series (#1649).
-// PACKED includes the zlib wrapper. UNPACKED excludes the Git header.
-// These are evidence bounds, not a known threshold for block storage.
-const LARGEST_MEASURED_PACKED: usize = 29_734_093;
-const LARGEST_MEASURED_UNPACKED: usize = 40_000_850;
 type Oid = [u8; 20];
 
 /// One complete logical CONFIGSAVE row, with all parts joined. The optional
@@ -62,17 +58,19 @@ fn refused(message: impl Into<String>) -> Error {
 }
 
 fn packed_limit(size: usize) -> Result<()> {
-    measured_limit("PACKED", size, LARGEST_MEASURED_PACKED)
+    // Both counters are N20, but inline DATA has a four-byte length.
+    u32::try_from(size).map_err(|_| refused("PACKED exceeds the inline DATA length"))?;
+    payload_limit("PACKED", size)
 }
 
 fn unpacked_limit(size: usize) -> Result<()> {
-    measured_limit("UNPACKED", size, LARGEST_MEASURED_UNPACKED)
+    payload_limit("UNPACKED", size)
 }
 
-fn measured_limit(field: &str, size: usize, largest: usize) -> Result<()> {
-    if size > largest {
+fn payload_limit(field: &str, size: usize) -> Result<()> {
+    if size > MAX_STORAGE_PAYLOAD_BYTES {
         return Err(refused(format!(
-            "{field} {size} exceeds the largest measured 8.5.4 inline {field} ({largest} bytes)"
+            "{field} {size} exceeds the storage payload limit of {MAX_STORAGE_PAYLOAD_BYTES} bytes"
         )));
     }
     Ok(())
@@ -337,26 +335,28 @@ impl WriteSession {
         Ok(())
     }
 
-    fn has_version_marker(&self, pager: &mut crate::pager::Pager<'_>, mode: u32) -> Result<bool> {
+    fn saved_marker(&self, pager: &mut crate::pager::Pager<'_>) -> Result<Option<u32>> {
         let Some(version) =
             config_storage::table_version(pager, &self.tables["CONFIGSAVE"], &self.locale)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        if version.compatibility != mode
-            || version.format != ConfigurationVersionFormat::V217
+        if version.format != ConfigurationVersionFormat::V217
             || !matches!(version.features.as_slice(), [feature] if feature == OBJECT_FEATURE)
         {
             return Err(refused(format!(
-                "existing CONFIGSAVE.version (mode {}) differs from the measured marker for mode {mode}",
+                "unsupported CONFIGSAVE.version format {} or features (mode {}). Preserve the staged rows and use native ibcmd 8.5.4 on a fresh database.",
+                version.format.code(),
                 version.compatibility
             )));
         }
-        Ok(true)
+        Ok(Some(version.compatibility))
     }
 
     /// Prepare a complete main configuration in object storage. This does
     /// not change CONFIG, activate a store or create a missing database ref.
+    /// Both sources require a versions inventory. Send version first to
+    /// avoid spooling compressed rows during marker validation.
     pub fn prepare_object_configuration(
         self,
         source: ObjectConfigSource,
@@ -382,16 +382,28 @@ impl WriteSession {
                 return Err(refused("classic CONFIG tables are active"));
             }
             ConfigStorage::FutureObjects(mode) => {
-                return Err(refused(format!("unsupported CONFIG.version mode {mode}")));
+                return Err(refused(format!(
+                    "unsupported CONFIG.version mode {mode}. Use native ibcmd for that platform."
+                )));
             }
         }
         self.object_write_layout()?;
         let mut history = History::read(&mut self)?;
-        let inventory = Inventory::open(
-            &mut self.pager(&self.file)?,
-            &self.tables[BLOBS],
-            self.collation,
-        )?;
+        let mut pager = self.pager(&self.file)?;
+        let existing = self.saved_marker(&mut pager)?;
+        let mut budget = self.read_budget.clone();
+        let rows = rows.into_iter().map(move |row| {
+            let row = row?;
+            payload_limit("compressed configuration row", row.binary.len())?;
+            if let Some(budget) = &mut budget {
+                budget.record(row.binary.len() as u64)?;
+            }
+            Ok(row)
+        });
+        let input = tree::preflight(&mut pager, source, applied, existing, rows)?;
+        let marker_mode = input.marker_mode;
+        let inventory = Inventory::open(&mut pager, &self.tables[BLOBS], self.collation)?;
+        drop(pager);
         self.publish_copy(None, check, |session, copy, backup| {
             let mut pager = session.pager(&*copy)?;
             let mut store = Store::new(
@@ -404,7 +416,7 @@ impl WriteSession {
             if history.database.commit != history.main.commit {
                 history.database.check(&mut store, &history.generations)?;
             }
-            let config = tree::build(&mut store, source, applied, rows)?;
+            let config = tree::build(&mut store, source, input)?;
             let (commit, generations) = history.prepare(&mut store, config.root)?;
             let (objects_appended, pages) = store.finish()?;
             let mut appends = BTreeMap::new();
@@ -431,9 +443,9 @@ impl WriteSession {
             // Reset retains a matching marker, including both timestamps.
             let marker;
             let cells;
-            if !session.has_version_marker(&mut pager, config.marker_mode)? {
+            if existing.is_none() {
                 let save = &session.tables["CONFIGSAVE"];
-                marker = tree::version_marker(config.marker_mode)?;
+                marker = tree::version_marker(marker_mode)?;
                 if Object::open(&mut pager, save.records_page)?.len == 0 {
                     // Initialize record zero with CONFIG field defaults.
                     mutations.push(Mutation::Config {
@@ -471,8 +483,10 @@ impl WriteSession {
             let mut pager = session.pager(&*copy)?;
             general::verify(&mut pager, &session.tables[GENERATIONS], session.collation)?;
             crate::verify_index(&mut pager, &session.tables, "CONFIGSAVE", session.collation)?;
-            if !session.has_version_marker(&mut pager, config.marker_mode)? {
-                return Err(corrupt("missing CONFIGSAVE.version after append"));
+            if session.saved_marker(&mut pager)? != Some(marker_mode) {
+                return Err(corrupt(
+                    "missing or incorrect CONFIGSAVE.version after append",
+                ));
             }
             Ok(PreparedGeneration {
                 generation: hex(&config.config),

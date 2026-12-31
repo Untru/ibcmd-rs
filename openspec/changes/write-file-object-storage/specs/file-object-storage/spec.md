@@ -28,16 +28,28 @@ and publish all its storage changes together.
 
 #### Scenario: Load versions
 
-- **GIVEN** a CF load with a UUID for each object and external file
+- **GIVEN** a CF load with a complete versions inventory and matching UUIDs where supplied
 - **WHEN** the configuration tree is built
 - **THEN** version entries contain little-endian UUIDs followed by four zero bytes
 - **AND** an ordinary import omits the versions tree.
 
-#### Scenario: Incomplete import
+#### Scenario: Incomplete import or CF load
 
-- **GIVEN** an import without a versions inventory or with an inventory that disagrees with the files
+- **GIVEN** either source without a versions inventory or with an inventory that disagrees with the files
 - **WHEN** the writer receives the rows
-- **THEN** it refuses publication even if the root descriptor is present.
+- **THEN** it refuses publication even if all supplied files have UUIDs.
+
+#### Scenario: Conflicting marker or unmeasured mode combination
+
+- **GIVEN** an incompatible CONFIGSAVE.version or an unmeasured combination of source, incoming mode and applied mode
+- **WHEN** a write is requested
+- **THEN** the writer refuses before copying the database and gives recovery instructions.
+
+#### Scenario: Large inline value
+
+- **GIVEN** a complete configuration with a value larger than the measured samples
+- **WHEN** the value fits the native fields, shared payload limit and session budgets
+- **THEN** sample size alone SHALL NOT prevent writing or reusing the object.
 
 #### Scenario: Repeat or restore
 

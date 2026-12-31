@@ -11,9 +11,16 @@ After classic apply the object tables can survive, and even two valid heads
 cannot override classic selection. Require active object storage and both
 heads under the write lock before consuming the input stream.
 
-An import needs a versions inventory covering every object and external file.
-A CF load can supply per-file UUIDs instead. Only a CF load creates the
-versions tree. Neither the inventory itself nor deletion records enter it.
+Both sources need a versions inventory covering every object and external
+file. Individual UUIDs cannot reveal a missing file. On a CF load check any
+supplied UUID against the inventory and build the versions tree from that
+inventory. Neither the inventory itself nor deletion records enter the tree.
+
+Read CONFIGSAVE.version under the lock. Check the incoming version before
+creating the database copy. A one-pass producer can send version last.
+Spool only the compressed prefix, retaining its names, lengths and UUIDs.
+Above one batch the prefix uses an anonymous temporary file. Sending version
+first avoids this extra I/O.
 
 ## Marker evidence
 
@@ -31,16 +38,41 @@ The 80504 input blob carries the object feature in format 217. In the
 other three inputs the feature list is empty. The 80327 import after reset
 retained the 80504 marker and both timestamps. The prototype also passed
 native export, check and apply with that marker over an applied 80504 base.
-Other combinations and transitions to a different existing marker remain
-unverified and are refused.
+On a new database reset also retained the original 80327 marker. A reset
+alone therefore cannot be relied on to clear a conflict. Native export,
+check and apply accepted altered or absent markers, but these experiments
+did not measure what native import writes. The marker also guards against
+opening the preparation with an older platform.
 
 After conversion the native import increased CONFIGSAVE from 11 to 12 rows.
 Append the missing marker without loading the old values. On a fresh table
 initialize the reserved record with the normal CONFIG defaults.
 
+Refuse other combinations before copying. To check on the platform, record
+CONFIGSAVE rows, marker bytes and timestamps before and after each operation,
+including the result after reset, and check older-platform refusal.
+
+- Import into an empty object store with a classic format 216 preparation
+  from ibcmd-rs or 8.5.1. Check which of the twelve rows survive.
+- Change XML mode from 80327 to 80501 or 80504 before apply and back.
+- Load a CF and then import XML before apply, and repeat in reverse order.
+- Load a CF over an applied 80504 database. Also measure initial CF loads
+  in 80308, 80501 and 80504, and XML imports in 80308 and 80501 over 80504.
+
 ## Inline sizes
 
-The largest exactly measured inline sample had PACKED 29,734,093 bytes
-and UNPACKED 40,000,850 bytes. Bound the zlib stream and the unframed body
-separately. A larger reported sample has only a rounded size, so the writer
-can refuse values the platform accepts. The block threshold remains unknown.
+Native 8.5.4 stored a single inline object of about 60.8 MB. The largest
+synthetic pair measured exactly was 29,734,093 bytes PACKED and 40,000,850
+bytes UNPACKED. Classic CONFIG values reached 60,822,647 bytes raw DEFLATE
+and 86,663,587 bytes inflated, on different rows. Raw DEFLATE length is
+distinct from the length of a framed zlib object.
+
+PACKED and UNPACKED are N20 fields. The inline DATA reference has a u32
+length. Apply the shared storage payload limit independently to the zlib
+stream and the unframed body, with the session's cumulative read limits
+and the existing page allocation checks. Sample sizes do not set limits.
+
+To check on the platform, measure exact native sizes for the larger sample,
+objects above 60.8 MB packed and bodies of 86,663,587 bytes and larger.
+Check block storage, peak memory, native export, check and apply after a
+write and a repeated write. The block threshold remains unknown.
