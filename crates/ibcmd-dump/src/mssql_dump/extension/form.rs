@@ -725,10 +725,11 @@ mod tests {
     #[test]
     fn malformed_and_unknown_stored_interceptors_are_refused() {
         const EVENT: &str = "9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b";
-        let xml = "<Form><Events><Event name=\"OnCreateAtServer\">Handler</Event></Events></Form>";
-        for tail in ["3,1", "0,2,\"Handler\",3", "0,0", "0,2", "0,1,extra"] {
-            let block = format!("{{1,{EVENT},\"Handler\",1,0,{EVENT},{tail}}}");
-            assert!(check_root(xml, &block).is_err(), "{block}");
+        let xml = r#"<Form><Events><Event name="OnCreateAtServer" callType="Before">Handler</Event><Event name="OnCreateAtServer" callType="ChangeAndValidate">Handler</Event></Events></Form>"#;
+        let block = |tail: &str| format!(r#"{{1,{EVENT},"Handler",1,0,{EVENT},{tail}}}"#);
+        check_root(xml, &block(r#"0,2,"Handler",3"#)).unwrap();
+        for tail in ["4,1", r#"0,2,"Handler",4"#, "0,0", "0,2", "0,1,extra"] {
+            assert!(check_root(xml, &block(tail)).is_err(), "{tail}");
         }
         assert!(check_root(xml, "").is_err());
     }

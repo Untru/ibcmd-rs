@@ -24604,10 +24604,7 @@ fn parse_form_schema_backed_event_record(
             else {
                 return Vec::new();
             };
-            if mode == 0
-                && binding_count == 2
-                && ibcmd_form_schema::is_cleared_after(handler_field, flag)
-            {
+            if binding_count == 2 && ibcmd_form_schema::is_cleared_after(handler_field, flag) {
                 metadata_start += 2;
                 continue;
             }
@@ -24757,10 +24754,7 @@ fn parse_child_event_bindings(
             else {
                 return None;
             };
-            if primary_mode == 0
-                && binding_count == 2
-                && ibcmd_form_schema::is_cleared_after(handler_field, flag)
-            {
+            if binding_count == 2 && ibcmd_form_schema::is_cleared_after(handler_field, flag) {
                 index += 2;
                 continue;
             }

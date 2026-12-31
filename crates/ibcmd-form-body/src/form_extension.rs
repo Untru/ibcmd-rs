@@ -94,14 +94,14 @@ pub fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding>> {
         for _ in 1..handlers {
             let extra = parse_event_handler(fields.get(at)?)?;
             let flag = fields.get(at + 1)?;
-            let later = later_event_code(code, flag)?;
-            if extra.is_empty()
-                && !(code == 0
-                    && handlers == 2
-                    && ibcmd_form_schema::is_cleared_after(fields[at], flag))
-            {
-                return None;
-            }
+            let later = if extra.is_empty() {
+                if handlers != 2 || !ibcmd_form_schema::is_cleared_after(fields[at], flag) {
+                    return None;
+                }
+                0
+            } else {
+                later_event_code(code, flag)?
+            };
             at += 2;
             out.push(FormEventBinding {
                 event: event.to_owned(),

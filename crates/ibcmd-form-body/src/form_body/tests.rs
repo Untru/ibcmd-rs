@@ -9847,11 +9847,26 @@ fn older_child_records_keep_each_named_binding_and_its_code() {
 
 #[test]
 fn cleared_after_leaves_only_the_root_primary() {
-    let block = r#"{1,OnOpen,"Keep",1,0,OnOpen,0,2,"",0}"#;
-    let events = extract_form_body_events(&[block], None);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].handler, "Keep");
-    assert_eq!(events[0].stored_code, Some(0));
+    let id = "3ccc650e-f631-4cae-8e33-3eaac610b5f9";
+    for (code, mode) in [(0, "Before"), (2, "Override"), (3, "ChangeAndValidate")] {
+        let block = format!(r#"{{1,{id},"Keep",1,0,{id},{code},2,"",0}}"#);
+        for base in [false, true] {
+            let mut adoption = crate::adoption_without_base_form(&block).unwrap();
+            if base {
+                adoption.base_form = Some(crate::FormBaseForm {
+                    version: "2.20",
+                    children: String::new(),
+                });
+            }
+            let mut events = extract_form_body_events(&[&block], None);
+            adoption.mark(&mut events, None, &mut [], &mut []);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].name, "OnOpen");
+            assert_eq!(events[0].handler, "Keep");
+            assert_eq!(events[0].stored_code, Some(code));
+            assert_eq!(events[0].call_type, Some(mode));
+        }
+    }
 }
 
 #[test]
@@ -9865,13 +9880,20 @@ fn pages_keeps_the_primary_when_after_was_cleared() {
         &["3", "1", "{}", "2", "0"],
     )
     .unwrap();
-    let block = format!(r#"{{1,{id},"Keep",1,0,{id},0,2,"",0}}"#);
-    let fields = split_1c_braced_fields(&block, 0).unwrap();
-    let events = parse_form_schema_backed_event_record(schema, &fields);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].name, "OnCurrentPageChange");
-    assert_eq!(events[0].handler, "Keep");
-    assert_eq!(events[0].stored_code, Some(0));
+    for code in [0, 2, 3] {
+        let block = format!(r#"{{1,{id},"Keep",1,0,{id},{code},2,"",0}}"#);
+        let fields = split_1c_braced_fields(&block, 0).unwrap();
+        let events = parse_form_schema_backed_event_record(schema, &fields);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name, "OnCurrentPageChange");
+        assert_eq!(events[0].handler, "Keep");
+        assert_eq!(events[0].stored_code, Some(code));
+
+        let field = block.replace(id, "fe115cc8-9e33-4684-a166-bd5136fe7a9f");
+        let events = parse_form_child_item_event_fields(&[&field], true);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stored_code, Some(code));
+    }
 }
 
 #[test]
