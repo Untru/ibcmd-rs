@@ -405,4 +405,4 @@ reports SHALL retain per-name storage outcomes and measured coordinates.
 - **GIVEN** a root insertion before a later edit on the same host
 - **WHEN** either report is assembled
 - **THEN** afterInsertion covers every status including region and normalized
-- **AND** the compact report retains rewritten edit coordinates separately from confirmed wires
+- **AND** except in region records the compact report retains rewritten edit coordinates separately from confirmed wires

@@ -2507,8 +2507,8 @@ def index_would_change(info, plan, meta, directory, retry):
     would reuse, with the same retry rules as check_hosts, load_calibration and
     collect: without --retry-errors a recorded host check, calibration or
     checkpoint is reused as it is, failed or not; with it, a native error is
-    repeated. A missing calibration, a missing checkpoint or a checkpoint of
-    another length always produces new evidence.
+    repeated. A missing calibration or checkpoint always produces new evidence,
+    and a checkpoint of another length belongs to other inputs.
     """
     cases = generate(plan, info["xmlVersion"], meta["enums"])
     index = directory / "index.json"
@@ -2538,8 +2538,8 @@ def index_would_change(info, plan, meta, directory, retry):
                 return True
             rows = read(checkpoint)
             if len(rows) != len(chunk):
-                # collect refuses a changed checkpoint before it writes anything.
-                return False
+                # collect refuses it too, but only after the manifest and names are written.
+                raise ValueError("checkpoint inputs changed")
             if retry and has_native_error(rows):
                 return True
             for case, row in zip(chunk, rows, strict=True):
@@ -2563,7 +2563,9 @@ def run(args, meta, plan):
     # The guard below needs only the inventory, the platform profiles and the
     # batch size; isolation hints from --isolation-from shape screening alone.
     replaced = [info["platform"] for info in meta["platforms"]
-                if (args.work / info["platform"] / "events" / "index.json").exists()
+                # An interrupted first collection has a schedule but no index yet.
+                if any((args.work / info["platform"] / "events" / name).exists()
+                       for name in ("index.json", "schedule.json"))
                 and index_would_change(info, plan, meta, args.work / info["platform"],
                                        args.retry_errors)]
     if replaced:

@@ -499,6 +499,21 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(manifest.exists())
         self.assertFalse(manifest.with_suffix(".partial").exists())
         manifest.with_name("manifest.saved").rename(manifest)
+        # An interrupted first collection leaves a schedule without an index.
+        rest.save(events.with_name("schedule.json"), {})
+        events.rename(events.with_name("index.saved"))
+        refuse([*command, "--retry-errors"])
+        events.with_name("index.saved").rename(events)
+        # Another batch size does not match the checkpoints: nothing is written.
+        manifest.rename(manifest.with_name("manifest.saved"))
+        names = (directory / "names.json").read_bytes()
+        with patch.object(rest, "inventory", return_value=plan), \
+                patch.object(rest, "open_session", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "checkpoint inputs changed"):
+                rest.main([*command, "--batch-size", "2"])
+        self.assertFalse(manifest.exists())
+        self.assertEqual((directory / "names.json").read_bytes(), names)
+        manifest.with_name("manifest.saved").rename(manifest)
         # The digest covers the bytes, so another line ending is a replacement.
         crlf = index.replace(b"\n", b"\r\n")
         (directory / "index.json").write_bytes(crlf)
