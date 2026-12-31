@@ -881,6 +881,39 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
     );
 }
 
+/// The two reopen events of a form root. Neither belongs to the extension the
+/// main attribute brings -- `form_root_event_extension_owns` names only the
+/// write and read events -- so the platform spells both on every form, and a
+/// root that binds one used to export the identifier where the name belongs
+/// and was refused by the writer on the way back.
+#[test]
+fn parses_reopen_from_other_server_root_events() {
+    for (identifier, name) in [
+        (
+            "07884f97-281c-45ed-bb58-b1df2529c968",
+            "BeforeReopenFromOtherServer",
+        ),
+        (
+            "14e2ecfe-38f1-402c-8107-44c13851e739",
+            "OnReopenFromOtherServer",
+        ),
+    ] {
+        assert_eq!(form_event_name_from_identifier(identifier), Some(name));
+        for class in [None, Some("ReportObject"), Some("DocumentObject")] {
+            assert_eq!(
+                parse_form_body_event_pair(identifier, r#""ОбработчикПереоткрытия""#, class),
+                Some(FormBodyEvent {
+                    name: name.to_string(),
+                    handler: "ОбработчикПереоткрытия".to_string(),
+                    stored_code: None,
+                    call_type: None,
+                }),
+                "{identifier} of a form whose main attribute is {class:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn does_not_extract_legacy_form_command_set_with_malformed_event_collection() {
     let mut fields = vec![""; 22];
@@ -10470,6 +10503,58 @@ fn extracts_detail_processing_event_from_shifted_spreadsheet_document_field() {
     ));
 }
 
+/// The `SpreadSheetDocumentField` event table read from the item's own
+/// collection: an identifier the table names is written as its name, and one
+/// it does not name is written as the identifier itself.
+///
+/// An identifier with no name used to make the whole `<Events>` block vanish
+/// with exit code 0, every other event of the item with it, while the writer
+/// refused the same event spelled as a name -- so the item had no route in
+/// either direction. The record is the one of a spreadsheet field with a
+/// single `DetailProcessing` binding; only the identifier inside it changes.
+#[test]
+fn reads_spreadsheet_document_field_events_by_name_and_keeps_an_unknown_one() {
+    const ITEM: &str = r##"{37,{1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,1,{0,{0,{"B",1},0}},6,"ИсторияСогласования",0,0,{1,0},{1,0},{1,{1}},{0},1,0,2,0,2,{1,0},{1,0},1,1,0,3,0,3,1,3,0,{4,0,{0},"",-1,-1,1,0,""},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{7,3,0,1,100},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{13,50,10,1,1,0,0,1,1,0,0,1,0,0,1,{3,4,{0}},1,1,{1,2988b2a5-c887-4928-94ae-5d0c9c31e999,"ИсторияСогласованияОбработкаРасшифровки",1,0,2988b2a5-c887-4928-94ae-5d0c9c31e999,0,1},0,1,0,0,1,0,0,0,0,2,2,1,2},{0,1,0},1,{22,{2,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,8,"ИсторияСогласованияКонтекстноеМеню",{1,0},{1,0},0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{1,1},0,1,0,0,0,3,3,0},1,{"Pattern"},{"Pattern"},"","",{0},0,0,1,{12,{3,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,0,"ИсторияСогласованияРасширеннаяПодсказка",{1,0},{1,0},1,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{5,0,0,3,0,{0,1,0},{3,4,{0}},{3,4,{0}},{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}},0,1,2,{1,{1,0},0},0,0,1,0,0,1,0,3,3,0,0},3,3,0,0,0,0}"##;
+
+    for (identifier, expected) in [
+        ("b4fef3a2-96cf-4516-9d34-bb5e2b6f6c37", "AfterWrite"),
+        (
+            "6f1b8a52-0c9e-4d43-9c4b-6a1f0b7d3e28",
+            "6f1b8a52-0c9e-4d43-9c4b-6a1f0b7d3e28",
+        ),
+    ] {
+        let raw = ITEM
+            .replace("2988b2a5-c887-4928-94ae-5d0c9c31e999", identifier)
+            .replace(
+                "ИсторияСогласованияОбработкаРасшифровки",
+                "ОбработкаСобытия",
+            );
+        let item = parse_form_child_item(
+            &raw,
+            None,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(item.tag, "SpreadSheetDocumentField");
+        assert_eq!(item.events.len(), 1, "{identifier}: {:?}", item.events);
+        assert_eq!(item.events[0].name, expected);
+        assert_eq!(item.events[0].handler, "ОбработкаСобытия");
+
+        let xml = format_form_child_items_xml(&[item], 1);
+        assert!(
+            xml.contains(&format!(
+                r#"<Event name="{expected}">ОбработкаСобытия</Event>"#
+            )),
+            "{identifier}: {xml}"
+        );
+    }
+}
+
 #[test]
 fn parses_radio_button_type_and_columns_count_from_options() {
     for (code, expected) in [("0", "Auto"), ("1", "RadioButtons"), ("2", "Tumbler")] {
@@ -12371,6 +12456,24 @@ fn collects_nested_form_child_item_events_from_extended_options() {
             ]
         );
     }
+}
+
+/// A table bound to a settings composer excludes the four settings commands the
+/// platform's own export names -- `Group`, `LoadSettings`, `SaveSettings`,
+/// `Ungroup` -- without `StandardSettings`, which is the sixth member of the
+/// joint set the corpus only ever observed whole. The joint set named nothing
+/// there, so all four names were lost and the export carried no
+/// `<ExcludedCommand>` at all.
+#[test]
+fn extracts_settings_table_excluded_commands_without_the_joint_group() {
+    let fields = [
+        r#"{4,23802256-7145-47c7-b379-8d60ca1b1262,33ff70c9-5df3-4907-9611-7649411f9180,358196aa-1061-458a-8fba-e9cd11081205,49a25ff2-06bc-4547-a119-a428f60bdfbf}"#,
+    ];
+
+    assert_eq!(
+        parse_form_table_command_set_excluded_commands(&fields),
+        vec!["Group", "LoadSettings", "SaveSettings", "Ungroup"]
+    );
 }
 
 #[test]
@@ -15602,10 +15705,10 @@ fn extracts_live_input_field_choice_list_without_synthetic_input_hint() {
     assert!(opaque_parameters_xml.contains("Emitted after parameters"));
     assert!(opaque_parameters_xml.contains("<ContextMenu"));
     let mut diagnostics = Vec::new();
-    collect_opaque_choice_parameters_diagnostics(
+    assert!(collect_opaque_choice_parameters_diagnostics(
         std::slice::from_ref(&opaque_parameters_item),
         &mut diagnostics,
-    );
+    ));
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(
         diagnostics[0].code,
@@ -15632,10 +15735,10 @@ fn extracts_live_input_field_choice_list_without_synthetic_input_hint() {
             slot: 63,
         });
     diagnostics.clear();
-    collect_opaque_choice_parameters_diagnostics(
+    assert!(collect_opaque_choice_parameters_diagnostics(
         std::slice::from_ref(&opaque_parameters_item),
         &mut diagnostics,
-    );
+    ));
     assert_eq!(diagnostics.len(), 2);
     assert_eq!(
         diagnostics[1].code,
@@ -25162,6 +25265,40 @@ fn reads_extended_tooltip_display_importance_from_its_own_tail() {
             width: 1,
             reference: Some("style:ControlBorder")
         })
+    );
+}
+
+/// The alignment run of an extended tooltip ends with `GroupVerticalAlign`, and
+/// only then comes `TitleHeight`; `TitleHeight` still trails `Title` and
+/// `AutoMaxWidth`.
+///
+/// Evidence: the platform's own export of a document form writes
+/// `<GroupVerticalAlign>Center</GroupVerticalAlign>` followed by
+/// `<TitleHeight>1</TitleHeight>` on one tooltip, while the three tooltips that
+/// carry a title height at all write it after `<Title>`.
+#[test]
+fn extended_tooltip_writes_title_height_after_group_vertical_align() {
+    let tooltip = FormExtendedTooltip {
+        auto_max_width: Some(false),
+        title: Some(FormExtendedTooltipTitle {
+            values: vec![("ru".to_string(), "Заголовок".to_string())],
+            formatted: false,
+        }),
+        title_height: Some("1".to_string()),
+        group_vertical_align: Some("Center"),
+        horizontal_align: Some("Center"),
+        ..FormExtendedTooltip::new("Подсказка".to_string(), "1".to_string())
+    };
+    let xml = format_form_extended_tooltip_xml(&tooltip, 0);
+    assert_xml_order(
+        &xml,
+        &[
+            "<AutoMaxWidth>false</AutoMaxWidth>",
+            "<Title>",
+            "<GroupVerticalAlign>Center</GroupVerticalAlign>",
+            "<TitleHeight>1</TitleHeight>",
+            "<HorizontalAlign>Center</HorizontalAlign>",
+        ],
     );
 }
 

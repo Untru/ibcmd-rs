@@ -5668,9 +5668,32 @@ const DATA_PATH_DCS_SETTINGS: &[(&str, &str)] = &[
     ("ItemUserFields", "10014"),
     ("ReportStructurePicture", "10015"),
 ];
-const DATA_PATH_DCS_SELECTION: &[(&str, &str)] =
-    &[("SelectionAvailableFields", "0"), ("Use", "10000")];
-const DATA_PATH_DCS_GROUP_FIELDS: &[(&str, &str)] = &[("GroupFieldsAvailableFields", "0")];
+/// The members of a `Selection` collection, numbered per parent: `TitlePicture`
+/// through `Field` are the row's own members, the same ones a `GroupFields`
+/// row carries. Read off the platform's own export of a settings form, whose
+/// `Selection` table binds an `InputField` to `Title` (`{10002}`), another to
+/// `Placement` (`{10003}`) and a `PictureField` to `TitlePicture` (`{10001}`);
+/// the writer placed none of the three and refused the form.
+const DATA_PATH_DCS_SELECTION: &[(&str, &str)] = &[
+    ("SelectionAvailableFields", "0"),
+    ("Use", "10000"),
+    ("TitlePicture", "10001"),
+    ("Title", "10002"),
+    ("Placement", "10003"),
+    ("FieldPicture", "10004"),
+    ("Field", "10005"),
+];
+const DATA_PATH_DCS_GROUP_FIELDS: &[(&str, &str)] = &[
+    ("GroupFieldsAvailableFields", "0"),
+    ("FieldPicture", "10001"),
+    ("Field", "10002"),
+    ("GroupType", "10003"),
+    ("AdditionType", "10004"),
+    ("BeginOfPeriodPicture", "10005"),
+    ("BeginOfPeriod", "10006"),
+    ("EndOfPeriodPicture", "10007"),
+    ("EndOfPeriod", "10008"),
+];
 const DATA_PATH_DCS_FILTER: &[(&str, &str)] = &[
     ("FilterAvailableFields", "0"),
     ("Use", "10000"),
@@ -5696,6 +5719,7 @@ const DATA_PATH_DCS_CONDITIONAL_APPEARANCE: &[(&str, &str)] = &[
 const DATA_PATH_DCS_ORDER: &[(&str, &str)] = &[
     ("OrderAvailableFields", "0"),
     ("Use", "10000"),
+    ("FieldPicture", "10001"),
     ("Field", "10002"),
     ("OrderType", "10003"),
 ];
@@ -8892,6 +8916,77 @@ mod tests {
         );
     }
 
+    /// The two reopen events a form root binds. Neither belongs to the
+    /// extension the main attribute brings, so the record carries the same
+    /// identity whatever the form is: the writer used to refuse both names.
+    #[test]
+    fn writes_the_reopen_from_other_server_root_events() {
+        let event = |name, handler| NativeEvent { name, handler };
+        for class in ["", "cfg:ReportObject", "cfg:DocumentObject"] {
+            assert_eq!(
+                format_native_events(
+                    "Form",
+                    class,
+                    &[
+                        event("BeforeReopenFromOtherServer", "ПередПереоткрытием"),
+                        event("OnReopenFromOtherServer", "ПриПереоткрытии"),
+                    ]
+                )
+                .as_deref(),
+                Some(
+                    "{2,07884f97-281c-45ed-bb58-b1df2529c968,\"ПередПереоткрытием\",14e2ecfe-38f1-402c-8107-44c13851e739,\"ПриПереоткрытии\",1,0,07884f97-281c-45ed-bb58-b1df2529c968,0,1,14e2ecfe-38f1-402c-8107-44c13851e739,0,1}"
+                ),
+                "{class}"
+            );
+        }
+    }
+
+    /// The item kinds whose event table was short on both sides: the
+    /// spreadsheet's `AfterWrite` and the Gantt chart's `OnActivateValue` and
+    /// `BeforeExpand`. An identifier the table has no name for is placed as
+    /// itself, which is the spelling the reader gives it, so the item keeps its
+    /// whole `<Events>` block instead of being refused.
+    #[test]
+    fn writes_the_spreadsheet_and_gantt_item_events() {
+        let event = |name, handler| NativeEvent { name, handler };
+        assert_eq!(
+            format_native_events(
+                "SpreadSheetDocumentField",
+                "",
+                &[event("AfterWrite", "ОбработкаПослеЗаписи")]
+            )
+            .as_deref(),
+            Some(
+                "{1,b4fef3a2-96cf-4516-9d34-bb5e2b6f6c37,\"ОбработкаПослеЗаписи\",1,0,b4fef3a2-96cf-4516-9d34-bb5e2b6f6c37,0,1}"
+            )
+        );
+        assert_eq!(
+            format_native_events(
+                "GanttChartField",
+                "",
+                &[
+                    event("OnActivateValue", "АктивизацияЗначения"),
+                    event("BeforeExpand", "ПередРазворотом"),
+                ]
+            )
+            .as_deref(),
+            Some(
+                "{2,cb9edbbe-3f19-4173-b664-e2cfe2c4b7e7,\"АктивизацияЗначения\",ebd6ed3f-b3f2-4918-aad3-56bddfc7aa40,\"ПередРазворотом\",1,0,cb9edbbe-3f19-4173-b664-e2cfe2c4b7e7,0,1,ebd6ed3f-b3f2-4918-aad3-56bddfc7aa40,0,1}"
+            )
+        );
+        assert_eq!(
+            format_native_events(
+                "SpreadSheetDocumentField",
+                "",
+                &[event("6f1b8a52-0c9e-4d43-9c4b-6a1f0b7d3e28", "Неизвестное")]
+            )
+            .as_deref(),
+            Some(
+                "{1,6f1b8a52-0c9e-4d43-9c4b-6a1f0b7d3e28,\"Неизвестное\",1,0,6f1b8a52-0c9e-4d43-9c4b-6a1f0b7d3e28,0,1}"
+            )
+        );
+    }
+
     /// Every event-binding shape the corpus stores, with the exact bytes.
     #[test]
     fn writes_the_event_bindings_the_platform_stores() {
@@ -9230,6 +9325,37 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// The `Selection` row's own members, which a settings form binds its input
+    /// fields and row picture to: the picture at `10001` through the field at
+    /// `10005`. The writer placed none of them and refused the form while the
+    /// reader already named them, so the two tables disagreed by exactly these
+    /// five codes.
+    #[test]
+    fn composer_selection_row_members_have_their_native_codes() {
+        let form = form_with(vec![("Report", attribute("1", &["cfg:ReportObject"]))]);
+        for (member, code) in [
+            ("TitlePicture", "10001"),
+            ("Title", "10002"),
+            ("Placement", "10003"),
+            ("FieldPicture", "10004"),
+            ("Field", "10005"),
+        ] {
+            let expected = format!(
+                "{{5,{{1}},{{0,b9754f01-29e9-11d6-a3c7-0050bae0a776}},{{0}},{{2}},{{{code}}}}}"
+            );
+            assert_eq!(
+                resolve_form_data_path(
+                    &form,
+                    None,
+                    &format!("Report.SettingsComposer.Settings.Selection.{member}")
+                )
+                .as_deref(),
+                Some(expected.as_str()),
+                "{member}"
+            );
+        }
     }
 
     #[test]

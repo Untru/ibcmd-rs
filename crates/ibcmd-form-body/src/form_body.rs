@@ -985,13 +985,21 @@ fn extract_form_body_xml_from_body_detailed_single(
         collect_opaque_choice_list_diagnostics(&auto_command_bar.child_items, &mut diagnostics);
     }
     let has_opaque_choice_list = !diagnostics.is_empty();
-    collect_opaque_choice_parameters_diagnostics(&child_items, &mut diagnostics);
+    let mut has_opaque_choice_parameters =
+        collect_opaque_choice_parameters_diagnostics(&child_items, &mut diagnostics);
     if let Some(auto_command_bar) = auto_command_bar.as_ref() {
-        collect_opaque_choice_parameters_diagnostics(
+        has_opaque_choice_parameters |= collect_opaque_choice_parameters_diagnostics(
             &auto_command_bar.child_items,
             &mut diagnostics,
         );
     }
+    // A `<ChoiceParameters>` block whose value the reader cannot place is not a
+    // property a form can go out without: the whole block is dropped, and the
+    // form would be published as if the item declared no choice parameters at
+    // all. The neighbour with the same choice -- an opaque `<ChoiceList>` --
+    // withholds the form instead (`OpaqueNotEmitted`), and so does this. The
+    // sibling diagnostics of the same cluster (`ChoiceParameterLinks`,
+    // `AvailableTypes`) keep their recorded-but-emitted answer.
     diagnostics.sort_by(|left, right| {
         (
             left.form_item_id.as_str(),
@@ -1013,7 +1021,7 @@ fn extract_form_body_xml_from_body_detailed_single(
             ))
     });
 
-    if has_opaque_choice_list {
+    if has_opaque_choice_list || has_opaque_choice_parameters {
         // Writer-corpus, policy, and other formatter failures are never diagnostic data
         // failures. Exercise every fallible writer path before taking the one recoverable exit;
         // emitted forms continue through the real formatter exactly once below.
@@ -1452,7 +1460,8 @@ pub(super) fn collect_opaque_choice_list_diagnostics(
 pub(super) fn collect_opaque_choice_parameters_diagnostics(
     items: &[FormChildItem],
     diagnostics: &mut Vec<FormSourceAssetDiagnostic>,
-) {
+) -> bool {
+    let mut has_opaque_parameters = false;
     for item in items {
         if let Some(cluster) = &item.choice_parameter_cluster {
             if let FormChoiceParameterLinks::Opaque(value) = cluster.links() {
@@ -1483,6 +1492,7 @@ pub(super) fn collect_opaque_choice_parameters_diagnostics(
             if let CanonicalFormChoiceParameters::OpaqueSameProfile { raw, slot } =
                 cluster.parameters()
             {
+                has_opaque_parameters = true;
                 diagnostics.push(FormSourceAssetDiagnostic {
                     code: "source_asset.form.choice_parameters.opaque_omitted",
                     classification: "opaque_property_omitted",
@@ -1511,8 +1521,11 @@ pub(super) fn collect_opaque_choice_parameters_diagnostics(
                 });
             }
         }
-        collect_opaque_choice_parameters_diagnostics(&item.child_items, diagnostics);
+        if collect_opaque_choice_parameters_diagnostics(&item.child_items, diagnostics) {
+            has_opaque_parameters = true;
+        }
     }
+    has_opaque_parameters
 }
 
 fn form_choice_parameter_links_parse_error_class(
@@ -24519,7 +24532,17 @@ fn parse_form_schema_backed_event_record(
     for event_index in 0..count {
         let event_id = fields[1 + event_index * 2].trim();
         let handler_field = fields[2 + event_index * 2].trim();
-        let name = schema.event_name(event_id);
+        // An identifier this item kind has no name for is written as the
+        // identifier itself, exactly as `parse_form_child_item_event_identifier`
+        // does for the same event spelled as a pair: the platform writes the
+        // identifier where it has no name, and refusing it here dropped the
+        // item's whole `<Events>` block -- every other event of the item with
+        // it -- with exit code 0. The writer places a canonical uuid verbatim,
+        // so such an event survives the round trip unchanged.
+        let name = schema
+            .event_name(event_id)
+            .map(ToOwned::to_owned)
+            .or_else(|| is_uuid_text(event_id).then(|| event_id.to_owned()));
         let Some((handler, consumed)) = parse_1c_quoted_string_with_len(handler_field) else {
             return Vec::new();
         };
@@ -24586,7 +24609,7 @@ fn parse_form_schema_backed_event_record(
             return Vec::new();
         }
         if !handler.is_empty() {
-            let Some(name) = name else {
+            let Some(name) = name.as_deref() else {
                 return Vec::new();
             };
             events.push(FormBodyEvent {
@@ -24627,7 +24650,7 @@ fn parse_form_schema_backed_event_record(
             {
                 return Vec::new();
             }
-            let Some(name) = name else {
+            let Some(name) = name.as_deref() else {
                 return Vec::new();
             };
             events.push(FormBodyEvent {

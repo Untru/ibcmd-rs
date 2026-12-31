@@ -256,6 +256,7 @@ fn preflight(
                         FormChoiceParameterArrayItemValue::Decimal(value) => {
                             validate_value("decimal", value)?;
                         }
+                        FormChoiceParameterArrayItemValue::Boolean(_) => {}
                     }
                 }
             }
@@ -487,6 +488,10 @@ fn emit_value(
                                 FormChoiceParameterArrayItemValue::Decimal(value) => {
                                     (XML_SCHEMA_DECIMAL_TYPE, value.as_str())
                                 }
+                                FormChoiceParameterArrayItemValue::Boolean(value) => (
+                                    policy.boolean_xsi_type.as_str(),
+                                    if *value { "true" } else { "false" },
+                                ),
                             };
                             push_escaped(sink, xsi_type, EscapeMode::Attribute)?;
                             // An empty string value is written as an empty
