@@ -1,7 +1,7 @@
 //! Incremental export (`cf export <file> <tree> --update`): a tree exported
 //! with `--index` from an earlier version of a configuration or extension is
-//! brought up to the new file. For an extension every staged file is
-//! compared, including dependents whose own versions did not move.
+//! brought up to the new file. For a complete extension export every
+//! staged file is compared, including dependents whose own versions did not move.
 //!
 //! Only changes to module, form, template and other body entries (`<uuid>.<n>`)
 //! qualify for this path. A changed metadata row (`<uuid>`) may rename what other
@@ -265,40 +265,8 @@ pub fn update_incrementally(
             source_version,
         )?
     };
-    // A complete CFE comparison treats absent outputs as obsolete. Any
-    // failed entry, including a retained one, invalidates that comparison.
-    // A partial CF export checks only the changed entries. Its versions row
-    // lacks the omitted entries and the update rewrites the inventory itself.
-    let failed = report
-        .storage
-        .entries
-        .iter()
-        .filter(|entry| {
-            (is_extension || changed.contains(&entry.logical_key))
-                && entry.disposition == ibcmd_cf::export::StorageExportDisposition::Failed
-        })
-        .map(|entry| {
-            format!(
-                "{}{}",
-                entry.logical_key,
-                entry
-                    .message
-                    .as_deref()
-                    .map(|message| format!(" ({message})"))
-                    .unwrap_or_default()
-            )
-        })
-        .collect::<Vec<_>>();
-    if !failed.is_empty() {
-        anyhow::bail!(
-            "{} entries of the new file failed to export, the tree is unchanged: {}",
-            failed.len(),
-            failed.join("; ")
-        );
-    }
-
     let mut outputs = BTreeMap::new();
-    let removed = if is_extension {
+    let removed = if compare_complete_tree(&report.storage, changed, is_extension)? {
         // A predefined list can change a descriptor or form without moving
         // its version. Compare the complete image before marking the tree.
         let diff = load::diff_trees(tree, scratch)?;
@@ -362,6 +330,43 @@ pub fn update_incrementally(
     Ok((Some(report), summary))
 }
 
+/// Only a failed changed entry blocks an incremental update. If a retained
+/// CFE entry failed, its absent files are not evidence of deletion. Apply
+/// just the changed entries and their indexed removals as for a CF subset.
+fn compare_complete_tree(
+    storage: &ibcmd_cf::export::StorageExportReport,
+    changed: &BTreeSet<String>,
+    is_extension: bool,
+) -> Result<bool> {
+    let failed = storage
+        .entries
+        .iter()
+        .filter(|entry| {
+            changed.contains(&entry.logical_key)
+                && entry.disposition == ibcmd_cf::export::StorageExportDisposition::Failed
+        })
+        .map(|entry| {
+            format!(
+                "{}{}",
+                entry.logical_key,
+                entry
+                    .message
+                    .as_deref()
+                    .map(|message| format!(" ({message})"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>();
+    if !failed.is_empty() {
+        anyhow::bail!(
+            "{} entries of the new file failed to export, the tree is unchanged: {}",
+            failed.len(),
+            failed.join("; ")
+        );
+    }
+    Ok(is_extension && storage.failed == 0)
+}
+
 /// The versions the tree was exported at: the index's, or, for an index
 /// written before it kept them, the tree's ConfigDumpInfo.xml.
 fn indexed_versions(tree: &Path, index: &index::TreeIndex) -> BTreeMap<String, String> {
@@ -403,4 +408,31 @@ fn rewrite_config_versions(
         }
     }
     fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_cf::export::{StorageExportEntryReport, StorageExportReport};
+
+    #[test]
+    fn extension_failure_only_blocks_a_changed_entry() -> Result<()> {
+        let failed = StorageExportEntryReport::failed_packed("a.0", "a.0", 1, 10, "refused");
+        let supported = StorageExportEntryReport::supported_packed(
+            "b.0",
+            "b.0",
+            1,
+            10,
+            vec!["CommonModules/B/Ext/Module.bsl".to_owned()],
+        );
+        let changed = BTreeSet::from(["b.0".to_owned()]);
+        let complete = StorageExportReport::from_parts(None, 1, 1, vec![supported.clone()]);
+        assert!(compare_complete_tree(&complete, &changed, true)?);
+        let partial = StorageExportReport::from_parts(None, 2, 2, vec![failed, supported]);
+        assert!(!compare_complete_tree(&partial, &changed, true)?);
+        let error =
+            compare_complete_tree(&partial, &BTreeSet::from(["a.0".to_owned()]), true).unwrap_err();
+        assert!(error.to_string().contains("a.0 (refused)"));
+        Ok(())
+    }
 }

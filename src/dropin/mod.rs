@@ -930,6 +930,7 @@ fn run_export(mut request: ExportRequest) -> i32 {
     if let Some(base_path) = &args.base {
         let changes = (|| -> anyhow::Result<_> {
             use crate::native_export_status::ConfigDumpInfoSnapshot;
+            crate::mssql_dump::incremental::SyncPublication::check_patch_target(&args.output_dir)?;
             let base = ConfigDumpInfoSnapshot::parse(&std::fs::read(base_path)?)?;
             let current = crate::infobase::export_commands::info(&args)?;
             let current = ConfigDumpInfoSnapshot::parse(&current)?;

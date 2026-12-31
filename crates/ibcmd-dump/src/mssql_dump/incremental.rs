@@ -35,7 +35,7 @@
 //!
 //! Predefined items have no individual entries in `ConfigDumpInfo.xml`.
 //! Compare their names and generated type ids before withdrawing the old
-//! inventory. A missing inventory forces a full conversion.
+//! inventory. Without it, sync needs an empty directory or a recovery copy.
 //!
 //! `--sync` touches only the export's own part of the folder:
 //! `Configuration.xml`, `ConfigDumpInfo.xml`, `Ext/` and the metadata
@@ -244,6 +244,13 @@ impl IncrementalExport {
         if base.is_none() && !sync {
             return Ok(None);
         }
+        if sync {
+            if output_dir.try_exists()? && !output_dir.join(CONFIG_DUMP_INFO).try_exists()? {
+                SyncPublication::missing_inventory_reason(output_dir)?;
+            }
+        } else {
+            SyncPublication::check_patch_target(output_dir)?;
+        }
         let base = match base {
             // A failed publication deliberately leaves no local inventory.
             // A misspelled external --base remains an error.
@@ -428,9 +435,7 @@ impl IncrementalExport {
         if self.sync {
             let path = output_dir.join(CONFIG_DUMP_INFO);
             if !path.try_exists()? {
-                selection.require_full(format!(
-                    "missing {CONFIG_DUMP_INFO} in the output directory"
-                ));
+                selection.require_full(SyncPublication::missing_inventory_reason(output_dir)?);
             } else if let Some(base) = self.base()
                 && selection.full_reason.is_none()
                 && DumpInfo::read(&path)? != *base
@@ -441,12 +446,12 @@ impl IncrementalExport {
         Ok(())
     }
 
-    pub(super) fn begin(
+    pub(super) fn prepare_publication(
         &self,
         output_dir: &Path,
         selection: &RowSelection,
     ) -> Result<SyncPublication> {
-        SyncPublication::begin(output_dir, self.sync, &selection.unchanged)
+        SyncPublication::prepare(output_dir, self.sync, &selection.unchanged)
     }
 
     pub(super) fn summary(
@@ -1472,7 +1477,7 @@ mod publication {
     use super::{
         BTreeMap, BTreeSet, CONFIG_DUMP_INFO, Context, Deserialize, DumpInfo, HashSet, MetadataXml,
         Path, PathBuf, Result, Serialize, SourceAssetKind, SourceAssetRegistry, SourceAssetRole,
-        ensure, fs, object_dir, sync_output_dir,
+        ensure, fs, object_dir, obsolete_files, prune_folders,
     };
     use crate::mssql_dump::{
         output_writer::publish_inventory,
@@ -1489,6 +1494,8 @@ mod publication {
     };
 
     const PENDING: &str = ".ibcmd-sync-pending.json";
+    const RECOVERY: &str =
+        "run a full export into an empty directory or retry --sync without --base";
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1539,30 +1546,61 @@ mod publication {
     #[doc(hidden)]
     pub struct SyncPublication {
         root: PathBuf,
+        backup: Option<Previous>,
         pending: Option<PathBuf>,
         candidates: Candidates,
     }
 
     impl SyncPublication {
-        pub fn begin(root: &Path, sync: bool, unchanged: &BTreeSet<String>) -> Result<Self> {
+        pub fn check_patch_target(root: &Path) -> Result<()> {
+            ensure!(
+                !regular_file(&root.join(PENDING))?,
+                "interrupted export in {}: {RECOVERY}",
+                root.display()
+            );
+            Ok(())
+        }
+
+        /// A backup authorizes recovery only. Its versions cannot prove a
+        /// file survived an interrupted publication.
+        pub fn missing_inventory_reason(root: &Path) -> Result<String> {
+            let pending = root.join(PENDING);
+            if regular_file(&pending)? {
+                let saved = read_backup(&pending)?;
+                DumpInfo::parse(saved.inventory.as_bytes())
+                    .with_context(|| format!("invalid inventory in {PENDING}"))?;
+                return Ok(format!("interrupted export withdrew {CONFIG_DUMP_INFO}"));
+            }
+            ensure!(
+                fs::read_dir(root)?.next().transpose()?.is_none(),
+                "non-empty output directory has no {CONFIG_DUMP_INFO} or {PENDING}. Run a full export into an empty directory"
+            );
+            Ok(format!(
+                "missing {CONFIG_DUMP_INFO} in the empty output directory"
+            ))
+        }
+
+        /// Capture the old descriptor evidence without changing the live tree.
+        pub fn prepare(root: &Path, sync: bool, unchanged: &BTreeSet<String>) -> Result<Self> {
             let inventory = root.join(CONFIG_DUMP_INFO);
             let pending = root.join(PENDING);
             let mut publication = Self {
                 root: root.to_owned(),
+                backup: None,
                 pending: None,
                 candidates: Candidates::default(),
             };
             let live = regular_file(&inventory)?;
             let mut previous = if regular_file(&pending)? {
-                let saved: Previous = serde_json::from_slice(&fs::read(&pending)?)
-                    .with_context(|| format!("invalid interrupted export backup {PENDING}"))?;
-                ensure!(sync, "interrupted export requires --sync");
+                ensure!(sync, "interrupted export: {RECOVERY}");
+                let saved = read_backup(&pending)?;
                 // A stop between making the backup and withdrawing the inventory
                 // has not changed a data file yet.
                 ensure!(
                     !live || fs::read(&inventory)? == saved.inventory.as_bytes(),
-                    "conflicting {CONFIG_DUMP_INFO} and {PENDING}"
+                    "conflicting {CONFIG_DUMP_INFO} and {PENDING}. Run a full export into an empty directory"
                 );
+                publication.pending = Some(pending);
                 saved
             } else if live {
                 Previous {
@@ -1570,6 +1608,9 @@ mod publication {
                     variants: BTreeMap::new(),
                 }
             } else {
+                if sync {
+                    Self::missing_inventory_reason(root)?;
+                }
                 return Ok(publication);
             };
             let info = DumpInfo::parse(previous.inventory.as_bytes())?;
@@ -1585,24 +1626,76 @@ mod publication {
                 publication.candidates = candidates;
             }
             if live {
-                publish_inventory(&pending, &serde_json::to_vec(&previous)?).with_context(
-                    || format!("cannot save {CONFIG_DUMP_INFO} before publication"),
-                )?;
-                fs::remove_file(&inventory)
-                    .with_context(|| format!("cannot withdraw {CONFIG_DUMP_INFO}"))?;
+                publication.backup = Some(previous);
             }
-            publication.pending = Some(pending);
             Ok(publication)
         }
 
-        /// Call after all data files have landed, before publishing the new inventory.
-        pub fn cleanup(self, written: &[PathBuf]) -> Result<Vec<String>> {
-            let removed = sync_output_dir(&self.root, written, &self.candidates)?;
+        /// Rename and unlink leave their target intact on failure. If the
+        /// first one fails, the old inventory is still valid.
+        fn change(&mut self, apply: impl FnOnce() -> std::io::Result<()>) -> Result<()> {
+            crate::cancel::check()?;
+            let Some(previous) = &self.backup else {
+                return apply().map_err(Into::into);
+            };
+            let pending = self.root.join(PENDING);
+            let inventory = self.root.join(CONFIG_DUMP_INFO);
+            ensure!(
+                fs::read(&inventory)? == previous.inventory.as_bytes(),
+                "{CONFIG_DUMP_INFO} changed during conversion. Run a full export into an empty directory"
+            );
+            publish_inventory(&pending, &serde_json::to_vec(previous)?)
+                .with_context(|| format!("cannot save {CONFIG_DUMP_INFO} before publication"))?;
+            fs::remove_file(&inventory)
+                .with_context(|| format!("cannot withdraw {CONFIG_DUMP_INFO}"))?;
+            if let Err(error) = apply() {
+                publish_inventory(&inventory, previous.inventory.as_bytes())
+                    .with_context(|| format!("cannot restore {CONFIG_DUMP_INFO} after {error}"))?;
+                if self.pending.is_none() {
+                    fs::remove_file(pending)?;
+                }
+                return Err(error.into());
+            }
+            self.pending = Some(pending);
+            self.backup = None;
+            Ok(())
+        }
+
+        pub fn replace(&mut self, staged: &Path, path: &Path) -> Result<()> {
+            self.change(|| fs::rename(staged, path))
+                .with_context(|| format!("failed to publish {}", path.display()))
+        }
+
+        /// Walk the old tree before replacing any files. Delete obsolete
+        /// outputs only once all replacements have succeeded.
+        pub fn publish_data(
+            &mut self,
+            written: &[PathBuf],
+            write: impl FnOnce(&mut Self) -> Result<()>,
+        ) -> Result<Vec<String>> {
+            let removed = obsolete_files(&self.root, written, &self.candidates)?;
+            write(self)?;
+            for relative in &removed {
+                let path = self.root.join(relative);
+                self.change(|| fs::remove_file(&path))
+                    .with_context(|| format!("failed to remove {}", path.display()))?;
+            }
+            prune_folders(&self.root, &removed);
+            Ok(removed)
+        }
+
+        /// Keep the recovery evidence until the new inventory is in place.
+        pub fn finish(self) -> Result<()> {
             if let Some(pending) = self.pending {
                 fs::remove_file(pending)?;
             }
-            Ok(removed)
+            Ok(())
         }
+    }
+
+    fn read_backup(path: &Path) -> Result<Previous> {
+        serde_json::from_slice(&fs::read(path)?)
+            .with_context(|| format!("invalid interrupted export backup {PENDING}"))
     }
 
     fn linked(meta: &fs::Metadata) -> bool {
@@ -1740,7 +1833,7 @@ mod publication {
 
     /// Enumerate exact producer paths. Ownership::exact also recognises arbitrary
     /// descendants for import selection, which is too broad for deletion.
-    pub(super) fn old_outputs(
+    fn old_outputs(
         root: Option<&Path>,
         info: &DumpInfo,
         unchanged: &BTreeSet<String>,
@@ -1859,7 +1952,7 @@ mod publication {
 
 /// Only a file reached by walking the output directory can be removed.
 /// In particular, do not follow paths supplied by an inventory or sidecar.
-fn sync_output_dir(
+fn obsolete_files(
     output_dir: &Path,
     written: &[PathBuf],
     candidates: &publication::Candidates,
@@ -1906,10 +1999,13 @@ fn sync_output_dir(
         {
             continue;
         }
-        fs::remove_file(entry.path())
-            .with_context(|| format!("failed to remove {}", entry.path().display()))?;
         removed.push(relative);
     }
+    removed.sort();
+    Ok(removed)
+}
+
+fn prune_folders(output_dir: &Path, removed: &[String]) {
     // The folders the removed files leave empty, the innermost first; a
     // folder that still holds anything stays.
     let mut folders = removed
@@ -1923,8 +2019,6 @@ fn sync_output_dir(
     for folder in folders {
         let _ = fs::remove_dir(output_dir.join(&folder));
     }
-    removed.sort();
-    Ok(removed)
 }
 
 fn relative_string(path: &Path) -> String {
@@ -2518,9 +2612,32 @@ mod tests {
             "<MetaDataObject><Form><Properties><FormType>Managed</FormType></Properties></Form></MetaDataObject>",
         )
         .unwrap();
-        let candidates =
-            publication::old_outputs(Some(&dir.0), &base, &unchanged, &mut BTreeMap::new());
-        let removed = sync_output_dir(&dir.0, &written, &candidates).unwrap();
+        use std::fmt::Write;
+        let mut entries = String::new();
+        for entry in &base.entries {
+            write!(
+                entries,
+                r#"<Metadata name="{}" id="{}" configVersion="{}"/>"#,
+                entry.name, entry.id, entry.config_version
+            )
+            .unwrap();
+        }
+        let info = dir.0.join(CONFIG_DUMP_INFO);
+        fs::write(
+            &info,
+            format!("<ConfigDumpInfo><ConfigVersions>{entries}</ConfigVersions></ConfigDumpInfo>"),
+        )
+        .unwrap();
+        let mut publication = SyncPublication::prepare(&dir.0, true, &unchanged).unwrap();
+        let removed = publication
+            .publish_data(&written, |_| {
+                assert!(info.is_file());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!info.exists());
+        fs::write(info, b"<ConfigDumpInfo><ConfigVersions/></ConfigDumpInfo>").unwrap();
+        publication.finish().unwrap();
         assert_eq!(
             removed,
             vec![
@@ -2578,7 +2695,7 @@ mod tests {
         .map(|path| dir.put(path));
         let before = dir.files();
         let removed =
-            sync_output_dir(&dir.0, &written, &publication::Candidates::default()).unwrap();
+            obsolete_files(&dir.0, &written, &publication::Candidates::default()).unwrap();
         assert!(removed.is_empty());
         assert_eq!(dir.files(), before);
     }

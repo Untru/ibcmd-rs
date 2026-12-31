@@ -27,13 +27,13 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 
-use super::incremental::SyncPublication;
+use super::incremental::{CONFIG_DUMP_INFO, SyncPublication};
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
 /// Writer threads when `IBCMD_RS_OUTPUT_WRITERS` does not say.
@@ -119,14 +119,8 @@ pub fn native_module_file_bytes(bytes: &[u8]) -> Vec<u8> {
 }
 
 enum Job {
-    Write {
-        path: PathBuf,
-        bytes: Vec<u8>,
-        preserve_identical: bool,
-    },
-    CreateDir {
-        path: PathBuf,
-    },
+    Write { path: PathBuf, bytes: Vec<u8> },
+    CreateDir { path: PathBuf },
 }
 
 impl Job {
@@ -166,9 +160,77 @@ struct Queue {
     jobs: usize,
 }
 
+/// Keep converted files on the destination volume until the last batch
+/// and the inventory have succeeded. Only the paths accumulate in memory.
+struct Staging {
+    dir: PathBuf,
+    preserve_identical: bool,
+    files: Mutex<Vec<(PathBuf, PathBuf)>>,
+    folders: Mutex<HashSet<PathBuf>>,
+}
+
+impl Staging {
+    fn new(root: &Path, preserve_identical: bool) -> Result<Self> {
+        let dir = root.join(format!(".ibcmd-sync-{}", uuid::Uuid::new_v4()));
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        builder.create(&dir)?;
+        Ok(Self {
+            dir,
+            preserve_identical,
+            files: Mutex::default(),
+            folders: Mutex::default(),
+        })
+    }
+
+    fn folder(&self, path: &Path) {
+        self.folders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(path.to_owned());
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
+        if self.preserve_identical && path.file_name().is_none_or(|name| name != CONFIG_DUMP_INFO) {
+            match fs::read(path) {
+                Ok(old) if old == bytes => return Ok(false),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to read {}", path.display()));
+                }
+            }
+        }
+        if let Some(parent) = path.parent() {
+            self.folder(parent);
+        }
+        let file = self.dir.join(uuid::Uuid::new_v4().to_string());
+        fs::write(&file, bytes).with_context(|| format!("failed to stage {}", path.display()))?;
+        self.files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((file, path.to_owned()));
+        Ok(true)
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 struct Shared {
     /// Set: the files go here and folders are not created.
     sink: Option<Arc<dyn FileSink>>,
+    staging: OnceLock<Staging>,
     queue: Mutex<Queue>,
     room: Condvar,
     max_bytes: usize,
@@ -283,31 +345,28 @@ impl Shared {
 
     fn run(&self, job: &Job) -> Result<()> {
         match job {
-            Job::Write {
-                path,
-                bytes,
-                preserve_identical,
-            } => {
+            Job::Write { path, bytes } => {
                 if let Some(sink) = &self.sink {
                     sink.accept(path, bytes)?;
                 } else {
-                    if let Some(parent) = path.parent() {
-                        self.ensure_folder(parent)?;
-                    }
-                    // Even a byte-identical projection belongs to this export
-                    // and must survive the subsequent sync cleanup.
-                    let keep = *preserve_identical && fs::read(path).is_ok_and(|old| old == *bytes);
-                    if !keep {
-                        let result = if path
+                    let changed = if let Some(stage) = self.staging.get() {
+                        stage.write(path, bytes)?
+                    } else {
+                        if let Some(parent) = path.parent() {
+                            self.ensure_folder(parent)?;
+                        }
+                        if path
                             .file_name()
-                            .is_some_and(|name| name == super::incremental::CONFIG_DUMP_INFO)
+                            .is_some_and(|name| name == CONFIG_DUMP_INFO)
                         {
                             publish_inventory(path, bytes)
                         } else {
                             fs::write(path, bytes)
-                        };
-                        result.with_context(|| format!("failed to write {}", path.display()))?;
-                    }
+                        }
+                        .with_context(|| format!("failed to write {}", path.display()))?;
+                        true
+                    };
+                    // Identical files are still outputs for sync cleanup.
                     if let Some(written) = self
                         .written
                         .lock()
@@ -316,7 +375,7 @@ impl Shared {
                     {
                         written.push(path.clone());
                     }
-                    if keep {
+                    if !changed {
                         return Ok(());
                     }
                 }
@@ -326,7 +385,14 @@ impl Shared {
             }
             // A sink has no folders.
             Job::CreateDir { .. } if self.sink.is_some() => Ok(()),
-            Job::CreateDir { path } => self.ensure_folder(path),
+            Job::CreateDir { path } => {
+                if let Some(stage) = self.staging.get() {
+                    stage.folder(path);
+                    Ok(())
+                } else {
+                    self.ensure_folder(path)
+                }
+            }
         }
     }
 
@@ -389,7 +455,6 @@ pub(crate) struct OutputWriter {
     handles: Vec<JoinHandle<()>>,
     threads: usize,
     shared: Arc<Shared>,
-    preserve_identical: bool,
     drain_ms: u64,
 }
 
@@ -456,6 +521,7 @@ impl OutputWriter {
     fn build(threads: usize, budget_bytes: usize, sink: Option<Arc<dyn FileSink>>) -> Self {
         let shared = Arc::new(Shared {
             sink,
+            staging: OnceLock::new(),
             queue: Mutex::new(Queue { bytes: 0, jobs: 0 }),
             room: Condvar::new(),
             max_bytes: budget_bytes.max(1),
@@ -519,13 +585,16 @@ impl OutputWriter {
             handles,
             threads,
             shared,
-            preserve_identical: false,
             drain_ms: 0,
         }
     }
 
-    pub(super) fn preserve_identical(&mut self) {
-        self.preserve_identical = true;
+    pub(super) fn stage(self, root: &Path, preserve_identical: bool) -> Result<Self> {
+        self.shared
+            .staging
+            .set(Staging::new(root, preserve_identical)?)
+            .map_err(|_| anyhow!("output staging already configured"))?;
+        Ok(self.recording_written())
     }
 
     /// Writes bytes to path, creating its folder.
@@ -533,7 +602,6 @@ impl OutputWriter {
         self.submit(Job::Write {
             path: path.into(),
             bytes: bytes.into_output_bytes(),
-            preserve_identical: self.preserve_identical,
         })
     }
 
@@ -634,28 +702,55 @@ impl OutputWriter {
         })
     }
 
-    /// Complete data writes and cleanup before publishing ConfigDumpInfo.xml.
-    pub(super) fn finish_data(
-        &mut self,
-        publication: Option<SyncPublication>,
-    ) -> Result<Vec<String>> {
-        self.drain()?;
-        if let Some(publication) = publication {
-            let written = self
-                .shared
-                .written
+    /// The inventory was submitted inline after draining the data writers.
+    pub(super) fn publish(&self, mut publication: SyncPublication) -> Result<Vec<String>> {
+        let stage = self
+            .shared
+            .staging
+            .get()
+            .context("missing output staging")?;
+        let written = self
+            .shared
+            .written
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .context("missing publication output list")?;
+        let mut files = stage
+            .files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (inventory, target) = files
+            .pop()
+            .filter(|(_, path)| {
+                path.file_name()
+                    .is_some_and(|name| name == CONFIG_DUMP_INFO)
+            })
+            .context("missing staged ConfigDumpInfo.xml")?;
+        let removed = publication.publish_data(&written, |publication| {
+            crate::cancel::check()?;
+            let folders = stage
+                .folders
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take()
-                .ok_or_else(|| anyhow!("missing publication output list"))?;
-            return publication.cleanup(&written);
-        }
-        Ok(Vec::new())
+                .unwrap_or_else(|error| error.into_inner());
+            for folder in folders.iter() {
+                self.shared.ensure_folder(folder)?;
+            }
+            for (file, path) in files.iter() {
+                publication.replace(file, path)?;
+            }
+            Ok(())
+        })?;
+        crate::cancel::check()?;
+        fs::rename(inventory, &target)
+            .with_context(|| format!("failed to publish {}", target.display()))?;
+        publication.finish()?;
+        Ok(removed)
     }
 
     /// After this barrier all further writes are inline. In particular,
     /// a failed data write cannot be overtaken by ConfigDumpInfo.xml.
-    fn drain(&mut self) -> Result<()> {
+    pub(super) fn drain(&mut self) -> Result<()> {
         let started = Instant::now();
         let panicked = self.join();
         self.drain_ms += started.elapsed().as_millis() as u64;

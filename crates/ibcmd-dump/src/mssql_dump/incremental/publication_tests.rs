@@ -25,19 +25,64 @@ fn retry_after_a_template_format_change_removes_only_the_previous_format() -> Re
     fs::write(&descriptor, xml("TextDocument"))?;
     fs::write(ext.join("Template.txt"), b"old")?;
     fs::write(ext.join("Template.bin"), b"foreign")?;
-    let first = SyncPublication::begin(&dir, true, &BTreeSet::new())?;
+    let mut first = SyncPublication::prepare(&dir, true, &BTreeSet::new())?;
+    assert!(info.is_file());
+    let staged = dir.join("staged.xml");
+    fs::write(&staged, xml("SpreadsheetDocument"))?;
+    first.replace(&staged, &descriptor)?;
     assert!(!info.exists());
-    fs::write(&descriptor, xml("SpreadsheetDocument"))?;
     let current = ext.join("Template.xml");
     fs::write(&current, b"new")?;
     drop(first);
 
-    let retry = SyncPublication::begin(&dir, true, &BTreeSet::new())?;
-    let removed = retry.cleanup(&[descriptor, current])?;
+    let mut retry = SyncPublication::prepare(&dir, true, &BTreeSet::new())?;
+    let removed = retry.publish_data(&[descriptor, current], |_| Ok(()))?;
     assert_eq!(removed, ["CommonTemplates/Sheet/Ext/Template.txt"]);
     assert_eq!(fs::read(ext.join("Template.bin"))?, b"foreign");
     assert_eq!(fs::read(ext.join("Template.xml"))?, b"new");
     assert!(!info.exists());
+    let pending = dir.join(".ibcmd-sync-pending.json");
+    assert!(pending.is_file());
+    fs::write(info, b"<ConfigDumpInfo><ConfigVersions/></ConfigDumpInfo>")?;
+    retry.finish()?;
+    assert!(!pending.exists());
+    Ok(())
+}
+
+#[test]
+fn a_failed_first_replacement_restores_the_inventory() -> Result<()> {
+    let dir = TestScratch::new("sync-first-rename");
+    let info = dir.join(CONFIG_DUMP_INFO);
+    let old = br#"<ConfigDumpInfo version="2.20"><ConfigVersions/></ConfigDumpInfo>"#;
+    fs::write(&info, old)?;
+    let target = dir.join("Configuration.xml");
+    fs::write(&target, b"original")?;
+    let mut publication = SyncPublication::prepare(&dir, true, &BTreeSet::new())?;
+    assert!(publication.replace(&dir.join("missing"), &target).is_err());
+    assert_eq!(fs::read(info)?, old);
+    assert_eq!(fs::read(target)?, b"original");
+    assert!(!dir.join(".ibcmd-sync-pending.json").exists());
+    Ok(())
+}
+
+#[test]
+fn a_replaced_inventory_conflicts_with_the_backup_and_names_the_remedy() -> Result<()> {
+    let dir = TestScratch::new("sync-replaced-inventory");
+    let info = dir.join(CONFIG_DUMP_INFO);
+    let old = br#"<ConfigDumpInfo version="2.20"><ConfigVersions/></ConfigDumpInfo>"#;
+    let new = br#"<ConfigDumpInfo version="2.21"><ConfigVersions/></ConfigDumpInfo>"#;
+    fs::write(&info, old)?;
+    let mut first = SyncPublication::prepare(&dir, true, &BTreeSet::new())?;
+    let staged = dir.join("staged.xml");
+    fs::write(&staged, b"replacement")?;
+    first.replace(&staged, &dir.join("Configuration.xml"))?;
+    fs::write(&info, new)?;
+    let error = SyncPublication::prepare(&dir, true, &BTreeSet::new())
+        .err()
+        .context("a conflicting inventory was accepted")?;
+    assert!(error.to_string().contains("full export"));
+    assert_eq!(fs::read(info)?, new);
+    assert!(dir.join(".ibcmd-sync-pending.json").is_file());
     Ok(())
 }
 
@@ -49,7 +94,7 @@ fn a_foreign_file_at_the_backup_path_blocks_publication_without_data_loss() -> R
     let bytes = br#"<ConfigDumpInfo version="2.20"><ConfigVersions/></ConfigDumpInfo>"#;
     fs::write(&info, bytes)?;
     fs::write(&foreign, b"mine")?;
-    assert!(SyncPublication::begin(&dir, true, &BTreeSet::new()).is_err());
+    assert!(SyncPublication::prepare(&dir, true, &BTreeSet::new()).is_err());
     assert_eq!(fs::read(info)?, bytes);
     assert_eq!(fs::read(foreign)?, b"mine");
     Ok(())
@@ -78,9 +123,13 @@ fn html_template_cleanup_uses_only_previously_listed_pages() -> Result<()> {
     for name in ["ru.html", "en.html", "notes.html"] {
         fs::write(pages.join(name), name)?;
     }
-    let publication = SyncPublication::begin(&dir, true, &BTreeSet::new())?;
-    fs::write(&index, "<Help><Page>en</Page></Help>")?;
-    let removed = publication.cleanup(&[descriptor, index, pages.join("en.html")])?;
+    let mut publication = SyncPublication::prepare(&dir, true, &BTreeSet::new())?;
+    let staged = dir.join("staged.xml");
+    fs::write(&staged, "<Help><Page>en</Page></Help>")?;
+    let removed = publication.publish_data(
+        &[descriptor, index.clone(), pages.join("en.html")],
+        |publication| publication.replace(&staged, &index),
+    )?;
     assert_eq!(removed, ["CommonTemplates/Pages/Ext/Template/ru.html"]);
     assert_eq!(fs::read(pages.join("en.html"))?, b"en.html");
     assert_eq!(fs::read(pages.join("notes.html"))?, b"notes.html");
@@ -105,8 +154,8 @@ fn an_edited_picture_descriptor_cannot_claim_an_arbitrary_file() -> Result<()> {
     )?;
     let notes = pictures.join("notes.md");
     fs::write(&notes, b"mine")?;
-    let publication = SyncPublication::begin(&dir, true, &BTreeSet::new())?;
-    assert!(publication.cleanup(&[xml])?.is_empty());
+    let mut publication = SyncPublication::prepare(&dir, true, &BTreeSet::new())?;
+    assert!(publication.publish_data(&[xml], |_| Ok(()))?.is_empty());
     assert_eq!(fs::read(&notes)?, b"mine");
     Ok(())
 }

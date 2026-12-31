@@ -61,6 +61,14 @@ fn guarded_write_with(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
+    guarded_publish(path, write, None)
+}
+
+fn guarded_publish(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    publication: Option<&mut crate::mssql_dump::incremental::SyncPublication>,
+) -> Result<()> {
     use std::fs;
     let parent = path.parent().context("output file has no parent")?;
     validate_unlinked_path(path)?;
@@ -73,6 +81,9 @@ fn guarded_write_with(
     let written = write(&mut file);
     drop(file); // Windows must close the owned staging handle before cleanup.
     let result = written.map_err(anyhow::Error::from).and_then(|()| {
+        if let Some(publication) = publication {
+            return publication.replace(&staging, path);
+        }
         fs::rename(&staging, path).with_context(|| format!("failed to publish {}", path.display()))
     });
     if result.is_err()
@@ -170,24 +181,31 @@ impl ObjectSink {
             }
         }
         let info = Path::new(CONFIG_DUMP_INFO);
-        let publish = |relative: &Path| -> Result<()> {
+        let publish = |relative: &Path, publication: Option<&mut SyncPublication>| -> Result<()> {
             crate::cancel::check()?;
             let mut source = std::fs::File::open(self.staging.join(relative))?;
-            guarded_write_with(&self.root.join(relative), |file| {
-                std::io::copy(&mut source, file).map(|_| ())
-            })
+            guarded_publish(
+                &self.root.join(relative),
+                |file| std::io::copy(&mut source, file).map(|_| ()),
+                publication,
+            )
         };
-        let publication = files
-            .contains(info)
-            .then(|| SyncPublication::begin(&self.root, complete.is_some(), &BTreeSet::new()))
-            .transpose()?;
-        for relative in files.iter().filter(|path| path.as_path() != info) {
-            publish(relative)?;
-        }
-        if let Some(publication) = publication {
-            let removed = publication.cleanup(complete.unwrap_or_default())?;
-            publish(info)?;
+        if files.contains(info) {
+            let mut publication =
+                SyncPublication::prepare(&self.root, complete.is_some(), &BTreeSet::new())?;
+            let removed =
+                publication.publish_data(complete.unwrap_or_default(), |publication| {
+                    for relative in files.iter().filter(|path| path.as_path() != info) {
+                        publish(relative, Some(&mut *publication))?;
+                    }
+                    Ok(())
+                })?;
+            publish(info, None)?;
+            publication.finish()?;
             return Ok(removed);
+        }
+        for relative in files.iter() {
+            publish(relative, None)?;
         }
         Ok(Vec::new())
     }
@@ -429,7 +447,7 @@ pub(crate) fn export_extension_incremental(
     extension: &str,
 ) -> Result<super::InfobaseConfigExportReport> {
     use crate::mssql_dump::incremental::{
-        CONFIG_DUMP_INFO, IncrementalExportSummary, NativeFullExportRequired,
+        CONFIG_DUMP_INFO, IncrementalExportSummary, NativeFullExportRequired, SyncPublication,
     };
     use crate::native_export_status::ConfigDumpInfoSnapshot;
 
@@ -446,9 +464,12 @@ pub(crate) fn export_extension_incremental(
             .clone()
             .context("incremental extension export requires --base or --sync")?
     };
-    let base_snapshot = match std::fs::read(&base_path) {
-        Ok(bytes) => Some(ConfigDumpInfoSnapshot::parse(&bytes)?),
-        Err(error) if args.sync && error.kind() == std::io::ErrorKind::NotFound => None,
+    let (base_snapshot, reason) = match std::fs::read(&base_path) {
+        Ok(bytes) => (Some(ConfigDumpInfoSnapshot::parse(&bytes)?), None),
+        Err(error) if args.sync && error.kind() == std::io::ErrorKind::NotFound => (
+            None,
+            Some(SyncPublication::missing_inventory_reason(&root)?),
+        ),
         Err(error) => {
             return Err(error).with_context(|| format!("failed to read {}", base_path.display()));
         }
@@ -479,9 +500,6 @@ pub(crate) fn export_extension_incremental(
         .map(|change| change.id.as_str())
         .collect();
     let total_entries = current_snapshot.entries.len();
-    let reason = base_snapshot
-        .is_none()
-        .then(|| format!("missing {CONFIG_DUMP_INFO} in the output directory"));
     let changed_entries = if reason.is_some() {
         total_entries
     } else {
@@ -706,11 +724,10 @@ mod publication_tests {
             let notes = tree.join(folder).join("Picture.orig");
             fs::write(&notes, "keep")?;
             if interrupted {
-                let publication = SyncPublication::begin(&tree, true, &BTreeSet::new())?;
-                fs::copy(
-                    payload.join(folder).with_extension("xml"),
-                    tree.join(folder).with_extension("xml"),
-                )?;
+                let mut publication = SyncPublication::prepare(&tree, true, &BTreeSet::new())?;
+                let staged = lab.join("staged.xml");
+                fs::copy(payload.join(folder).with_extension("xml"), &staged)?;
+                publication.replace(&staged, &tree.join(folder).with_extension("xml"))?;
                 // Stop after replacing the only XML naming the old payload.
                 drop(publication);
                 assert!(!tree.join(CONFIG_DUMP_INFO).exists());

@@ -126,6 +126,10 @@ fn strict_model_export_reports_http_service_fallback() {
     let temp = common::temp_dir("strict-model-fallback");
     let rows = temp.join("rows");
     rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
+    assert_service_refused(&rows, &temp.join("strict"), &[]);
+}
+
+fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
     let row = rows.join("839141d0-9eb6-4c48-a445-9d5a2d58f77e__part0.bin");
     let mut decoded = String::new();
     std::io::Read::read_to_string(
@@ -144,7 +148,8 @@ fn strict_model_export_reports_http_service_fallback() {
         .env_remove("IBCMD_RS_LEGACY_EXPORT")
         .env_remove("IBCMD_RS_MODEL_EXPORT")
         .args(["mssql-dump-config", "--rows-dir"])
-        .arg(&rows)
+        .arg(rows)
+        .args(extra)
         .args([
             "--model-export",
             "--extract-metadata-xml",
@@ -153,7 +158,7 @@ fn strict_model_export_reports_http_service_fallback() {
             "2.21",
             "-o",
         ])
-        .arg(temp.join("strict"))
+        .arg(out)
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -167,6 +172,20 @@ fn strict_model_export_reports_http_service_fallback() {
         !stderr.contains("the legacy converter writes it"),
         "{stderr}"
     );
+}
+
+#[test]
+fn refused_sync_preserves_the_inventory_and_all_data_files() {
+    let temp = common::temp_dir("sync-refused-service");
+    let rows = temp.join("rows");
+    let out = temp.join("tree");
+    rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
+    dump(&rows, &out, &[]);
+    assert!(out.join("ConfigDumpInfo.xml").is_file());
+    fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    let before = common::files(&out);
+    assert_service_refused(&rows, &out, &["--extract-module-text", "--sync"]);
+    assert_eq!(common::files(&out), before);
 }
 
 fn base_arg(path: &Path) -> Vec<&OsStr> {

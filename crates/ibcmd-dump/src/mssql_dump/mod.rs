@@ -4471,7 +4471,7 @@ fn dump_table_rows_streamed(
             if plan.is_native() {
                 incremental::prepare_output_dir(output_dir)?;
             }
-            publication = Some(plan.begin(output_dir, &selection)?);
+            publication = Some(plan.prepare_publication(output_dir, &selection)?);
         }
         prepare_dump_output(
             output_dir,
@@ -4485,14 +4485,18 @@ fn dump_table_rows_streamed(
             Some(sink) => OutputWriter::from_env_to_sink(sink),
             None => OutputWriter::from_env().with_existing_folder(output_dir),
         };
-        let mut output = if incremental.is_some() {
-            output.recording_written()
+        let mut output = if let Some(plan) = incremental {
+            output.stage(output_dir, plan.native_sync())?
         } else {
             output
         };
         let inventory = empty_configuration::write(&output, output_dir, source_version, language)?;
-        let removed = output.finish_data(publication)?;
+        output.drain()?;
         output.write(output_dir.join(incremental::CONFIG_DUMP_INFO), inventory)?;
+        let removed = publication
+            .map(|publication| output.publish(publication))
+            .transpose()?
+            .unwrap_or_default();
         let written = output.finish()?;
         timings.add_output_write(&written);
         let incremental =
@@ -5891,20 +5895,18 @@ fn dump_table_rows_streamed(
             let mut selection =
                 plan.select_for_export(&current.listed, names.as_ref(), source_version)?;
             plan.check_previous(output_dir, &mut selection)?;
-            // A tail may contain an entire object with no previous name,
-            // version or parts in the platform inventory. Vendor bodies have
-            // no referrers and are always emitted separately.
-            if plan.sync && !current.tail.is_empty() && selection.full_reason.is_none() {
-                selection.require_full("uncounted rows have no previous versions".to_owned());
-            }
-            if plan.native_sync()
-                && selection.full_reason.is_none()
-                && selection.changed.is_empty()
-                && current.vendors.is_empty()
+            // Native sync compares only what the platform inventory lists.
+            // Neither vendor bodies nor an uncounted tail can trigger a run.
+            if plan.native_sync() && selection.full_reason.is_none() && selection.changed.is_empty()
             {
                 let mut report = native_inventory_table_report(timings);
                 report.incremental = Some(plan.summary(0, Vec::new(), &selection));
                 return Ok(report);
+            }
+            // Once a sync needs conversion, a tail may contain an entire
+            // object with no previous name, version or parts.
+            if plan.sync && !current.tail.is_empty() && selection.full_reason.is_none() {
+                selection.require_full("uncounted rows have no previous versions".to_owned());
             }
             if let Some(names) = &names {
                 plan.refresh_references(
@@ -5982,7 +5984,7 @@ fn dump_table_rows_streamed(
     }
     let publication = incremental
         .zip(selection.as_ref())
-        .map(|(plan, selection)| plan.begin(output_dir, selection))
+        .map(|(plan, selection)| plan.prepare_publication(output_dir, selection))
         .transpose()?;
     prepare_dump_output(
         output_dir,
@@ -6004,14 +6006,11 @@ fn dump_table_rows_streamed(
         Some(sink) => OutputWriter::from_env_to_sink(sink),
         None => OutputWriter::from_env().with_existing_folder(output_dir),
     };
-    let mut output = if incremental.is_some() {
-        output.recording_written()
+    let mut output = if let Some(plan) = incremental {
+        output.stage(output_dir, plan.native_sync())?
     } else {
         output
     };
-    if incremental.is_some_and(incremental::IncrementalExport::native_sync) {
-        output.preserve_identical();
-    }
     let mode = configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version);
     let context = DumpRowContext {
         output: &output,
@@ -6292,7 +6291,7 @@ fn dump_table_rows_streamed(
     );
 
     drop(context);
-    let removed_files = output.finish_data(publication)?;
+    output.drain()?;
     if generate_config_dump_info {
         let started = Instant::now();
         let mut emitted_source_asset_paths = BTreeMap::<String, PathBuf>::new();
@@ -6367,6 +6366,10 @@ fn dump_table_rows_streamed(
     } else {
         RootMetadataInventoryReport::default()
     };
+    let removed_files = publication
+        .map(|publication| output.publish(publication))
+        .transpose()?
+        .unwrap_or_default();
     let written = output.finish()?;
     timings.add_output_write(&written);
     let incremental = incremental
