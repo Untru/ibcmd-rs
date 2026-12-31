@@ -246,7 +246,9 @@ pub(crate) fn plan(
             } else {
                 // Use the same canonical scalar value the verifier reads,
                 // including fixed string padding and decimal normalization.
-                indexed.push(decode(field, target, &[], pager)?);
+                indexed.push(decode(field, target, |_, _| {
+                    Err(corrupt("unexpected blob in scalar index input"))
+                })?);
             }
         }
         let number = records.take()?;

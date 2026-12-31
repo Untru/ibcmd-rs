@@ -53,6 +53,15 @@ pub fn stored_shape(row: &Brace) -> Result<ConfigurationShape> {
     Ok(read_row(row)?.shape)
 }
 
+/// V79 shares the V76 field layout but requires the 8.5.4 service profile.
+#[doc(hidden)]
+pub fn stored_shape_and_v79(row: &Brace) -> Result<(ConfigurationShape, bool)> {
+    let root = read_row(row)?;
+    let v79 =
+        root.tuple.first().and_then(Brace::as_atom) == Some(ConfigurationRecordLayout::V79_TAG);
+    Ok((root.shape, v79))
+}
+
 /// The configuration uuid the `root` row names: `{2,<uuid>,...}`.
 #[doc(hidden)]
 pub fn root_configuration_uuid(row: &Brace) -> Result<String> {

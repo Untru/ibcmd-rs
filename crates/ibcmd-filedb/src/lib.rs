@@ -20,6 +20,7 @@
 
 mod blob;
 mod config;
+mod config_storage;
 mod descr;
 mod error;
 mod extensions;
@@ -47,6 +48,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub use config::ConfigRow;
+pub use config_storage::{ConfigHead, ConfigStorage, ObjectConfiguration};
 pub use descr::{Field, FieldKind, IndexDefinition, IndexField, Table, TableDefinition};
 pub use error::{Error, Result};
 pub use extensions::{

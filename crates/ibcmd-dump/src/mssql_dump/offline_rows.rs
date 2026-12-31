@@ -73,6 +73,8 @@ pub(super) struct OfflineRows {
     // An affirmative PostgreSQL snapshot proved both physical main tables
     // empty, not merely an empty effective overlay.
     empty_postgres_main: bool,
+    // A config tree OID does not fit in the classic versions UUID.
+    pub(super) object_generation: Option<String>,
     /// The published view under the last overlay a query saw.
     overlay_view: Mutex<Option<Arc<OverlayView>>>,
 }
@@ -208,6 +210,7 @@ impl OfflineRows {
         Ok(Self {
             rows,
             empty_postgres_main: false,
+            object_generation: None,
             overlay_view: Mutex::new(None),
         })
     }
@@ -220,8 +223,14 @@ impl OfflineRows {
                 .map(|(file_name, bytes)| (file_name, vec![StoredPart::memory(bytes)]))
                 .collect(),
             empty_postgres_main: false,
+            object_generation: None,
             overlay_view: Mutex::new(None),
         }
+    }
+
+    pub(super) fn with_object_generation(mut self, generation: String) -> Self {
+        self.object_generation = Some(generation);
+        self
     }
 
     pub(super) fn with_empty_postgres_main(mut self) -> Self {
@@ -300,6 +309,7 @@ impl OfflineRows {
         Ok(Self {
             rows,
             empty_postgres_main: false,
+            object_generation: None,
             overlay_view: Mutex::new(None),
         })
     }

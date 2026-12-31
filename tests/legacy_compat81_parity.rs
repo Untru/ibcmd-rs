@@ -1094,6 +1094,10 @@ fn file_854_create_selects_the_seed_from_xml_before_import() {
         .output()
         .unwrap();
     assert!(created.status.success(), "{created:?}");
+    assert!(
+        !String::from_utf8_lossy(&created.stderr).contains("ibcmd-rs infobase config apply"),
+        "{created:?}"
+    );
     let mut database = ibcmd_filedb::FileDb::open(&db).unwrap();
     let schema = ibcmd_filedb::Cell::Binary(fs::read(fixture.join("DBSchema.txt")).unwrap());
     assert!(database.rows("DBSCHEMA").unwrap() == vec![vec![schema]]);

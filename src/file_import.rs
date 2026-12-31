@@ -161,9 +161,11 @@ impl Plan {
             let rows = self.rows.as_ref().ok_or_else(|| anyhow!("unresolved references; confirm dependencies and repeat preflight before importing"))?;
             self.source.require_unchanged()?;
             let session = open_session(&current, self.read_control.as_ref(), guard)?;
+            let storage = session.require_main_config()?;
             if session.snapshot()? != self.snapshot {
                 bail!("file database changed since import preflight; nothing written");
             }
+            session.require_config_write(rows)?;
             let result = session.replace_guarded("CONFIGSAVE", rows, |metadata| {
                 self.source
                     .require_unchanged()
@@ -179,7 +181,9 @@ impl Plan {
                     .map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
             });
             // Preserve the typed cancellation for the RPC layer.
-            finish_publication(result, || Ok(crate::cancel::check()?))
+            let written = finish_publication(result, || Ok(crate::cancel::check()?))?;
+            crate::file_infobase::warn_after_stage(storage);
+            Ok(written)
         })
     }
 }
@@ -308,6 +312,7 @@ fn prepare_locked(
     };
     let target = fs::canonicalize(ibcmd_filedb::data_file(target)).context("file import target")?;
     let mut session = open_session(&target, read_control.as_ref(), guard)?;
+    session.require_main_config()?;
     let snapshot = session.snapshot()?;
     let config = session.config_rows("CONFIG")?;
     let saved = session.config_rows("CONFIGSAVE")?;
@@ -486,7 +491,9 @@ fn prepare_locked(
             .filter(|name| !entries.contains_key(*name))
             .cloned()
             .collect::<Vec<_>>();
-        Some(crate::file_infobase::stage_rows(&entries, &deleted)?)
+        let rows = crate::file_infobase::stage_rows(&entries, &deleted)?;
+        session.require_config_write(&rows)?;
+        Some(rows)
     } else {
         None
     };

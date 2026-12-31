@@ -1,0 +1,714 @@
+//! Synthetic object generations assembled from the same rows as a classic base.
+use std::collections::BTreeMap;
+
+use ibcmd_filedb::{ConfigHead, ObjectConfiguration};
+use ibcmd_restructure::configuration_service::{
+    inflate_complete_row, parse_native_database_versions_plain,
+};
+
+use super::super::{assert_same_tree, export_empty, packed_cf_rows, save};
+use super::*;
+
+type Values = BTreeMap<String, Vec<u8>>;
+
+fn hex(id: &[u8]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn tiny(donor: &Path) -> Values {
+    FileDb::open(donor)
+        .unwrap()
+        .config_rows("CONFIG")
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.file_name, inflate_complete_row(&row.binary).unwrap()))
+        .collect()
+}
+
+fn modern() -> Values {
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+
+    let (_dir, xml) = export_empty("8.5.4", "en");
+    let context = DescriptorContext::new(&xml, "2.22").unwrap();
+    let compile = |kind: &str, name: &str| {
+        let path = xml.join(name);
+        compile_descriptor(kind, &path, &fs::read(&path).unwrap(), &context).unwrap()
+    };
+    let descriptor = compile("Configuration", "Configuration.xml");
+    let facts =
+        root::configuration_facts(&fs::read(xml.join("Configuration.xml")).unwrap()).unwrap();
+    assert_eq!(facts.compatibility, 80504);
+    let row = ibcmd_restructure::brace::parse_row_strict(&descriptor).unwrap();
+    let children = root::export::top_level_objects(&row).unwrap();
+    let [(kind, language)] = children.as_slice() else {
+        panic!("expected only the default language")
+    };
+    assert_eq!(kind, "Language");
+    Values::from([
+        ("root".into(), root::root_row(&facts)),
+        ("version".into(), root::version_row(&facts).unwrap()),
+        (facts.uuid, descriptor),
+        (
+            language.clone(),
+            compile("Language", "Languages/English.xml"),
+        ),
+    ])
+}
+
+fn link(tree: &mut Vec<u8>, mode: &str, name: &str, id: &[u8]) {
+    tree.extend(format!("{mode} {name}\0").as_bytes());
+    tree.extend(id);
+}
+
+struct Generation {
+    commit: Vec<u8>,
+    root: Vec<u8>,
+    config: Vec<u8>,
+    objects: Vec<u8>,
+    module: Vec<u8>,
+}
+
+fn install(db: &Path, values: &Values, applied: bool, with_versions: bool) -> Generation {
+    install_variant(db, values, applied, with_versions, |_, _| {})
+}
+
+fn install_variant(
+    db: &Path,
+    values: &Values,
+    applied: bool,
+    with_versions: bool,
+    edit: impl Fn(&str, &mut Vec<u8>),
+) -> Generation {
+    let mut writer = open_for_write(db).unwrap();
+    let mut blobs = writer.rows(BLOBS).unwrap();
+    let mut generations = writer.rows(GENERATIONS).unwrap();
+    let mut refs = writer.rows(REFS).unwrap();
+    let parent = match &generations.last().unwrap()[0] {
+        Cell::Binary(id) => id.clone(),
+        _ => panic!(),
+    };
+    let versions = with_versions.then(|| {
+        parse_native_database_versions_plain(&values["versions"])
+            .unwrap()
+            .entries
+    });
+    let mut objects = Vec::new();
+    let mut externals = Vec::new();
+    let mut ids = Vec::new();
+    let mut module = Vec::new();
+    for (name, value) in values {
+        if matches!(name.as_str(), "root" | "version" | "versions") {
+            continue;
+        }
+        let blob = object(&mut blobs, "blob", value);
+        if name.contains('.') {
+            module = blob.clone();
+            link(&mut externals, "100600", name, &blob);
+        } else {
+            link(&mut objects, "100600", name, &blob);
+        }
+        if let Some(versions) = &versions {
+            let mut id = uuid::Uuid::parse_str(&versions[name])
+                .unwrap()
+                .to_bytes_le()
+                .to_vec();
+            id.extend([0; 4]);
+            link(&mut ids, "100600", name, &id);
+        }
+    }
+    edit("objects", &mut objects);
+    edit("versions", &mut ids);
+    let objects = object(&mut blobs, "tree", &objects);
+    let mut config = Vec::new();
+    if !externals.is_empty() {
+        link(
+            &mut config,
+            "40000",
+            "externals",
+            &object(&mut blobs, "tree", &externals),
+        );
+    }
+    link(
+        &mut config,
+        "100600",
+        "info",
+        &object(&mut blobs, "blob", &values["root"]),
+    );
+    link(&mut config, "40000", "objects", &objects);
+    link(
+        &mut config,
+        "100600",
+        "version",
+        &object(&mut blobs, "blob", &values["version"]),
+    );
+    if with_versions {
+        link(
+            &mut config,
+            "40000",
+            "versions",
+            &object(&mut blobs, "tree", &ids),
+        );
+    }
+    edit("config", &mut config);
+    let config = object(&mut blobs, "tree", &config);
+    let mut root = Vec::new();
+    link(&mut root, "40000", "config", &config);
+    if applied {
+        let empty = object(&mut blobs, "tree", &[]);
+        link(&mut root, "40000", "dbnames", &empty);
+        link(&mut root, "40000", "dbschema", &empty);
+    }
+    let root = object(&mut blobs, "tree", &root);
+    let message = format!(
+        "tree {}\nparent {}\nauthor  <> 0 +0000\ncommitter  <> 0 +0000\nencoding utf-8\n\n",
+        hex(&root),
+        hex(&parent)
+    );
+    let mut message = message.into_bytes();
+    edit("commit", &mut message);
+    let commit = object(&mut blobs, "commit", &message);
+    generations.push(vec![
+        Cell::Binary(root.clone()),
+        Cell::Binary(parent),
+        Cell::Number((if applied { "3" } else { "1" }).into()),
+        Cell::Binary(commit.clone()),
+    ]);
+    for row in &mut refs {
+        if applied || row[0] == Cell::String("main:head".into()) {
+            row[1] = Cell::Binary(commit.clone());
+        }
+    }
+    let mut marker = version(MARKED);
+    if applied {
+        marker.binary = ibcmd_restructure::names::deflate(&values["version"]).unwrap();
+        marker.data_size = marker.binary.len() as u64;
+    }
+    writer
+        .mutate(&[
+            Mutation::Rows {
+                table: BLOBS,
+                rows: &blobs,
+            },
+            Mutation::Rows {
+                table: GENERATIONS,
+                rows: &generations,
+            },
+            Mutation::Rows {
+                table: REFS,
+                rows: &refs,
+            },
+            Mutation::Config {
+                table: if applied { "CONFIG" } else { "CONFIGSAVE" },
+                rows: &[marker],
+            },
+        ])
+        .unwrap();
+    Generation {
+        commit,
+        root,
+        config,
+        objects,
+        module,
+    }
+}
+
+pub(super) fn prepare_tiny(db: &Path, donor: &Path) {
+    install(db, &tiny(donor), false, true);
+}
+
+fn read(db: &Path, head: ConfigHead) -> ObjectConfiguration {
+    FileDb::open(db)
+        .unwrap()
+        .object_configuration(head)
+        .unwrap()
+        .unwrap()
+}
+
+fn command(db: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    cmd.args(["infobase", "config"]).args(args).arg(db_path(db));
+    cmd
+}
+
+fn assert_generation(db: &Path, id: &[u8]) {
+    let result = command(db, &["generation-id"]).output().unwrap();
+    ok(&result);
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), hex(id));
+}
+
+fn assert_editor_view(db: &Path, platform: &str, staged: usize) {
+    use ibcmd_rs::server::rpc::{read_frame, write_frame};
+    use serde_json::{Value, json};
+    use std::io::BufReader;
+    use std::process::Stdio;
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["serve", "--stdio"])
+        .current_dir(db.parent().unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let mut output = BufReader::new(server.stdout.take().unwrap());
+    let mut call = |id: u32, method: &str, params: Value| {
+        write_frame(
+            &mut input,
+            &json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}),
+        )
+        .unwrap();
+        loop {
+            let bytes = read_frame(&mut output).unwrap().unwrap();
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            if reply["id"] == id {
+                assert!(reply.get("error").is_none(), "{method}: {reply}");
+                break reply["result"].clone();
+            }
+        }
+    };
+    call(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion":"1.0",
+            "workspaceFolder":db.parent().unwrap(),
+            "infobases":[{"name":"demo", "dbPath":db, "platform":platform}]
+        }),
+    );
+    let params = json!({"infobase":"demo"});
+    call(2, "infobases/connect", params.clone());
+    let status = call(3, "config/pending", params.clone());
+    let tree = call(4, "tree/children", params);
+    call(5, "shutdown", Value::Null);
+    drop(input);
+    assert!(server.wait().unwrap().success());
+    assert_eq!(status["pending"], staged != 0);
+    assert_eq!(status["stagedRows"], staged);
+    assert!(!tree["nodes"].as_array().unwrap().is_empty());
+}
+
+fn assert_values(expected: &Values, actual: &Values) {
+    assert_eq!(
+        actual.len(),
+        expected.len() + usize::from(!expected.contains_key("versions"))
+    );
+    for (name, bytes) in expected {
+        if name != "versions" {
+            assert_eq!(
+                inflate_complete_row(&actual[name]).unwrap(),
+                *bytes,
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prepared_export_matches_classic_rows_including_versions() {
+    let dir = common::temp_dir("storage-854-read");
+    let donor = infobase(&dir, "tiny");
+    let db = empty(&dir, "en");
+    let initial = command(&db, &["generation-id"]).output().unwrap();
+    ok(&initial);
+    assert_eq!(
+        String::from_utf8(initial.stdout).unwrap().trim(),
+        "2af84151e959af78eab1cb38d137eedf33543af5"
+    );
+    let values = tiny(&donor);
+    let generation = install(&db, &values, false, true);
+    let before = common::files(&db);
+    let main = read(&db, ConfigHead::Main);
+    assert!(main.pending);
+    assert_values(&values, &main.rows);
+    assert_editor_view(&db, "8.5.1", main.rows.len());
+    let file_versions = |bytes: &[u8]| parse_native_database_versions_plain(bytes).unwrap().entries;
+    assert_eq!(
+        file_versions(&inflate_complete_row(&main.rows["versions"]).unwrap()),
+        file_versions(&values["versions"])
+    );
+    assert!(read(&db, ConfigHead::Database).rows.is_empty());
+    assert_generation(&db, &generation.config);
+    ok(&command(&db, &["check"]).output().unwrap());
+    let out = dir.join("xml");
+    let classic = dir.join("classic");
+    ok(&export(&donor, &classic));
+    ok(&command(&db, &["export"])
+        .arg("--report")
+        .arg(dir.join("report.json"))
+        .arg(&out)
+        .output()
+        .unwrap());
+    assert_same_tree(&classic, &out, &[]);
+    assert!(dir.join("report.json").is_file());
+    ok(&command(&db, &["export", "info"]).output().unwrap());
+    let selected = dir.canonicalize().unwrap().join("selected");
+    ok(&command(&db, &["export", "objects"])
+        .arg("--out")
+        .arg(&selected)
+        .arg("CommonModule.ФайловаяБазаПроверка")
+        .output()
+        .unwrap());
+    assert!(
+        selected
+            .join("CommonModules/ФайловаяБазаПроверка.xml")
+            .is_file()
+    );
+    let archive = dir.canonicalize().unwrap().join("main.zip");
+    ok(&command(&db, &["export", "--archive"])
+        .arg(&archive)
+        .output()
+        .unwrap());
+    assert!(archive.is_file());
+    let archive = dir.canonicalize().unwrap().join("selected.zip");
+    ok(&command(&db, &["export", "objects", "--archive"])
+        .arg("--out")
+        .arg(&archive)
+        .arg("CommonModule.ФайловаяБазаПроверка")
+        .output()
+        .unwrap());
+    assert!(archive.is_file());
+    ok(&command(&db, &["export"])
+        .arg("--base")
+        .arg(classic.join("ConfigDumpInfo.xml"))
+        .arg(dir.join("delta"))
+        .output()
+        .unwrap());
+    assert!(!dir.join("delta").exists());
+    assert!(before == common::files(&db));
+}
+
+#[test]
+fn applied_then_prepared_selects_the_requested_head() {
+    let dir = common::temp_dir("storage-854-heads");
+    let db = empty(&dir, "ru");
+    let applied = modern();
+    let generation = install(&db, &applied, true, false);
+    assert_generation(&db, &generation.config);
+    assert_values(&applied, &read(&db, ConfigHead::Database).rows);
+    assert_eq!(
+        FileDb::open(&db).unwrap().object_pending().unwrap(),
+        Some((false, 0))
+    );
+    ok(&command(&db, &["check"]).output().unwrap());
+    ok(&command(&db, &["data-separation", "list"]).output().unwrap());
+
+    // Different commits can have exactly the same config tree, as after
+    // native apply. CONFIGSAVE still contains a service row.
+    let same = install(&db, &applied, false, false);
+    assert_ne!(same.commit, generation.commit);
+    assert_eq!(same.config, generation.config);
+    assert!(!read(&db, ConfigHead::Main).pending);
+    ok(&command(&db, &["data-separation", "list"]).output().unwrap());
+
+    let prepared = tiny(&infobase(&dir, "tiny"));
+    let next = install(&db, &prepared, false, false);
+    assert_generation(&db, &next.config);
+    let main = read(&db, ConfigHead::Main);
+    assert!(main.pending);
+    assert_values(&prepared, &main.rows);
+    let versions = parse_native_database_versions_plain(
+        &inflate_complete_row(&main.rows["versions"]).unwrap(),
+    )
+    .unwrap();
+    let name = prepared.keys().find(|name| name.contains('.')).unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(&versions.entries[name])
+            .unwrap()
+            .to_bytes_le(),
+        next.module[..16]
+    );
+    let mut reader = FileDb::open(&db).unwrap();
+    assert_eq!(
+        reader.object_pending().unwrap(),
+        Some((true, main.rows.len()))
+    );
+    let base = reader.object_base_descriptors().unwrap().unwrap();
+    assert_eq!(base.generation, hex(&generation.config));
+    assert_values(&applied, &base.rows);
+    let provider =
+        ibcmd_dump::mssql_dump::extension::file_active_extension_base_provider(&mut reader)
+            .unwrap();
+    assert!(provider().is_some());
+    drop(reader);
+    assert!(
+        !command(&db, &["data-separation", "list"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for (database, expected) in [(false, &prepared), (true, &applied)] {
+        let path = dir.join(format!("head-{database}.cf"));
+        ok(&save(&db, &path, database));
+        assert_values(expected, &packed_cf_rows(&path).1);
+    }
+}
+
+#[test]
+fn mode_change_ignores_complete_obsolete_tables() {
+    let dir = common::temp_dir("storage-854-migration");
+    let db = empty(&dir, "en");
+    let applied = modern();
+    let generation = install(&db, &applied, true, false);
+    let export_modern = |name: &str| {
+        let out = dir.join(name);
+        ok(&command(&db, &["export", "--platform=8.5.4"])
+            .arg(&out)
+            .output()
+            .unwrap());
+        out
+    };
+    let clean = export_modern("clean");
+    let donor = infobase(&dir, "tiny");
+    let stale = FileDb::open(&donor).unwrap().config_rows("CONFIG").unwrap();
+    let mut config = stale.clone();
+    let marker = FileDb::open(&db)
+        .unwrap()
+        .config_rows("CONFIG")
+        .unwrap()
+        .remove(0);
+    *config
+        .iter_mut()
+        .find(|r| r.file_name == "version")
+        .unwrap() = marker;
+    open_for_write(&db)
+        .unwrap()
+        .mutate(&[
+            Mutation::Config {
+                table: "CONFIG",
+                rows: &config,
+            },
+            Mutation::Config {
+                table: "CONFIGSAVE",
+                rows: &stale,
+            },
+        ])
+        .unwrap();
+    assert_generation(&db, &generation.config);
+    assert!(!read(&db, ConfigHead::Main).pending);
+    assert_values(&applied, &read(&db, ConfigHead::Main).rows);
+    assert_editor_view(&db, "8.5.4", 0);
+    assert_same_tree(&clean, &export_modern("migrated"), &[]);
+
+    // A missing object must never cause a retry against a complete stale copy.
+    let mut writer = open_for_write(&db).unwrap();
+    let mut blobs = writer.rows(BLOBS).unwrap();
+    blobs.retain(|row| row[0] != Cell::Binary(generation.objects.clone()));
+    writer
+        .mutate(&[Mutation::Rows {
+            table: BLOBS,
+            rows: &blobs,
+        }])
+        .unwrap();
+    let rejected = dir.join("rejected");
+    assert!(!export(&db, &rejected).status.success());
+    assert!(!rejected.exists());
+}
+
+fn damage_blob(row: &mut Row, fault: &str) {
+    match fault {
+        "TYPE" => row[1] = Cell::Number("2".into()),
+        "UNPACKED" => row[2] = Cell::Number("5".into()),
+        "PACKED" => row[3] = Cell::Number("5".into()),
+        "NULL" => row[4] = Cell::Null,
+        _ => {
+            let Cell::Binary(data) = &mut row[4] else {
+                panic!()
+            };
+            match fault {
+                "truncated" => {
+                    data.pop();
+                }
+                "trailing" => data.push(0),
+                "zlib" => data[0] = 0,
+                "SHA-1" | "header" => {
+                    let mut raw = Vec::new();
+                    flate2::read::ZlibDecoder::new(data.as_slice())
+                        .read_to_end(&mut raw)
+                        .unwrap();
+                    if fault == "SHA-1" {
+                        *raw.last_mut().unwrap() ^= 1;
+                    } else {
+                        raw[0] = b'x';
+                    }
+                    let mut writer = ZlibEncoder::new(Vec::new(), Compression::default());
+                    writer.write_all(&raw).unwrap();
+                    *data = writer.finish().unwrap();
+                }
+                _ => panic!("unexpected fault {fault}"),
+            }
+            let length = data.len().to_string();
+            row[3] = Cell::Number(length);
+        }
+    }
+}
+
+#[test]
+fn malformed_trees_and_commit_fail_even_with_correct_object_hashes() {
+    let dir = common::temp_dir("storage-854-layout");
+    let values = tiny(&infobase(&dir, "tiny"));
+    for (part, fault, expected) in [
+        ("versions", "padding", "invalid version"),
+        ("versions", "missing", "missing version"),
+        ("objects", "mode", "invalid tree mode"),
+        ("objects", "duplicate", "duplicate tree entry"),
+        ("config", "unknown", "unrecognized config"),
+        ("commit", "trailer", "commit trailer"),
+    ] {
+        let case = common::temp_dir("storage-854-layout-fault");
+        let db = empty(&case, "en");
+        install_variant(&db, &values, false, true, |name, bytes| {
+            if name == part {
+                match fault {
+                    "padding" => *bytes.last_mut().unwrap() = 1,
+                    "missing" => bytes.clear(),
+                    "mode" => bytes[0] = b'9',
+                    "duplicate" => bytes.extend_from_within(..),
+                    "unknown" => link(bytes, "40000", "unknown", &[1; 20]),
+                    "trailer" => bytes.push(b'x'),
+                    _ => unreachable!(),
+                }
+            }
+        });
+        let error = FileDb::open(&db).unwrap().object_pending().unwrap_err();
+        assert!(error.to_string().contains(expected), "{fault}: {error}");
+    }
+}
+
+#[test]
+fn complete_multi_page_external_is_checked_even_when_discarded() {
+    let dir = common::temp_dir("storage-854-pages");
+    let mut values = tiny(&infobase(&dir, "tiny"));
+    let name = values.keys().find(|n| n.contains('.')).unwrap().clone();
+    let mut body = Vec::new();
+    for n in 0..8192u32 {
+        body.extend_from_slice(&Sha1::digest(n.to_le_bytes()));
+    }
+    values.insert(name, body);
+    let db = empty(&dir, "en");
+    let generation = install(&db, &values, false, true);
+    assert_values(&values, &read(&db, ConfigHead::Main).rows);
+    let mut writer = open_for_write(&db).unwrap();
+    let mut blobs = writer.rows(BLOBS).unwrap();
+    let row = blobs
+        .iter_mut()
+        .find(|row| row[0] == Cell::Binary(generation.module.clone()))
+        .unwrap();
+    damage_blob(row, "truncated");
+    writer
+        .mutate(&[Mutation::Rows {
+            table: BLOBS,
+            rows: &blobs,
+        }])
+        .unwrap();
+    let mut db = FileDb::open(&db).unwrap();
+    assert!(db.object_pending().is_err());
+    assert!(db.object_configuration(ConfigHead::Database).is_err());
+}
+
+#[test]
+fn corrupt_generation_fails_before_publication() {
+    let dir = common::temp_dir("storage-854-damage");
+    let values = tiny(&infobase(&dir, "tiny"));
+    for (table, fault, expected) in [
+        (BLOBS, "missing module", "config/externals/"),
+        (BLOBS, "missing objects", "config/objects"),
+        (BLOBS, "missing config", "config"),
+        (BLOBS, "missing root", "main:head"),
+        (BLOBS, "missing commit", "main:head"),
+        (BLOBS, "SHA-1", "SHA-1"),
+        (BLOBS, "TYPE", "TYPE"),
+        (BLOBS, "PACKED", "PACKED"),
+        (BLOBS, "UNPACKED", "UNPACKED"),
+        (BLOBS, "NULL", "NULL"),
+        (BLOBS, "zlib", "zlib"),
+        (BLOBS, "truncated", "zlib"),
+        (BLOBS, "trailing", "trailing"),
+        (BLOBS, "header", "header"),
+        (REFS, "main:head", "main:head"),
+        (REFS, "db:head", "db:head"),
+        (REFS, "unknown", "main:head"),
+        (GENERATIONS, "missing", GENERATIONS),
+        (GENERATIONS, "GENID", "GENID"),
+        (GENERATIONS, "PARENTID", "PARENTID"),
+        (GENERATIONS, "KIND", "KIND"),
+    ] {
+        let case = common::temp_dir("storage-854-fault");
+        let db = empty(&case, "en");
+        let generation = install(&db, &values, false, true);
+        let mut writer = open_for_write(&db).unwrap();
+        let mut rows = writer.rows(table).unwrap();
+        match table {
+            BLOBS => {
+                let oid = match fault {
+                    "missing objects" => generation.objects,
+                    "missing config" => generation.config,
+                    "missing root" => generation.root,
+                    "missing commit" => generation.commit,
+                    _ => generation.module,
+                };
+                let index = rows
+                    .iter()
+                    .position(|row| row[0] == Cell::Binary(oid.clone()))
+                    .unwrap();
+                if fault.starts_with("missing") {
+                    rows.remove(index);
+                } else {
+                    damage_blob(&mut rows[index], fault);
+                }
+            }
+            REFS if fault == "unknown" => {
+                rows.iter_mut()
+                    .find(|r| r[0] == Cell::String("main:head".into()))
+                    .unwrap()[1] = Cell::Binary(vec![9; 20]);
+            }
+            REFS => rows.retain(|row| row[0] != Cell::String(fault.into())),
+            GENERATIONS => {
+                let index = rows
+                    .iter()
+                    .position(|r| r[3] == Cell::Binary(generation.commit.clone()))
+                    .unwrap();
+                match fault {
+                    "missing" => {
+                        rows.remove(index);
+                    }
+                    "GENID" => rows[index][0] = Cell::Binary(vec![9; 20]),
+                    "PARENTID" => rows[index][1] = Cell::Binary(vec![9; 20]),
+                    "KIND" => rows[index][2] = Cell::Number("3".into()),
+                    _ => unreachable!(),
+                }
+            }
+            _ => unreachable!(),
+        }
+        writer
+            .mutate(&[Mutation::Rows { table, rows: &rows }])
+            .unwrap();
+        let error = FileDb::open(&db)
+            .unwrap()
+            .object_configuration(ConfigHead::Main)
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{fault}: {error}");
+        if table == BLOBS {
+            let detail = error.to_string();
+            assert!(detail.contains(BLOBS), "{fault}: {detail}");
+            if fault == "NULL" {
+                assert!(detail.contains("row "), "{detail}");
+            } else {
+                assert!(detail.contains("OID "), "{detail}");
+            }
+        }
+        let out = case.join("xml");
+        assert!(!export(&db, &out).status.success(), "{fault}");
+        assert!(!out.exists(), "{fault}");
+        if fault == "SHA-1" || fault == "missing module" {
+            assert!(!command(&db, &["check"]).output().unwrap().status.success());
+            assert!(
+                !command(&db, &["generation-id"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+    }
+}

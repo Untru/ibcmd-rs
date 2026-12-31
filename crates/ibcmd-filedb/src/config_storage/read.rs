@@ -1,0 +1,508 @@
+//! Read-only projection of an 8.5.4 generation. No old rows participate
+//! after storage selection, even if a complete CONFIGSAVE is still present.
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+
+use flate2::write::DeflateEncoder;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
+use ibcmd_restructure::brace::{Brace, NIL_UUID, serialize_row};
+use ibcmd_restructure::configuration_service::{parse_root_plain, parse_version_plain};
+use sha1::{Digest, Sha1};
+use uuid::Uuid;
+
+use super::{
+    BLOBS, BLOCKS, ConfigStorage, Fields, GENERATIONS, OBJECT_MODE, Oid, REFS, SERVICE_LIMIT, Tree,
+    by_oid, number, oid, tree,
+};
+use crate::error::corrupt;
+use crate::general::{self, images::Images};
+use crate::object::Object;
+use crate::pager::Pager;
+use crate::{Cell, Error, FileDb, Result, Table};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigHead {
+    Main,
+    Database,
+}
+
+#[derive(Debug)]
+pub struct ObjectConfiguration {
+    /// The full config tree identity, independent of the commit.
+    pub generation: String,
+    pub pending: bool,
+    /// Complete logical inventory, including external files.
+    pub names: BTreeSet<String>,
+    /// Logical CONFIG values requested, in raw DEFLATE form.
+    pub rows: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Payload {
+    All,
+    Descriptors,
+    Inventory,
+}
+
+impl FileDb {
+    /// None selects the classic loader. A recognized empty object generation
+    /// is Some with zero rows, even if old physical rows survived a migration.
+    pub fn object_configuration(
+        &mut self,
+        head: ConfigHead,
+    ) -> Result<Option<ObjectConfiguration>> {
+        self.read_objects(head, Payload::All)
+    }
+
+    /// Read the applied reference graph. Verify external files without
+    /// retaining their bodies in the extension loader.
+    pub fn object_base_descriptors(&mut self) -> Result<Option<ObjectConfiguration>> {
+        self.read_objects(ConfigHead::Database, Payload::Descriptors)
+    }
+
+    /// A preparation is a complete tree. Count its logical rows only if
+    /// the two config trees differ, even after a reset left CONFIGSAVE rows.
+    pub fn object_pending(&mut self) -> Result<Option<(bool, usize)>> {
+        Ok(self
+            .read_objects(ConfigHead::Main, Payload::Inventory)?
+            .map(|config| {
+                (
+                    config.pending,
+                    if config.pending {
+                        config.names.len()
+                    } else {
+                        0
+                    },
+                )
+            }))
+    }
+
+    fn read_objects(
+        &mut self,
+        head: ConfigHead,
+        payload: Payload,
+    ) -> Result<Option<ObjectConfiguration>> {
+        match self.configuration_storage()? {
+            ConfigStorage::Classic => Ok(None),
+            ConfigStorage::FutureObjects(mode) => Err(Error::Refused(format!(
+                "Режим совместимости {mode} новее 8.5.4. Используйте штатный ibcmd."
+            ))),
+            ConfigStorage::Objects => read(&mut self.pager, &self.tables, head, payload)
+                .map(Some)
+                .map_err(|e| Error::Refused(format!("8.5.4: {e}. Используйте штатный ibcmd."))),
+        }
+    }
+}
+
+fn hex(id: &Oid) -> String {
+    use std::fmt::Write;
+    let mut value = String::with_capacity(40);
+    for byte in id {
+        write!(value, "{byte:02x}").expect("writing to a String");
+    }
+    value
+}
+
+/// Verify one complete RFC 1950 stream. Limit by actual output as well as
+/// declared length. Never allocate UNPACKED bytes from the untrusted header.
+pub(super) fn decode(
+    pager: &mut Pager<'_>,
+    row: &Fields<'_>,
+    id: &Oid,
+    kind: &str,
+    out: &mut impl Write,
+) -> Result<()> {
+    let Some(Cell::Binary(data)) = row.get("DATA") else {
+        return Err(corrupt("missing DATA"));
+    };
+    let code = match kind {
+        "commit" => 1,
+        "tree" => 2,
+        "blob" => 3,
+        _ => return Err(corrupt("unsupported object type")),
+    };
+    if number(row, "TYPE")? != code || number(row, "PACKED")? != data.len() {
+        return Err(corrupt("incorrect TYPE or PACKED"));
+    }
+    let len = number(row, "UNPACKED")?;
+    let header = format!("{kind} {len}\0");
+    let size = len
+        .checked_add(header.len())
+        .ok_or_else(|| corrupt("UNPACKED overflow"))?;
+    pager.materialize_object(size as u64)?;
+    let mut decoder = Decompress::new(true);
+    let mut hash = Sha1::new();
+    let mut buffer = [0; 32 * 1024];
+    let mut prefix = header.as_bytes();
+    loop {
+        pager.check_read()?;
+        let start = decoder.total_in() as usize;
+        let before = decoder.total_out();
+        let status = decoder
+            .decompress(&data[start..], &mut buffer, FlushDecompress::None)
+            .map_err(|_| corrupt("invalid zlib stream"))?;
+        let chunk = &buffer[..(decoder.total_out() - before) as usize];
+        let common = prefix.len().min(chunk.len());
+        if decoder.total_out() > size as u64 || chunk[..common] != prefix[..common] {
+            return Err(corrupt("invalid object header or UNPACKED"));
+        }
+        prefix = &prefix[common..];
+        hash.update(chunk);
+        out.write_all(&chunk[common..])?;
+        if status == Status::StreamEnd {
+            break;
+        }
+        if decoder.total_in() as usize == start && chunk.is_empty() {
+            return Err(corrupt("truncated zlib stream"));
+        }
+    }
+    if decoder.total_in() != data.len() as u64 || decoder.total_out() != size as u64 {
+        return Err(corrupt("trailing data or incorrect UNPACKED"));
+    }
+    if hash.finalize()[..] != id[..] {
+        return Err(corrupt("incorrect SHA-1"));
+    }
+    Ok(())
+}
+
+struct Store<'a, 'p, 'f> {
+    images: Images<'a>,
+    pager: &'p mut Pager<'f>,
+    verified_files: BTreeSet<Oid>,
+}
+
+impl Store<'_, '_, '_> {
+    fn unpack(&mut self, path: &str, id: &Oid, kind: &str, out: &mut impl Write) -> Result<()> {
+        self.images
+            .read(self.pager, id)
+            .and_then(|row| decode(self.pager, &row, id, kind, out))
+            .map_err(|e| corrupt(format!("{BLOBS} {path} OID {}: {e}", hex(id))))
+    }
+
+    fn body(&mut self, path: &str, id: &Oid, kind: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.unpack(path, id, kind, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn config_id(&mut self, generations: &Table, name: &str, id: &Oid) -> Result<Oid> {
+        let generation = by_oid(self.pager, generations, id)
+            .map_err(|e| corrupt(format!("{GENERATIONS} OID {}: {e}", hex(id))))?;
+        let root = oid(&generation, "GENID")?;
+        let parent = oid(&generation, "PARENTID")?;
+        let kind = number(&generation, "KIND")?;
+        let commit = self.body(name, id, "commit")?;
+        validate_commit(&commit, &root, &parent, kind)
+            .map_err(|e| corrupt(format!("{BLOBS} commit {}: {e}", hex(id))))?;
+        if parent != [0; 20] {
+            let prior = general::indexed_record(
+                self.pager,
+                generations,
+                &["GENID", "KIND"],
+                &parent,
+                SERVICE_LIMIT as u64,
+            )?
+            .ok_or_else(|| corrupt(format!("missing PARENTID {}", hex(&parent))))?;
+            if parent == root || oid(&prior, "GENID")? != parent {
+                return Err(corrupt("invalid generation PARENTID"));
+            }
+        }
+        let body = self.body(name, &root, "tree")?;
+        let entries = tree(&body)?;
+        let applied = match kind {
+            1 if name == "main:head" => false,
+            3 => true,
+            _ => return Err(corrupt("invalid generation KIND")),
+        };
+        for (&entry, &(directory, _)) in &entries {
+            let known = match entry {
+                b"config" => true,
+                b"dbnames" | b"dbschema" | b"secondary-info" => applied,
+                _ => false,
+            };
+            if !directory || !known {
+                return Err(corrupt("unexpected generation tree entry or KIND"));
+            }
+        }
+        if applied && !entries.contains_key(b"dbnames".as_slice()) {
+            return Err(corrupt("incomplete applied generation or incorrect KIND"));
+        }
+        // Empty databases either omit dbschema or have a dangling link.
+        // Database-only trees do not supply configuration rows.
+        entry(&entries, "config", true)
+    }
+}
+
+fn validate_commit(bytes: &[u8], root: &Oid, parent: &Oid, kind: usize) -> Result<()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| corrupt("invalid UTF-8 commit"))?;
+    let mut lines = text.split('\n');
+    if lines
+        .next()
+        .and_then(|s| s.strip_prefix("tree "))
+        .is_none_or(|s| s != hex(root))
+    {
+        return Err(corrupt("commit tree differs from GENID"));
+    }
+    if *parent != [0; 20] || kind == 1 {
+        let link = lines
+            .next()
+            .and_then(|s| s.strip_prefix("parent "))
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| corrupt("invalid commit parent"))?;
+        // Applied commits can refer to intermediate trees without a generation.
+        if kind == 1 && (*parent == [0; 20] || link != hex(parent)) {
+            return Err(corrupt("prepared commit differs from PARENTID"));
+        }
+    }
+    for field in ["author  <> ", "committer  <> "] {
+        let stamp = lines.next().and_then(|s| s.strip_prefix(field));
+        let Some((seconds, offset)) = stamp.and_then(|s| s.split_once(' ')) else {
+            return Err(corrupt("missing commit timestamp"));
+        };
+        if seconds.parse::<u64>().is_err()
+            || offset.len() != 5
+            || !offset.starts_with(['+', '-'])
+            || !offset.bytes().skip(1).all(|b| b.is_ascii_digit())
+        {
+            return Err(corrupt("invalid commit timestamp"));
+        }
+    }
+    if !lines.eq(["encoding utf-8", "", ""]) {
+        return Err(corrupt("unknown commit trailer"));
+    }
+    Ok(())
+}
+
+fn entry(entries: &Tree<'_>, name: &str, directory: bool) -> Result<Oid> {
+    match entries.get(name.as_bytes()) {
+        Some(&(mode, id)) if mode == directory => Ok(id),
+        _ => Err(corrupt(format!("missing or invalid {name}"))),
+    }
+}
+
+fn refs(pager: &mut Pager<'_>, table: &Table) -> Result<(Oid, Oid)> {
+    let mut heads = BTreeMap::new();
+    for row in general::read(pager, table)? {
+        let fields: Fields<'_> = table
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .zip(row)
+            .collect();
+        let Some(Cell::String(name)) = fields.get("REF") else {
+            return Err(corrupt("invalid generation REF"));
+        };
+        let name = name.to_ascii_lowercase();
+        if !matches!(name.as_str(), "main:head" | "db:head")
+            || heads.insert(name, oid(&fields, "OID")?).is_some()
+        {
+            return Err(corrupt("unknown or duplicate generation REF"));
+        }
+    }
+    let get = |name: &str| {
+        heads
+            .get(name)
+            .copied()
+            .ok_or_else(|| corrupt(format!("{REFS}: missing {name}")))
+    };
+    Ok((get("main:head")?, get("db:head")?))
+}
+
+fn read(
+    pager: &mut Pager<'_>,
+    tables: &BTreeMap<String, Table>,
+    head: ConfigHead,
+    payload: Payload,
+) -> Result<ObjectConfiguration> {
+    let blocks = &tables[BLOCKS];
+    if let Some(row) = general::indexed_number(pager, blocks, &["OID"], &[])? {
+        return Err(corrupt(format!(
+            "{BLOCKS} row {row}: unsupported block storage"
+        )));
+    }
+    general::count_checked(pager, blocks, |row| {
+        Err(corrupt(format!(
+            "{BLOCKS} row {row}: unindexed live record"
+        )))
+    })?;
+    let (main, db) = refs(pager, &tables[REFS])?;
+    let blobs = &tables[BLOBS];
+    let records = Object::open(pager, blobs.records_page)?.read_all(pager)?;
+    let images = Images::open(pager, blobs, &records, "OID", "DATA")?;
+    let mut store = Store {
+        images,
+        pager,
+        verified_files: BTreeSet::new(),
+    };
+    let mut resolve = |name, id: &Oid| {
+        store
+            .config_id(&tables[GENERATIONS], name, id)
+            .map_err(|e| corrupt(format!("{name}: {e}")))
+    };
+    let main = resolve("main:head", &main)?;
+    let db = resolve("db:head", &db)?;
+    let (selected, other) = match head {
+        ConfigHead::Main => (main, db),
+        ConfigHead::Database => (db, main),
+    };
+    // Check both live configurations. Only one supplies rows. Shared file
+    // blobs need no second decompression on this locked descriptor.
+    let config = store.configuration(selected, main != db, payload)?;
+    if selected != other {
+        store.configuration(other, true, Payload::Inventory)?;
+    }
+    Ok(config)
+}
+
+impl Store<'_, '_, '_> {
+    fn configuration(
+        &mut self,
+        id: Oid,
+        pending: bool,
+        payload: Payload,
+    ) -> Result<ObjectConfiguration> {
+        let body = self.body("config", &id, "tree")?;
+        let entries = tree(&body)?;
+        for (&name, &(directory, _)) in &entries {
+            match (name, directory) {
+                (b"info" | b"version", false) | (b"objects" | b"externals" | b"versions", true) => {
+                }
+                _ => return Err(corrupt("unrecognized config tree entry or mode")),
+            }
+        }
+        let info = self.body("config/info", &entry(&entries, "info", false)?, "blob")?;
+        let version = self.body(
+            "config/version",
+            &entry(&entries, "version", false)?,
+            "blob",
+        )?;
+        let root = parse_root_plain(&info).map_err(|e| corrupt(format!("config/info: {e:#}")))?;
+        let service =
+            parse_version_plain(&version).map_err(|e| corrupt(format!("config/version: {e:#}")))?;
+        if service.compatibility > OBJECT_MODE {
+            return Err(corrupt("config/version: unsupported future compatibility"));
+        }
+
+        let mut config = ObjectConfiguration {
+            generation: hex(&id),
+            pending,
+            rows: BTreeMap::new(),
+            names: BTreeSet::new(),
+        };
+        if root.configuration_uuid == NIL_UUID {
+            if entries.len() != 2 || !root.is_unsigned() {
+                return Err(corrupt("config/info: invalid empty configuration"));
+            }
+            return Ok(config);
+        }
+
+        let mut versions = BTreeMap::new();
+        for directory in ["objects", "externals"] {
+            if directory == "externals" && !entries.contains_key(directory.as_bytes()) {
+                continue;
+            }
+            let path = format!("config/{directory}");
+            let files = self.body(&path, &entry(&entries, directory, true)?, "tree")?;
+            for (name, (subdir, blob)) in tree(&files)? {
+                let name =
+                    std::str::from_utf8(name).map_err(|_| corrupt("non-UTF-8 config name"))?;
+                let (base, suffix) = name
+                    .split_once('.')
+                    .map_or((name, None), |(base, suffix)| (base, Some(suffix)));
+                if subdir
+                    || !ibcmd_1c_text::is_uuid_like_ascii(base.as_bytes())
+                    || suffix.is_some() != (directory == "externals")
+                    || suffix.is_some_and(|s| {
+                        s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+                    || !config.names.insert(name.to_ascii_lowercase())
+                {
+                    return Err(corrupt(format!("{path}/{name}: invalid or aliased file")));
+                }
+                versions.insert(name.to_owned(), version_uuid(&blob));
+                if payload == Payload::Inventory
+                    || (payload == Payload::Descriptors && suffix.is_some())
+                {
+                    if self.verified_files.insert(blob) {
+                        self.unpack(
+                            &format!("{path}/{name}"),
+                            &blob,
+                            "blob",
+                            &mut std::io::sink(),
+                        )?;
+                    }
+                    continue;
+                }
+                let mut packed = DeflateEncoder::new(Vec::new(), Compression::fast());
+                self.unpack(&format!("{path}/{name}"), &blob, "blob", &mut packed)?;
+                self.verified_files.insert(blob);
+                let mut row = packed.finish()?;
+                row.shrink_to_fit();
+                config.rows.insert(name.to_owned(), row);
+            }
+        }
+        if !versions.contains_key(&root.configuration_uuid) {
+            return Err(corrupt(format!(
+                "config/objects: missing root descriptor {}",
+                root.configuration_uuid
+            )));
+        }
+        if let Some(&(_, version_tree)) = entries.get(b"versions".as_slice()) {
+            let files = self.body("config/versions", &version_tree, "tree")?;
+            let mut ids = BTreeMap::new();
+            for (name, (directory, value)) in tree(&files)? {
+                let name =
+                    std::str::from_utf8(name).map_err(|_| corrupt("invalid version name"))?;
+                let (uuid, padding) = value.split_first_chunk::<16>().expect("20 byte OID");
+                if directory || padding != [0; 4] || !versions.contains_key(name) {
+                    return Err(corrupt(format!("config/versions/{name}: invalid version")));
+                }
+                ids.insert(name.to_owned(), Uuid::from_bytes_le(*uuid));
+            }
+            if let Some(name) = versions.keys().find(|name| !ids.contains_key(*name)) {
+                return Err(corrupt(format!("config/versions/{name}: missing version")));
+            }
+            versions = ids;
+        }
+        // Preserve the authoritative spelling in the returned inventory.
+        config.names = versions.keys().cloned().collect();
+        config
+            .names
+            .extend(["root", "version", "versions"].map(str::to_owned));
+        if payload == Payload::Inventory {
+            return Ok(config);
+        }
+        let inventory = versions_row(&id, versions);
+        for (name, data) in [
+            ("root", info),
+            ("version", version),
+            ("versions", inventory),
+        ] {
+            let packed = ibcmd_restructure::names::deflate(&data)
+                .map_err(|e| corrupt(format!("{name}: {e:#}")))?;
+            config.rows.insert(name.to_owned(), packed);
+        }
+        Ok(config)
+    }
+}
+
+// Native conversion to CONFIG in both 80327 and 80501 uses the first
+// 16 bytes of each blob OID in bytes_le order when config/versions is absent.
+fn version_uuid(id: &Oid) -> Uuid {
+    Uuid::from_bytes_le(*id.first_chunk::<16>().expect("20 byte OID"))
+}
+
+fn versions_row(config: &Oid, versions: BTreeMap<String, Uuid>) -> Vec<u8> {
+    // The classic row protocol needs a UUID for its unnamed inventory entry.
+    // Use a stable local handle here. generation-id always uses all 20 bytes.
+    let mut fields = vec![
+        Brace::num(1),
+        Brace::atom(versions.len() + 1),
+        Brace::str(""),
+        Brace::atom(version_uuid(config)),
+    ];
+    for (name, id) in versions {
+        fields.extend([Brace::str(name), Brace::atom(id)]);
+    }
+    serialize_row(&Brace::list(fields))
+}
