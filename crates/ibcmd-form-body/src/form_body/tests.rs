@@ -3327,9 +3327,9 @@ fn gantt_level_reads_localized_format_and_rejects_incomplete_items() {
     }
 }
 
-fn schedule_attribute(columns: &str, bag: &str) -> FormAttribute {
+fn chart_attribute(uuid: &str, columns: &str, bag: &str) -> FormAttribute {
     let raw = format!(
-        r##"{{9,{{1}},0,"Schedule",{{1,0}},{{"Pattern",{{"#",{GANTT_CHART_TYPE_UUID}}}}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0,0,{columns},{bag},{{0,0}}}}"##
+        r##"{{9,{{1}},0,"Schedule",{{1,0}},{{"Pattern",{{"#",{uuid}}}}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0,0,{columns},{bag},{{0,0}}}}"##
     );
     parse_form_attribute(&raw, &BTreeMap::new(), &BTreeMap::new()).unwrap()
 }
@@ -3340,29 +3340,54 @@ fn gantt_design_follows_the_declared_columns() {
     let design = include_str!(
         "../../../../tests/fixtures/native-evidence/8.3.27.2214/form-gantt-chart-uh/raw/palette32-single-border.txt"
     );
-    let attribute = schedule_attribute(column, design.trim());
+    let design = design.replace(['\r', '\n'], "").replace(
+        "{3,0,{12632256}},3,{1,0},",
+        r#"{3,0,{12632256}},1,{1,1,{"en","Month"}},"#,
+    );
+    let attribute = chart_attribute(GANTT_CHART_TYPE_UUID, column, design.trim());
     assert_eq!(attribute.columns.len(), 1);
     let xml = format_form_attributes_section_xml(&[attribute], &FormAttributesSection::default())
         .unwrap();
-    assert!(xml.contains(&render_form_gantt_chart_settings_value(design).unwrap()));
-    let empty = schedule_attribute(column, "{0,0}");
+    assert!(xml.contains(&render_form_gantt_chart_settings_value(&design).unwrap()));
+    assert!(xml.contains("<d4p1:dayFormatRule>MonthDay</d4p1:dayFormatRule>"));
+    assert!(xml.contains("<v8:content>Month</v8:content>"));
+    let empty = chart_attribute(GANTT_CHART_TYPE_UUID, column, "{0,0}");
     assert!(empty.design_time_settings.is_none());
 }
 
 #[test]
+fn empty_chart_bags_pass_preflight_and_emit_no_settings() {
+    for (uuid, expected) in [
+        (FORM_CHART_VALUE_TYPE_UUID, FORM_CHART_TYPE_REFERENCE),
+        (GANTT_CHART_TYPE_UUID, FORM_GANTT_CHART_TYPE_REFERENCE),
+    ] {
+        for bag in ["{0,0}", "{0,\r\n0}", "{ 0, 0 }"] {
+            let attribute = chart_attribute(uuid, "0", bag);
+            assert!(matches!(
+                attribute.value_types.as_slice(),
+                [ConstantValueType::Reference { reference }] if reference == expected
+            ));
+            assert!(attribute.design_time_settings.is_none());
+            let attributes = std::slice::from_ref(&attribute);
+            preflight_form_writer_paths(&[], None, attributes).unwrap();
+            let xml =
+                format_form_attributes_section_xml(attributes, &FormAttributesSection::default())
+                    .unwrap();
+            assert!(!xml.contains("<Settings"));
+        }
+    }
+}
+
+#[test]
 fn unreadable_gantt_settings_fail_preflight_and_publication() {
-    let empty = schedule_attribute("0", "{0,0}");
-    assert!(
-        format_form_attributes_section_xml(&[empty], &FormAttributesSection::default()).is_ok()
-    );
-    let broken = schedule_attribute("0", r#"{0,1,"GanttChart",{0}}"#);
+    let broken = chart_attribute(GANTT_CHART_TYPE_UUID, "0", r#"{0,1,"GanttChart",{0}}"#);
     assert!(matches!(
         preflight_form_writer_paths(&[], None, std::slice::from_ref(&broken)),
         Err(FormSchemaWriteError::UnsupportedChartSettings { .. })
     ));
     assert!(matches!(
         format_form_attributes_section_xml(&[broken], &FormAttributesSection::default()),
-        Err(FormSchemaWriteError::UnsupportedChartSettings { attribute }) if attribute == "Schedule"
+        Err(FormSchemaWriteError::UnsupportedChartSettings { attribute, .. }) if attribute == "Schedule"
     ));
 }
 

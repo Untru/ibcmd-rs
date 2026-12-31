@@ -4435,6 +4435,73 @@ fn malformed_list_settings_form_body_for_source_asset_diagnostic_test(
 }
 
 #[test]
+fn chart_refusal_names_the_attribute_and_collect_all_keeps_the_diagnostic() {
+    let root =
+        std::env::temp_dir().join(format!("ibcmd-rs-mssql-dump-test-{}", uuid::Uuid::new_v4()));
+    let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+    fs::create_dir_all(root.join("strict")).unwrap();
+    let uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaa5";
+    let metadata = common_form_metadata_for_source_asset_diagnostic_test(uuid, "BrokenChart");
+    let column = r#"{5,2,0,"Label",{1,0},{"Pattern",{"S"}},{0,0},{0,0},{0,0},0}"#;
+    let bag = r#"{0,1,"GanttChart",{0}}"#;
+    let attribute = format!(
+        r##"{{9,{{17}},0,"Schedule",{{1,0}},{{"Pattern",{{"#",3a6e63bf-16aa-42eb-b48c-2fff9670ad2f}}}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0,0,1,{column},{bag},{{0,0}}}}"##
+    );
+    let body = deflate_for_test(format!(r#"{{4,{{0}},"",{{4,1,{attribute}}}}}"#).as_bytes());
+    let rows = || {
+        [(uuid.to_owned(), &metadata), (format!("{uuid}.0"), &body)]
+            .into_iter()
+            .map(|(file_name, data)| ConfigRow {
+                file_name,
+                part_no: 0,
+                data_size: data.len() as i64,
+                binary_hex: encode_hex_for_test(data),
+            })
+            .collect()
+    };
+    let result = dump_table_rows_with_options(
+        &root.join("strict"),
+        "Config",
+        rows(),
+        false,
+        false,
+        true,
+        true,
+        InfobaseConfigSourceVersion::V2_20,
+    );
+    let Err(error) = result else {
+        panic!("unreadable chart was published");
+    };
+    let message = format!("{error:#}");
+    for part in [
+        "BrokenChart",
+        "Schedule",
+        "cannot decode the non-empty chart settings",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    let dumped =
+        dump_table_rows_with_collect_all_source_asset_diagnostics(&root, "Config", rows(), true)
+            .unwrap();
+    assert!(!root.join("CommonForms/BrokenChart/Ext/Form.xml").exists());
+    let [entry] = dumped.source_assets.affected_assets.as_slice() else {
+        panic!("expected one chart diagnostic");
+    };
+    assert_eq!(entry.asset_path, "CommonForms/BrokenChart/Ext/Form.xml");
+    assert_eq!(entry.form_item_id, "Schedule");
+    assert_eq!(
+        entry.property_slot,
+        ibcmd_form_schema::InitialFormAttribute::settings_slot(1)
+    );
+    assert_eq!(entry.property, "Settings");
+    assert_eq!(
+        entry.parse_error_class.as_deref(),
+        Some("unsupported_chart_settings")
+    );
+    assert_eq!(entry.raw_length, bag.len());
+}
+
+#[test]
 fn collect_all_records_multiple_diagnosed_rejections_and_writes_later_form() {
     let root = std::env::temp_dir().join(format!(
         "ibcmd-rs-mssql-dump-test-{}",

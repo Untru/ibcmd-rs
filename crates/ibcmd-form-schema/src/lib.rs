@@ -11425,21 +11425,8 @@ impl<'a> FormGanttLevel<'a> {
 /// Chart revision 75 adds eight color tuples after the revision 74 payload.
 pub struct FormChartColorTailLayout;
 impl FormChartColorTailLayout {
-    /// Both localized Gantt designs store this fixed suffix. Designer XML
-    /// omits it, so it cannot supply individual colors for these slots.
-    pub const GANTT_COLORS: [&str; 8] = [
-        "{3,3,{-10}}",
-        "{3,3,{-10}}",
-        "{3,3,{-10}}",
-        "{3,3,{-10}}",
-        "{3,4,{0}}",
-        "{3,4,{0}}",
-        "{3,4,{0}}",
-        "{3,4,{0}}",
-    ];
-
     pub fn payload_end(fields: &[&str], compact: fn(&str) -> String) -> Option<usize> {
-        let cut = fields.len().checked_sub(Self::GANTT_COLORS.len())?;
+        let cut = fields.len().checked_sub(8)?;
         fields[cut..]
             .iter()
             .all(|member| compact(member).starts_with("{3,"))

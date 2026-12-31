@@ -1,7 +1,7 @@
 //! The embedded chart a `Chart`- or `GanttChart`-typed form attribute stores.
 //!
 //! A form attribute whose `<Settings xsi:type="d4p1:Chart">` (or
-//! `d4p1:GanttChart`) carries a design stores it in member 14 of its record
+//! `d4p1:GanttChart`) carries a design stores it after the declared columns
 //! (`NativeFormAttribute.trailing[0]`) as the chart's own serialization:
 //!
 //! ```text
@@ -24,8 +24,9 @@
 //! evidence where they have it; the ERP УХ corpus (27 attributes, all saved by
 //! Designer) is the rest:
 //!
-//! - the record version is `74`, or `75` for localized Gantt levels in forms.
-//!   The scale-id list holds the ex-series id
+//! - the 8.3.27 layout uses revision `74` for every level format. Revision
+//!   `75` adds eight colours in the 8.5 storage layout.
+//! - the scale-id list holds the ex-series id
 //!   and every real series id (`1+N`), a repeated id once;
 //! - a border's member 5 is `0`, and its style uuid is the palette uuid,
 //!   except a form's chart border (`chBorder`) that is not `WithoutBorder`,
@@ -90,7 +91,7 @@ pub enum ChartHost {
 }
 
 /// `<Settings xsi:type="d4p1:Chart">`, the whole element as Form.xml spells
-/// it, to the member-14 value `{0,1,"Chart",{…}}`.
+/// it, to the settings value `{0,1,"Chart",{…}}`.
 pub(crate) fn format_form_embedded_chart(settings_xml: &str) -> Result<String> {
     let mut root = parse_settings(settings_xml, "d4p1:Chart")?;
     let projected = project_edt_chart_defaults(&mut root)?;
@@ -189,7 +190,7 @@ pub fn chart_value(settings_xml: &str, host: ChartHost) -> Result<String> {
 }
 
 fn encode_chart(root: &XmlNode, host: ChartHost) -> Result<String> {
-    let record = chart_record(root, host, false)?;
+    let record = chart_record(root, host)?;
     Ok(format!(
         "{{0,1,\"Chart\",{{\"#\",{CHART_VALUE_TYPE_UUID},{{11}},{record}}}}}"
     ))
@@ -376,7 +377,7 @@ const CHART_TYPES: &[(&str, &str)] = &[
 /// elements (a `Chart` attribute's `<Settings>`, a Gantt chart's
 /// `<d4p1:chart>`).
 #[allow(clippy::too_many_lines)]
-fn chart_record(node: &XmlNode, host: ChartHost, revision_75: bool) -> Result<String> {
+fn chart_record(node: &XmlNode, host: ChartHost) -> Result<String> {
     let mut c = Children::chart(node)?;
     let series_cur_id = integer(c.required("seriesCurId")?)?;
     let points_cur_id = integer(c.required("pointsCurId")?)?;
@@ -858,7 +859,7 @@ fn chart_record(node: &XmlNode, host: ChartHost, revision_75: bool) -> Result<St
     }
 
     let mut data: Vec<String> = vec![
-        if revision_75 { "75" } else { "74" }.to_string(),
+        "74".to_string(),
         series_cur_id,
         points_cur_id,
         is_series_design.to_string(),
@@ -885,9 +886,6 @@ fn chart_record(node: &XmlNode, host: ChartHost, revision_75: bool) -> Result<St
         ));
     }
     data.extend(tail);
-    if revision_75 {
-        data.extend(ibcmd_form_schema::FormChartColorTailLayout::GANTT_COLORS.map(String::from));
-    }
     Ok(format!("{{{}}}", data.join(",")))
 }
 
@@ -1277,15 +1275,11 @@ const TIME_MEASURES: &[(&str, &str)] = &[
 /// `textPlacement` (18 of the 18 ERP УХ records).
 fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
     let mut c = Children::chart(node)?;
-    let chart_node = c.required("chart")?;
+    let chart = chart_record(c.required("chart")?, host)?;
     let points = gantt_series_like(c.required("points")?, true)?;
     let series = gantt_series_like(c.required("series")?, false)?;
     let draw_empty = boolean(c.required("drawEmpty")?)?;
-    let (time_scale, localized_levels) = gantt_time_scale(c.required("timeScale")?, host)?;
-    // XML omits the storage revision. Use the measured revision 75 layout
-    // for localized form levels and keep the existing layout for other hosts.
-    let revision_75 = host == ChartHost::FormAttribute && localized_levels;
-    let chart = chart_record(chart_node, host, revision_75)?;
+    let time_scale = gantt_time_scale(c.required("timeScale")?, host)?;
     let keep_scale_variant = code(
         c.required("keepScaleVariant")?,
         &[("AllData", "2"), ("Auto", "3")],
@@ -1373,12 +1367,7 @@ fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
         text_placement.into(),
         "0".into(),
     ];
-    let wrapper = format!("{{{}}}", members.join(","));
-    Ok(if revision_75 {
-        crate::form::load_8_5_1::up_convert_primitives_8_5_1_in_place(&wrapper)
-    } else {
-        wrapper
-    })
+    Ok(format!("{{{}}}", members.join(",")))
 }
 
 /// `<d4p1:points>` and `<d4p1:series>`: `{1|0,{3,0,1,0,<value>,<cache>,
@@ -1435,9 +1424,8 @@ fn gantt_series_like(node: &XmlNode, is_points: bool) -> Result<String> {
     })
 }
 
-/// The time scale and whether any level carries a localized format.
-fn gantt_time_scale(node: &XmlNode, host: ChartHost) -> Result<(String, bool)> {
-    let mut localized_levels = false;
+/// Level formats and day rules are independent of the chart storage revision.
+fn gantt_time_scale(node: &XmlNode, host: ChartHost) -> Result<String> {
     let mut c = Children::chart(node)?;
     exact(c.required("placement")?, "Top")?;
     let mut levels = Vec::new();
@@ -1456,9 +1444,7 @@ fn gantt_time_scale(node: &XmlNode, host: ChartHost) -> Result<(String, bool)> {
         // Member 7 is the level's localized `<format>` (`{1,0}` when empty),
         // the slot the template exporter reads it from (crates/ibcmd-moxel);
         // Управление задачами `пмГант_ГантДиаграмма` spells `ДФ=ММММ`.
-        let format = l.required("format")?;
-        let level_format = localized(format)?;
-        localized_levels |= !format.children.is_empty();
+        let level_format = localized(l.required("format")?)?;
         let mut labels = Children::chart(l.required("labels")?)?;
         exact(labels.required("ticks")?, "0")?;
         labels.finish()?;
@@ -1487,12 +1473,11 @@ fn gantt_time_scale(node: &XmlNode, host: ChartHost) -> Result<(String, bool)> {
         .filter(|level| *level < levels.len())
         .ok_or_else(|| anyhow!("<d4p1:currentLevel> {current_level} names no level"))?;
     c.finish()?;
-    let scale = format!(
+    Ok(format!(
         "{{3,0,{},{},0,{back_color},{text_color},{current}}}",
         levels.len(),
         levels.join(",")
-    );
-    Ok((scale, localized_levels))
+    ))
 }
 
 /// `<d4p1:gaugeQualityBands>`: `{1,N,<band>×N,<useTextStr>,<useTooltipStr>}`,
@@ -2628,7 +2613,7 @@ mod tests {
     }
 
     #[test]
-    fn localized_gantt_levels_round_trip_with_the_revision_75_color_tail() {
+    fn localized_gantt_levels_write_revision_74_and_read_both_layouts() {
         let (_, raw, native) = SAVED_GANTT_CHARTS[0];
         let format_xml = [
             "<d4p1:format>",
@@ -2651,13 +2636,15 @@ mod tests {
                 "{3,0,{12632256}},3,{1,0},",
                 &format!(r#"{{3,0,{{12632256}}}},{code},{{1,2,{{"en","A & B"}},{{"fr","C"}}}},"#),
             );
+            let written = format_form_embedded_gantt_chart(element(&xml)).unwrap();
+            assert_eq!(parse(&written), parse(&original));
+
+            // Model the separately stored 8.5 layout for the reader only.
             let colors = ",{3,3,{-10}}".repeat(4) + &",{3,4,{0}}".repeat(4);
             let points = "}},{1,{3,0,1,0,";
             let revised = original.replacen("{74,", "{75,", 1);
             let expected = revised.replacen(points, &(colors + points), 1);
             let expected = crate::form::load_8_5_1::up_convert_primitives_8_5_1_in_place(&expected);
-            let written = format_form_embedded_gantt_chart(element(&xml)).unwrap();
-            assert_eq!(parse(&written), parse(&expected));
             assert_eq!(
                 ibcmd_form_body::form_body::render_form_gantt_chart_settings_value(&expected)
                     .unwrap(),

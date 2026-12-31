@@ -992,6 +992,13 @@ fn extract_form_body_xml_from_body_detailed_single(
             &mut diagnostics,
         );
     }
+    for attribute in &attributes {
+        if let Some(FormDesignTimeSettings::UnsupportedChart { diagnostic, .. }) =
+            &attribute.design_time_settings
+        {
+            diagnostics.push(diagnostic.as_ref().clone());
+        }
+    }
     diagnostics.sort_by(|left, right| {
         (
             left.form_item_id.as_str(),
@@ -1649,7 +1656,10 @@ pub enum FormSpreadsheetDocumentSettings {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum FormDesignTimeSettings {
     Xml(String),
-    UnsupportedChart,
+    UnsupportedChart {
+        reason: &'static str,
+        diagnostic: Box<FormSourceAssetDiagnostic>,
+    },
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -2539,6 +2549,7 @@ pub enum FormSchemaWriteError {
     DcsSettingsChildren(DcsSettingsChildrenError),
     UnsupportedChartSettings {
         attribute: String,
+        reason: &'static str,
     },
     UnsupportedSpreadsheetDocumentSettings {
         attribute: String,
@@ -5032,7 +5043,9 @@ impl<'a> RawFormAttributeView<'a> {
 pub fn form_attribute_raw_view(field: &str) -> Option<RawFormAttributeView<'_>> {
     let (fields, id, name) = form_attribute_record_head(field)?;
     let pattern = fields.get(5).copied();
-    let settings_bag = fields.get(14).copied();
+    let settings_bag = fields
+        .get(ibcmd_form_schema::InitialFormAttribute::settings_slot(0))
+        .copied();
     Some(RawFormAttributeView {
         fields,
         id,
@@ -5167,7 +5180,34 @@ fn parse_form_attribute_with_dcs_type_index(
                 form_chart_compact(field) != ibcmd_form_schema::EMPTY_CHART_SETTINGS
             }) =>
         {
-            Some(FormDesignTimeSettings::UnsupportedChart)
+            let (raw, class, reason) = match settings_bag {
+                Some(bag) => (
+                    bag,
+                    "unsupported_chart_settings",
+                    "cannot decode the non-empty chart settings record",
+                ),
+                None => (
+                    field,
+                    "missing_chart_settings_bag",
+                    "cannot locate chart settings after declared columns",
+                ),
+            };
+            let diagnostic = FormSourceAssetDiagnostic {
+                code: "source_asset.form.chart_settings.opaque_rejected",
+                classification: "opaque_property_rejected",
+                parse_error_class: Some(class),
+                property: "Settings",
+                property_profile: "chart_attribute",
+                property_slot: ibcmd_form_schema::InitialFormAttribute::settings_slot(column_count),
+                form_item_id: name.clone(),
+                form_item_tag: "Attribute",
+                raw_length: raw.len(),
+                raw_sha256: format!("{:x}", Sha256::digest(raw.as_bytes())),
+            };
+            Some(FormDesignTimeSettings::UnsupportedChart {
+                reason,
+                diagnostic: Box::new(diagnostic),
+            })
         }
         None => None,
     };
@@ -9997,12 +10037,12 @@ pub fn parse_form_spreadsheet_document_settings(
 }
 
 fn validate_form_embedded_settings(attribute: &FormAttribute) -> Result<(), FormSchemaWriteError> {
-    if matches!(
-        attribute.design_time_settings,
-        Some(FormDesignTimeSettings::UnsupportedChart)
-    ) {
+    if let Some(FormDesignTimeSettings::UnsupportedChart { reason, .. }) =
+        &attribute.design_time_settings
+    {
         return Err(FormSchemaWriteError::UnsupportedChartSettings {
             attribute: attribute.name.clone(),
+            reason,
         });
     }
     if let Some(FormSpreadsheetDocumentSettings::Unsupported { diagnostic }) =
@@ -40147,8 +40187,8 @@ const FORM_FLOWCHART_UNSTORED_USE_OUTPUT: &str = "Auto";
 
 /// The `<Settings>` block a form attribute of chart type carries.
 ///
-/// A chart-typed form attribute stores its whole design in the same slot 14
-/// every other attribute keeps its settings in, as
+/// A chart attribute stores its design after its declared columns, at
+/// slot 14 plus the column count, as
 /// `{0,1,"Chart",{"#",<chart type uuid>,{11},{74,…}}}`.  Nothing read that
 /// slot for a chart, so the block went unwritten on every chart attribute of
 /// the configuration.
@@ -40294,7 +40334,7 @@ fn parse_form_gantt_chart_settings_xml(
 }
 
 /// The `<Settings xsi:type="d4p1:Chart">` block this exporter writes for a
-/// chart-typed attribute whose member 14 is `field`, at the indent it sits at
+/// chart-typed attribute whose settings bag is `field`, at the indent it sits at
 /// inside `<Attribute>`. The form writer (`compiler::bodies::form_chart`) runs
 /// every chart it builds back through this and refuses one that does not
 /// export to the XML it was built from. No object list is consulted: a style
@@ -40498,8 +40538,8 @@ fn form_gantt_time_measure(code: &str) -> Option<&'static str> {
 ///
 /// The level record is `{8,<measure>,<interval>,<show>,<line>,<scaleColor>,
 /// <dayFormatRule>,<format>,<labels>,<backColor>,<textColor>,
-/// <showPereodicalLabels>}`. Revision 75 designs also carry localized
-/// formats and distinguish MonthDay from MonthDayWeekDay.
+/// <showPereodicalLabels>}`. Both chart layouts can carry localized formats
+/// and distinguish MonthDay from MonthDayWeekDay.
 fn form_gantt_chart_time_scale_xml(
     field: &str,
     object_refs: &BTreeMap<String, String>,
