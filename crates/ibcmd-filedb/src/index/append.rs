@@ -114,9 +114,7 @@ impl Editor {
             let page = self.free;
             self.claim(page)?;
             let data = self.read(pager, page)?;
-            if data[4..].iter().any(|&byte| byte != 0) {
-                return Err(corrupt("unknown free index page layout"));
-            }
+            // Only the link is live. Store overwrites the entire stale page.
             self.free = number(&data, 0);
             if self.free as usize >= self.patch.object.pages.len()
                 || self.claimed.contains(&self.free)
@@ -222,10 +220,21 @@ impl Editor {
         depth: usize,
         upper: Option<&Entry>,
         mut wanted: &[Entry],
-    ) -> Result<()> {
-        let (node, ..) = self.node(pager, tree, page, depth, upper)?;
+    ) -> Result<(u32, u32)> {
+        let (node, flags, prev, next) = self.node(pager, tree, page, depth, upper)?;
         match node {
             Node::Leaf(entries) => {
+                for (link, offset) in [(prev, 8), (next, 4)] {
+                    if link != NONE {
+                        let sibling = self.read(pager, link)?;
+                        if link == self.free
+                            || word(&sibling, 0) != flags
+                            || number(&sibling, offset) != page
+                        {
+                            return Err(corrupt("invalid index leaf sibling backlink"));
+                        }
+                    }
+                }
                 for entry in wanted {
                     if entries.binary_search_by(|e| compare(e, entry)).is_err() {
                         return Err(corrupt("appended record missing from index leaf"));
@@ -233,10 +242,25 @@ impl Editor {
                 }
             }
             Node::Branch(children) => {
-                for (child, max) in children {
-                    let n = wanted.partition_point(|entry| !before(&max, entry, tree.unique));
+                for (i, (child, max)) in children.iter().enumerate() {
+                    let n = wanted.partition_point(|entry| !before(max, entry, tree.unique));
                     if n != 0 {
-                        self.verify_paths(pager, tree, child, depth + 1, Some(&max), &wanted[..n])?;
+                        let (left, right) = self.verify_paths(
+                            pager,
+                            tree,
+                            *child,
+                            depth + 1,
+                            Some(max),
+                            &wanted[..n],
+                        )?;
+                        // A missing link is valid only at the edge of the level.
+                        if (left == NONE) != (i == 0 && prev == NONE)
+                            || (right == NONE) != (i + 1 == children.len() && next == NONE)
+                            || (i > 0 && left != children[i - 1].0)
+                            || (i + 1 < children.len() && right != children[i + 1].0)
+                        {
+                            return Err(corrupt("index sibling links differ from branch order"));
+                        }
                         wanted = &wanted[n..];
                     }
                 }
@@ -245,7 +269,7 @@ impl Editor {
                 }
             }
         }
-        Ok(())
+        Ok((prev, next))
     }
 
     fn insert(
@@ -337,6 +361,9 @@ impl Editor {
         let mut page = first;
         let count = parts.len();
         for (i, (max, bytes)) in parts.iter_mut().enumerate() {
+            if bytes.len() != self.ps {
+                return Err(corrupt("incomplete index page replacement"));
+            }
             let following = if i + 1 == count {
                 next
             } else {
@@ -447,17 +474,31 @@ fn open(pager: &mut Pager<'_>, header: u32, count: usize) -> Result<(Editor, Vec
     Ok((editor, header))
 }
 
-pub(crate) fn verify(pager: &mut Pager<'_>, header: u32, trees: Vec<Tree>) -> Result<()> {
-    let (mut reader, header) = open(pager, header, trees.len())?;
+pub(crate) fn verify(
+    pager: &mut Pager<'_>,
+    header: u32,
+    trees: Vec<Tree>,
+    expected_free: u32,
+) -> Result<()> {
+    let (mut reader, descriptors) = open(pager, header, trees.len())?;
+    if reader.free != expected_free {
+        return Err(corrupt(format!(
+            "object header {header}: index free head {}, expected {expected_free}",
+            reader.free
+        )));
+    }
+    if reader.free != 0 {
+        reader.claim(reader.free)?;
+    }
     for (i, mut tree) in trees.into_iter().enumerate() {
-        let descriptor = number(&header, (i + 1) * 4);
+        let descriptor = number(&descriptors, (i + 1) * 4);
         let root = reader.root(pager, descriptor, &mut tree)?;
         reader.verify_paths(pager, &tree, root, 0, None, &tree.entries)?;
     }
     Ok(())
 }
 
-pub(crate) fn plan(pager: &mut Pager<'_>, header: u32, trees: Vec<Tree>) -> Result<Patch> {
+pub(crate) fn plan(pager: &mut Pager<'_>, header: u32, trees: Vec<Tree>) -> Result<(Patch, u32)> {
     let (mut editor, header) = open(pager, header, trees.len())?;
     let end = editor.end;
     let ps = editor.ps;
@@ -483,5 +524,5 @@ pub(crate) fn plan(pager: &mut Pager<'_>, header: u32, trees: Vec<Tree>) -> Resu
             .patch
             .put(pager, u64::from(page) * ps as u64 + 4, &prev.to_le_bytes())?;
     }
-    Ok(editor.patch)
+    Ok((editor.patch, editor.free))
 }

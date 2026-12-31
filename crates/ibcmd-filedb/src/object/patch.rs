@@ -14,7 +14,7 @@ pub(crate) struct Patch {
 impl Patch {
     pub(crate) fn open(pager: &mut Pager<'_>, header: u32) -> Result<Self> {
         let object = Object::open(pager, header)?;
-        object.check_allocation(pager)?;
+        object.check_allocation(pager, true)?;
         Ok(Self {
             len: object.len,
             object,
@@ -96,7 +96,7 @@ impl Patch {
 
         // Check the allocation map from disk before following it for readback.
         let actual = Object::open(pager, object.header_page)?;
-        actual.check_allocation(pager)?;
+        actual.check_allocation(pager, true)?;
         if actual.len != object.len
             || actual.counter != object.counter
             || actual.length_counter != object.length_counter

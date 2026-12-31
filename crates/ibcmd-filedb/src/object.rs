@@ -220,31 +220,43 @@ impl Object {
             .count() as u32
     }
 
-    fn check_allocation(&self, pager: &mut Pager<'_>) -> Result<()> {
+    fn check_allocation(&self, pager: &mut Pager<'_>, partial: bool) -> Result<()> {
         let header = pager.read_page(self.header_page)?;
         let used = if self.fat == 0 {
             self.pages.len()
         } else {
             self.tables.len()
         };
-        // Earlier versions of this writer stored the number of FAT pages here.
-        // Their bases stay writable; the next write stores the measured value.
-        let known = [self.fat_runs(), self.tables.len() as u32];
-        if known
-            .iter()
-            .all(|value| header[12..16] != value.to_le_bytes())
-            || header[HEADER + used * 4..].iter().any(|&byte| byte != 0)
-        {
-            return Err(corrupt("unknown object allocation header"));
+        let page = self.header_page;
+        // A full rewrite replaces this word. For patches also accept the
+        // FAT page count stored by earlier versions of this writer.
+        if partial {
+            let word = u32::from_le_bytes(header[12..16].try_into().unwrap());
+            let runs = self.fat_runs();
+            let pages = self.tables.len() as u32;
+            if word != runs && word != pages {
+                return Err(corrupt(format!(
+                    "object header {page}: allocation word {word}, expected {runs} runs or {pages} FAT pages"
+                )));
+            }
         }
+        let check_tail = |bytes: &[u8], start: usize, kind: &str, block: u32| {
+            for (slot, bytes) in bytes.chunks_exact(4).enumerate().skip(start) {
+                let value = u32::from_le_bytes(bytes.try_into().unwrap());
+                if value != 0 {
+                    return Err(corrupt(format!(
+                        "object header {page}: {kind} tail page {block} slot {slot} contains {value}, expected 0"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        check_tail(&header, HEADER / 4 + used, "header", page)?;
         let remainder = self.pages.len() % (pager.page_size() / 4);
         if remainder != 0
             && let Some(&last) = self.tables.last()
-            && pager.read_page(last)?[remainder * 4..]
-                .iter()
-                .any(|&byte| byte != 0)
         {
-            return Err(corrupt("nonempty FAT tail beyond object length"));
+            check_tail(&pager.read_page(last)?, remainder, "FAT", last)?;
         }
         Ok(())
     }
@@ -263,7 +275,7 @@ impl Object {
                 content.len()
             )));
         }
-        self.check_allocation(pager)?;
+        self.check_allocation(pager, false)?;
         let ps = pager.page_size();
         let need = content.len().div_ceil(ps);
         while self.pages.len() < need {

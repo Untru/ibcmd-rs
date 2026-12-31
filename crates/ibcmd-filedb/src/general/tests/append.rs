@@ -56,6 +56,15 @@ fn define(path: &Path, definition: &TableDefinition, rows: &[Row]) {
         .unwrap();
 }
 
+fn writable_pager(path: &Path) -> Pager<'static> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data_file(path))
+        .unwrap();
+    Pager::new(file).unwrap()
+}
+
 fn append(path: &Path, table: &str, rows: &[Row]) -> crate::ReplaceReport {
     open_for_write(path)
         .unwrap()
@@ -230,6 +239,26 @@ fn freed_records_blocks_and_index_pages_are_reused() {
             rows: &rows[..1],
         }])
         .unwrap();
+    // Native free pages retain the old contents after the link.
+    let header = FileDb::open(&path)
+        .unwrap()
+        .table(&def.name)
+        .unwrap()
+        .index_page;
+    let first_free = {
+        let mut pager = writable_pager(&path);
+        let object = Object::open(&mut pager, header).unwrap();
+        let mut link = [0; 4];
+        object.read_at(&mut pager, 0, &mut link).unwrap();
+        let first = u32::from_le_bytes(link);
+        assert_ne!(first, 0);
+        let page = object.pages[first as usize];
+        let mut bytes = pager.read_page(page).unwrap();
+        bytes[4..].fill(0xa5);
+        pager.write_page(page, &bytes).unwrap();
+        pager.sync().unwrap();
+        first
+    };
     for batch in [&rows[1..7], &rows[7..40]] {
         let report = append(&path, &def.name, batch);
         assert_eq!(report.pages_before, report.pages_after);
@@ -237,6 +266,42 @@ fn freed_records_blocks_and_index_pages_are_reused() {
     let mut db = FileDb::open(&path).unwrap();
     assert_eq!(db.rows(&def.name).unwrap(), rows[..40]);
     assert_eq!(db.verify_table_indexes(&def.name).unwrap(), 80);
+    let data = indexes(&mut db, &def.name);
+    assert_ne!(&data[..4], &first_free.to_le_bytes());
+    let ps = db.page_size();
+    let at = first_free as usize * ps;
+    // The half-filled leaf has a zeroed gap between entries and keys.
+    assert_eq!(data[at] & 2, 2);
+    assert_eq!(data[at + ps / 2], 0);
+}
+
+#[test]
+fn readback_reuses_the_planned_row_and_object_budget() {
+    let path = fixture();
+    let def = definition("BUDGET");
+    define(&path, &def, &[row(1)]);
+    let db = FileDb::open(&path).unwrap();
+    let table = db.table(&def.name).unwrap().clone();
+    let collation = db.collation().unwrap();
+    drop(db);
+    let mut pager = writable_pager(&path);
+    let limits = ReadLimits {
+        max_records: 1,
+        max_binary_bytes: 0,
+        max_object_bytes: 1024 * 1024,
+    };
+    pager.set_read_budget(Some(crate::read_limits::ReadBudget::new(limits, || Ok(()))));
+    let rows = [row(2)];
+    let mut batch = plan(&mut pager, &table, &rows, collation).unwrap();
+    batch.apply(&mut pager).unwrap();
+    let charged = pager.object_bytes();
+    batch.verify(&mut pager, &table, &rows, collation).unwrap();
+    assert_eq!(pager.object_bytes(), charged);
+    assert!(pager.materialize_record(0).is_err());
+    pager
+        .materialize_object(limits.max_object_bytes - charged)
+        .unwrap();
+    assert!(pager.materialize_object(1).is_err());
 }
 
 #[test]
@@ -522,6 +587,17 @@ fn native_blob_ends_on_a_full_fat_page_then_grows_by_two_whole_blocks() {
         let mut page = pager.read_page(header).unwrap();
         page[12..16].copy_from_slice(&3u32.to_le_bytes());
         pager.write_page(header, &page).unwrap();
+        crate::object::patch::Patch::open(&mut pager, header).unwrap();
+
+        // An unknown word blocks a patch but is replaced by a full rewrite.
+        page[12..16].copy_from_slice(&7u32.to_le_bytes());
+        pager.write_page(header, &page).unwrap();
+        let Err(error) = crate::object::patch::Patch::open(&mut pager, header) else {
+            panic!("patch accepted an unknown allocation word");
+        };
+        assert!(error.to_string().contains(&format!(
+            "object header {header}: allocation word 7, expected 2 runs or 3 FAT pages"
+        )));
         pager.sync().unwrap();
     }
 
