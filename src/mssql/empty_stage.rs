@@ -1937,6 +1937,35 @@ pub(crate) fn stage_existing_base_free(
     stage_base_free(args, true, Some(sql), Some(&snapshot))
 }
 
+fn import_failure_details(failures: &[&EmptyStageFailure]) -> String {
+    let mut reasons = BTreeMap::<String, usize>::new();
+    let mut listed = Vec::new();
+    for failure in failures {
+        // A path or the summary limit can hide the rejected property.
+        // Keep the owner and complete writer diagnostic together.
+        if matches!(failure.kind.as_str(), "Form" | "CommonForm")
+            && failure.family == MetadataBodyFamily::KindBody.label()
+        {
+            listed.push(format!("  {}: {}", failure.source, failure.error));
+        } else {
+            *reasons
+                .entry(format!(
+                    "{} | {} | {}",
+                    failure.kind,
+                    failure.family,
+                    reason_of(&failure.error)
+                ))
+                .or_default() += 1;
+        }
+    }
+    let mut reasons = reasons.into_iter().collect::<Vec<_>>();
+    reasons.sort_by(|left, right| right.1.cmp(&left.1));
+    for (reason, count) in reasons.into_iter().take(25) {
+        listed.push(format!("  {count:>6}  {reason}"));
+    }
+    listed.join("\n")
+}
+
 fn stage_base_free(
     args: &MssqlStageSourceObjectsArgs,
     retain_neutral: bool,
@@ -1985,25 +2014,7 @@ fn stage_base_free(
         );
     }
     if !failures.is_empty() && !partial {
-        let mut reasons = BTreeMap::<String, usize>::new();
-        for failure in &failures {
-            *reasons
-                .entry(format!(
-                    "{} | {} | {}",
-                    failure.kind,
-                    failure.family,
-                    reason_of(&failure.error)
-                ))
-                .or_default() += 1;
-        }
-        let mut reasons = reasons.into_iter().collect::<Vec<_>>();
-        reasons.sort_by(|left, right| right.1.cmp(&left.1));
-        let listed = reasons
-            .iter()
-            .take(25)
-            .map(|(reason, count)| format!("  {count:>6}  {reason}"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let listed = import_failure_details(&failures);
         bail!(
             "a base-free stage needs every row, and {} could not be produced (audit-empty-stage lists them all):\n{listed}",
             failures.len()
@@ -2454,6 +2465,26 @@ mod tests {
             result.err().unwrap().to_string(),
             "SQL staging does not support XML dialect 2.19"
         );
+    }
+
+    #[test]
+    fn import_lists_form_refusals_even_after_the_summary_limit() {
+        let failures = (0..27)
+            .map(|index| EmptyStageFailure {
+                file_name: None,
+                kind: "CommonForm".into(),
+                family: MetadataBodyFamily::KindBody.label().into(),
+                source: format!("CommonForms/Item{index}.xml"),
+                error: format!(
+                    "failed to compile 2.22 form Item{index}: unsupported 2.22 <Form> property <Future{index}>"
+                ),
+            })
+            .collect::<Vec<_>>();
+        let listed = import_failure_details(&failures.iter().collect::<Vec<_>>());
+        for failure in failures {
+            assert!(listed.contains(&failure.source));
+            assert!(listed.contains(&failure.error));
+        }
     }
 
     #[test]

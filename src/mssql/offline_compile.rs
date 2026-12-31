@@ -830,28 +830,20 @@ use ibcmd_form_writer::adopted_form;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn xml_221_falls_back_only_for_recognized_older_form_roots() -> anyhow::Result<()> {
+    fn form_patch_checks_stored_roots_and_reuses_unresolved_storage() -> anyhow::Result<()> {
         let root = crate::test_scratch::TestScratch::new("form-root-patch");
         let metadata = root.join("CommonForms/Item.xml");
         let form = root.join("CommonForms/Item/Ext/Form.xml");
         std::fs::create_dir_all(form.parent().unwrap())?;
         let id = "aaaaaaaa-0000-4000-8000-000000000001";
         let key = format!("{id}.0");
-        let stage = |version: &str, marker: &str| -> anyhow::Result<Vec<u8>> {
+        let stage = |version: &str, base: Vec<u8>, source: &str| -> anyhow::Result<Vec<u8>> {
             let descriptor = format!(
                 r#"<MetaDataObject version="{version}"><CommonForm uuid="{id}"><Properties>
                 <Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
             );
             std::fs::write(&metadata, &descriptor)?;
-            std::fs::write(
-                &form,
-                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ReadOnly>true</ReadOnly></Form>"#,
-            )?;
-            // A partial root exercises range dispatch without an export upgrade.
-            let plain = format!(
-                r#"{{4,{{{marker},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}},"stored",{{0}},{{0}},{{0}},{{0}},{{0}},0,0}}"#
-            );
-            let base = crate::module_blob::deflate_raw(plain.as_bytes())?;
+            std::fs::write(&form, source)?;
             let session = super::session::Session::new(&root, [(key.clone(), base)].into());
             let xml = descriptor.as_bytes();
             let rows = session.run(|| {
@@ -867,18 +859,52 @@ mod tests {
             })?;
             crate::module_blob::inflate_raw(&rows[0].blob)
         };
-        let updated = stage("2.21", "48")?;
+        let source =
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ReadOnly>true</ReadOnly></Form>"#;
+        let partial = |marker: &str| {
+            // A partial root exercises range dispatch without an export upgrade.
+            let plain = format!(
+                r#"{{4,{{{marker},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}},"stored",{{0}},{{0}},{{0}},{{0}},{{0}},0,0}}"#
+            );
+            crate::module_blob::deflate_raw(plain.as_bytes())
+        };
+        let updated = stage("2.21", partial("48")?, source)?;
         assert_eq!(
             updated.as_slice(),
             br#"{4,{48,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1},"stored",{0},{0},{0},{0},{0},0,0}"#
         );
-        for (version, marker) in [("2.22", "48"), ("2.21", "59"), ("2.21", "99")] {
-            let error = stage(version, marker).unwrap_err();
+        let error = stage("2.22", partial("48")?, source).unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("stored Form root 48"), "{reason}");
+        assert!(reason.contains("base-free"), "{reason}");
+        for marker in ["59", "99"] {
+            let error = stage("2.21", partial(marker)?, source).unwrap_err();
             assert!(
                 format!("{error:#}").contains("stored Form root"),
                 "{error:#}"
             );
         }
+
+        // The native writer needs a resolver even for a bare storage UUID.
+        // A range patch can retain that binding and change only ReadOnly.
+        let context = super::MetadataSourceContext::new(root.to_path_buf());
+        let pack = |xml: &str| {
+            crate::module_blob::pack_native_form_body_blob(
+                xml.as_bytes(),
+                Some(b"stored"),
+                Some(&context),
+                None,
+            )
+        };
+        let original = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+            <SettingsStorage>bbbbbbbb-0000-4000-8000-000000000002</SettingsStorage>
+            <ReadOnly>false</ReadOnly><AutoCommandBar name="Bar" id="-1"/></Form>"#;
+        let edited = original.replace("false", "true");
+        let base = pack(original)?;
+        let expected = pack(&edited)?;
+        assert_ne!(base.blob, expected.blob);
+        let updated = stage("2.21", base.blob, &edited)?;
+        assert_eq!(updated, crate::module_blob::inflate_raw(&expected.blob)?);
         Ok(())
     }
 

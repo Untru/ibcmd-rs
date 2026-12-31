@@ -3450,11 +3450,15 @@ impl std::error::Error for StoredFormRootAdmissionError {}
 /// A historical root with an existing range patcher but no native defaults.
 /// Malformed modern roots and unknown revisions cannot select this fallback.
 #[derive(Debug)]
-pub struct LegacyFormRoot;
+pub struct LegacyFormRoot(String);
 
 impl std::fmt::Display for LegacyFormRoot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("cannot read stored Form root defaults for a historical layout")
+        write!(
+            formatter,
+            "cannot upgrade stored Form root {}. Rebuild the form from complete XML with a base-free import",
+            self.0
+        )
     }
 }
 
@@ -3478,19 +3482,28 @@ impl RootPatchDefaults {
 
     #[cfg(test)]
     fn from_base(blob: &[u8]) -> Option<Self> {
-        Self::read_base(blob).ok()
+        Self::read_base(blob, false).ok()
     }
 
-    fn read_base(blob: &[u8]) -> Result<Self> {
+    fn read_base(blob: &[u8], modern: bool) -> Result<Self> {
         let body = parse_form_body_blob(blob).context("cannot read stored Form root defaults")?;
         if let Some(defaults) = Self::read_known_layout(&body.layout)? {
             return Ok(defaults);
         }
         let fields = scan_braced_fields(&body.layout, 0)?;
-        if fields.first().is_some_and(|range| {
-            ibcmd_form_schema::HistoricalForm::is_legacy_root_tag(body.layout[range.clone()].trim())
-        }) {
-            anyhow::bail!(LegacyFormRoot);
+        if let Some(tag) = fields
+            .first()
+            .map(|range| body.layout[range.clone()].trim())
+            && ibcmd_form_schema::HistoricalForm::is_legacy_root_tag(tag)
+        {
+            anyhow::bail!(LegacyFormRoot(tag.to_owned()));
+        }
+        // A malformed 8.5 trailer or an unknown revision cannot safely
+        // enter the range patcher when source compilation fails.
+        if modern {
+            anyhow::bail!(StoredFormRootAdmissionError(
+                "cannot read stored Form root defaults"
+            ));
         }
         anyhow::bail!("cannot read stored Form root defaults")
     }
@@ -25447,7 +25460,7 @@ pub fn pack_native_form_body_blob_options(
     }
     let modern = writes_8_5_layout(form_xml);
     let defaults = match base {
-        Some(base) => RootPatchDefaults::read_base(base)?,
+        Some(base) => RootPatchDefaults::read_base(base, modern)?,
         None => RootPatchDefaults::default(),
     };
     // Admit the destination before any unrelated compilation error could
@@ -25474,9 +25487,8 @@ pub fn pack_native_form_body_blob_options(
     pack_native_compiled_form_body(&body)
 }
 
-/// Compile an adopted form using the declarations of its matching main form.
-/// The 2.21 writer uses only local declarations. The 2.22 binding layout
-/// for declarations supplied by a separate main form is unmeasured.
+/// Compile an adopted form. The 8.5 writer resolves bindings locally and
+/// names unresolved references. Only 8.3.27 imports external declarations.
 pub fn pack_native_adopted_form_with_bindings(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
@@ -25506,11 +25518,8 @@ pub fn pack_native_adopted_form_with_bindings_options(
     edt_stage: bool,
     adopted_extended: bool,
 ) -> Result<PackedRawDeflatedBlob> {
-    if form::load_8_5_1::is_xml_2_21_form(form_xml) {
+    if writes_8_5_layout(form_xml) {
         return pack_native_form_body_blob_through(form_xml, module_text, source, items_root);
-    }
-    if form::load_8_5_1::is_xml_2_22_form(form_xml) {
-        anyhow::bail!("2.22 inherited form bindings from a separate main form are unsupported");
     }
     let inherited = parse_inherited_form(inherited_xml, source)?;
     // Zero XML IDs in this skeleton stand for the native anonymous identity

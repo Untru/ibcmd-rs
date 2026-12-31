@@ -836,10 +836,14 @@ mod tests {
                 declarations.replace("2.20", version).as_bytes(),
             )
         };
-        // The 2.21 native writer cannot resolve these references locally.
-        assert!(modern("2.21").is_err());
-        let error = modern("2.22").unwrap_err();
-        assert!(error.to_string().contains("2.22 inherited"), "{error:#}");
+        for version in ["2.21", "2.22"] {
+            let error = modern(version).unwrap_err();
+            let reason = format!("{error:#}");
+            assert!(
+                reason.contains("binds to Flag") || reason.contains("Form.Command.Run"),
+                "{reason}"
+            );
+        }
         Ok(())
     }
 
@@ -860,16 +864,21 @@ mod tests {
             for part in [&own, &base] {
                 assert!(ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(part));
             }
-            if version == "2.21" {
+            let main = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}">
+                <AutoCommandBar name="MainBar" id="-1"/></Form>"#
+            );
+            for inherited in [main.as_bytes(), b"<unread"] {
                 let direct = crate::pack_native_adopted_form_with_bindings(
                     xml.as_bytes(),
                     None,
                     None,
                     None,
-                    b"<unread",
+                    inherited,
                 )?;
                 assert_eq!(direct.blob, packed.blob);
-            } else {
+            }
+            if version == "2.22" {
                 let edited = xml.replace("</BaseForm>", "<FutureSetting/></BaseForm>");
                 let error =
                     super::adopted_form_body(edited.as_bytes(), None, None, None, &packed.blob)

@@ -7268,7 +7268,6 @@ fn prepare_form_body_row(
             "Config row not found: {body_id}; the form has no valid inherited form reference"
         );
     }
-    // IBCMD_RS_NATIVE_FORM_WRITER=never restores the older order for 8.3.27.
     let native_items_root = form_path.with_file_name("Form").join("Items");
     let edt_stage = source.is_some_and(MetadataSourceContext::uses_edt_form_projection);
     let (inherited_form, adopted_extended) = if let Some(source) =
@@ -7310,32 +7309,26 @@ fn prepare_form_body_row(
             )
         }
     };
-    // Rebuild known layouts on 8.5. Only a recognized historical root can
-    // take the existing 2.21 patch path. Keep all other refusals terminal.
-    let modern = ibcmd_form_writer::form::load_8_5_1::writes_8_5_layout(&form_xml);
-    if modern {
-        match pack_from_source() {
-            Ok(packed) => {
-                return Ok(vec![PreparedMetadataBodyStage {
-                    body_id,
-                    path: form_path,
-                    blob: packed.blob,
-                    blob_sha256: packed.output_sha256,
-                }]);
-            }
-            Err(error)
-                if error.is::<ibcmd_form_writer::LegacyFormRoot>()
-                    && ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml) => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("failed to compile 8.5 form {}", form_path.display())
-                });
-            }
-        }
+    // A range patch cannot preserve the 2.22 properties. Earlier dialects
+    // retain the native writer ordering and stored-row fallback below.
+    if ibcmd_form_writer::form::load_8_5_1::is_xml_2_22_form(&form_xml) {
+        let packed = pack_from_source().with_context(|| {
+            format!(
+                "failed to compile 2.22 form {} ({})",
+                properties.name,
+                form_path.display()
+            )
+        })?;
+        return Ok(vec![PreparedMetadataBodyStage {
+            body_id,
+            path: form_path,
+            blob: packed.blob,
+            blob_sha256: packed.output_sha256,
+        }]);
     }
     let mut admission_refusal = None;
     let mut native = || {
-        if modern || form_xml.is_empty() || admission_refusal.is_some() {
+        if form_xml.is_empty() || admission_refusal.is_some() {
             return None;
         }
         match pack_from_source() {
@@ -12310,6 +12303,34 @@ mod tests {
 
         assert!(error.to_string().contains("unsupported Form body"));
         assert!(error.to_string().contains("XML dialect 2.23"));
+    }
+
+    #[test]
+    fn main_form_refusal_names_the_form_and_the_unsupported_property() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("form-refusal");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        let descriptor = br#"<MetaDataObject version="2.22"><CommonForm uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
+        fs::write(&metadata, descriptor)?;
+        fs::write(
+            form,
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><FutureSetting/></Form>"#,
+        )?;
+        let error = super::prepare_form_body_row(
+            &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+            "",
+            &metadata,
+            descriptor,
+            &super::parse_simple_metadata_xml_properties(descriptor)?,
+            None,
+            &super::mssql_compile_axes_from_metadata_xml(descriptor)?,
+        )
+        .unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("2.22 form Item"), "{reason}");
+        assert!(reason.contains("FutureSetting"), "{reason}");
+        Ok(())
     }
 
     #[test]
