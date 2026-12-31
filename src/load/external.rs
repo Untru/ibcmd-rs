@@ -18,7 +18,7 @@ use super::{LoadError, LoadReport, ScratchScope, TreeDiff, compiled, keys_by_out
 use crate::{
     external::{export, header, rename},
     legacy_version::InfobaseConfigSourceVersion,
-    module_blob::{deflate_raw, inflate_raw},
+    module_blob::{deflate_raw, hex_sha256, inflate_raw},
 };
 
 /// Root properties the external XML leaves out, which the configuration's
@@ -32,7 +32,6 @@ const INTERNAL_ONLY: [&str; 4] = [
 
 /// `Ok(None)` when `base` is not an external object.
 pub(super) fn load_external(
-    edited: &Path,
     base: &Path,
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
@@ -97,6 +96,7 @@ pub(super) fn load_external(
         return Err(LoadError::Unsupported(unmapped));
     }
     let mut internal = TreeDiff::default();
+    let mut internal_forms = crate::mssql::FormImports::new(&scratch.0);
     for (paths, into) in [
         (&diff.changed, &mut internal.changed),
         (&diff.added, &mut internal.added),
@@ -112,8 +112,9 @@ pub(super) fn load_external(
             {
                 keys.entry(target.clone()).or_insert(key);
             }
-            let bytes =
-                fs::read(edited.join(path)).with_context(|| format!("failed to read {path}"))?;
+            let bytes = fs::read(forms.root().join(path))
+                .with_context(|| format!("failed to read {path}"))?;
+            let matched = forms.matched_module_change(path, &bytes)?;
             let bytes = if *path == root {
                 let base_xml = fs::read_to_string(scratch.0.join(&target))
                     .with_context(|| format!("the base export has no {target}"))?;
@@ -123,6 +124,9 @@ pub(super) fn load_external(
             } else {
                 internal_bytes(path, bytes, main)
             };
+            if let Some(module_changed) = matched {
+                internal_forms.record_match(&target, hex_sha256(&bytes), module_changed);
+            }
             let full = scratch.0.join(&target);
             if let Some(parent) = full.parent() {
                 fs::create_dir_all(parent).context("scratch directory")?;
@@ -145,7 +149,7 @@ pub(super) fn load_external(
         &internal,
         &keys,
         Some(super::CompileContext::External(&owner)),
-        &forms.under_folder(&scratch.0, folder),
+        &internal_forms,
     )?;
     let prefix = format!("{folder}/");
     for warning in edit.warnings {
@@ -403,6 +407,72 @@ fn entries_text(archive: &ibcmd_cf::archive::CfArchive, key: &str) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_edit_keeps_unwritable_after_in_external_forms() -> Result<()> {
+        use crate::load::{export_base, load_onto_base, with_unwritable_root};
+        use crate::test_scratch::TestScratch;
+
+        let version = InfobaseConfigSourceVersion::V2_20;
+        for (fixture, ext, name, form) in [
+            ("test_processor", "epf", "ТестОбработка", "Форма"),
+            ("test_report", "erf", "ТестОтчет", "ФормаОтчета"),
+        ] {
+            let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/external")
+                .join(fixture)
+                .join(format!("input.{ext}"));
+            let dir = TestScratch::new("external-after");
+            let tree = dir.join("source");
+            let path = format!("{name}/Forms/{form}/Ext/Form.xml");
+            let key = keys_by_output(&export_base(&base, &tree, version)?)[&path].clone();
+            let xml = fs::read_to_string(tree.join(&path))?;
+            let edited = xml.replacen(
+                "<Attributes>",
+                r#"<Events><Event name="OnOpen" callType="After">Finish</Event></Events><Attributes>"#,
+                1,
+            );
+            assert_ne!(edited, xml);
+            fs::write(tree.join(&path), edited)?;
+            let after = dir.join(format!("after.{ext}"));
+            load_onto_base(&tree, &base, &after, version).unwrap();
+            let (archive, limits) = compiled::decode_base(&after)?;
+            let stored = archive
+                .image()
+                .entries()
+                .iter()
+                .find(|entry| entry.logical_key().as_str() == key)
+                .context("missing form")?;
+            let blob = with_unwritable_root(stored.packed_payload())?;
+            let input = dir.join(format!("input.{ext}"));
+            compiled::write_edit(
+                &archive,
+                BTreeMap::from([(key.clone(), blob.clone())]),
+                &BTreeSet::new(),
+                &input,
+                limits,
+            )?;
+            let edit = dir.join("edit");
+            export_base(&input, &edit, version)?;
+            assert!(fs::read_to_string(edit.join(&path))?.contains("cfg:External"));
+            let module = format!("{name}/Ext/ObjectModule.bsl");
+            let source = fs::read_to_string(edit.join(&module))? + "\r\n// edited\r\n";
+            fs::write(edit.join(&module), &source)?;
+            let out = dir.join(format!("output.{ext}"));
+            let report = load_onto_base(&edit, &input, &out, version).unwrap();
+            assert!(report.warnings.iter().any(|warning| {
+                warning.starts_with(&path) && warning.contains("Сохранён тип вызова After")
+            }));
+            let (result, _) = compiled::decode_base(&out)?;
+            assert!(result.image().entries().iter().any(|entry| {
+                entry.logical_key().as_str() == key && entry.packed_payload() == blob
+            }));
+            let back = dir.join("back");
+            export_base(&out, &back, version)?;
+            assert_eq!(fs::read_to_string(back.join(module))?, source);
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_root_child_objects_are_not_cut_at_a_tabular_sections_own() {

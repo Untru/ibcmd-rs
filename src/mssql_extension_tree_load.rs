@@ -187,6 +187,7 @@ fn compile_tree_edit_from_export(
             .entries()
             .iter()
             .map(|entry| (entry.logical_key().as_str(), entry.packed_payload())),
+        true,
         |path| prefixes.is_empty() || under_prefixes(path, &prefixes),
     )?;
     let forms = crate::load::include_hidden_forms(input_dir, &mut diff, hidden)?;
@@ -328,10 +329,10 @@ fn compile_tree_edit_from_export(
 
     let image = proposed_image(active, &edit.rows, &edit.dropped)?;
     let mut warnings = verify(&image, &expected)?;
-    crate::mssql::merge_form_warnings(&mut warnings, edit.warnings);
-    if edit.rows.is_empty() && edit.dropped.is_empty() && warnings.is_empty() {
+    if edit.rows.is_empty() && edit.dropped.is_empty() {
         return Ok(None);
     }
+    crate::mssql::merge_form_warnings(&mut warnings, edit.warnings);
 
     let rows = image
         .entries()
@@ -1743,6 +1744,7 @@ mod tests {
             None,
         )?;
         let (archive, _) = crate::load::compiled::decode_base(&base)?;
+        let unwritable = crate::load::with_unwritable_root(&stored.blob)?;
         let active = proposed_image(
             archive.image(),
             &BTreeMap::from([(key.clone(), stored.blob)]),
@@ -1780,6 +1782,29 @@ mod tests {
                 && edit.warnings[0].contains("After")
                 && edit.warnings[0].contains("Before")
         );
+
+        let retained = proposed_image(
+            &active,
+            &BTreeMap::from([(key, unwritable)]),
+            &BTreeSet::new(),
+        )?;
+        let unchanged = Scratch::new("retained-after");
+        let report = crate::mssql_dump::extension::export_extension_image_to_source(
+            &retained,
+            &unchanged.0,
+            version,
+            None,
+        )?;
+        let edit = compile_tree_edit_from_export(
+            &unchanged.0,
+            &retained,
+            &[],
+            &unchanged.0,
+            keys_by_output(&report),
+            None,
+            |image, expected| verify_export(image, expected, version, None, None),
+        )?;
+        assert!(edit.is_none());
         Ok(())
     }
 

@@ -487,7 +487,11 @@ pub(crate) fn same_body(stored: &[u8], compiled: &[u8]) -> bool {
 /// only for single default bindings, including those on nested controls.
 /// An unrecognized envelope or command cannot establish that shortcut.
 pub(crate) fn default_handler_slots(blob: &[u8]) -> bool {
-    visit_bindings(blob, |_, _, _| {}) == Some(true)
+    handler_slot_defaults(blob) == Some(true)
+}
+
+pub(crate) fn handler_slot_defaults(blob: &[u8]) -> Option<bool> {
+    visit_bindings(blob, |_, _, _| {})
 }
 
 /// Return whether all slots are default. Never infer a slot from a failed parse.
@@ -574,7 +578,11 @@ fn named_slots(blob: &[u8]) -> Option<SlotCounts> {
 }
 
 pub(super) fn slot_warning(path: &str, stored: &[u8], compiled: Option<&[u8]>) -> Option<String> {
-    let old = named_slots(stored)?;
+    let Some(old) = named_slots(stored) else {
+        return compiled.filter(|blob| !same_body(stored, blob)).map(|_| {
+            format!("{path}: тело формы заменено. Не удалось определить прежние типы вызова обработчиков")
+        });
+    };
     let new = match compiled {
         Some(blob) => Some(named_slots(blob)?),
         None => None,
@@ -625,16 +633,20 @@ impl FormImports {
         self.matching.insert(path.into(), (digest, module_changed));
     }
 
-    /// External trees are compiled under the internal family directory.
-    /// Keep the original digest so a rewritten layout cannot use retention.
-    pub(crate) fn under_folder(&self, root: &Path, folder: &str) -> Self {
-        let mut forms = Self::new(root);
-        for (path, evidence) in &self.matching {
-            forms
-                .matching
-                .insert(format!("{folder}/{path}"), evidence.clone());
-        }
-        forms
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Check the matched external source before translating its references.
+    pub(crate) fn matched_module_change(&self, path: &str, xml: &[u8]) -> Result<Option<bool>> {
+        let Some((digest, module_changed)) = self.matching.get(path) else {
+            return Ok(None);
+        };
+        ensure!(
+            digest.eq_ignore_ascii_case(&hex_sha256(xml)),
+            "{path} changed after comparison with the base"
+        );
+        Ok(Some(*module_changed))
     }
 
     pub(super) fn finish(

@@ -104,7 +104,9 @@ use crate::sql::{
 pub mod base_free_cf;
 pub mod cf_load_stage;
 mod delta_stage;
-pub(crate) use delta_stage::{FormImports, default_handler_slots, same_body};
+pub(crate) use delta_stage::{
+    FormImports, default_handler_slots, handler_slot_defaults, same_body,
+};
 mod import_guard;
 mod incremental_object_add;
 pub(crate) use import_guard::PreparedImport;

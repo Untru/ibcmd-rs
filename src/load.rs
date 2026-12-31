@@ -481,12 +481,15 @@ pub(crate) fn hidden_forms(
         return Ok(BTreeSet::new());
     }
     let archive = packed_base(base)?;
+    let package = crate::extension::is_extension(&archive)
+        || crate::external::export::detect_in_archive(&archive)?.is_some();
     hidden_form_rows(
         keys,
         archive
             .entries()
             .iter()
             .map(|entry| (entry.name(), entry.payload())),
+        package,
         |path| selected.is_none_or(|files| files.contains(path)),
     )
 }
@@ -494,6 +497,7 @@ pub(crate) fn hidden_forms(
 pub(crate) fn hidden_form_rows<'a>(
     keys: &BTreeMap<String, String>,
     entries: impl Iterator<Item = (&'a str, &'a [u8])>,
+    package: bool,
     selected: impl Fn(&str) -> bool,
 ) -> Result<BTreeSet<String>> {
     let rows = entries.collect::<std::collections::HashMap<_, _>>();
@@ -505,7 +509,13 @@ pub(crate) fn hidden_form_rows<'a>(
         let blob = rows
             .get(key.as_str())
             .with_context(|| format!("missing form row for {path}"))?;
-        if !crate::mssql::default_handler_slots(blob) {
+        // Only main configurations already required a rebuild on an
+        // unknown layout. Packages need positive evidence of hidden slots.
+        let rebuild = match crate::mssql::handler_slot_defaults(blob) {
+            Some(defaults) => !defaults,
+            None => !package,
+        };
+        if rebuild {
             hidden.insert(path.clone());
         }
     }
@@ -995,7 +1005,6 @@ fn load_onto_base_with_context(
         };
 
         let external = external::load_external(
-            edited,
             base,
             &candidate,
             source_version,
@@ -1556,8 +1565,51 @@ pub fn keys_by_output(report: &StorageImageSourceExportReport) -> BTreeMap<Strin
     out
 }
 
+/// Mix two individually valid storage properties that the patch writer
+/// cannot preserve together. The handler slots remain readable.
+#[cfg(test)]
+pub(crate) fn with_unwritable_root(blob: &[u8]) -> Result<Vec<u8>> {
+    use ibcmd_form_schema::{
+        FormRootItemReferenceSchema as Item, FormRootPropertyBagSchema as Bag,
+    };
+
+    let plain = String::from_utf8(inflate_raw(blob)?)?;
+    let layout = crate::module_blob::parse_form_body_blob(blob)?.layout;
+    let mut fields = ibcmd_1c_text::split_1c_braced_fields(&layout, 0).context("root fields")?;
+    let count = fields[Bag::COUNT_SLOT].trim().parse::<usize>()?;
+    let additions = format!(
+        r#"{},{},{{"N",0}},{},{{"U"}}"#,
+        count + 2,
+        Item::GROUP_LIST_KEY,
+        Bag::CATALOG_STORAGE_UNDEFINED_KEY,
+    );
+    fields[Bag::COUNT_SLOT] = &additions;
+    let updated = plain.replacen(&layout, &format!("{{{}}}", fields.join(",")), 1);
+    assert_ne!(updated, plain);
+    crate::module_blob::deflate_raw(updated.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unreadable_package_slots_are_skipped_and_replacements_are_reported() -> Result<()> {
+        let path = "CommonForms/F/Ext/Form.xml";
+        let keys = keys(&[(path, "form")]);
+        let stored = crate::module_blob::deflate_raw(b"{unknown}")?;
+        let rows = [("form", stored.as_slice())];
+        assert!(hidden_form_rows(&keys, rows.into_iter(), true, |_| true)?.is_empty());
+        assert!(hidden_form_rows(&keys, rows.into_iter(), false, |_| true)?.contains(path));
+        let forms = crate::mssql::FormImports::new(Path::new("."));
+        forms.record_reset(path, &stored, &stored);
+        assert!(forms.warnings_for(|_| true).is_empty());
+        let replacement = crate::module_blob::deflate_raw(b"{different}")?;
+        forms.record_reset(path, &stored, &replacement);
+        let warnings = forms.warnings_for(|_| true);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with(path) && warnings[0].contains("заменено"));
+        Ok(())
+    }
+
     #[test]
     fn package_form_projection_preserves_distinct_slots_and_unrelated_values() {
         let root = crate::test_scratch::TestScratch::new("load-handler-slots");
