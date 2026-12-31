@@ -2,12 +2,15 @@ use super::fixture;
 use crate::{
     Cell::{Binary, Null, Number, String as Text},
     Error, Field, FieldKind, FileDb, IndexDefinition, IndexField, Mutation, ReadLimits, Row,
-    TableDefinition, backup_file, data_file, index,
+    TableDefinition, backup_file, blob, data_file,
+    general::append::plan,
+    index,
     object::Object,
     open_for_write, open_for_write_with_limits,
     pager::Pager,
+    test_scratch::TestScratch,
 };
-use std::{fs, io::Read, path::Path};
+use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
 fn field(name: &str, kind: FieldKind, length: u32) -> Field {
     Field {
@@ -326,6 +329,61 @@ fn unique_conflict_rejects_the_session_and_success_shares_one_backup() {
 }
 
 #[test]
+fn copy_rejects_a_self_consistent_plan_with_wrong_values_or_index_routes() {
+    let path = fixture();
+    let mut def = definition("READBACK");
+    def.fields.push(field("ALT", FieldKind::Binary, 256));
+    let with_alt = |id| {
+        let mut value = row(id);
+        value.push(Binary(vec![0xff; 256]));
+        value
+    };
+    let initial: Vec<_> = (1..=320).map(with_alt).collect();
+    define(&path, &def, &initial);
+    let original = fs::read(data_file(&path)).unwrap();
+    let backup = fs::read(backup_file(&path)).unwrap();
+    let mut incoming = with_alt(0);
+    incoming[2] = Binary(vec![0x5a; 500]);
+    let table = def.name.as_str();
+    let rows = std::slice::from_ref(&incoming);
+    for fault in ["record", "blob", "index"] {
+        let session = open_for_write(&path).unwrap();
+        let mut schema = session.tables[table].clone();
+        let mut planned = incoming.clone();
+        // Every dirty page will match its plan. Only the logical checks
+        // against the requested row and the original schema can fail.
+        match fault {
+            "record" => planned[1] = Number("2".into()),
+            "blob" => planned[2] = Binary(vec![0x5b; 500]),
+            // Route the last index right instead of left, keeping the
+            // same width and leaving all record bytes correct.
+            _ => schema.indexes[1].fields[0].name = "ALT".into(),
+        }
+        let bad = plan(
+            &mut session.pager(&session.file).unwrap(),
+            &schema,
+            &[planned],
+            session.collation,
+        )
+        .unwrap();
+        let work = session.path.with_file_name(format!("bad-{fault}"));
+        let mut copy = session.paths.create_new(&work, true).unwrap();
+        let error = session
+            .write_mutation_copy(
+                &[Mutation::Append { table, rows }],
+                BTreeMap::from([(table, bad)]),
+                &mut copy,
+                &backup_file(&path),
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(error, Error::Corrupt(reason) if reason.contains(fault)));
+    }
+    assert_eq!(fs::read(data_file(&path)).unwrap(), original);
+    assert_eq!(fs::read(backup_file(&path)).unwrap(), backup);
+}
+
+#[test]
 fn unknown_leaf_packing_is_refused_before_publication() {
     let path = fixture();
     let def = definition("BADLEAF");
@@ -364,18 +422,161 @@ fn unknown_leaf_packing_is_refused_before_publication() {
     assert_eq!(fs::read(file).unwrap(), before);
 }
 
+fn native_fixture(locale: &str) -> TestScratch {
+    let path = fixture();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../src/resources/file-infobase/{locale}-854-empty.1CD.gz"
+    ));
+    let mut image = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(source).unwrap())
+        .read_to_end(&mut image)
+        .unwrap();
+    fs::write(data_file(&path), image).unwrap();
+    path
+}
+
+fn storage_row(id: u32, len: usize) -> Row {
+    let mut key = vec![0; 20];
+    key[..4].copy_from_slice(&id.to_be_bytes());
+    vec![
+        Binary(key),
+        Number("1".into()),
+        Number(len.to_string()),
+        Number(len.to_string()),
+        Binary(vec![0xa5; len]),
+    ]
+}
+
+#[test]
+fn native_leaves_split_and_the_next_append_routes_through_both_roots() {
+    let path = native_fixture("ru");
+    let table = "METADATABLOBSTORAGE";
+    let mut expected = FileDb::open(&path).unwrap().rows(table).unwrap();
+    let batch: Vec<_> = (0..600).map(|i| storage_row(2 * i, blob::DATA)).collect();
+    append(&path, table, &batch);
+    expected.extend(batch);
+    // The odd ID sorts inside a leaf. The repeated type sorts by record.
+    let extra = storage_row(1, 0);
+    append(&path, table, std::slice::from_ref(&extra));
+    expected.push(extra);
+    let mut db = FileDb::open(&path).unwrap();
+    assert_eq!(db.rows(table).unwrap(), expected);
+    assert_eq!(db.verify_table_indexes(table).unwrap(), 2 * expected.len());
+    let data = indexes(&mut db, table);
+    for slot in 0..2 {
+        assert!(check_levels(&data, db.page_size(), slot) > 0);
+    }
+}
+
+#[test]
+fn native_blob_ends_on_a_full_fat_page_then_grows_by_two_whole_blocks() {
+    let path = native_fixture("en");
+    let table = "METADATABLOBSTORAGE";
+    let mut db = FileDb::open(&path).unwrap();
+    let ps = db.page_size();
+    let header = db.table(table).unwrap().blob_page;
+    let original = db.rows(table).unwrap();
+    let old = Object::open(&mut db.pager, header).unwrap();
+    let mut free = [0; 4];
+    old.read_at(&mut db.pager, 0, &mut free).unwrap();
+    assert_eq!(free, [0; 4]);
+    let boundary = 2 * (ps / 4) * ps;
+    let blocks = (boundary - old.len as usize) / blob::BLOCK;
+    drop(db);
+    let first = storage_row(0, blocks * blob::DATA);
+    append(&path, table, std::slice::from_ref(&first));
+    let word = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+    let mut db = FileDb::open(&path).unwrap();
+    let full = db.pager.read_page(header).unwrap();
+    assert_eq!(
+        Object::open(&mut db.pager, header).unwrap().len,
+        boundary as u64
+    );
+    assert_eq!(word(&full, 28), word(&full, 24) + 1);
+    assert_eq!(word(&full, 32), 0);
+    // Two adjacent FAT pages form one run, as in the native measurements.
+    assert_eq!(word(&full, 12), 1);
+    drop(db);
+    let second = storage_row(1, 2 * blob::DATA);
+    append(&path, table, std::slice::from_ref(&second));
+    let mut db = FileDb::open(&path).unwrap();
+    let grown = db.pager.read_page(header).unwrap();
+    assert_eq!(&grown[24..32], &full[24..32]);
+    assert!(word(&grown, 32) > word(&grown, 28) + 1);
+    assert_eq!(word(&grown, 12), 2);
+    let object = Object::open(&mut db.pager, header).unwrap();
+    assert_eq!(object.len as usize, boundary + 2 * blob::BLOCK);
+    assert_eq!(&db.rows(table).unwrap()[original.len()..], &[first, second]);
+    drop(db);
+
+    // Earlier versions of this writer stored the FAT page count: still accepted.
+    {
+        let mut pager = Pager::new(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(data_file(&path))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut page = pager.read_page(header).unwrap();
+        page[12..16].copy_from_slice(&3u32.to_le_bytes());
+        pager.write_page(header, &page).unwrap();
+        pager.sync().unwrap();
+    }
+
+    // Replacement retains the allocation even when fewer blocks are live.
+    open_for_write(&path)
+        .unwrap()
+        .mutate(&[Mutation::Rows {
+            table,
+            rows: &original,
+        }])
+        .unwrap();
+    let file = data_file(&path);
+    {
+        let mut pager = Pager::new(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&file)
+                .unwrap(),
+        )
+        .unwrap();
+        let rewritten = pager.read_page(header).unwrap();
+        assert_eq!(word(&rewritten, 12), 2);
+        let last = word(&rewritten, 32);
+        let mut fat = pager.read_page(last).unwrap();
+        assert_eq!(word(&fat, 4), 0);
+        fat[4..8].copy_from_slice(&header.to_le_bytes());
+        pager.write_page(last, &fat).unwrap();
+        pager.sync().unwrap();
+    }
+    let before = fs::read(&file).unwrap();
+    let incoming = [storage_row(2, blob::DATA)];
+    for mutation in [
+        Mutation::Append {
+            table,
+            rows: &incoming,
+        },
+        Mutation::Rows {
+            table,
+            rows: &original,
+        },
+    ] {
+        let error = open_for_write(&path)
+            .unwrap()
+            .mutate(&[mutation])
+            .unwrap_err();
+        assert!(error.to_string().contains("FAT tail"));
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+}
+
 #[test]
 fn native_compact_leaves_and_reference_keys_in_both_locales() {
     for locale in ["en", "ru"] {
-        let path = fixture();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../src/resources/file-infobase/{locale}-854-empty.1CD.gz"
-        ));
-        let mut image = Vec::new();
-        flate2::read::GzDecoder::new(fs::File::open(source).unwrap())
-            .read_to_end(&mut image)
-            .unwrap();
-        fs::write(data_file(&path), image).unwrap();
+        let path = native_fixture(locale);
         let table = "METADATABLOBSTORAGE";
         let mut db = FileDb::open(&path).unwrap();
         let refs = "METADATAGENERATIONREFS";

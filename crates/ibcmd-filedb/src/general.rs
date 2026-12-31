@@ -474,6 +474,18 @@ fn encode<'a>(field: &Field, cell: &'a Cell, target: &mut [u8]) -> Result<Option
     Ok(None)
 }
 
+fn canonical_cell(cell: &Cell, field: &Field) -> Result<Cell> {
+    Ok(match cell {
+        Number(value) if field.kind == FieldKind::Numeric => {
+            Number(decimal_text(&decimal_bytes(value, field)?, field)?)
+        }
+        String(value) if field.kind == FieldKind::FixedString => {
+            String(value.trim_end_matches(' ').to_owned())
+        }
+        other => other.clone(),
+    })
+}
+
 fn canonical(rows: &[Row], table: &Table) -> Result<Vec<Row>> {
     rows.iter()
         .map(|row| {
@@ -485,17 +497,7 @@ fn canonical(rows: &[Row], table: &Table) -> Result<Vec<Row>> {
             }
             row.iter()
                 .zip(&table.fields)
-                .map(|(cell, field)| {
-                    Ok(match cell {
-                        Number(value) if field.kind == FieldKind::Numeric => {
-                            Number(decimal_text(&decimal_bytes(value, field)?, field)?)
-                        }
-                        String(value) if field.kind == FieldKind::FixedString => {
-                            String(value.trim_end_matches(' ').to_owned())
-                        }
-                        other => other.clone(),
-                    })
-                })
+                .map(|(cell, field)| canonical_cell(cell, field))
                 .collect()
         })
         .collect()

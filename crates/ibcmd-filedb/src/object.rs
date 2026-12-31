@@ -10,7 +10,7 @@
 //! |        |      | holds pages of `page_size/4` data page numbers         |
 //! | 4      | 4    | change counter                                         |
 //! | 8      | 4    | length-change counter                                  |
-//! | 12     | 4    | number of second-level pages when the fat level is 1   |
+//! | 12     | 4    | observed FAT page run count, 0 for direct addressing   |
 //! | 16     | 8    | object length in bytes                                 |
 //! | 24     | …    | page numbers, `(page_size - 24) / 4` of them, 0 = none |
 
@@ -211,6 +211,44 @@ impl Object {
         Ok(buf)
     }
 
+    // All measured two-level objects match this count in header order.
+    // The writer allocates data first, then a contiguous group of FAT pages.
+    // Only the length determines how many page numbers to follow.
+    fn fat_runs(&self) -> u32 {
+        self.tables
+            .chunk_by(|a, b| a.checked_add(1) == Some(*b))
+            .count() as u32
+    }
+
+    fn check_allocation(&self, pager: &mut Pager<'_>) -> Result<()> {
+        let header = pager.read_page(self.header_page)?;
+        let used = if self.fat == 0 {
+            self.pages.len()
+        } else {
+            self.tables.len()
+        };
+        // Earlier versions of this writer stored the number of FAT pages here.
+        // Their bases stay writable; the next write stores the measured value.
+        let known = [self.fat_runs(), self.tables.len() as u32];
+        if known
+            .iter()
+            .all(|value| header[12..16] != value.to_le_bytes())
+            || header[HEADER + used * 4..].iter().any(|&byte| byte != 0)
+        {
+            return Err(corrupt("unknown object allocation header"));
+        }
+        let remainder = self.pages.len() % (pager.page_size() / 4);
+        if remainder != 0
+            && let Some(&last) = self.tables.last()
+            && pager.read_page(last)?[remainder * 4..]
+                .iter()
+                .any(|&byte| byte != 0)
+        {
+            return Err(corrupt("nonempty FAT tail beyond object length"));
+        }
+        Ok(())
+    }
+
     /// Replaces the whole content. The object never shrinks: the caller keeps
     /// the space it no longer uses inside the content (free record and free
     /// block chains), as the platform itself does after `config apply`.
@@ -225,6 +263,7 @@ impl Object {
                 content.len()
             )));
         }
+        self.check_allocation(pager)?;
         let ps = pager.page_size();
         let need = content.len().div_ceil(ps);
         while self.pages.len() < need {
@@ -268,7 +307,6 @@ impl Object {
             for (i, p) in pages.iter().enumerate() {
                 header[HEADER + i * 4..HEADER + i * 4 + 4].copy_from_slice(&p.to_le_bytes());
             }
-            header[12..16].copy_from_slice(&0u32.to_le_bytes());
         } else {
             self.fat = 1;
             let per = ps / 4;
@@ -293,11 +331,11 @@ impl Object {
                 header[HEADER + t * 4..HEADER + t * 4 + 4]
                     .copy_from_slice(&self.tables[t].to_le_bytes());
             }
-            header[12..16].copy_from_slice(&(table_count as u32).to_le_bytes());
         }
         header[2..4].copy_from_slice(&self.fat.to_le_bytes());
         header[4..8].copy_from_slice(&self.counter.to_le_bytes());
         header[8..12].copy_from_slice(&self.length_counter.to_le_bytes());
+        header[12..16].copy_from_slice(&self.fat_runs().to_le_bytes());
         header[16..24].copy_from_slice(&self.len.to_le_bytes());
         pager.write_page(self.header_page, &header)
     }
