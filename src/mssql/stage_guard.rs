@@ -1112,7 +1112,9 @@ fn compare_import_content(
             }
             let mut losses = Vec::new();
             let normalized = normalize_import_xml(relative, tree, Some(&mut losses));
-            let difference = if state == normalized.as_ref() {
+            let difference = if state == normalized.as_ref()
+                || ibcmd_xml::equal_ignoring_source_formatting(state, &normalized)
+            {
                 None
             } else {
                 compare_xml(state, &normalized)
