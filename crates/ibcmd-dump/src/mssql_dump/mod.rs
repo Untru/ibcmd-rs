@@ -5784,7 +5784,25 @@ fn dump_table_rows_streamed(
                 };
                 Some(incremental::ConfigurationNames { rows, parts })
             });
-            let selection = plan.select_for_export(&current, names.as_ref(), source_version)?;
+            let mut selection = plan.select_for_export(&current, names.as_ref(), source_version)?;
+            if let Some(names) = &names {
+                plan.refresh_references(
+                    &mut selection,
+                    incremental::ReferenceInputs {
+                        output_dir,
+                        names,
+                        descriptors: &metadata_texts_by_file_name,
+                        predefined: if form_predefined_rows.is_empty() {
+                            &rows
+                        } else {
+                            &form_predefined_rows
+                        },
+                        assets: &source_assets,
+                        headers: &headers,
+                    },
+                    |ids| fetch_binary_rows(sql, database, table, ids, false),
+                )?;
+            }
             // Native refusal must precede even creating the output directory.
             if plan.is_native() {
                 incremental::prepare_output_dir(output_dir)?;

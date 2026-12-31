@@ -19169,6 +19169,10 @@ pub mod metadata_storage_facts {
     /// Stored type UUID of a style border value.
     pub const STYLE_BORDER_TYPE_UUID: &str = "4d10ca00-111a-4d43-9c96-92cd773716de";
 
+    /// The root and item elements of a Designer predefined-data document.
+    pub const PREDEFINED_DATA_TAG: &str = "PredefinedData";
+    pub const PREDEFINED_ITEM_TAG: &str = "Item";
+
     /// XML tag of an attribute inside an owner's child collection.
     pub const ATTRIBUTE_TAG: &str = "Attribute";
 
