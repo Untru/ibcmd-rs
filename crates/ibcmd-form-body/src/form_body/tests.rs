@@ -822,6 +822,7 @@ fn parses_platform_before_load_user_settings_event_identifier() {
         Some(FormBodyEvent {
             name: "BeforeLoadUserSettingsAtServer".to_string(),
             handler: "HandlerA".to_string(),
+            stored_code: None,
             call_type: None,
         })
     );
@@ -840,6 +841,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
         Some(FormBodyEvent {
             name: "OnUpdateUserSettingSetAtServer".to_string(),
             handler: "RootHandler".to_string(),
+            stored_code: None,
             call_type: None,
         })
     );
@@ -848,6 +850,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
         Some(FormBodyEvent {
             name: EVENT_ID.to_string(),
             handler: "RootHandler".to_string(),
+            stored_code: None,
             call_type: None,
         })
     );
@@ -859,6 +862,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
         vec![FormBodyEvent {
             name: "OnUpdateUserSettingSetAtServer".to_string(),
             handler: "TableHandler".to_string(),
+            stored_code: None,
             call_type: None,
         }]
     );
@@ -867,6 +871,7 @@ fn parses_platform_update_user_settings_event_for_root_and_table_records() {
         vec![FormBodyEvent {
             name: "OnUpdateUserSettingSetAtServer".to_string(),
             handler: "TableHandler".to_string(),
+            stored_code: None,
             call_type: None,
         }]
     );
@@ -4646,7 +4651,7 @@ fn formatter_spells_the_call_type_the_model_carries() {
     // `adopted/form_events`); a handler without one is written as before.
     let command = FormCommand {
         use_rights: None,
-        call_type: Some("Before"),
+        spells_call_types: true,
         id: "1".to_string(),
         reference_uuid: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa".to_string(),
         name: "Команда".to_string(),
@@ -4656,9 +4661,11 @@ fn formatter_spells_the_call_type_the_model_carries() {
         picture_load_transparent: false,
         picture_transparent_pixel: None,
         shortcut: None,
-        action: "КомандаВыполнить".to_string(),
-        extra_actions: Vec::new(),
-        stored_action_call_type: None,
+        slots: FormHandlerSlots::without_after(Some((
+            FormCommandActionCallType::Before,
+            "КомандаВыполнить".to_string(),
+        ))),
+        trailing_actions: Vec::new(),
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,
@@ -4668,11 +4675,13 @@ fn formatter_spells_the_call_type_the_model_carries() {
         FormBodyEvent {
             name: "BeforeClose".to_string(),
             handler: "Расш_ПередЗакрытиемВместо".to_string(),
+            stored_code: None,
             call_type: Some("Override"),
         },
         FormBodyEvent {
             name: "OnOpen".to_string(),
             handler: "ПриОткрытии".to_string(),
+            stored_code: None,
             call_type: None,
         },
     ];
@@ -4708,15 +4717,23 @@ fn formatter_spells_the_call_type_the_model_carries() {
 fn adopted_primary_command_action_uses_call_type_from_slot_sixteen() {
     let prefix = r#"{9,{10,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,1,"#;
     let adoption = crate::form_extension::FormAdoption {
-        call_types: Default::default(),
+        stored_events: Vec::new(),
+        event_blocks: Default::default(),
         command_call_type: Some("Before"),
         base_form: None,
     };
-    for (suffix, expected) in [("3,0,1}", "ChangeAndValidate"), ("0,0,1}", "Before")] {
+    for (suffix, expected) in [
+        ("3,0,1}", FormCommandActionCallType::ChangeAndValidate),
+        ("0,0,1}", FormCommandActionCallType::Before),
+    ] {
         let command = parse_form_command(&format!("{prefix}{suffix}"), &BTreeMap::new()).unwrap();
         let mut commands = [command];
         adoption.mark(&mut [], None, &mut [], &mut commands);
-        assert_eq!(commands[0].call_type, Some(expected));
+        assert_eq!(
+            commands[0].slots.primary().map(|(call_type, _)| call_type),
+            Some(expected)
+        );
+        assert!(commands[0].spells_call_types);
         assert_eq!(commands[0].representation, None);
     }
 }
@@ -4725,7 +4742,7 @@ fn adopted_primary_command_action_uses_call_type_from_slot_sixteen() {
 fn formatter_emits_form_command_children_in_native_order() {
     let commands = [FormCommand {
         use_rights: None,
-        call_type: None,
+        spells_call_types: false,
         id: "1".to_string(),
         reference_uuid: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa".to_string(),
         name: "ЗаписатьИЗакрыть".to_string(),
@@ -4735,9 +4752,11 @@ fn formatter_emits_form_command_children_in_native_order() {
         picture_load_transparent: false,
         picture_transparent_pixel: None,
         shortcut: None,
-        action: "ЗаписатьИЗакрытьВыполнить".to_string(),
-        extra_actions: Vec::new(),
-        stored_action_call_type: None,
+        slots: FormHandlerSlots::without_after(Some((
+            FormCommandActionCallType::Before,
+            "ЗаписатьИЗакрытьВыполнить".to_string(),
+        ))),
+        trailing_actions: Vec::new(),
         representation: Some("TextPicture"),
         functional_options: vec!["FunctionalOption.ИспользоватьФункцию".to_string()],
         modifies_saved_data: Some(true),
@@ -4992,6 +5011,54 @@ fn suppresses_document_field_defaults_and_restores_html_typed_events() {
     let html_xml = format_form_child_items_xml(&[html], 1);
     assert!(!html_xml.contains("<Height>10</Height>"));
     assert!(html_xml.contains(r#"<Event name="OnClick">DocumentClicked</Event>"#));
+}
+
+#[test]
+fn calendar_selection_survives_an_unbound_foreign_event() {
+    let selection = "2feb1ee9-b750-4352-bb4c-67ba1c608dc6";
+    let drag = "6d4d6747-a823-4f61-ab31-a426572f2c6c";
+    let mut options = document_field_option_fields_for_test("8");
+    options[14] = format!(r#"{{2,{selection},"Sel",{drag},"",1,0,{selection},2,1,{drag},0,1}}"#);
+    let record = document_field_record_with_options_for_test(
+        "8",
+        "{1,0}",
+        format!("{{{}}}", options.join(",")),
+    );
+    let read = |raw: &str| {
+        parse_form_child_item_with_attrs(
+            raw,
+            None,
+            None,
+            &BTreeMap::from([("5".to_string(), "Payload".to_string())]),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap()
+    };
+    let mut calendar = read(&record);
+    let adoption = crate::adoption_without_base_form(&record).unwrap();
+    assert_eq!(adoption.stored_events.len(), 1);
+    adoption.mark_events(&calendar.name, &mut calendar.events);
+    let xml = format_form_child_items_xml(&[calendar], 1);
+    assert_eq!(xml.matches("<Event ").count(), 1);
+    assert!(
+        xml.contains(r#"<Event name="Selection" callType="Override">Sel</Event>"#),
+        "{xml}"
+    );
+    for invalid in [
+        format!("{selection},0,1"),
+        format!(r#"{drag},0,2,"Bound",1"#),
+    ] {
+        assert!(
+            read(&record.replace(&format!("{drag},0,1"), &invalid))
+                .events
+                .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -6090,16 +6157,19 @@ fn extracts_input_field_input_hint_from_extended_options_bag36() {
             FormBodyEvent {
                 name: "OnChange".to_string(),
                 handler: "ОтборСрокВыполненияПриИзменении".to_string(),
+                stored_code: Some(0),
                 call_type: None,
             },
             FormBodyEvent {
                 name: "Clearing".to_string(),
                 handler: "ОтборСрокВыполненияОчистка".to_string(),
+                stored_code: Some(0),
                 call_type: None,
             },
             FormBodyEvent {
                 name: "ChoiceProcessing".to_string(),
                 handler: "ОтборСрокВыполненияОбработкаВыбора".to_string(),
+                stored_code: Some(0),
                 call_type: None,
             },
         ]
@@ -6659,6 +6729,7 @@ fn keeps_nested_auto_command_bar_controls_and_table_order() {
     table.events.push(FormBodyEvent {
         name: "Selection".to_string(),
         handler: "RowsSelection".to_string(),
+        stored_code: None,
         call_type: None,
     });
 
@@ -9580,7 +9651,11 @@ fn extracts_a_form_command_whose_only_action_is_a_later_binding() {
 
     assert_eq!(command.id, "5");
     assert_eq!(command.name, "ЗаполнитьОтборПоДокументу");
-    assert_eq!(command.action, "Расш1_ЗаполнитьОтборПоДокументуПосле");
+    assert!(command.slots.primary().is_none());
+    assert_eq!(
+        command.slots.after().map(String::as_str),
+        Some("Расш1_ЗаполнитьОтборПоДокументуПосле")
+    );
     assert!(command.picture_ref.is_none());
 }
 
@@ -9592,6 +9667,19 @@ fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
     let refs = BTreeMap::new();
     let admitted = |raw: &str| parse_initial_form_command(raw, &refs).is_some();
     assert!(admitted(classic));
+    for raw in [classic, &modern] {
+        let with = |pair: &str| raw.replace(r#""AfterHandler",1"#, pair);
+        assert!(admitted(&with(r#""",0"#)));
+        for pair in [
+            r#""",1"#,
+            r#""",2"#,
+            r#"" " ,0"#,
+            r#""" "extra",0"#,
+            r#""Named",0"#,
+        ] {
+            assert!(!admitted(&with(pair)), "{pair}");
+        }
+    }
     for (from, to) in [
         (r#",2,0,"AfterHandler""#, r#",2,999,"AfterHandler""#),
         (r#""AfterHandler""#, r#""AfterHandler" "extra""#),
@@ -9604,7 +9692,8 @@ fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
     }
     assert!(parse_form_command(&format!("{prefix}}}"), &refs).is_some());
     let command = parse_initial_form_command(&modern, &refs).unwrap();
-    assert_eq!(command.extra_actions, ["AfterHandler"]);
+    assert!(command.slots.after().is_none());
+    assert_eq!(command.trailing_actions, ["AfterHandler"]);
     assert!(command.current_row_use.is_none());
     for suffix in ["", ",1", ",1,0,0", ",1,3", ",3,1", ",1,{0}"] {
         assert!(!admitted(&format!("{prefix}{suffix}}}")), "{suffix}");
@@ -9614,16 +9703,57 @@ fn strict_command_distinguishes_revision_tails_from_extra_bindings() {
 }
 
 #[test]
+fn unmeasured_command_bindings_keep_the_default_call_type() {
+    let classic = r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,3,"Later",1,0,2}"#;
+    for raw in [
+        classic.replacen("{9,", "{11,", 1),
+        classic.replace(r#"2,3,"Later""#, r#"3,2,"Extra",1,"Later""#),
+        classic.replace(r#"2,3,"Later""#, r#"3,3,"Extra",1,"Later""#),
+        classic.replace(r#"2,3,"Later""#, r#"2,0,"Later" "suffix""#),
+    ] {
+        for record in [raw.replace("RunHandler", ""), raw] {
+            let mut command = parse_form_command(&record, &BTreeMap::new()).unwrap();
+            command.spells_call_types = true;
+            assert_eq!(command.action_elements()[0].0, Some("Before"), "{record}");
+            assert!(command.slots.after().is_none());
+        }
+    }
+    let single = classic
+        .replacen("{9,", "{11,", 1)
+        .replace(r#"2,3,"Later",1"#, "1,3");
+    let command = parse_form_command(&single, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        command.slots.primary().unwrap().0,
+        FormCommandActionCallType::ChangeAndValidate
+    );
+}
+
+#[test]
 fn extracts_primary_and_later_form_command_actions() {
     let command = parse_form_command(
         r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#,
         &BTreeMap::new(),
     )
     .expect("primary and later action bindings");
-    assert_eq!(command.action, "RunHandler");
-    assert_eq!(command.extra_actions, ["AfterHandler"]);
+    assert_eq!(
+        command
+            .slots
+            .primary()
+            .map(|(call_type, handler)| (call_type, handler.as_str())),
+        Some((FormCommandActionCallType::Before, "RunHandler"))
+    );
+    assert_eq!(
+        command.slots.after().map(String::as_str),
+        Some("AfterHandler")
+    );
+    assert!(command.trailing_actions.is_empty());
 }
 
+/// The platform stores one later binding (`handler-slots` fixture: `count` is
+/// `1 + number of After handlers`), so a record with more of them is not a
+/// shape it writes. It keeps the shape it was published in: the first later
+/// handler fills the empty primary slot and the rest follow as plain
+/// `<Action>` elements.
 #[test]
 fn promotes_the_first_later_action_and_keeps_the_remaining_bindings() {
     let command = parse_form_command(
@@ -9631,8 +9761,15 @@ fn promotes_the_first_later_action_and_keeps_the_remaining_bindings() {
         &BTreeMap::new(),
     )
     .expect("later action bindings");
-    assert_eq!(command.action, "FirstHandler");
-    assert_eq!(command.extra_actions, ["SecondHandler"]);
+    assert_eq!(
+        command
+            .slots
+            .primary()
+            .map(|(call_type, handler)| (call_type, handler.as_str())),
+        Some((FormCommandActionCallType::Before, "FirstHandler"))
+    );
+    assert_eq!(command.slots.after(), None);
+    assert_eq!(command.trailing_actions, ["SecondHandler"]);
 }
 
 #[test]
@@ -9640,7 +9777,8 @@ fn adopted_command_actions_restore_after_and_override_from_native_bindings() {
     // The native CancelAcceptance and ImportFromExternalFile action tuples
     // from localization-mr1482.cfe (BER710, 8.3.27).
     let adoption = crate::form_extension::FormAdoption {
-        call_types: Default::default(),
+        stored_events: Vec::new(),
+        event_blocks: Default::default(),
         command_call_type: Some("Before"),
         base_form: None,
     };
@@ -9658,17 +9796,25 @@ fn adopted_command_actions_restore_after_and_override_from_native_bindings() {
     ];
     for (record, handler, expected) in records {
         let command = parse_form_command(record, &BTreeMap::new()).unwrap();
-        assert_eq!(command.action, handler);
-        assert!(command.extra_actions.is_empty());
-        assert_eq!(command.call_type, None);
+        assert!(!command.spells_call_types);
+        assert_eq!(command.action_elements(), [(None, handler)]);
         let mut commands = [command];
         adoption.mark(&mut [], None, &mut [], &mut commands);
-        assert_eq!(commands[0].call_type, Some(expected));
+        assert!(commands[0].spells_call_types);
+        // Each slot spells its own call type: the record's code for the
+        // primary slot, `After` for the second one (fixture
+        // `handler-slots/native.json`, any extension command with an `After`
+        // handler: `export` spells it `After` even when the form's own
+        // command call type is `Before`).
+        assert_eq!(commands[0].action_elements(), [(Some(expected), handler)]);
 
         let template_record = record.replacen("{9,", "{11,", 1);
         let mut template = [parse_form_command(&template_record, &BTreeMap::new()).unwrap()];
         adoption.mark(&mut [], None, &mut [], &mut template);
-        assert_eq!(template[0].call_type, Some("Before"));
+        // The template layout stores no `Override` and keeps the shape it was
+        // published in: its later binding fills the empty primary slot, which
+        // spells the form's own default, `Before`.
+        assert_eq!(template[0].action_elements(), [(Some("Before"), handler)]);
     }
 }
 
@@ -9725,19 +9871,180 @@ fn extracts_every_binding_of_a_repeatedly_bound_form_item_event() {
 }
 
 #[test]
+fn older_child_records_keep_each_named_binding_and_its_code() {
+    let id = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
+    for (head, first, tail, second) in [
+        (0, "Before", 2, "Override"),
+        (0, "Before", 3, "ChangeAndValidate"),
+        (1, "After", 0, "Before"),
+    ] {
+        let block = format!(r#"{{1,{id},"First",1,0,{id},{head},2,"Second",{tail}}}"#);
+        let mut events = parse_form_child_item_event_fields(&[&block], true);
+        crate::adoption_without_base_form(&block)
+            .unwrap()
+            .mark_events("Field", &mut events);
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.handler.as_str(), e.call_type))
+                .collect::<Vec<_>>(),
+            [("First", Some(first)), ("Second", Some(second))]
+        );
+    }
+}
+
+#[test]
+fn cleared_after_leaves_only_the_root_primary() {
+    let id = "3ccc650e-f631-4cae-8e33-3eaac610b5f9";
+    for (code, mode, later) in [
+        (0, "Before", 0),
+        (2, "Override", 0),
+        (2, "Override", 1),
+        (2, "Override", 2),
+        (3, "ChangeAndValidate", 0),
+    ] {
+        let block = format!(r#"{{1,{id},"Keep",1,0,{id},{code},2,"",{later}}}"#);
+        for base in [false, true] {
+            let mut adoption = crate::adoption_without_base_form(&block).unwrap();
+            if base {
+                adoption.base_form = Some(crate::FormBaseForm {
+                    version: "2.20",
+                    children: String::new(),
+                });
+            }
+            let mut events = extract_form_body_events(&[&block], None);
+            adoption.mark(&mut events, None, &mut [], &mut []);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].name, "OnOpen");
+            assert_eq!(events[0].handler, "Keep");
+            assert_eq!(events[0].stored_code, Some(code));
+            assert_eq!(events[0].call_type, Some(mode));
+        }
+    }
+}
+
+#[test]
+fn pages_keeps_the_primary_when_after_was_cleared() {
+    let id = "526c501f-ed3f-4db4-8731-fd0324707501";
+    let schema = FormChildItemEventCollectionSchema::from_pages_layout(
+        "22",
+        30,
+        "Pages",
+        Some("3"),
+        &["3", "1", "{}", "2", "0"],
+    )
+    .unwrap();
+    for code in [0, 2, 3] {
+        let block = format!(r#"{{1,{id},"Keep",1,0,{id},{code},2,"",0}}"#);
+        let fields = split_1c_braced_fields(&block, 0).unwrap();
+        let events = parse_form_schema_backed_event_record(schema, &fields);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name, "OnCurrentPageChange");
+        assert_eq!(events[0].handler, "Keep");
+        assert_eq!(events[0].stored_code, Some(code));
+
+        let field = block.replace(id, "fe115cc8-9e33-4684-a166-bd5136fe7a9f");
+        let events = parse_form_child_item_event_fields(&[&field], true);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stored_code, Some(code));
+    }
+}
+
+#[test]
+fn empty_later_handlers_do_not_hide_the_next_binding() {
+    let root = "3ccc650e-f631-4cae-8e33-3eaac610b5f9";
+    let field = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
+    let pages = "526c501f-ed3f-4db4-8731-fd0324707501";
+    let schema = FormChildItemEventCollectionSchema::from_pages_layout(
+        "22",
+        30,
+        "Pages",
+        Some("3"),
+        &["3", "1", "{}", "2", "0"],
+    )
+    .unwrap();
+    for (primary, empty) in [(0, 0), (2, 1), (3, 2)] {
+        let block = |id| format!(r#"{{1,{id},"A",1,0,{id},{primary},3,"",{empty},"B",1}}"#);
+        let page_block = block(pages);
+        let fields = split_1c_braced_fields(&page_block, 0).unwrap();
+        for events in [
+            extract_form_body_events(&[&block(root)], None),
+            parse_form_child_item_event_fields(&[&block(field)], true),
+            parse_form_schema_backed_event_record(schema, &fields),
+        ] {
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|e| (e.handler.as_str(), e.stored_code))
+                    .collect::<Vec<_>>(),
+                [("A", Some(primary)), ("B", Some(1))]
+            );
+        }
+    }
+}
+
+#[test]
+fn child_bindings_keep_their_own_codes_with_shared_handlers() {
+    for (id, name) in [
+        ("1960479b-4d89-4eba-8b39-0aa802020558", "StartChoice"),
+        ("b50dc41b-c15a-4ebe-a17f-d01e51c47de6", "Clearing"),
+        ("b3c10170-c5ff-4cba-b537-679e1c872b45", "OnStartEdit"),
+        ("11707a99-4eb9-4373-bc8c-84891483a034", "Click"),
+    ] {
+        let block = format!(r#"{{1,{id},"Shared",1,0,{id},0,2,"Shared",1}}"#);
+        let mut events = parse_form_child_item_event_fields(&[&block], true);
+        assert!(!format_form_events_xml(&events, 0).contains("callType"));
+        crate::adoption_without_base_form(&block).unwrap().mark(
+            &mut events,
+            None,
+            &mut [],
+            &mut [],
+        );
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.name.as_str(), e.call_type))
+                .collect::<Vec<_>>(),
+            [(name, Some("Before")), (name, Some("After"))]
+        );
+    }
+}
+
+#[test]
+fn strict_options_keep_the_primary_and_after_codes() {
+    let id = "526c501f-ed3f-4db4-8731-fd0324707501";
+    let schema = FormChildItemEventCollectionSchema::from_pages_layout(
+        "22",
+        30,
+        "Pages",
+        Some("3"),
+        &["3", "1", "{}", "2", "0"],
+    )
+    .unwrap();
+    let block = format!(r#"{{1,{id},"Shared",1,0,{id},2,2,"Shared",1}}"#);
+    let fields = split_1c_braced_fields(&block, 0).unwrap();
+    let mut events = parse_form_schema_backed_event_record(schema, &fields);
+    crate::adoption_without_base_form(&block)
+        .unwrap()
+        .mark(&mut events, None, &mut [], &mut []);
+    assert_eq!(
+        events.iter().map(|e| e.call_type).collect::<Vec<_>>(),
+        [Some("Override"), Some("After")]
+    );
+}
+
+#[test]
 fn extracts_the_after_handler_behind_a_child_items_change_and_validate() {
     let event = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
     let record = format!("{{1,{event},\"ChangeValues\",1,0,{event},3,2,\"RefreshDisplay\",1}}");
-    let events = parse_form_child_item_event_fields(&[&record], true);
-    let modes = crate::form_event_call_types(&record);
+    let mut events = parse_form_child_item_event_fields(&[&record], true);
+    crate::adoption_without_base_form(&record)
+        .unwrap()
+        .mark(&mut events, None, &mut [], &mut []);
     assert_eq!(
         events
             .iter()
-            .map(|event| (
-                event.name.as_str(),
-                event.handler.as_str(),
-                modes.get(&event.name, &event.handler),
-            ))
+            .map(|event| (event.name.as_str(), event.handler.as_str(), event.call_type,))
             .collect::<Vec<_>>(),
         [
             ("OnChange", "ChangeValues", Some("ChangeAndValidate")),
@@ -12024,11 +12331,13 @@ fn parses_multiple_form_child_item_events_from_single_record() {
             FormBodyEvent {
                 name: "OnChange".to_string(),
                 handler: "Changed".to_string(),
+                stored_code: None,
                 call_type: None,
             },
             FormBodyEvent {
                 name: "ChoiceProcessing".to_string(),
                 handler: "Picked".to_string(),
+                stored_code: None,
                 call_type: None,
             },
         ]
@@ -12050,11 +12359,13 @@ fn collects_nested_form_child_item_events_from_extended_options() {
                 FormBodyEvent {
                     name: "OnChange".to_string(),
                     handler: "Changed".to_string(),
+                    stored_code: None,
                     call_type: None,
                 },
                 FormBodyEvent {
                     name: "ChoiceProcessing".to_string(),
                     handler: "Picked".to_string(),
+                    stored_code: None,
                     call_type: None,
                 },
             ]
@@ -12076,11 +12387,13 @@ fn parses_uuid_clearing_and_choice_processing_events() {
             FormBodyEvent {
                 name: "Clearing".to_string(),
                 handler: "ClearHandler".to_string(),
+                stored_code: None,
                 call_type: None,
             },
             FormBodyEvent {
                 name: "ChoiceProcessing".to_string(),
                 handler: "ChoiceHandler".to_string(),
+                stored_code: None,
                 call_type: None,
             },
         ]
@@ -12100,6 +12413,7 @@ fn parses_uuid_before_row_change_event() {
         vec![FormBodyEvent {
             name: "BeforeRowChange".to_string(),
             handler: "BeforeChangeHandler".to_string(),
+            stored_code: None,
             call_type: None,
         }]
     );
@@ -12124,6 +12438,26 @@ fn extracts_table_command_set_from_layout_field() {
             "SortListDesc",
         ]
     );
+}
+
+#[test]
+fn table_exclusions_follow_the_complete_event_block() {
+    let id = "60edb81d-887b-478e-94ee-7fef2b13393d";
+    let block = format!(r#"{{1,{id},"Start",1,0,{id},3,2,"Finish",1}}"#);
+    let mut fields = vec![""; 59];
+    fields[54] = "0";
+    fields[55] = &block;
+    fields[56] = "{1,b0016a68-ec64-4e6d-b905-c71fd62efc4c}";
+    fields[57] = "1";
+    fields[58] =
+        r#"{22,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"TableCommandBar",{1,0}}"#;
+    assert_eq!(
+        parse_form_table_command_set_excluded_commands_for_table_test(&fields),
+        ["Add"]
+    );
+    let truncated = block.replace(r#","Finish",1"#, "");
+    fields[55] = &truncated;
+    assert!(parse_form_table_command_set_excluded_commands_for_table_test(&fields).is_empty());
 }
 
 #[test]
@@ -12732,7 +13066,7 @@ fn extracts_table_service_child_items_from_layout_fields() {
     let command_uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
     let commands = vec![FormCommand {
         use_rights: None,
-        call_type: None,
+        spells_call_types: false,
         id: "15".to_string(),
         reference_uuid: command_uuid.to_string(),
         name: "Run".to_string(),
@@ -12742,9 +13076,8 @@ fn extracts_table_service_child_items_from_layout_fields() {
         picture_load_transparent: false,
         picture_transparent_pixel: None,
         shortcut: None,
-        action: String::new(),
-        extra_actions: Vec::new(),
-        stored_action_call_type: None,
+        slots: FormHandlerSlots::default(),
+        trailing_actions: Vec::new(),
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,
@@ -14981,6 +15314,40 @@ fn picture_decoration_carries_the_scale_ignoring_sizes_and_the_unselected_captio
         xml.find("<PictureSize>").unwrap() < xml.find("<NonselectedPictureText>").unwrap(),
         "{xml}"
     );
+}
+
+#[test]
+fn extended_tooltip_keeps_title_color_and_typed_click() {
+    let click = "11707a99-4eb9-4373-bc8c-84891483a034";
+    for (mode, slots) in [
+        ("After", format!(r#"{click},"",1,0,{click},0,2,"Open",1"#)),
+        ("Override", format!(r#"{click},"Open",1,0,{click},2,1"#)),
+        (
+            "ChangeAndValidate",
+            format!(r#"{click},"Open",1,0,{click},3,2,"",0"#),
+        ),
+        (
+            "ChangeAndValidate",
+            format!(r#"{click},"First",1,0,{click},0,2,"Open",3"#),
+        ),
+    ] {
+        let record = format!(
+            r#"{{12,{{3,02023637-7868-4a5f-8576-835a76e0c9ba}},0,0,0,0,"Hint",{{1,1,{{"en","Tip"}}}},{{1,0}},1,0,0,2,2,{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,0,0}},1,{{5,0,0,3,0,{{1,{slots}}},{{3,0,{{255}}}},{{3,4,{{0}}}},{{3,0,{{0}},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}}}},0,1,2,{{1,{{1,1,{{"en","Tip"}}}},0}},0,0,1,0,0,1,0,3,3,0,0}}"#
+        );
+        let mut tip = parse_form_child_item_extended_tooltip(&[&record], &BTreeMap::new()).unwrap();
+        crate::adoption_without_base_form(&record)
+            .unwrap()
+            .mark_events(&tip.name, &mut tip.events);
+        let xml = format_form_extended_tooltip_xml(&tip, 0);
+        assert!(xml.contains("<v8:content>Tip</v8:content>"), "{xml}");
+        assert!(xml.contains("<BackColor>#FF0000</BackColor>"), "{xml}");
+        assert!(
+            xml.contains(&format!(
+                r#"<Event name="Click" callType="{mode}">Open</Event>"#
+            )),
+            "{xml}"
+        );
+    }
 }
 
 #[test]

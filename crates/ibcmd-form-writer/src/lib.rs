@@ -32,6 +32,10 @@ pub mod form {
 }
 
 pub mod adopted_form;
+mod source_handler_slots;
+pub use source_handler_slots::{
+    project_form_handler_slots, project_form_handler_slots_with_adoption,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -273,9 +277,8 @@ struct FormXmlCommand {
     name: String,
     title: Vec<LocalizedString>,
     tooltip: Vec<LocalizedString>,
-    action: Option<String>,
-    extra_actions: Vec<String>,
-    action_call_type: FormCommandActionCallType,
+    /// Resolve these actions once the dialect and adoption are known.
+    actions: Vec<(Option<FormCommandActionCallType>, String)>,
     functional_options: Vec<String>,
     modifies_saved_data: Option<bool>,
     /// `<Representation>`, member 10. Absent stores 3 and the three words 0,
@@ -1192,7 +1195,7 @@ pub fn pack_form_body_blob_from_form_xml_through(
     let mut plain =
         String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
     if !form_xml.is_empty() {
-        let properties = parse_writable_form(form_xml)?;
+        let properties = adopted_form::parse_template_form(form_xml)?;
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
         // returned a refusal. Raw older layouts keep their measured path.
@@ -3388,6 +3391,16 @@ fn format_native_table_record(
     ))
 }
 
+/// Whether a command of this form keeps a single `<Action>` slot.
+///
+/// An 8.5.4 (Designer XML 2.22) ordinary form does: the last element wins
+/// whatever its call type says, with code 0 and one binding. Every other form
+/// keeps the two slots the platform stores, the extension's adopted form
+/// included. Adoption can come from the descriptor or the base snapshot.
+pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
+    !adopted && crate::form::load_8_5_1::is_xml_2_22_form(form_xml)
+}
+
 /// The keyed property bag of the form's `{50,…}` root record.
 ///
 /// Which keys a form carries is decided by the class of its main attribute,
@@ -3401,6 +3414,7 @@ fn format_native_table_record(
 #[derive(Default)]
 pub(crate) struct RootPatchDefaults {
     adopted_form: bool,
+    one_slot_commands: bool,
     anonymous_skeleton_services: bool,
     native_8_5_layout: bool,
     empty_group_list: bool,
@@ -3433,6 +3447,11 @@ impl RootPatchDefaults {
                 .map(|(_, value)| Some(value.to_owned())),
             ..Self::default()
         }
+    }
+
+    fn with_command_slots(mut self, form_xml: &[u8], adopted: bool) -> Self {
+        self.one_slot_commands = commands_keep_one_slot(form_xml, adopted);
+        self
     }
 
     #[cfg(test)]
@@ -7513,6 +7532,7 @@ fn format_native_form_body_with_bindings(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
+    let one_slot_commands = defaults.one_slot_commands;
     let root_bag = native_root_property_bag(
         properties,
         &bindings.attributes,
@@ -7789,15 +7809,22 @@ fn format_native_form_body_with_bindings(
             items_root,
         )?;
         commands.push(',');
+        let actions = command
+            .actions
+            .iter()
+            .map(|(call_type, handler)| (*call_type, handler.as_str()));
+        let actions = if one_slot_commands {
+            ibcmd_form_schema::FormHandlerSlots::from_last_action(actions)
+        } else {
+            ibcmd_form_schema::FormHandlerSlots::from_command_actions(actions)
+        };
         commands.push_str(
             &ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {
                 id: &command.id,
                 name: &command.name,
                 title: &title,
                 tooltip: &tooltip,
-                action: command.action.as_deref().unwrap_or(""),
-                extra_actions: &command.extra_actions,
-                action_call_type: command.action_call_type,
+                actions,
                 representation: command.representation.as_deref(),
                 picture: &command_picture,
                 functional_options: &command_options,
@@ -7868,28 +7895,6 @@ fn format_native_form_body_with_bindings(
 /// the XML dialect; a load onto a database leaves this off.
 pub static XML_2_21_TREE_IN_LAYOUT_8_3: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-fn compile_native_form_body_8_3_with_bindings(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-    inherited_form: Option<&FormXmlBodyProperties>,
-    anonymous_skeleton_services: bool,
-) -> Result<String> {
-    let defaults = RootPatchDefaults {
-        anonymous_skeleton_services,
-        ..RootPatchDefaults::for_adopted_form()
-    };
-    compile_native_form_body_8_3_inner(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        inherited_form,
-        defaults,
-    )
-}
 
 fn compile_native_form_body_8_3_inner(
     form_xml: &[u8],
@@ -8262,7 +8267,7 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     source: Option<&dyn MetadataSource>,
 ) -> Result<PackedRawDeflatedBlob> {
     validate_form_xml_document(form_xml)?;
-    let properties = parse_writable_form(form_xml)?;
+    let properties = adopted_form::parse_template_form(form_xml)?;
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
     if !blockers.is_empty() {
         return Err(anyhow!(
@@ -9036,6 +9041,8 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
     properties.dcs_error = dcs_error;
     let mut current_event_name = None::<String>;
     let mut current_command = None::<FormXmlCommand>;
+    // Inner None means an action without an explicit call type.
+    let mut current_command_action = None::<Option<FormCommandActionCallType>>;
     let mut current_localized_section = None::<String>;
     let mut current_localized_lang = None::<String>;
     let mut current_localized_content = None::<String>;
@@ -9462,17 +9469,9 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     current_command = parse_form_command_xml(&event)?;
                 } else if local == ibcmd_form_schema::FormCommandSchema::ACTION_XML_NAME
                     && path_ends_with(&path, &["Form", "Commands", "Command"])
-                    && let Some(command) = current_command.as_mut()
-                    && let Some(call_type) = command_action_call_type(&event)?
-                    && call_type != FormCommandActionCallType::Before
+                    && current_command.is_some()
                 {
-                    if command.action.is_some() {
-                        anyhow::bail!(
-                            "only the first action of {} can have a non-default callType",
-                            command.name
-                        );
-                    }
-                    command.action_call_type = call_type;
+                    current_command_action = Some(command_action_call_type(&event)?);
                 } else if local == "Attribute" && path_ends_with(&path, &["Form", "Attributes"]) {
                     current_attribute = parse_form_attribute_xml(&event)?;
                 // At `Event::Start` the path does not yet carry the element
@@ -9691,16 +9690,9 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     && path_ends_with(&path, &["Form", "Commands", "Command"])
                     && let Some(command) = current_command.as_mut()
                 {
-                    if command_action_call_type(&event)?
-                        .is_some_and(|ty| ty != FormCommandActionCallType::Before)
-                    {
-                        anyhow::bail!("command interceptor of {} has no handler", command.name);
-                    }
-                    if command.action.is_some() {
-                        command.extra_actions.push(String::new());
-                    } else {
-                        command.action = Some(String::new());
-                    }
+                    command
+                        .actions
+                        .push((command_action_call_type(&event)?, String::new()));
                 }
                 start_form_attribute_binary_qualifier(
                     &path,
@@ -12064,12 +12056,10 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         if path_ends_with(&path, &["Form", "Commands", "Command", "Action"]) =>
                     {
                         if let Some(command) = current_command.as_mut() {
-                            let handler = text_value.trim().to_string();
-                            if command.action.is_some() {
-                                command.extra_actions.push(handler);
-                            } else {
-                                command.action = Some(handler);
-                            }
+                            command.actions.push((
+                                current_command_action.take().unwrap_or_default(),
+                                text_value.trim().to_string(),
+                            ));
                         }
                     }
                     "ModifiesSavedData"
@@ -12218,6 +12208,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         if let Some(command) = current_command.take() {
                             properties.commands.push(command);
                         }
+                        current_command_action = None;
                     }
                     "Type"
                         if path_ends_with(
@@ -14319,9 +14310,7 @@ fn parse_form_command_xml(event: &BytesStart<'_>) -> Result<Option<FormXmlComman
         name,
         title: Vec::new(),
         tooltip: Vec::new(),
-        action: None,
-        extra_actions: Vec::new(),
-        action_call_type: FormCommandActionCallType::Before,
+        actions: Vec::new(),
         representation: None,
         functional_options: Vec::new(),
         picture: None,
@@ -24110,12 +24099,18 @@ fn patch_form_body_command_entry(
     if !matches_command {
         return Ok(false);
     }
-    if !command.extra_actions.is_empty() {
+    // Only the native writer can merge several actions.
+    if command.actions.len() > 1 {
         anyhow::bail!(
             "the form template patcher cannot replace multiple actions for command {}",
             command.name
         );
     }
+    let action = command.actions.first();
+    let action_call_type = action
+        .and_then(|(call_type, _)| *call_type)
+        .unwrap_or_default();
+    let action = action.map(|(_, handler)| handler.as_str());
 
     let mut replacements = Vec::<(Range<usize>, String)>::new();
 
@@ -24138,7 +24133,7 @@ fn patch_form_body_command_entry(
     {
         replacements.push((tooltip_range.clone(), replacement));
     }
-    if let Some(action) = &command.action
+    if let Some(action) = action
         && let Some(action_range) = fields.get(8)
         && parse_1c_quoted_string(&text[action_range.clone()]).is_ok()
     {
@@ -24150,9 +24145,9 @@ fn patch_form_body_command_entry(
     let call_type = fields.get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT);
     let stored_call_type = call_type.map(|range| text[range.clone()].trim());
     if matches!(
-        command.action_call_type,
+        action_call_type,
         FormCommandActionCallType::After | FormCommandActionCallType::Override
-    ) || command.action.is_some()
+    ) || action.is_some()
         && text[fields[0].clone()].trim().parse::<u8>() == Ok(9)
         && (stored_call_type == Some(FormCommandActionCallType::Override.primary_code())
             || fields
@@ -24168,8 +24163,8 @@ fn patch_form_body_command_entry(
             command.name
         );
     }
-    if command.action_call_type == FormCommandActionCallType::ChangeAndValidate
-        || (command.action.is_some() && stored_call_type == Some(CHANGE_AND_VALIDATE_ACTION_CODE))
+    if action_call_type == FormCommandActionCallType::ChangeAndValidate
+        || (action.is_some() && stored_call_type == Some(CHANGE_AND_VALIDATE_ACTION_CODE))
     {
         let supported = Some(fields.len()) == FormCommandSchema::member_count_8_3_27(1)
             && fields
@@ -24178,10 +24173,7 @@ fn patch_form_body_command_entry(
             && fields
                 .get(8)
                 .is_some_and(|range| parse_1c_quoted_string(&text[range.clone()]).is_ok())
-            && command
-                .action
-                .as_deref()
-                .is_some_and(|action| !action.is_empty());
+            && action.is_some_and(|action| !action.is_empty());
         let Some(call_type) = call_type.filter(|_| {
             supported
                 && matches!(
@@ -24196,7 +24188,7 @@ fn patch_form_body_command_entry(
         };
         replacements.push((
             call_type.clone(),
-            command.action_call_type.primary_code().to_owned(),
+            action_call_type.primary_code().to_owned(),
         ));
     }
     if let Some(current_row_use) = command.current_row_use
@@ -24448,15 +24440,19 @@ fn format_form_body_new_command(
     uuid: &str,
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
-    if !command.extra_actions.is_empty() {
+    if command.actions.len() > 1 {
         anyhow::bail!(
             "the form template patcher cannot add multiple actions for command {}",
             command.name
         );
     }
-    let action = command.action.as_deref().unwrap_or("");
+    let action = command.actions.first();
+    let action_call_type = action
+        .and_then(|(call_type, _)| *call_type)
+        .unwrap_or_default();
+    let action = action.map_or("", |(_, handler)| handler.as_str());
     if matches!(
-        command.action_call_type,
+        action_call_type,
         FormCommandActionCallType::After | FormCommandActionCallType::Override
     ) {
         anyhow::bail!(
@@ -24464,14 +24460,13 @@ fn format_form_body_new_command(
             command.name
         );
     }
-    if action.is_empty() && command.action_call_type == FormCommandActionCallType::ChangeAndValidate
-    {
+    if action.is_empty() && action_call_type == FormCommandActionCallType::ChangeAndValidate {
         anyhow::bail!(
             "ChangeAndValidate action of {} has no handler",
             command.name
         );
     }
-    let primary_action_call_type = command.action_call_type.primary_code();
+    let primary_action_call_type = action_call_type.primary_code();
     let current_row_use = if command.current_row_use == Some(FormXmlCommandCurrentRowUse::DontUse) {
         "1"
     } else {
@@ -25295,23 +25290,9 @@ pub fn compile_native_form_body_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
-    compile_native_form_body_with_defaults(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        RootPatchDefaults::default(),
-    )
-}
-
-fn compile_native_form_body_with_defaults(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-    defaults: RootPatchDefaults,
-) -> Result<String> {
-    if let Some(body) = compile_adopted_form_if_needed(form_xml, module_text, source, items_root)? {
+    if let Some(body) =
+        compile_adopted_form_if_needed(form_xml, module_text, source, items_root, false)?
+    {
         return Ok(body);
     }
     compile_native_form_body_ordinary_with_defaults(
@@ -25319,7 +25300,7 @@ fn compile_native_form_body_with_defaults(
         module_text,
         source,
         items_root,
-        defaults,
+        RootPatchDefaults::default().with_command_slots(form_xml, false),
     )
 }
 
@@ -25328,39 +25309,29 @@ fn compile_adopted_form_if_needed(
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
+    descriptor_adopted: bool,
 ) -> Result<Option<String>> {
     // The adapter verifies the adoption markers after the cheap token prefilter.
     if [b"BaseForm".as_slice(), b"callType".as_slice()]
         .into_iter()
         .any(|token| form_xml.windows(token.len()).any(|window| window == token))
     {
-        return crate::adopted_form::compile_adopted_form_body_base_free(
+        return crate::adopted_form::compile_adopted_form_body_with_inherited(
             form_xml,
             module_text,
             source,
             items_root,
+            None,
+            false,
+            descriptor_adopted,
         );
     }
     Ok(None)
 }
 
 // The adopted-form adapter compiles its local and inherited component bodies
-// without re-entering the adoption dispatcher.
-fn compile_native_form_body_ordinary(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-) -> Result<String> {
-    compile_native_form_body_ordinary_with_defaults(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        RootPatchDefaults::for_adopted_form(),
-    )
-}
-
+// without re-entering the adoption dispatcher. An ordinary form with
+// event interceptors still follows the ordinary command rule.
 fn compile_native_form_body_ordinary_with_defaults(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
@@ -25410,7 +25381,31 @@ pub fn pack_native_form_body_blob_for_patch(
     items_root: Option<&Path>,
     base: Option<&[u8]>,
 ) -> Result<PackedRawDeflatedBlob> {
-    if let Some(body) = compile_adopted_form_if_needed(form_xml, module_text, source, items_root)? {
+    pack_native_form_body_blob_options(form_xml, module_text, source, items_root, base, false)
+}
+
+/// Keep adoption after extracting BaseForm from the source.
+pub(crate) fn pack_native_adopted_part_blob(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+) -> Result<PackedRawDeflatedBlob> {
+    pack_native_form_body_blob_options(form_xml, module_text, source, items_root, None, true)
+}
+
+/// Patch a form with adoption known from its descriptor or snapshot.
+pub fn pack_native_form_body_blob_options(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    base: Option<&[u8]>,
+    adopted: bool,
+) -> Result<PackedRawDeflatedBlob> {
+    if let Some(body) =
+        compile_adopted_form_if_needed(form_xml, module_text, source, items_root, adopted)?
+    {
         return pack_native_compiled_form_body(&body);
     }
     let xml_2_21 = form::load_8_5_1::is_xml_2_21_form(form_xml);
@@ -25434,7 +25429,7 @@ pub fn pack_native_form_body_blob_for_patch(
         module_text,
         source,
         items_root,
-        defaults,
+        defaults.with_command_slots(form_xml, adopted),
     )?;
     let body = if xml_2_21 {
         body
@@ -25501,6 +25496,7 @@ pub fn pack_native_adopted_form_with_bindings_options(
         items_root,
         Some(&inherited),
         anonymous_skeleton_services,
+        true,
     )?
     .context("an adopted form with inherited declarations was not compiled")?;
     pack_native_compiled_form_body(&body)
@@ -25716,10 +25712,12 @@ mod tests {
         let (own_xml, _) = super::adopted_form::without_adoption(xml)?;
         let properties = super::parse_form_xml_body_properties(own_xml.as_bytes())?;
         assert_eq!(
-            properties.commands[0].action_call_type,
-            super::FormCommandActionCallType::ChangeAndValidate,
+            properties.commands[0].actions,
+            vec![(
+                Some(super::FormCommandActionCallType::ChangeAndValidate),
+                "RunHandler".to_owned()
+            )]
         );
-        assert_eq!(properties.commands[0].action.as_deref(), Some("RunHandler"));
         Ok(())
     }
 
@@ -25741,23 +25739,28 @@ mod tests {
                 r#","RunHandler",3,0,0,"#,
                 ",1,2,0,2}",
             ),
+            (
+                r#"<Action callType="After"/>"#,
+                r#","",3,0,0,"#,
+                ",1,0,0,2}",
+            ),
+            (
+                r#"<Action callType="Override">RunHandler</Action><Action>Second</Action>"#,
+                r#","Second",3,0,0,"#,
+                ",1,0,0,2}",
+            ),
+            (
+                r#"<Action>RunHandler</Action><Action callType="After">Second</Action>"#,
+                r#","RunHandler",3,0,0,"#,
+                r#",2,0,"Second",1,0,2}"#,
+            ),
         ] {
             let body =
                 super::compile_native_form_body_through(source(xml).as_bytes(), None, None, None)?;
             let parsed = ibcmd_form_body::parse_form_body_plain(&body)?;
             let commands = &parsed.trailing[2];
-            assert!(commands.contains(slot), "{commands}");
-            assert!(commands.contains(bindings), "{commands}");
-        }
-        for xml in [
-            r#"<Action callType="After"/>"#,
-            r#"<Action callType="Override">RunHandler</Action><Action>Second</Action>"#,
-            r#"<Action>RunHandler</Action><Action callType="After">Second</Action>"#,
-        ] {
-            assert!(
-                super::compile_native_form_body_through(source(xml).as_bytes(), None, None, None)
-                    .is_err()
-            );
+            assert!(commands.contains(slot), "{xml}: {commands}");
+            assert!(commands.contains(bindings), "{xml}: {commands}");
         }
         Ok(())
     }
@@ -25775,7 +25778,7 @@ mod tests {
             );
             let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
             let command = &properties.commands[0];
-            assert_eq!(command.extra_actions.len(), 1, "{actions}");
+            assert_eq!(command.actions.len(), 2, "{actions}");
             let mut record = r#"{9,{1,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run"}"#.to_owned();
             let before = record.clone();
             assert!(super::patch_form_body_command_entry(&mut record, command, None).is_err());

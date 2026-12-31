@@ -20,6 +20,10 @@ pub use control_frame::{
 };
 mod event_collection;
 pub use event_collection::{FormEventCollectionSchema, FormEventHandlerSlots};
+mod handler_slots;
+pub use handler_slots::{
+    AfterSlot, CHANGE_AND_VALIDATE_ACTION_CODE, FormCommandActionCallType, FormHandlerSlots,
+};
 mod body_envelope;
 pub mod embedded_spreadsheet;
 mod root_records;
@@ -46,6 +50,11 @@ pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 /// revision does not reach is *absent*, which is a different answer from
 /// *malformed*.
 pub const FORM_ABSENT_MEMBER: &str = "\u{1}absent";
+
+/// Designer dialects with a supported managed-form writer.
+pub fn supports_form_xml_version(version: &str) -> bool {
+    matches!(version, "2.20" | "2.21" | "2.22")
+}
 
 /// Managed-form XML event element and its extension interceptor attribute.
 pub const FORM_EVENT_ELEMENT: &str = "Event";
@@ -2124,6 +2133,11 @@ pub struct FormCommandSchema<'a> {
     extra_action_slots: (usize, usize),
 }
 
+/// The exact empty later binding in a command or event trailer.
+pub fn is_cleared_after(handler: &str, code: &str) -> bool {
+    handler.trim() == r#""""# && code.trim() == "0"
+}
+
 impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
@@ -2151,9 +2165,10 @@ impl<'a> FormCommandSchema<'a> {
         string(fields[NAME], false)
             && string(fields[PRIMARY], true)
             && bindings.len().is_multiple_of(2)
-            && bindings
-                .chunks_exact(2)
-                .all(|binding| string(binding[0], false))
+            && bindings.chunks_exact(2).all(|binding| {
+                let cleared = bindings.len() == 2 && is_cleared_after(binding[0], binding[1]);
+                string(binding[0], cleared)
+            })
     }
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
@@ -2217,11 +2232,12 @@ impl<'a> FormCommandSchema<'a> {
         }
         for index in 0..bindings.checked_sub(1)? {
             let handler = fields.get(17 + index * 2)?.trim();
-            if !handler.starts_with('"')
-                || !handler.ends_with('"')
-                || handler.len() < 3
-                || fields.get(18 + index * 2).map(|field| field.trim()) != Some("1")
-            {
+            let code = fields.get(18 + index * 2).map(|field| field.trim());
+            // A named handler with code 1, or the `"",0` pair an empty
+            // `<Action callType="After"/>` leaves behind a named one
+            // (`handler-slots` row `[["After","First"],["After",""]]`).
+            let named = handler.starts_with('"') && handler.ends_with('"') && handler.len() >= 3;
+            if !(named && code == Some("1") || handler == r#""""# && code == Some("0")) {
                 return None;
             }
         }
@@ -2693,6 +2709,30 @@ impl FormExtendedTooltipSchema {
         title: &[&str],
         event_fields: &[&str],
     ) -> Option<Self> {
+        FormEventCollectionSchema::native(event_fields, 4)?;
+        Self::from_frame(wrapper, field_count, direct_discriminator, options, title)
+    }
+
+    /// Read a stored tooltip without imposing initial-publication rules.
+    pub fn from_stored_layout(
+        wrapper: &str,
+        field_count: usize,
+        direct_discriminator: Option<&str>,
+        options: &[&str],
+        title: &[&str],
+        event_fields: &[&str],
+    ) -> Option<Self> {
+        FormEventCollectionSchema::stored(event_fields, 4)?;
+        Self::from_frame(wrapper, field_count, direct_discriminator, options, title)
+    }
+
+    fn from_frame(
+        wrapper: &str,
+        field_count: usize,
+        direct_discriminator: Option<&str>,
+        options: &[&str],
+        title: &[&str],
+    ) -> Option<Self> {
         if !matches!(
             (
                 wrapper,
@@ -2714,8 +2754,7 @@ impl FormExtendedTooltipSchema {
                 Some("1"),
                 Some("0" | "1")
             )
-        ) || !Self::event_fields_are_exact(event_fields)
-        {
+        ) {
             return None;
         }
         Some(Self {
@@ -2765,21 +2804,6 @@ impl FormExtendedTooltipSchema {
             title_values_slot: 1,
             title_formatted_slot: 2,
         })
-    }
-
-    fn event_fields_are_exact(fields: &[&str]) -> bool {
-        (fields.len() == 3
-            && fields.first().map(|field| field.trim()) == Some("0")
-            && fields.get(1).map(|field| field.trim()) == Some("1")
-            && fields.get(2).map(|field| field.trim()) == Some("0"))
-            || (fields.len() == 8
-                && fields.first().map(|field| field.trim()) == Some("1")
-                && fields.get(3).map(|field| field.trim()) == Some("1")
-                && fields.get(4).map(|field| field.trim()) == Some("0")
-                && fields.get(6).map(|field| field.trim()) == Some("0")
-                && fields.get(7).map(|field| field.trim()) == Some("1")
-                && fields.get(1).map(|field| field.trim())
-                    == fields.get(5).map(|field| field.trim()))
     }
 
     pub const fn width_slot(self) -> usize {
