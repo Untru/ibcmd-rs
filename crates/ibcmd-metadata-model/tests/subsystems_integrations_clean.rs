@@ -12,12 +12,11 @@ use ibcmd_format_schema::{
     web_service, websocket_client, ws_reference, xdto_package,
 };
 use ibcmd_ir::brace_codec::{
-    decode_bot_row, decode_constant_row, decode_http_service_row, decode_integration_service_row,
-    decode_subsystem_row, decode_web_service_row, decode_websocket_client_row,
-    decode_ws_reference_row, decode_xdto_package_row, encode_bot_row, encode_constant_row,
-    encode_http_service_row, encode_integration_service_row, encode_subsystem_row,
-    encode_web_service_row, encode_websocket_client_row, encode_ws_reference_row,
-    encode_xdto_package_row,
+    decode_bot_row, decode_http_service_row, decode_integration_service_row, decode_subsystem_row,
+    decode_web_service_row, decode_websocket_client_row, decode_ws_reference_row,
+    decode_xdto_package_row, encode_bot_row, encode_constant_row, encode_http_service_row,
+    encode_integration_service_row, encode_subsystem_row, encode_web_service_row,
+    encode_websocket_client_row, encode_ws_reference_row, encode_xdto_package_row,
 };
 use ibcmd_ir::edt_codec::{decode_edt_mdo_with_resolver, encode_edt_mdo_with_resolver};
 use ibcmd_ir::ir::{
