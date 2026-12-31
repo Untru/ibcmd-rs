@@ -145,6 +145,13 @@ the documents as trees and SHALL publish the changed elements as structures.
 - **THEN** the bytes are reported as a header with their length and their hex
 - **AND** they are not interpreted
 
+#### Scenario: Document inside a region
+
+- **GIVEN** a region of a record that holds a stored document as a bare member
+- **WHEN** the pair is measured
+- **THEN** the document's bytes are replaced by a digest in the container values
+- **AND** the elements that differ are published as structures, never as base64
+
 ### Requirement: Scene evidence
 
 A scene SHALL reuse the stage 1 collection, archive, reconstruction and report,
@@ -152,7 +159,8 @@ and its report SHALL name the scene it belongs to. `merge-scenes` SHALL join
 the scene reports into one report per build and SHALL refuse a repeated scene
 or a missing one of `dynamic-list`, `forms`, `commands` and `values`. The
 `extension` scene, whose forms are adopted by a configuration extension, SHALL
-be optional.
+be optional. `merge-scenes` SHALL also refuse a scene report that does not hold
+exactly one record for every declared feature and host of that scene.
 
 #### Scenario: Export rewrites the value
 
@@ -166,6 +174,19 @@ be optional.
 - **WHEN** the report is built
 - **THEN** the report holds only the scene's records and names the scene in its path base
 - **AND** the committed reference data is not touched
+
+#### Scenario: Scene report over a foreign report
+
+- **GIVEN** an output directory that already holds a stage 1 report or the report of another scene
+- **WHEN** a scene report is built into it
+- **THEN** the build refuses before anything is written
+- **AND** a repeated build of the same scene into its own directory still works
+
+#### Scenario: Missing or repeated host record
+
+- **GIVEN** a scene report where a declared host of a feature is missing or another host stands there twice
+- **WHEN** the scene reports are merged
+- **THEN** the merge refuses and names the feature and the host
 
 #### Scenario: Unsupported command
 

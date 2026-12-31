@@ -66,7 +66,7 @@ class ExtensionTests(unittest.TestCase):
                     self.assertNotEqual(a.findtext(path), b.findtext(path))
                     b.find(path).text = a.findtext(path)
                 self.assertEqual(ET.tostring(a), ET.tostring(b))
-        self.assertIn("second replaces the first", self.plan[HANDLERS]["note"])
+        self.assertIn("second Action replaces the first", self.plan[HANDLERS]["note"])
 
     def test_adopted_width_evidence(self):
         cases = self.scenes.cases(self.plan, "2.20", {}, "extension")

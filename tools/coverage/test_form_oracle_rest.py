@@ -284,6 +284,35 @@ class CollectionTests(unittest.TestCase):
                 rest.prepare(path, 0)
             self.assertEqual([p.name for p in path.iterdir()], ["foreign"])
 
+    def test_a_stage_one_pair_keeps_its_fields(self):
+        """A scene field appears in an archived case only where it is set."""
+        case = rest.Case("Form.test", "Form", "String", "Test", "value", "<Test>A</Test>",
+                         "<Form/>", "<Form><Test>A</Test></Form>")
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = rest.Archive(Path(tmp))
+            entry = archive.pair(case, None, None, None)
+            # Exactly the fields a stage 1 pair had before the scenes existed.
+            self.assertEqual(set(entry["case"]),
+                             {"key", "host", "kind", "tag", "label", "fragment", "control",
+                              "variant", "evidence", "alternatives", "selected"})
+            # An archive that already holds the default fields is still read.
+            old = dict(entry["case"], container="", bags=False, redact=(), cells=False)
+            restored = archive.unpack(dict(entry, case=old))[0]
+            self.assertEqual(restored, case)
+            # A scene case keeps the fields it sets and drops the rest.
+            scene = rest.replace(case, bags=True, anchor="[3][4]")
+            inputs = archive.pair(scene, None, None, None)["case"]
+            self.assertIs(inputs["bags"], True)
+            self.assertEqual(inputs["anchor"], "[3][4]")
+            self.assertNotIn("cells", inputs)
+            self.assertNotIn("container", inputs)
+            self.assertEqual(archive.unpack(dict(entry, case=inputs))[0], scene)
+
+    def test_a_stage_one_report_has_no_bag_key_table(self):
+        """Only a scene, or a proved bag, publishes the key to property table."""
+        self.assertNotIn("bagKeyFeatures", rest.assemble({}, []))
+        self.assertEqual(rest.assemble({}, [], None, "settings")["bagKeyFeatures"], {})
+
 
 class ScalarTests(unittest.TestCase):
     def test_group_a_and_uncapped_domain(self):
@@ -570,6 +599,22 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rest.main(args)
         self.assertEqual(list(out.iterdir()), [out / rest.MARKER])
+
+    def test_scene_build_refuses_a_stage_one_report(self):
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        out = self.work.parent / "out"
+        rest.main(["build", *self.common, "--out", str(out)])
+        stage1 = next(out.glob("form-oracle-rest-*.json"))
+        before = stage1.read_bytes()
+        # The collection claims a scene, but the directory holds stage 1 reports.
+        manifest = self.work / "manifest.json"
+        rest.save(manifest, dict(rest.read(manifest), scene="settings"))
+        with self.assertRaisesRegex(ValueError, "stage 1"):
+            rest.main(["build", *self.common, "--out", str(out)])
+        self.assertEqual(stage1.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         sorted(["manifest.json", "summary.md", stage1.name,
+                                 next(out.glob("slim-*.json")).name]))
 
     def test_failed_host_checks_are_local(self):
         refused, stalled = "RowActionsPanel", "SelectedItemsActionsPanel"
@@ -1042,6 +1087,21 @@ class XmlTests(unittest.TestCase):
                                 ("unresolved reference Owner", "unresolved reference"),
                                 ("unexpected", "other")):
             self.assertEqual(rest.reason_class(message), reason)
+
+    def test_a_directory_before_prose_keeps_the_prose(self):
+        """A path with no known extension ends at a position, not at prose."""
+        message = r"[ERROR] C:\work\src invalid value"
+        self.assertEqual(rest.diagnostic(message), message)
+        self.assertEqual(rest.reason_class(rest.diagnostic(message)), "bad value")
+        # A directory with spaces still loses its path: at a position, at the
+        # end of a line and before a quote.
+        path = "Q:" + r"\Probe Account\work\src"
+        for text, expected in (("[INFO] " + path, "[INFO] <path>"),
+                               ("[ERROR] file: " + path + ":7 invalid value",
+                                "[ERROR] file: <path>:7 invalid value"),
+                               ('[INFO] importing "' + path + '" now',
+                                '[INFO] importing "<path>" now')):
+            self.assertEqual(rest.diagnostic(text), expected)
 
     def test_shapes(self):
         for key, expected in {

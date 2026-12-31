@@ -525,13 +525,13 @@ def cases(plan, version):
 class Refused(Exception):
     """The platform refused the load or the export of a patched file."""
 
-    def __init__(self, stage, message, code):
+    def __init__(self, stage, message, code, root=None):
         # Windows ibcmd reports a diagnostic refusal as unsigned -1.
         normal_exit = 0 < code < 2**31 or (code == 0xffffffff and "[ERROR]" in message)
         if (stage not in ("load", "export") or not normal_exit or not rest.error_entries(message)
                 or re.search(r"crash|unexpected termination|timed? ?out", message, re.I)):
-            raise rest.NativeError(stage, message or f"exit {code}")
-        super().__init__(message)
+            raise rest.NativeError(stage, rest.diagnostic(message, root) or f"exit {code}")
+        super().__init__(rest.diagnostic(message, root))
         self.stage, self.code = stage, code
 
 
@@ -603,7 +603,8 @@ def load_with(session, directory, cf):
             stage = "export"
             result = session.invoke(["config", "export"], export)
         if result.returncode:
-            raise Refused(stage, (result.stderr + "\n" + result.stdout).strip(), result.returncode)
+            raise Refused(stage, (result.stderr + "\n" + result.stdout).strip(), result.returncode,
+                          getattr(session, "root", None))
         return {path.parent.parent.name: dict(exported_xml=path.read_text(encoding="utf-8-sig"))
                 for path in sorted(export.glob("CommonForms/*/Ext/Form.xml"))}
     return load
@@ -628,8 +629,9 @@ def collect(session, work, units):
     if not result.returncode:
         result = session.invoke(["config", "save"], cf)
     if result.returncode:
-        error = rest.NativeError("create", (result.stderr + "\n" + result.stdout).strip()
-                                 or f"exit {result.returncode}")
+        error = rest.NativeError("create", rest.diagnostic(
+            (result.stderr + "\n" + result.stdout).strip() or f"exit {result.returncode}",
+            getattr(session, "root", None)))
         for unit in units:
             for key, label, flags in entries(unit):
                 yield case_of(unit, key, label, "", "", **flags), None, None, error

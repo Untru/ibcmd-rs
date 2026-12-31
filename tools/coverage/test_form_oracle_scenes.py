@@ -529,12 +529,24 @@ class BagTests(unittest.TestCase):
         case = rest.Case("Form.test", "Form", "String", "Test", "changed", "<Test>A</Test>",
                          "<Form/>", "<Form><Test>A</Test></Form>", bags=True)
         control = dict(raw_body="{r,{{1,5," + rest.wire(value) + ",x}}}", exported_xml=case.control)
-        for xml, status in ((b"<R><b/></R>", "region"), (b"<broken>", "ambiguous")):
-            variant = dict(raw_body="{r,{{1,5," + rest.wire(document(xml)) + ",x,y}}}",
-                           exported_xml=case.variant)
-            summary = rest.summarize([rest.measure(case, control, variant, None)])
-            self.assertNotIn(value[1].value, json.dumps(summary))
-            self.assertEqual(summary["status"], status)
+        # The region holds the document as a member: its bytes become a digest
+        # and the elements that differ are published as structures.
+        variant = dict(raw_body="{r,{{1,5," + rest.wire(document(b"<R><b/></R>")) + ",x,y}}}",
+                       exported_xml=case.variant)
+        summary = rest.summarize([rest.measure(case, control, variant, None)])
+        self.assertNotIn(value[1].value, json.dumps(summary))
+        self.assertNotIn("#base64:", json.dumps(summary))
+        self.assertEqual(summary["status"], "measured_container")
+        self.assertIn("sha256:", summary["containerControl"])
+        document_change, = summary["documents"]
+        self.assertEqual(document_change["label"], "changed")
+        self.assertTrue(document_change["elements"])
+        # A document the collector cannot read keeps the pair uncertain.
+        variant = dict(raw_body="{r,{{1,5," + rest.wire(document(b"<broken>")) + ",x,y}}}",
+                       exported_xml=case.variant)
+        summary = rest.summarize([rest.measure(case, control, variant, None)])
+        self.assertNotIn(value[1].value, json.dumps(summary))
+        self.assertEqual(summary["status"], "ambiguous")
 
     def test_removal_is_not_export_loss(self):
         for case in scene_cases():

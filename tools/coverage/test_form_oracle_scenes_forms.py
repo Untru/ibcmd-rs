@@ -353,6 +353,11 @@ class SceneTests(unittest.TestCase):
             self.assertEqual(manifest["scene"], scene)
             self.assertIn("form_oracle_scenes_forms.py", manifest["sources"])
             report = rest.read(work / f"slim-{profile.version}.json")
+            # A repeated build of the same scene replaces its own reports.
+            full = rest.read(work / f"form-oracle-rest-{profile.version}.json")
+            rest.main(["build", "--work", str(work)])
+            self.assertEqual(rest.read(work / f"form-oracle-rest-{profile.version}.json"), full)
+            self.assertEqual(rest.read(work / f"slim-{profile.version}.json"), report)
             platform, = report["platforms"]
             cases = planned(scene, profile.xml_version)
             self.assertEqual(platform["probeCount"], len(cases))
@@ -507,6 +512,17 @@ class MergeTests(unittest.TestCase):
         next(iter(self.inputs.values()))["platforms"][0]["records"].pop()
         with self.assertRaisesRegex(ValueError, "missing record"):
             self.merge()
+
+    def test_a_record_of_another_host_does_not_stand_in(self):
+        folder = next(f for f in self.inputs if f.name == "settings")
+        records = self.inputs[folder]["platforms"][0]["records"]
+        addition = [r for r in records if r["feature"] == "Addition.source"]
+        self.assertEqual([r["hostKind"] for r in addition],
+                         ["SearchStringAddition", "ViewStatusAddition", "SearchControlAddition"])
+        addition[-1]["hostKind"] = addition[0]["hostKind"]
+        with self.assertRaisesRegex(ValueError, "repeated record.*Addition.source"):
+            self.merge()
+        self.assertFalse(self.out.exists())
 
     def test_extra_build(self):
         folder = next(iter(self.inputs))

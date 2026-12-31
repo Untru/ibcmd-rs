@@ -25,7 +25,7 @@ A record is one property on one host, so there are more records than measured fe
 - `Table.complexSettingsViewMode` is `not_stored` there and `derived` on `8.5.x`.
 - `GeographicalMapFieldExtInfo.borderColor`: one more changed member on `8.5.x`, `[39][7][3]`.
 - `Form.mobileDeviceCommandBarContent`: the leading number of the record is `50` on `8.3.27` and `59` on `8.5.x`.
-- `Form.conditionalAppearance`: the XML document stored inside the value differs.
+- `Form.conditionalAppearance`: the XML document stored inside the value differs. It is published decoded in `documents`; the container values carry a digest instead of the document.
 - `CommandHandlerExtension.callType` and `FormExtensionCommandHandlerContainer.handlers`: the command record `[5][2]` starts with `9` on `8.3.27` and with `11` on `8.5.x`, which also adds two members `0,0` at its end. Handlers and codes are at the same places.
 - The documents of the seven attribute settings (section 6) differ inside: record versions, colour or font shapes. Their keys and type uuids are the same.
 
@@ -144,7 +144,7 @@ Every pair in an inline bag adds two members, so everything behind the bag moves
 | `FormCommandInterfaceItem.group` | envelope `[6][2][5]` | container | `{0, uuid of the command group}` |
 | `FormCommandInterfaceItem.index` | envelope `[6][2][6]` | slot | order number |
 | `FormCommandInterfaceItem.userVisible` | envelope `[6][2][8][1][1][1]` | slot | common visibility flag, 1 or 0 |
-| `Form.conditionalAppearance` | envelope, from `[3][4]` to the end of `[3]` | container | a range after the attributes: count, fields, then the settings XML in base64 |
+| `Form.conditionalAppearance` | envelope, from `[3][4]` to the end of `[3]` | container | a range after the attributes: count, fields, then the settings XML. The document is published decoded: its bytes are replaced by a digest in `containerValues` and the elements that differ are in `documents` |
 | `Form.mobileDeviceCommandBarContent` | form root `[52]` | container | ordered list `{50 or 59,count,...}` |
 | `GeographicalMapFieldExtInfo.borderColor` | map field `[39][7]` | container | colour record: kind `[1]`, value `[2][0]` |
 | `GeographicalMapFieldExtInfo.output` | map field `[39][5]` | slot | `Auto` 0, `Enable` 1, `Disable` 2 |
@@ -175,7 +175,7 @@ An adopted common form in an extension, imported and saved with `--extension`. P
 | `After` | count 2, **empty** primary name with code 0, then a second pair: name, code 1 |
 
 - **Both handlers of a command:** `Before` and an explicit `callType="After"` give the primary name with code 0 and a second pair `name,1`.
-- **A plain second `<Action>` is not `After`.** The platform replaces the first handler with it and exports one `Before` action. The form writer in this repository assumes `After` for a plain second action and refuses an explicit second `callType="After"`, so here it differs from the platform. Pull request `#1641` (open at the time of writing) makes the writer store handlers as the platform does.
+- **A plain second `<Action>` is not `After`.** The platform replaces the first handler with it and exports one `Before` action. The form writer in this repository assumes `After` for a plain second action and refuses an explicit second `callType="After"`, so here it differs from the platform. Pull request `#1641` (open at the time of writing) makes the writer store handlers as the platform does. This observation is **not** one of the probes of this scene: the collector supplies only explicit `callType` values, and its `BeforeAfter` probe carries `callType="After"`. The replacement by a plain second action comes from a separate measurement of the handler lists on the same three builds (issue `#1637`).
 - **`ExtensionUserChangedPropertyEntry`:** `Width` of the adopted form and of its input field, changed against the base form, moved only their own slots (`[1][3]` and `[1][25][39][2]`). There was no other mark in the body. This rests on two integer properties; the metadata of the `.cfe` outside the form body was not examined.
 
 ## 6. Settings of Elements and Attributes

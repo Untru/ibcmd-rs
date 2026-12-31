@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -154,6 +156,35 @@ class TestSceneProbes(unittest.TestCase):
         bad = rest.measure(case, control, probe, None)
         record, = rest.assemble({}, [bad], plan, "values")["records"]
         self.assertEqual(record["status"], "ambiguous")
+
+    def test_a_document_in_a_region_is_published_decoded(self):
+        """The conditional appearance stores its settings XML as a bare member."""
+        plan = scenes.plan(rest.inventory(), "values")
+        case = self.family("Form.conditionalAppearance")[0]
+
+        def document(value):
+            raw = b"\x41\xc1" + f"<Settings><A>{value}</A></Settings>".encode() + b"  "
+            return "{#base64:" + base64.b64encode(raw).decode() + "}"
+
+        control = dict(raw_body="{4,{root},0,{4,1,{attr},0,0," + document("A") + "}}",
+                       exported_xml=case.control)
+        probe = dict(raw_body="{4,{root},0,{4,1,{attr},0,1,item," + document("B") + "}}",
+                     exported_xml=case.variant)
+        row = rest.measure(case, control, probe, None)
+        record, = rest.assemble({}, [row], plan, "values")["records"]
+        self.assertEqual(record["status"], "measured_container")
+        published = json.dumps(record)
+        self.assertNotIn("#base64:", published)
+        self.assertNotIn("<Settings", published)
+        self.assertIn("sha256:", record["containerControl"])
+        self.assertIn("sha256:", record["containerValues"][case.label])
+        document_change, = record["documents"]
+        self.assertEqual(document_change["label"], case.label)
+        self.assertEqual(document_change["header"], {
+            "control": {"length": 2, "hex": "41c1"}, "probe": {"length": 2, "hex": "41c1"}})
+        element, = document_change["elements"]
+        self.assertEqual(element["path"], "Settings.A")
+        self.assertEqual((element["control"]["text"], element["probe"]["text"]), ("A", "B"))
 
     def test_mobile_check_state_accepted_and_dropped(self):
         rows = []
@@ -683,6 +714,33 @@ class TestCellsScene(unittest.TestCase):
         case = self.case(key, "place")
         for error in (None, rest.NativeError("create", "failed")):
             self.assertNotEqual(rest.measure(case, None, None, error)["status"], "measured_place")
+
+    def test_a_failed_create_hides_the_private_path(self):
+        """A cell diagnostic names the private database of the run."""
+        unit = next(u for u in cells_scene.units(self.plan, "2.21"))
+        session = SimpleNamespace(
+            reset=lambda: None, _write_config_tree=lambda *_: None,
+            invoke=lambda *_: SimpleNamespace(
+                returncode=1, stdout="",
+                stderr=r"[ERROR] cannot create C:\Users\alice\work\db\1Cv8.1CD"))
+        with tempfile.TemporaryDirectory() as work:
+            pairs = list(cells_scene.collect(session, work, [unit]))
+        self.assertTrue(pairs)
+        for *_, error in pairs:
+            self.assertIsInstance(error, rest.NativeError)
+            self.assertIn("cannot create", str(error))
+            self.assertNotIn("alice", str(error))
+            self.assertNotIn("1Cv8.1CD", str(error))
+
+    def test_an_archived_cell_error_is_cleaned(self):
+        case = self.cases_of("FormField.fixInCard")[0]
+        error = rest.NativeError("create", r"cannot create C:\Users\alice\work\db\1Cv8.1CD")
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = rest.Archive(Path(tmp))
+            restored = archive.unpack(archive.pair(case, None, None, error))[3]
+        self.assertIn("cannot create", str(restored))
+        self.assertNotIn("alice", str(restored))
+        self.assertNotIn("1Cv8.1CD", str(restored))
 
     def collect_row(self, body, change=""):
         unit = next(u for u in cells_scene.units(self.plan, "2.21") if u["name"] == "row")

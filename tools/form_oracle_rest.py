@@ -315,6 +315,22 @@ class Case:
         return "Probe" + fo.sha256_text(json.dumps([self.key, self.host, self.label]))[:20]
 
 
+#: The fields a scene adds to a case. Stage 1 never sets them, so a stage 1
+#: pair keeps exactly the fields it had before the scenes, and its evidence
+#: digest does not move.
+SCENE_FIELDS = ("container", "bags", "redact", "cells", "anchor", "record", "absent",
+                "controlValue", "placeOnly")
+
+
+def case_inputs(case):
+    """The archived inputs of a case, with a scene field only where it is set."""
+    inputs = asdict(replace(case, alternatives=()))
+    for name in SCENE_FIELDS:
+        if inputs[name] == getattr(Case, name):
+            del inputs[name]
+    return inputs
+
+
 def target(root, host):
     tag = HOST_TAG.get(host, host)
     if tag == "Form":
@@ -810,22 +826,38 @@ def bag_change(path, start, key, control, probe):
 BASE64_TOKEN = "#base64:"
 
 
+def document_token(node):
+    """True when the value is a base64 document token, bare or typed."""
+    if not isinstance(node, list) or not node:
+        return False
+    if isinstance(node[0], fo.BraceString):
+        return node[0].value == "#"
+    # A value written inline in a region carries the token without the typed
+    # wrapper a property bag member has: `{#base64:...}`, not `{"#",uuid,...}`.
+    return len(node) == 1 and isinstance(node[0], str) and node[0].startswith(BASE64_TOKEN)
+
+
 def value_bytes(node):
     """The bytes a typed value carries, or None when it carries none."""
-    if not isinstance(node, list) or not node or not isinstance(node[0], fo.BraceString):
+    if not isinstance(node, list) or not node:
         return None
-    kind = node[0].value
-    if kind == "S" and len(node) == 2 and isinstance(node[1], fo.BraceString):
-        text = node[1].value
-    elif (kind == "#" and len(node) == 3 and isinstance(node[2], list) and len(node[2]) == 1
-          and isinstance(node[2][0], str) and node[2][0].startswith(BASE64_TOKEN)):
-        text = node[2][0][len(BASE64_TOKEN):]
+    if isinstance(node[0], fo.BraceString):
+        kind = node[0].value
+        if kind == "S" and len(node) == 2 and isinstance(node[1], fo.BraceString):
+            text = node[1].value
+        elif (kind == "#" and len(node) == 3 and isinstance(node[2], list) and len(node[2]) == 1
+              and isinstance(node[2][0], str) and node[2][0].startswith(BASE64_TOKEN)):
+            text = node[2][0][len(BASE64_TOKEN):]
+        else:
+            return None
+    elif document_token(node):
+        text = node[0][len(BASE64_TOKEN):]
     else:
         return None
     try:
         return base64.b64decode("".join(text.split()), validate=True)
     except ValueError as exc:
-        if kind == "#":
+        if document_token(node):
             raise Uncertain("invalid base64 document") from exc
         return None
 
@@ -841,7 +873,7 @@ def value_document(node):
         return None
     start = data.find(b"<")
     if start < 0:
-        if node[0].value == "#":
+        if document_token(node):
             raise Uncertain("missing XML document")
         return None
     try:
@@ -874,6 +906,17 @@ def value_documents(control, probe):
     if not elements and header["control"] == header["probe"] and control != probe:
         raise Uncertain("unresolved document wire change")
     return dict(header=header, elements=elements)
+
+
+def scrubbed(node):
+    """A copy of a value with every document it frames replaced by a digest.
+
+    A region holds a stored document as a bare member. The report keeps the
+    shape of the value and the digest, never the document or its base64.
+    """
+    if value_document(node):
+        return fo.BraceString("sha256:" + fo.sha256_text(wire(node)))
+    return [scrubbed(member) for member in node] if isinstance(node, list) else node
 
 
 def element_changes(control, probe, path=""):
@@ -1188,19 +1231,36 @@ def measure(case, control, variant, error, noise=()):
         positional, bags = bag_diff(a, b, host=case.host) if case.bags else (diff(a, b), [])
         changes = [d for d in positional if left + d["path"] not in ignored]
         bags = [d for d in bags if left + d["path"] not in ignored]
-        # A positional region can still contain an encoded document. Keep
-        # its digest out of the bag index and its bytes out of the report.
+        # A positional region can still contain an encoded document. Keep its
+        # bytes out of the report and publish the elements that differ inside
+        # it as structures, like a document held by a bag pair.
         document_region = False
+        documents = []
         for change in changes:
             if case.bags and change.get("kind") == "region":
+                framed = {}
                 for side in ("control", "probe"):
                     members = fo.parse_brace_ast(change[side])
+                    found = []
                     for i, member in enumerate(members):
                         if value_document(member):
+                            found.append(member)
                             members[i] = fo.BraceString("sha256:" + fo.sha256_text(wire(member)))
-                            document_region = True
                     change[side] = wire(members)
+                    framed[side] = found
+                if any(framed.values()):
+                    document_region = True
+                # One document on each side is the pair that differs.
+                if all(len(found) == 1 for found in framed.values()):
+                    change["document"] = value_documents(framed["control"][0], framed["probe"][0])
+                    documents.append(dict(change["document"], label=case.label))
         result.update(outsideRecord=outside, diffs=changes)
+        if documents:
+            result["documents"] = documents
+        if document_region:
+            # The container of the range holds the same bytes: publish its
+            # shape, never the document it frames.
+            a, b = (scrubbed(tree) for tree in (a, b))
         if bags:
             result["bagDiffs"] = bags
         if conflict:
@@ -1213,10 +1273,10 @@ def measure(case, control, variant, error, noise=()):
             witness = marker(case, before, after, left, region)
             if witness:
                 region["marker"] = witness
-        if not outside and not document_region and not any(d["kind"] == "bagDocument" for d in bags):
+        if not outside and not any(d["kind"] == "bagDocument" for d in bags):
             # Checkpoint only. A later region can require the original list
-            # even from a probe that left every value unchanged. A container
-            # around a document would publish the original base64 again.
+            # even from a probe that left every value unchanged. A document
+            # inside a region is replaced by its digest in `a` and `b`.
             calibrated = set(noise.get("paths", []) if isinstance(noise, dict) else noise)
             result["containerNoise"] = sorted(p[len(left):] for p in calibrated if p.startswith(left))
             result["containers"] = [subtree(a)] if a == b else [subtree(a), subtree(b)]
@@ -1409,6 +1469,9 @@ def summarize(rows):
     result["shapeEvidence"] = first.get("shapeEvidence", "repository")
     result["outsideRecord"] = {r["label"]: r["outsideRecord"] for r in rows if r.get("outsideRecord")}
     result["normalized"] = {k: v for r in rows for k, v in r.get("normalized", {}).items()}
+    if documents := [d for r in rows for d in r.get("documents", ())]:
+        # A document a region frames: the elements that differ, as structures.
+        result["documents"] = documents
     accepted = [r for r in rows if not r.get("normalized") and r["status"] in SUCCESSFUL]
     if first["feature"] == "DynamicListExtInfo.listSettings":
         settings = scene_module().settings
@@ -1690,7 +1753,14 @@ def diagnostic(text, root=None, *, multiline=False):
                   r"user|host|computer|machine|(?:имя )?(?:пользовател[ья]|компьютера?|хоста?))"
                   r"[ \t]*[:=][^\r\n]*(?:\r?\n|$)", "", text)
     start = r"(?i)(?:\bfile:(?=/|[a-z]:)/{0,3}(?:[a-z]:)?|(?<!\w)[a-z]:[\\/]|\\\\|(?<![\w:/])/)"
-    end = r"""[^:\r\n"'<>]*?(?:\.(?:xml|bsl|1cd|cfe?|exe|log)\b(?![\\/])|(?=[:\r\n"'<>]|$))"""
+    # A path with a known extension is a token of its own. A path without one
+    # ends at a position (`:7`), a colon and a space, or a quote, a line break
+    # or the end of the line. Only a path that holds a space goes that far: a
+    # plain directory at the end of a line stays, as it did before, and the
+    # words that follow a directory are never read as part of its last name.
+    end = (r"""(?:[^:\r\n"'<>]*?\.(?:xml|bsl|1cd|cfe?|exe|log)\b(?![\\/])"""
+           r"""|[^:\r\n"'<>]*?(?=:\s|:\d)"""
+           r"""|(?=[^:\r\n"'<>]* )(?:[^:\r\n"'<>\\/]*[\\/])*[^:\r\n"'<>\\/ ]+(?=[\r\n"'<>]|$))""")
     text = re.sub(start + end, "<path>", text)
     if root:
         text = re.sub(re.escape(str(root)), "<path>", text, flags=re.I)
@@ -2392,7 +2462,7 @@ class Archive:
         return {k: self.text(v) for k, v in item.items()} if item else None
 
     def pair(self, case, control, variant, error):
-        inputs = asdict(replace(case, alternatives=()))
+        inputs = case_inputs(case)
         for key in ("control", "variant"):
             inputs[key] = self.store(inputs[key])
         entry = dict(case=inputs, control=self.item(control), variant=self.item(variant))
@@ -2414,7 +2484,11 @@ class Archive:
             if inputs.get("cells") and "exit" in fault:
                 error = scene_module().cells.Refused(stage, error, fault["exit"])
             elif stage:
-                error = NativeError(stage, error.removeprefix(stage + ": "), fault.get("side"))
+                detail = error.removeprefix(stage + ": ")
+                if inputs.get("cells"):
+                    # A cell diagnostic names the private database of the run.
+                    detail = diagnostic(detail)
+                error = NativeError(stage, detail, fault.get("side"))
             elif fault["skip"]:
                 error = HangGuard(fault["host"], fault.get("side")) if fault["host"] else CallLimit(error)
         return Case(**inputs), self.restore(entry["control"]), self.restore(entry["variant"]), error
@@ -3855,11 +3929,15 @@ def assemble(info, rows, plan=None, scene=None):
         host: {key: sorted(features)[0] if len(features) == 1 else sorted(features)
                for key, features in sorted(keys.items())}
         for host, keys in sorted(bag_keys.items())}
-    return dict(info, records=records, stats=Counter(r["status"] for r in records),
-                pathBase=scene_module().path_base(scene),
-                insertionPoints=insertion_points(records),
-                bagKeyFeatures=bag_key_features,
-                canonicalTagOrders={h: fo.merge_tag_orders(seq) for h, seq in orders.items()})
+    # A stage 1 report has no scene to ask for the table, so it appears there
+    # only when a bag probe proved something; a scene always publishes it.
+    result = dict(info, records=records, stats=Counter(r["status"] for r in records),
+                  pathBase=scene_module().path_base(scene),
+                  insertionPoints=insertion_points(records),
+                  canonicalTagOrders={h: fo.merge_tag_orders(seq) for h, seq in orders.items()})
+    if bag_key_features or scene:
+        result["bagKeyFeatures"] = bag_key_features
+    return result
 
 
 def classify_omissions(platforms):
@@ -3909,6 +3987,15 @@ def classify_omissions(platforms):
 
 def result_file(work, info):
     return work / f"form-oracle-rest-{info['platform']}.json"
+
+
+def report_scene(path):
+    """The scene a published report names, or None for a stage 1 report."""
+    scenes = {row.get("scene") for row in read(path).get("features", {}).values()
+              if row.get("account") == "scene"}
+    if len(scenes) > 1:
+        raise ValueError(f"mixed scenes in {path.name}")
+    return next(iter(scenes), None)
 
 
 def reconstruct(directory):
@@ -4097,6 +4184,17 @@ def build(work, meta, out, additional=()):
                                     provenance=inputs["sources"], builder=builder, controls=controls,
                                     enumSources=enum_sources, enumDomains=inputs["enums"],
                                     literalSources=inputs["literalSources"])
+    # A scene report never replaces a stage 1 reference or another scene's
+    # report, even in a directory a build may otherwise write to.
+    if meta.get("scene"):
+        for version, report in reports.items():
+            platform, = report["platforms"]
+            for target in (result_file(out, platform), out / f"slim-{version}.json"):
+                if target.exists():
+                    owner = report_scene(target)
+                    if owner != meta["scene"]:
+                        raise ValueError(f"{target.name} is the report of {owner or 'stage 1'}, "
+                                         f"not of scene {meta['scene']}")
     classify_omissions([r["platforms"][0] for r in reports.values()])
     if out.resolve() != work.resolve():
         out.mkdir(parents=True, exist_ok=True)
@@ -4129,6 +4227,11 @@ def build_verdict(row, version):
     if verdict is None:
         raise ValueError(f"no verdict for build {version}")
     return dict({k: v for k, v in row.items() if k != "verdicts"}, **verdict)
+
+
+def pair_names(pairs):
+    """Readable feature/host pairs of a scene report."""
+    return ", ".join(sorted(f"{key} on {host}" for key, host in pairs))
 
 
 def merge_scenes(folders, out):
@@ -4174,6 +4277,21 @@ def merge_scenes(folders, out):
             if name == "extension":
                 probes = scene["adoptedPropertyProbes"] = platform.get("adoptedPropertyProbes", {})
                 stage2.update(scene_module().with_places(scene_module().extension.declarations(catalogue, probes)))
+            # Every declared feature of the scene is measured on every host it
+            # declares, once: a record of another host cannot stand in for a
+            # missing one.
+            declared = {(key, host) for key, row in stage2.items()
+                        if row.get("scene") == name for host in row.get("hosts", ())}
+            seen = Counter((record.get("feature"), record["hostKind"]) for record in scene["records"])
+            if set(seen) != declared or any(count != 1 for count in seen.values()):
+                faults = []
+                if missing := declared - set(seen):
+                    faults.append("missing record " + pair_names(missing))
+                if repeated := {pair for pair, count in seen.items() if count != 1}:
+                    faults.append("repeated record " + pair_names(repeated))
+                if outside := set(seen) - declared:
+                    faults.append("record outside the declared features " + pair_names(outside))
+                raise ValueError(f"scene {name} in {version}: " + "; ".join(faults))
             scenes[name] = dict(scene, provenance=report["provenance"])
             for record in scene["records"]:
                 key, status = record["feature"], record["status"]

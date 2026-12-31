@@ -56,8 +56,10 @@ def declarations(inventory, probes=None):
                                xmlTag=tag, container=container, shapeEvidence="repository")
         row.pop("status", None)
         row.pop("reason", None)
-    rows[HANDLERS]["note"] = ("Plain second Action normalized on all three builds. The second replaces the first "
-                              "at [5][2][8], exporting one Before action.")
+    rows[HANDLERS]["note"] = ("A plain second Action replaces the first at [5][2][8] and exports one Before "
+                              "action. These probes supply callType explicitly, so the replacement is not "
+                              "measured here: it comes from the separate handler-list measurement on the same "
+                              "three builds (issue #1637).")
     return rows
 
 
