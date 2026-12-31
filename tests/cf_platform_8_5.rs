@@ -221,7 +221,7 @@ fn xml_2_21_bootstraps_into_the_cf_8_5_saved() {
         assert_eq!(report["target_profile"], "platform-8.5.1.1150");
         assert_eq!(report["revision"], "format15");
 
-        let rebuilt = scratch.join(format!("rebuilt-{platform}"));
+        let rebuilt = scratch.join(&format!("rebuilt-{platform}"));
         ok(&ibcmd_rs(&[
             "cf".as_ref(),
             "export".as_ref(),
