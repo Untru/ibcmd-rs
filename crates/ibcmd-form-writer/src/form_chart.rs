@@ -111,13 +111,19 @@ pub(crate) fn format_form_embedded_chart(settings_xml: &str) -> Result<String> {
 }
 
 /// `<Settings xsi:type="d4p1:GanttChart">` to `{0,1,"GanttChart",{…}}`.
-pub(crate) fn format_form_embedded_gantt_chart(settings_xml: &str) -> Result<String> {
-    let value = gantt_chart_value(settings_xml, ChartHost::FormAttribute)?;
-    verify_round_trip(
-        settings_xml,
-        &value,
-        ibcmd_form_body::form_body::render_form_gantt_chart_settings_value,
-    )?;
+pub(crate) fn format_form_embedded_gantt_chart(
+    settings_xml: &str,
+    xml_2_22: bool,
+) -> Result<String> {
+    let root = parse_settings(settings_xml, "d4p1:GanttChart")?;
+    let value = encode_gantt(&root, ChartHost::FormAttribute, xml_2_22)?;
+    let has_step = root
+        .children
+        .iter()
+        .any(|n| n.name == ibcmd_schema::gantt::FORM_EDIT_STEP_ELEMENT);
+    verify_round_trip(settings_xml, &value, |field| {
+        ibcmd_form_body::form_body::render_form_gantt_chart_settings_for_layout(field, has_step)
+    })?;
     Ok(value)
 }
 
@@ -198,8 +204,20 @@ fn encode_chart(root: &XmlNode, host: ChartHost) -> Result<String> {
 
 /// The Gantt chart's counterpart to `chart_value`.
 pub fn gantt_chart_value(settings_xml: &str, host: ChartHost) -> Result<String> {
+    gantt_chart_value_for_layout(settings_xml, host, false)
+}
+
+pub fn gantt_chart_value_for_layout(
+    settings_xml: &str,
+    host: ChartHost,
+    xml_2_22: bool,
+) -> Result<String> {
     let root = parse_settings(settings_xml, "d4p1:GanttChart")?;
-    let wrapper = gantt_wrapper(&root, host)?;
+    encode_gantt(&root, host, xml_2_22)
+}
+
+fn encode_gantt(root: &XmlNode, host: ChartHost, xml_2_22: bool) -> Result<String> {
+    let wrapper = gantt_wrapper(root, host, xml_2_22)?;
     Ok(format!(
         "{{0,1,\"GanttChart\",{{\"#\",{GANTT_CHART_VALUE_TYPE_UUID},{wrapper}}}}}"
     ))
@@ -212,7 +230,7 @@ pub fn gantt_chart_value(settings_xml: &str, host: ChartHost) -> Result<String> 
 pub(super) fn verify_round_trip(
     source: &str,
     value: &str,
-    render: fn(&str) -> Option<String>,
+    render: impl FnOnce(&str) -> Option<String>,
 ) -> Result<()> {
     let rendered = render(value)
         .ok_or_else(|| anyhow!("the exporter cannot read back the chart the writer built"))?;
@@ -1271,9 +1289,11 @@ const TIME_MEASURES: &[(&str, &str)] = &[
 /// intervalDrawType,noneVariantChars,noneVariantMeasure,verticalStretch,
 /// verticalScrollEnable,showValueText,{1,0},outboundColor,
 /// {3,{0,{1,0,0},0},{0,0}},0,linksColor,<linksLine>,{0,0,0},showPointsText,
-/// showData,1,textPlacement,0}` -- revision 19, the one that stores
-/// `textPlacement` (18 of the 18 ERP УХ records).
-fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
+/// showData,1,textPlacement,intervalTextRepresentation}`. On 8.5.4.2145
+/// a non-Auto step round-tripped with the revision 20 suffix in `GanttTail`.
+fn gantt_wrapper(node: &XmlNode, host: ChartHost, xml_2_22: bool) -> Result<String> {
+    use ibcmd_schema::gantt;
+
     let mut c = Children::chart(node)?;
     let chart = chart_record(c.required("chart")?, host)?;
     let points = gantt_series_like(c.required("points")?, true)?;
@@ -1329,11 +1349,19 @@ fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
         &[("Auto", "0"), ("Show", "1")],
     )?;
     let show_data = code(c.required("showData")?, &[("Auto", "0")])?;
-    let text_placement = code(c.required("textPlacement")?, &[("Auto", "0"), ("Cut", "1")])?;
-    exact(c.required("intervalTextRepresentation")?, "Auto")?;
+    let text_placement = code(c.required("textPlacement")?, gantt::PLACEMENT)?;
+    let text = code(c.required("intervalTextRepresentation")?, gantt::TEXT)?;
+    let step = match c.optional(gantt::EDIT_STEP_ELEMENT) {
+        Some(node) => {
+            ensure!(xml_2_22, "intervalEditStep requires Designer XML 2.22");
+            code(node, gantt::STEP)?
+        }
+        None => "0",
+    };
     c.finish()?;
+    let (revision, tail) = gantt::GanttTail::encode(text, step);
     let members = [
-        "19".to_string(),
+        revision.to_owned(),
         format!("{{0,{{11}},{chart}}}"),
         points,
         series,
@@ -1365,7 +1393,7 @@ fn gantt_wrapper(node: &XmlNode, host: ChartHost) -> Result<String> {
         show_data.into(),
         "1".into(),
         text_placement.into(),
-        "0".into(),
+        tail,
     ];
     Ok(format!("{{{}}}", members.join(",")))
 }
@@ -2100,7 +2128,11 @@ fn node_from_start(start: &BytesStart<'_>) -> Result<XmlNode> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{format_form_embedded_chart, format_form_embedded_gantt_chart, platform_double};
+    use super::{format_form_embedded_chart, platform_double};
+
+    fn format_form_embedded_gantt_chart(settings: &str) -> anyhow::Result<String> {
+        super::format_form_embedded_gantt_chart(settings, false)
+    }
 
     macro_rules! evidence {
         ($path:literal) => {
@@ -2651,6 +2683,82 @@ mod tests {
                 xml
             );
         }
+    }
+
+    #[test]
+    fn gantt_interval_codes_round_trip_without_changing_the_nested_chart() {
+        let (_, raw, native) = SAVED_GANTT_CHARTS[0];
+        let base = flat(raw);
+        let xml = |text: &str, step: &str| {
+            element(native).replace(
+                "<d4p1:intervalTextRepresentation>Auto</d4p1:intervalTextRepresentation>",
+                &format!(
+                    "<d4p1:intervalTextRepresentation>{text}</d4p1:intervalTextRepresentation>\r\n\t\t\t\t<d4p1:intervalEditStep>{step}</d4p1:intervalEditStep>"
+                ),
+            )
+        };
+        for (code, step) in [
+            "Auto", "Second", "Minute", "Hour", "Day", "Week", "Month", "Quarter", "Year",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (index, text) in ["Auto", "Show", "DontShow"].iter().enumerate() {
+                let settings = xml(text, step);
+                let value = super::format_form_embedded_gantt_chart(&settings, true).unwrap();
+                let mut expected = base.strip_suffix("0}}}").unwrap().to_owned();
+                expected.push_str(&index.to_string());
+                if code != 0 {
+                    expected = expected.replacen("{19,{0,{11}", "{20,{0,{11}", 1);
+                    expected.push_str(&format!(",0,0,{code}"));
+                }
+                expected.push_str("}}}");
+                assert_eq!(value, expected);
+                assert!(super::format_form_embedded_gantt_chart(&settings, false).is_err());
+            }
+        }
+        assert_eq!(
+            super::format_form_embedded_gantt_chart(element(native), true).unwrap(),
+            base
+        );
+        for (text, step, bad) in [("Auto", "TenDays", "TenDays"), ("Always", "Day", "Always")] {
+            let error =
+                super::format_form_embedded_gantt_chart(&xml(text, step), true).unwrap_err();
+            assert!(error.to_string().contains(bad));
+        }
+    }
+
+    #[test]
+    fn gantt_form_dialect_controls_step_import_and_export() {
+        let (_, raw, native) = SAVED_GANTT_CHARTS[0];
+        let settings = element(native).replace(
+            "</Settings>",
+            "<d4p1:intervalEditStep>Hour</d4p1:intervalEditStep>\r\n</Settings>",
+        );
+        let write = |version: &str| {
+            let form = format!(
+                r#"<Form version="{version}"><Attributes><Attribute name="Schedule">{settings}</Attribute></Attributes></Form>"#
+            );
+            crate::native_embedded_chart(&form, "Schedule", true, None)
+        };
+        for version in ["2.20", "2.21"] {
+            assert!(
+                write(version)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("intervalEditStep")
+            );
+        }
+        let value = write("2.22").unwrap();
+        assert!(value.ends_with(",0,0,3}}}"));
+        assert_eq!(
+            ibcmd_form_body::form_body::render_form_gantt_chart_settings_value(&value).unwrap(),
+            crlf(native)
+        );
+        let auto =
+            ibcmd_form_body::form_body::render_form_gantt_chart_settings_for_layout(raw, true)
+                .unwrap();
+        assert!(auto.contains("<d4p1:intervalEditStep>Auto</d4p1:intervalEditStep>"));
     }
 
     #[test]

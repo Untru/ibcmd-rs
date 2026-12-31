@@ -335,6 +335,23 @@ impl Node {
     }
 }
 
+fn configuration_is_xml_2_22(xml: &[u8]) -> Result<bool> {
+    let mut reader = Reader::from_reader(xml);
+    loop {
+        match reader.read_event()? {
+            Event::Start(start) | Event::Empty(start) => {
+                let root = start_node(&start, &[])?;
+                return Ok(ibcmd_schema::gantt::template_supports_edit_step(
+                    &root.name,
+                    root.attribute("version"),
+                ));
+            }
+            Event::Eof => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
 fn parse_dom(xml: &[u8]) -> Result<Node> {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
@@ -1615,11 +1632,27 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             .and_then(|rest| rest.strip_suffix("</object>"))
             .map(|body| format!("<Settings {body}</Settings>"))
             .ok_or_else(|| anyhow!("a chart drawing's <object> is not one element"))?;
+        let has_step = gantt
+            && object
+                .child(ibcmd_schema::gantt::EDIT_STEP_ELEMENT)
+                .is_some();
+        if has_step {
+            let source = self
+                .source
+                .context("intervalEditStep requires Designer XML 2.22")?;
+            let configuration =
+                source.read_source(&source.source_root().join("Configuration.xml"))?;
+            ensure!(
+                configuration_is_xml_2_22(&configuration)?,
+                "intervalEditStep requires Designer XML 2.22"
+            );
+        }
         let (value, head) = if gantt {
             (
-                crate::compiler::bodies::form_chart::gantt_chart_value(
+                crate::compiler::bodies::form_chart::gantt_chart_value_for_layout(
                     &settings,
                     crate::compiler::bodies::form_chart::ChartHost::SpreadsheetTemplate,
+                    has_step,
                 )?,
                 GANTT_CHART_DRAWING_VALUE_PREFIX,
             )
@@ -1643,8 +1676,13 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             Some(source) => source.moxel_object_refs()?,
             None => std::collections::BTreeMap::new(),
         };
-        let rendered = ibcmd_moxel::render_moxel_chart_object_xml(&field, gantt, &object_refs)
-            .ok_or_else(|| anyhow!("the exporter cannot read back the chart the writer built"))?;
+        let rendered = ibcmd_moxel::render_moxel_chart_object_for_layout(
+            &field,
+            gantt,
+            &object_refs,
+            has_step,
+        )
+        .ok_or_else(|| anyhow!("the exporter cannot read back the chart the writer built"))?;
         let significant = |text: &str| {
             text.lines()
                 .map(|line| {
@@ -3093,6 +3131,71 @@ fn pattern_code(text: &str, what: &str) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gantt_template_step_uses_the_configuration_dialect() {
+        let seed = include_str!(
+            "../../../../../tests/fixtures/native-evidence/8.3.27.2214/moxel-gantt-multiple-levels/object-payload.txt"
+        );
+        let mut members = ibcmd_moxel::split_1c_braced_fields(seed.trim(), 0)
+            .unwrap()
+            .to_vec();
+        members[8..12].copy_from_slice(&["3", "50", "1", "1"]);
+        members[30..].copy_from_slice(&["1", "0", "2"]);
+        let field = format!("{{{{{}}}}}", members.join(","));
+        let render = |field: &str, modern| {
+            ibcmd_moxel::render_moxel_chart_object_for_layout(
+                field,
+                true,
+                &Default::default(),
+                modern,
+            )
+            .unwrap()
+        };
+        let modern = render(&field, true);
+        let old = render(&field, false);
+        assert!(modern.contains("<d3p1:intervalEditStep>Auto</d3p1:intervalEditStep>"));
+        assert!(old.contains("<d3p1:intervalTextRepresentation>DontShow<"));
+        assert!(!old.contains("intervalEditStep"));
+        let write = |xml: &str, version: &str| {
+            let root = std::env::temp_dir().join("gantt-preloaded");
+            let configuration = format!(r#"<MetaDataObject version="{version}"/>"#);
+            let source = MetadataSourceContext::with_preloaded(
+                root.clone(),
+                std::sync::Arc::new(HashMap::from([(
+                    root.join("Configuration.xml"),
+                    std::sync::Arc::new(configuration.into_bytes()),
+                )])),
+            );
+            let document = Document {
+                source_text: xml,
+                ..Document::default()
+            };
+            let object = parse_dom(xml.as_bytes()).unwrap();
+            BodyWriter::new(&document, Some(&source)).chart(&object, true)
+        };
+        let (_, auto) = write(&modern, "2.22").unwrap();
+        assert!(auto.starts_with("{{19,"));
+        assert_eq!(write(&old, "2.22").unwrap().1, auto);
+        for version in ["2.20", "2.21"] {
+            assert_eq!(write(&old, version).unwrap().1, auto);
+            assert!(
+                write(&modern, version)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("intervalEditStep")
+            );
+        }
+        let day = modern.replace(
+            ">Auto</d3p1:intervalEditStep>",
+            ">Day</d3p1:intervalEditStep>",
+        );
+        let (_, written) = write(&day, "2.22").unwrap();
+        assert!(written.starts_with("{{20,"));
+        assert!(written.ends_with(",2,0,0,4}}"));
+        assert_eq!(render(&written, true), day);
+        assert_eq!(render(&written, false), old);
+    }
 
     fn round_trip_external_sheet(sample: &str) {
         let source = std::fs::read(

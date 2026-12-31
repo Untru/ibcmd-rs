@@ -6665,7 +6665,10 @@ fn native_embedded_chart(
     let settings = native_chart_style_colours(&block[open..close], source);
     let settings = settings.as_str();
     if gantt {
-        crate::form_chart::format_form_embedded_gantt_chart(settings)
+        crate::form_chart::format_form_embedded_gantt_chart(
+            settings,
+            crate::form::load_8_5_1::is_xml_2_22_form(form_text.as_bytes()),
+        )
     } else {
         crate::form_chart::format_form_embedded_chart(settings)
     }

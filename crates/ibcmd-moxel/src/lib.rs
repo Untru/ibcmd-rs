@@ -1593,7 +1593,8 @@ pub struct MoxelGanttChart {
     outbound_color: String,
     links_color: String,
     show_points_text: &'static str,
-    text_placement: &'static str,
+    tail: ibcmd_schema::gantt::GanttTail,
+    xml_2_22: bool,
 }
 
 pub struct MoxelChart {
@@ -2126,7 +2127,7 @@ pub fn extract_moxel_body_xml_with_layout(
     standard_picture_name: fn(&str) -> Option<&'static str>,
     trace_sink: Option<&dyn MoxelLineTraceSink>,
     policy: MoxelChartSeriesAutomaticName,
-    explicit_absolute_scale: bool,
+    xml_2_22: bool,
 ) -> Result<String, MxlDiagnostic> {
     let _scope = SplitCacheScope::new(text);
     let mut decoded = decode_moxel_spreadsheet_ir(
@@ -2137,20 +2138,25 @@ pub fn extract_moxel_body_xml_with_layout(
         standard_picture_name,
         trace_sink,
     )?;
-    if explicit_absolute_scale {
-        apply_explicit_absolute_scale(&mut decoded.spreadsheet);
+    if xml_2_22 {
+        apply_xml_2_22(&mut decoded.spreadsheet);
     }
     write_moxel_spreadsheet_xml_with_policy(&decoded, policy)
 }
 
-fn apply_explicit_absolute_scale(spreadsheet: &mut MoxelSpreadsheet) {
+fn apply_xml_2_22(spreadsheet: &mut MoxelSpreadsheet) {
+    for drawing in &mut spreadsheet.drawings {
+        if let MoxelDrawingKind::GanttChart(chart) = &mut drawing.kind {
+            chart.xml_2_22 = true;
+        }
+    }
     for font in &mut spreadsheet.fonts {
         if font.kind == "Absolute" {
             font.scale.get_or_insert(100);
         }
     }
     if let Some(base_sheet) = spreadsheet.base_sheet.as_deref_mut() {
-        apply_explicit_absolute_scale(base_sheet);
+        apply_xml_2_22(base_sheet);
     }
 }
 
@@ -6874,6 +6880,11 @@ fn describe_undecodable_moxel_drawing(parts: &[&str], field: &str, chart_stage: 
             && !gantt_ver.is_empty()
             && gantt_ver.bytes().all(|b| b.is_ascii_digit())
         {
+            if matches!(gantt_ver, "18" | "19" | "20")
+                && let Err(error) = ibcmd_schema::gantt::GanttTail::read(&gantt_fields)
+            {
+                return error;
+            }
             let snippet = snippet();
             let nested_ver = gantt_fields
                 .get(1)
@@ -8336,10 +8347,7 @@ fn parse_moxel_gantt_chart(
     // and the platform publishes for the missing 27..=30 what an 18 publishes
     // for `{0,0,0}`, `0`, `0`, `0` -- the same reading the form attribute's
     // Gantt settings take.
-    if fields.first().map(|field| field.trim()) == Some("17") && fields.len() == 27 {
-        fields[0] = "18";
-        fields.extend(["{0,0,0}", "0", "0", "0"]);
-    }
+    ibcmd_schema::gantt::expand_revision_17(&mut fields, "0");
     // The record's own version. 19 carries two trailing members 18 does not,
     // and nothing else about the record moves: over the eleven `GanttChart`
     // records of the stand (both templates of ERP УХ 3.2.12.6, 1С:УТ
@@ -8355,14 +8363,7 @@ fn parse_moxel_gantt_chart(
     // `<d3p1:textPlacement>Auto</d3p1:textPlacement>` -- what the ten
     // version-19 records publish when their member 31 stores `"0"`. Demanding
     // 33 members refused its whole drawing.
-    let member_count = match fields.first()?.trim() {
-        "18" => 31usize,
-        "19" => 33usize,
-        _ => return None,
-    };
-    if fields.len() != member_count {
-        return None;
-    }
+    let tail = ibcmd_schema::gantt::GanttTail::read(&fields).ok()?;
     // `field[1]` is `{0,{11},{74,...}}`: strip the leading `0,` marker and
     // re-wrap the remaining two-tuple the way `parse_moxel_chart` expects.
     let chart_triple = split_1c_braced_fields(fields.get(1)?, 0)?;
@@ -8439,9 +8440,6 @@ fn parse_moxel_gantt_chart(
     if links_line.width != 1 {
         return None;
     }
-    // `showData` (`Auto`) and `intervalTextRepresentation` (`Auto`):
-    // literals, unvaried over all eleven records -- see
-    // `push_moxel_gantt_chart_xml`.
     // Member 30 is `1` in every version-19 record and `0` in the two
     // version-18 records of the Библиотека стандартных подсистем release
     // (fixture `moxel-ganttchart-v18`); the platform publishes `Auto` for
@@ -8464,21 +8462,6 @@ fn parse_moxel_gantt_chart(
         "0" => "Auto",
         _ => return None,
     };
-    // Members 31 and 32 exist only in version 19. `textPlacement` reads
-    // `Auto` where the record does not carry the member at all.
-    let text_placement = if member_count > 31 {
-        if fields.get(32)?.trim() != "0" {
-            return None;
-        }
-        match fields.get(31)?.trim() {
-            "0" => "Auto",
-            "1" => "Cut",
-            _ => return None,
-        }
-    } else {
-        "Auto"
-    };
-
     Some(MoxelGanttChart {
         chart,
         points_base_data: points.base_data,
@@ -8499,7 +8482,8 @@ fn parse_moxel_gantt_chart(
         outbound_color,
         links_color,
         show_points_text,
-        text_placement,
+        tail,
+        xml_2_22: false,
     })
 }
 
@@ -15256,13 +15240,23 @@ pub fn render_moxel_chart_object_xml(
     gantt: bool,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
+    render_moxel_chart_object_for_layout(field, gantt, object_refs, false)
+}
+
+pub fn render_moxel_chart_object_for_layout(
+    field: &str,
+    gantt: bool,
+    object_refs: &BTreeMap<String, String>,
+    xml_2_22: bool,
+) -> Option<String> {
     let mut xml = String::new();
     if gantt {
         let wrapped = split_1c_braced_fields(field, 0)?;
         if wrapped.len() != 1 {
             return None;
         }
-        let chart = parse_moxel_gantt_chart(wrapped.first()?, object_refs)?;
+        let mut chart = parse_moxel_gantt_chart(wrapped.first()?, object_refs)?;
+        chart.xml_2_22 = xml_2_22;
         push_moxel_gantt_chart_xml(&mut xml, &chart);
     } else {
         let chart = parse_moxel_chart(field, object_refs)?;
@@ -15436,8 +15430,16 @@ fn push_moxel_gantt_chart_xml_with_policy(
     push_moxel_chart_line_xml(xml, "linksLine", &MoxelChartLine { width: 1 }, 3, "Solid");
     push_moxel_chart_literal_indented(xml, "showPointsText", gantt.show_points_text, 3);
     push_moxel_chart_literal_indented(xml, "showData", "Auto", 3);
-    push_moxel_chart_literal_indented(xml, "textPlacement", gantt.text_placement, 3);
-    push_moxel_chart_literal_indented(xml, "intervalTextRepresentation", "Auto", 3);
+    push_moxel_chart_literal_indented(xml, "textPlacement", gantt.tail.placement, 3);
+    push_moxel_chart_literal_indented(xml, "intervalTextRepresentation", gantt.tail.text, 3);
+    if gantt.xml_2_22 {
+        push_moxel_chart_literal_indented(
+            xml,
+            ibcmd_schema::gantt::EDIT_STEP_ELEMENT,
+            gantt.tail.step,
+            3,
+        );
+    }
 
     xml.push_str("\t\t</object>\r\n");
 }

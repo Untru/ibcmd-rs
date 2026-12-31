@@ -15,7 +15,9 @@ pub mod form;
 mod form_chart {
     //! The chart writers, in `ibcmd-form-writer` (re-exported by
     //! `ibcmd-metadata-blob`): what the moxel writer reads.
-    pub(crate) use ibcmd_metadata_blob::form_chart::{ChartHost, chart_value, gantt_chart_value};
+    pub(crate) use ibcmd_metadata_blob::form_chart::{
+        ChartHost, chart_value, gantt_chart_value_for_layout,
+    };
 }
 pub mod mxl;
 pub mod mxl_native;
