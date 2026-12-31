@@ -861,6 +861,12 @@ mod tests {
         };
         let source =
             r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ReadOnly>true</ReadOnly></Form>"#;
+        let minimal = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"/>"#;
+        let first = ibcmd_form_writer::pack_new_form_2_22(minimal.as_bytes(), None, None, None)?;
+        let expected = crate::module_blob::inflate_raw(&first.blob)?;
+        assert_eq!(stage("2.22", first.blob.clone(), minimal)?, expected);
+        assert!(stage("2.22", first.blob, source).is_err());
+
         let partial = |marker: &str| {
             // A partial root exercises range dispatch without an export upgrade.
             let plain = format!(

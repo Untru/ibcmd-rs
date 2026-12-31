@@ -930,7 +930,11 @@ fn settings_inner<'a>(form: &'a str, attribute: &str) -> Result<&'a str> {
     let start = form[at..]
         .find(open)
         .map(|offset| at + offset + open.len())
-        .ok_or_else(|| anyhow!("the dynamic list {attribute} has no settings"))?;
+        .ok_or_else(|| {
+            anyhow::Error::msg(crate::MissingFormService(format!(
+                "the dynamic list {attribute} has no settings"
+            )))
+        })?;
     let end = form[start..]
         .find("</Settings>")
         .map(|offset| start + offset)

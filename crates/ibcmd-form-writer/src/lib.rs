@@ -2599,11 +2599,11 @@ fn format_native_child_item(
             None => implicit_services
                 .as_ref()
                 .map(|(menu, _)| menu.clone())
-                .context("a field with no context menu is not measured")?,
+                .ok_or_else(|| missing_service("a field with no context menu"))?,
         };
         let tooltip = extended_tooltip
             .or_else(|| implicit_services.map(|(_, tooltip)| tooltip))
-            .ok_or_else(|| anyhow!("a field with no extended tooltip is not measured"))?;
+            .ok_or_else(|| missing_service("a field with no extended tooltip"))?;
         let events =
             native_item_events_where(item, main_attribute_class, |name| name == "OnChange")?;
         // The members the agent's measurement named (rt-field.md): 12 the
@@ -2744,7 +2744,7 @@ fn format_native_child_item(
                 (in_auto_command_bar && item.item_type.as_deref() == Some("CommandBarButton"))
                     .then(|| native::format_implicit_extended_tooltip(&item.name))
             })
-            .ok_or_else(|| anyhow!("a button with no extended tooltip is not measured"))?;
+            .ok_or_else(|| missing_service("a button with no extended tooltip"))?;
         let command =
             native_button_command(item, command_ids, items, main_attribute_class, source)?;
         // Presence is pure: 85 254 buttons with no `<Picture>` store the empty
@@ -2854,10 +2854,10 @@ fn format_native_child_item(
                 source,
                 items_root,
             )?,
-            None => return Err(anyhow!("a decoration with no context menu is not measured")),
+            None => return Err(missing_service("a decoration with no context menu")),
         };
         let tooltip = extended_tooltip
-            .ok_or_else(|| anyhow!("a decoration with no extended tooltip is not measured"))?;
+            .ok_or_else(|| missing_service("a decoration with no extended tooltip"))?;
         let text_color = native_scalar_color(item, "TextColor", source)?;
         // Member 14 is `<TextColor>` and member 15 is `<Font>`; the payload at
         // member 18 carries neither. Both were measured on the two corpora --
@@ -3068,7 +3068,7 @@ fn format_native_table_record(
             source,
             items_root,
         )?,
-        None => return Err(anyhow!("a table with no context menu is not measured")),
+        None => return Err(missing_service("a table with no context menu")),
     };
     let command_bar = match command_bar {
         Some(bar) => {
@@ -3100,7 +3100,7 @@ fn format_native_table_record(
             })
             .ok_or_else(|| anyhow!("a table's command bar names something unplaceable"))?
         }
-        None => return Err(anyhow!("a table with no command bar is not measured")),
+        None => return Err(missing_service("a table with no command bar")),
     };
     let mut column_records = Vec::new();
     for column in columns {
@@ -3154,7 +3154,7 @@ fn format_native_table_record(
             (!nested_in_gantt_chart && item.id.parse::<u64>().is_ok_and(|id| id > 0))
                 .then(|| native::format_implicit_extended_tooltip(&item.name))
         })
-        .ok_or_else(|| anyhow!("a table with no extended tooltip is not measured"))?;
+        .ok_or_else(|| missing_service("a table with no extended tooltip"))?;
     let table_rows_picture = native_extra_picture(item, "RowsPicture", source, items_root)?;
     let table_appearance = [
         native_scalar_color(item, "BackColor", source)?,
@@ -7513,7 +7513,7 @@ fn format_native_form_body_with_bindings(
             })
             .ok_or_else(|| anyhow!("the auto command bar names something unplaceable"))?
         }
-        None => return Err(anyhow!("a form with no auto command bar is not measured")),
+        None => return Err(missing_service("a form with no auto command bar")),
     };
 
     let mobile_device_command_bar_content =
@@ -8346,6 +8346,24 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     pack_compact_form(form_xml, module_text, source)
 }
 
+#[derive(Debug)]
+struct MissingFormService(String);
+
+impl std::fmt::Display for MissingFormService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn missing_service(reason: &str) -> anyhow::Error {
+    anyhow::Error::msg(MissingFormService(format!("{reason} is not measured")))
+}
+
+/// An omitted service permits a template only if the original tree also fits it.
+pub fn permits_compact_form_fallback(xml: &[u8], refusal: &anyhow::Error) -> bool {
+    refusal.is::<MissingFormService>() && form::load_8_5_1::is_compact_source_form(xml)
+}
+
 /// Create an ordinary 2.22 form with no stored row or inherited bindings.
 /// Native defaults for omitted service controls have not been measured on
 /// 8.5.4. Retain the source template only for shapes it can represent.
@@ -8355,15 +8373,36 @@ pub fn pack_new_form_2_22(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
+    pack_ordinary_form_2_22(form_xml, module_text, source, items_root, None)
+}
+
+/// A stored row can use the compact template only for an exact replay.
+pub fn pack_ordinary_form_2_22(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    base: Option<&[u8]>,
+) -> Result<PackedRawDeflatedBlob> {
     anyhow::ensure!(
         form::load_8_5_1::is_xml_2_22_form(form_xml),
         "expected a 2.22 managed form"
     );
-    let native = pack_native_form_body_blob_through(form_xml, module_text, source, items_root);
-    if native.is_err() && form::load_8_5_1::is_compact_source_form(form_xml) {
-        return pack_compact_form(form_xml, module_text, source);
+    let native =
+        pack_native_form_body_blob_for_patch(form_xml, module_text, source, items_root, base);
+    let refusal = match native {
+        Ok(packed) => return Ok(packed),
+        Err(error) => error,
+    };
+    if !form::load_8_5_1::is_compact_source_form(form_xml) {
+        return Err(refusal);
     }
-    native
+    let packed = pack_compact_form(form_xml, module_text, source)
+        .with_context(|| format!("native form writer refused the form: {refusal:#}"))?;
+    if base.is_some_and(|stored| stored != packed.blob.as_slice()) {
+        return Err(refusal);
+    }
+    Ok(packed)
 }
 
 fn pack_compact_form(
@@ -8373,6 +8412,15 @@ fn pack_compact_form(
 ) -> Result<PackedRawDeflatedBlob> {
     validate_form_xml_document(form_xml)?;
     let properties = adopted_form::parse_template_form(form_xml)?;
+    // The compact group code for Vertical cannot represent an omitted Group.
+    if form::load_8_5_1::is_xml_2_22_form(form_xml)
+        && properties
+            .child_items
+            .iter()
+            .any(|item| ibcmd_form_schema::is_form_usual_group(&item.tag) && item.group.is_none())
+    {
+        anyhow::bail!("the compact 2.22 default for UsualGroup without Group is not measured");
+    }
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
     if !blockers.is_empty() {
         return Err(anyhow!(

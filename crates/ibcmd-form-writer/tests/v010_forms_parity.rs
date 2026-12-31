@@ -1351,6 +1351,17 @@ mod compact_forms {
     }
 
     #[test]
+    fn compact_222_group_cannot_default_to_vertical() {
+        for content in [
+            r#"<ChildItems><UsualGroup name="Section" id="1"/></ChildItems>"#,
+            r#"<ChildItems><UsualGroup name="Section" id="1"><Behavior>Usual</Behavior></UsualGroup></ChildItems>"#,
+        ] {
+            let error = pack("2.22", content).unwrap_err();
+            assert!(format!("{error:#}").contains("UsualGroup"), "{error:#}");
+        }
+    }
+
+    #[test]
     fn missing_services_do_not_discard_explicit_222_properties() {
         for content in [
             "<FutureSetting/>",
