@@ -125,7 +125,7 @@ fn a_button_of_revision_30_at_the_canonical_length_is_read_unpadded() {
     .expect("button");
     assert_eq!(item.tag, "Button");
     assert_eq!(item.command_uniqueness, None);
-    let xml = format_form_child_items_xml(&[item], 1);
+    let xml = format_form_child_items_xml(&[item], 1).unwrap();
     assert!(
         xml.contains("<ToolTipRepresentation>None</ToolTipRepresentation>"),
         "{xml}"
@@ -368,7 +368,7 @@ fn a_button_group_writes_its_title_font_behind_the_title() {
     )
     .expect("button group");
     assert_eq!(item.tag, "ButtonGroup");
-    let xml = format_form_child_items_xml(&[item], 1);
+    let xml = format_form_child_items_xml(&[item], 1).unwrap();
     let title = xml.find("<Title>").expect(&xml);
     let font = xml.find("<TitleFont ").expect(&xml);
     let tooltip = xml.find("<ToolTip>").expect(&xml);
@@ -626,7 +626,7 @@ fn a_compact_bag_group_reads_popup_behavior() {
     .unwrap();
     assert_eq!(item.tag, "UsualGroup");
     assert_eq!(item.behavior, Some("PopUp"));
-    let xml = format_form_child_items_xml(&[item], 1);
+    let xml = format_form_child_items_xml(&[item], 1).unwrap();
     assert!(xml.contains("<Behavior>PopUp</Behavior>"), "{xml}");
 }
 
