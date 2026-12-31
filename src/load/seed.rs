@@ -511,6 +511,7 @@ fn build_external_with_scratch(
                 source_version,
                 super::LoadTarget::Archive(None),
                 nested_scope,
+                None,
             ) {
                 // The tree is the seed itself: the rekeyed seed is the package.
                 Err(super::LoadError::NoChanges) => fs::copy(&seed_path, &built)

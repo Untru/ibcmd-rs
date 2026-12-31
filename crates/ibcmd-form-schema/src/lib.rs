@@ -2142,8 +2142,10 @@ impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
     pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
+    const PRIMARY_ACTION_SLOT: usize = 8;
 
     pub const IDENTITY_SLOT: usize = 1;
+    pub const NAME_SLOT: usize = 2;
     pub const TITLE_SLOT: usize = 3;
     pub const TOOLTIP_SLOT: usize = 4;
     pub const USE_RIGHTS_SLOT: usize = 5;
@@ -2154,21 +2156,34 @@ impl<'a> FormCommandSchema<'a> {
         fields: &[&str],
         mut string: impl FnMut(&str, bool) -> bool,
     ) -> bool {
-        const NAME: usize = 2;
-        const PRIMARY: usize = 8;
         let Some(extra) = fields.get(Self::PRIMARY_ACTION_CALL_TYPE_SLOT + 1..) else {
             return false;
         };
         let [bindings @ .., _, _] = extra else {
             return false;
         };
-        string(fields[NAME], false)
-            && string(fields[PRIMARY], true)
+        string(fields[Self::NAME_SLOT], false)
+            && string(fields[Self::PRIMARY_ACTION_SLOT], true)
             && bindings.len().is_multiple_of(2)
             && bindings.chunks_exact(2).all(|binding| {
                 let cleared = bindings.len() == 2 && is_cleared_after(binding[0], binding[1]);
                 string(binding[0], cleared)
             })
+    }
+
+    /// Handler and call type tokens, including empty slots, in storage order.
+    pub fn initial_bindings(
+        fields: &'a [&'a str],
+    ) -> Option<impl Iterator<Item = (&'a str, &'a str)>> {
+        let members = Self::initial_members(fields)?;
+        let primary = (
+            members[Self::PRIMARY_ACTION_SLOT],
+            members[Self::PRIMARY_ACTION_CALL_TYPE_SLOT],
+        );
+        let [extra @ .., _, _] = members.get(Self::PRIMARY_ACTION_CALL_TYPE_SLOT + 1..)? else {
+            return None;
+        };
+        Some(std::iter::once(primary).chain(extra.chunks_exact(2).map(|pair| (pair[0], pair[1]))))
     }
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
