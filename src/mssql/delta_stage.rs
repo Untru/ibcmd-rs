@@ -16,9 +16,9 @@
 //! is prepared, a row is staged when its own source differs: the descriptor when the
 //! metadata file does, a body when a file of the `Ext` folder it comes from does.
 //!
-//! What this leaves to the guard: the export of the state the stage leaves (the target's
-//! rows with the few staged ones) is compared with the tree as before, so a row left out
-//! that should have gone in refuses the import instead of being lost.
+//! The guard checks the projected import result. A form's export can hide the
+//! difference between stored handler slots, so a differing Form.xml must be
+//! compiled first. Only an identical stored body can then be left out.
 //!
 //! Left in whatever the comparison says:
 //! * the rows an online update the target has pending publishes under another name
@@ -30,10 +30,11 @@
 //! When a file that differs belongs to no object the stage prepares, nothing is left out
 //! (the reason is in the report) and the stage stages everything, as it did.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -340,7 +341,7 @@ pub(super) fn plan(
     plan_for_comparison(&args.source_root, xmls, overrides, aliases, comparison)
 }
 
-fn plan_for_comparison(
+pub(super) fn plan_for_comparison(
     root: &Path,
     xmls: &[&Path],
     overrides: &mut Plan,
@@ -464,6 +465,22 @@ fn ext_folder(path: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Compare the entire stored record, including slots the XML export omits.
+/// Different deflate streams can encode the same record. A part boundary,
+/// truncated stream or trailing data cannot prove a match.
+fn same_form_body(stored: &[u8], compiled: &[u8]) -> bool {
+    use ibcmd_restructure::configuration_service::{
+        inflate_complete_row, inflate_complete_row_bounded,
+    };
+    if stored.len() >= super::CONFIG_ROW_PART_BYTES {
+        return false;
+    }
+    let Ok(plain) = inflate_complete_row(compiled) else {
+        return false;
+    };
+    inflate_complete_row_bounded(stored, plain.len()).is_ok_and(|base| base == plain)
 }
 
 impl Delta {
@@ -662,6 +679,7 @@ impl Delta {
         object: &mut PreparedMetadataObjectStage,
         built: &HashSet<String>,
         pending: &dyn Fn(&str) -> Pending,
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
     ) -> bool {
         if self.widened_units.contains(&relative(root, &object.xml)) {
             return true;
@@ -683,6 +701,14 @@ impl Delta {
         }
         let bodies = std::mem::take(&mut object.body_rows);
         for mut body in bodies {
+            if body.path.ends_with("Ext/Form.xml")
+                && self.differing_set.contains(&relative(root, &body.path))
+                && !self.aliased_rows.contains(&body.body_id.to_lowercase())
+                && let Some(base) = stored.and_then(|rows| rows.get(&body.body_id))
+                && same_form_body(base, &body.blob)
+            {
+                continue;
+            }
             match self.body_fate_in_scope(
                 root,
                 &body.body_id,
@@ -790,6 +816,18 @@ mod tests {
 
     fn delta(differing: &[&str], forced: &[&str], aliased: &[&str]) -> Delta {
         Delta::for_test(differing, forced, aliased)
+    }
+
+    #[test]
+    fn retaining_a_form_requires_a_complete_matching_record() {
+        let compiled = crate::module_blob::deflate_raw(b"record").unwrap();
+        let different = crate::module_blob::deflate_raw(b"record+").unwrap();
+        assert!(same_form_body(&compiled, &compiled));
+        assert!(!same_form_body(&different, &compiled));
+        assert!(!same_form_body(&compiled[..compiled.len() - 1], &compiled));
+        let mut trailing = compiled.clone();
+        trailing.push(0);
+        assert!(!same_form_body(&trailing, &compiled));
     }
 
     #[test]
@@ -977,7 +1015,8 @@ mod tests {
         for file in ["objectmodule.bsl", "managermodule.bsl"] {
             let mut delta = delta(&[&format!("catalogs/x/ext/{file}")], &[], &[]);
             let mut object = module_object();
-            assert!(delta.trim_object(Path::new("R"), &mut object, &HashSet::new(), &no_update));
+            let root = Path::new("R");
+            assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update, None));
             assert!(object.metadata_blob.is_empty());
             assert_eq!(object.body_rows.len(), 1);
             assert_eq!(
@@ -1016,7 +1055,7 @@ mod tests {
             &[],
             &[],
         );
-        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update));
+        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update, None));
         assert!(object.metadata_blob.is_empty());
         assert_eq!(
             object
@@ -1051,7 +1090,7 @@ mod tests {
             &[],
             &[],
         );
-        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update));
+        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update, None));
         assert!(object.metadata_blob.is_empty());
         assert_eq!(
             object
@@ -1076,7 +1115,7 @@ mod tests {
             "owner.2" => Pending::Same,
             _ => Pending::No,
         };
-        assert!(delta.trim_object(Path::new("R"), &mut object, &HashSet::new(), &pending));
+        assert!(delta.trim_object(Path::new("R"), &mut object, &HashSet::new(), &pending, None));
         assert_eq!(
             object
                 .body_rows
@@ -1100,7 +1139,8 @@ mod tests {
         ] {
             let mut delta = delta(&["catalogs/x/ext/objectmodule.bsl", extra], &[], &[]);
             let mut object = module_object();
-            assert!(delta.trim_object(Path::new("R"), &mut object, &HashSet::new(), &no_update));
+            let root = Path::new("R");
+            assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update, None));
             assert_eq!(object.body_rows.len(), 4, "{extra}");
         }
         for route in [
@@ -1130,7 +1170,7 @@ mod tests {
                 }
             }
             let mut object = module_object();
-            assert!(delta.trim_object(Path::new("R"), &mut object, &built, &no_update));
+            assert!(delta.trim_object(Path::new("R"), &mut object, &built, &no_update, None));
             assert_eq!(object.body_rows.len(), 4, "{route}");
         }
     }

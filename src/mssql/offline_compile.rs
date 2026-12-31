@@ -23,6 +23,16 @@ pub(super) fn container(sql: &SqlExec) -> bool {
     sql.detached_reason() == Some(DETACHED)
 }
 
+/// Exercise the patch writers with stored rows and no process-wide SQL state.
+#[cfg(test)]
+pub(super) fn with_test_rows<T>(
+    root: &Path,
+    rows: std::collections::HashMap<String, Vec<u8>>,
+    work: impl FnOnce(&SqlExec) -> T,
+) -> T {
+    session::Session::new(root, rows).run(|| work(&SqlExec::detached(DETACHED)))
+}
+
 /// The name the container rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
 

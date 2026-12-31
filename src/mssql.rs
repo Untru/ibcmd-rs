@@ -4510,8 +4510,9 @@ fn stage_source_objects_patch(
                 .map(|id| id.to_lowercase())
                 .collect::<std::collections::HashSet<_>>();
             let pending = |name: &str| pending_update_row(&args.database, name);
+            let stored = prefetched_base_rows(&args.database);
             metadata_objects.retain_mut(|object| {
-                delta.trim_object(&args.source_root, object, &compiled, &pending)
+                delta.trim_object(&args.source_root, object, &compiled, &pending, stored)
             });
             common_modules.retain_mut(|module| {
                 delta.trim_module(&args.source_root, module, &compiled, &pending)
@@ -7170,6 +7171,34 @@ fn prepare_business_process_flowchart_body_row(
     }])
 }
 
+fn explicit_handler_slots(xml: &[u8]) -> Result<bool> {
+    use ibcmd_form_schema::{
+        FORM_EVENT_CALL_TYPE_ATTRIBUTE, FORM_EVENT_ELEMENT, FormCommandSchema,
+    };
+    let key = FORM_EVENT_CALL_TYPE_ATTRIBUTE.as_bytes();
+    if !xml.windows(key.len()).any(|part| part == key) {
+        return Ok(false);
+    }
+    let mut reader = Reader::from_reader(xml);
+    loop {
+        match reader.read_event()? {
+            Event::Start(tag) | Event::Empty(tag)
+                if tag.local_name().as_ref() == FORM_EVENT_ELEMENT.as_bytes()
+                    || tag.local_name().as_ref()
+                        == FormCommandSchema::ACTION_XML_NAME.as_bytes() =>
+            {
+                for attribute in tag.attributes() {
+                    if attribute?.key.local_name().as_ref() == key {
+                        return Ok(true);
+                    }
+                }
+            }
+            Event::Eof => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
 fn prepare_form_body_row(
     sql: &SqlExec,
     database: &str,
@@ -7323,6 +7352,23 @@ fn prepare_form_body_row(
             )
         }
     };
+    // Ordinary readback omits callType. Only the source writer constructs
+    // commands and event blocks from FormHandlerSlots for this dialect.
+    // Its refusal must never fall through to a template or a retained row.
+    if explicit_handler_slots(&form_xml)? {
+        let packed = pack_from_source().with_context(|| {
+            format!(
+                "cannot compile explicit handler slots in {}",
+                form_path.display()
+            )
+        })?;
+        return Ok(vec![PreparedMetadataBodyStage {
+            body_id,
+            path: form_path,
+            blob: packed.blob,
+            blob_sha256: packed.output_sha256,
+        }]);
+    }
     let mut admission_refusal = None;
     let mut native = || {
         if form_xml.is_empty() || admission_refusal.is_some() {
@@ -11942,7 +11988,7 @@ mod tests {
         // Only the descriptor file differs: its row is staged and no body is.
         let mut delta = delta_stage::Delta::for_test(&["catalogs/x.xml"], &[], &[]);
         let mut only_descriptor = object();
-        assert!(delta.trim_object(root, &mut only_descriptor, &no_ids, &none));
+        assert!(delta.trim_object(root, &mut only_descriptor, &no_ids, &none, None));
         assert!(!only_descriptor.metadata_blob.is_empty());
         assert!(only_descriptor.body_rows.is_empty());
 
@@ -11950,7 +11996,7 @@ mod tests {
         let mut delta =
             delta_stage::Delta::for_test(&["catalogs/x/ext/objectmodule.bsl"], &[], &[]);
         let mut only_module = object();
-        assert!(delta.trim_object(root, &mut only_module, &no_ids, &none));
+        assert!(delta.trim_object(root, &mut only_module, &no_ids, &none, None));
         assert!(only_module.metadata_blob.is_empty());
         assert_eq!(
             only_module
@@ -11998,7 +12044,7 @@ mod tests {
         // Nothing differs: nothing is left.
         let mut delta = delta_stage::Delta::for_test(&[], &[], &[]);
         let mut unchanged = object();
-        assert!(!delta.trim_object(root, &mut unchanged, &no_ids, &none));
+        assert!(!delta.trim_object(root, &mut unchanged, &no_ids, &none, None));
         assert_eq!(delta.stats.rows_left_out, 4);
 
         // The guard said a file of the object differs from the tree: every row is staged.
@@ -12008,7 +12054,7 @@ mod tests {
             difference: super::stage_guard::Difference::OnlyInTree,
         }]));
         let mut widened = object();
-        assert!(delta.trim_object(root, &mut widened, &no_ids, &none));
+        assert!(delta.trim_object(root, &mut widened, &no_ids, &none, None));
         assert!(!widened.metadata_blob.is_empty());
         assert_eq!(widened.body_rows.len(), 3);
     }

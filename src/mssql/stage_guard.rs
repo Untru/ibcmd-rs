@@ -243,18 +243,20 @@ pub(super) fn verify_patch_stage(
     )
 }
 
-/// The guard for a base-free stage: its rows over what the target holds (an
-/// empty infobase's few rows), or over nothing when the stage reaches no
-/// database. `tree_files` is the list of files the stage walked.
 mod bindings;
 pub(super) use bindings::Bindings;
 
 enum Comparison {
-    Default,
-    Active(Arc<Bindings>),
+    /// Select rows against the target. Only the live retention pass needs bindings.
+    Select(Option<Arc<Bindings>>),
+    /// Verify the export of the finished stage, including native import rewrites.
+    Verify,
     Retained(Arc<Bindings>),
 }
 
+/// The guard for a base-free stage: its rows over what the target holds (an
+/// empty infobase's few rows), or over nothing when the stage reaches no
+/// database. `tree_files` is the list of files the stage walked.
 pub(super) fn verify_base_free_stage(
     args: &MssqlStageSourceObjectsArgs,
     sql: Option<&SqlExec>,
@@ -276,7 +278,7 @@ pub(super) fn verify_base_free_stage(
         },
         state_base(base_dir.as_deref(), sql, &args.database, None),
         &staged_rows(rows),
-        proof.map_or(Comparison::Default, Comparison::Retained),
+        proof.map_or(Comparison::Verify, Comparison::Retained),
     )
 }
 
@@ -300,7 +302,7 @@ pub(super) fn live_tree_differences(
         &request,
         StateBase::Memory(rows),
         &[],
-        Comparison::Active(proof),
+        Comparison::Select(Some(proof)),
     )?
     .0
     .differences)
@@ -338,7 +340,7 @@ pub(crate) fn verify_staged_state_locked(
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
 ) -> Result<StageVerification> {
-    verify_comparison(request, base, staged, Comparison::Default)
+    verify_comparison(request, base, staged, Comparison::Verify)
 }
 
 fn verify_comparison(
@@ -422,7 +424,7 @@ pub(super) fn compare_tree_with_target(
             super::prefetched_base_rows(&args.database),
         ),
         &[],
-        Comparison::Default,
+        Comparison::Select(None),
     )?;
     Ok(TargetComparison {
         differences: outcome.differences,
@@ -640,7 +642,7 @@ impl TreeComparer {
             tree_root: tree_root.to_path_buf(),
             scope,
             allow_reader_edition: false,
-            comparison: Comparison::Default,
+            comparison: Comparison::Verify,
             original: None,
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
@@ -697,7 +699,7 @@ impl TreeComparer {
             tree_root: tree_root.to_path_buf(),
             scope,
             allow_reader_edition: false,
-            comparison: Comparison::Default,
+            comparison: Comparison::Verify,
             original: None,
             tree: OnceLock::new(),
             pending: Mutex::new(Some(handle)),
@@ -846,14 +848,18 @@ impl FileSink for TreeComparer {
         let mut warning = None;
         let mut compare = |source: &[u8]| {
             match &self.comparison {
-                Comparison::Active(proof) => {
-                    if strict_import_content_equal(&relative, bytes, source, &mut warning) {
-                        if relative.ends_with("/Ext/Form.xml") {
+                Comparison::Select(proof) => {
+                    if plain_content_equal(&relative, bytes, source) {
+                        if let Some(proof) = proof
+                            && relative.ends_with("/Ext/Form.xml")
+                        {
                             proof.record_form(&relative, sha256_hex(source));
                         }
                         return None;
                     }
-                    proof.record_owner(&relative, bytes, source);
+                    if let Some(proof) = proof {
+                        proof.record_owner(&relative, bytes, source);
+                    }
                     return Some(Difference::Changed { leaves: Vec::new() });
                 }
                 Comparison::Retained(proof) => {
@@ -866,7 +872,7 @@ impl FileSink for TreeComparer {
                         leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
                     });
                 }
-                Comparison::Default => {}
+                Comparison::Verify => {}
             }
 
             let leaves = compare_import_content(&relative, bytes, source, &mut warning)?;
@@ -884,7 +890,7 @@ impl FileSink for TreeComparer {
                 sha256: Some(known),
                 ..
             }) if *known == sha256_hex(bytes) => {
-                if let Comparison::Active(proof) = &self.comparison
+                if let Comparison::Select(Some(proof)) = &self.comparison
                     && relative.ends_with("/Ext/Form.xml")
                 {
                     proof.record_form(&relative, known.clone());
@@ -1113,29 +1119,36 @@ fn strict_content_equal(
     tree: &[u8],
     warning: Option<&mut Option<String>>,
 ) -> bool {
+    if plain_content_equal(relative, state, tree) {
+        return true;
+    }
+    if content_kind(relative) != ContentKind::Xml {
+        return false;
+    }
+    let Some(out) = warning else {
+        let normalized = normalize_native_import_tree_xml(relative, tree);
+        return ibcmd_xml::equal_ignoring_source_formatting(state, &normalized);
+    };
+    if projected_form_matches(relative, state, tree, out) {
+        return true;
+    }
+    let mut losses = Vec::new();
+    let normalized = normalize_import_xml(relative, tree, Some(&mut losses));
+    let equal = ibcmd_xml::equal_ignoring_source_formatting(state, &normalized);
+    if equal {
+        *out = handler_warning(relative, &losses);
+    }
+    equal
+}
+
+/// A target export can omit stored data such as a handler's callType.
+/// Only formatting may be ignored before compiling a differing source.
+fn plain_content_equal(relative: &str, state: &[u8], tree: &[u8]) -> bool {
     if state == tree {
         return true;
     }
     match content_kind(relative) {
-        ContentKind::Xml => {
-            if ibcmd_xml::equal_ignoring_source_formatting(state, tree) {
-                return true;
-            }
-            let Some(out) = warning else {
-                let normalized = normalize_native_import_tree_xml(relative, tree);
-                return ibcmd_xml::equal_ignoring_source_formatting(state, &normalized);
-            };
-            if projected_form_matches(relative, state, tree, out) {
-                return true;
-            }
-            let mut losses = Vec::new();
-            let normalized = normalize_import_xml(relative, tree, Some(&mut losses));
-            let equal = ibcmd_xml::equal_ignoring_source_formatting(state, &normalized);
-            if equal {
-                *out = handler_warning(relative, &losses);
-            }
-            equal
-        }
+        ContentKind::Xml => ibcmd_xml::equal_ignoring_source_formatting(state, tree),
         ContentKind::Text => {
             let normalize = |bytes: &[u8]| {
                 let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
@@ -1896,6 +1909,223 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn target_selection_never_uses_import_rewrites() {
+        const PATH: &str = "CommonForms/Test/Ext/Form.xml";
+        for (tree, state) in [
+            (
+                r#"<Events><Event name="OnOpen">Old</Event><Event name="OnOpen">First</Event></Events>"#,
+                r#"<Events><Event name="OnOpen">First</Event></Events>"#,
+            ),
+            ("<Button><BackColor>auto</BackColor></Button>", "<Button/>"),
+            (
+                "<UseAlways><Field>~L.F~L.G</Field><Field>L.F</Field></UseAlways>",
+                "<UseAlways><Field>L.F</Field></UseAlways>",
+            ),
+            (
+                r#"<Commands><Command name="Run"><Action callType="After">First</Action></Command></Commands>"#,
+                r#"<Commands><Command name="Run"><Action>First</Action></Command></Commands>"#,
+            ),
+        ] {
+            let form = |content: &str| {
+                xml(&format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{content}</Form>"#
+                ))
+            };
+            let (tree, state) = (form(tree), form(state));
+            assert_eq!(compare_content(PATH, &state, &tree), None);
+            for proof in [None, Some(Arc::new(Bindings::default()))] {
+                let (_root, mut comparer) = comparer(&[(PATH, &tree)], &[]);
+                comparer.comparison = Comparison::Select(proof);
+                produce(&comparer, PATH, &state);
+                let result = comparer.finish().unwrap();
+                assert_eq!(result.differences.len(), 1);
+                assert!(result.warnings.is_empty());
+            }
+        }
+    }
+
+    const FORM_ID: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+
+    fn form_delta(
+        version: &str,
+        source: &str,
+        export: &str,
+        base: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        use super::super::{
+            PreparedMetadataObjectStage, StageAdditions, bulk_stage_rows, delta_stage,
+            mssql_compile_axes_from_metadata_xml, offline_compile,
+            parse_simple_metadata_xml_properties, prepare_form_body_row,
+        };
+        const PATH: &str = "CommonForms/Test/Ext/Form.xml";
+        let (root, mut target) = comparer(&[(PATH, source.as_bytes())], &[]);
+        target.comparison = Comparison::Select(None);
+        produce(&target, PATH, export.as_bytes());
+        let result = target.finish()?;
+        let metadata = root.join("CommonForms/Test.xml");
+        let descriptor = format!(
+            r#"<MetaDataObject version="{version}"><CommonForm uuid="{FORM_ID}"><Properties><Name>Test</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
+        );
+        fs::write(&metadata, &descriptor)?;
+        let delta_stage::Outcome::Active(mut delta) = delta_stage::plan_for_comparison(
+            &root,
+            &[&metadata],
+            &mut Default::default(),
+            &BTreeMap::new(),
+            TargetComparison {
+                differences: result.differences,
+                compared: result.compared,
+                identical: result.identical,
+                seconds: 0.0,
+            },
+        )?
+        else {
+            panic!("the form owns its layout");
+        };
+        assert!(delta.prepares(&root, &metadata), "{source}");
+        let properties = parse_simple_metadata_xml_properties(descriptor.as_bytes())?;
+        let axes = mssql_compile_axes_from_metadata_xml(descriptor.as_bytes())?;
+        let body_id = format!("{FORM_ID}.0");
+        let rows = HashMap::from([(body_id.clone(), base.to_vec())]);
+        let body_rows = offline_compile::with_test_rows(&root, rows, |sql| {
+            prepare_form_body_row(
+                sql,
+                "",
+                &metadata,
+                descriptor.as_bytes(),
+                &properties,
+                None,
+                &axes,
+                None,
+            )
+        })?;
+        assert_eq!(body_rows.len(), 1);
+        let mut object = PreparedMetadataObjectStage {
+            object_id: FORM_ID.into(),
+            kind: properties.kind.clone(),
+            xml: metadata,
+            properties,
+            metadata_plain_bytes: 1,
+            metadata_blob: vec![1],
+            metadata_blob_sha256: String::new(),
+            body_rows,
+        };
+        let stored = HashMap::from([(body_id.clone(), Arc::new(base.to_vec()))]);
+        let keep = delta.trim_object(
+            &root,
+            &mut object,
+            &HashSet::new(),
+            &|_| delta_stage::Pending::No,
+            Some(&stored),
+        );
+        let objects = keep.then_some(object).into_iter().collect::<Vec<_>>();
+        let additions = StageAdditions::default();
+        let rows = bulk_stage_rows(&objects, &[], b"versions", &additions, false);
+        assert_eq!(rows.len(), 1 + usize::from(keep));
+        assert_eq!(rows.last().unwrap().file_name, "versions");
+        if keep {
+            assert_eq!(rows[0].file_name, body_id);
+        }
+
+        let mut warning = None;
+        let diff = compare_import_content(PATH, export.as_bytes(), source.as_bytes(), &mut warning);
+        assert_eq!(diff, None, "{source}");
+        assert_eq!(
+            warning.is_some_and(|s| s.contains("Old")),
+            source.contains("Old")
+        );
+        Ok(keep.then(|| rows[0].blob.to_vec()))
+    }
+
+    fn check_handler_slot(blob: &[u8], event: bool, after: bool) -> Result<()> {
+        use ibcmd_1c_text::brace_list::fields;
+        use ibcmd_form_schema::{FormCommandSchema as Command, FormRootPropertyBagSchema as Bag};
+        let body = crate::module_blob::parse_form_body_blob(blob)?;
+        if event {
+            let (root, _) = fields(&body.layout, 0).unwrap();
+            let at = Bag::FIRST_ENTRY_SLOT + 2 * root[Bag::COUNT_SLOT].parse::<usize>()?;
+            let bindings = ibcmd_form_body::parse_form_event_block(root[at]).unwrap();
+            assert_eq!(bindings.len(), 1);
+            assert_eq!(bindings[0].handler, "First");
+            assert_eq!(bindings[0].code, u8::from(after));
+        } else {
+            let (commands, _) = fields(&body.trailing[2], 0).unwrap();
+            let (record, _) = fields(commands[2], 0).unwrap();
+            let code = Command::PRIMARY_ACTION_CALL_TYPE_SLOT;
+            let count = Command::ACTION_BINDING_COUNT_SLOT;
+            assert_eq!(record[code], "0");
+            if after {
+                assert_eq!(record[8], r#""""#);
+                assert_eq!(record[count], "2");
+                assert_eq!(record[code + 1], r#""First""#);
+                assert_eq!(record[code + 2], "1");
+            } else {
+                assert_eq!(record[8], r#""First""#);
+                assert_eq!(record[count], "1");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_stages_changed_slots_and_keeps_identical_reimports() -> Result<()> {
+        for version in ["2.20", "2.21"] {
+            for (event, holder, tag) in [
+                (
+                    true,
+                    "<Events>{bindings}</Events>",
+                    r#"Event name="OnOpen""#,
+                ),
+                (
+                    false,
+                    r#"<Commands><Command name="Run" id="1000001">{bindings}</Command></Commands>"#,
+                    "Action",
+                ),
+            ] {
+                let end = if event { "Event" } else { "Action" };
+                let form = |bindings: &str| {
+                    let content = holder.replace("{bindings}", bindings);
+                    format!(
+                        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"><AutoCommandBar name="FormCommandBar" id="-1"/>{content}</Form>"#
+                    )
+                };
+                // The native fixture exports both stored slots without callType.
+                let export = form(&format!("<{tag}>First</{end}>"));
+                let before = form(&format!(r#"<{tag} callType="Before">First</{end}>"#));
+                let after = form(&format!(r#"<{tag} callType="After">First</{end}>"#));
+                let duplicate = form(&format!("<{tag}>Old</{end}><{tag}>First</{end}>"));
+                let initial = ibcmd_form_writer::pack_native_form_body_blob_through(
+                    before.as_bytes(),
+                    None,
+                    None,
+                    None,
+                )?;
+                check_handler_slot(&initial.blob, event, false)?;
+                let changed = form_delta(version, &after, &export, &initial.blob)?.unwrap();
+                check_handler_slot(&changed, event, true)?;
+                let both_after = form(&format!(
+                    r#"<{tag} callType="After">Old</{end}><{tag} callType="After">First</{end}>"#
+                ));
+                assert!(form_delta(version, &both_after, &export, &changed)?.is_none());
+                // Two implicit Before handlers must replace the old After even
+                // though both projections say First. Only the repeat is a no-op.
+                let reset = form_delta(version, &duplicate, &export, &changed)?.unwrap();
+                check_handler_slot(&reset, event, false)?;
+                assert!(form_delta(version, &duplicate, &export, &reset)?.is_none());
+
+                let unknown = after.replace(r#"callType="After""#, "callType = 'Unknown'");
+                let error = form_delta(version, &unknown, &export, &reset).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cannot compile explicit handler slots")
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
