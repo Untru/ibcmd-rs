@@ -868,17 +868,19 @@ mod tests {
             );
             crate::module_blob::deflate_raw(plain.as_bytes())
         };
-        let updated = stage("2.21", partial("48")?, source)?;
-        assert_eq!(
-            updated.as_slice(),
-            br#"{4,{48,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1},"stored",{0},{0},{0},{0},{0},0,0}"#
-        );
+        for marker in ["48", "59", "99"] {
+            let updated = stage("2.21", partial(marker)?, source)?;
+            let expected = format!(
+                r#"{{4,{{{marker},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}},"stored",{{0}},{{0}},{{0}},{{0}},{{0}},0,0}}"#
+            );
+            assert_eq!(updated.as_slice(), expected.as_bytes());
+        }
         let error = stage("2.22", partial("48")?, source).unwrap_err();
         let reason = format!("{error:#}");
         assert!(reason.contains("stored Form root 48"), "{reason}");
         assert!(reason.contains("base-free"), "{reason}");
         for marker in ["59", "99"] {
-            let error = stage("2.21", partial(marker)?, source).unwrap_err();
+            let error = stage("2.22", partial(marker)?, source).unwrap_err();
             assert!(
                 format!("{error:#}").contains("stored Form root"),
                 "{error:#}"

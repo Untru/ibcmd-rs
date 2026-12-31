@@ -3448,7 +3448,7 @@ impl std::fmt::Display for StoredFormRootAdmissionError {
 impl std::error::Error for StoredFormRootAdmissionError {}
 
 /// A historical root with an existing range patcher but no native defaults.
-/// Malformed modern roots and unknown revisions cannot select this fallback.
+/// Malformed modern roots and unknown revisions are reported separately.
 #[derive(Debug)]
 pub struct LegacyFormRoot(String);
 
@@ -3485,7 +3485,7 @@ impl RootPatchDefaults {
         Self::read_base(blob, false).ok()
     }
 
-    fn read_base(blob: &[u8], modern: bool) -> Result<Self> {
+    fn read_base(blob: &[u8], xml_2_22: bool) -> Result<Self> {
         let body = parse_form_body_blob(blob).context("cannot read stored Form root defaults")?;
         if let Some(defaults) = Self::read_known_layout(&body.layout)? {
             return Ok(defaults);
@@ -3498,9 +3498,8 @@ impl RootPatchDefaults {
         {
             anyhow::bail!(LegacyFormRoot(tag.to_owned()));
         }
-        // A malformed 8.5 trailer or an unknown revision cannot safely
-        // enter the range patcher when source compilation fails.
-        if modern {
+        // Only 2.22 forbids a range patch on an unrecognized layout.
+        if xml_2_22 {
             anyhow::bail!(StoredFormRootAdmissionError(
                 "cannot read stored Form root defaults"
             ));
@@ -25460,7 +25459,9 @@ pub fn pack_native_form_body_blob_options(
     }
     let modern = writes_8_5_layout(form_xml);
     let defaults = match base {
-        Some(base) => RootPatchDefaults::read_base(base, modern)?,
+        Some(base) => {
+            RootPatchDefaults::read_base(base, form::load_8_5_1::is_xml_2_22_form(form_xml))?
+        }
         None => RootPatchDefaults::default(),
     };
     // Admit the destination before any unrelated compilation error could
@@ -25519,7 +25520,7 @@ pub fn pack_native_adopted_form_with_bindings_options(
     adopted_extended: bool,
 ) -> Result<PackedRawDeflatedBlob> {
     if writes_8_5_layout(form_xml) {
-        return pack_native_form_body_blob_through(form_xml, module_text, source, items_root);
+        return pack_native_adopted_part_blob(form_xml, module_text, source, items_root);
     }
     let inherited = parse_inherited_form(inherited_xml, source)?;
     // Zero XML IDs in this skeleton stand for the native anonymous identity

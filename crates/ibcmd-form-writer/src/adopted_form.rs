@@ -961,6 +961,30 @@ mod tests {
     }
 
     #[test]
+    fn adopted_2_22_with_main_form_keeps_both_actions_without_snapshot() -> anyhow::Result<()> {
+        let main = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"/>"#;
+        let actions = r#"<Action>Start</Action><Action callType="After">Finish</Action>"#;
+        for events in ["", STANDALONE_COMMAND_EVENTS] {
+            let source = standalone_command_form("2.22", events, actions);
+            let packed = crate::pack_native_adopted_form_with_bindings(
+                source.as_bytes(),
+                None,
+                None,
+                None,
+                main,
+            )?;
+            let body = crate::parse_form_body_blob(&packed.blob)?;
+            let commands = &body.trailing[2];
+            assert!(commands.contains(r#","Start",3,0,0,"#), "{commands}");
+            assert!(
+                commands.contains(r#",2,0,"Finish",1,0,2,0,0}"#),
+                "{commands}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn standalone_adopted_command_roundtrips_with_or_without_event() -> anyhow::Result<()> {
         use ibcmd_form_body::form_body::{
             DetailedFormBodyExtraction, FormParseContext,

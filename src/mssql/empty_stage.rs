@@ -1938,15 +1938,20 @@ pub(crate) fn stage_existing_base_free(
 }
 
 fn import_failure_details(failures: &[&EmptyStageFailure]) -> String {
+    const LIMIT: usize = 25;
     let mut reasons = BTreeMap::<String, usize>::new();
     let mut listed = Vec::new();
+    let mut forms = 0;
     for failure in failures {
         // A path or the summary limit can hide the rejected property.
         // Keep the owner and complete writer diagnostic together.
         if matches!(failure.kind.as_str(), "Form" | "CommonForm")
             && failure.family == MetadataBodyFamily::KindBody.label()
         {
-            listed.push(format!("  {}: {}", failure.source, failure.error));
+            forms += 1;
+            if forms <= LIMIT {
+                listed.push(format!("  {}: {}", failure.source, failure.error));
+            }
         } else {
             *reasons
                 .entry(format!(
@@ -1958,9 +1963,12 @@ fn import_failure_details(failures: &[&EmptyStageFailure]) -> String {
                 .or_default() += 1;
         }
     }
+    if forms > LIMIT {
+        listed.push(format!("  showing {LIMIT} of {forms} refused forms"));
+    }
     let mut reasons = reasons.into_iter().collect::<Vec<_>>();
     reasons.sort_by(|left, right| right.1.cmp(&left.1));
-    for (reason, count) in reasons.into_iter().take(25) {
+    for (reason, count) in reasons.into_iter().take(LIMIT) {
         listed.push(format!("  {count:>6}  {reason}"));
     }
     listed.join("\n")
@@ -2468,7 +2476,7 @@ mod tests {
     }
 
     #[test]
-    fn import_lists_form_refusals_even_after_the_summary_limit() {
+    fn import_caps_form_refusals_and_reports_the_total() {
         let failures = (0..27)
             .map(|index| EmptyStageFailure {
                 file_name: None,
@@ -2481,9 +2489,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let listed = import_failure_details(&failures.iter().collect::<Vec<_>>());
-        for failure in failures {
-            assert!(listed.contains(&failure.source));
-            assert!(listed.contains(&failure.error));
+        assert!(listed.contains("showing 25 of 27 refused forms"));
+        for (index, failure) in failures.iter().enumerate() {
+            assert_eq!(listed.contains(&failure.source), index < 25);
+            assert_eq!(listed.contains(&failure.error), index < 25);
         }
     }
 
