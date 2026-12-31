@@ -619,7 +619,9 @@ fn source_asset_audit_entry(
         || (default_source_asset_family(), String::new(), None),
         |asset| {
             let owner = match &asset.kind {
-                SourceAssetKind::Form { owner_reference } => owner_reference.clone(),
+                SourceAssetKind::Form {
+                    owner_reference, ..
+                } => owner_reference.clone(),
                 _ => None,
             };
             (
@@ -7055,7 +7057,9 @@ fn dump_table_row_bytes(
         match asset {
             Some(asset) => {
                 let form_owner_reference = match &asset.kind {
-                    SourceAssetKind::Form { owner_reference } => owner_reference.clone(),
+                    SourceAssetKind::Form {
+                        owner_reference, ..
+                    } => owner_reference.clone(),
                     _ => None,
                 };
                 let written = write_source_asset(
@@ -13986,9 +13990,20 @@ fn metadata_object_field_candidates_around_header<'a>(
         let Some(fields) = split_1c_braced_fields(text, start) else {
             continue;
         };
-        match fields.first().map(|field| field.trim()) {
-            Some("1") => continue,
-            _ if is_index_header(&fields, uuid) => continue,
+        use ibcmd_format_schema::md_object::MdHeaderRevision;
+        // A BusinessProcess attribute also has wrapper tag 3.
+        match fields
+            .first()
+            .and_then(|tag| MdHeaderRevision::from_tag(tag.trim()))
+        {
+            Some(MdHeaderRevision::V1) => continue,
+            Some(MdHeaderRevision::V3) if has_direct_index_identity(&fields, uuid) => continue,
+            Some(MdHeaderRevision::V4)
+                if has_direct_index_identity(&fields, uuid)
+                    && is_metadata_header_text(&text[start..end]) =>
+            {
+                continue;
+            }
             _ => {}
         }
         if metadata_header_field_index(&fields, uuid).is_none() {
@@ -14443,10 +14458,28 @@ fn innermost_metadata_object_fields_around_header<'a>(
         let Some(fields) = split_1c_braced_fields(text, start) else {
             continue;
         };
-        // A revision tag can also name an enclosing record (notably
-        // revision 2 of the typed field). Only skip the header itself.
-        if is_index_header(&fields, uuid) {
-            continue;
+        // This walk historically passes through every 1 and 3 wrapper.
+        // Only a fixed-size V2 header shares its tag with the typed record.
+        use ibcmd_format_schema::md_object::MdHeaderRevision;
+        match fields
+            .first()
+            .and_then(|tag| MdHeaderRevision::from_tag(tag.trim()))
+        {
+            Some(MdHeaderRevision::V1 | MdHeaderRevision::V3) => continue,
+            Some(MdHeaderRevision::V2)
+                if MdHeaderRevision::V2
+                    .spec()
+                    .is_some_and(|spec| fields.len() == spec.fixed_arity()) =>
+            {
+                continue;
+            }
+            Some(MdHeaderRevision::V4)
+                if has_direct_index_identity(&fields, uuid)
+                    && is_metadata_header_text(&text[start..end]) =>
+            {
+                continue;
+            }
+            _ => {}
         }
         if metadata_header_field_index(&fields, uuid).is_none() {
             continue;

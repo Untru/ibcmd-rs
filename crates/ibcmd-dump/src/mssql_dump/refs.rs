@@ -2177,7 +2177,10 @@ pub(super) fn standalone_child_reference(
         let collection = task::ADDRESSING_ATTRIBUTES_COLLECTION_CLASS;
         // Start outside the child's own header. V4 has the same tag as
         // the addressing wrapper, including on ordinary task attributes.
-        let header_start = super::enclosing_counted_block_start(text, marker_start)?;
+        // Without a counted prefix the marker itself remains the old
+        // search boundary, including for a detached addressing wrapper.
+        let header_start =
+            super::enclosing_counted_block_start(text, marker_start).unwrap_or(marker_start);
         let wrapper = basic_feature::ADDRESSING_ATTRIBUTE_BASE
             .revision
             .revision_tag;

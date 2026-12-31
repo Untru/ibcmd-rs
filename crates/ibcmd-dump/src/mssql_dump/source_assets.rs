@@ -16,19 +16,18 @@ use super::{
     form_help_asset_paths, form_owner_reference_name, format_business_process_flowchart_xml,
     format_client_application_interface_xml, format_command_interface_xml,
     format_exchange_plan_content_xml_with_extension, format_home_page_work_area_xml,
-    format_role_rights_xml, fs, inflate_raw_deflate, is_configuration_module_group,
-    is_direct_code14_form_metadata_text, is_form_metadata_text, is_uuid_text,
+    format_role_rights_xml, fs, inflate_raw_deflate, is_configuration_module_group, is_uuid_text,
     looks_like_graphical_scheme_blob_text, metadata_owner_value_reference_key,
     metadata_owner_value_reference_key_parts, metadata_text_row_from_blob, metadata_type_xml_name,
     module_owner_route, number_allowed_sign_xml, parallel, parse_1c_bool_flag,
     parse_1c_quoted_string, parse_1c_quoted_string_with_len, parse_business_process_flowchart_blob,
     parse_business_process_flowchart_text_with_types, parse_client_application_interface_blob,
     parse_command_interface_blob, parse_command_interface_blob_with_subsystem_refs,
-    parse_declared_form_type, parse_exchange_plan_content_blob,
-    parse_exchange_plan_content_extension, parse_form_body_blob, parse_home_page_work_area_blob,
-    parse_metadata_type_pattern, parse_non_zero_uuid, parse_role_rights_blob, parse_uuid_field,
-    sanitize_source_path_segment, scan_1c_braced_value, skip_ascii_ws_at, split_1c_braced_fields,
-    standard_picture_name, unpack_module_blob_text, xml_bool,
+    parse_exchange_plan_content_blob, parse_exchange_plan_content_extension, parse_form_body_blob,
+    parse_home_page_work_area_blob, parse_metadata_type_pattern, parse_non_zero_uuid,
+    parse_role_rights_blob, parse_uuid_field, sanitize_source_path_segment, scan_1c_braced_value,
+    skip_ascii_ws_at, split_1c_braced_fields, standard_picture_name, unpack_module_blob_text,
+    xml_bool,
 };
 #[cfg(test)]
 use super::{MxlDiagnostic, MxlDiagnosticStage};
@@ -771,6 +770,7 @@ pub(crate) enum SourceAssetKind {
     ExtPicture,
     Form {
         owner_reference: Option<String>,
+        header_revision: Option<ibcmd_format_schema::md_object::MdHeaderRevision>,
     },
     Help,
     HomePageWorkArea,
@@ -1418,20 +1418,24 @@ pub(super) fn template_body_source_asset(
     }
 }
 
+type StoredFormType = (
+    DeclaredFormType,
+    Option<ibcmd_format_schema::md_object::MdHeaderRevision>,
+);
+
 /// Every form uuid these metadata rows declare, mapped to the form type the
 /// record itself declares. A uuid absent from this map declared nothing this
 /// reader can name; the body routing below turns that into a typed refusal.
 pub(super) fn declared_form_types(
     metadata_texts: &[MetadataTextRow],
-) -> BTreeMap<String, DeclaredFormType> {
+) -> BTreeMap<String, StoredFormType> {
     let extension = super::extension::active();
     let mut types = BTreeMap::new();
     for row in metadata_texts {
-        if !is_form_metadata_text(&row.text, &row.file_name)
-            && !is_direct_code14_form_metadata_text(&row.text, &row.file_name)
-        {
+        let Some(declaration) = super::forms::row_form_declaration(&row.text, &row.file_name)
+        else {
             continue;
-        }
+        };
         let inherited = extension.as_ref().and_then(|extension| {
             if row.kind.as_deref() == Some(ibcmd_schema::metadata_kind::COMMON_FORM_KIND) {
                 extension.inherited_common_form_type(&row.file_name)
@@ -1439,10 +1443,13 @@ pub(super) fn declared_form_types(
                 None
             }
         });
-        if let Some(form_type) =
-            inherited.or_else(|| parse_declared_form_type(&row.text, &row.file_name))
-        {
-            types.insert(row.file_name.clone(), form_type);
+        if let Some(form_type) = inherited.or(declaration.kind) {
+            // Both 8.5 profiles share the form body layout. Read the
+            // descriptor's own header before down-converting the body.
+            let revision = split_1c_braced_fields(declaration.header, 0).and_then(|parts| {
+                ibcmd_format_schema::md_object::MdHeaderRevision::from_tag(parts.first()?.trim())
+            });
+            types.insert(row.file_name.clone(), (form_type, revision));
         }
     }
     types
@@ -1451,7 +1458,7 @@ pub(super) fn declared_form_types(
 pub(super) fn form_body_asset_paths(
     form_refs: &BTreeMap<String, FormSourceReference>,
     file_names: &BTreeSet<&str>,
-    form_types: &BTreeMap<String, DeclaredFormType>,
+    form_types: &BTreeMap<String, StoredFormType>,
 ) -> BTreeMap<String, SourceAsset> {
     let mut paths = BTreeMap::new();
     for (form_uuid, form_ref) in form_refs {
@@ -1467,14 +1474,15 @@ pub(super) fn form_body_asset_paths(
         // Confirmed byte-for-byte on all nine ordinary ERP УХ 3.2.12.6 forms
         // (`docs/evidence/uh-ordinary-form-body-20260826.md`).
         let asset = match form_types.get(form_uuid) {
-            Some(DeclaredFormType::Ordinary) => SourceAsset {
+            Some((DeclaredFormType::Ordinary, _)) => SourceAsset {
                 primary_path: form_dir.join("Ext").join("Form.bin"),
                 kind: SourceAssetKind::InflatedBinary,
             },
-            Some(DeclaredFormType::Managed) => SourceAsset {
+            Some((DeclaredFormType::Managed, header_revision)) => SourceAsset {
                 primary_path: form_dir.join("Ext").join("Form.xml"),
                 kind: SourceAssetKind::Form {
                     owner_reference: form_owner_reference_name(form_ref),
+                    header_revision: *header_revision,
                 },
             },
             None => SourceAsset {
@@ -2534,7 +2542,10 @@ fn write_source_asset_inner(
                 .output
                 .write_xml(&path, xml, context.source_version)?;
         }
-        SourceAssetKind::Form { owner_reference } => {
+        SourceAssetKind::Form {
+            owner_reference,
+            header_revision,
+        } => {
             let form_xml_started = Instant::now();
             let owned_body;
             let body = if let Some(body) = parsed_form_body {
@@ -2613,6 +2624,7 @@ fn write_source_asset_inner(
                 owner_reference.as_deref(),
                 super::form_body_entry::active_form_extension_export(),
             )
+            .with_stored_header_revision(*header_revision)
             .with_form_reference_index(context.role_rights_object_refs)
             .with_foreign_types(context.foreign_type_ids)
             .with_metadata_command_refs(context.metadata_refs)

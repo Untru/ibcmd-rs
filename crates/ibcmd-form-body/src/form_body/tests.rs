@@ -21870,27 +21870,75 @@ fn reads_field_footer_data_path_from_the_second_bound_slot() {
 }
 
 #[test]
-fn unresolved_reference_member_cannot_take_the_item_name_or_footer() {
-    let field = "11111111-2222-4333-8444-555555555555";
+fn unresolved_reference_member_uses_owner_fallback_only_before_v4() {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let chain = format!("{{3,{{6}},{{0,{uuid}}},{{-2}}}}");
+    let mut fields = ["0"; 13];
+    fields[11] = &chain;
+    fields[12] = "{1,{7}}";
+    let names = BTreeMap::from([("7".to_owned(), "Total".to_owned())]);
     let refs = BTreeMap::from([(
-        field.to_owned(),
+        uuid.to_owned(),
         "Catalog.Source.Attribute.Related".to_owned(),
     )]);
-    let attributes = [
-        data_path_form_attribute("6", "Object", None),
-        data_path_form_attribute("7", "Total", None),
-    ];
-    let raw = footer_family_field_layout().replacen(
-        "{2,{6},{8}},{0}",
-        &format!("{{3,{{6}},{{0,{field}}},{{-2}}}},{{1,{{7}}}}"),
-        1,
-    );
-    let xml = footer_family_child_items_xml(&[&raw], &attributes, &refs);
-    assert!(
-        xml.contains("<FooterDataPath>Total</FooterDataPath>"),
-        "{xml}"
-    );
-    assert!(!xml.contains("<DataPath>"), "{xml}");
+    for revision in [
+        MdHeaderRevision::V2,
+        MdHeaderRevision::V3,
+        MdHeaderRevision::V4,
+    ] {
+        let mut bindings = FormOwnerScopedBindingIndexes::default();
+        bindings.track_reference_members(Some(revision));
+        let key = format!("0|{uuid}");
+        bindings.table_paths.insert(
+            FormBoundTableKey {
+                attribute_id: "6".to_owned(),
+                table_key: key.clone(),
+            },
+            Some("Object.Rows".to_owned()),
+        );
+        bindings.column_names.insert(
+            FormBoundColumnKey {
+                attribute_id: "6".to_owned(),
+                table_key: key,
+                column_key: "-2".to_owned(),
+            },
+            Some("Value".to_owned()),
+        );
+        let paths = parse_form_child_item_data_path(
+            "InputField",
+            &fields,
+            "Editor",
+            "9",
+            None,
+            None,
+            true,
+            true,
+            None,
+            &names,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &bindings,
+            &refs,
+        );
+        assert_eq!(paths.footer.as_deref(), Some("Total"));
+        if revision == MdHeaderRevision::V4 {
+            assert!(paths.primary.is_none());
+            assert!(matches!(
+                bindings.reference_member_error(),
+                Some(FormSchemaWriteError::UnresolvedReferenceMember { item_id }) if item_id == "9"
+            ));
+        } else {
+            assert_eq!(paths.primary.unwrap().data_path, "Object.Rows.Value");
+            assert!(bindings.reference_member_error().is_none());
+        }
+    }
 }
 
 /// The footer's own colour and font sit two and four slots past the title font,

@@ -4,8 +4,9 @@ use ibcmd_schema::metadata_kind::{COMMON_FORM_KIND, FORM_KIND};
 
 // A descriptor with an unrecognized FormType must retain its identity so
 // the asset router can refuse it instead of treating the body as managed.
-struct FormDeclaration {
-    kind: Option<DeclaredFormType>,
+pub(super) struct FormDeclaration<'a> {
+    pub(super) kind: Option<DeclaredFormType>,
+    pub(super) header: &'a str,
 }
 
 pub(super) fn is_form_metadata_text(text: &str, uuid: &str) -> bool {
@@ -18,7 +19,7 @@ pub(super) fn is_direct_code14_form_metadata_text(text: &str, uuid: &str) -> boo
         && direct_form_declaration(text, uuid).is_some()
 }
 
-fn wrapped_form_declaration(text: &str, uuid: &str) -> Option<FormDeclaration> {
+fn wrapped_form_declaration<'a>(text: &'a str, uuid: &str) -> Option<FormDeclaration<'a>> {
     metadata_header_identities(text).find_map(|(identity, id)| {
         // A reference elsewhere in a bot or picture must not claim its stream.
         if id != uuid {
@@ -40,7 +41,7 @@ fn wrapped_form_declaration(text: &str, uuid: &str) -> Option<FormDeclaration> {
     })
 }
 
-fn direct_form_declaration(text: &str, uuid: &str) -> Option<FormDeclaration> {
+fn direct_form_declaration<'a>(text: &'a str, uuid: &str) -> Option<FormDeclaration<'a>> {
     let fields = metadata_object_fields(text)?;
     // A short 14 is supported only under an owner wrapper. Direct forms
     // compete with CommonModule and FilterCriterion for the same codes.
@@ -56,7 +57,7 @@ fn direct_form_declaration(text: &str, uuid: &str) -> Option<FormDeclaration> {
 
 /// Route by the schema's slots without materializing another brace tree.
 /// The full descriptor decoder remains responsible for XML and diagnostics.
-fn form_declaration(fields: &[&str], direct: bool) -> Option<FormDeclaration> {
+fn form_declaration<'a>(fields: &[&'a str], direct: bool) -> Option<FormDeclaration<'a>> {
     use ibcmd_format_schema::SlotAccounting::{ConstDefault, Field};
     use ibcmd_format_schema::basic_form as form;
 
@@ -104,7 +105,8 @@ fn form_declaration(fields: &[&str], direct: bool) -> Option<FormDeclaration> {
             _ => {}
         }
     }
-    Some(FormDeclaration { kind })
+    let header = *rev.slot(fields, ibcmd_format_schema::SlotAccounting::Header)?;
+    Some(FormDeclaration { kind, header })
 }
 
 pub(super) fn owned_form_uuid_values_matching(
@@ -292,7 +294,7 @@ impl DeclaredFormType {
     }
 }
 
-fn row_form_declaration(text: &str, uuid: &str) -> Option<FormDeclaration> {
+pub(super) fn row_form_declaration<'a>(text: &'a str, uuid: &str) -> Option<FormDeclaration<'a>> {
     let text = text.trim_start_matches('\u{feff}');
     match parse_metadata_object_code(text)? {
         0 | 1 | 4 | 13 => wrapped_form_declaration(text, uuid),
@@ -311,7 +313,9 @@ pub fn declared_form_type_for_dependency_scan(
     uuid: &str,
 ) -> Result<Option<DeclaredFormType>> {
     match row_form_declaration(text, uuid) {
-        Some(FormDeclaration { kind: None }) => bail!("form body has no recognized declaration"),
+        Some(FormDeclaration { kind: None, .. }) => {
+            bail!("form body has no recognized declaration")
+        }
         Some(declaration) => Ok(declaration.kind),
         None => Ok(None),
     }

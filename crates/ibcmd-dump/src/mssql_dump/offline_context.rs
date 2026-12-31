@@ -14,7 +14,9 @@ use std::{
 ///
 /// Bumped to 3 when the ordered master dimensions of every information register
 /// joined it, for the same reason.
-pub(crate) const OFFLINE_FORM_CONTEXT_SCHEMA_VERSION: u32 = 3;
+///
+/// Version 4 includes the stored form header revisions used by DataPath resolution.
+pub(crate) const OFFLINE_FORM_CONTEXT_SCHEMA_VERSION: u32 = 4;
 
 /// Reuses the production metadata-text builders for a saved `Config_inflated`
 /// corpus. It intentionally accepts only already-inflated UTF-8 text rows.
@@ -37,6 +39,8 @@ pub struct OfflineFormContext {
     pub information_register_master_dimensions: Arc<InformationRegisterMasterDimensionIndex>,
     #[doc(hidden)]
     pub form_owner_references: BTreeMap<String, String>,
+    #[doc(hidden)]
+    pub form_header_revisions: BTreeMap<String, ibcmd_format_schema::md_object::MdHeaderRevision>,
     pub summary: OfflineFormContextSummary,
 }
 
@@ -204,6 +208,10 @@ impl OfflineFormContextFactory {
                 form_owner_reference_name(&reference).map(|owner| (id, owner))
             })
             .collect::<BTreeMap<_, _>>();
+        let form_header_revisions = declared_form_types(&metadata)
+            .into_iter()
+            .filter_map(|(id, (_, revision))| revision.map(|revision| (id, revision)))
+            .collect::<BTreeMap<_, _>>();
         let dcs_type_index = indexes.dcs;
         let mut canonical = Vec::new();
         for (key, value) in &type_index {
@@ -217,6 +225,9 @@ impl OfflineFormContextFactory {
         }
         for (key, value) in &form_owner_references {
             canonical.push(format!("owner\0{key}\0{value}"));
+        }
+        for (key, revision) in &form_header_revisions {
+            canonical.push(format!("formheader\0{key}\0{}", revision.tag()));
         }
         for (key, value) in &dcs_type_index {
             let value = match value {
@@ -292,6 +303,7 @@ impl OfflineFormContextFactory {
             information_register_field_refs,
             information_register_master_dimensions,
             form_owner_references,
+            form_header_revisions,
             summary,
         })
     }
