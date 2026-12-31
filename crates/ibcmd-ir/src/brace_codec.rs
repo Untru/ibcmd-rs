@@ -10,6 +10,7 @@ use ibcmd_format_schema::{
 };
 use ibcmd_restructure::brace::{Brace, NIL_UUID};
 use ibcmd_restructure::brace_list;
+use ibcmd_restructure::configuration_service::CompatibilityMode;
 
 use crate::ir::{
     GeneratedTypeIr, IrObject, IrValue, LocalizedText, RefResolver, XdtoPackageRef,
@@ -349,40 +350,17 @@ fn encode_type_pattern(value: &IrValue, label: &str) -> Result<Brace> {
 
 fn decode_version_token(node: &Brace, label: &str) -> Result<String> {
     let packed = as_i64(node, label)?;
-    if packed == 1 {
-        return Ok("Version8_1".to_owned());
-    }
-    if packed == 2 {
-        return Ok("Version8_2".to_owned());
-    }
-    if packed < 80_000 {
-        bail!("{label}: unsupported packed compatibility version {packed}");
-    }
-    let major = packed / 10_000;
-    let minor = (packed / 100) % 100;
-    let patch = packed % 100;
-    Ok(format!("Version{major}_{minor}_{patch}"))
+    u32::try_from(packed)
+        .ok()
+        .and_then(|value| CompatibilityMode::from_packed(value).ok())
+        .map(CompatibilityMode::xml_name)
+        .ok_or_else(|| anyhow!("{label}: unsupported packed compatibility version {packed}"))
 }
 
 fn encode_version_token(token: &str, label: &str) -> Result<Brace> {
-    if token == "Version8_1" {
-        return Ok(Brace::num(1));
-    }
-    if token == "Version8_2" {
-        return Ok(Brace::num(2));
-    }
-    let rest = token
-        .strip_prefix("Version")
+    let mode = CompatibilityMode::from_xml(token)
         .ok_or_else(|| anyhow!("{label}: invalid compatibility token `{token}`"))?;
-    let parts: Vec<i64> = rest
-        .split('_')
-        .map(str::parse::<i64>)
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|_| anyhow!("{label}: invalid compatibility token `{token}`"))?;
-    if parts.len() != 3 {
-        bail!("{label}: invalid compatibility token `{token}`");
-    }
-    Ok(Brace::num(parts[0] * 10_000 + parts[1] * 100 + parts[2]))
+    Ok(Brace::num(i64::from(mode.packed())))
 }
 
 /// Configuration and BasicForm store the same typed ApplicationUsePurpose list.

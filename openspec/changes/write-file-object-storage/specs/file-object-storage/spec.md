@@ -24,7 +24,7 @@ and publish all its storage changes together.
 - **GIVEN** active object storage with older CONFIGSAVE rows
 - **WHEN** a supported configuration is prepared
 - **THEN** the writer retains every old row and appends only the missing version marker
-- **AND** a matching existing marker retains its timestamps.
+- **AND** a valid existing marker retains its mode and timestamps even when the incoming mode differs.
 
 #### Scenario: Load versions
 
@@ -39,7 +39,7 @@ and publish all its storage changes together.
 - **WHEN** the writer receives the rows
 - **THEN** it refuses publication even if all supplied files have UUIDs.
 
-#### Scenario: Conflicting marker or unmeasured mode combination
+#### Scenario: Unsupported marker or mode combination
 
 - **GIVEN** an incompatible CONFIGSAVE.version or an unmeasured combination of source, incoming mode and applied mode
 - **WHEN** a write is requested
@@ -83,9 +83,29 @@ publication to the physical snapshot used for planning.
 
 #### Scenario: First apply in a measured classic mode
 
-- **GIVEN** an empty database generation and a preparation in mode 80327 or 80501
+- **GIVEN** an empty database generation and an applicable preparation below mode 80503
 - **WHEN** the ordinary first publication plan for 8.5.4 passes
 - **THEN** a single publication restructures the database, writes CONFIG, clears CONFIGSAVE and removes db:head while retaining main:head.
+
+#### Scenario: Repeated XML imports before apply
+
+- **GIVEN** an object store prepared in mode 80324
+- **WHEN** XML in mode 80504 replaces the preparation
+- **THEN** CONFIGSAVE.version retains 80324 and main:head carries 80504.
+
+#### Scenario: Repeated imports in classic storage
+
+- **GIVEN** classic storage with an active configuration in mode 80324
+- **WHEN** full imports prepare mode 80504 and then 80324 before apply
+- **THEN** CONFIGSAVE.version changes from format 217 with the object feature to format 216 with no features
+- **AND** neither preparation changes CONFIG.version.
+
+#### Scenario: No existing marker on CF load
+
+- **GIVEN** object storage without CONFIGSAVE.version
+- **WHEN** an initial CF in mode 80327 is loaded into the empty store
+- **THEN** the marker uses mode 80504 and the configuration blob uses 80327
+- **AND** unmeasured initial CF marker combinations are refused before publication.
 
 #### Scenario: Apply requires object schema publication
 

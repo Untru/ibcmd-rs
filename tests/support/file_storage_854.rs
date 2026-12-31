@@ -66,6 +66,8 @@ fn storage_depends_only_on_tables_and_config_version() {
     for (text, expected) in [
         ("{{216,0,{80327,0}}}", ConfigStorage::Classic),
         ("{{217,0,{80501,0}}}", ConfigStorage::Classic),
+        ("{{216,0,{80502,0}}}", ConfigStorage::Classic),
+        ("{{216,0,{80503,0}}}", ConfigStorage::Objects),
         ("{{216,0,{80504,0}}}", ConfigStorage::Objects),
         (MARKED, ConfigStorage::Objects),
         ("{{217,0,{80505,0}}}", ConfigStorage::FutureObjects(80505)),
@@ -149,20 +151,6 @@ fn populated_object_storage_refuses_partial_and_unmeasured_writes() {
     assert!(error.to_string().ends_with("штатный ibcmd."), "{error}");
     let out = dir.join("out");
     let before = common::files(&db);
-    for name in ["apply", "import", "load"] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
-        cmd.args(["infobase", "config", name]).arg(db_path(&db));
-        match name {
-            "apply" => cmd.arg("--force"),
-            "import" => cmd
-                .args(["--no-verify", "--base-free"])
-                .arg(fixtures().join("tiny-xml")),
-            "load" => cmd.arg(fixtures().join("tiny.cf")),
-            _ => &mut cmd,
-        };
-        refused(cmd.output().unwrap());
-        assert!(!out.exists());
-    }
     let command = |args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
         cmd.args(["infobase", "config"])
@@ -170,6 +158,11 @@ fn populated_object_storage_refuses_partial_and_unmeasured_writes() {
             .arg(db_path(&db));
         cmd
     };
+    refused(
+        command(&["apply", "--force", "--platform=8.5.1"])
+            .output()
+            .unwrap(),
+    );
     let base = fixtures().join("tiny-xml");
     let report = dir.canonicalize().unwrap().join("report.json");
     let input = dir.join("invalid.zip");
@@ -467,26 +460,15 @@ fn classic_xml() -> PathBuf {
 }
 
 #[test]
-fn creation_classic_staging_and_unmeasured_markers_still_refuse() {
+fn creation_and_invalid_markers_refuse_but_classic_staging_can_cross_the_threshold() {
     use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
     use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
 
     let dir = common::temp_dir("storage-854-write");
     let db = empty(&dir, "en");
-    let xml = dir.join("xml");
-    for (name, bytes) in common::files(&classic_xml()) {
-        let path = xml.join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes).unwrap();
-    }
+    let (_source, xml) = super::export_empty("8.5.4", "en");
     let root = xml.join("Configuration.xml");
     let original = fs::read_to_string(&root).unwrap();
-    let changed = original.replace(
-        "<CompatibilityMode>Version8_3_27<",
-        "<CompatibilityMode>Version8_5_4<",
-    );
-    assert_ne!(original, changed);
-    fs::write(root, changed).unwrap();
 
     // Keep the CF descriptor's compatibility and change only the feature list.
     let cf = dir.join("marked.cf");
@@ -527,8 +509,6 @@ fn creation_classic_staging_and_unmeasured_markers_still_refuse() {
         run(&new_db, &["create", &option, "--apply", "--force"]);
         assert!(!new_db.exists());
     }
-    // An older writer could leave an unsupported stage behind. Keep the
-    // rest of the stage intact so the guard runs before ordinary planning.
     let donor = infobase(&dir, "tiny");
     let mut rows = FileDb::open(&donor).unwrap().config_rows("CONFIG").unwrap();
     let slot = rows.iter().position(|r| r.file_name == "version").unwrap();
@@ -538,9 +518,48 @@ fn creation_classic_staging_and_unmeasured_markers_still_refuse() {
         .replace("CONFIG", &rows)
         .unwrap();
     let before = common::files(&db);
-    run(&db, &["config", "import", xml.to_str().unwrap()]);
     run(&db, &["config", "load", cf.to_str().unwrap()]);
     assert!(before == common::files(&db));
+    let import = || {
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "infobase",
+                "config",
+                "import",
+                "--platform=8.5.4",
+                "--base-free",
+            ])
+            .arg(db_path(&db))
+            .arg(&xml)
+            .output()
+            .unwrap();
+        ok(&result);
+        let staged = FileDb::open(&db)
+            .unwrap()
+            .config_rows("CONFIGSAVE")
+            .unwrap();
+        let service = staged.iter().find(|r| r.file_name == "version").unwrap();
+        (result, inflate_complete_row(&service.binary).unwrap())
+    };
+    let (imported, plain) = import();
+    assert!(String::from_utf8_lossy(&imported.stderr).contains("штатный ibcmd"));
+    assert_eq!(plain, b"\xef\xbb\xbf{\r\n{217,0,\r\n{80504,1,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}\r\n}\r\n}\r\n}");
+    let before = common::files(&db);
+    run(&db, &["config", "apply", "--force"]);
+    assert!(before == common::files(&db));
+    fs::write(
+        root,
+        original.replace(
+            "<CompatibilityMode>Version8_5_4<",
+            "<CompatibilityMode>Version8_3_24<",
+        ),
+    )
+    .unwrap();
+    let (_, plain) = import();
+    assert_eq!(plain, b"\xef\xbb\xbf{\r\n{216,0,\r\n{80324,0}\r\n}\r\n}");
+
+    // An older writer could leave an unsupported stage behind. Keep the
+    // rest of the stage intact so the guard runs before ordinary planning.
     open_for_write(&db).unwrap().replace("CONFIG", &[]).unwrap();
     for row in [
         version("{{217,0,{80504,0}}}"),

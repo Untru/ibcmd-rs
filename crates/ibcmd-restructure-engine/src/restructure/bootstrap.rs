@@ -120,16 +120,12 @@ impl BootstrapProfile {
             compatibility <= newest,
             "configuration compatibility {compatibility} is newer than selected platform {newest}"
         );
-        let compat =
-            if compatibility == ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED {
-                Compat(8, 1, 0)
-            } else {
-                Compat(
-                    compatibility / 10000,
-                    (compatibility / 100) % 100,
-                    compatibility % 100,
-                )
-            };
+        let (major, minor, patch) =
+            ibcmd_restructure::configuration_service::CompatibilityMode::from_packed(
+                compatibility,
+            )?
+            .components();
+        let compat = Compat(major, minor, patch);
         Ok(ExportContext {
             names: NameIndex::default(),
             version: version.into(),

@@ -102,10 +102,10 @@ pub fn apply_with_target(
     }
     // A stage left by an older writer can select object storage on apply.
     // Check it before planning, even when it cannot form a complete plan.
-    if session.has_object_tables()? {
+    if session.has_object_tables()? || profile == Some(BootstrapProfile::Platform854) {
         for row in &raw.configuration.staged {
             if row.name.eq_ignore_ascii_case("version") {
-                ibcmd_filedb::ConfigStorage::require_classic_version(&row.bytes)?;
+                ibcmd_filedb::ConfigStorage::require_classic_apply(&row.bytes)?;
             }
         }
     }

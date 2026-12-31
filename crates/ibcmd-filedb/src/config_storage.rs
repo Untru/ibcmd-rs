@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use ibcmd_restructure::configuration_service::{
-    ConfigurationVersion, inflate_complete_row_bounded, parse_version_plain,
+    CompatibilityMode, ConfigurationVersion, inflate_complete_row_bounded, parse_version_plain,
 };
 
 use crate::error::corrupt;
@@ -24,8 +24,6 @@ pub(crate) const REFS: &str = "METADATAGENERATIONREFS";
 pub(crate) const GENERATIONS: &str = "METADATAGENERATIONS";
 pub(crate) const BLOBS: &str = "METADATABLOBSTORAGE";
 pub(crate) const BLOCKS: &str = "METADATABLOCKSTORAGE";
-pub(crate) const OBJECT_MODE: u32 = 80504;
-pub(crate) const OBJECT_FEATURE: &str = "3b294bed-fed0-4338-ba85-4a9e4d03f4ed";
 const REFUSAL: &str = "Конфигурация этой базы находится в хранилище платформы 8.5.4. Эта операция пока не поддерживается. Используйте штатный ibcmd.";
 
 // The write guard reads only service records, a commit and two shallow trees.
@@ -62,10 +60,17 @@ impl ConfigStorage {
     /// Bound the CF service element before allocating its compressed data.
     pub const MAX_VERSION_BYTES: u64 = SERVICE_LIMIT as u64;
 
-    fn for_version<'a>(mode: u32, features: impl IntoIterator<Item = &'a str>) -> Self {
-        if mode > OBJECT_MODE {
-            Self::FutureObjects(mode)
-        } else if mode == OBJECT_MODE || features.into_iter().any(|id| id == OBJECT_FEATURE) {
+    fn for_version<'a>(
+        mode: CompatibilityMode,
+        features: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        if mode.is_future() {
+            Self::FutureObjects(mode.packed())
+        } else if mode.uses_objects()
+            || features
+                .into_iter()
+                .any(|id| id == CompatibilityMode::OBJECT_FEATURE)
+        {
             Self::Objects
         } else {
             Self::Classic
@@ -78,15 +83,30 @@ impl ConfigStorage {
         mode: u32,
         features: impl IntoIterator<Item = &'a str>,
     ) -> Result<()> {
-        let reason = match Self::for_version(mode, features) {
+        let compatibility = checked_mode(mode)?;
+        let reason = match Self::for_version(compatibility, features) {
             Self::Classic => return Ok(()),
             Self::FutureObjects(_) => format!("непроверенный режим совместимости {mode}"),
-            Self::Objects if mode == OBJECT_MODE => format!("режим совместимости 8.5.4 ({mode})"),
+            Self::Objects if compatibility.uses_objects() => format!("режим совместимости {mode}"),
             Self::Objects => "режим объектного хранения".to_owned(),
         };
         Err(Error::Refused(format!(
             "ibcmd-rs пока не поддерживает {reason} в файловой базе 8.5.4. Используйте штатный ibcmd."
         )))
+    }
+
+    /// A Version8_1 import can be prepared, but 8.5.4 refuses its apply.
+    pub fn require_classic_apply(bytes: &[u8]) -> Result<()> {
+        let version = decode_version(bytes)?;
+        if version.compatibility == CompatibilityMode::ORDINARY_ONLY.packed() {
+            return Err(Error::Refused(
+                "Платформа 8.5.4 не применяет конфигурации в режиме Version8_1.".into(),
+            ));
+        }
+        Self::require_classic_mode(
+            version.compatibility,
+            version.features.iter().map(String::as_str),
+        )
     }
 
     /// The same check for a raw-DEFLATE version row from a CF or a stage.
@@ -189,12 +209,17 @@ fn version_number(pager: &mut Pager<'_>, table: &Table, locale: &str) -> Result<
     Ok(found)
 }
 
-/// Keep the applied mode for marker selection without a second CONFIG lookup.
+fn checked_mode(mode: u32) -> Result<CompatibilityMode> {
+    CompatibilityMode::from_packed(mode).map_err(|e| Error::Refused(e.to_string()))
+}
+
+/// CONFIG.version records the mode on entry into object storage.
+/// Only db:head has the current applied mode after an object-to-object switch.
 pub(crate) fn storage(
     pager: &mut Pager<'_>,
     tables: &BTreeMap<String, Table>,
     locale: &str,
-) -> Result<(ConfigStorage, Option<u32>)> {
+) -> Result<(ConfigStorage, Option<CompatibilityMode>)> {
     if !has_object_tables(tables)? {
         return Ok((ConfigStorage::Classic, None));
     }
@@ -202,11 +227,9 @@ pub(crate) fn storage(
     let Some(version) = table_version(pager, &table, locale)? else {
         return Ok((ConfigStorage::Objects, None));
     };
-    let selected = ConfigStorage::for_version(
-        version.compatibility,
-        version.features.iter().map(String::as_str),
-    );
-    Ok((selected, Some(version.compatibility)))
+    let mode = checked_mode(version.compatibility)?;
+    let selected = ConfigStorage::for_version(mode, version.features.iter().map(String::as_str));
+    Ok((selected, Some(mode)))
 }
 
 pub(crate) fn table_version(
@@ -226,6 +249,7 @@ pub(crate) fn table_version(
     };
     if !matches!(row.get("FILENAME"), Some(Cell::String(name)) if name.eq_ignore_ascii_case("version"))
         || number(&row, "PARTNO")? != 0
+        || number(&row, "ATTRIBUTES")? != 0
         || number(&row, "DATASIZE")? != bytes.len()
     {
         return Err(corrupt(format!(

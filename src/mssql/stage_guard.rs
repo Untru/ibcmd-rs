@@ -985,12 +985,12 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
     }
     match content_kind(relative) {
         ContentKind::Xml => {
-            compare_xml(state, tree)?;
+            compare_xml(relative, state, tree)?;
             let normalized = normalize_native_import_tree_xml(relative, tree);
             if state == normalized.as_ref() {
                 return None;
             }
-            compare_xml(state, normalized.as_ref())
+            compare_xml(relative, state, normalized.as_ref())
         }
         ContentKind::Text => compare_text(state, tree),
         ContentKind::Binary => Some(vec![format!(
@@ -1086,8 +1086,8 @@ fn host_form_shortcut(owner: &str, value: &str) -> Option<String> {
     parse_common_command_shortcut_value_with_style(&raw, host)
 }
 
-fn compare_xml(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
-    let tree_values = match parse_indexed_xml_values(tree) {
+fn compare_xml(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
+    let mut tree_values = match parse_indexed_xml_values(tree) {
         Ok(values) => values,
         Err(error) => return Some(vec![format!("XML дерева не разбирается: {error}")]),
     };
@@ -1099,6 +1099,19 @@ fn compare_xml(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
             )]);
         }
     };
+    // Native 8.5.4 exports canonical names for DontUse and Version8_2_14.
+    // Only the main configuration's mode has this spelling rule.
+    if relative == "Configuration.xml"
+        && tree_values
+            .get("MetaDataObject[1]/@version")
+            .is_some_and(|v| v == "2.22")
+        && let Some(name) = tree_values
+            .get_mut("MetaDataObject[1]/Configuration[1]/Properties[1]/CompatibilityMode[1]")
+        && let Some(mode) =
+            ibcmd_restructure::configuration_service::CompatibilityMode::from_xml(name)
+    {
+        *name = mode.xml_name();
+    }
     let differences = diff_indexed_xml_values(&tree_values, &state_values, &[]);
     if differences.is_empty() {
         return None;
@@ -1517,6 +1530,28 @@ mod tests {
 
     fn xml(body: &str) -> Vec<u8> {
         format!("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n{body}").into_bytes()
+    }
+
+    #[test]
+    fn file_854_aliases_only_normalize_the_main_mode() {
+        let source = |name: &str| {
+            format!(
+                r#"<MetaDataObject version="2.22"><Configuration><Properties><CompatibilityMode>{name}</CompatibilityMode><Comment>DontUse</Comment></Properties></Configuration></MetaDataObject>"#
+            )
+        };
+        for (input, native) in [
+            ("DontUse", "Version8_3_8"),
+            ("Version8_2_14", "Version8_2_16"),
+        ] {
+            let tree = source(input);
+            let state = source(native);
+            let compare = |state: &str| {
+                compare_content("Configuration.xml", state.as_bytes(), tree.as_bytes())
+            };
+            assert_eq!(compare(&state), None);
+            assert!(compare(&state.replace("DontUse", "changed")).is_some());
+            assert!(compare(&source("Version8_3_24")).is_some());
+        }
     }
 
     #[test]

@@ -15,6 +15,9 @@ use ibcmd_filedb::{
     ConfigHead, ConfigRow, ConfigStorage, ObjectConfigRow, ObjectConfigSource, Timestamp,
     WriteSession,
 };
+use ibcmd_restructure::configuration_service::{
+    CompatibilityMode, ConfigurationVersion, inflate_complete_row_bounded, parse_version_plain,
+};
 
 use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImportVerify};
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_path};
@@ -37,8 +40,29 @@ pub(crate) enum StagePurpose {
     Creation,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StageStorage {
+    Classic,
+    Classic854,
+    Objects,
+}
+
 const CREATION_WARNING: &str = "Платформа 8.5.4 и команды чтения ibcmd-rs увидят конфигурацию только после выполнения команды ibcmd-rs infobase config apply.";
 const APPLY_WARNING: &str = "Конфигурация подготовлена в хранилище 8.5.4. Для применения изменений используйте штатный ibcmd 8.5.4 (infobase config apply).";
+
+const CONVERSION_WARNING: &str = "Конфигурация подготовлена в CONFIGSAVE. Для перехода в хранилище объектов используйте штатный ibcmd 8.5.4 (infobase config apply).";
+
+fn apply_warning(mode: CompatibilityMode, fallback: Option<&'static str>) -> Option<&'static str> {
+    if mode == CompatibilityMode::ORDINARY_ONLY {
+        Some(
+            "Конфигурация подготовлена. Платформа 8.5.4 не применяет конфигурации в режиме Version8_1.",
+        )
+    } else if mode.is_future() {
+        Some("Конфигурация подготовлена. Для применения нужна версия платформы новее 8.5.4.")
+    } else {
+        fallback
+    }
+}
 
 struct Publication {
     backend: &'static str,
@@ -132,7 +156,7 @@ fn publish_objects(
 /// Check the input before compilation or creation. The actual version row
 /// is also checked under the writer lock before publishing CONFIGSAVE.
 pub(crate) fn require_classic_xml(root: &Path) -> Result<()> {
-    let facts = tree_configuration_facts(root)?;
+    let facts = tree_configuration_facts(root, true)?;
     ConfigStorage::require_classic_mode(facts.compatibility, facts.features)?;
     Ok(())
 }
@@ -165,7 +189,13 @@ pub(crate) fn import(
             published: main.rows,
             stored_names: main.names,
         };
-        let mut stage = plan_target(target, &source_root, source_version, args, true)?;
+        let (mut stage, mode) = plan_target(
+            target,
+            &source_root,
+            source_version,
+            args,
+            StageStorage::Objects,
+        )?;
         let mut cancelled = None;
         let result = publish_objects(
             session,
@@ -183,23 +213,34 @@ pub(crate) fn import(
         if let Some(error) = cancelled {
             return Err(error.into());
         }
-        (stage, result?)
+        let mut publication = result?;
+        publication.warning = apply_warning(mode, publication.warning);
+        (stage, publication)
     } else {
         let storage = session.require_main_config()?;
-        if session.has_object_tables()? {
+        let file_854 = session.has_object_tables()? || config.targets_file_854()?;
+        if file_854 && purpose == StagePurpose::Creation {
             require_classic_xml(&source_root)?;
         }
-        let stage = plan_stage(
-            session.config_rows("CONFIG")?,
-            &source_root,
-            source_version,
-            args,
-        )?;
-        session.require_config_write(&stage.rows)?;
+        let target = crate::mssql_dump::file_infobase_config(session.config_rows("CONFIG")?)?;
+        let staging = if file_854 && purpose == StagePurpose::Command {
+            StageStorage::Classic854
+        } else {
+            StageStorage::Classic
+        };
+        let (stage, mode) = plan_target(target, &source_root, source_version, args, staging)?;
+        if staging == StageStorage::Classic {
+            session.require_config_write(&stage.rows)?;
+        }
         let written = session
             .replace("CONFIGSAVE", &stage.rows)
             .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
-        (stage, Publication::classic(written, storage))
+        let mut publication = Publication::classic(written, storage);
+        if staging == StageStorage::Classic854 {
+            publication.warning =
+                apply_warning(mode, mode.uses_objects().then_some(CONVERSION_WARNING));
+        }
+        (stage, publication)
     };
     let mut report = stage.report(
         config,
@@ -275,6 +316,33 @@ fn stage_identity(rows: &[ConfigRow]) -> Result<ibcmd_config_apply::snapshot::St
     }))
 }
 
+fn decode_file_version(packed: &[u8]) -> Result<ConfigurationVersion> {
+    let limit = ConfigStorage::MAX_VERSION_BYTES;
+    ensure!(packed.len() as u64 <= limit, "oversized file version");
+    parse_version_plain(&inflate_complete_row_bounded(packed, limit as usize)?)
+}
+
+fn normalize_file_version(
+    packed: &mut Vec<u8>,
+    service: &ConfigurationVersion,
+) -> Result<CompatibilityMode> {
+    let mode = CompatibilityMode::from_packed(service.compatibility)?;
+    if service.format == mode.archive_format()
+        && service.format != mode.file_format()
+        && service.features.is_empty()
+    {
+        *packed = ibcmd_restructure::names::deflate(&mode.file_version(false))?;
+    } else {
+        service
+            .file_mode(false)
+            .with_context(|| format!(
+                "Строка version режима {} не поддерживается в файловой базе 8.5.4. Используйте штатный ibcmd.",
+                mode.packed()
+            ))?;
+    }
+    Ok(mode)
+}
+
 /// Builds the stage of `source_root` over the target's `CONFIG` rows: the
 /// whole configuration compiled from the tree when `CONFIG` holds none of
 /// it, else the tree loaded onto its rows (see the module docs).
@@ -285,7 +353,14 @@ pub(crate) fn plan_stage(
     args: &InfobaseConfigImportArgs,
 ) -> Result<Stage> {
     let target = crate::mssql_dump::file_infobase_config(config_rows)?;
-    plan_target(target, source_root, source_version, args, false)
+    Ok(plan_target(
+        target,
+        source_root,
+        source_version,
+        args,
+        StageStorage::Classic,
+    )?
+    .0)
 }
 
 fn plan_target(
@@ -293,9 +368,11 @@ fn plan_target(
     source_root: &Path,
     source_version: InfobaseConfigSourceVersion,
     args: &InfobaseConfigImportArgs,
-    objects: bool,
-) -> Result<Stage> {
-    let facts = tree_configuration_facts(source_root)?;
+    storage: StageStorage,
+) -> Result<(Stage, CompatibilityMode)> {
+    let objects = storage == StageStorage::Objects;
+    let facts = tree_configuration_facts(source_root, storage != StageStorage::Classic)?;
+    let mode = CompatibilityMode::from_packed(facts.compatibility)?;
     let configuration = facts.uuid;
     let target_name = if objects { "main:head" } else { "CONFIG" };
     let (base_free, reason) = match args.stage_mode {
@@ -305,13 +382,28 @@ fn plan_target(
             if target.published.is_empty() {
                 (true, format!("the target's {target_name} is empty"))
             } else if target.published.contains_key(&configuration) {
-                (
-                    false,
-                    format!(
-                        "the target's {target_name} ({} rows) holds configuration {configuration}",
-                        target.published.len()
-                    ),
-                )
+                // A patch reuses the descriptor and service rows. A mode
+                // change needs both rebuilt, including the V79 properties.
+                let changed = if storage == StageStorage::Classic {
+                    false
+                } else {
+                    let current = target
+                        .published
+                        .get("version")
+                        .context("missing target version")?;
+                    decode_file_version(current)?.compatibility != facts.compatibility
+                };
+                if changed {
+                    (true, "configuration compatibility changed".to_string())
+                } else {
+                    (
+                        false,
+                        format!(
+                            "the target's {target_name} ({} rows) holds configuration {configuration}",
+                            target.published.len()
+                        ),
+                    )
+                }
             } else {
                 (
                     true,
@@ -344,11 +436,9 @@ fn plan_target(
         }
     }
 
-    if objects {
-        use ibcmd_restructure::brace::{Brace, serialize_row};
-        use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
+    if storage != StageStorage::Classic {
         let version = entries.get_mut("version").context("missing version")?;
-        let service = parse_version_plain(&inflate_complete_row(version)?)?;
+        let service = decode_file_version(version)?;
         ensure!(
             service.compatibility == facts.compatibility
                 && service
@@ -356,19 +446,10 @@ fn plan_target(
                     .iter()
                     .map(String::as_str)
                     .eq(facts.features),
-            "object stage version differs from Configuration.xml"
+            "stage version differs from Configuration.xml (expected mode {})",
+            facts.compatibility
         );
-        // Native 8.5.4 XML import stores featureless 80501 as format 216.
-        // The shared archive compiler normally emits 217 for this mode.
-        if service.compatibility == 80501 && service.features.is_empty() {
-            let record = Brace::list(vec![
-                Brace::num(216),
-                Brace::num(0),
-                Brace::list(vec![Brace::num(80501), Brace::num(0)]),
-            ]);
-            *version =
-                ibcmd_restructure::names::deflate(&serialize_row(&Brace::list(vec![record])))?;
-        }
+        normalize_file_version(version, &service)?;
     }
 
     // The rows of the target the configuration no longer has: the apply
@@ -417,14 +498,17 @@ fn plan_target(
 
     let rows = stage_rows(&entries, &deleted)?;
     let expected_stage = stage_identity(&rows)?;
-    Ok(Stage {
-        rows,
-        expected_stage,
-        base_free,
-        reason,
-        target_rows: stored_names.len(),
-        verification,
-    })
+    Ok((
+        Stage {
+            rows,
+            expected_stage,
+            base_free,
+            reason,
+            target_rows: stored_names.len(),
+            verification,
+        },
+        mode,
+    ))
 }
 
 /// `infobase config load <file.cf>` into a file infobase (#353).
@@ -453,24 +537,25 @@ fn load_cf_with_check(
         session.require_main_config()?;
     }
     let source = ibcmd_config_apply::snapshot::file::read_for_cf_stage(&mut session)?;
-    let mut stage = plan_cf_stage_from_snapshot(&source.configuration.active, input)?;
     let objects = purpose == StagePurpose::Command && source.storage == ConfigStorage::Objects;
-    if !objects {
-        session.require_config_write(&stage.rows)?;
-    }
-    if config.targets_file_854()? {
-        use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_version_plain};
-        let version = stage
-            .rows
-            .iter()
-            .find(|row| row.file_name.eq_ignore_ascii_case("version"))
+    let mut entries = cf_entries(input)?;
+    let mut mode = None;
+    if session.has_object_tables()? || config.targets_file_854()? {
+        let version = entries
+            .get_mut("version")
             .context("missing version in CF stage")?;
-        let compatibility =
-            parse_version_plain(&inflate_complete_row(&version.binary)?)?.compatibility;
+        let service = decode_file_version(version)?;
         ensure!(
-            compatibility != crate::metadata_model::root::VERSION_8_1_PACKED,
+            service.compatibility != crate::metadata_model::root::VERSION_8_1_PACKED,
             "Несоответствие режима совместимости информационной базы. Для изменения режима совместимости используйте платформу 1С:Предприятие версии 8.2 или 8.3."
         );
+        if purpose == StagePurpose::Command {
+            mode = Some(normalize_file_version(version, &service)?);
+        }
+    }
+    let (mut stage, _) = plan_cf_stage_entries(&source.configuration.active, entries)?;
+    if mode.is_none() {
+        session.require_config_write(&stage.rows)?;
     }
     source.require_current(&session)?;
     check()?;
@@ -523,7 +608,13 @@ fn load_cf_with_check(
         written.counts,
         Some(written.backup),
     );
-    report.file_warning = written.warning;
+    report.file_warning = match mode {
+        Some(mode) if !objects => {
+            apply_warning(mode, mode.uses_objects().then_some(CONVERSION_WARNING))
+        }
+        Some(mode) => apply_warning(mode, written.warning),
+        None => written.warning,
+    };
     if objects {
         report.expected_stage = None;
     }
@@ -538,11 +629,14 @@ pub(crate) fn plan_cf_stage_from_snapshot(
     active: &[ibcmd_config_apply::snapshot::StoredRow],
     input: &Path,
 ) -> Result<Stage> {
-    let entries = crate::mssql::cf_load_stage::cf_load_rows(input)?
+    Ok(plan_cf_stage_entries(active, cf_entries(input)?)?.0)
+}
+
+fn cf_entries(input: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    Ok(crate::mssql::cf_load_stage::cf_load_rows(input)?
         .into_iter()
         .map(|row| (row.file_name, row.blob))
-        .collect::<BTreeMap<_, _>>();
-    Ok(plan_cf_stage_entries(active, entries)?.0)
+        .collect())
 }
 
 pub(crate) fn plan_cf_stage_entries(
@@ -818,11 +912,23 @@ fn stage_rows_with_check(
 
 fn tree_configuration_facts(
     source_root: &Path,
+    file_854: bool,
 ) -> Result<crate::metadata_model::root::ConfigurationFacts> {
     let path = source_root.join("Configuration.xml");
     let xml = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
-    crate::metadata_model::root::configuration_facts(&xml)
-        .with_context(|| format!("failed to read {}", path.display()))
+    let facts = crate::metadata_model::root::configuration_facts(&xml)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if file_854 && facts.compatibility == CompatibilityMode::ORDINARY_ONLY.packed() {
+        let document = ibcmd_metadata_blob::xml::MetadataXml::parse(&xml)?;
+        ensure!(
+            document
+                .object()?
+                .path(&["Properties", "DefaultRunMode"])
+                .is_some_and(|node| node.text.trim() == "OrdinaryApplication"),
+            "Version8_1 requires DefaultRunMode=OrdinaryApplication on 8.5.4"
+        );
+    }
+    Ok(facts)
 }
 
 #[cfg(test)]

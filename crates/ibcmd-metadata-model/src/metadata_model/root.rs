@@ -33,6 +33,7 @@ use super::{ContextResolver, DescriptorContext, ObjectXml, localized, not_yet, p
 use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema, configuration as cfg};
 use ibcmd_ir::ir::IrValue;
 use ibcmd_restructure::brace_list;
+use ibcmd_restructure::configuration_service::CompatibilityMode;
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     match object.kind {
@@ -143,7 +144,7 @@ pub fn configuration_facts(xml: &[u8]) -> Result<ConfigurationFacts> {
         .child("ChildObjects")
         .is_some_and(|children| children.children_named("Queue").next().is_some());
     let mut features = Vec::new();
-    if compatibility == 80504 {
+    if CompatibilityMode::from_packed(compatibility)?.uses_objects() {
         features.push(ibcmd_platform::feature_uuid(
             ibcmd_platform::FEATURE_V853_BASE,
         )?);
@@ -179,35 +180,14 @@ pub fn root_row(facts: &ConfigurationFacts) -> Vec<u8> {
 }
 
 /// `version`: `{{<format>,0,{<compatibility>,<n>,{<feature uuid>}×n}}}`,
-/// format 216 for the 8.3 shapes and 217 for 8.5. The list is the
-/// restricted-compatibility features the configuration uses
-/// ([`ConfigurationFacts::features`]): fixed uuids from the platform's
-/// registry, not values generated on save. БСП 8.5 lists the palette colour
-/// feature and every measured 8.3 row lists none. Apply refused a generated
-/// uuid there as a feature of a newer platform. An 8.5 row without palette
-/// colours (`{80501,0}`) follows from the platform's code, not from a
-/// stored row; a compatibility other than 8.5.1 has no stored row at all and
-/// is refused rather than guessed.
+/// using the archive format and the configured restricted features.
+/// Featureless 8.5.1 archives may use 217 even though file import on
+/// 8.5.4 writes format 216 for this mode.
 pub fn version_row(facts: &ConfigurationFacts) -> Result<Vec<u8>> {
     // The format follows the compatibility, not the tuple: the configuration
     // 8.5.1.1529 saved in the `{76,...}` tuple at compatibility 8.3.27 stores
     // `{216,0,{80327,0}}` (`home_page/one_column_v85/input.cf`).
-    let format = version_storage_format(facts.compatibility)?;
-    let mut record = vec![
-        Brace::num(facts.compatibility as i64),
-        Brace::num(facts.features.len() as i64),
-    ];
-    record.extend(
-        facts
-            .features
-            .iter()
-            .map(|uuid| brace_list![Brace::uuid(uuid)]),
-    );
-    Ok(serialize_row(&brace_list![brace_list![
-        Brace::num(i64::from(format.code())),
-        Brace::num(0),
-        Brace::List(record),
-    ]]))
+    CompatibilityMode::from_packed(facts.compatibility)?.archive_version(&facts.features)
 }
 
 /// The measured native service format follows compatibility, independently
@@ -215,15 +195,7 @@ pub fn version_row(facts: &ConfigurationFacts) -> Result<Vec<u8>> {
 pub fn version_storage_format(
     compatibility: u32,
 ) -> Result<ibcmd_restructure::configuration_service::ConfigurationVersionFormat> {
-    use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
-    match compatibility {
-        compatibility if compatibility < 80500 => Ok(ConfigurationVersionFormat::V216),
-        80501 | 80504 => Ok(ConfigurationVersionFormat::V217),
-        _ => bail!(
-            "no stored `version` row of compatibility {} is measured (only 8.5.1, 8.5.4): its format number and feature list are unknown",
-            compatibility
-        ),
-    }
+    Ok(CompatibilityMode::from_packed(compatibility)?.archive_format())
 }
 
 /// Check the native service record against the same rule as its writer and
@@ -239,17 +211,19 @@ pub fn validate_service_version_plain(
         version.compatibility == compatibility,
         "configuration version compatibility differs from its descriptor"
     );
-    let written_format = version_storage_format(compatibility)?;
-    // The native Linux 8.5.1.1150 tiny.1CD fixture writes 216/80501 with
-    // no features. The writer's 217 choice is not an exclusive reader rule.
-    let native_legacy_85 = written_format
-        == ibcmd_restructure::configuration_service::ConfigurationVersionFormat::V217
-        && version.format
-            == ibcmd_restructure::configuration_service::ConfigurationVersionFormat::V216
-        && version.features.is_empty();
+    let mode = CompatibilityMode::from_packed(compatibility)?;
     anyhow::ensure!(
-        version.format == written_format || native_legacy_85,
+        version.format == mode.archive_format()
+            || (version.format == mode.file_format() && version.features.is_empty()),
         "configuration version format differs from its compatibility"
+    );
+    anyhow::ensure!(
+        mode.uses_objects()
+            == version
+                .features
+                .iter()
+                .any(|id| id == CompatibilityMode::OBJECT_FEATURE),
+        "configuration object feature differs from compatibility {compatibility}"
     );
     let format = ibcmd_platform::XmlFormat::from_dialect(xml_version)
         .ok_or_else(|| anyhow!("unsupported configuration service XML profile {xml_version}"))?;
@@ -526,10 +500,11 @@ fn compatibility_of(properties: &Element, dialect: &str) -> Result<u32> {
         .child_text(cfg::F_COMPATIBILITY_MODE.0)
         .map(str::trim)
     {
-        Some(Layout::LEGACY_CONFIGURATION_MODE) => return Ok(VERSION_8_1_PACKED),
-        Some(Layout::DISABLED_CONFIGURATION_MODE) => bail!(
-            "Configuration.CompatibilityMode DontUse has unsupported storage in XML {dialect}: no packed version is defined for this mode"
-        ),
+        Some(Layout::DISABLED_CONFIGURATION_MODE) if dialect != ProfileId::V8_5_4.xml_version() => {
+            bail!(
+                "Configuration.CompatibilityMode DontUse has unsupported storage in XML {dialect}: no packed version is defined for this mode"
+            )
+        }
         Some(text) => text,
         None => properties
             .child_text(cfg::F_CONFIG_EXT_COMPAT_MODE.0)
@@ -541,18 +516,10 @@ fn compatibility_of(properties: &Element, dialect: &str) -> Result<u32> {
 }
 
 /// Stored sentinel for Version8_1 compatibility on both 8.3.27 and 8.5.1.
-pub const VERSION_8_1_PACKED: u32 = 1;
+pub const VERSION_8_1_PACKED: u32 = CompatibilityMode::ORDINARY_ONLY.packed();
 
 fn pack_version(text: &str) -> Option<u32> {
-    let rest = text.strip_prefix("Version")?;
-    let mut parts = rest.split('_').map(|part| part.parse::<u32>().ok());
-    let major = parts.next()??;
-    let minor = parts.next()??;
-    let patch = parts.next()??;
-    if parts.next().is_some() || minor > 99 || patch > 99 {
-        return None;
-    }
-    Some(major * 10000 + minor * 100 + patch)
+    CompatibilityMode::from_xml(text).map(CompatibilityMode::packed)
 }
 
 fn text_of<'a>(properties: &'a Element, name: &str) -> &'a str {
@@ -2131,7 +2098,7 @@ mod tests {
     fn packs_compatibility_and_picks_the_shape() {
         assert_eq!(pack_version("Version8_3_24"), Some(80324));
         assert_eq!(pack_version("Version8_5_1"), Some(80501));
-        assert_eq!(pack_version("DontUse"), None);
+        assert_eq!(pack_version("DontUse"), Some(80308));
         assert_eq!(
             ConfigurationShape::for_compatibility(80324),
             ConfigurationShape::V67
@@ -2161,6 +2128,36 @@ mod tests {
         assert_eq!(with.uuid, "66193438-abc5-410b-a1f1-a204102d1a62");
         let without = configuration_facts(xml("<Language>Русский</Language>").as_bytes()).unwrap();
         assert!(without.features.is_empty());
+    }
+
+    #[test]
+    fn current_xml_uses_native_file_compatibility_numbers() {
+        for (name, number) in [
+            ("Version8_1", 1),
+            ("Version8_2_13", 2),
+            ("Version8_2_14", 80214),
+            ("Version8_2_16", 80214),
+            ("DontUse", 80308),
+            ("Version8_4_1", 80401),
+            ("Version8_5_2", 80502),
+            ("Version8_5_3", 80503),
+            ("Version8_5_5", 80505),
+        ] {
+            let xml = format!(
+                r#"<MetaDataObject version="2.22"><Configuration uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
+                <Properties><DefaultRunMode>OrdinaryApplication</DefaultRunMode>
+                <CompatibilityMode>{name}</CompatibilityMode></Properties></Configuration></MetaDataObject>"#
+            );
+            let facts = configuration_facts(xml.as_bytes()).unwrap();
+            assert_eq!(facts.compatibility, number);
+            let bytes = version_row(&facts).unwrap();
+            let mode = CompatibilityMode::from_packed(number).unwrap();
+            assert_eq!(bytes, mode.file_version(false));
+            assert_eq!(
+                validate_service_version_plain(&bytes, number, "2.22").is_ok(),
+                number <= 80504
+            );
+        }
     }
 
     #[test]

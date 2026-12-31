@@ -14,6 +14,11 @@ The reader SHALL resolve the selected object store without overlaying either cla
 - **WHEN** the caller exports or inspects the configuration
 - **THEN** only that subtree supplies configuration rows and no preparation is pending
 
+#### Scenario: Switching modes within object storage
+- **GIVEN** CONFIG.version still carries 80503 after native apply in mode 80504 or the reverse
+- **WHEN** the database configuration is read
+- **THEN** db:head supplies the actual applied mode in both directions
+
 ### Requirement: Reject invalid or unsupported storage
 The reader SHALL validate object identity, type, sizes, stream completion and tree membership before returning rows.
 
@@ -24,5 +29,5 @@ The reader SHALL validate object identity, type, sizes, stream completion and tr
 
 #### Scenario: An object-backed configuration is populated
 - **GIVEN** a populated object store
-- **WHEN** a mutation of the main configuration is requested
+- **WHEN** a classic-only mutation of the main configuration is requested
 - **THEN** the write guard refuses before the database is changed

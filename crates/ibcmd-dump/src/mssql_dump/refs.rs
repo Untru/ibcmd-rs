@@ -4247,15 +4247,12 @@ fn configuration_compatibility_mode_xml_under(value: &str, ceiling: u32) -> Opti
         return if value.is_empty() { None } else { Some(value) };
     }
     let version = value.parse::<u32>().ok()?;
-    if version < 80000 || version > ceiling {
+    if version > ceiling {
         return None;
     }
-    Some(format!(
-        "Version{}_{}_{}",
-        version / 10000,
-        (version / 100) % 100,
-        version % 100
-    ))
+    let mode =
+        ibcmd_restructure::configuration_service::CompatibilityMode::from_packed(version).ok()?;
+    Some(mode.xml_name())
 }
 
 /// The first compatibility mode whose forms declare the data-composition

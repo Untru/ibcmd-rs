@@ -11,8 +11,8 @@ use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
 use super::{
-    BLOBS, BLOCKS, ConfigStorage, Fields, GENERATIONS, OBJECT_MODE, Oid, REFS, SERVICE_LIMIT, Tree,
-    by_oid, number, oid, tree,
+    BLOBS, BLOCKS, ConfigStorage, Fields, GENERATIONS, Oid, REFS, SERVICE_LIMIT, Tree, by_oid,
+    number, oid, tree,
 };
 use crate::error::corrupt;
 use crate::general::{self, images::Images};
@@ -96,13 +96,11 @@ impl WriteSession {
     /// Resolve both heads and project one through the locked descriptor.
     pub fn object_configuration(&self, head: ConfigHead) -> Result<Option<ObjectConfiguration>> {
         let mut pager = self.pager(&self.file)?;
-        let (storage, applied) = super::storage(&mut pager, &self.tables, &self.locale)?;
+        let (storage, selector) = super::storage(&mut pager, &self.tables, &self.locale)?;
         let config = project(storage, &mut pager, &self.tables, head, Payload::All)?;
         if let Some(main) = &config
-            && !matches!(
-                (main.database_empty, applied),
-                (true, None) | (false, Some(OBJECT_MODE))
-            )
+            && (main.database_empty != selector.is_none()
+                || selector.is_some_and(|mode| !mode.uses_objects()))
         {
             return Err(Error::Refused(
                 "В хранилище 8.5.4 db:head не согласуется с CONFIG.version. Используйте штатный ibcmd.".into(),
@@ -420,9 +418,9 @@ fn read(
     };
     // Check both live configurations. Only one supplies rows. Shared file
     // blobs need no second decompression on this locked descriptor.
-    let mut config = store.configuration(selected, main != db, payload)?;
+    let mut config = store.configuration(selected, main != db, selected == db, payload)?;
     if selected != other && payload != Payload::Pending {
-        let peer = store.configuration(other, true, Payload::Inventory)?;
+        let peer = store.configuration(other, true, other == db, Payload::Inventory)?;
         if payload == Payload::All {
             config.database_empty = match head {
                 ConfigHead::Main => peer.names.is_empty(),
@@ -440,6 +438,7 @@ impl Store<'_, '_, '_> {
         &mut self,
         id: Oid,
         pending: bool,
+        database: bool,
         payload: Payload,
     ) -> Result<ObjectConfiguration> {
         let body = self.body("config", &id, "tree")?;
@@ -474,8 +473,16 @@ impl Store<'_, '_, '_> {
         let root = parse_root_plain(&info).map_err(|e| corrupt(format!("config/info: {e:#}")))?;
         let service =
             parse_version_plain(&version).map_err(|e| corrupt(format!("config/version: {e:#}")))?;
-        if service.compatibility > OBJECT_MODE {
-            return Err(corrupt("config/version: unsupported future compatibility"));
+        let mode = service
+            .file_mode(false)
+            .map_err(|e| corrupt(format!("config/version: {e}")))?;
+        // A newer mode can be prepared for a later platform, never applied
+        // here. CONFIG.version can still carry the earlier object mode.
+        if database && (!mode.uses_objects() || mode.is_future()) {
+            return Err(corrupt(format!(
+                "db:head/config/version: unsupported applied mode {}",
+                mode.packed()
+            )));
         }
 
         if root.configuration_uuid == NIL_UUID {

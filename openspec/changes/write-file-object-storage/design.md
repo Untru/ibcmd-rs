@@ -24,40 +24,36 @@ first avoids this extra I/O.
 
 ## Marker evidence
 
-Keep the original config/version blob. The 8.5.4.2145 snapshots for #1649
-give these CONFIGSAVE.version modes. The numbers describe configuration
-compatibility on that platform.
+Native ibcmd 8.5.4.2145 on a synthetic file database (#1649, modes-854.md)
+packed Version8_A_B as 80000 + 100*A + B. Version8_1 maps to 1,
+Version8_2_13 to 2, Version8_2_16 to 80214 and DontUse to 80308.
+The last two export as Version8_2_16 and Version8_3_8 respectively,
+including inputs Version8_2_14 and DontUse. These are configuration
+settings on the current platform. They do not select old platform layouts.
 
-| Operation | CONFIG.version mode | Incoming mode | Marker mode |
-| --- | --- | --- | --- |
-| Import | absent | 80308, 80327, 80501 or 80504 | incoming mode |
-| CF load | absent | 80327 | 80504 |
-| Import | 80504 | 80504 or 80327 | 80504 |
+The 27 modes from 8.3.1 through 8.3.27, additional unlisted modes such as
+8.4.1, and 8.5.1 through 8.5.5 establish the following boundary. Below
+80503 the configuration blob uses 216 with no features. From 80503 it
+uses 217 with feature 3b294bed-fed0-4338-ba85-4a9e4d03f4ed. The platform
+accepted 80505 for import only. It accepted mode 1 with OrdinaryApplication
+and refused apply. Refuse unsupported payloads before publication.
 
-The 80504 input blob carries the object feature in format 217. In the
-other three inputs the feature list is empty. The 80327 import after reset
-retained the 80504 marker and both timestamps. The prototype also passed
-native export, check and apply with that marker over an applied 80504 base.
-On a new database reset also retained the original 80327 marker. A reset
-alone therefore cannot be relied on to clear a conflict. Native export,
-check and apply accepted altered or absent markers, but these experiments
-did not measure what native import writes. The marker also guards against
-opening the preparation with an older platform.
+In object storage, CONFIGSAVE.version always uses 217 and the same feature.
+XML import creates it with the incoming mode only when absent. Twelve pairs
+and six chains show that a later import retains the first marker. Reset
+also retains the timestamps. Read the preparation from main:head even if
+its mode differs from that marker. The separate initial CF load snapshot
+has a marker of 80504 for a configuration in mode 80327. If there is
+no marker, accept only that initial CF case until other combinations are
+measured. With a valid marker, retain it and replace the main tree,
+including the CF versions tree. Refuse modes above 80505 in file staging.
 
-After conversion the native import increased CONFIGSAVE from 11 to 12 rows.
-Append the missing marker without loading the old values. On a fresh table
-initialize the reserved record with the normal CONFIG defaults.
-
-Refuse other combinations before copying. To check on the platform, record
-CONFIGSAVE rows, marker bytes and timestamps before and after each operation,
-including the result after reset, and check older-platform refusal.
-
-- Import into an empty object store with a classic format 216 preparation
-  from ibcmd-rs or 8.5.1. Check which of the twelve rows survive.
-- Change XML mode from 80327 to 80501 or 80504 before apply and back.
-- Load a CF and then import XML before apply, and repeat in reverse order.
-- Load a CF over an applied 80504 database. Also measure initial CF loads
-  in 80308, 80501 and 80504, and XML imports in 80308 and 80501 over 80504.
+A classic import replaces CONFIGSAVE, including version in the incoming
+configuration format. A subsequent classic import replaces it again.
+After conversion to objects eleven old rows survived in each classic
+table. Append a missing marker without loading these old values. On a
+fresh table initialize the reserved record with the normal CONFIG defaults.
+A hidden classic preparation on a new template remains a separate case.
 
 ## Inline sizes
 
@@ -84,19 +80,22 @@ Keep full-tree planning separate from selected-file staging. Only the
 object writer interprets the complete stage as a generation. Its reported
 counts describe physical CONFIGSAVE records, including retained rows.
 
-For first apply in modes 80327 and 80501, project the complete main tree
+For first apply in an applicable mode below 80503, project the main tree
 into the existing first-publication planner. Commit its schema, data and
 service mutations together with removal of db:head. A surviving main:head
 no longer selects the store. Applied object schema and secondary-info
 writes have no measured layout. Refuse them before publication. Reset
 changes only the main reference and preserves even the old marker dates.
 
-The saved 8.5.4.2145 synthetic XML snapshots for both classic modes
-show format 216 with no features in config/version. For XML mode 80501
-select 216 before stage verification even though the archive compiler
-normally emits 217. The corresponding applied CONFIG.versions contains
-fresh v4 UUIDs for the unnamed generation and versions itself, nil UUIDs
-for root and version, and the file identities projected from the tree.
-The 80327 CF preparation carries explicit file UUIDs. A surviving classic
+The classic publication planner remains responsible for schema admission.
+A switch from an already applied object generation to classic also removes
+db:head natively, but reconstructing the active schema and secondary-info
+is unmeasured. A transition into objects must publish those trees together
+with the references. Refuse these applies before any physical mutation.
+
+Normalize the featureless 80501 archive spelling to 216 for file staging
+on 8.5.4. The measured applied CONFIG.versions contains fresh v4 UUIDs for
+the unnamed generation and versions itself, nil UUIDs for root and version,
+and the file identities projected from the tree. A surviving classic
 preparation on an empty template, including combined creation, still uses
 its original exact CONFIGSAVE receipt.

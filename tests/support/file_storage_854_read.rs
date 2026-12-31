@@ -26,9 +26,20 @@ fn tiny(donor: &Path) -> Values {
 }
 
 fn modern() -> Values {
+    modern_mode("Version8_5_4", 80504)
+}
+
+fn modern_mode(name: &str, mode: u32) -> Values {
     use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
 
     let (_dir, xml) = export_empty("8.5.4", "en");
+    let root_path = xml.join("Configuration.xml");
+    let original = fs::read_to_string(&root_path).unwrap();
+    let changed = original.replace(
+        "<CompatibilityMode>Version8_5_4<",
+        &format!("<CompatibilityMode>{name}<"),
+    );
+    fs::write(root_path, changed).unwrap();
     let context = DescriptorContext::new(&xml, "2.22").unwrap();
     let compile = |kind: &str, name: &str| {
         let path = xml.join(name);
@@ -37,7 +48,7 @@ fn modern() -> Values {
     let descriptor = compile("Configuration", "Configuration.xml");
     let facts =
         root::configuration_facts(&fs::read(xml.join("Configuration.xml")).unwrap()).unwrap();
-    assert_eq!(facts.compatibility, 80504);
+    assert_eq!(facts.compatibility, mode);
     let row = ibcmd_restructure::brace::parse_row_strict(&descriptor).unwrap();
     let children = root::export::top_level_objects(&row).unwrap();
     let [(kind, language)] = children.as_slice() else {
@@ -620,6 +631,173 @@ fn applied_then_prepared_selects_the_requested_head() {
         ok(&save(&db, &path, database));
         assert_values(expected, &packed_cf_rows(&path).1);
     }
+}
+
+#[test]
+fn applied_object_switch_keeps_selector_but_reads_the_database_blob() {
+    let marker = "\u{feff}{\r\n{217,0,\r\n{80504,1,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}\r\n}\r\n}\r\n}";
+    for (old, new, name) in [
+        (80503, 80504, "Version8_5_4"),
+        (80504, 80503, "Version8_5_3"),
+    ] {
+        let dir = common::temp_dir("storage-854-switched");
+        let db = empty(&dir, "en");
+        let applied = modern_mode(name, new);
+        install(&db, &applied, true, false);
+        let selector = version(&marker.replace("80504", &old.to_string()));
+        open_for_write(&db)
+            .unwrap()
+            .replace("CONFIG", std::slice::from_ref(&selector))
+            .unwrap();
+        let expected = marker.replace("80504", &new.to_string());
+        let session = open_for_write(&db).unwrap();
+        let current = session
+            .object_configuration(ConfigHead::Database)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inflate_complete_row(&current.rows["version"]).unwrap(),
+            expected.as_bytes()
+        );
+        assert!(!current.pending);
+        drop(session);
+        ok(&command(&db, &["check"]).output().unwrap());
+
+        // A complete replacement must not read stale CONFIG rows as the
+        // active inventory, nor use the selector for the new marker.
+        let (_source, tree) = export_empty("8.5.4", "en");
+        let root = tree.join("Configuration.xml");
+        let xml = fs::read_to_string(&root).unwrap();
+        fs::write(
+            root,
+            xml.replace(
+                "<CompatibilityMode>Version8_5_4<",
+                "<CompatibilityMode>Version8_3_24<",
+            ),
+        )
+        .unwrap();
+        ok(&command(&db, &["import", "--platform=8.5.4"])
+            .arg(&tree)
+            .output()
+            .unwrap());
+        let mut reader = FileDb::open(&db).unwrap();
+        assert_eq!(reader.config_rows("CONFIG").unwrap(), vec![selector]);
+        let saved = reader.config_rows("CONFIGSAVE").unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            inflate_complete_row(&saved[0].binary).unwrap(),
+            marker.replace("80504", "80324").as_bytes()
+        );
+        drop(reader);
+        assert_values(&applied, &read(&db, ConfigHead::Database).rows);
+        let archive = dir.join("prepared.cf");
+        ok(&save(&db, &archive, false));
+        check_object_reset(&db);
+        ok(&command(&db, &["load", "--platform=8.5.4"])
+            .arg(&archive)
+            .output()
+            .unwrap());
+        assert_values(&applied, &read(&db, ConfigHead::Database).rows);
+        assert_eq!(
+            FileDb::open(&db)
+                .unwrap()
+                .config_rows("CONFIGSAVE")
+                .unwrap(),
+            saved
+        );
+        assert!(read(&db, ConfigHead::Main).blob_versions.is_none());
+        check_object_reset(&db);
+    }
+}
+
+#[test]
+fn repeated_import_and_cf_load_keep_the_first_object_marker() {
+    let dir = common::temp_dir("storage-854-chain");
+    let db = empty(&dir, "en");
+    let (_source, tree) = export_empty("8.5.4", "en");
+    let root = tree.join("Configuration.xml");
+    let original = fs::read_to_string(&root).unwrap();
+    let import = |name: &str| {
+        let xml = original.replace(
+            "<CompatibilityMode>Version8_5_4<",
+            &format!("<CompatibilityMode>{name}<"),
+        );
+        fs::write(&root, xml).unwrap();
+        ok(&command(&db, &["import", "--platform=8.5.4"])
+            .arg(&tree)
+            .output()
+            .unwrap());
+    };
+    let saved = || {
+        FileDb::open(&db)
+            .unwrap()
+            .config_rows("CONFIGSAVE")
+            .unwrap()
+    };
+    let blob = || inflate_complete_row(&read(&db, ConfigHead::Main).rows["version"]).unwrap();
+    let before = common::files(&db);
+    fs::write(
+        &root,
+        original.replace(
+            "<CompatibilityMode>Version8_5_4<",
+            "<CompatibilityMode>Version8_1<",
+        ),
+    )
+    .unwrap();
+    let managed = command(&db, &["import", "--platform=8.5.4"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert!(!managed.status.success());
+    assert!(String::from_utf8_lossy(&managed.stderr).contains("OrdinaryApplication"));
+    assert!(before == common::files(&db));
+
+    import("Version8_3_24");
+    let first = saved();
+    assert_eq!(first.len(), 1);
+    assert_eq!(inflate_complete_row(&first[0].binary).unwrap(), b"\xef\xbb\xbf{\r\n{217,0,\r\n{80324,1,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}\r\n}\r\n}\r\n}");
+    assert_eq!(blob(), b"\xef\xbb\xbf{\r\n{216,0,\r\n{80324,0}\r\n}\r\n}");
+    import("Version8_5_4");
+    assert_eq!(saved(), first);
+    let second = blob();
+    assert_eq!(second, b"\xef\xbb\xbf{\r\n{217,0,\r\n{80504,1,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}\r\n}\r\n}\r\n}");
+    let archive = dir.join("current.cf");
+    ok(&save(&db, &archive, false));
+    import("Version8_5_2");
+    assert_eq!(blob(), b"\xef\xbb\xbf{\r\n{216,0,\r\n{80502,0}\r\n}\r\n}");
+    ok(&command(&db, &["load", "--platform=8.5.4"])
+        .arg(&archive)
+        .output()
+        .unwrap());
+    assert_eq!(saved(), first);
+    assert_eq!(blob(), second);
+    check_object_reset(&db);
+
+    // A reset keeps the first marker. First apply must publish the current
+    // blob and clear the retained marker in the same transaction.
+    import("Version8_5_2");
+    assert_eq!(saved(), first);
+    ok(&command(&db, &["apply", "--force", "--platform=8.5.4"])
+        .output()
+        .unwrap());
+    let mut reader = FileDb::open(&db).unwrap();
+    assert_eq!(
+        reader.configuration_storage().unwrap(),
+        ConfigStorage::Classic
+    );
+    assert!(reader.config_rows("CONFIGSAVE").unwrap().is_empty());
+    let applied = reader.config_rows("CONFIG").unwrap();
+    let version = applied
+        .iter()
+        .find(|row| row.file_name == "version")
+        .unwrap();
+    assert_eq!(
+        inflate_complete_row(&version.binary).unwrap(),
+        b"\xef\xbb\xbf{\r\n{216,0,\r\n{80502,0}\r\n}\r\n}"
+    );
+    let refs = reader.rows(REFS).unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0][0], Cell::String("main:head".into()));
 }
 
 #[test]

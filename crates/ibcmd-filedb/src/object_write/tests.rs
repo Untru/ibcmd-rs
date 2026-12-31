@@ -418,10 +418,22 @@ fn classic_version_refuses_even_with_surviving_object_heads() {
 #[test]
 fn measured_import_modes_on_english_template() {
     for (version, mode) in [
-        (b"{{216,0,{80308,0}}}".as_slice(), "80308"),
+        (b"{{216,0,{1,0}}}".as_slice(), "1"),
+        (b"{{216,0,{2,0}}}", "2"),
+        (b"{{216,0,{80214,0}}}", "80214"),
+        (b"{{216,0,{80308,0}}}", "80308"),
         (CLASSIC, "80327"),
         (b"{{216,0,{80501,0}}}", "80501"),
+        (b"{{216,0,{80502,0}}}", "80502"),
+        (
+            b"{{217,0,{80503,1,{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}}}}",
+            "80503",
+        ),
         (MARKER_854, "80504"),
+        (
+            b"{{217,0,{80505,1,{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}}}}",
+            "80505",
+        ),
     ] {
         let path = from_template(include_bytes!(
             "../../../../src/resources/file-infobase/en-854-empty.1CD.gz"
@@ -436,7 +448,7 @@ fn measured_import_modes_on_english_template() {
             .unwrap();
         let expected = std::str::from_utf8(MARKER).unwrap().replace("80327", mode);
         verify(&path, &prepared, &db, expected.as_bytes());
-        let supported = matches!(mode, "80327" | "80501");
+        let supported = !matches!(mode, "1" | "80503" | "80504" | "80505");
         assert_eq!(prepared.requires_native_apply, !supported);
         let stage = open_for_write(&path).unwrap().first_object_apply();
         if supported {
@@ -455,6 +467,63 @@ fn measured_import_modes_on_english_template() {
             version
         );
     }
+}
+
+#[test]
+fn replacement_retains_first_marker_but_apply_and_reset_use_main() {
+    use ObjectConfigSource::{CfLoad, Import};
+    let path = fixture();
+    let db = database_head(&path);
+    let write = |source, version: &[u8]| {
+        open_for_write(&path)
+            .unwrap()
+            .prepare_object_configuration(source, with_version(version).into_iter().map(Ok))
+            .unwrap()
+    };
+    let saved = || {
+        FileDb::open(&path)
+            .unwrap()
+            .config_rows("CONFIGSAVE")
+            .unwrap()
+    };
+    let first = write(Import, b"{{216,0,{80324,0}}}");
+    let marker = std::str::from_utf8(MARKER)
+        .unwrap()
+        .replace("80327", "80324");
+    verify(&path, &first, &db, marker.as_bytes());
+    let retained = saved();
+    let second = write(Import, MARKER_854);
+    verify(&path, &second, &db, marker.as_bytes());
+    assert!(second.requires_native_apply);
+    let mut session = open_for_write(&path).unwrap();
+    assert!(session.first_object_apply().is_err());
+    assert!(matches!(
+        session.object_reset().unwrap(),
+        ObjectReset::Prepared(_)
+    ));
+    drop(session);
+
+    let lower = b"\xef\xbb\xbf{\r\n{216,0,\r\n{80502,0}\r\n}\r\n}";
+    let error = open_for_write(&path)
+        .unwrap()
+        .prepare_object_configuration(CfLoad, with_version(b"{{216,0,{1,0}}}").into_iter().map(Ok))
+        .unwrap_err();
+    assert!(error.to_string().contains("Version8_1"));
+    let third = write(CfLoad, lower);
+    assert!(!third.requires_native_apply);
+    let stage = open_for_write(&path)
+        .unwrap()
+        .first_object_apply()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        inflate_complete_row(&stage.rows["version"]).unwrap(),
+        lower.as_slice()
+    );
+    assert_eq!(saved(), retained);
+    let restored = write(Import, MARKER_854);
+    assert_eq!(restored.commit, second.commit);
+    assert_eq!(saved(), retained);
 }
 
 fn other_pages(path: &Path) -> BTreeMap<u32, Vec<u8>> {
@@ -621,10 +690,10 @@ fn applied_object_base_keeps_old_rows_and_the_reset_marker() {
 }
 
 #[test]
-fn future_active_mode_and_unmeasured_marker_change_preserve_both_files() {
+fn future_active_mode_and_invalid_marker_preserve_both_files() {
     for (table, version, reason) in [
         ("CONFIG", b"{{217,0,{80505,0}}}".as_slice(), "80505"),
-        ("CONFIGSAVE", MARKER_854, "CONFIGSAVE.version"),
+        ("CONFIGSAVE", CLASSIC, "CONFIGSAVE.version"),
     ] {
         let path = fixture();
         open_for_write(&path)
@@ -650,34 +719,52 @@ fn future_active_mode_and_unmeasured_marker_change_preserve_both_files() {
 }
 
 #[test]
-fn conflicting_markers_and_modes_refuse_before_copy() {
+fn missing_marker_on_a_prepared_store_is_not_an_initial_cf_load() {
+    let path = fixture();
+    prepare(&path, b"prepared");
+    open_for_write(&path)
+        .unwrap()
+        .replace("CONFIGSAVE", &[])
+        .unwrap();
+    let before = fs::read(data_file(&path)).unwrap();
+    let backup = fs::read(backup_file(&path)).unwrap();
+    let error = open_for_write(&path)
+        .unwrap()
+        .prepare_object_configuration(
+            ObjectConfigSource::CfLoad,
+            input(b"replacement").into_iter().map(Ok),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("CONFIGSAVE.version"));
+    assert_eq!(fs::read(data_file(&path)).unwrap(), before);
+    assert_eq!(fs::read(backup_file(&path)).unwrap(), backup);
+}
+
+#[test]
+fn invalid_markers_and_modes_refuse_before_copy() {
     use ObjectConfigSource::{CfLoad, Import};
-    let mode_851 = b"{{216,0,{80501,0}}}".as_slice();
-    for (applied, previous, source, incoming, reason) in [
-        (false, Some(CLASSIC), Import, CLASSIC, "216"),
-        (false, Some(MARKER), Import, mode_851, "80501"),
-        (false, Some(MARKER), Import, MARKER_854, "80504"),
-        (false, Some(MARKER_854), Import, CLASSIC, "80327"),
-        (false, Some(MARKER), CfLoad, CLASSIC, "80504"),
-        (true, None, CfLoad, CLASSIC, "80504"),
-        (true, None, Import, mode_851, "80501"),
-        (false, None, CfLoad, MARKER_854, "80504"),
+    for (previous, source, incoming, reason) in [
+        (Some(CLASSIC), Import, CLASSIC, "216"),
+        (Some(MARKER), Import, b"{{216,0,{80503,0}}}", "80503"),
+        (Some(MARKER_854), CfLoad, b"{{217,0,{80502,0}}}", "80502"),
+        (None, CfLoad, b"{{216,0,{80216,0}}}", "80216"),
+        (None, CfLoad, MARKER_854, "80504"),
+        (
+            None,
+            Import,
+            b"{{217,0,{80506,1,{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}}}}",
+            "80506",
+        ),
+        (None, Import, b"{{216,0,{42,0}}}", "42"),
     ] {
         let path = fixture();
-        let config = applied.then(|| physical(row("version", MARKER_854)));
         let save = previous.map(|body| physical(row("version", body)));
         open_for_write(&path)
             .unwrap()
-            .mutate(&[
-                Mutation::Config {
-                    table: "CONFIG",
-                    rows: config.as_slice(),
-                },
-                Mutation::Config {
-                    table: "CONFIGSAVE",
-                    rows: save.as_slice(),
-                },
-            ])
+            .mutate(&[Mutation::Config {
+                table: "CONFIGSAVE",
+                rows: save.as_slice(),
+            }])
             .unwrap();
         // A call to publish_copy would fail on the existing work file.
         let work = crate::sibling(&data_file(&path), crate::WORK_SUFFIX);
@@ -757,14 +844,7 @@ fn late_version_replays_a_spilled_prefix_and_the_remaining_stream() {
         version: Some(Uuid::from_u128(1)),
     };
     let rows = [first, row("version", CLASSIC), row("root", b"tail")];
-    let input = tree::preflight(
-        &mut pager,
-        ObjectConfigSource::Import,
-        None,
-        None,
-        rows.into_iter().map(Ok),
-    )
-    .unwrap();
+    let input = tree::preflight(&mut pager, rows.into_iter().map(Ok)).unwrap();
     let mut replay = input.rows;
     let first = replay.next().unwrap().unwrap();
     assert_eq!(first.name, NAME);
@@ -940,16 +1020,12 @@ fn unsupported_or_incomplete_input_is_not_published() {
     for (version, mode) in [
         (b"{{217,0,{80505,0}}}".as_slice(), "80505"),
         (b"{{217,0,{80504,0}}}", "80504"),
-        (b"{{216,0,{80326,0}}}", "80326"),
+        (b"{{216,0,{80503,0}}}", "80503"),
         (MARKER, "80327"),
     ] {
         reject(ObjectConfigSource::Import, with_version(version), mode);
     }
-    reject(
-        ObjectConfigSource::CfLoad,
-        with_version(MARKER_854),
-        "80504",
-    );
+    reject(ObjectConfigSource::CfLoad, with_version(MARKER), "80327");
     let mut rows = input(b"one");
     rows.retain(|r| r.name != "versions");
     reject(ObjectConfigSource::Import, rows, "missing versions");

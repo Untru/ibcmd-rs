@@ -11,11 +11,11 @@ use std::fmt::Write;
 use std::fs;
 
 use ibcmd_core::storage::MAX_STORAGE_PAYLOAD_BYTES;
-use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
+use ibcmd_restructure::configuration_service::CompatibilityMode;
 use uuid::Uuid;
 
 use self::objects::{Inventory, Kind, Store};
-use crate::config_storage::{self, BLOBS, BLOCKS, GENERATIONS, OBJECT_FEATURE, OBJECT_MODE, REFS};
+use crate::config_storage::{self, BLOBS, BLOCKS, GENERATIONS, REFS};
 use crate::error::corrupt;
 use crate::object::Object;
 use crate::{
@@ -272,7 +272,7 @@ impl History {
     }
 }
 
-/// The only measured object-to-classic first publication. Apply must
+/// First publication from object storage into classic tables. Apply must
 /// include the reference replacement with all ordinary plan mutations.
 #[derive(Clone, Debug)]
 pub struct ObjectApplyStage {
@@ -301,22 +301,23 @@ pub enum ObjectReset {
 fn preparation(
     main: &crate::ObjectConfiguration,
     history: &History,
-) -> Result<(u32, ObjectConfigSource)> {
+    marker: Option<CompatibilityMode>,
+) -> Result<CompatibilityMode> {
     if !history.main.prepared {
         return Err(refused("main:head is not a prepared generation"));
+    }
+    // A second import keeps the marker of the first. Validate its presence
+    // and shape independently, then use the current main tree for apply.
+    if marker.is_none() {
+        return Err(refused("missing CONFIGSAVE.version for prepared main:head"));
     }
     let packed = main
         .rows
         .get("version")
         .ok_or_else(|| corrupt("missing version"))?;
-    let version = config_storage::decode_version(packed)?;
-    let mode = tree::compatibility(&version)?;
-    let source = if main.blob_versions.is_some() {
-        ObjectConfigSource::Import
-    } else {
-        ObjectConfigSource::CfLoad
-    };
-    Ok((mode, source))
+    config_storage::decode_version(packed)?
+        .file_mode(false)
+        .map_err(|e| refused(format!("main:head/config/version: {e}")))
 }
 
 impl WriteSession {
@@ -392,22 +393,20 @@ impl WriteSession {
         Ok(())
     }
 
-    fn saved_marker(&self, pager: &mut crate::pager::Pager<'_>) -> Result<Option<u32>> {
+    fn saved_marker(
+        &self,
+        pager: &mut crate::pager::Pager<'_>,
+    ) -> Result<Option<CompatibilityMode>> {
         let Some(version) =
             config_storage::table_version(pager, &self.tables["CONFIGSAVE"], &self.locale)?
         else {
             return Ok(None);
         };
-        if version.format != ConfigurationVersionFormat::V217
-            || !matches!(version.features.as_slice(), [feature] if feature == OBJECT_FEATURE)
-        {
-            return Err(refused(format!(
-                "unsupported CONFIGSAVE.version format {} or features (mode {}). Preserve the staged rows and use native ibcmd 8.5.4 on a fresh database.",
-                version.format.code(),
-                version.compatibility
-            )));
-        }
-        Ok(Some(version.compatibility))
+        version.file_mode(true).map(Some).map_err(|e| {
+            refused(format!(
+                "CONFIGSAVE.version: {e}. Preserve the staged rows and use native ibcmd 8.5.4."
+            ))
+        })
     }
 
     /// None retains the old CONFIGSAVE path for a classic store or a
@@ -432,12 +431,23 @@ impl WriteSession {
             return Err(refused("unclassified CONFIGSAVE rows during first apply"));
         }
         if main.pending {
-            let (mode, source) = preparation(&main, &history)?;
-            if !matches!(mode, 80327 | 80501)
-                || marker != Some(tree::marker_mode(source, None, mode)?)
-            {
+            let mode = preparation(&main, &history, marker)?;
+            if mode == CompatibilityMode::ORDINARY_ONLY {
+                return Err(refused(
+                    "Version8_1: Несоответствие режима совместимости информационной базы.",
+                ));
+            }
+            if mode.is_future() {
                 return Err(refused(format!(
-                    "unmeasured first apply or marker for mode {mode}"
+                    "{} ({}) requires a platform newer than 8.5.4",
+                    mode.xml_name(),
+                    mode.packed()
+                )));
+            }
+            if !mode.can_apply_classic() {
+                return Err(refused(format!(
+                    "object schema publication for mode {} requires native ibcmd 8.5.4",
+                    mode.packed()
                 )));
             }
             history.refs.retain(
@@ -463,15 +473,11 @@ impl WriteSession {
         }
         self.object_write_layout()?;
         let mut history = History::read(self)?;
-        let applied = (!main.database_empty).then_some(OBJECT_MODE);
         if !main.pending {
             return Ok(ObjectReset::Settled);
         }
         let marker = self.saved_marker(&mut self.pager(&self.file)?)?;
-        let (mode, source) = preparation(&main, &history)?;
-        if marker != Some(tree::marker_mode(source, applied, mode)?) {
-            return Err(refused("inconsistent CONFIGSAVE.version during reset"));
-        }
+        preparation(&main, &history, marker)?;
         history.move_main(history.database.commit);
         Ok(ObjectReset::Prepared(ObjectReferences(history.refs)))
     }
@@ -521,7 +527,7 @@ impl WriteSession {
         if expected.is_some_and(|id| id != source_identity) {
             return Err(refused("File source snapshot changed"));
         }
-        let (selected, applied) =
+        let (selected, selector) =
             config_storage::storage(&mut self.pager(&self.file)?, &self.tables, &self.locale)?;
         match selected {
             ConfigStorage::Objects => {}
@@ -548,10 +554,29 @@ impl WriteSession {
             }
             Ok(row)
         });
-        let input = tree::preflight(&mut pager, source, applied, existing, rows)?;
-        let marker_mode = input.marker_mode;
-        let requires_native_apply = applied.is_some()
-            || !matches!(input.incoming, 80327 | 80501)
+        let input = tree::preflight(&mut pager, rows)?;
+        if source == ObjectConfigSource::CfLoad
+            && input.incoming == CompatibilityMode::ORDINARY_ONLY
+        {
+            return Err(refused("8.5.4 refuses CF load in mode Version8_1"));
+        }
+        // Never replace a marker retained by an earlier preparation or reset.
+        // The initial CF capture differs from the XML import sequence.
+        let marker_mode = match (existing, source) {
+            (Some(marker), _) => marker,
+            (None, ObjectConfigSource::Import) => input.incoming,
+            (None, ObjectConfigSource::CfLoad) => {
+                let initial = selector.is_none() && history.main.commit == history.database.commit;
+                input.incoming.initial_cf_marker().filter(|_| initial).ok_or_else(|| {
+                    refused(format!(
+                        "unmeasured CONFIGSAVE.version for CF mode {} without a retained marker. Use native ibcmd 8.5.4.",
+                        input.incoming.packed()
+                    ))
+                })?
+            }
+        };
+        let requires_native_apply = selector.is_some()
+            || !input.incoming.can_apply_classic()
             || rows_before != usize::from(existing.is_some())
             || general::count(&mut pager, &self.tables["CONFIG"])? != 0;
         let inventory = Inventory::open(&mut pager, &self.tables[BLOBS], self.collation)?;
@@ -592,7 +617,7 @@ impl WriteSession {
             });
             // A conversion can leave an entire old preparation except for
             // version. Append just that row without loading the old blobs.
-            // Reset retains a matching marker, including both timestamps.
+            // Reset retains the first marker, including both timestamps.
             let marker;
             let cells;
             if existing.is_none() {
