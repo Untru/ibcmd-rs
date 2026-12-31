@@ -40,6 +40,14 @@ pub(crate) use selected::import_postgres as import_selected_postgres;
 /// measured on 8.5.1.1150 file infobases).
 const PART_BYTES: usize = ibcmd_config_apply::portable::CONFIG_ROW_PART_BYTES;
 
+pub(crate) fn warn_after_stage(storage: ibcmd_filedb::ConfigStorage) {
+    if storage == ibcmd_filedb::ConfigStorage::Objects {
+        eprintln!(
+            "[WARN] Платформа 8.5.4 увидит конфигурацию только после выполнения команды ibcmd-rs infobase config apply."
+        );
+    }
+}
+
 pub(crate) fn import(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
@@ -56,6 +64,7 @@ pub(crate) fn import(
     // is written: an open infobase is refused at once, and nothing changes
     // CONFIG between the read the stage is built on and the write.
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
+    let storage = session.require_main_config()?;
     let stage = plan_stage(
         session
             .config_rows("CONFIG")
@@ -68,6 +77,7 @@ pub(crate) fn import(
         .replace("CONFIGSAVE", &stage.rows)
         .map_err(|err| anyhow!("{err}"))
         .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
+    warn_after_stage(storage);
     Ok(stage.report(
         config,
         source_root,
@@ -317,6 +327,7 @@ fn load_cf_with_check(
         "CF File publication returned unexpected mutation reports"
     );
     let written = written.remove(0);
+    warn_after_stage(source.storage);
     Ok(stage.load_report(
         config,
         input,

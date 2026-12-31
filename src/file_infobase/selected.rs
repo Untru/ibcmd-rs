@@ -682,6 +682,7 @@ pub(super) fn import(
                 },
             )?
             .remove(0);
+        super::warn_after_stage(snapshot.storage);
         (
             (written.rows_before, written.rows_after),
             Some(written.backup),

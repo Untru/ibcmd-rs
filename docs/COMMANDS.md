@@ -708,6 +708,10 @@ ibcmd infobase config import --dbms=PostgreSQL --db-server=pg01 --db-name=demo -
 `--db-path` указывает файловую базу формата 8.3.8 (`1Cv8.1CD`): платформа и
 сервер СУБД не нужны.
 
+Если основная конфигурация хранится в таблицах `METADATA*` платформы 8.5.4,
+используйте штатный `ibcmd`. В новой пустой базе после `import` или `load`
+платформа увидит конфигурацию только после `ibcmd-rs infobase config apply`.
+
 ```
 ibcmd infobase config export --db-path=/srv/ib/demo /srv/export/demo
 ibcmd infobase config export --db-path=/srv/ib/demo --extension=МоёРасширение /srv/export/extension

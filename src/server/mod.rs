@@ -1126,6 +1126,7 @@ impl State {
         let session = self.session(&params.infobase)?;
         if let ConfigSource::FileDb(path) = session.configuration.source() {
             let mut db = ibcmd_filedb::FileDb::open(path).map_err(|e| failure(e.into()))?;
+            db.require_main_config().map_err(|e| failure(e.into()))?;
             let rows = db
                 .config_headers("CONFIGSAVE")
                 .map_err(|e| failure(e.into()))?;

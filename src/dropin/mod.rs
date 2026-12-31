@@ -122,13 +122,49 @@ pub fn program_name() -> String {
         .unwrap_or_else(|| "ibcmd".to_string())
 }
 
+/// A report (including a failure report), archive extraction or an all-skipped
+/// partial selection can precede the ordinary storage read. Check these cases
+/// before dispatch. The actual read/write still checks its own held descriptor.
+fn preflight_file_output(invocation: &Invocation) -> ibcmd_filedb::Result<()> {
+    let (common, early) = match invocation {
+        Invocation::Export(request) => (&request.common, request.archive),
+        Invocation::ExportQuery(request) => (&request.export.common, request.export.archive),
+        Invocation::Import(request) => (
+            &request.common,
+            request.source_format == ImportSourceFormat::Edt || Path::new(&request.path).is_file(),
+        ),
+        Invocation::ImportFiles(request) => (
+            &request.common,
+            request.partial || request.archive.is_some(),
+        ),
+        Invocation::Save(request) => (&request.common, false),
+        Invocation::Load(request) => (&request.common, false),
+        Invocation::Apply(request) => (&request.common, false),
+        _ => return Ok(()),
+    };
+    if (early || common.report.is_some())
+        && common.extension.is_none()
+        && let Some(path) = common.db_path.as_deref()
+    {
+        ibcmd_filedb::FileDb::open(path)?.require_main_config()?;
+    }
+    Ok(())
+}
+
 /// `ibcmd infobase ...`: returns the exit code.
 pub fn run_infobase(args: &[OsString]) -> i32 {
     #[cfg(feature = "platform-oracle")]
     if let Some(code) = oracle::run(args) {
         return finish(code);
     }
-    let code = match parse::parse_infobase(args) {
+    let parsed = parse::parse_infobase(args);
+    if let Ok(invocation) = &parsed
+        && let Err(error) = preflight_file_output(invocation)
+    {
+        eprintln!("[ERROR] {error}");
+        return finish(EXIT_FAILED);
+    }
+    let code = match parsed {
         Ok(Invocation::Help) => {
             print!("{}", help::overview(&program_name()));
             0

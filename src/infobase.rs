@@ -514,12 +514,16 @@ fn export_config_report_policy(
         .flatten();
     let source_version = config.legacy_source_version()?;
     let output_dir = absolute_path(output_dir_arg)?;
-    if base.is_some() || sync {
-        if !native_versions {
-            crate::mssql_dump::incremental::prepare_output_dir(&output_dir)?;
+    // The dump prepares its destination after loading the File snapshot.
+    // Keep the typed nonempty-directory refusal without creating a directory here.
+    if config.file_infobase.is_none() || output_dir.exists() {
+        if base.is_some() || sync {
+            if !native_versions {
+                crate::mssql_dump::incremental::prepare_output_dir(&output_dir)?;
+            }
+        } else if !overwrite {
+            prepare_output_dir(&output_dir, false)?;
         }
-    } else if !overwrite {
-        prepare_output_dir(&output_dir, false)?;
     }
     let mut dump_args = dump_args(
         config,
@@ -1460,7 +1464,10 @@ fn settle_platform(
                     // files is refused first, as the export always did
                     // before reading it (`--base`/`--sync` update one).
                     if !incremental {
-                        prepare_output_dir(&absolute_path(output_dir)?, overwrite)?;
+                        let path = absolute_path(output_dir)?;
+                        if known.file_infobase.is_none() || (!overwrite && path.exists()) {
+                            prepare_output_dir(&path, overwrite)?;
+                        }
                     }
                     let (compatible, snapshot) = ibcmd_cancel::exclusive(|| {
                         crate::mssql_dump::model_export::configuration_compatibility_with_snapshot(
