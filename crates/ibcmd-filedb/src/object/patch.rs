@@ -14,22 +14,7 @@ pub(crate) struct Patch {
 impl Patch {
     pub(crate) fn open(pager: &mut Pager<'_>, header: u32) -> Result<Self> {
         let object = Object::open(pager, header)?;
-        // The read-only path follows the length. Before rewriting a
-        // header, also rule out unknown allocation metadata past that map.
-        let bytes = pager.read_page(header)?;
-        let declared = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        let used = if object.fat == 0 {
-            object.pages.len()
-        } else {
-            object.tables.len()
-        };
-        if declared != object.tables.len()
-            || bytes[super::HEADER + used * 4..]
-                .iter()
-                .any(|&byte| byte != 0)
-        {
-            return Err(corrupt("unknown object allocation header"));
-        }
+        object.check_allocation(pager, true)?;
         Ok(Self {
             len: object.len,
             object,
@@ -111,6 +96,7 @@ impl Patch {
 
         // Check the allocation map from disk before following it for readback.
         let actual = Object::open(pager, object.header_page)?;
+        actual.check_allocation(pager, true)?;
         if actual.len != object.len
             || actual.counter != object.counter
             || actual.length_counter != object.length_counter

@@ -14,7 +14,19 @@ of record numbers. Reuse the writer's compression and page occupancy rules.
 
 The existing copy, ownership checks, comparison of untouched pages, backup
 and rename still incur file-wide I/O. In-place publication would require a
-new recovery protocol. Check staged pages against the copy before publication.
-A local edit assumes a consistent source outside its paths. Full logical
-verification belongs in the reader comparisons. Updating a key in place
-would also need deletion and rebalancing, so use replacement for small tables.
+new recovery protocol. Check staged pages against the copy. Before publication,
+read back the assigned record numbers and compare their values, streaming
+only the inserted blob chains. Derive keys from the stored records and walk
+each index from its descriptor through the child maxima to the matching
+key and record number. A local edit assumes a consistent source outside
+these paths. Updating a key in place would also need deletion and
+rebalancing, so use replacement for small tables.
+
+In all 25 measured two-level objects, the word at offset 12 matched the
+number of runs of consecutive FAT pages in header order. Only five matched
+the FAT page count. The samples cannot distinguish runs from separate
+allocation events.
+This writer allocates data pages before each new group of FAT pages, so
+each group starts a new run. Refuse an unfamiliar header or nonzero unused
+FAT entries before changing an allocation map. Accept the FAT page count,
+which earlier versions of this writer stored, and replace it on the next write.

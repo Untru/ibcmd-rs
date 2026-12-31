@@ -1257,7 +1257,7 @@ impl WriteSession {
                 ),
                 Mutation::Append { .. } => {
                     let plan = appends
-                        .remove(name)
+                        .get_mut(name)
                         .ok_or_else(|| Error::Corrupt(format!("missing append plan for {name}")))?;
                     (plan.apply(&mut pager)?, None)
                 }
@@ -1333,13 +1333,12 @@ impl WriteSession {
                     (rows.len(), rows.iter().map(|r| r.binary.len() as u64).sum())
                 }
                 Mutation::Append { rows, .. } => {
-                    // The plan has already read back its allocation maps and
-                    // dirty pages. A whole-table read would load all old blobs.
                     if tables.get(name) != self.tables.get(name) {
                         return Err(Error::Corrupt(format!(
                             "table {name} changed during append"
                         )));
                     }
+                    appends[name].verify(&mut pager, &tables[name], rows, self.collation)?;
                     (rows_before + rows.len(), general::binary_bytes(rows))
                 }
                 Mutation::Rows { rows, .. } | Mutation::Define { rows, .. } => {
