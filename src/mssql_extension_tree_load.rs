@@ -839,9 +839,13 @@ impl RegisterUpdate {
 }
 
 impl Expected<'_> {
+    fn submitted(&self, path: &str) -> bool {
+        self.prefixes.is_empty() || under_prefixes(path, self.prefixes)
+    }
+
     /// The directory holding the expected file of `path`.
     fn root_of(&self, path: &str) -> &Path {
-        if self.prefixes.is_empty() || under_prefixes(path, self.prefixes) {
+        if self.submitted(path) {
             self.tree
         } else {
             self.active_export
@@ -1032,22 +1036,25 @@ fn descriptor_readback(
 fn exported_form_matches(
     source: &[u8],
     output: &[u8],
-    document: bool,
-    active: &Path,
-    root: &Path,
+    files: &Expected<'_>,
     relative: &str,
 ) -> bool {
+    let document = relative.starts_with("Documents/");
+    let active = files.active_export.join(relative);
     let equal = |expected: &[u8]| {
         ibcmd_xml::source_defaults::extension_form_equal(expected, output, document)
-            || std::fs::read(active).is_ok_and(|active| {
+            || std::fs::read(&active).is_ok_and(|active| {
                 ibcmd_xml::source_defaults::extension_form_with_active_equal(
                     expected, output, document, &active,
                 )
             })
     };
     equal(source)
-        || crate::extension::build::project_extension_handler_slots(root, relative, source)
-            .is_some_and(|projected| equal(&projected))
+        || (files.submitted(relative)
+            && crate::extension::build::project_extension_handler_slots(
+                files.tree, relative, source,
+            )
+            .is_some_and(|projected| equal(&projected)))
 }
 
 /// The proposed image exported back must be the tree, file for file.
@@ -1103,14 +1110,7 @@ fn verify_export(
                         source_version,
                     )
                     || (path.ends_with("/Ext/Form.xml")
-                        && exported_form_matches(
-                            &left,
-                            &right,
-                            path.starts_with("Documents/"),
-                            &expected.active_export.join(path),
-                            expected.root_of(path),
-                            path,
-                        ))
+                        && exported_form_matches(&left, &right, expected, path))
                     || expected.preserves_common_form_state(path, &left, &right, &back)
                     || (path.ends_with(".xml")
                         && descriptor_readback(path, &left, &right, expected, &back))
@@ -1700,11 +1700,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_submitted_forms_can_collapse_untyped_actions() -> Result<()> {
+        let scratch = Scratch::new("unselected-handlers");
+        let root = &scratch.0;
+        std::fs::create_dir_all(root.join("CommonForms"))?;
+        std::fs::write(
+            root.join("CommonForms/F.xml"),
+            "<MetaDataObject><CommonForm><Properties/></CommonForm></MetaDataObject>",
+        )?;
+        let path = "CommonForms/F/Ext/Form.xml";
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Commands><Command name="Run" id="1"><Action>First</Action><Action>Second</Action></Command></Commands></Form>"#;
+        let lost = source.replace("<Action>First</Action>", "");
+        for (prefix, submitted) in [("CommonForms/Other", false), ("CommonForms/F", true)] {
+            let expected = Expected {
+                tree: root,
+                active_export: root,
+                prefixes: &[prefix.to_owned()],
+                preserved_common_forms: BTreeMap::new(),
+                register_updates: BTreeMap::new(),
+            };
+            assert_eq!(
+                exported_form_matches(source.as_bytes(), lost.as_bytes(), &expected, path),
+                submitted
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn active_form_comparison_checks_projected_handlers_and_service_ids() -> Result<()> {
         let scratch = Scratch::new("handler-slots");
         std::fs::create_dir_all(&scratch.0)?;
-        let active = scratch.0.join("active.xml");
         let path = "Example/Ext/Form.xml";
+        let active = scratch.0.join(path);
+        std::fs::create_dir_all(active.parent().unwrap())?;
+        let files = Expected {
+            tree: &scratch.0,
+            active_export: &scratch.0,
+            prefixes: &[],
+            preserved_common_forms: BTreeMap::new(),
+            register_updates: BTreeMap::new(),
+        };
         let descriptor = scratch.0.join("Example.xml");
         let form = |handlers: &str, tip: &str| {
             format!(
@@ -1721,14 +1757,7 @@ mod tests {
             "<MetaDataObject><CommonForm><Properties><ObjectBelonging>Adopted</ObjectBelonging></Properties></CommonForm></MetaDataObject>",
         )?;
         let compare = |input: &str, output: &str| {
-            exported_form_matches(
-                input.as_bytes(),
-                output.as_bytes(),
-                false,
-                &active,
-                &scratch.0,
-                path,
-            )
+            exported_form_matches(input.as_bytes(), output.as_bytes(), &files, path)
         };
         assert!(!compare(&source, &actual));
         std::fs::write(

@@ -645,3 +645,27 @@ fn projection_keeps_unknown_nodes_and_groups_events_at_first_appearance() {
         }));
     }
 }
+
+#[test]
+fn projection_leaves_foreign_and_misplaced_handler_lists_intact() {
+    for payload in [
+        r#"<Payload xmlns="urn:other"><Events><Event name="X"/></Events></Payload>"#,
+        r#"<Payload><Events><Event name="X"/></Events></Payload>"#,
+        r#"<ChildItems><Payload><Events/></Payload></ChildItems>"#,
+        r#"<ChildItems xmlns="urn:other"><InputField><Events/></InputField></ChildItems>"#,
+        r#"<Events xmlns="urn:other"><Event name="X"/></Events>"#,
+        r#"<Events><Event xmlns="urn:other" name="X"/></Events>"#,
+        r#"<Payload><Commands><Command><Action/></Command></Commands></Payload>"#,
+        r#"<Commands><Command xmlns="urn:other"><Action/></Command></Commands>"#,
+        r#"<Commands><Command><Action xmlns="urn:other"/></Command></Commands>"#,
+        r#"<BaseForm><Events><Event name="X"/></Events></BaseForm>"#,
+    ] {
+        let source = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">{payload}</Form>"#
+        );
+        assert!(
+            ibcmd_form_writer::project_form_handler_slots(source.as_bytes()).is_none(),
+            "{payload}"
+        );
+    }
+}

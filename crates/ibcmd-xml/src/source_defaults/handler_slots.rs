@@ -5,7 +5,7 @@ use super::*;
 use ibcmd_form_schema::embedded_spreadsheet::FORM_NAMESPACE;
 use ibcmd_form_schema::{
     FORM_EVENT_CALL_TYPE_ATTRIBUTE, FORM_EVENT_ELEMENT, FormCommandActionCallType,
-    FormCommandSchema, FormHandlerSlots,
+    FormCommandSchema, FormControlKind, FormHandlerSlots,
 };
 
 /// The rules one form gives the handler lists it writes back.
@@ -69,9 +69,38 @@ impl HandlerList {
     fn of(tag: &str, parent: &str) -> Option<Self> {
         match (tag, parent) {
             ("Command", "Commands") => Some(Self::Command),
-            ("Events", _) => Some(Self::Events),
+            ("Events", owner) if event_owner(owner) => Some(Self::Events),
             _ => None,
         }
+    }
+}
+
+fn event_owner(tag: &str) -> bool {
+    matches!(tag, "Form" | "Column") || FormControlKind::from_xml_tag(tag).is_some()
+}
+
+// Only descend along form paths. Every ancestor already has the form's
+// default namespace, so a local rebinding ends the walk.
+fn form_child(parent: &str, child: &XmlElement) -> bool {
+    if child.name().prefix().is_some() || namespace(child).is_some_and(|ns| ns != FORM_NAMESPACE) {
+        return false;
+    }
+    let tag = child.name().raw();
+    match (parent, tag) {
+        ("Form", "Commands" | "AutoCommandBar") | ("Commands", "Command") => true,
+        ("ChildItems", _) => FormControlKind::from_xml_tag(tag).is_some(),
+        ("Table", "Columns") | ("Columns", "Column") => true,
+        (_, "ChildItems" | "Events") => event_owner(parent),
+        (
+            _,
+            "ExtendedTooltip"
+            | "ContextMenu"
+            | "AutoCommandBar"
+            | "SearchStringAddition"
+            | "ViewStatusAddition"
+            | "SearchControlAddition",
+        ) => parent != "Form" && event_owner(parent),
+        _ => false,
     }
 }
 
@@ -84,17 +113,13 @@ fn project_element(
     changed: &mut bool,
 ) -> Option<XmlElement> {
     let tag = node.name().raw();
-    if parent == "Form" && tag == "BaseForm" {
-        // The base form is another stored body with handler lists of its own.
-        return Some(node.clone());
-    }
     let children = match HandlerList::of(tag, parent) {
         Some(list) => project_handler_list(node, list, rules, changed)?,
         None => {
             let mut children = Vec::with_capacity(node.children().len());
             for child in node.children() {
                 children.push(match child {
-                    XmlNode::Element(element) => {
+                    XmlNode::Element(element) if form_child(tag, element) => {
                         let projected = project_element(element, tag, rules, changed)?;
                         if projected.name().raw() == "Events"
                             && projected.attributes().is_empty()
@@ -165,7 +190,9 @@ fn project_handler_list(
         let XmlNode::Element(element) = child else {
             continue;
         };
-        if element.name().raw() != list.tag() {
+        if element.name().raw() != list.tag()
+            || namespace(element).is_some_and(|ns| ns != FORM_NAMESPACE)
+        {
             continue;
         }
         let Some((name, binding)) = source_handler(element, list) else {
