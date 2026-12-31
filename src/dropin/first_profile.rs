@@ -127,7 +127,7 @@ fn file_binding_names(name: &str) -> Vec<Cow<'_, str>> {
     names
 }
 
-fn named_file_platform(
+pub(crate) fn named_file_platform(
     flag: Option<PlatformSpec>,
     legacy: Option<PlatformSpec>,
     name: &str,

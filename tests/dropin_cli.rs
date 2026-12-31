@@ -3034,35 +3034,73 @@ fn failed_config_load_can_refresh_a_separate_report() {
     let report = root.path().join("out.json");
     fs::write(&input, b"invalid cf").unwrap();
     let db = root.path().join("base.1CD");
-    for data in [
-        None,
-        Some(&b"damaged"[..]),
-        Some(&b"1CDBMSV8\x08\x02\x00\x00............"[..]),
-    ] {
-        if let Some(bytes) = data {
-            fs::write(&db, bytes).unwrap();
-        }
+    fs::write(&report, b"old").unwrap();
+    let output = run(&[
+        "--telemetry",
+        "infobase",
+        "config",
+        "load",
+        &format!("--db-path={}", db.display()),
+        &format!("--report={}", report.display()),
+        input.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(FAILED),
+        "{}",
+        text(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(json["operation"], "infobase config load");
+    assert_eq!(json["ok"], false);
+    assert_eq!(fs::read(&input).unwrap(), b"invalid cf");
+}
+
+#[test]
+fn archive_import_distinguishes_open_failure_from_damaged_storage_before_extraction() {
+    let root = TempDir::new("archive-storage-report");
+    let input = root.path().join("invalid.zip");
+    let report = root.path().join("out.json");
+    let db = root.path().join("db");
+    fs::create_dir(&db).unwrap();
+    let file = db.join("1Cv8.1CD");
+    fs::write(&input, b"PK").unwrap();
+    let check = |expected: &str| {
+        let before = fs::read(&file).unwrap();
         fs::write(&report, b"old").unwrap();
         let output = run(&[
             "--telemetry",
             "infobase",
             "config",
-            "load",
+            "import",
             &format!("--db-path={}", db.display()),
             &format!("--report={}", report.display()),
             input.to_str().unwrap(),
         ]);
-        assert_eq!(
-            output.status.code(),
-            Some(FAILED),
-            "{}",
-            text(&output.stderr)
-        );
+        assert_eq!(output.status.code(), Some(FAILED));
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
-        assert_eq!(json["operation"], "infobase config load");
+        assert_eq!(json["operation"], "infobase config import");
         assert_eq!(json["ok"], false);
-        assert_eq!(fs::read(&input).unwrap(), b"invalid cf");
+        assert!(json["error"].as_str().unwrap().contains(expected), "{json}");
+        assert_eq!(fs::read(&input).unwrap(), b"PK");
+        assert!(fs::read(&file).unwrap() == before);
+    };
+    for bytes in [
+        b"damaged".as_slice(),
+        b"1CDBMSV8\x08\x02\x00\x00............",
+    ] {
+        fs::write(&file, bytes).unwrap();
+        check("file is not a valid ZIP archive");
     }
+    crate::common::empty_854(&db, "ru");
+    ibcmd_filedb::open_for_write(&db)
+        .unwrap()
+        .replace(
+            "CONFIG",
+            &[crate::common::storage_version("{{217,0,{80327,1}}}")],
+        )
+        .unwrap();
+    check("Не удалось прочитать строку version");
 }
 
 #[test]

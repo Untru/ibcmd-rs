@@ -636,6 +636,7 @@ pub(super) fn import(
     let mut session = ibcmd_filedb::open_for_write(db)?;
     session.validate_table_layouts(&["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"])?;
     let snapshot = ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)?;
+    let warning = super::stage_warning(snapshot.storage, config.file_platform)?;
     if !snapshot.configuration.staged.is_empty() {
         return Err(FilesRefused::existing_stage(i64::try_from(
             snapshot.configuration.staged.len(),
@@ -683,7 +684,6 @@ pub(super) fn import(
                 },
             )?
             .remove(0);
-        super::warn_after_stage(snapshot.storage);
         (
             (written.rows_before, written.rows_after),
             Some(written.backup),
@@ -697,6 +697,9 @@ pub(super) fn import(
         rows,
         backup,
     );
+    if report.staged_rows_after > 0 {
+        report.warning = warning;
+    }
     report.operation = "infobase config import files";
     report.files = source.selection.files().to_vec();
     Ok(report)

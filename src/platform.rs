@@ -20,10 +20,16 @@ pub use ibcmd_platform_spec::platform::{
 };
 
 pub(crate) fn require_apply_profile(platform: PlatformSpec) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !platform.has_only_format_evidence(),
-        "Для сборки {platform} подтверждена только работа с XML и .cf. ibcmd-rs не применяет конфигурацию на этой сборке. Для конфигурации, подготовленной штатными средствами, используйте штатный config apply."
-    );
+    if platform.has_only_format_evidence() {
+        let advice = if platform.release() == [8, 5, 4] {
+            "В новой файловой базе штатный config apply не увидит конфигурацию из CONFIGSAVE. Для создания базы и загрузки конфигурации используйте штатный ibcmd."
+        } else {
+            "Для конфигурации, подготовленной штатными средствами, используйте штатный config apply."
+        };
+        anyhow::bail!(
+            "Для сборки {platform} подтверждена только работа с XML и .cf. ibcmd-rs не применяет конфигурацию на этой сборке. {advice}"
+        );
+    }
     Ok(())
 }
 

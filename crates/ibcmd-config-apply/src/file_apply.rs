@@ -115,7 +115,7 @@ pub fn apply_with_target(
     // platform: 8.5.1 can apply configurations at 8.3.27 compatibility.
     // The empty-stage return above is independent of the publication profile.
     let profile = profile.context(
-        "nonempty File stage requires an explicit target platform (--platform=8.3.27 or --platform=8.5.1, or an explicit target setting); XML source version and configuration compatibility do not identify it",
+        "nonempty File stage requires an explicit target platform (--platform=8.3.27, 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1, 8.5.1.1150, 8.5.1.1529, 8.5.4, 8.5.4.2072 or an explicit target setting). XML source version and configuration compatibility do not identify it",
     )?;
     let options = BootstrapOptions {
         profile,

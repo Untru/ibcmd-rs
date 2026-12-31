@@ -745,6 +745,7 @@ impl Bound {
         // The actual descriptor is checked before metadata parsing and again
         // INSIDE the atomic publication callback. Model parameters never enter
         // target, policy, settings, source root, or opt-in selection.
+        let warning = plan.summary().warning;
         let result = plan.publish_guarded(
             self.file_path.as_ref().context("file target required")?,
             &mut |metadata| {
@@ -757,9 +758,14 @@ impl Bound {
         match result {
             Ok(report) => {
                 self.invalidated.store(true, Ordering::SeqCst);
-                Ok(
-                    json!({"status":"staged", "stagePublished":true, "restartRequired":true, "applied":false, "rowsStaged":report.rows_after}),
-                )
+                let mut staged = json!({
+                    "status":"staged", "stagePublished":true, "restartRequired":true,
+                    "applied":false, "rowsStaged":report.rows_after,
+                });
+                if let Some(warning) = warning {
+                    staged["warning"] = json!(warning);
+                }
+                Ok(staged)
             }
             Err(error)
                 if error
@@ -1706,6 +1712,11 @@ impl ServerHandler for Adapter {
         }
         let result = match outcome {
             Ok(Ok(value)) => tool_result(value),
+            Ok(Err(error)) if error.is::<crate::file_infobase::InvisibleStage>() => {
+                CallToolResult::error(vec![ContentBlock::text(
+                    crate::file_infobase::InvisibleStage.to_string(),
+                )])
+            }
             // Never forward backend diagnostics (SQL/user paths/secrets) to a model.
             Ok(Err(_)) => CallToolResult::error(vec![ContentBlock::text(
                 "operation_denied_or_failed: policy, input, target stability or resource limit",

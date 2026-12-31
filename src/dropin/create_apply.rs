@@ -179,15 +179,20 @@ pub(super) fn finish(request: &CreateRequest, created: InfobaseCreateReport) -> 
 
 fn finish_result(
     request: &CreateRequest,
-    created: InfobaseCreateReport,
+    mut created: InfobaseCreateReport,
     result: Result<Value>,
 ) -> i32 {
     let report = request.common.report.as_deref();
     match result {
-        Ok(applied) => CREATE.succeed(
-            report,
-            &json!({"operation": CREATE.command, "ok": true, "create": created, "apply": applied}),
-        ),
+        Ok(applied) => {
+            if let Some(stage) = &mut created.import {
+                stage.warning = None;
+            }
+            CREATE.succeed(
+                report,
+                &json!({"operation": CREATE.command, "ok": true, "create": created, "apply": applied}),
+            )
+        }
         Err(error) => {
             // A successful creation/staging is retained after a later apply
             // refusal; preserve its recovery artifacts and report both outcomes.

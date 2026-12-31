@@ -30,6 +30,7 @@ use ibcmd_filedb::{ConfigRow, ConfigStorage, Timestamp};
 use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImportVerify};
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_path};
 use crate::legacy_version::InfobaseConfigSourceVersion;
+use crate::platform::PlatformSpec;
 
 mod selected;
 pub(crate) use selected::import_mssql_scalar as import_selected_mssql_scalar;
@@ -40,12 +41,43 @@ pub(crate) use selected::import_postgres as import_selected_postgres;
 /// measured on 8.5.1.1150 file infobases).
 const PART_BYTES: usize = ibcmd_config_apply::portable::CONFIG_ROW_PART_BYTES;
 
-pub(crate) fn warn_after_stage(storage: ConfigStorage) {
-    if storage == ConfigStorage::Objects {
-        eprintln!(
-            "[WARN] Платформа 8.5.4 увидит конфигурацию только после выполнения команды ibcmd-rs infobase config apply."
-        );
+/// Only this fixed diagnostic may cross the MCP error boundary.
+#[derive(Debug)]
+pub(crate) struct InvisibleStage;
+
+impl std::fmt::Display for InvisibleStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Платформа 8.5.4.2145 не увидит конфигурацию из CONFIGSAVE в новой файловой базе. \
+             Для создания базы и загрузки конфигурации используйте штатный ibcmd. \
+             Можно также загрузить конфигурацию в базу, где уже применена конфигурация \
+             в режиме Version8_3_27 или Version8_5_1 без признака объектного хранения.",
+        )
     }
+}
+
+impl std::error::Error for InvisibleStage {}
+
+pub(crate) fn require_visible_stage(platform: Option<PlatformSpec>) -> Result<()> {
+    if platform.is_some_and(|p| p.display() == "8.5.4.2145") {
+        return Err(InvisibleStage.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_warning(
+    storage: ConfigStorage,
+    platform: Option<PlatformSpec>,
+) -> Result<Option<&'static str>> {
+    match storage {
+        ConfigStorage::Classic => return Ok(None),
+        ConfigStorage::FutureObjects(mode) => bail!("Непроверенный режим совместимости {mode}"),
+        ConfigStorage::Objects => {}
+    }
+    require_visible_stage(platform)?;
+    Ok(Some(
+        "Платформа 8.5.4 увидит конфигурацию только после применения. Из каталога с файлом 1Cv8.1CD выполните ibcmd-rs infobase config apply --platform=8.5.4 --db-path=.",
+    ))
 }
 
 /// Check the input before compilation or creation. The actual version row
@@ -72,7 +104,7 @@ pub(crate) fn import(
     // is written: an open infobase is refused at once, and nothing changes
     // CONFIG between the read the stage is built on and the write.
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
-    let storage = session.require_main_config()?;
+    let warning = stage_warning(session.require_main_config()?, config.file_platform)?;
     if session.has_object_tables()? {
         require_classic_xml(&source_root)?;
     }
@@ -97,7 +129,7 @@ pub(crate) fn import(
         (written.rows_before, written.rows_after),
         Some(written.backup),
     );
-    report.file_storage = Some(storage);
+    report.warning = warning;
     Ok(report)
 }
 
@@ -294,6 +326,7 @@ fn load_cf_with_check(
         .ok_or_else(|| anyhow!("no file infobase"))?;
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
     let source = ibcmd_config_apply::snapshot::file::read_for_cf_stage(&mut session)?;
+    let warning = stage_warning(source.storage, config.file_platform)?;
     let stage = plan_cf_stage_from_snapshot(&source.configuration.active, input)?;
     session.require_config_write(&stage.rows)?;
     if config.targets_file_854()? {
@@ -348,7 +381,7 @@ fn load_cf_with_check(
         (written.rows_before, written.rows_after),
         Some(written.backup),
     );
-    report.file_storage = Some(source.storage);
+    report.warning = warning;
     Ok(report)
 }
 
@@ -500,7 +533,7 @@ impl Stage {
             staged_rows_before: rows.0 as i64,
             staged_rows_after: rows.1 as i64,
             expected_stage: Some(self.expected_stage),
-            file_storage: None,
+            warning: None,
             scripts: Vec::new(),
             backup,
             verification: self.verification,
@@ -680,6 +713,7 @@ mod tests {
             ),
             xml_version_given: true,
             file_infobase: Some(path.clone()),
+            file_platform: None,
             postgres_snapshot: None,
             trust_server_certificate: false,
         };

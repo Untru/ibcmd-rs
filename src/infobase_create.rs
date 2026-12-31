@@ -272,17 +272,23 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
         ),
         _ => None,
     };
-    let mut configured;
-    let args = if let Some(path) = args.db_path.as_deref()
-        && args.platform.is_none()
-        && args.source_version.is_none()
+    let staging = args.import_dir.is_some() || args.load_cf.is_some();
+    let mut target = args.platform;
+    if let Some(path) = args.db_path.as_deref()
+        && target.is_none()
+        && (args.source_version.is_none() || (staging && wants_file_854(args)))
     {
-        configured = args.clone();
-        configured.platform = crate::dropin::configured_file_platform(
+        target = crate::dropin::configured_file_platform(
             path,
             args.settings.as_deref(),
             args.native_config.as_deref(),
         )?;
+    }
+    let mut configured;
+    let args = if args.db_path.is_some() && args.platform.is_none() && args.source_version.is_none()
+    {
+        configured = args.clone();
+        configured.platform = target;
         // The 8.5.4 empty schema must already be present before import.
         // Keep the existing 2.20/2.21 creation defaults and named targets.
         if let Some(root) = prepared_edt
@@ -320,6 +326,9 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             ));
     let mut initial = InitialRows::generate(locale, platform_8_5)?;
     if wants_file_854(args) {
+        if staging {
+            crate::file_infobase::require_visible_stage(target)?;
+        }
         if let Some(root) = prepared_edt
             .as_ref()
             .map(|stage| stage.stage_root())

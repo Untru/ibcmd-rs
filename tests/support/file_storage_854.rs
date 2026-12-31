@@ -1,19 +1,17 @@
 //! Native 8.5.4 storage selection and refusal before publication (#1649).
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use flate2::Compression;
-use flate2::write::{DeflateEncoder, ZlibEncoder};
-use ibcmd_filedb::{
-    Cell, ConfigRow, ConfigStorage, FileDb, Mutation, Row, Timestamp, open_for_write,
-};
+use flate2::write::ZlibEncoder;
+use ibcmd_filedb::{Cell, ConfigRow, ConfigStorage, FileDb, Mutation, Row, open_for_write};
 use sha1::{Digest, Sha1};
 
 use super::{db_path, export, fixtures, infobase, ok};
-use crate::common;
+use crate::common::{self, storage_version as version};
 
 const REFS: &str = "METADATAGENERATIONREFS";
 const GENERATIONS: &str = "METADATAGENERATIONS";
@@ -22,32 +20,8 @@ const MARKED: &str = "{{217,0,{80327,1,{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}}}}
 
 fn empty(dir: &Path, language: &str) -> PathBuf {
     let db = dir.join(language);
-    fs::create_dir_all(&db).unwrap();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "src/resources/file-infobase/{language}-854-empty.1CD.gz"
-    ));
-    let mut bytes = Vec::new();
-    flate2::read::GzDecoder::new(fs::File::open(path).unwrap())
-        .read_to_end(&mut bytes)
-        .unwrap();
-    fs::write(db.join("1Cv8.1CD"), bytes).unwrap();
+    common::empty_854(&db, language);
     db
-}
-
-fn version(text: &str) -> ConfigRow {
-    let mut writer = DeflateEncoder::new(Vec::new(), Compression::default());
-    writer.write_all(text.as_bytes()).unwrap();
-    let binary = writer.finish().unwrap();
-    let now = Timestamp::new(2026, 12, 31, 12, 0, 0).unwrap();
-    ConfigRow {
-        file_name: "version".into(),
-        part_no: 0,
-        creation: now,
-        modified: now,
-        attributes: 0,
-        data_size: binary.len() as u64,
-        binary,
-    }
 }
 
 #[test]
@@ -210,6 +184,25 @@ fn prepared_or_stale_database_refuses_before_any_output_or_write() {
         .require_main_config()
         .unwrap_err();
     assert!(error.to_string().ends_with("штатный ibcmd."), "{error}");
+    let snapshot =
+        ibcmd_dump::mssql_dump::file_db_rows_from_reader(&mut FileDb::open(&db).unwrap());
+    assert!(snapshot.unwrap_err().to_string().contains("штатный ibcmd"));
+    // All extension routes must reject stale base references before
+    // attempting to decode the (empty here) classic descriptor graph.
+    use ibcmd_dump::mssql_dump::extension::{
+        file_active_extension_base_provider, file_active_extension_base_provider_for_write,
+    };
+    let xml = ibcmd_dump::mssql_dump::file_extension_base_provider(
+        &mut FileDb::open(&db).unwrap(),
+        ibcmd_rs::platform::parse_flag("8.5.4")
+            .unwrap()
+            .xml_version(),
+    );
+    assert!(xml.err().unwrap().to_string().contains("штатный ibcmd"));
+    let read = file_active_extension_base_provider(&mut FileDb::open(&db).unwrap());
+    assert!(read.err().unwrap().to_string().contains("штатный ibcmd"));
+    let write = file_active_extension_base_provider_for_write(&mut open_for_write(&db).unwrap());
+    assert!(write.err().unwrap().to_string().contains("штатный ibcmd"));
     let out = dir.join("out");
     let before = common::files(&db);
     refused(export(&db, &out));
@@ -657,11 +650,48 @@ fn object_mode_and_mark_refuse_before_creation_staging_or_apply() {
 }
 
 #[test]
+fn format_only_build_refuses_invisible_stage_before_creation_or_write() {
+    let dir = common::temp_dir("storage-854-format-only");
+    let db = empty(&dir, "ru");
+    let before = common::files(&db);
+    for (op, input) in [
+        ("import", classic_xml()),
+        ("load", fixtures().join("tiny.cf")),
+    ] {
+        let new = dir.join(op);
+        for create in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+            cmd.arg("infobase");
+            if create {
+                cmd.arg("create")
+                    .arg(db_path(&new))
+                    .arg(format!("--{op}={}", input.display()));
+            } else {
+                cmd.args(["config", op]).arg(db_path(&db)).arg(&input);
+            }
+            let result = cmd
+                .args(["--platform=8.5.4.2145", "--no-prompt"])
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            let message = String::from_utf8_lossy(&result.stderr);
+            for expected in ["8.5.4.2145", "не увидит", "штатный ibcmd", "Version8_3_27"]
+            {
+                assert!(message.contains(expected), "{result:?}");
+            }
+            assert!(!new.exists());
+            assert!(before == common::files(&db));
+        }
+    }
+}
+
+#[test]
 fn classic_mode_import_warns_once_and_apply_makes_the_tree_exportable() {
     let dir = common::temp_dir("storage-854-roundtrip");
     let db = dir.join("ib");
     let source = classic_xml();
     let out = dir.join("xml");
+    let report = dir.canonicalize().unwrap().join("report.json");
     let run = |args: &[&str], path: Option<&Path>, warnings: usize| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
         cmd.arg("infobase")
@@ -671,8 +701,18 @@ fn classic_mode_import_warns_once_and_apply_makes_the_tree_exportable() {
         if let Some(path) = path {
             cmd.arg(path);
         }
+        if warnings > 0 {
+            cmd.arg("--report").arg(&report);
+        }
         let result = cmd.output().unwrap();
         ok(&result);
+        if warnings > 0 {
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+            let warning = json["warning"].as_str().unwrap();
+            assert!(warning.contains("ibcmd-rs infobase config apply --platform=8.5.4"));
+            assert!(String::from_utf8_lossy(&result.stderr).contains(warning));
+        }
         assert_eq!(
             String::from_utf8_lossy(&result.stderr)
                 .matches("ibcmd-rs infobase config apply")
@@ -694,4 +734,19 @@ fn classic_mode_import_warns_once_and_apply_makes_the_tree_exportable() {
     );
     let module = "CommonModules/CovLegacyModule/Ext/Module.bsl";
     assert_eq!(actual[module], expected[module]);
+    // A classic applied configuration may still have the object tables.
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "--base-free",
+            "--platform=8.5.4.2145",
+        ])
+        .arg(db_path(&db))
+        .arg(&source)
+        .output()
+        .unwrap();
+    ok(&result);
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("ibcmd-rs infobase config apply"));
 }

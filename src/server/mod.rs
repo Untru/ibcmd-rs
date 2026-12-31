@@ -1051,10 +1051,17 @@ impl State {
                             "connection changed since preflight",
                         ));
                     };
+                    let warning = plan.summary().warning;
                     let report = plan.publish(target).map_err(failure)?;
-                    Ok(
-                        json!({"report": {"backend":"file-db-partial-configsave", "stagedRows":report.rows_after, "backup":report.backup}}),
-                    )
+                    let mut result = json!({
+                        "backend":"file-db-partial-configsave",
+                        "stagedRows":report.rows_after,
+                        "backup":report.backup,
+                    });
+                    if let Some(warning) = warning {
+                        result["warning"] = json!(warning);
+                    }
+                    Ok(json!({"report": result}))
                 }
                 PreparedImportPlan::Mssql(plan) => {
                     let ConfigSource::Database { .. } = session.configuration.source() else {

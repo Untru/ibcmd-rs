@@ -93,9 +93,9 @@ pub struct InfobaseConfigImportReport {
     /// from a possibly replaced ConfigSave for combined creation/application.
     #[serde(skip)]
     pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
-    /// The CLI warns only when the command leaves the file stage unapplied.
-    #[serde(skip)]
-    pub(crate) file_storage: Option<ibcmd_filedb::ConfigStorage>,
+    /// Present only when the platform cannot see the stage until first apply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
     pub scripts: Vec<PathBuf>,
     /// What the guard compared with the tree before the stage was written
     /// (absent when it did not run: a stage compiled from the tree, or
@@ -195,6 +195,8 @@ pub(crate) struct ConnectionConfig {
     pub xml_version_given: bool,
     /// The data file of a file infobase (`--db-path`); `None` for a DBMS.
     pub file_infobase: Option<PathBuf>,
+    /// Keep the exact staging target independently of the writer's XML dialect.
+    pub file_platform: Option<PlatformSpec>,
     /// Retained only for this resolve/export operation; clones share one-use state.
     pub postgres_snapshot: Option<crate::mssql_dump::PostgresExportSnapshot>,
     /// SQL Server TLS certificate trust resolved from settings (`ibcmd-rs.toml` / env).
@@ -882,7 +884,7 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         staged_rows_before: loaded.config_save_rows_before,
         staged_rows_after: loaded.config_save_rows_after,
         expected_stage: Some(loaded.expected_stage),
-        file_storage: None,
+        warning: None,
         scripts: Vec::new(),
         verification: None,
         overrides: None,
@@ -1021,7 +1023,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         staged_rows_before: report.before.row_count,
         staged_rows_after: report.after.row_count,
         expected_stage: report.expected_stage,
-        file_storage: None,
+        warning: None,
         scripts: report.scripts,
         verification: report.verification,
         overrides: report.overrides,
@@ -1301,6 +1303,7 @@ fn resolve_connection_with_guard(
         legacy_adapter,
         xml_version_given,
         file_infobase: None,
+        file_platform: None,
         postgres_snapshot: None,
         trust_server_certificate,
     };
@@ -1385,19 +1388,32 @@ fn resolve_file_infobase(
         legacy_adapter,
         xml_version_given,
         file_infobase: Some(data_file),
+        file_platform: request.platform,
         postgres_snapshot: None,
         trust_server_certificate: false,
     };
-    if matches!(request.need, PlatformNeed::Publish)
-        && !config.xml_version_given
-        && let Some(platform) = crate::dropin::configured_file_platform(
-            db_path,
-            request.settings,
-            request.native_config,
-        )?
+    if matches!(
+        request.need,
+        PlatformNeed::Publish | PlatformNeed::Import { .. }
+    ) && config.file_platform.is_none()
     {
-        config.legacy_adapter = adapter_for(platform.xml_version())?;
-        config.xml_version_given = true;
+        let legacy = config
+            .legacy_adapter
+            .version_axes()
+            .platform_build()
+            .map(|build| crate::platform::parse(&build.to_string()))
+            .transpose()?;
+        config.file_platform =
+            crate::dropin::named_file_platform(None, legacy, &config.db_name, || {
+                defaults.get().cloned()
+            })?;
+        if matches!(request.need, PlatformNeed::Publish)
+            && !config.xml_version_given
+            && let Some(platform) = config.file_platform
+        {
+            config.legacy_adapter = adapter_for(platform.xml_version())?;
+            config.xml_version_given = true;
+        }
     }
     settle_platform(&mut config, request, defaults)?;
     Ok(config)

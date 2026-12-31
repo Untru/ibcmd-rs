@@ -714,10 +714,18 @@ ibcmd infobase config import --dbms=PostgreSQL --db-server=pg01 --db-name=demo -
 совместимости `Version8_5_4` или выше либо с признаком объектного хранилища.
 Это ограничение действует и при создании базы с `--import` или `--load`.
 
-В новой базе 8.5.4 для режима `Version8_3_27` или `Version8_5_1` без этого
-признака платформа увидит результат `import` или `load` только после
-`ibcmd-rs infobase config apply`. Команда `infobase create` с ключом
-`--apply` выполняет этот шаг сама.
+В новой базе с `--platform 8.5.4` или `--platform 8.5.4.2072` для режимов
+`Version8_3_27` и `Version8_5_1` без признака объектного хранения платформа
+увидит результат `import` или `load` только после
+`ibcmd-rs infobase config apply --platform=8.5.4 --db-path=/srv/ib/demo`.
+Команда `infobase create --apply` выполняет этот шаг сама.
+
+С `--platform 8.5.4.2145` утилита отклоняет `import` и `load` в новую базу
+до записи. Платформа не увидит результат в `CONFIGSAVE`. Создать базу и
+загрузить конфигурацию можно штатным `ibcmd`. Если конфигурация уже применена
+в одном из указанных режимов и хранится в `CONFIG`, ibcmd-rs поддерживает
+импорт и выгрузку, в том числе выгрузку полной подготовленной конфигурации
+из `CONFIGSAVE`.
 
 ```
 ibcmd infobase config export --db-path=/srv/ib/demo /srv/export/demo
@@ -1075,12 +1083,7 @@ ibcmd-rs --telemetry mssql-dump-config --server sql01 --database MyBase ^
 С этими номерами сборок ibcmd-rs отклоняет `infobase config apply`
 и `infobase create --apply` до записи в базу.
 
-**Файловая база на 8.5.4.2145.** Команда `infobase config import`
-не подходит для этой сборки. Платформа хранит подготовленную конфигурацию
-в таблице `METADATABLOBSTORAGE`. ibcmd-rs записывает её в `CONFIGSAVE`,
-поэтому после импорта платформа видит пустую конфигурацию.
-Команда `infobase config export` читает только применённую конфигурацию.
-Оба ограничения сохраняются и при `--platform 8.5.4`.
+[Импорт и выгрузка файловых баз 8.5.4](#файловые-базы).
 
 [Что проверили на этих сборках](../README.md#как-указать-платформу).
 
