@@ -194,6 +194,8 @@ impl StoredCommandGroup {
             NIL_UUID
         } else if let Some(uuid) = form_commands::common_command_group_uuid(reference) {
             uuid
+        } else if crate::typed_value::explicit_unbound_uuid(reference, resolver) {
+            reference
         } else if let Some(uuid) = reference.strip_prefix(cmd::EXPLICIT_UUID_REFERENCE_PREFIX) {
             uuid
         } else {
@@ -219,6 +221,9 @@ impl StoredCommandGroup {
             .find(|(id, _)| *id == uuid)
         {
             return Ok((*name).to_owned());
+        }
+        if resolver.absent_object(&uuid) == Some(true) {
+            return Ok(uuid);
         }
         named_reference(
             &uuid,

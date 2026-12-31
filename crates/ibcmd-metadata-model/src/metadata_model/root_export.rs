@@ -807,6 +807,10 @@ impl ibcmd_ir::RefResolver for RootResolver<'_> {
     fn allow_raw_unresolved_refs(&self) -> bool {
         self.0.raw_unresolved_refs()
     }
+
+    fn absent_object(&self, uuid: &str) -> Option<bool> {
+        self.0.absent_object(uuid)
+    }
 }
 
 fn flag(tuple: &[Brace], index: usize) -> Result<&'static str> {
@@ -944,11 +948,33 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         );
     }
 
-    // The constants `root.rs` writes.
+    let schema = shape
+        .schema(t.first().and_then(Brace::as_atom) == Some(ConfigurationRecordLayout::V79_TAG));
     let nil = NIL_UUID;
+    // Preserve the original constant checks outside full exports and for
+    // unresolvable or malformed references in these formerly empty slots.
+    for (id, default) in [
+        (cfg::F_DEFAULT_INTERFACE, nil),
+        (cfg::F_ADDITIONAL_DICTIONARIES, "{0,0}"),
+    ] {
+        let slot = cfg::property_slot(id).ok_or_else(|| anyhow!("missing slot for {}", id.0))?;
+        if let Err(error) = expect(t, slot, default) {
+            let spec = schema
+                .field(id)
+                .ok_or_else(|| anyhow!("missing field {}", id.0))?;
+            if !context.names.full_reference_export()
+                || ibcmd_ir::brace_codec::decode_record_field(
+                    item(t, slot)?,
+                    spec,
+                    &RootResolver(&context.names),
+                )
+                .is_err()
+            {
+                return Err(error);
+            }
+        }
+    }
     for (index, expected) in [
-        (11, nil),
-        (18, "{0,0}"),
         (20, "{0,0}"),
         (34, nil),
         (35, nil),
@@ -1225,8 +1251,6 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         );
     }
 
-    let schema = shape
-        .schema(t.first().and_then(Brace::as_atom) == Some(ConfigurationRecordLayout::V79_TAG));
     let revision = if shape == ConfigurationShape::V67 {
         &cfg::V67
     } else {
@@ -1284,7 +1308,10 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             .get(id)
             .ok_or_else(|| anyhow!("missing Configuration {name}"))?;
         match value {
-            IrValue::Ref(value) if crate::metadata_model::types::is_uuid(value) => {
+            IrValue::Ref(value)
+                if crate::metadata_model::types::is_uuid(value)
+                    && context.names.absent_object(value) != Some(true) =>
+            {
                 bail!("Configuration {name} requires a resolved object name, got {value}");
             }
             IrValue::Bool(flag) => Ok(leaf(name, if *flag { "true" } else { "false" })),
@@ -1344,7 +1371,13 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     ] {
         push(property(id)?);
     }
-    push(el("AdditionalFullTextSearchDictionaries"));
+    push(
+        el(cfg::F_ADDITIONAL_DICTIONARIES.0).children(
+            refs(cfg::F_ADDITIONAL_DICTIONARIES)?
+                .iter()
+                .map(|name| leaf("xr:Item", name).attr("type", "xr:MDObjectRef")),
+        ),
+    );
     push(property(cfg::F_COMMON_SETTINGS_STORAGE)?);
     push(property(cfg::F_REPORTS_USER_SETTINGS_STORAGE)?);
     push(property(cfg::F_REPORTS_VARIANTS_STORAGE)?);
@@ -1416,7 +1449,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     if xml_2_21 {
         push(leaf(cfg::F_WINDOWS_OPEN_VARIANT.0, pair.window));
     }
-    push(el("DefaultInterface"));
+    push(property(cfg::F_DEFAULT_INTERFACE)?);
     if xml_2_21 {
         if shape == ConfigurationShape::V76 {
             push(property(cfg::F_CAPTION)?);

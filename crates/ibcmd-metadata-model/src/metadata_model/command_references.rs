@@ -139,6 +139,12 @@ fn problem(index: &NameIndex, target: &str, expected: &str) -> Option<ReferenceC
         kind
     } else if index.type_name(&uuid).is_some() {
         return Some(ReferenceCode::WrongKind);
+    } else if matches!(
+        expected,
+        command_group::KIND | ibcmd_format_schema::common_module::KIND
+    ) && index.absent_object(&uuid) == Some(true)
+    {
+        return None;
     } else {
         return Some(ReferenceCode::MissingTarget);
     };

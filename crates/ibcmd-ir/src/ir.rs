@@ -889,6 +889,12 @@ pub trait RefResolver {
     fn uuid_of(&self, full_name: &str) -> Option<&str>;
     fn name_of(&self, uuid: &str) -> Option<&str>;
 
+    /// Membership in the configuration being built, including inline children.
+    /// Standalone codecs and stored identities have no such binding context.
+    fn configuration_contains_uuid(&self, _uuid: &str) -> Option<bool> {
+        None
+    }
+
     /// Standalone text conversion can carry qualified command names until
     /// an indexed writer binds them. A supplied index must resolve them now.
     fn defer_command_names(&self) -> bool {

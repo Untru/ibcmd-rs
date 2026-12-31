@@ -37,6 +37,7 @@ use anyhow::Context;
 use ibcmd_compiler_families::compiler::families::assets::{
     ConfigRowId, SourceAssetRelationError, SourceAssetRole, SourceAssetRoute,
 };
+use ibcmd_metadata_model::metadata_model::export::NameIndex;
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 
 #[derive(Debug, Clone)]
@@ -3267,7 +3268,9 @@ fn write_source_asset_inner(
             let xml = format_predefined_data_xml(
                 *model,
                 &items,
-                context.object_refs,
+                context
+                    .model_export
+                    .map(super::model_export::ModelExport::names),
                 context.predefined_item_refs,
                 chart_names.as_ref(),
             )
@@ -5221,6 +5224,86 @@ fn is_xml_schema_decimal(value: &str) -> bool {
 mod predefined_code_tests {
     use super::*;
 
+    #[test]
+    fn predefined_characteristic_preserves_absent_type_id() -> Result<()> {
+        use ibcmd_metadata_model::metadata_model::{
+            DescriptorContext, bodies_predefined, export::NamePass, xml::parse_element_tree,
+        };
+
+        let id = "30000000-0000-4000-8000-000000000009";
+        let pattern = format!(r##"{{"Pattern",{{"#",{id}}}}}"##);
+        let kind = "ChartOfCharacteristicTypes";
+        let item = PredefinedItem {
+            id: "20000000-0000-4000-8000-000000000004".into(),
+            name: "State".into(),
+            code: PredefinedItemCode::Text(String::new()),
+            description: String::new(),
+            data: PredefinedItemData::Generic {
+                value_types: parse_metadata_type_pattern(&pattern, &BTreeMap::new()).unwrap(),
+                is_folder: false,
+            },
+            children: Vec::new(),
+        };
+        let render = |names: Option<&NameIndex>| {
+            format_predefined_data_xml(
+                predefined_data_source_model(kind).unwrap(),
+                std::slice::from_ref(&item),
+                names,
+                &BTreeMap::new(),
+                None,
+            )
+        };
+        let mut names = NameIndex::default();
+        assert!(render(None).is_err());
+        assert!(render(Some(&names)).is_err());
+        names.set_absent_targets(
+            Default::default(),
+            NamePass::Incomplete {
+                first_kind: kind,
+                first_uuid: id.to_owned(),
+                count: 1,
+            },
+        );
+        assert!(render(Some(&names)).is_err());
+        names.set_absent_targets(
+            [id.to_owned()].into(),
+            NamePass::Complete(Default::default()),
+        );
+        let error = render(Some(&names)).unwrap_err();
+        assert!(error.to_string().contains(id));
+        names.set_absent_targets(Default::default(), NamePass::Complete(Default::default()));
+        let xml = render(Some(&names))?;
+        let document = parse_element_tree(xml.as_bytes())?;
+        let ty = document.path(&["Item", "Type"]).unwrap();
+        assert_eq!(ty.children.len(), 1);
+        let leaf = ty.child("TypeId").unwrap();
+        assert_eq!(leaf.prefix, "v8");
+        assert_eq!(leaf.text, id);
+        let dir = crate::test_scratch::TestScratch::new("predefined-type-id");
+        let path = dir.join("Example.xml");
+        let body = bodies_predefined::predefined_path(&path);
+        std::fs::create_dir_all(body.parent().unwrap())?;
+        std::fs::write(body, xml)?;
+        let owner = parse_element_tree(b"<ChartOfCharacteristicTypes><Properties><Name>Example</Name></Properties></ChartOfCharacteristicTypes>")?;
+        let row = bodies_predefined::predefined_row(
+            kind,
+            &owner,
+            &path,
+            &DescriptorContext::standalone("2.20"),
+        )?
+        .unwrap();
+        let stored = bodies_predefined::verified_characteristics(&owner, &row)?;
+        let [leaf] = stored.as_slice() else {
+            panic!("expected the single predefined characteristic");
+        };
+        assert_eq!(leaf.id, item.id);
+        assert_eq!(
+            leaf.pattern,
+            ibcmd_metadata_model::metadata_model::brace::parse_row(pattern.as_bytes())?
+        );
+        Ok(())
+    }
+
     fn format_item_code(kind: &str, code: PredefinedItemCode) -> String {
         let data = match kind {
             "Catalog" => PredefinedItemData::Generic {
@@ -5258,7 +5341,7 @@ mod predefined_code_tests {
         format_predefined_data_xml(
             predefined_data_source_model(kind).unwrap(),
             &[item],
-            &BTreeMap::new(),
+            None,
             &BTreeMap::new(),
             Some(&chart_names),
         )
@@ -5278,7 +5361,7 @@ mod predefined_code_tests {
         let xml = format_predefined_data_xml(
             predefined_data_source_model("Catalog").unwrap(),
             &[item],
-            &BTreeMap::new(),
+            None,
             &BTreeMap::new(),
             None,
         )
@@ -5467,7 +5550,7 @@ fn truncate_predefined_text_codes(items: &mut [PredefinedItem], length: usize) {
 pub(super) fn format_predefined_data_xml(
     model: PredefinedDataSourceModel,
     items: &[PredefinedItem],
-    object_refs: &BTreeMap<String, String>,
+    names: Option<&NameIndex>,
     predefined_item_refs: &BTreeMap<String, String>,
     chart_names: Option<&ChartOfAccountsPredefinedNames>,
 ) -> Result<String> {
@@ -5484,7 +5567,7 @@ pub(super) fn format_predefined_data_xml(
             &mut xml,
             item,
             model.item_layout,
-            object_refs,
+            names,
             predefined_item_refs,
             chart_names,
             1,
@@ -5494,15 +5577,11 @@ pub(super) fn format_predefined_data_xml(
     Ok(xml)
 }
 
-#[expect(
-    clippy::only_used_in_recursion,
-    reason = "moved verbatim in #559; cleanup later"
-)]
 pub(super) fn push_predefined_item_xml(
     xml: &mut String,
     item: &PredefinedItem,
     layout: PredefinedItemLayout,
-    object_refs: &BTreeMap<String, String>,
+    names: Option<&NameIndex>,
     predefined_item_refs: &BTreeMap<String, String>,
     chart_names: Option<&ChartOfAccountsPredefinedNames>,
     indent: usize,
@@ -5535,7 +5614,7 @@ pub(super) fn push_predefined_item_xml(
             },
             PredefinedItemLayout::Generic | PredefinedItemLayout::Characteristic,
         ) => {
-            let type_xml = format_predefined_type_xml(value_types, indent + 1);
+            let type_xml = format_predefined_type_xml(value_types, indent + 1, names)?;
             if type_xml.is_empty() && matches!(layout, PredefinedItemLayout::Characteristic) {
                 xml.push_str(&format!("{tab}\t<Type/>\r\n"));
             } else {
@@ -5635,7 +5714,7 @@ pub(super) fn push_predefined_item_xml(
                 xml,
                 child,
                 layout,
-                object_refs,
+                names,
                 predefined_item_refs,
                 chart_names,
                 indent + 2,
@@ -5883,7 +5962,7 @@ mod chart_of_accounts_predefined_tests {
         format_predefined_data_xml(
             predefined_data_source_model("ChartOfAccounts").unwrap(),
             &items,
-            &BTreeMap::new(),
+            None,
             &BTreeMap::new(),
             Some(&names(declared)),
         )
@@ -6009,7 +6088,7 @@ mod chart_of_accounts_predefined_tests {
         let xml = format_predefined_data_xml(
             predefined_data_source_model("ChartOfAccounts").unwrap(),
             &items,
-            &BTreeMap::new(),
+            None,
             &BTreeMap::new(),
             Some(&chart_names),
         )
@@ -6048,7 +6127,7 @@ mod chart_of_accounts_predefined_tests {
         let error = format_predefined_data_xml(
             predefined_data_source_model("ChartOfAccounts").unwrap(),
             &[item],
-            &BTreeMap::new(),
+            None,
             &BTreeMap::new(),
             Some(&chart_names),
         )
@@ -6090,9 +6169,10 @@ fn push_predefined_calculation_type_refs_xml(
 pub(super) fn format_predefined_type_xml(
     value_types: &[ConstantValueType],
     indent: usize,
-) -> String {
+    names: Option<&NameIndex>,
+) -> Result<String> {
     if value_types.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let tab = "\t".repeat(indent);
     // The current-config prefix is numbered by the absolute element depth of the
@@ -6104,6 +6184,15 @@ pub(super) fn format_predefined_type_xml(
     let mut xml = format!("{tab}<Type>\r\n");
     for value_type in value_types {
         match value_type {
+            ConstantValueType::TypeId { type_id } => {
+                if !names.is_some_and(|index| index.absent_type(type_id)) {
+                    bail!("Predefined.xml contains an unresolved type id {type_id}");
+                }
+                xml.push_str(&ibcmd_1c_vocab::format_type_description_value_types_xml(
+                    std::slice::from_ref(value_type),
+                    &format!("{tab}\t"),
+                ));
+            }
             ConstantValueType::Reference { reference } if reference.starts_with("cfg:") => {
                 xml.push_str(&format!(
                     "{tab}\t<v8:Type xmlns:{prefix}=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">{prefix}:{}</v8:Type>\r\n",
@@ -6186,7 +6275,7 @@ pub(super) fn format_predefined_type_xml(
         xml.push_str(&format!("{tab}\t</v8:DateQualifiers>\r\n"));
     }
     xml.push_str(&format!("{tab}</Type>\r\n"));
-    xml
+    Ok(xml)
 }
 
 pub(super) fn predefined_string_allowed_length_xml(value: u8) -> &'static str {

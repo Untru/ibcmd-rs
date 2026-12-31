@@ -588,67 +588,47 @@ pub fn validate_orphan_characteristics_source(
 ) -> Result<()> {
     use ibcmd_schema::characteristics as schema;
     let (roots, observed_marker) = orphan_characteristics_admission_source(xml)?;
-    let mut fields = Vec::new();
-    // Detection precedes owner/Properties selection: compact accessors select
-    // the first matching wrapper and would otherwise hide an orphan profile.
-    let mut candidates = roots.iter().map(|root| (root, false)).collect::<Vec<_>>();
-    while let Some((element, in_characteristics)) = candidates.pop() {
-        let in_characteristics = in_characteristics || element.name == schema::PROPERTY;
-        if in_characteristics && schema::is_identity_field(&element.name) {
-            fields.push(element);
-        }
-        candidates.extend(
-            element
-                .children
-                .iter()
-                .map(|child| (child, in_characteristics)),
-        );
-    }
     if !observed_marker {
         return Ok(());
     }
-    ibcmd_xml::metadata::validate_characteristics_document(
+    let resolver = ContextResolver(context);
+    let unbound = |id: &str| ibcmd_ir::typed_value::explicit_unbound_uuid(id, &resolver);
+    let marker: fn(&str) -> Option<i32> = ibcmd_ir::typed_value::detached_characteristic_marker;
+    ibcmd_xml::metadata::validate_characteristics_document_with_sources(
         &ibcmd_xml::XmlReader::from_slice(xml)?,
         kind,
+        &|source| unbound(source).then_some(marker),
     )?;
-    for field in fields {
-        if field.text != field.text.trim() {
-            bail!("Characteristic field identity is not canonical");
+    // Only after validating the entire envelope (including duplicate blocks)
+    // can the compact tree safely select the one block the compiler will read.
+    let [root] = roots.as_slice() else {
+        bail!("expected one Characteristics owner");
+    };
+    let block = root
+        .path(&[kind, "Properties", schema::PROPERTY])
+        .context("missing validated Characteristics")?;
+    for group in block.children.iter().flat_map(|item| &item.children) {
+        let from = group
+            .attr(schema::SOURCE_ATTRIBUTE)
+            .context("missing Characteristic source")?;
+        if from != from.trim() {
+            bail!("Characteristic source is not canonical");
         }
-        if let Some(raw) = schema::detached_uuid(&field.text) {
-            let uuid = ibcmd_core::identity::ObjectUuid::parse(raw)?.to_string();
-            if uuid == uuid::Uuid::nil().to_string()
-                || context.index.objects_by_uuid.contains_key(&uuid)
-                || context
-                    .index
-                    .children
-                    .values()
-                    .any(|known| known.eq_ignore_ascii_case(&uuid))
-                || context
-                    .index
-                    .configuration_uuid
-                    .as_ref()
-                    .is_some_and(|known| known.eq_ignore_ascii_case(&uuid))
-            {
-                bail!("detached characteristic UUID is nil or already has a metadata identity");
+        let detached = unbound(from);
+        for field in &group.children {
+            if !schema::is_identity_field(&field.name) {
+                continue;
             }
-        }
-    }
-    // Source whitespace is never an empty source in the new profile.
-    let mut pending = roots.iter().collect::<Vec<_>>();
-    while let Some(element) = pending.pop() {
-        if element.name == schema::PROPERTY {
-            let mut groups = element.children.iter().collect::<Vec<_>>();
-            while let Some(child) = groups.pop() {
-                if let Some(from) = child.attr(schema::SOURCE_ATTRIBUTE)
-                    && from != from.trim()
-                {
-                    bail!("Characteristic source is not canonical");
+            if field.text != field.text.trim() {
+                bail!("Characteristic field identity is not canonical");
+            }
+            if let Some(raw) = schema::detached_uuid(&field.text) {
+                let uuid = ibcmd_core::identity::ObjectUuid::parse(raw)?.to_string();
+                if uuid == brace::NIL_UUID || (!detached && !unbound(&uuid)) {
+                    bail!("detached characteristic UUID is nil or already has a metadata identity");
                 }
-                groups.extend(&child.children);
             }
         }
-        pending.extend(&element.children);
     }
     Ok(())
 }
@@ -677,6 +657,19 @@ impl ibcmd_ir::RefResolver for ContextResolver<'_> {
             .objects_by_uuid
             .get(&uuid.to_ascii_lowercase())
             .map(String::as_str)
+    }
+
+    fn configuration_contains_uuid(&self, uuid: &str) -> Option<bool> {
+        let index = &self.0.index;
+        Some(
+            self.name_of(uuid).is_some()
+                || index
+                    .children
+                    .values()
+                    .chain(index.external_objects.values())
+                    .chain(index.configuration_uuid.iter())
+                    .any(|known| known.eq_ignore_ascii_case(uuid)),
+        )
     }
 
     fn type_id_of(&self, full_name: &str) -> Option<&str> {

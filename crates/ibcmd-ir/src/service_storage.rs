@@ -18,7 +18,9 @@ fn target(uuid: &str, kind: &str, resolver: &dyn RefResolver) -> Result<String> 
         }
         bail!("expected {kind} for {uuid}, got {name}");
     }
-    if resolver.allow_raw_unresolved_db_refs() {
+    if resolver.allow_raw_unresolved_db_refs()
+        || (kind == common_module::KIND && resolver.absent_object(&id) == Some(true))
+    {
         return Ok(uuid.to_owned());
     }
     bail!("unresolved {kind} reference {uuid}")

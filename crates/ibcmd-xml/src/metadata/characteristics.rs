@@ -205,11 +205,23 @@ pub(super) fn project_characteristics(
     Ok(())
 }
 
+type MarkerParser = fn(&str) -> Option<i32>;
+
 /// Validates the original descriptor's Characteristics before a compact DOM can
 /// discard qualified attributes or mixed-content structure.
 pub fn validate_characteristics_document(
     document: &crate::XmlDocument,
     owner_kind: &str,
+) -> Result<(), MetadataDecodeError> {
+    validate_characteristics_document_with_sources(document, owner_kind, &|_| None)
+}
+
+/// Validate the original XML with the builder's source bindings and field
+/// vocabulary. The builder reads the actual source UUID from the original XML.
+pub fn validate_characteristics_document_with_sources(
+    document: &crate::XmlDocument,
+    owner_kind: &str,
+    detached: &dyn Fn(&str) -> Option<MarkerParser>,
 ) -> Result<(), MetadataDecodeError> {
     use super::common::{MD_NAMESPACE, resolve_namespaces};
     let root = document.root();
@@ -261,13 +273,21 @@ pub fn validate_characteristics_document(
     if candidates.len() != 1 || !std::ptr::eq(candidates[0], blocks[0]) {
         return Err(invalid());
     }
-    decode_characteristics(blocks[0], &uris)?;
+    decode_with_sources(blocks[0], &uris, detached)?;
     Ok(())
 }
 
 fn decode_characteristics(
     element: &XmlElement,
     uris: &ResolvedNamespaces,
+) -> Result<Characteristics, MetadataDecodeError> {
+    decode_with_sources(element, uris, &|_| None)
+}
+
+fn decode_with_sources(
+    element: &XmlElement,
+    uris: &ResolvedNamespaces,
+    detached: &dyn Fn(&str) -> Option<MarkerParser>,
 ) -> Result<Characteristics, MetadataDecodeError> {
     require_no_attributes(element, "Characteristics")?;
     let mut items = Vec::new();
@@ -286,8 +306,8 @@ fn decode_characteristics(
                 "Characteristic group order is not exact",
             ));
         }
-        let types_source = group_source(groups[0])?;
-        let values_source = group_source(groups[1])?;
+        let (types_source, types_marker) = group_source(groups[0], detached)?;
+        let (values_source, values_marker) = group_source(groups[1], detached)?;
         let type_fields = exact_elements(groups[0], 5)?;
         let value_fields = exact_elements(groups[1], 5)?;
         require_order(
@@ -314,20 +334,20 @@ fn decode_characteristics(
         )?;
         let types = CharacteristicTypes::new(
             types_source,
-            decode_field(type_fields[0])?,
-            decode_field(type_fields[1])?,
+            decode_field(type_fields[0], types_marker)?,
+            decode_field(type_fields[1], types_marker)?,
             decode_filter_value(type_fields[2], uris)?,
-            decode_field(type_fields[3])?,
-            decode_field(type_fields[4])?,
+            decode_field(type_fields[3], types_marker)?,
+            decode_field(type_fields[4], types_marker)?,
         )
         .map_err(|error| MetadataDecodeError::Core(error.to_string()))?;
         let values = CharacteristicValues::new(
             values_source,
-            decode_field(value_fields[0])?,
-            decode_field(value_fields[1])?,
-            decode_field(value_fields[2])?,
-            decode_field(value_fields[3])?,
-            decode_field(value_fields[4])?,
+            decode_field(value_fields[0], values_marker)?,
+            decode_field(value_fields[1], values_marker)?,
+            decode_field(value_fields[2], values_marker)?,
+            decode_field(value_fields[3], values_marker)?,
+            decode_field(value_fields[4], values_marker)?,
         )
         .map_err(|error| MetadataDecodeError::Core(error.to_string()))?;
         items.push(Characteristic::new(types, values));
@@ -335,7 +355,10 @@ fn decode_characteristics(
     Characteristics::new(items).map_err(|error| MetadataDecodeError::Core(error.to_string()))
 }
 
-fn group_source(group: &XmlElement) -> Result<CharacteristicReference, MetadataDecodeError> {
+fn group_source(
+    group: &XmlElement,
+    detached: &dyn Fn(&str) -> Option<MarkerParser>,
+) -> Result<(CharacteristicReference, MarkerParser), MetadataDecodeError> {
     let mut source = None;
     for attribute in group.attributes() {
         match attribute.kind() {
@@ -352,18 +375,32 @@ fn group_source(group: &XmlElement) -> Result<CharacteristicReference, MetadataD
         }
     }
     let source = source.ok_or(MetadataDecodeError::Missing("Characteristic from"))?;
-    // A characteristic can name no source (`from=""`); the platform stores a nil
-    // uuid for it. Detached field identities can still remain in that group.
-    if source.is_empty() {
-        return Ok(CharacteristicReference::empty_source());
+    // During validation, an unbound source has the same ancestry rules as
+    // an empty one. Its marker vocabulary comes from the descriptor codec.
+    if let Some(parse) = detached(source) {
+        return Ok((CharacteristicReference::empty_source(), parse));
     }
-    CharacteristicReference::new(source, None)
-        .map_err(|error| MetadataDecodeError::Core(error.to_string()))
+    let reference = if source.is_empty() {
+        CharacteristicReference::empty_source()
+    } else {
+        CharacteristicReference::new(source, None)
+            .map_err(|error| MetadataDecodeError::Core(error.to_string()))?
+    };
+    Ok((
+        reference,
+        ibcmd_schema::characteristics::orphan_standard_attribute_marker,
+    ))
 }
 
-fn decode_field(element: &XmlElement) -> Result<CharacteristicField, MetadataDecodeError> {
+fn decode_field(
+    element: &XmlElement,
+    parse_marker: MarkerParser,
+) -> Result<CharacteristicField, MetadataDecodeError> {
     require_no_attributes(element, "Characteristic field")?;
     let value = element_text(element)?.unwrap_or_default();
+    if let Some(marker) = parse_marker(&value) {
+        return Ok(CharacteristicField::UnresolvedStandardAttribute(marker));
+    }
     match value.as_str() {
         "-1" => Ok(CharacteristicField::Sentinel(
             CharacteristicFieldSentinel::Undefined,
@@ -371,11 +408,6 @@ fn decode_field(element: &XmlElement) -> Result<CharacteristicField, MetadataDec
         "0" => Ok(CharacteristicField::Sentinel(
             CharacteristicFieldSentinel::Empty,
         )),
-        _ if ibcmd_schema::characteristics::orphan_standard_attribute_marker(&value).is_some() => {
-            Ok(CharacteristicField::UnresolvedStandardAttribute(
-                ibcmd_schema::characteristics::orphan_standard_attribute_marker(&value).unwrap(),
-            ))
-        }
         _ if value.starts_with("0:") => ibcmd_core::identity::ObjectUuid::parse(&value[2..])
             .map(CharacteristicField::Unresolved)
             .map_err(|error| MetadataDecodeError::Core(error.to_string())),

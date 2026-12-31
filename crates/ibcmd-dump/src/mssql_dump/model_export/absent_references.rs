@@ -13,7 +13,10 @@ use ibcmd_ir::ir::{
     IrValue, MapResolver, StandardAttributeIr, TypedValueIr,
 };
 use ibcmd_metadata_model::metadata_model::{
-    DescriptorContext, compile_descriptor, export::export_descriptor, index::ObjectEntry,
+    DescriptorContext, compile_descriptor,
+    export::export_descriptor,
+    index::ObjectEntry,
+    xml::{Element, parse_element_tree},
 };
 
 const DIALECTS: [(InfobaseConfigSourceVersion, ProfileId); 2] = [
@@ -35,6 +38,14 @@ const NIL: &str = "00000000-0000-0000-0000-000000000000";
 pub(super) fn configuration(
     version: InfobaseConfigSourceVersion,
     members: &[(&str, &str, &str)],
+) -> Result<ConfigRow> {
+    configuration_with_properties(version, members, "")
+}
+
+fn configuration_with_properties(
+    version: InfobaseConfigSourceVersion,
+    members: &[(&str, &str, &str)],
+    properties: &str,
 ) -> Result<ConfigRow> {
     let dialect = version.as_str();
     let mut context = DescriptorContext::standalone(dialect);
@@ -59,9 +70,9 @@ pub(super) fn configuration(
         "Version8_5_1"
     };
     let xml = format!(
-        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{dialect}">
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{dialect}">
         <Configuration uuid="{ROOT}"><Properties><Name>Example</Name>
-        <CompatibilityMode>{mode}</CompatibilityMode></Properties>
+        <CompatibilityMode>{mode}</CompatibilityMode>{properties}</Properties>
         <ChildObjects>{children}</ChildObjects></Configuration></MetaDataObject>"#
     );
     let bytes = compile_descriptor(
@@ -246,6 +257,497 @@ fn catalog_row(profile: ProfileId, catalog: &IrObject) -> Result<ConfigRow> {
         &MapResolver::default(),
     )?;
     Ok(descriptor_row(CATALOG.into(), &row))
+}
+
+fn assert_rebuilt(
+    kind: &str,
+    xml: &str,
+    version: InfobaseConfigSourceVersion,
+    check: impl Fn(&Element, &Element),
+) -> Result<()> {
+    let bytes = compile_descriptor(
+        kind,
+        Path::new("Example.xml"),
+        xml.as_bytes(),
+        &DescriptorContext::standalone(version.as_str()),
+    )?;
+    let mut names = NameIndex::default();
+    names.set_absent_targets(Default::default(), NamePass::Complete(Default::default()));
+    let context = ExportContext {
+        names,
+        version: version.as_str().into(),
+        compat: Compat(8, 3, 27),
+    };
+    let rebuilt = export_descriptor(kind, &bytes, &context)?;
+    for document in [xml, &rebuilt] {
+        let root = parse_element_tree(document.as_bytes())?;
+        let owner = root.child(kind).unwrap();
+        check(owner, owner.child("Properties").unwrap());
+    }
+    Ok(())
+}
+
+fn assert_member(properties: &Element, list: &str, value: &str) {
+    let item = properties.path(&[list, "Item"]).unwrap();
+    assert_eq!(item.prefix, "xr");
+    assert_eq!(item.attr("type"), Some("xr:MDObjectRef"));
+    assert_eq!(item.text, value);
+}
+
+#[test]
+fn default_report_form_rejects_a_live_inline_uuid() -> Result<()> {
+    for (version, _) in DIALECTS {
+        let mut source = DescriptorContext::standalone(version.as_str());
+        let root = configuration_with_properties(
+            version,
+            &[],
+            &format!("<DefaultReportForm>{ATTRIBUTE}</DefaultReportForm>"),
+        )?;
+        let model = full_model(version, std::slice::from_ref(&root))?;
+        let xml = export_descriptor("Configuration", &raw_row_text(&root)?, &model.context)?;
+        source
+            .index
+            .children
+            .insert("Catalog.Items.Attribute.State".into(), ATTRIBUTE.into());
+        let error = compile_descriptor(
+            "Configuration",
+            Path::new("Configuration.xml"),
+            xml.as_bytes(),
+            &source,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("CommonForm") && message.contains(ATTRIBUTE),
+            "{message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn catalog_projects_absent_lists_forms_and_owned_groups() -> Result<()> {
+    use ibcmd_format_schema::{catalog, common_command};
+    for (version, profile) in DIALECTS {
+        let mut items = object(Kind::Catalog, profile, CATALOG, "Items")?;
+        items.set(catalog::F_OWNERS, IrValue::RefList(vec![GONE.into()]));
+        items.set(
+            basic_db_object::F_DEFAULT_OBJECT_FORM,
+            IrValue::Ref(OTHER.into()),
+        );
+        let mut command = object(Kind::CatalogCommand, profile, ATTRIBUTE, "Run")?;
+        command.set(common_command::F_GROUP, IrValue::Ref(format!("0:{TYPE}")));
+        items.children.push(command);
+        let rows = vec![
+            configuration(version, &[("Catalog", "Items", CATALOG)])?,
+            catalog_row(profile, &items)?,
+        ];
+        let out = TestScratch::new("catalog-object-refs");
+        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
+        assert_rebuilt("Catalog", &xml, version, |owner, props| {
+            assert_member(props, "Owners", GONE);
+            assert_eq!(props.child_text("DefaultObjectForm"), Some(OTHER));
+            let command = owner
+                .path(&["ChildObjects", "Command", "Properties"])
+                .unwrap();
+            assert_eq!(command.child_text("Group"), Some(TYPE));
+        })?;
+        let rows = vec![
+            configuration(
+                version,
+                &[("Catalog", "Items", CATALOG), ("Catalog", "Lost", GONE)],
+            )?,
+            catalog_row(profile, &items)?,
+        ];
+        assert_catalog_omitted(version, rows)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn chart_reference_preserves_the_family_check() -> Result<()> {
+    use ibcmd_format_schema::chart_of_accounts::F_EXT_DIMENSION_TYPES;
+    for (version, profile) in DIALECTS {
+        let mut chart = object(Kind::ChartOfAccounts, profile, OTHER, "Accounts")?;
+        chart.set(F_EXT_DIMENSION_TYPES, IrValue::Ref(GONE.into()));
+        let tree = encode_db_object_row(
+            &chart,
+            db_wire_spec(Kind::ChartOfAccounts).unwrap(),
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            &MapResolver::default(),
+        )?;
+        let rows = vec![
+            configuration(version, &[("ChartOfAccounts", "Accounts", OTHER)])?,
+            descriptor_row(OTHER.into(), &tree),
+        ];
+        let mut model = full_model(version, &rows)?;
+        let bytes = ibcmd_metadata_model::metadata_model::brace::serialize_row(&tree);
+        let xml = export_descriptor("ChartOfAccounts", &bytes, &model.context)?;
+        assert_rebuilt("ChartOfAccounts", &xml, version, |_, props| {
+            assert_eq!(props.child_text("ExtDimensionTypes"), Some(GONE));
+        })?;
+        model.context.names.insert_name(GONE, "Catalog.Wrong");
+        let error = export_descriptor("ChartOfAccounts", &bytes, &model.context).unwrap_err();
+        assert!(format!("{error:#}").contains("does not belong to ChartOfCharacteristicTypes."));
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_characteristic_sources_detach_even_named_fields() -> Result<()> {
+    use ibcmd_ir::typed_value::standard_attribute_code;
+    let document_ref = standard_attribute_code("Document", "Ref")
+        .unwrap()
+        .to_string();
+    let code = standard_attribute_code("Catalog", "Code")
+        .unwrap()
+        .to_string();
+    for (version, profile) in DIALECTS {
+        let mut items = object(Kind::Catalog, profile, CATALOG, "Items")?;
+        let mut attr = object(Kind::CatalogAttribute, profile, ATTRIBUTE, "State")?;
+        attr.set(
+            basic_feature::F_TYPE,
+            IrValue::TypePattern(parse_row(br#"{"Pattern",{"B"}}"#)?),
+        );
+        attr.set(basic_feature::F_CHOICE_FORM, IrValue::Ref(TYPE.into()));
+        items.children.push(attr);
+        items.set(
+            basic_db_object::F_CHARACTERISTICS,
+            IrValue::Characteristics(vec![CharacteristicIr {
+                types_from: "Catalog.Types".into(),
+                key_field: "Catalog.Types.StandardAttribute.Ref".into(),
+                types_filter_field: "Catalog.Types.Attribute.State".into(),
+                types_filter_value: TypedValueIr::Undefined,
+                data_path_field: "Catalog.Types.StandardAttribute.Code".into(),
+                multiple_values_use_field: "-1".into(),
+                values_from: "Document.Event".into(),
+                object_field: "Document.Event.Attribute.Link".into(),
+                type_field: "Document.Event.StandardAttribute.Ref".into(),
+                value_field: "-1".into(),
+                multiple_values_key_field: "-1".into(),
+                multiple_values_order_field: "-1".into(),
+            }]),
+        );
+        // Store named fields of two different kinds, then export without
+        // either source. One field UUID still has a name on the surviving owner.
+        let mut original = MapResolver::default();
+        original.insert("Catalog.Types", GONE);
+        original.insert("Catalog.Types.Attribute.State", ATTRIBUTE);
+        original.insert("Document.Event", OTHER);
+        original.insert("Document.Event.Attribute.Link", COMMON);
+        let row = encode_db_object_row(
+            &items,
+            db_wire_spec(Kind::Catalog).unwrap(),
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            &original,
+        )?;
+        let rows = vec![
+            configuration(version, &[("Catalog", "Items", CATALOG)])?,
+            descriptor_row(CATALOG.into(), &row),
+        ];
+        let out = TestScratch::new("characteristic-sources");
+        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
+        assert_rebuilt("Catalog", &xml, version, |owner, props| {
+            let attr = owner
+                .path(&["ChildObjects", "Attribute", "Properties"])
+                .unwrap();
+            assert_eq!(attr.child_text("ChoiceForm"), Some(TYPE));
+            let item = props.path(&["Characteristics", "Characteristic"]).unwrap();
+            let types = item.child("CharacteristicTypes").unwrap();
+            assert_eq!(types.attr("from"), Some(GONE));
+            assert_eq!(types.child_text("KeyField"), Some("-8"));
+            assert_eq!(types.child_text("DataPathField"), Some(code.as_str()));
+            let field = format!("0:{ATTRIBUTE}");
+            assert_eq!(types.child_text("TypesFilterField"), Some(field.as_str()));
+            let values = item.child("CharacteristicValues").unwrap();
+            assert_eq!(values.attr("from"), Some(OTHER));
+            assert_eq!(
+                values.child_text("ObjectField").unwrap(),
+                format!("0:{COMMON}")
+            );
+            assert_eq!(values.child_text("TypeField"), Some(document_ref.as_str()));
+        })?;
+        let mut source = DescriptorContext::standalone(version.as_str());
+        source
+            .index
+            .children
+            .insert("Catalog.Items.Attribute.State".into(), ATTRIBUTE.into());
+        let compile = |input: &str| {
+            compile_descriptor("Catalog", Path::new("Items.xml"), input.as_bytes(), &source)
+        };
+        // Exercise both the strict orphan-marker guard and the ordinary
+        // descriptor path, which is used when no Code marker is present.
+        let without_code = xml.replace(">-2</xr:DataPathField>", ">-1</xr:DataPathField>");
+        assert_ne!(xml, without_code);
+        for input in [&xml, &without_code] {
+            compile(input)?;
+            for invalid in ["-999999", "-02", "1"] {
+                let bad = input.replace(">-8</xr:KeyField>", &format!(">{invalid}</xr:KeyField>"));
+                assert!(compile(&bad).is_err(), "{invalid}");
+            }
+        }
+        let live = xml.replace(GONE, ATTRIBUTE);
+        assert!(compile(&live).is_err());
+        let stored = ibcmd_metadata_model::metadata_model::brace::serialize(&row);
+        let bad = stored.replace("{-8}", "{-999999}");
+        assert_ne!(bad, stored);
+        let mut names = NameIndex::default();
+        names.set_absent_targets(Default::default(), NamePass::Complete(Default::default()));
+        let context = ExportContext {
+            names,
+            version: version.as_str().into(),
+            compat: Compat(8, 3, 27),
+        };
+        let error = export_descriptor("Catalog", bad.as_bytes(), &context).unwrap_err();
+        assert!(format!("{error:#}").contains("invalid characteristic field"));
+    }
+    Ok(())
+}
+
+#[test]
+fn configuration_projects_absent_roles_dictionaries_and_defaults() -> Result<()> {
+    for (version, _) in DIALECTS {
+        let roles = raw_member(GONE);
+        let dictionary = raw_member(OTHER);
+        let properties = format!(
+            r#"<DefaultRoles>{roles}</DefaultRoles>
+            <AdditionalFullTextSearchDictionaries>{dictionary}</AdditionalFullTextSearchDictionaries>
+            <DefaultLanguage>{COMMON}</DefaultLanguage><DefaultInterface>{TYPE}</DefaultInterface>"#
+        );
+        let root = configuration_with_properties(version, &[], &properties)?;
+        let bytes = raw_row_text(&root)?;
+        let mut context = ExportContext {
+            names: NameIndex::default(),
+            version: version.as_str().into(),
+            compat: Compat(8, 3, 27),
+        };
+        let strict = export_descriptor("Configuration", &bytes, &context).unwrap_err();
+        assert!(format!("{strict:#}").contains("every known configuration holds"));
+        context.names.set_absent_targets(
+            [TYPE.to_owned()].into(),
+            NamePass::Complete(Default::default()),
+        );
+        let unreadable = export_descriptor("Configuration", &bytes, &context).unwrap_err();
+        assert_eq!(format!("{strict:#}"), format!("{unreadable:#}"));
+        context.names.insert_name(TYPE, "Interface.Example");
+        context
+            .names
+            .insert_name(OTHER, "CommonTemplate.Dictionary");
+        let live = export_descriptor("Configuration", &bytes, &context)?;
+        let document = parse_element_tree(live.as_bytes())?;
+        let props = document.path(&["Configuration", "Properties"]).unwrap();
+        assert_eq!(
+            props.child_text("DefaultInterface"),
+            Some("Interface.Example")
+        );
+        assert_member(
+            props,
+            "AdditionalFullTextSearchDictionaries",
+            "CommonTemplate.Dictionary",
+        );
+        let out = TestScratch::new("configuration-defaults");
+        dump_table_rows_with_options(
+            &out,
+            "Config",
+            vec![root],
+            false,
+            false,
+            false,
+            true,
+            version,
+        )?;
+        let xml = std::fs::read_to_string(out.join("Configuration.xml"))?;
+        assert_rebuilt("Configuration", &xml, version, |_, props| {
+            assert_member(props, "DefaultRoles", GONE);
+            assert_member(props, "AdditionalFullTextSearchDictionaries", OTHER);
+            assert_eq!(props.child_text("DefaultLanguage"), Some(COMMON));
+            assert_eq!(props.child_text("DefaultInterface"), Some(TYPE));
+        })?;
+        let root = configuration_with_properties(
+            version,
+            &[("Role", "Lost", GONE)],
+            &format!("<DefaultRoles>{roles}</DefaultRoles>"),
+        )?;
+        let model = full_model(version, std::slice::from_ref(&root))?;
+        let error =
+            export_descriptor("Configuration", &raw_row_text(&root)?, &model.context).unwrap_err();
+        assert!(format!("{error:#}").contains("DefaultRoles: unresolved object uuid"));
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_command_and_handler_keep_only_proven_absent_targets() -> Result<()> {
+    use ibcmd_format_schema::{common_command, scheduled_job};
+    use ibcmd_ir::brace_codec::{encode_common_command_row, encode_scheduled_job_row};
+    for (version, profile) in DIALECTS {
+        let mut job = object(Kind::ScheduledJob, profile, OTHER, "Daily")?;
+        job.set(
+            scheduled_job::F_METHOD_NAME,
+            IrValue::Handler {
+                module: GONE.into(),
+                method: "Run".into(),
+            },
+        );
+        let mut command = object(Kind::CommonCommand, profile, COMMON, "Launch")?;
+        command.set(common_command::F_GROUP, IrValue::Ref(format!("0:{TYPE}")));
+        for declared in [false, true] {
+            let mut members = vec![
+                ("ScheduledJob", "Daily", OTHER),
+                ("CommonCommand", "Launch", COMMON),
+            ];
+            if declared {
+                members.extend([
+                    ("CommonModule", "Lost", GONE),
+                    ("CommandGroup", "Lost", TYPE),
+                ]);
+            }
+            let resolver = MapResolver::default();
+            let rows = vec![
+                configuration(version, &members)?,
+                descriptor_row(
+                    OTHER.into(),
+                    &encode_scheduled_job_row(&job, profile, &resolver)?,
+                ),
+                descriptor_row(
+                    COMMON.into(),
+                    &encode_common_command_row(&command, profile, &resolver)?,
+                ),
+            ];
+            let out = TestScratch::new("command-handler-refs");
+            let result = dump_table_rows_with_options(
+                &out, "Config", rows, false, false, false, true, version,
+            );
+            if declared {
+                let error = result.err().expect("unreadable command targets");
+                let message = format!("{error:#}");
+                for id in [TYPE, GONE] {
+                    assert!(
+                        message.contains(&format!("MissingTarget {id}")),
+                        "{message}"
+                    );
+                }
+                continue;
+            }
+            result?;
+            let xml = std::fs::read_to_string(out.join("ScheduledJobs/Daily.xml"))?;
+            assert_rebuilt("ScheduledJob", &xml, version, |_, props| {
+                assert_eq!(
+                    props.child_text("MethodName").unwrap(),
+                    format!("{GONE}.Run")
+                );
+            })?;
+            let xml = std::fs::read_to_string(out.join("CommonCommands/Launch.xml"))?;
+            assert_rebuilt("CommonCommand", &xml, version, |_, props| {
+                assert_eq!(props.child_text("Group"), Some(TYPE));
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn filter_criterion_requires_proof_for_type_id() -> Result<()> {
+    use ibcmd_format_schema::filter_criterion;
+    use ibcmd_ir::brace_codec::encode_filter_criterion_row;
+    for (version, profile) in DIALECTS {
+        let mut filter = object(Kind::FilterCriterion, profile, OTHER, "Search")?;
+        let pattern = format!(r##"{{"Pattern",{{"#",{TYPE}}}}}"##);
+        filter.set(
+            filter_criterion::F_TYPE,
+            IrValue::TypePattern(parse_row(pattern.as_bytes())?),
+        );
+        let tree = encode_filter_criterion_row(&filter, profile, &MapResolver::default())?;
+        let rows = vec![
+            configuration(version, &[("FilterCriterion", "Search", OTHER)])?,
+            descriptor_row(OTHER.into(), &tree),
+        ];
+        let out = TestScratch::new("filter-type-id");
+        dump_table_rows_with_options(&out, "Config", rows, false, false, false, true, version)?;
+        let xml = std::fs::read_to_string(out.join("FilterCriteria/Search.xml"))?;
+        assert_rebuilt("FilterCriterion", &xml, version, |_, props| {
+            let id = props.path(&["Type", "TypeId"]).unwrap();
+            assert_eq!(id.prefix, "v8");
+            assert_eq!(id.text, TYPE);
+        })?;
+        let rows = vec![
+            configuration(
+                version,
+                &[
+                    ("FilterCriterion", "Search", OTHER),
+                    ("Catalog", "Lost", TYPE),
+                ],
+            )?,
+            descriptor_row(OTHER.into(), &tree),
+        ];
+        let model = full_model(version, &rows)?;
+        let bytes = ibcmd_metadata_model::metadata_model::brace::serialize_row(&tree);
+        let error = export_descriptor("FilterCriterion", &bytes, &model.context).unwrap_err();
+        assert!(format!("{error:#}").contains("unresolved type id"));
+    }
+    Ok(())
+}
+
+#[test]
+fn functional_references_distinguish_content_from_location_and_use() -> Result<()> {
+    use ibcmd_format_schema::{functional_option, functional_options_parameter};
+    use ibcmd_ir::brace_codec::{
+        encode_functional_option_row, encode_functional_options_parameter_row,
+    };
+    for (version, profile) in DIALECTS {
+        let mut option = object(Kind::FunctionalOption, profile, OTHER, "Enabled")?;
+        option.set(functional_option::F_LOCATION, IrValue::Ref(GONE.into()));
+        option.set(
+            functional_option::F_CONTENT,
+            IrValue::RefList(vec![TYPE.into()]),
+        );
+        let mut parameter = object(Kind::FunctionalOptionsParameter, profile, COMMON, "Scope")?;
+        parameter.set(
+            functional_options_parameter::F_USE,
+            IrValue::RefList(vec![GONE.into()]),
+        );
+        let resolver = MapResolver::default();
+        let option = encode_functional_option_row(&option, profile, &resolver)?;
+        let parameter = encode_functional_options_parameter_row(&parameter, profile, &resolver)?;
+        for declared in [false, true] {
+            let mut members = vec![
+                ("FunctionalOption", "Enabled", OTHER),
+                ("FunctionalOptionsParameter", "Scope", COMMON),
+            ];
+            if declared {
+                members.push(("Constant", "Lost", GONE));
+            }
+            let rows = vec![
+                configuration(version, &members)?,
+                descriptor_row(OTHER.into(), &option),
+                descriptor_row(COMMON.into(), &parameter),
+            ];
+            let out = TestScratch::new("functional-refs");
+            let result = dump_table_rows_with_options(
+                &out, "Config", rows, false, false, false, true, version,
+            );
+            if declared {
+                assert_missing_member(result.err().expect("unreadable location"), GONE);
+                continue;
+            }
+            result?;
+            let xml = std::fs::read_to_string(out.join("FunctionalOptions/Enabled.xml"))?;
+            assert_rebuilt("FunctionalOption", &xml, version, |_, props| {
+                assert_eq!(props.child_text("Location"), Some(GONE));
+                let content = props.child("Content").unwrap();
+                assert!(content.children.is_empty() && content.text.is_empty());
+            })?;
+            let xml = std::fs::read_to_string(out.join("FunctionalOptionsParameters/Scope.xml"))?;
+            assert_rebuilt("FunctionalOptionsParameter", &xml, version, |_, props| {
+                assert_member(props, "Use", GONE);
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn assert_common(xml: &str) {
@@ -815,7 +1317,53 @@ fn refusal_identifies_the_first_undecoded_declaration_and_count() -> Result<()> 
 }
 
 #[test]
-fn direct_common_attribute_checks_only_the_content_target() -> Result<()> {
+fn wrapped_separation_preserves_only_absent_parameters() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let mut shared = IrObject::new(Kind::CommonAttribute, COMMON);
+        shared.set(F_NAME, IrValue::Str("Shared".into()));
+        shared.set(
+            basic_feature::F_TYPE,
+            IrValue::TypePattern(parse_row(br#"{"Pattern",{"B"}}"#)?),
+        );
+        shared.set(
+            common_attribute::F_DATA_SEPARATION_VALUE,
+            IrValue::Ref(GONE.into()),
+        );
+        shared.set(
+            common_attribute::F_CONDITIONAL_SEPARATION,
+            IrValue::Ref(OTHER.into()),
+        );
+        let tree = encode_common_attribute_row(&shared, profile, &MapResolver::default())?;
+        for declared in [false, true] {
+            let mut members = vec![("CommonAttribute", "Shared", COMMON)];
+            if declared {
+                members.push(("SessionParameter", "Lost", GONE));
+            }
+            let rows = vec![
+                configuration(version, &members)?,
+                descriptor_row(COMMON.into(), &tree),
+            ];
+            let out = TestScratch::new("wrapped-separation");
+            let result = dump_table_rows_with_options(
+                &out, "Config", rows, false, false, false, true, version,
+            );
+            if declared {
+                assert_missing_member(result.err().expect("unreadable session parameter"), GONE);
+                continue;
+            }
+            result?;
+            let xml = std::fs::read_to_string(out.join("CommonAttributes/Shared.xml"))?;
+            assert_rebuilt("CommonAttribute", &xml, version, |_, props| {
+                assert_eq!(props.child_text("DataSeparationValue"), Some(GONE));
+                assert_eq!(props.child_text("ConditionalSeparation"), Some(OTHER));
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn common_attribute_content_clears_only_unbound_separation_on_import() -> Result<()> {
     for (version, profile) in DIALECTS {
         let mut context = ExportContext {
             names: NameIndex::default(),
@@ -834,12 +1382,57 @@ fn direct_common_attribute_checks_only_the_content_target() -> Result<()> {
             .names
             .set_absent_targets(Default::default(), NamePass::Complete(Default::default()));
         assert_common(&render("", &context)?);
-        assert!(
-            render(GONE, &context)
-                .unwrap_err()
-                .to_string()
-                .contains(GONE)
+        let xml = render(GONE, &context)?;
+        let document = parse_element_tree(xml.as_bytes())?;
+        let item = document
+            .path(&["CommonAttribute", "Properties", "Content", "Item"])
+            .unwrap();
+        assert_eq!(item.child_text("ConditionalSeparation"), Some(GONE));
+        let mut source = DescriptorContext::standalone(version.as_str());
+        source
+            .index
+            .external_objects
+            .insert("Catalog.Items".into(), CATALOG.into());
+        source
+            .index
+            .objects_by_uuid
+            .insert(OTHER.into(), "Constant.Enabled".into());
+        source
+            .index
+            .children
+            .insert("Catalog.Items.Attribute.State".into(), ATTRIBUTE.into());
+        context.names.insert_name(OTHER, "Constant.Enabled");
+        context
+            .names
+            .insert_name(ATTRIBUTE, "Catalog.Items.Attribute.State");
+        for (id, expected) in [
+            (GONE, ""),
+            (OTHER, "Constant.Enabled"),
+            (ATTRIBUTE, "Catalog.Items.Attribute.State"),
+        ] {
+            let input = xml.replace(GONE, id);
+            let bytes = compile_descriptor(
+                "CommonAttribute",
+                Path::new("Shared.xml"),
+                input.as_bytes(),
+                &source,
+            )?;
+            let rebuilt = export_descriptor("CommonAttribute", &bytes, &context)?;
+            if expected.is_empty() {
+                assert_common(&rebuilt);
+            } else {
+                let document = parse_element_tree(rebuilt.as_bytes())?;
+                let item = document
+                    .path(&["CommonAttribute", "Properties", "Content", "Item"])
+                    .unwrap();
+                assert_eq!(item.child_text("ConditionalSeparation"), Some(expected));
+            }
+        }
+        context.names.set_absent_targets(
+            [TYPE.to_owned()].into(),
+            NamePass::Complete(Default::default()),
         );
+        assert_missing_member(render(TYPE, &context).unwrap_err(), TYPE);
         context.names.set_absent_targets(
             [GONE.to_owned()].into(),
             NamePass::Complete(Default::default()),

@@ -236,19 +236,26 @@ impl NameIndex {
         String::new()
     }
 
-    /// Called only after the ordinary name lookup missed.
+    pub(super) fn full_reference_export(&self) -> bool {
+        self.absent_targets.is_some()
+    }
+
+    /// Only a complete inventory can prove a non-nil identity absent.
     pub(crate) fn absent_object(&self, uuid: &str) -> Option<bool> {
         let targets = self.absent_targets.as_ref()?;
+        let id = uuid.to_ascii_lowercase();
         Some(
             matches!(targets.pass, NamePass::Complete(_))
-                && !targets.inventory.contains(uuid)
-                && !self.predefined.contains_key(uuid)
-                && !self.known_global_id(uuid),
+                && super::types::is_uuid(&id)
+                && !is_nil(&id)
+                && !targets.inventory.contains(&id)
+                && !self.has_name(&id)
+                && !self.known_reference_id(&id),
         )
     }
 
-    pub(crate) fn absent_type(&self, type_id: &str) -> bool {
-        !self.has_name(type_id) && self.absent_object(type_id) == Some(true)
+    pub fn absent_type(&self, type_id: &str) -> bool {
+        self.absent_object(type_id) == Some(true)
     }
 
     pub(crate) fn absent_value(&self, owner: &str) -> bool {
@@ -268,10 +275,11 @@ impl NameIndex {
         self.name_pass_diagnostic()
     }
 
-    fn known_global_id(&self, id: &str) -> bool {
+    fn known_reference_id(&self, id: &str) -> bool {
         self.has_type(id)
             || self.type_overrides.contains_key(id)
             || self.string_types.contains(id)
+            || self.predefined.contains_key(id)
             || self.base_known_ids.contains(id)
             || self.base_design_time_owners.contains_key(id)
             || self.base_enum_types.contains_key(id)

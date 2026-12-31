@@ -82,7 +82,12 @@ fn decode_design_time_ref_list(
                     }
                     Ok(name.to_owned())
                 }
-                None if allow_unresolved => Ok(uuid),
+                // Untyped configuration membership still requires a tree entry.
+                None if allow_unresolved
+                    || (expected_kind.is_some() && resolver.absent_object(&uuid) == Some(true)) =>
+                {
+                    Ok(uuid)
+                }
                 None => bail!("{label}: unresolved object uuid `{uuid}`"),
             }
         })
@@ -142,6 +147,9 @@ fn encode_design_time_ref_list(
     label: &str,
 ) -> Result<Brace> {
     crate::typed_value::encode_metadata_ref_list(names, |name| {
+        if expected_kind.is_some() && crate::typed_value::explicit_unbound_uuid(name, resolver) {
+            return Ok(name.to_ascii_lowercase());
+        }
         if let Some(kind) = expected_kind
             && !name.starts_with(&format!("{kind}."))
         {
@@ -259,6 +267,7 @@ fn decode_command_group(node: &Brace, resolver: &dyn RefResolver, label: &str) -
         .find_map(|(candidate, name)| (*candidate == uuid).then_some(*name))
         .map(str::to_owned)
         .or_else(|| resolver.name_of(&uuid).map(str::to_owned))
+        .or_else(|| (resolver.absent_object(&uuid) == Some(true)).then(|| uuid.clone()))
         .unwrap_or_else(|| {
             format!(
                 "{}{uuid}",
@@ -280,6 +289,8 @@ fn encode_command_group(value: &IrValue, resolver: &dyn RefResolver, label: &str
         .find(|(_, name)| *name == reference)
     {
         (*uuid).to_owned()
+    } else if crate::typed_value::explicit_unbound_uuid(reference, resolver) {
+        reference.to_ascii_lowercase()
     } else if reference.starts_with("CommandGroup.") {
         resolver
             .uuid_of(reference)
@@ -422,7 +433,9 @@ pub fn decode_record_field(
     spec: &ibcmd_format_schema::FieldSpec,
     resolver: &dyn RefResolver,
 ) -> Result<IrValue> {
-    use ibcmd_format_schema::configuration::{F_CONTENT, F_DEFAULT_ROLES, F_USE_PURPOSES};
+    use ibcmd_format_schema::configuration::{
+        F_ADDITIONAL_DICTIONARIES, F_CONTENT, F_DEFAULT_ROLES, F_USE_PURPOSES,
+    };
     let label = spec.id.0;
     if !matches!(spec.brace, BraceSlot::RecordField) {
         bail!("{label} is not a single record field");
@@ -432,12 +445,14 @@ pub fn decode_record_field(
             F_USE_PURPOSES | ibcmd_format_schema::basic_form::F_USE_PURPOSES,
             ValueKind::EnumList(map),
         ) => decode_use_purposes(node, map, label),
-        (F_DEFAULT_ROLES | F_CONTENT, ValueKind::DesignTimeRefList { expected_kind }) => {
+        (
+            F_DEFAULT_ROLES | F_ADDITIONAL_DICTIONARIES | F_CONTENT,
+            ValueKind::DesignTimeRefList { expected_kind },
+        ) => {
             if as_list(node, label)?.len() < 2 {
                 bail!("{label}: missing design-time list count");
             }
-            // Content can preserve raw IDs on explicit request. Default roles
-            // must resolve to the typed role name required by the field.
+            // Only Content supports raw extension IDs without proof of absence.
             let allow_unresolved = spec.id == F_CONTENT && resolver.allow_raw_unresolved_refs();
             Ok(IrValue::RefList(decode_design_time_ref_list(
                 node,
@@ -2576,7 +2591,11 @@ fn decode_functional_option_content(
         if !is_uuid(&uuid) || uuid == NIL_UUID {
             bail!("{label}: missing functional option content target");
         }
-        out.push(crate::typed_value::resolve_name_or_raw(&uuid, resolver)?);
+        if let Some(target) =
+            crate::typed_value::content_target(&uuid.to_ascii_lowercase(), resolver)?
+        {
+            out.push(target);
+        }
     }
     Ok(out)
 }

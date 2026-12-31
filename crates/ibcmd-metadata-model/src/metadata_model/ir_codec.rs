@@ -826,6 +826,10 @@ impl RefResolver for CommandNames<'_> {
         self.0.raw_unresolved_refs()
     }
 
+    fn absent_object(&self, uuid: &str) -> Option<bool> {
+        self.0.absent_object(uuid)
+    }
+
     fn type_name_of(&self, id: &str) -> Option<&str> {
         self.0.type_name(id)
     }

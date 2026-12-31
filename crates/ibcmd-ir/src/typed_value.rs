@@ -187,6 +187,18 @@ pub(crate) fn decode_localized_brace(node: &Brace, label: &str) -> Result<Locali
     decode_localized_pairs(&items[1..], |v| as_str(v, label))
 }
 
+/// A bare UUID in Designer input cannot bypass a known target's kind check.
+/// Export decisions always use the resolver's inventory policy.
+pub fn explicit_unbound_uuid(text: &str, resolver: &dyn RefResolver) -> bool {
+    if !is_uuid(text) || text == NIL_UUID {
+        return false;
+    }
+    let id = text.to_ascii_lowercase();
+    !resolver
+        .configuration_contains_uuid(&id)
+        .unwrap_or_else(|| resolver.name_of(&id).is_some())
+}
+
 pub(crate) fn resolve_uuid_or_explicit(
     reference: &str,
     resolver: &dyn RefResolver,
@@ -211,7 +223,7 @@ pub fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Result<Str
     if let Some(name) = resolver.name_of(&uuid) {
         return Ok(name.to_owned());
     }
-    if resolver.allow_raw_unresolved_db_refs() {
+    if resolver.allow_raw_unresolved_db_refs() || resolver.absent_object(&uuid) == Some(true) {
         return Ok(uuid);
     }
     Err(anyhow!("no name for uuid {uuid}"))
@@ -2054,6 +2066,23 @@ pub fn write_standard_attributes_xml(
 // Characteristics (`{0, {N, {"#", <CHARACTERISTIC>, {4, ...}}...}}`)
 // ---------------------------------------------------------------------------
 
+// The measured Catalog.Ref marker is -8. The other markers follow the same
+// rule: a missing source loses its kind, but keeps the stored field number.
+fn known_characteristic_marker(code: i64) -> bool {
+    ibcmd_format_schema::ObjectKind::ALL.iter().any(|kind| {
+        let kind = kind.xml_name();
+        line_number_marker(kind) == code
+            || standard_attribute_codes(kind)
+                .is_some_and(|fields| fields.iter().any(|&(_, marker)| marker == code))
+    })
+}
+
+/// Exact Designer spelling for a standard field of an unbound UUID source.
+pub fn detached_characteristic_marker(text: &str) -> Option<i32> {
+    let code = text.parse::<i32>().ok()?;
+    (known_characteristic_marker(i64::from(code)) && text == code.to_string()).then_some(code)
+}
+
 pub fn decode_characteristics_brace(
     node: &Brace,
     resolver: &dyn RefResolver,
@@ -2088,6 +2117,23 @@ pub fn decode_characteristics_brace(
                 None => Ok("-1".to_owned()),
                 Some(value) => {
                     let payload = item(as_list(value, "Characteristic field")?, 1, "field")?;
+                    if is_uuid(base) && resolver.absent_object(base) == Some(true) {
+                        return match FieldSegment::read(payload)? {
+                            FieldSegment::Marker(code)
+                                if matches!(code, 0 | -1) || known_characteristic_marker(code) =>
+                            {
+                                Ok(code.to_string())
+                            }
+                            FieldSegment::Reference { tag, uuid }
+                                if ibcmd_schema::characteristics::is_uuid_field_kind(&tag)
+                                    && is_uuid(&uuid)
+                                    && uuid != NIL_UUID =>
+                            {
+                                Ok(format!("0:{}", uuid.to_ascii_lowercase()))
+                            }
+                            _ => bail!("invalid characteristic field for absent source {base}"),
+                        };
+                    }
                     if base.is_empty() {
                         match as_list(payload, "Characteristic field payload")? {
                             [marker]
@@ -2146,9 +2192,16 @@ fn encode_characteristic_field(
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
     let text = raw_text.trim();
+    let detached = explicit_unbound_uuid(from, resolver);
     let field = match text {
         "" | "-1" => brace_list![Brace::num(-1)],
         "0" => brace_list![Brace::num(0)],
+        _ if detached && !text.starts_with("0:") => {
+            let marker = detached_characteristic_marker(raw_text).ok_or_else(|| {
+                anyhow!("invalid characteristic field for absent source {from}: {raw_text}")
+            })?;
+            brace_list![Brace::num(i64::from(marker))]
+        }
         _ if ibcmd_schema::characteristics::orphan_standard_attribute_marker(text).is_some() => {
             if raw_text != text || !from.is_empty() {
                 bail!(
@@ -2161,10 +2214,10 @@ fn encode_characteristic_field(
         }
         _ if text.starts_with("0:") => {
             let uuid = &text[2..];
-            if !is_uuid(uuid) {
+            if !is_uuid(uuid) || (detached && uuid == NIL_UUID) {
                 bail!("invalid unresolved characteristic field: {text}");
             }
-            if !from.is_empty() {
+            if !from.is_empty() && !detached {
                 validate_field_input(from, text, resolver)?;
             }
             brace_list![Brace::num(0), Brace::uuid(&uuid.to_ascii_lowercase())]
@@ -2385,12 +2438,9 @@ pub(crate) fn write_localized_xml(
 // CommonAttribute.Content (Brace <-> Designer XML <-> EDT .mdo)
 // ---------------------------------------------------------------------------
 
-/// The platform omits an item only for an absent metadata target.
-/// Its conditional separation is an ordinary, strict database reference.
-pub(crate) fn common_attribute_target(
-    uuid: &str,
-    resolver: &dyn RefResolver,
-) -> Result<Option<String>> {
+/// CommonAttribute and FunctionalOption omit items with absent metadata.
+/// Conditional separation on a retained item is an ordinary reference.
+pub(crate) fn content_target(uuid: &str, resolver: &dyn RefResolver) -> Result<Option<String>> {
     if uuid == NIL_UUID {
         return Ok(Some(String::new()));
     }
@@ -2429,7 +2479,7 @@ pub fn decode_common_attribute_content_brace(
     let mut out = Vec::with_capacity(count);
     for (idx, pair) in entries.chunks_exact(layout::CONTENT_ITEM_WIDTH).enumerate() {
         let meta_uuid = as_atom(&pair[0], label)?.trim().to_ascii_lowercase();
-        let metadata = common_attribute_target(&meta_uuid, resolver)?;
+        let metadata = content_target(&meta_uuid, resolver)?;
         let usage = as_list(&pair[1], label)?;
         if usage.len() != layout::CONTENT_USE_FIELDS
             || as_i64(&usage[0], label)? != layout::CONTENT_USE_VERSION
