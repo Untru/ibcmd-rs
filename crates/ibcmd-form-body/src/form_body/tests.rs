@@ -9848,8 +9848,14 @@ fn older_child_records_keep_each_named_binding_and_its_code() {
 #[test]
 fn cleared_after_leaves_only_the_root_primary() {
     let id = "3ccc650e-f631-4cae-8e33-3eaac610b5f9";
-    for (code, mode) in [(0, "Before"), (2, "Override"), (3, "ChangeAndValidate")] {
-        let block = format!(r#"{{1,{id},"Keep",1,0,{id},{code},2,"",0}}"#);
+    for (code, mode, later) in [
+        (0, "Before", 0),
+        (2, "Override", 0),
+        (2, "Override", 1),
+        (2, "Override", 2),
+        (3, "ChangeAndValidate", 0),
+    ] {
+        let block = format!(r#"{{1,{id},"Keep",1,0,{id},{code},2,"",{later}}}"#);
         for base in [false, true] {
             let mut adoption = crate::adoption_without_base_form(&block).unwrap();
             if base {
@@ -9893,6 +9899,39 @@ fn pages_keeps_the_primary_when_after_was_cleared() {
         let events = parse_form_child_item_event_fields(&[&field], true);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].stored_code, Some(code));
+    }
+}
+
+#[test]
+fn empty_later_handlers_do_not_hide_the_next_binding() {
+    let root = "3ccc650e-f631-4cae-8e33-3eaac610b5f9";
+    let field = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
+    let pages = "526c501f-ed3f-4db4-8731-fd0324707501";
+    let schema = FormChildItemEventCollectionSchema::from_pages_layout(
+        "22",
+        30,
+        "Pages",
+        Some("3"),
+        &["3", "1", "{}", "2", "0"],
+    )
+    .unwrap();
+    for (primary, empty) in [(0, 0), (2, 1), (3, 2)] {
+        let block = |id| format!(r#"{{1,{id},"A",1,0,{id},{primary},3,"",{empty},"B",1}}"#);
+        let page_block = block(pages);
+        let fields = split_1c_braced_fields(&page_block, 0).unwrap();
+        for events in [
+            extract_form_body_events(&[&block(root)], None),
+            parse_form_child_item_event_fields(&[&block(field)], true),
+            parse_form_schema_backed_event_record(schema, &fields),
+        ] {
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|e| (e.handler.as_str(), e.stored_code))
+                    .collect::<Vec<_>>(),
+                [("A", Some(primary)), ("B", Some(1))]
+            );
+        }
     }
 }
 

@@ -30,7 +30,6 @@ pub struct FormEventBinding {
     pub code: u8,
 }
 
-pub(super) const OVERRIDE: u8 = 2;
 pub(super) const CHANGE_AND_VALIDATE: u8 =
     ibcmd_form_schema::FormEventCollectionSchema::CHANGE_AND_VALIDATE as u8;
 pub const CALL_TYPES: [&str; 4] = ["Before", "After", "Override", "ChangeAndValidate"];
@@ -45,9 +44,10 @@ fn parse_event_handler(field: &str) -> Option<String> {
 
 /// Older writers appended named bindings in source order. Decode their
 /// actual codes without assigning them to the importer's two slots.
-pub(super) fn later_event_code(primary: u8, flag: &str) -> Option<u8> {
+pub(super) fn later_event_code(primary: u8, flag: &str, has_later: bool) -> Option<u8> {
     let code = flag.trim().parse::<u8>().ok()?;
-    (usize::from(code) < CALL_TYPES.len() && (primary != CHANGE_AND_VALIDATE || code == 1))
+    (usize::from(code) < CALL_TYPES.len()
+        && (primary != CHANGE_AND_VALIDATE || (!has_later && code == 1)))
         .then_some(code)
 }
 
@@ -81,7 +81,7 @@ pub fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding>> {
             return None;
         }
         let change_and_validate = code == CHANGE_AND_VALIDATE;
-        if change_and_validate && (handler.is_empty() || handlers > 2) {
+        if change_and_validate && handler.is_empty() {
             return None;
         }
         at += 3;
@@ -92,18 +92,15 @@ pub fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding>> {
                 code,
             });
         }
+        let later_start = out.len();
         for _ in 1..handlers {
             let extra = parse_event_handler(fields.get(at)?)?;
             let flag = fields.get(at + 1)?;
-            let later = if extra.is_empty() {
-                if handlers != 2 || !ibcmd_form_schema::is_cleared_after(fields[at], flag) {
-                    return None;
-                }
-                0
-            } else {
-                later_event_code(code, flag)?
-            };
             at += 2;
+            if extra.is_empty() {
+                continue;
+            }
+            let later = later_event_code(code, flag, out.len() > later_start)?;
             out.push(FormEventBinding {
                 event: event.to_owned(),
                 handler: extra,
@@ -371,11 +368,7 @@ pub fn adoption_without_base_form(layout: &str) -> Result<FormAdoption> {
             if !owner.requires(&bindings) {
                 continue;
             }
-            stored_events.extend(
-                bindings
-                    .into_iter()
-                    .filter(|binding| !binding.handler.is_empty()),
-            );
+            stored_events.extend(bindings);
         } else if known {
             anyhow::bail!("unsupported or malformed adopted form event block for {identifier}");
         }

@@ -801,12 +801,14 @@ mod tests {
     }
 
     #[test]
-    fn cleared_later_binding_keeps_its_code() {
+    fn cleared_later_binding_leaves_only_the_primary() {
         let id = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
         let cleared = format!(r#"{{1,{id},"Shared",1,0,{id},0,2,"",0}}"#);
         assert_eq!(
-            ibcmd_form_body::parse_form_event_block(&cleared).unwrap()[1].code,
-            0
+            ibcmd_form_body::parse_form_event_block(&cleared)
+                .unwrap()
+                .len(),
+            1
         );
         let adoption = ibcmd_form_body::adoption_without_base_form(&cleared).unwrap();
         let mut events =

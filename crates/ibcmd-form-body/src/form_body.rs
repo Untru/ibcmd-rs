@@ -24584,7 +24584,7 @@ fn parse_form_schema_backed_event_record(
         else {
             return Vec::new();
         };
-        if !valid_primary_mode(mode, !handler.is_empty(), binding_count) {
+        if !valid_primary_mode(mode, !handler.is_empty()) {
             return Vec::new();
         }
         if !handler.is_empty() {
@@ -24596,17 +24596,20 @@ fn parse_form_schema_backed_event_record(
             });
         }
         metadata_start += 3;
+        let later_start = events.len();
         for _ in 1..binding_count {
             let (Some(handler_field), Some(flag)) =
                 (fields.get(metadata_start), fields.get(metadata_start + 1))
             else {
                 return Vec::new();
             };
-            if binding_count == 2 && ibcmd_form_schema::is_cleared_after(handler_field, flag) {
+            if ibcmd_form_schema::FormEventCollectionSchema::empty_later_handler(handler_field) {
                 metadata_start += 2;
                 continue;
             }
-            let Some(code) = crate::form_extension::later_event_code(mode, flag) else {
+            let Some(code) =
+                crate::form_extension::later_event_code(mode, flag, events.len() > later_start)
+            else {
                 return Vec::new();
             };
             let handler_field = handler_field.trim();
@@ -24701,11 +24704,8 @@ pub(super) fn parse_form_child_item_event_record(
     events
 }
 
-fn valid_primary_mode(mode: u8, bound: bool, count: usize) -> bool {
-    mode == 0
-        || (bound
-            && (matches!(mode, 1 | crate::form_extension::OVERRIDE)
-                || (mode == crate::form_extension::CHANGE_AND_VALIDATE && count <= 2)))
+fn valid_primary_mode(mode: u8, bound: bool) -> bool {
+    mode == 0 || (bound && usize::from(mode) < crate::CALL_TYPES.len())
 }
 
 /// Walk the trailer in lockstep with the head pairs. An empty head
@@ -24739,7 +24739,7 @@ fn parse_child_event_bindings(
             .filter(|bindings| *bindings >= 1)?;
         let head =
             parse_form_child_item_event_pair(event_id, fields[2 + event_index * 2], names_events);
-        if !valid_primary_mode(primary_mode, head.is_some(), binding_count) {
+        if !valid_primary_mode(primary_mode, head.is_some()) {
             return None;
         }
         if let Some(mut event) = head {
@@ -24747,16 +24747,21 @@ fn parse_child_event_bindings(
             events.push(event);
         }
         index += 3;
+        let later_start = events.len();
         for _ in 1..binding_count {
             let (Some(handler_field), Some(flag)) = (fields.get(index), fields.get(index + 1))
             else {
                 return None;
             };
-            if binding_count == 2 && ibcmd_form_schema::is_cleared_after(handler_field, flag) {
+            if ibcmd_form_schema::FormEventCollectionSchema::empty_later_handler(handler_field) {
                 index += 2;
                 continue;
             }
-            let code = crate::form_extension::later_event_code(primary_mode, flag)?;
+            let code = crate::form_extension::later_event_code(
+                primary_mode,
+                flag,
+                events.len() > later_start,
+            )?;
             let mut event =
                 parse_form_child_item_event_pair(event_id, handler_field, names_events)?;
             event.stored_code = Some(code);

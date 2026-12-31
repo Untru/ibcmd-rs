@@ -32,6 +32,11 @@ impl FormEventCollectionSchema {
         Self::parse_native(fields, call_types, true)
     }
 
+    /// An unbound later event still occupies a complete handler/code pair.
+    pub fn empty_later_handler(field: &str) -> bool {
+        field.trim() == r#""""#
+    }
+
     fn parse_native(fields: &[&str], call_types: usize, stored: bool) -> Option<Self> {
         let later_types = call_types.min(Self::CHANGE_AND_VALIDATE + usize::from(stored));
         let n = fields.get(Self::COUNT)?.trim().parse::<usize>().ok()?;
@@ -60,7 +65,7 @@ impl FormEventCollectionSchema {
             at = at.checked_add(Self::TAIL_WIDTH)?;
             let end = at.checked_add(count.checked_mul(Self::EXTRA_WIDTH)?)?;
             let change_and_validate = primary == Self::CHANGE_AND_VALIDATE;
-            if end > fields.len() || (change_and_validate && count > 1) {
+            if end > fields.len() {
                 return None;
             }
             bindings.push(FormEventHandlerSlots {
@@ -69,12 +74,17 @@ impl FormEventCollectionSchema {
                 code,
                 first: true,
             });
+            let later_start = bindings.len();
             while at < end {
                 let code = at.checked_add(1)?;
+                if stored && Self::empty_later_handler(fields[at]) {
+                    at += Self::EXTRA_WIDTH;
+                    continue;
+                }
                 let later = fields.get(code)?.trim().parse::<usize>().ok()?;
-                let cleared =
-                    stored && count == 1 && crate::is_cleared_after(fields[at], fields[code]);
-                if later >= later_types || (change_and_validate && later != 1 && !cleared) {
+                if later >= later_types
+                    || (change_and_validate && (later != 1 || bindings.len() > later_start))
+                {
                     return None;
                 }
                 bindings.push(FormEventHandlerSlots {
@@ -244,5 +254,24 @@ fn only_a_stored_cleared_pair_can_follow_change_and_validate_with_code_zero() {
     assert!(FormEventCollectionSchema::stored(&record, 4).is_some());
     assert!(FormEventCollectionSchema::native(&record, 4).is_none());
     record[8] = r#""Named""#;
+    assert!(FormEventCollectionSchema::stored(&record, 4).is_none());
+}
+
+#[test]
+fn stored_empty_handlers_consume_pairs_without_using_a_live_slot() {
+    let mut record = [
+        "1", "event", "A", "1", "0", "event", "3", "3", r#""""#, "2", "B", "1",
+    ];
+    assert_eq!(
+        FormEventCollectionSchema::stored(&record, 4)
+            .unwrap()
+            .bindings()
+            .len(),
+        2
+    );
+    assert!(FormEventCollectionSchema::native(&record, 4).is_none());
+    assert!(FormEventCollectionSchema::stored(&record[..11], 4).is_none());
+    record[8] = "C";
+    record[9] = "1";
     assert!(FormEventCollectionSchema::stored(&record, 4).is_none());
 }
