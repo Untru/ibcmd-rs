@@ -246,11 +246,7 @@ fn write_edt_object_body(
         };
         let projected;
         let value = if let IrValue::StoredList(list) = value {
-            projected = list.project(
-                spec.id,
-                &format!("{}.{}", object.kind.xml_name(), object.name()),
-                resolver,
-            )?;
+            projected = list.project(spec.id, resolver)?;
             &projected
         } else {
             value

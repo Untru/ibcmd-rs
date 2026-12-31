@@ -953,25 +953,19 @@ pub trait RefResolver {
         self.allow_raw_unresolved_refs()
     }
 
-    /// Whether an object reference whose uuid has no name may be written as
-    /// the bare uuid. The export resolver narrows this to identities that do
-    /// not belong to a stored row it failed to name; everything else keeps
-    /// the database reference policy.
-    fn raw_object_ref_allowed(&self, _uuid: &str) -> bool {
-        self.allow_raw_unresolved_db_refs()
+    /// Whether the configuration provably has no object with this uuid: the
+    /// index that answers `name_of` has no name for it and the export proved
+    /// the identity absent from its inventory of stored rows. The default
+    /// resolver proves nothing, so an unresolved object stays an error.
+    fn absent_object(&self, _uuid: &str) -> bool {
+        false
     }
 
-    /// Whether a design-time type whose type id has no name may be written as
-    /// the `<type>.<value>` pair. The export resolver narrows this to a name
-    /// pass that named every stored row, because a failed row's generated
-    /// types are unknown.
-    fn raw_type_ref_allowed(&self, _type_id: &str) -> bool {
-        self.allow_raw_unresolved_db_refs()
+    /// Whether the configuration provably has no type with this type id. The
+    /// default resolver proves nothing, so an unknown type stays an error.
+    fn absent_type(&self, _type_id: &str) -> bool {
+        false
     }
-
-    /// Records one reference the projection writes as a bare identity instead
-    /// of a name. Only a diagnostic; the default resolver records nothing.
-    fn note_raw_reference(&self, _owner: &str, _field: &str, _uuid: &str) {}
 
     /// Whether an adopted tabular section inherits `LineNumberLength` when stored as `0`.
     fn inherits_tabular_line_length(&self, _ts_uuid: &str) -> bool {

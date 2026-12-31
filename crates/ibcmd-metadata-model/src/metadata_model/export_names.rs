@@ -157,7 +157,6 @@ impl NameIndex {
 
     /// Merges what several parallel builders collected; `self` wins.
     pub fn absorb(&mut self, other: NameIndex) {
-        self.absorb_raw_references(&other);
         for (name, definition) in other.type_definitions {
             self.type_definitions.entry(name).or_insert(definition);
         }
@@ -172,8 +171,6 @@ impl NameIndex {
                 self.insert_predefined(&owner, &uuid, &name);
             }
         }
-        self.unnamed_rows.extend(other.unnamed_rows);
-        self.name_pass_incomplete |= other.name_pass_incomplete;
     }
 }
 

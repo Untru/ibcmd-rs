@@ -3838,10 +3838,19 @@ fn dump_table_rows_with_options_mode(
             };
             let complete = plan.names_from_rows_alone(metadata_texts);
             field_rows = field_reference_rows(&plan, &rows);
+            // This route exports every row it was given, so its own ids are
+            // the whole inventory of the table.
+            let stored_rows = rows
+                .iter()
+                .map(|row| row.file_name.as_str())
+                .filter(|file_name| !file_name.contains('.'))
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
             match model_export::ModelExport::build(
                 plan,
                 &rows,
                 metadata_texts,
+                Some(&stored_rows),
                 &predefined_rows,
                 (!complete || foreign.is_some()).then_some(&legacy),
                 foreign,
@@ -5590,10 +5599,17 @@ fn dump_table_rows_streamed(
         let complete = plan.names_from_rows_alone(&index_metadata_texts);
         field_rows = field_reference_rows(&plan, &metadata_rows);
         let active_extension = extension::active();
+        // An unfiltered export fetched every descriptor row of the table, so
+        // its names prove what the configuration does not have. A selection
+        // fetched part of the rows and can prove nothing.
+        let stored_rows = selected_file_names
+            .is_empty()
+            .then_some(&metadata_file_names);
         let model = model_export::ModelExport::build(
             plan,
             &metadata_rows,
             &index_metadata_texts,
+            stored_rows,
             &predefined_rows,
             (!complete).then_some(&legacy),
             None,
@@ -6108,11 +6124,6 @@ fn dump_table_rows_streamed(
         }
         _ => None,
     };
-    // Every row is written now, so the references the export spelled as bare
-    // identities are all known. A note, not a failure: the export stays valid.
-    if let Some(model) = &model {
-        model.log_raw_references();
-    }
     Ok(DumpedTable {
         rows: manifests,
         failed_rows: Vec::new(),

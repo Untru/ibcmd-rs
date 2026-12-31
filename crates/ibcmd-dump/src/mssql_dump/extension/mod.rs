@@ -1885,6 +1885,7 @@ pub fn read_base_descriptor_sources(
             plan,
             &rows,
             &texts,
+            None,
             &predefined_rows,
             (!complete).then_some(&legacy),
             None,

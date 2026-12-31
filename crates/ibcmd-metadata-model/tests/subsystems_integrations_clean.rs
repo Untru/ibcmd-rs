@@ -1253,7 +1253,7 @@ fn stored_subsystem_projects_late_children_and_renamed_content() {
 fn subsystem_content_keeps_uuid_of_a_deleted_object() -> anyhow::Result<()> {
     let sub_id = "11111111-1111-4111-8111-111111111101";
     let known_id = "11111111-1111-4111-8111-111111111102";
-    let gone_id = "e409bb6a-585a-4c31-be3b-f8e345c25269";
+    let gone_id = "30000000-0000-4000-8000-000000000009";
     let dtr = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID;
     let sub_col = ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
     let header = format!(r#"{{0,{{0,0,{sub_id}}},"Root",{{0}},""}}"#);
@@ -1267,8 +1267,12 @@ fn subsystem_content_keeps_uuid_of_a_deleted_object() -> anyhow::Result<()> {
     for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
         let (_, prepared) = DeferredDescriptor::prepare("Subsystem", &row, profile.xml_version())
             .expect("subsystem descriptor");
+        // The export covers an empty inventory, so both identities are
+        // provably absent from it: the known one has a name, the gone one does
+        // not and no stored row carries it.
         let mut names = NameIndex::default();
         names.insert_name(known_id, "CommonModule.Known");
+        names.set_absent_targets(Default::default(), true);
         let xml = prepared.render(&names)?;
         assert!(
             xml.contains(r#"<xr:Item xsi:type="xr:MDObjectRef">CommonModule.Known</xr:Item>"#),
@@ -1281,9 +1285,10 @@ fn subsystem_content_keeps_uuid_of_a_deleted_object() -> anyhow::Result<()> {
             "{xml}"
         );
 
-        // A stored row that failed the name pass must keep the refusal.
+        // A stored row that failed the name pass hides an object the export
+        // cannot rule out: the refusal stays.
         let mut failed = names.clone();
-        failed.mark_unnamed_row(gone_id);
+        failed.set_absent_targets([gone_id.to_owned()].into_iter().collect(), true);
         let error = prepared.render(&failed).unwrap_err();
         assert!(error.to_string().contains(gone_id), "{error}");
 
@@ -1298,15 +1303,10 @@ fn subsystem_content_keeps_uuid_of_a_deleted_object() -> anyhow::Result<()> {
             &resolver,
         )?;
         let back = encode_subsystem_row(&decoded, profile, &resolver)?;
-        let stored = String::from_utf8(serialize_row(&back))?;
-        assert!(
-            stored.contains(&format!(r#"{{"#",{dtr},{{1,{known_id}}}}}"#)),
-            "{stored}"
-        );
-        assert!(
-            stored.contains(&format!(r#"{{"#",{dtr},{{1,{gone_id}}}}}"#)),
-            "{stored}"
-        );
+        // Both identities are stored again, the known one and the absent one,
+        // in the same list the source row holds.
+        let fields = back.as_list().unwrap()[1].as_list().unwrap();
+        assert!(fields.contains(&parse_row(content.as_bytes())?), "{back:?}");
     }
     Ok(())
 }
@@ -1364,7 +1364,11 @@ fn constant_choice_parameter_keeps_absent_type_pair() -> anyhow::Result<()> {
         let row = encode_constant_row(&object, profile, &empty)?;
         let (_, prepared) = DeferredDescriptor::prepare("Constant", &row, profile.xml_version())
             .expect("constant descriptor");
-        let xml = prepared.render(&NameIndex::default())?;
+        // An empty inventory whose name pass named every row it covers: the
+        // type id is provably absent, so the pair is written.
+        let mut absent = NameIndex::default();
+        absent.set_absent_targets(Default::default(), true);
+        let xml = prepared.render(&absent)?;
         assert!(
             xml.contains(&format!(
                 r#"<app:value xsi:type="xr:DesignTimeRef">{pair}</app:value>"#
@@ -1374,7 +1378,7 @@ fn constant_choice_parameter_keeps_absent_type_pair() -> anyhow::Result<()> {
 
         // A failed name pass hides the generated types: the refusal stays.
         let mut failed = NameIndex::default();
-        failed.mark_name_pass_incomplete();
+        failed.set_absent_targets(Default::default(), false);
         let error = prepared.render(&failed).unwrap_err();
         assert!(
             error.to_string().contains("unknown design-time type"),

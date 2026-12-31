@@ -742,16 +742,12 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
         self.0.raw_unresolved_refs()
     }
 
-    fn raw_object_ref_allowed(&self, uuid: &str) -> bool {
-        self.0.raw_unresolved_refs() || !self.0.row_has_no_name(uuid)
+    fn absent_object(&self, uuid: &str) -> bool {
+        self.0.absent_object(uuid)
     }
 
-    fn raw_type_ref_allowed(&self, _type_id: &str) -> bool {
-        self.0.raw_unresolved_refs() || !self.0.name_pass_incomplete()
-    }
-
-    fn note_raw_reference(&self, owner: &str, field: &str, uuid: &str) {
-        self.0.note_raw_reference(owner, field, uuid);
+    fn absent_type(&self, type_id: &str) -> bool {
+        self.0.absent_type(type_id)
     }
 
     fn inherits_tabular_line_length(&self, ts_uuid: &str) -> bool {

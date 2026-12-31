@@ -139,25 +139,19 @@ impl StoredList {
         Ok(())
     }
 
-    pub(crate) fn project(
-        &self,
-        field: FieldId,
-        owner: &str,
-        resolver: &dyn RefResolver,
-    ) -> Result<IrValue> {
-        // Only Subsystem.Content preserves an identity of an object that the
-        // configuration no longer has. Every other retained list keeps the
-        // database reference policy.
-        let raw_object_refs = field == ibcmd_format_schema::subsystem::F_CONTENT;
+    pub(crate) fn project(&self, field: FieldId, resolver: &dyn RefResolver) -> Result<IrValue> {
+        // `Subsystem.Content` keeps the identity of an object the configuration
+        // no longer has; an absent `CommonAttribute.Content` entry is dropped.
+        // Every other retained list keeps the database reference policy.
+        let subsystem_content = field == ibcmd_format_schema::subsystem::F_CONTENT;
+        // A nil identity names nothing and is never "absent".
+        let absent = |id: &str| !id.is_empty() && id != NIL_UUID && resolver.absent_object(id);
         let name = |id: &str| -> Result<String> {
             if id.is_empty() {
                 return Ok(String::new());
             }
-            let raw_allowed = raw_object_refs && resolver.raw_object_ref_allowed(id);
+            let raw_allowed = subsystem_content && absent(id);
             let name = resolve_name_or_raw_when(id, resolver, raw_allowed)?;
-            if raw_allowed && is_uuid(&name) && name != NIL_UUID {
-                resolver.note_raw_reference(owner, field.0, id);
-            }
             if matches!(
                 field,
                 common_attribute::F_DATA_SEPARATION_USE | common_attribute::F_DATA_SEPARATION_VALUE
@@ -178,7 +172,10 @@ impl StoredList {
                 }
             }
             IrValue::CommonAttributeContent(entries) => {
-                for entry in entries {
+                // The platform drops an entry whose metadata object is absent
+                // and keeps every other one, so only the metadata decides.
+                entries.retain(|entry| !absent(&entry.metadata));
+                for entry in entries.iter_mut() {
                     entry.metadata = name(&entry.metadata)?;
                     entry.conditional_separation = name(&entry.conditional_separation)?;
                 }
@@ -200,4 +197,65 @@ pub(crate) fn child_names<'a>(
         return crate::brace_codec::subsystem_child_names(object, resolver).map(Cow::Owned);
     }
     Ok(Cow::Borrowed(&object.child_names))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::CommonAttributeContentItemIr;
+
+    const KEPT: &str = "11111111-1111-4111-8111-111111111111";
+    const GONE: &str = "22222222-2222-4222-8222-222222222222";
+
+    /// An index that knows `KEPT` and proves `GONE` absent.
+    struct Absent;
+
+    impl RefResolver for Absent {
+        fn name_of(&self, uuid: &str) -> Option<&str> {
+            (uuid == KEPT).then_some("Catalog.Kept")
+        }
+        fn uuid_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn absent_object(&self, uuid: &str) -> bool {
+            uuid == GONE
+        }
+    }
+
+    fn content(entries: Vec<CommonAttributeContentItemIr>) -> StoredList {
+        StoredList {
+            value: Box::new(IrValue::CommonAttributeContent(entries)),
+            wrapper: Wrapper::CommonAttribute(0),
+        }
+    }
+
+    fn item(metadata: &str) -> CommonAttributeContentItemIr {
+        CommonAttributeContentItemIr {
+            metadata: metadata.to_owned(),
+            use_mode: "Use".to_owned(),
+            conditional_separation: String::new(),
+        }
+    }
+
+    /// The platform drops an entry whose metadata object is absent and keeps
+    /// every other one; the entry's own conditional separation is not read
+    /// then. A kept entry whose separation is absent still refuses (#1646).
+    #[test]
+    fn common_attribute_content_drops_an_absent_entry() -> Result<()> {
+        let projected =
+            content(vec![item(KEPT), item(GONE)]).project(common_attribute::F_CONTENT, &Absent)?;
+        let IrValue::CommonAttributeContent(entries) = projected else {
+            bail!("expected the content list, got {projected:?}");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].metadata, "Catalog.Kept");
+
+        let mut separated = item(KEPT);
+        separated.conditional_separation = GONE.to_owned();
+        let error = content(vec![separated])
+            .project(common_attribute::F_CONTENT, &Absent)
+            .unwrap_err();
+        assert!(error.to_string().contains(GONE), "{error}");
+        Ok(())
+    }
 }

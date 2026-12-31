@@ -213,7 +213,8 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
             }
         }
         let start = Instant::now();
-        let model = ModelExport::build(plan, &rows, &texts, &items, None, None, None).unwrap();
+        let model =
+            ModelExport::build(plan, &rows, &texts, None, &items, None, None, None).unwrap();
         index += start.elapsed();
         let start = Instant::now();
         let raw = rows

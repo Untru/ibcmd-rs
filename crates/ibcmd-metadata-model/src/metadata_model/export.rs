@@ -71,35 +71,23 @@ pub struct NameIndex {
     /// Any object or type UUID known to the extended configuration, used to
     /// refuse cross-owner base enum values instead of printing raw pairs.
     base_known_ids: HashSet<String>,
-    /// Stored rows the name pass could not name. A reference to such a row may
-    /// not be written as a bare uuid: its identity exists but its name was
-    /// lost, which is this exporter's own reading failure.
-    unnamed_rows: HashSet<String>,
-    /// Some stored row failed the name pass, so its generated types are
-    /// unknown. A type id with no name may then belong to that row.
-    name_pass_incomplete: bool,
-    /// References this export wrote as bare identities, with the first places
-    /// for the after-export warning. Shared with the clones the export makes
-    /// of this index, so every write is counted once in the original.
-    raw_references: std::sync::Arc<std::sync::Mutex<RawReferences>>,
+    /// What this export proves about identities the index could not name,
+    /// built from the inventory of stored rows. `None` keeps every unresolved
+    /// reference an error, as before #1646.
+    absent_targets: Option<AbsentTargets>,
 }
 
-#[derive(Debug, Default, Clone)]
-struct RawReferences {
-    count: usize,
-    places: Vec<(String, String, String)>,
-}
-
-impl RawReferences {
-    const PLACES: usize = 5;
-
-    fn note(&mut self, owner: &str, field: &str, uuid: &str) {
-        self.count += 1;
-        if self.places.len() < Self::PLACES {
-            self.places
-                .push((owner.to_owned(), field.to_owned(), uuid.to_owned()));
-        }
-    }
+/// The stored rows an export covers and whether the name pass read all of
+/// them. A reference is provably absent only against this inventory: the row
+/// that would carry it is not here, and no row failed to name itself.
+#[derive(Debug, Clone, Default)]
+pub struct AbsentTargets {
+    /// Every stored row id of the exported table, dotless descriptor rows and
+    /// body rows alike.
+    rows: HashSet<String>,
+    /// Whether every stored descriptor row got a name and its generated types
+    /// in the name pass. A row we failed to read hides types we cannot know.
+    name_pass_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +197,23 @@ impl NameIndex {
         }
     }
 
+    /// The index of a source tree that a row is exported *for comparison
+    /// with*: the tree is the authority, so an identity the tree does not hold
+    /// is written as itself, the way the source file holds it, and a real
+    /// mismatch is reported by the comparison instead of stopping the export
+    /// (#1646).
+    pub fn from_comparison_index(index: &ConfigIndex) -> Self {
+        let mut names = Self::from_config_index(index);
+        let rows = index
+            .objects_by_uuid
+            .keys()
+            .chain(index.children.values())
+            .cloned()
+            .collect();
+        names.set_absent_targets(rows, true);
+        names
+    }
+
     /// Enables raw-UUID fallback for unresolved object/form references (used
     /// when exporting a configuration extension whose references point into the
     /// extended configuration).
@@ -220,60 +225,44 @@ impl NameIndex {
         self.raw_unresolved_refs
     }
 
-    /// Records a stored row the name pass could not name. An object reference
-    /// to this uuid must keep failing instead of becoming a silent raw uuid.
-    pub fn mark_unnamed_row(&mut self, id: &str) {
-        self.unnamed_rows.insert(id.to_ascii_lowercase());
+    /// Switches on the proof that an unresolved identity is absent: the export
+    /// covers `rows`, and `name_pass_complete` says every stored descriptor row
+    /// of that inventory got a name and its generated types. Without this call
+    /// an unresolved reference stays an error.
+    pub fn set_absent_targets(&mut self, rows: HashSet<String>, name_pass_complete: bool) {
+        self.absent_targets = Some(AbsentTargets {
+            rows: rows.into_iter().map(|id| id.to_ascii_lowercase()).collect(),
+            name_pass_complete,
+        });
     }
 
-    /// Records that some stored row failed the name pass: its generated types
-    /// are unknown, so no type id may be written as a raw pair.
-    pub fn mark_name_pass_incomplete(&mut self) {
-        self.name_pass_incomplete = true;
+    /// Whether the configuration provably has no object with this uuid: the
+    /// index has no name for it and no stored row of the export carries it.
+    pub(crate) fn absent_object(&self, uuid: &str) -> bool {
+        let Some(targets) = &self.absent_targets else {
+            return false;
+        };
+        let uuid = uuid.to_ascii_lowercase();
+        !self.has_name(&uuid) && !targets.rows.contains(&uuid)
     }
 
-    /// Whether a stored row with this uuid got no name.
-    pub(crate) fn row_has_no_name(&self, uuid: &str) -> bool {
-        self.unnamed_rows.contains(&uuid.to_ascii_lowercase())
+    /// Whether the configuration provably has no type with this id: the index
+    /// knows it in no form and every stored row named its generated types.
+    pub(crate) fn absent_type(&self, type_id: &str) -> bool {
+        let Some(targets) = &self.absent_targets else {
+            return false;
+        };
+        let type_id = type_id.to_ascii_lowercase();
+        targets.name_pass_complete && !self.knows_type(&type_id)
     }
 
-    /// Whether any stored row failed the name pass.
-    pub(crate) fn name_pass_incomplete(&self) -> bool {
-        self.name_pass_incomplete
-    }
-
-    /// Records a reference this export wrote as a bare identity. The caller
-    /// has already established that the raw form is permitted.
-    pub fn note_raw_reference(&self, owner: &str, field: &str, uuid: &str) {
-        if let Ok(mut log) = self.raw_references.lock() {
-            log.note(owner, field, uuid);
-        }
-    }
-
-    /// (how many references were written as bare identities, the first places
-    /// as `(owner, field, uuid)`).
-    pub fn raw_references(&self) -> (usize, Vec<(String, String, String)>) {
-        self.raw_references
-            .lock()
-            .map(|log| (log.count, log.places.clone()))
-            .unwrap_or_default()
-    }
-
-    /// Merges another builder's raw-reference log into this one. A clone that
-    /// already shares this log is skipped, so nothing is counted twice.
-    pub(crate) fn absorb_raw_references(&mut self, other: &NameIndex) {
-        if std::sync::Arc::ptr_eq(&self.raw_references, &other.raw_references) {
-            return;
-        }
-        let (count, places) = other.raw_references();
-        if let Ok(mut log) = self.raw_references.lock() {
-            log.count += count;
-            for place in places {
-                if log.places.len() < RawReferences::PLACES {
-                    log.places.push(place);
-                }
-            }
-        }
+    /// A type id in any spelling this index holds: a generated type, an
+    /// explicit override, or an extended configuration owner or enum type.
+    fn knows_type(&self, type_id: &str) -> bool {
+        self.types.contains_key(type_id)
+            || self.type_overrides.contains_key(type_id)
+            || self.base_design_time_owners.contains_key(type_id)
+            || self.base_enum_types.contains_key(type_id)
     }
 
     #[doc(hidden)]

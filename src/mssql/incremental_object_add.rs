@@ -604,7 +604,7 @@ pub(super) fn try_stage_new_objects(
         }
 
         let compat = compat_from_packed(cfg_facts.compatibility);
-        let shared_names = NameIndex::from_config_index(&context.descriptors.index);
+        let shared_names = NameIndex::from_comparison_index(&context.descriptors.index);
         for (candidate, plain, bsl_bodies) in &verify_descriptors {
             if !plain.is_empty() {
                 let candidate_version = source_xml_version_from_bytes(&candidate.raw_xml)?
