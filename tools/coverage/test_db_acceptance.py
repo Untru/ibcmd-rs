@@ -174,12 +174,15 @@ class AcceptanceTests(unittest.TestCase):
     def test_pending_sql_keeps_files_out_of_generic_cleanup(self):
         ledger = {}
         with patch.object(driver, "free_space", return_value=({"v": 2**34}, {"v": 0})), \
+                patch.dict("sys.modules", psutil=Mock()), \
                 patch.object(Path, "mkdir"), patch.object(Path, "lstat"), \
                 patch.object(driver, "remove_work") as remove:
             with driver.workspace(self.work, "token", ledger, 1):
                 ledger["sql_pending"] = True
             remove.assert_not_called()
         self.assertEqual(ledger["status"], "blocked")
+        # The SQL guard's own invariant name is what the ledger records.
+        self.assertEqual(ledger["error"], "SQL cleanup unverified")
         self.assertIn("after", ledger)
 
     def test_extension_validates_catalog_links_before_opening_a_database(self):
