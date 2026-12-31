@@ -54,6 +54,7 @@
 //! * **Flags**: `setForNewObjects` and `setForAttributesByDefault` are `1` or
 //!   `4294967295`, `independentRightsOfChildObjects` is `1` or `0`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
@@ -222,8 +223,9 @@ pub fn source_input_matches(
         ));
     }
     let mut expected = parse_rights_xml(expected)?;
+    apply_rights_dialect(&mut expected, source, false)?;
     let mut actual = parse_rights_xml(actual)?;
-    // Compare the parsed rights after each document has applied its own dialect.
+    // The readback must already contain exactly the printable rights.
     actual.profile = expected.profile;
     expected.objects = collapse_nonprinting_objects(std::mem::take(&mut expected.objects));
     expected
@@ -443,11 +445,92 @@ fn source_envelope_supported(xml: &[u8]) -> bool {
     }
 }
 
+fn apply_rights_dialect(
+    document: &mut RightsDocument,
+    source: &dyn RoleRightsSource,
+    warn: bool,
+) -> Result<(), RoleRightsRefusal> {
+    for object in &mut document.objects {
+        if omit_configuration_rights(
+            &object.name,
+            object.rights.iter().map(|right| right.name.as_str()),
+            Some(document.profile),
+            || source.is_adopted_object(&object.name),
+            warn,
+        )? {
+            object
+                .rights
+                .retain(|right| !CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()));
+        }
+    }
+    Ok(())
+}
+
+// Native imports discard these rights on a main root in 2.20/2.21 and
+// on a common form in 2.22. No such measurement covers adopted objects.
+pub(super) fn omit_configuration_rights<'a>(
+    object: &str,
+    names: impl Iterator<Item = &'a str>,
+    profile: Option<ProfileId>,
+    adopted: impl FnOnce() -> Result<bool, String>,
+    warn: bool,
+) -> Result<bool, RoleRightsRefusal> {
+    let mut rights = names
+        .filter(|name| CONFIGURATION_RIGHTS_222.contains(name))
+        .peekable();
+    let Some(&first) = rights.peek() else {
+        return Ok(false);
+    };
+    let detail = || format!("{first} on {object}");
+    let profile =
+        profile.ok_or_else(|| RoleRightsRefusal::new("missing Rights version", detail()))?;
+    if adopted().map_err(|reason| {
+        RoleRightsRefusal::new("unresolved adoption", format!("{}: {reason}", detail()))
+    })? {
+        return Err(RoleRightsRefusal::new(
+            "unsupported adopted Configuration right",
+            detail(),
+        ));
+    }
+    if is_configuration_root(object) {
+        if profile == ProfileId::V8_5_4 {
+            return Ok(false);
+        }
+    } else if profile != ProfileId::V8_5_4
+        || object.split('.').next() != Some(ibcmd_schema::metadata_kind::COMMON_FORM_KIND)
+        || !is_top_level_object(object)
+    {
+        return Err(RoleRightsRefusal::new(
+            "unsupported Configuration right",
+            detail(),
+        ));
+    }
+    if warn {
+        for right in rights {
+            eprintln!(
+                "warning: Rights.xml {} ignores {right} on {object}",
+                profile.xml_version()
+            );
+        }
+    }
+    Ok(true)
+}
+
 /// Compiles an already parsed `Rights.xml`.
 pub fn write_role_rights_document(
     document: &RightsDocument,
     source: &dyn RoleRightsSource,
 ) -> Result<WrittenRoleRights, RoleRightsRefusal> {
+    let mut input = Cow::Borrowed(document);
+    if document.objects.iter().any(|object| {
+        object
+            .rights
+            .iter()
+            .any(|right| CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()))
+    }) {
+        apply_rights_dialect(input.to_mut(), source, true)?;
+    }
+    let document = input.as_ref();
     // Objects whose right list renders empty are not stored and not printed
     // again: the row's object table cannot carry a `{0,<uuid>}` entry with no
     // rights (the exporter refuses it), and it holds no grant to lose. The
@@ -617,16 +700,6 @@ fn write_object_rights(
                 object.name.clone(),
             ));
         }
-        if adopted
-            && rights
-                .iter()
-                .any(|(name, ..)| CONFIGURATION_RIGHTS_222.contains(name))
-        {
-            return Err(RoleRightsRefusal::new(
-                "unsupported adopted Configuration right",
-                object.name.clone(),
-            ));
-        }
         rights = with_configuration_mode_rights(rights, document, adopted).map_err(|detail| {
             RoleRightsRefusal::new(
                 "Configuration rights out of the platform order",
@@ -730,17 +803,18 @@ fn restriction_field(
 pub(super) fn rights_profile(
     root: &quick_xml::events::BytesStart<'_>,
     decoder: quick_xml::encoding::Decoder,
-) -> Result<ProfileId, String> {
+) -> Result<Option<ProfileId>, String> {
     let Some(attribute) = root
         .try_get_attribute(ibcmd_schema::role_rights::SOURCE_VERSION_ATTRIBUTE)
         .map_err(|error| error.to_string())?
     else {
-        return Ok(ProfileId::V8_3_27);
+        return Ok(None);
     };
     let version = attribute
         .decode_and_unescape_value(decoder)
         .map_err(|error| error.to_string())?;
     ProfileId::from_xml_version(&version)
+        .map(Some)
         .ok_or_else(|| format!("unsupported Rights version {version}"))
 }
 
@@ -1087,6 +1161,7 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
     let mut text = String::new();
     let mut flags = [None::<bool>; 3];
     let mut document = RightsDocument::default();
+    let mut profile = None;
     let mut object = None::<RightsObject>;
     let mut right = None::<RightsRight>;
     let mut value_seen = false;
@@ -1145,8 +1220,8 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
             match (parent.as_slice(), local.as_str()) {
                 ([], "Rights") => {
                     if let Event::Start(root) | Event::Empty(root) = &event {
-                        document.profile =
-                            rights_profile(root, reader.decoder()).map_err(refuse)?;
+                        profile = rights_profile(root, reader.decoder()).map_err(refuse)?;
+                        document.profile = profile.unwrap_or(ProfileId::V8_3_27);
                     }
                 }
                 (
@@ -1299,16 +1374,22 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
                     .push(right);
             }
             (["Rights"], "object") => {
-                let mut object = object
+                let object = object
                     .take()
                     .ok_or_else(|| refuse("unbalanced object".into()))?;
                 if object.name.is_empty() {
                     return Err(refuse("object without a name".into()));
                 }
-                if document.profile != ProfileId::V8_5_4 || !is_configuration_root(&object.name) {
-                    object
+                if profile.is_none()
+                    && let Some(right) = object
                         .rights
-                        .retain(|right| !CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()));
+                        .iter()
+                        .find(|right| CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()))
+                {
+                    return Err(refuse(format!(
+                        "missing Rights version for {} on {}",
+                        right.name, object.name
+                    )));
                 }
                 document.objects.push(object);
             }
@@ -1857,6 +1938,10 @@ mod tests {
                         let xml = rights_document(&object_block(object, name, !flag))
                             .replace("2.20", version);
                         let stored = version == "2.22" && object == "Configuration.C";
+                        if object == "CommonForm.F" && version != "2.22" {
+                            assert!(write_role_rights(xml.as_bytes(), &Fixed).is_err());
+                            continue;
+                        }
                         let row = write_role_rights(xml.as_bytes(), &Fixed).unwrap();
                         assert_eq!(String::from_utf8(row.plain).unwrap().contains(uuid), stored);
                     }
@@ -1869,6 +1954,72 @@ mod tests {
         format!(
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Rights xmlns=\"http://v8.1c.ru/8.2/roles\" version=\"2.20\">\r\n\t<setForNewObjects>false</setForNewObjects>\r\n\t<setForAttributesByDefault>true</setForAttributesByDefault>\r\n\t<independentRightsOfChildObjects>false</independentRightsOfChildObjects>\r\n{objects}</Rights>"
         )
+    }
+
+    struct Extension;
+
+    impl RoleRightsSource for Extension {
+        fn metadata_object_uuid(&self, reference: &str) -> Result<String, String> {
+            Fixed.metadata_object_uuid(reference)
+        }
+
+        fn declared_field_uuid(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        fn is_adopted_object(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn configuration_rights_require_a_measured_target_before_omission() {
+        let object = "Configuration.C";
+        let empty = rights_document("");
+        for right in CONFIGURATION_RIGHTS_222 {
+            let xml = rights_document(&object_block(object, right, true));
+            for version in ["2.20", "2.21", "2.22", ""] {
+                let input = if version.is_empty() {
+                    xml.replace(r#" version="2.20""#, "")
+                } else {
+                    xml.replace("2.20", version)
+                };
+                let bytes = input.as_bytes();
+                let check = |error: RoleRightsRefusal| {
+                    assert!(error.detail.contains(object), "{error}");
+                    assert!(error.detail.contains(right), "{error}");
+                };
+                check(write_role_rights(bytes, &Extension).unwrap_err());
+                check(source_input_matches(bytes, empty.as_bytes(), &Extension).unwrap_err());
+                if version.is_empty() {
+                    check(write_role_rights(bytes, &Fixed).unwrap_err());
+                    check(source_input_matches(bytes, empty.as_bytes(), &Fixed).unwrap_err());
+                    continue;
+                }
+                let written = write_role_rights(bytes, &Fixed).unwrap();
+                let omitted = version != "2.22";
+                assert_eq!(
+                    source_input_matches(bytes, empty.as_bytes(), &Fixed).unwrap(),
+                    omitted
+                );
+                if omitted {
+                    let baseline = empty.replace("2.20", version);
+                    assert_eq!(
+                        written.plain,
+                        write_role_rights(baseline.as_bytes(), &Fixed)
+                            .unwrap()
+                            .plain
+                    );
+                } else {
+                    let uuid = role_right_uuid(right).unwrap();
+                    assert!(
+                        String::from_utf8(written.plain)
+                            .unwrap()
+                            .contains(&format!(",{uuid},1"))
+                    );
+                }
+            }
+        }
     }
 
     #[test]
