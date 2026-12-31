@@ -940,20 +940,30 @@ struct MoxelSourceFontMap {
 }
 
 impl MoxelSourceFontMap {
-    fn try_new(spreadsheet: &MoxelSpreadsheet, source_body_offset: usize) -> Option<Self> {
-        let font_count = spreadsheet.fonts.len();
-        if font_count < 2
-            || !spreadsheet.fonts.iter().all(|font| {
+    // Sparse reconstruction permutes both fonts and format references.
+    // It only applied to complete Absolute runs before template scale
+    // expansion. A masked scale must not make a run eligible.
+    fn eligible(fonts: &[MoxelFont], has_masked_scale: bool) -> bool {
+        !has_masked_scale
+            && fonts.len() >= 2
+            && fonts.iter().all(|font| {
                 font.kind == "Absolute"
                     && font.ref_name.is_none()
                     && font.face_name.is_some()
                     && font.height.is_some()
                     && font.scale.is_some()
             })
-        {
+    }
+
+    fn try_new(
+        spreadsheet: &MoxelSpreadsheet,
+        source_body_offset: usize,
+        has_masked_scale: bool,
+    ) -> Option<Self> {
+        if !Self::eligible(&spreadsheet.fonts, has_masked_scale) {
             return None;
         }
-
+        let font_count = spreadsheet.fonts.len();
         let mut seen = vec![false; font_count];
         let mut output_to_source = Vec::with_capacity(font_count);
         let format_indices = if source_body_offset > 0 {
@@ -2466,7 +2476,7 @@ fn parse_moxel_spreadsheet_fields(
         }
     }
     compact_moxel_empty_row_ranges(&mut rows);
-    let fonts = parse_moxel_fonts_with_scale(&fields, object_refs, font_scale);
+    let (fonts, has_masked_scale) = parse_moxel_fonts_with_scale(&fields, object_refs, font_scale);
     let pictures =
         parse_moxel_pictures_with_standard_names(&fields, object_refs, standard_picture_name);
     let style_refs = parse_moxel_style_refs(&fields, object_refs);
@@ -3160,7 +3170,7 @@ fn parse_moxel_spreadsheet_fields(
     };
     if sparse_source_format_refs
         && let Some(source_font_map) =
-            MoxelSourceFontMap::try_new(&spreadsheet, sparse_body_source_offset)
+            MoxelSourceFontMap::try_new(&spreadsheet, sparse_body_source_offset, has_masked_scale)
     {
         remap_moxel_source_fonts(&source_font_map, &mut spreadsheet);
     }
@@ -5262,16 +5272,17 @@ pub fn parse_moxel_fonts(
     fields: &[&str],
     object_refs: &BTreeMap<String, String>,
 ) -> Vec<MoxelFont> {
-    parse_moxel_fonts_with_scale(fields, object_refs, AbsoluteFontScale::PreserveMask)
+    parse_moxel_fonts_with_scale(fields, object_refs, AbsoluteFontScale::PreserveMask).0
 }
 
 fn parse_moxel_fonts_with_scale(
     fields: &[&str],
     object_refs: &BTreeMap<String, String>,
     policy: AbsoluteFontScale,
-) -> Vec<MoxelFont> {
+) -> (Vec<MoxelFont>, bool) {
     let shapes = root_shapes(fields);
-    fields
+    let mut has_masked_scale = false;
+    let fonts = fields
         .iter()
         .enumerate()
         // Legacy absolute descriptors start with 6, current descriptors with 7.
@@ -5280,15 +5291,13 @@ fn parse_moxel_fonts_with_scale(
                 shape.leads_with(7) || shape.leads_with(6)
             })
         })
-        .filter_map(|(_, field)| match policy {
-            AbsoluteFontScale::Stored | AbsoluteFontScale::OmitDefault => {
-                parse_moxel_font(field, object_refs)
-            }
-            AbsoluteFontScale::PreserveMask | AbsoluteFontScale::ExternalExplicit => {
-                parse_masked_font(field, object_refs)
-            }
+        .filter_map(|(_, field)| {
+            let (font, masked) = parse_font_record(field, object_refs, policy)?;
+            has_masked_scale |= masked;
+            Some(font)
         })
-        .collect()
+        .collect();
+    (fonts, has_masked_scale)
 }
 
 /// Member-mask bits of a MOXCEL font descriptor.
@@ -5354,6 +5363,24 @@ mod native_font_tests {
             xml("{7,3,2,95,1,100}"),
             Some("\t<font height=\"9.5\" kind=\"AutoFont\"/>\r\n".to_owned())
         );
+    }
+
+    #[test]
+    fn sparse_font_remapping_still_excludes_masked_absolute_runs() {
+        let records = [
+            r#"{7,0,575,90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100}"#,
+            r#"{7,0,575,90,0,0,0,400,0,0,0,0,0,0,0,0,"Tahoma",1,100}"#,
+            r#"{7,0,63,90,0,0,0,400,0,0,0,0,0,0,0,0,"Verdana",1,110}"#,
+        ];
+        for policy in [AbsoluteFontScale::Stored, AbsoluteFontScale::OmitDefault] {
+            let (fonts, masked) = parse_moxel_fonts_with_scale(&records, &BTreeMap::new(), policy);
+            assert_eq!(fonts.len(), 3);
+            assert_eq!(fonts[2].scale, Some(110));
+            assert!(!MoxelSourceFontMap::eligible(&fonts, masked));
+            let (explicit, masked) =
+                parse_moxel_fonts_with_scale(&records[..2], &BTreeMap::new(), policy);
+            assert!(MoxelSourceFontMap::eligible(&explicit, masked));
+        }
     }
 
     #[test]
@@ -5527,25 +5554,26 @@ pub fn moxel_system_font_index(reference: &str) -> Option<&'static str> {
 // Charts, embedded sheets and standalone decoders keep their previous XML
 // until the template measurements are confirmed for those surfaces.
 fn parse_masked_font(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelFont> {
-    parse_font_record(text, object_refs, AbsoluteFontScale::PreserveMask)
+    parse_font_record(text, object_refs, AbsoluteFontScale::PreserveMask).map(|(font, _)| font)
 }
 
 pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelFont> {
-    parse_font_record(text, object_refs, AbsoluteFontScale::Stored)
+    parse_font_record(text, object_refs, AbsoluteFontScale::Stored).map(|(font, _)| font)
 }
 
 fn parse_font_record(
     text: &str,
     object_refs: &BTreeMap<String, String>,
     policy: AbsoluteFontScale,
-) -> Option<MoxelFont> {
+) -> Option<(MoxelFont, bool)> {
     let fields = split_1c_braced_fields(text, 0)?;
     let legacy_absolute = match fields.first()?.trim() {
         "6" if fields.len() == 18 && fields[1].trim() == "0" && fields[17].trim() == "1" => true,
         "7" => false,
         _ => return None,
     };
-    match fields.get(1)?.trim() {
+    let mut masked_scale = false;
+    let font = match fields.get(1)?.trim() {
         // AutoFont omits the reference field. Preserve the empty profile and
         // the native height-only member mask; other profiles stay unsupported.
         "3" => {
@@ -5592,6 +5620,8 @@ fn parse_font_record(
             let mask = fields.get(2)?.trim().parse::<usize>().ok()?;
             let height_raw = fields.get(3)?.trim().parse::<usize>().ok()?;
             let weight = fields.get(7)?.trim().parse::<usize>().ok()?;
+            masked_scale =
+                !legacy_absolute && mask == MOXCEL_FONT_KNOWN_MASK & !(1 << MOXCEL_FONT_SCALE_BIT);
             Some(MoxelFont {
                 ref_name: None,
                 face_name: Some(parse_1c_string(fields.get(16)?)?),
@@ -5603,8 +5633,11 @@ fn parse_font_record(
                 kind: "Absolute",
                 scale: if legacy_absolute {
                     Some(100)
-                } else if policy == AbsoluteFontScale::PreserveMask
-                    && mask == MOXCEL_FONT_KNOWN_MASK & !(1 << MOXCEL_FONT_SCALE_BIT)
+                } else if masked_scale
+                    && matches!(
+                        policy,
+                        AbsoluteFontScale::PreserveMask | AbsoluteFontScale::ExternalExplicit
+                    )
                 {
                     None
                 } else {
@@ -5691,7 +5724,8 @@ fn parse_font_record(
             })
         }
         _ => None,
-    }
+    }?;
+    Some((font, masked_scale))
 }
 
 pub fn format_moxel_font_height(raw_height: usize) -> String {

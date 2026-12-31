@@ -3945,7 +3945,7 @@ fn dump_table_rows_with_options_mode(
                 AbsoluteFontScale::PreserveMask
             }
         } else {
-            template_font_scale(mode.as_deref())
+            template_font_scale(metadata_texts, source_version)
         },
         form_compatibility: form_compatibility_from_texts(metadata_texts, source_version),
     };
@@ -5808,7 +5808,7 @@ fn dump_table_rows_streamed(
         body_owners: &body_owners,
         configuration_module_groups: &configuration_module_groups,
         forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(mode.as_deref()),
-        template_font_scale: template_font_scale(mode.as_deref()),
+        template_font_scale: template_font_scale(&index_metadata_texts, source_version),
         form_compatibility: form_compatibility_from_texts(&index_metadata_texts, source_version),
     };
 

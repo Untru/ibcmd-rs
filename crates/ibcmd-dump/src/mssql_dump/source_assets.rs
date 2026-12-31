@@ -3648,8 +3648,8 @@ mod mxl_source_asset_tests {
 
     #[test]
     fn absolute_template_font_scale_follows_configuration_mode() {
+        use super::super::template_font_scale;
         use super::super::tests::configuration_properties_row;
-        use super::super::{configuration_compatibility_mode_from_texts, template_font_scale};
         use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
         use ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body;
         use ibcmd_compiler_families::compiler::families::native::deflate_bytes;
@@ -3671,22 +3671,22 @@ mod mxl_source_asset_tests {
                 let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
                 let blob = deflate_bytes(plain.as_bytes()).unwrap();
                 for (version, stored, omit_default) in [
-                    (V2_20, "80100", true),
-                    (V2_21, "80100", true),
+                    (V2_20, "1", true),
+                    (V2_21, "1", true),
                     (V2_22, "80306", true),
                     (V2_20, "80307", false),
                     (V2_21, "80307", false),
                     (V2_22, "80307", false),
+                    (V2_20, "80316", false),
                     (V2_20, "0", false),
                 ] {
                     let root = configuration_properties_row(68, 61, &[(26, stored)]);
-                    let mode = configuration_compatibility_mode_from_texts(&[root], version);
                     let xml = extract_moxel_source_asset_xml(
                         &blob,
                         &BTreeMap::new(),
                         &BTreeMap::new(),
                         MoxelChartSeriesAutomaticName::Stored,
-                        template_font_scale(mode.as_deref()),
+                        template_font_scale(&[root], version),
                         Path::new("Templates/Example/Ext/Template.xml"),
                     )
                     .unwrap();
@@ -3697,11 +3697,57 @@ mod mxl_source_asset_tests {
                     };
                     assert!(
                         xml.contains(&format!(r#"kind="Absolute"{suffix}/>"#)),
-                        "{mode:?} mask {mask} scale {scale}: {xml}"
+                        "mode {stored} mask {mask} scale {scale}: {xml}"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn template_scale_preserves_mixed_font_order_and_format_references() {
+        use ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body;
+        use ibcmd_compiler_families::compiler::families::native::deflate_bytes;
+
+        let source = r#"<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet">
+            <columns><size>4</size></columns>
+            <rowsItem><index>0</index><row>
+                <c><c><f>1</f></c></c><c><c><f>2</f></c></c>
+                <c><c><f>3</f></c></c><c><c><f>4</f></c></c>
+            </row></rowsItem>
+            <font faceName="Arial" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>
+            <font faceName="Tahoma" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>
+            <font faceName="Verdana" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute"/>
+            <font ref="style:TextFont" kind="StyleItem"/>
+            <format><font>0</font></format><format><font>1</font></format>
+            <format><font>2</font></format><format><font>3</font></format>
+        </document>"#;
+        let body = write_native_moxel_body(source.as_bytes(), None).unwrap();
+        assert_eq!(body.matches("{7,0,575,").count(), 2);
+        assert_eq!(body.matches("{7,0,63,").count(), 1);
+        let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
+        let blob = deflate_bytes(plain.as_bytes()).unwrap();
+        let export = |policy| {
+            extract_moxel_source_asset_xml(
+                &blob,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                MoxelChartSeriesAutomaticName::Stored,
+                policy,
+                Path::new("Templates/Example/Ext/Template.xml"),
+            )
+            .unwrap()
+        };
+        let original = export(AbsoluteFontScale::PreserveMask);
+        for name in ["Arial", "Tahoma", "Verdana", "style:TextFont"] {
+            assert!(original.contains(name), "{original}");
+        }
+        let implicit = original.replace(r#" scale="100""#, "");
+        assert_eq!(export(AbsoluteFontScale::OmitDefault), implicit);
+        assert_eq!(
+            export(AbsoluteFontScale::Stored),
+            implicit.replace(r#"kind="Absolute""#, r#"kind="Absolute" scale="100""#)
+        );
     }
 
     #[test]

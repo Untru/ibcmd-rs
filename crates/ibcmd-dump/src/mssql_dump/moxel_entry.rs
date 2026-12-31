@@ -99,10 +99,16 @@ pub fn try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
 
 // Native export reads the mode applied to the base. We use the mode of
 // the configuration being exported, including when it has not been applied.
-pub(super) fn template_font_scale(mode: Option<&str>) -> AbsoluteFontScale {
+// For extensions we use the extension's own mode when available. Native
+// behavior for extensions has not been measured.
+pub(super) fn template_font_scale(
+    rows: &[super::MetadataTextRow],
+    source_version: super::InfobaseConfigSourceVersion,
+) -> AbsoluteFontScale {
     use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 
-    if mode
+    if super::template_compatibility_mode_from_texts(rows, source_version)
+        .as_deref()
         .and_then(Compat::parse)
         .is_some_and(|mode| mode < Compat(8, 3, 7))
     {
