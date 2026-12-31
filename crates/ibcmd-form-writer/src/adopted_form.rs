@@ -243,44 +243,47 @@ pub(super) fn compile_adopted_form_body_with_inherited(
     let (own_xml, call_types) = without_adoption(xml)?;
     let anonymous_skeleton_services = anonymous_skeleton_services && split.is_none();
     let adopted = split.is_some() || descriptor_adopted;
-    let compile = |xml: &str, module| {
+    let compile = |xml: &str, module, snapshot: bool| {
+        let mut defaults = crate::RootPatchDefaults::for_adopted_form();
+        if snapshot {
+            defaults.command_layout = crate::CommandLayout::BaseSnapshot;
+        } else {
+            defaults = defaults.with_command_slots(xml.as_bytes(), adopted);
+        }
         if inherited_form.is_some() && !crate::form::load_8_5_1::is_xml_2_21_form(xml.as_bytes()) {
-            crate::compile_native_form_body_8_3_with_bindings(
+            defaults.anonymous_skeleton_services = anonymous_skeleton_services;
+            crate::compile_native_form_body_8_3_inner(
                 xml.as_bytes(),
                 module,
                 source,
                 items_root,
                 inherited_form,
-                anonymous_skeleton_services,
+                defaults,
             )
         } else {
-            crate::compile_native_form_body_ordinary(
+            crate::compile_native_form_body_ordinary_with_defaults(
                 xml.as_bytes(),
                 module,
                 source,
                 items_root,
-                adopted,
+                defaults,
             )
         }
     };
-    let own = compile(&own_xml, module_text)?;
+    let own = compile(&own_xml, module_text, false)?;
     let own = with_call_type_blocks(&own, &call_types)?;
     let Some((_, base_xml)) = split else {
         ibcmd_form_body::parse_form_body_plain(&own)
             .context("source-built adopted form does not parse back")?;
         return Ok(Some(own));
     };
-    let base = if inherited_form.is_some() {
+    let base = if inherited_form.is_some()
+        || has_event_interceptors(ibcmd_xml::XmlReader::from_slice(base_xml.as_bytes())?.root())
+    {
         let (base_xml, base_call_types) = without_adoption(&base_xml)?;
-        with_call_type_blocks(&compile(&base_xml, None)?, &base_call_types)?
+        with_call_type_blocks(&compile(&base_xml, None, true)?, &base_call_types)?
     } else {
-        crate::compile_native_form_body_with_defaults(
-            base_xml.as_bytes(),
-            None,
-            source,
-            items_root,
-            crate::RootPatchDefaults::for_adopted_form(),
-        )?
+        compile(&base_xml, None, true)?
     };
     let trimmed = own.trim_end();
     let head = trimmed
@@ -859,6 +862,27 @@ mod tests {
 
     const STANDALONE_COMMAND_EVENTS: &str =
         r#"<Events><Event name="OnCreateAtServer" callType="After">ProbeOpen</Event></Events>"#;
+
+    #[test]
+    fn base_snapshot_preserves_both_untyped_command_bindings() -> anyhow::Result<()> {
+        let pair = "<Action>First</Action><Action>Second</Action>";
+        let base = format!(
+            r#"<BaseForm version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"/>
+            <Commands><Command name="Run" id="1000001">{pair}</Command></Commands></BaseForm>"#
+        );
+        let source =
+            standalone_command_form("2.20", "", pair).replace("</Form>", &format!("{base}</Form>"));
+        let raw = crate::compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let own = ibcmd_form_body::parse_form_body_plain(&raw)?;
+        assert!(!own.trailing[2].contains("First"));
+        let index = ibcmd_form_body::adopted_base_record_slot(&own).unwrap();
+        let snapshot = ibcmd_form_body::parse_form_body_plain(own.trailing[index].trim())?;
+        assert!(snapshot.trailing[2].contains(r#""First",3,0,0,"#));
+        assert!(snapshot.trailing[2].contains(r#",2,0,"Second",1,0,2}"#));
+        let projected = crate::project_form_handler_slots(source.as_bytes()).unwrap();
+        assert!(std::str::from_utf8(&projected)?.contains(pair));
+        Ok(())
+    }
 
     #[test]
     fn standalone_adopted_command_roundtrips_with_or_without_event() -> anyhow::Result<()> {

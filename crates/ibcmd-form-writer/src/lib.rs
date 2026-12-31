@@ -3401,6 +3401,14 @@ pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
     !adopted && crate::form::load_8_5_1::is_xml_2_22_form(form_xml)
 }
 
+#[derive(Clone, Copy, Default)]
+enum CommandLayout {
+    #[default]
+    TwoSlots,
+    LastAction,
+    BaseSnapshot,
+}
+
 /// The keyed property bag of the form's `{50,…}` root record.
 ///
 /// Which keys a form carries is decided by the class of its main attribute,
@@ -3414,7 +3422,7 @@ pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
 #[derive(Default)]
 pub(crate) struct RootPatchDefaults {
     adopted_form: bool,
-    one_slot_commands: bool,
+    command_layout: CommandLayout,
     anonymous_skeleton_services: bool,
     native_8_5_layout: bool,
     empty_group_list: bool,
@@ -3450,7 +3458,11 @@ impl RootPatchDefaults {
     }
 
     fn with_command_slots(mut self, form_xml: &[u8], adopted: bool) -> Self {
-        self.one_slot_commands = commands_keep_one_slot(form_xml, adopted);
+        self.command_layout = if commands_keep_one_slot(form_xml, adopted) {
+            CommandLayout::LastAction
+        } else {
+            CommandLayout::TwoSlots
+        };
         self
     }
 
@@ -7532,7 +7544,7 @@ fn format_native_form_body_with_bindings(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
-    let one_slot_commands = defaults.one_slot_commands;
+    let command_layout = defaults.command_layout;
     let root_bag = native_root_property_bag(
         properties,
         &bindings.attributes,
@@ -7813,10 +7825,21 @@ fn format_native_form_body_with_bindings(
             .actions
             .iter()
             .map(|(call_type, handler)| (*call_type, handler.as_str()));
-        let actions = if one_slot_commands {
-            ibcmd_form_schema::FormHandlerSlots::from_last_action(actions)
-        } else {
-            ibcmd_form_schema::FormHandlerSlots::from_command_actions(actions)
+        let actions = match (command_layout, command.actions.as_slice()) {
+            // BaseForm is an export. Its two live slots have no callType
+            // attributes, so their position is the only remaining distinction.
+            (CommandLayout::BaseSnapshot, [(None, primary), (None, after)])
+                if !primary.is_empty() && !after.is_empty() =>
+            {
+                ibcmd_form_schema::FormHandlerSlots::with_after(
+                    Some((FormCommandActionCallType::Before, primary.as_str())),
+                    after.as_str(),
+                )
+            }
+            (CommandLayout::LastAction, _) => {
+                ibcmd_form_schema::FormHandlerSlots::from_last_action(actions)
+            }
+            _ => ibcmd_form_schema::FormHandlerSlots::from_command_actions(actions),
         };
         commands.push_str(
             &ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {
@@ -7895,28 +7918,6 @@ fn format_native_form_body_with_bindings(
 /// the XML dialect; a load onto a database leaves this off.
 pub static XML_2_21_TREE_IN_LAYOUT_8_3: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-fn compile_native_form_body_8_3_with_bindings(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-    inherited_form: Option<&FormXmlBodyProperties>,
-    anonymous_skeleton_services: bool,
-) -> Result<String> {
-    let defaults = RootPatchDefaults {
-        anonymous_skeleton_services,
-        ..RootPatchDefaults::for_adopted_form()
-    };
-    compile_native_form_body_8_3_inner(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        inherited_form,
-        defaults,
-    )
-}
 
 fn compile_native_form_body_8_3_inner(
     form_xml: &[u8],
@@ -25312,22 +25313,6 @@ pub fn compile_native_form_body_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
-    compile_native_form_body_with_defaults(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        RootPatchDefaults::default(),
-    )
-}
-
-fn compile_native_form_body_with_defaults(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-    defaults: RootPatchDefaults,
-) -> Result<String> {
     if let Some(body) =
         compile_adopted_form_if_needed(form_xml, module_text, source, items_root, false)?
     {
@@ -25338,7 +25323,7 @@ fn compile_native_form_body_with_defaults(
         module_text,
         source,
         items_root,
-        defaults.with_command_slots(form_xml, false),
+        RootPatchDefaults::default().with_command_slots(form_xml, false),
     )
 }
 
@@ -25370,22 +25355,6 @@ fn compile_adopted_form_if_needed(
 // The adopted-form adapter compiles its local and inherited component bodies
 // without re-entering the adoption dispatcher. An ordinary form with
 // event interceptors still follows the ordinary command rule.
-fn compile_native_form_body_ordinary(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-    adopted: bool,
-) -> Result<String> {
-    compile_native_form_body_ordinary_with_defaults(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        RootPatchDefaults::for_adopted_form().with_command_slots(form_xml, adopted),
-    )
-}
-
 fn compile_native_form_body_ordinary_with_defaults(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
