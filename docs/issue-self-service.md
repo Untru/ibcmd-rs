@@ -53,7 +53,7 @@ Status. Свободная задача получает Ready, уже назн�
    установить repository Actions variable **ISSUE_BOT_SINGLE_WRITER_CONFIRMED**
    со значением **true**. Это подтверждение режима, не токен. Без него бот
    отвечает ошибкой настройки до любой записи Assignees/Status/Agent.
-4. В [Actions secrets репозитория](https://github.com/Untru/ibcmd-rs/settings/secrets/actions)
+4. В [Actions secrets репозитория](https://github.com/1c-neurofish/ibcmd-rs/settings/secrets/actions)
    добавить repository secret **PROJECT_TOKEN**. Значение вводится только
    туда: не в issue, чат, коммит, лог или переменную Actions. Не переносить
    личный токен из `gh auth token`. Не включать режим подтверждения автоматически
