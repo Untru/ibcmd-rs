@@ -48,6 +48,15 @@ fn configuration_with_properties(
     members: &[(&str, &str, &str)],
     properties: &str,
 ) -> Result<ConfigRow> {
+    configuration_in_mode(version, version, members, properties)
+}
+
+fn configuration_in_mode(
+    version: InfobaseConfigSourceVersion,
+    compatibility: InfobaseConfigSourceVersion,
+    members: &[(&str, &str, &str)],
+    properties: &str,
+) -> Result<ConfigRow> {
     let dialect = version.as_str();
     let mut context = DescriptorContext::standalone(dialect);
     let mut children = String::new();
@@ -65,7 +74,8 @@ fn configuration_with_properties(
         );
         children.push_str(&format!("<{kind}>{name}</{kind}>"));
     }
-    let mode = ibcmd_platform_spec::platform::of_xml_dialect(dialect).compatibility_mode();
+    let mode =
+        ibcmd_platform_spec::platform::of_xml_dialect(compatibility.as_str()).compatibility_mode();
     let xml = format!(
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{dialect}">
         <Configuration uuid="{ROOT}"><Properties><Name>Example</Name>
@@ -2645,14 +2655,21 @@ fn stream_hooks(rows: Snapshot) -> DumpHooks {
     }
 }
 
-fn service_rows(version: InfobaseConfigSourceVersion, names: &[&str]) -> Result<[ConfigRow; 3]> {
-    let service_version = match version {
+fn version_row(compatibility: InfobaseConfigSourceVersion) -> Result<ConfigRow> {
+    let service_version = match compatibility {
         InfobaseConfigSourceVersion::V2_20 => "{{216,0,{80327,0}}}",
         InfobaseConfigSourceVersion::V2_21 => "{{217,0,{80501,0}}}",
         InfobaseConfigSourceVersion::V2_22 => {
             "{{217,0,{80504,1,{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}}}}"
         }
     };
+    Ok(binary_row(
+        "version",
+        ibcmd_module_blob::deflate_raw(service_version.as_bytes())?,
+    ))
+}
+
+fn service_rows(version: InfobaseConfigSourceVersion, names: &[&str]) -> Result<[ConfigRow; 3]> {
     let mut versions = format!(r#"{{1,{},"",{TYPE}"#, names.len() + 1);
     for name in names {
         versions.push_str(&format!(r#","{name}",{ATTRIBUTE}"#));
@@ -2664,7 +2681,7 @@ fn service_rows(version: InfobaseConfigSourceVersion, names: &[&str]) -> Result<
     };
     Ok([
         packed("root", &format!("{{2,{ROOT},}}"))?,
-        packed("version", service_version)?,
+        version_row(version)?,
         packed("versions", &versions)?,
     ])
 }
@@ -2700,19 +2717,36 @@ pub(super) fn dump_full_rows(
     )
 }
 
+// Graph readers that group V79 with V76 validate both against 8.5.1.
+// Keep the 2.22 writer and object rows, but use a compatibility mode and
+// service record accepted by both readers. Preserve the exact inventory.
+fn graph_snapshot(
+    mut rows: Snapshot,
+    version: InfobaseConfigSourceVersion,
+    members: &[(&str, &str, &str)],
+) -> Result<Snapshot> {
+    if version == InfobaseConfigSourceVersion::V2_22 {
+        let compatibility = InfobaseConfigSourceVersion::V2_21;
+        rows.extend(snapshot(&[
+            configuration_in_mode(version, compatibility, members, "")?,
+            version_row(compatibility)?,
+        ])?);
+    }
+    Ok(rows)
+}
+
+const EMPTY_CATALOG_MEMBERS: &[(&str, &str, &str)] = &[
+    ("Catalog", "Targets", OTHER),
+    ("Constant", "Flag", CONSTANT),
+];
+
 fn empty_catalog_rows(
     version: InfobaseConfigSourceVersion,
     profile: ProfileId,
 ) -> Result<(String, Vec<ConfigRow>)> {
     let (ty, tree) = value_owner(profile, Kind::Catalog)?;
     let rows = vec![
-        configuration(
-            version,
-            &[
-                ("Catalog", "Targets", OTHER),
-                ("Constant", "Flag", CONSTANT),
-            ],
-        )?,
+        configuration(version, EMPTY_CATALOG_MEMBERS)?,
         descriptor_row(OTHER.into(), &tree),
         constant(profile, &ty)?,
     ];
@@ -2908,21 +2942,25 @@ fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
                     )
                 };
                 let refused = TestScratch::new("nil-verified-dead");
-                let error = verified(&base, &refused).expect_err("unproven CF value");
+                let mut graph = graph_snapshot(base.clone(), version, EMPTY_CATALOG_MEMBERS)?;
+                let error = verified(&graph, &refused).expect_err("unproven CF value");
                 assert_wrong_owner(error, Kind::Catalog);
                 assert!(!refused.join("Constants/Flag.xml").exists());
 
                 // Keep the inventory and remove just the dead choice parameter.
-                let mut clean_rows = base.clone();
-                clean_rows.extend(snapshot(&[flag_row(profile, None)?])?);
+                let clean_flag = snapshot(&[flag_row(profile, None)?])?;
+                graph.extend(clean_flag.clone());
                 let clean = TestScratch::new("nil-verified-clean");
-                verified(&clean_rows, &clean)?;
-                assert!(clean.join("Constants/Flag.xml").is_file());
+                verified(&graph, &clean)?;
+                let flag = parse_element_tree(&std::fs::read(clean.join("Constants/Flag.xml"))?)?;
+                assert_eq!(flag.attr("version"), Some(version.as_str()));
                 assert!(clean.join("ConfigDumpInfo.xml").is_file());
                 let mut args = stream_args(&out, version)?;
                 args.extract_module_text = true;
                 args.overwrite = true;
                 std::fs::write(out.join("previous.xml"), b"<previous/>")?;
+                let mut clean_rows = base.clone();
+                clean_rows.extend(clean_flag);
                 dump_config_with(&args, stream_hooks(clean_rows))?;
                 assert!(!out.join("previous.xml").exists());
                 assert!(out.join("Constants/Flag.xml").is_file());
@@ -2937,13 +2975,16 @@ fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
 fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     for (version, profile) in DIALECTS {
-        let root = configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?;
+        let members = &[("Subsystem", "Root", SUBSYSTEM)];
+        let root = configuration(version, members)?;
         let mut rows = snapshot(&[root, subsystem(profile, &[GONE])?])?;
         rows.extend(snapshot(&service_rows(version, &[ROOT, SUBSYSTEM])?)?);
         let out = TestScratch::new("streamed-reference-export");
         let args = stream_args(&out.join("full"), version)?;
         dump_config_with(&args, stream_hooks(rows.clone()))?;
         let xml = std::fs::read_to_string(args.output_dir.join("Subsystems/Root.xml"))?;
+        let document = parse_element_tree(xml.as_bytes())?;
+        assert_eq!(document.attr("version"), Some(version.as_str()));
         assert!(xml.contains(&raw_member(GONE)), "{xml}");
 
         for route in ["object", "file-name", "sync"] {
@@ -2961,7 +3002,7 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
             assert!(!args.output_dir.join("Subsystems/Root.xml").exists());
         }
 
-        let active = rows
+        let active = graph_snapshot(rows, version, members)?
             .into_iter()
             .map(|(id, bytes)| (id, Arc::unwrap_or_clone(bytes)))
             .collect();
