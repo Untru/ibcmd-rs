@@ -2374,9 +2374,11 @@ fn parse_moxel_spreadsheet_text_with_depth(
             format!("native MOXCEL drawing record cannot be decoded: {rejected}"),
         ));
     }
+    let fonts = parse_moxel_fonts_with_scale(&fields, object_refs, options.font_scale)?;
     let Some(mut spreadsheet) = parse_moxel_spreadsheet_fields(
         body,
         fields,
+        fonts,
         object_refs,
         generated_types,
         options,
@@ -2420,9 +2422,14 @@ struct MoxelDecodeOptions {
     standard_picture_name: fn(&str) -> Option<&'static str>,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "font admission is fallible before the optional sheet decoder"
+)]
 fn parse_moxel_spreadsheet_fields(
     body: &str,
     fields: Vec<&str>,
+    (fonts, has_masked_scale): (Vec<MoxelFont>, bool),
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     options: MoxelDecodeOptions,
@@ -2430,7 +2437,7 @@ fn parse_moxel_spreadsheet_fields(
     palette: Option<&mut Option<MxlPaletteProvenance>>,
 ) -> Option<MoxelSpreadsheet> {
     let MoxelDecodeOptions {
-        font_scale,
+        font_scale: _,
         builtin_type_reference,
         standard_picture_name,
     } = options;
@@ -2476,7 +2483,6 @@ fn parse_moxel_spreadsheet_fields(
         }
     }
     compact_moxel_empty_row_ranges(&mut rows);
-    let (fonts, has_masked_scale) = parse_moxel_fonts_with_scale(&fields, object_refs, font_scale);
     let pictures =
         parse_moxel_pictures_with_standard_names(&fields, object_refs, standard_picture_name);
     let style_refs = parse_moxel_style_refs(&fields, object_refs);
@@ -5271,33 +5277,50 @@ pub fn parse_moxel_group_header_colors(
 pub fn parse_moxel_fonts(
     fields: &[&str],
     object_refs: &BTreeMap<String, String>,
-) -> Vec<MoxelFont> {
-    parse_moxel_fonts_with_scale(fields, object_refs, AbsoluteFontScale::PreserveMask).0
+) -> Result<Vec<MoxelFont>, MxlDiagnostic> {
+    parse_moxel_fonts_with_scale(fields, object_refs, AbsoluteFontScale::PreserveMask)
+        .map(|(fonts, _)| fonts)
 }
 
 fn parse_moxel_fonts_with_scale(
     fields: &[&str],
     object_refs: &BTreeMap<String, String>,
     policy: AbsoluteFontScale,
-) -> (Vec<MoxelFont>, bool) {
+) -> Result<(Vec<MoxelFont>, bool), MxlDiagnostic> {
     let shapes = root_shapes(fields);
     let mut has_masked_scale = false;
-    let fonts = fields
-        .iter()
-        .enumerate()
-        // Legacy absolute descriptors start with 6, current descriptors with 7.
-        .filter(|(index, _)| {
-            root_shape_allows(shapes.as_deref(), *index, |shape| {
-                shape.leads_with(7) || shape.leads_with(6)
-            })
-        })
-        .filter_map(|(_, field)| {
-            let (font, masked) = parse_font_record(field, object_refs, policy)?;
-            has_masked_scale |= masked;
-            Some(font)
-        })
-        .collect();
-    (fonts, has_masked_scale)
+    let mut fonts = Vec::new();
+    for (index, field) in fields.iter().enumerate() {
+        if !root_shape_allows(shapes.as_deref(), index, |shape| {
+            shape.leads_with(7) || shape.leads_with(6)
+        }) {
+            continue;
+        }
+        // Root fields also include formats and column identifiers beginning
+        // with 6 or 7. Identify the descriptor independently of its scale.
+        let Some(parts) = split_1c_braced_fields(field, 0) else {
+            continue;
+        };
+        match &*parts {
+            ["6", "0", ..] if parts.len() == 18 => {}
+            ["7", "0", ..] if parts.len() == 19 => {}
+            // The fixed face and trailer still identify an absolute
+            // descriptor if the final scale was truncated.
+            ["7", "0", .., face, "1"] if parts.len() == 18 && face.starts_with('"') => {}
+            ["7", "1" | "2", _, reference, ..] if reference.starts_with('{') => {}
+            ["7", "3", ..] if parts.len() >= 5 => {}
+            _ => continue,
+        }
+        let (font, masked) = parse_font_record(field, object_refs, policy).ok_or_else(|| {
+            MxlDiagnostic::decoder(
+                "mxl.decoder.font",
+                format!("native MOXCEL font at field {index} cannot be decoded: {field}"),
+            )
+        })?;
+        has_masked_scale |= masked;
+        fonts.push(font);
+    }
+    Ok((fonts, has_masked_scale))
 }
 
 /// Member-mask bits of a MOXCEL font descriptor.
@@ -5366,6 +5389,24 @@ mod native_font_tests {
     }
 
     #[test]
+    fn malformed_descriptors_are_errors_but_column_ids_are_not_fonts() {
+        let refs = BTreeMap::new();
+        let columns = "{7,0,00000000-0000-0000-0000-000000000000,1,0,11}";
+        assert!(parse_moxel_fonts(&[columns], &refs).unwrap().is_empty());
+        for bad in [
+            r#"{7,0,575,90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1}"#,
+            "{7,1,0,{0},1,-1}",
+            "{7,2,0,{-20},1,bad}",
+            "{7,3,0,1,-1}",
+        ] {
+            let Err(error) = parse_moxel_fonts(&[columns, bad, "{7,3,0,1,100}"], &refs) else {
+                panic!("accepted {bad}");
+            };
+            assert!(error.to_string().contains(bad));
+        }
+    }
+
+    #[test]
     fn sparse_font_remapping_still_excludes_masked_absolute_runs() {
         let records = [
             r#"{7,0,575,90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100}"#,
@@ -5373,12 +5414,13 @@ mod native_font_tests {
             r#"{7,0,63,90,0,0,0,400,0,0,0,0,0,0,0,0,"Verdana",1,110}"#,
         ];
         for policy in [AbsoluteFontScale::Stored, AbsoluteFontScale::OmitDefault] {
-            let (fonts, masked) = parse_moxel_fonts_with_scale(&records, &BTreeMap::new(), policy);
+            let (fonts, masked) =
+                parse_moxel_fonts_with_scale(&records, &BTreeMap::new(), policy).unwrap();
             assert_eq!(fonts.len(), 3);
             assert_eq!(fonts[2].scale, Some(110));
             assert!(!MoxelSourceFontMap::eligible(&fonts, masked));
             let (explicit, masked) =
-                parse_moxel_fonts_with_scale(&records[..2], &BTreeMap::new(), policy);
+                parse_moxel_fonts_with_scale(&records[..2], &BTreeMap::new(), policy).unwrap();
             assert!(MoxelSourceFontMap::eligible(&explicit, masked));
         }
     }
@@ -5620,6 +5662,11 @@ fn parse_font_record(
             let mask = fields.get(2)?.trim().parse::<usize>().ok()?;
             let height_raw = fields.get(3)?.trim().parse::<usize>().ok()?;
             let weight = fields.get(7)?.trim().parse::<usize>().ok()?;
+            let scale = if legacy_absolute {
+                100
+            } else {
+                fields.get(18)?.trim().parse::<usize>().ok()?
+            };
             masked_scale =
                 !legacy_absolute && mask == MOXCEL_FONT_KNOWN_MASK & !(1 << MOXCEL_FONT_SCALE_BIT);
             Some(MoxelFont {
@@ -5631,17 +5678,14 @@ fn parse_font_record(
                 underline: Some(fields.get(9)?.trim() != "0"),
                 strikeout: Some(fields.get(10)?.trim() != "0"),
                 kind: "Absolute",
-                scale: if legacy_absolute {
-                    Some(100)
-                } else if masked_scale
+                scale: if masked_scale
                     && matches!(
                         policy,
                         AbsoluteFontScale::PreserveMask | AbsoluteFontScale::ExternalExplicit
-                    )
-                {
+                    ) {
                     None
                 } else {
-                    Some(fields.get(18)?.trim().parse::<usize>().ok()?)
+                    Some(scale)
                 },
             })
         }
@@ -5706,11 +5750,8 @@ fn parse_font_record(
                     _ => return None,
                 }
             }
-            let scale = if moxel_font_mask_has(mask, MOXCEL_FONT_SCALE_BIT) {
-                Some(fields.last()?.trim().parse::<usize>().ok()?)
-            } else {
-                None
-            };
+            let stored_scale = fields.last()?.trim().parse::<usize>().ok()?;
+            let scale = moxel_font_mask_has(mask, MOXCEL_FONT_SCALE_BIT).then_some(stored_scale);
             Some(MoxelFont {
                 ref_name: Some(ref_name),
                 face_name,
@@ -12666,11 +12707,14 @@ impl MoxelFontProjection {
 fn moxel_font_projection(
     spreadsheet: &MoxelSpreadsheet,
     output_format_indices: &[usize],
-) -> Option<MoxelFontProjection> {
+) -> Result<MoxelFontProjection, MxlDiagnostic> {
     let mut fonts = Vec::new();
     let mut font_slots = vec![None; spreadsheet.fonts.len()];
-    for format_index in output_format_indices.iter().copied() {
-        let format = moxel_format_for_index(spreadsheet, format_index);
+    let formats = output_format_indices
+        .iter()
+        .map(|index| moxel_format_for_index(spreadsheet, *index));
+    // A leading default can materialize as an additional published format.
+    for format in formats.chain(spreadsheet.leading_default_format.iter().cloned()) {
         // An empty format is written as `<format/>` and references nothing.
         if format.is_empty() {
             continue;
@@ -12680,13 +12724,18 @@ fn moxel_font_projection(
         };
         // A dangling reference means the decoded run is not the one the format
         // table was written against; renumbering it would invent a font.
-        let slot = font_slots.get_mut(decoded_slot)?;
+        let slot = font_slots.get_mut(decoded_slot).ok_or_else(|| {
+            MxlDiagnostic::writer(
+                "mxl.writer.font",
+                format!("MOXCEL format references missing font slot {decoded_slot}"),
+            )
+        })?;
         if slot.is_none() {
             *slot = Some(fonts.len());
             fonts.push(decoded_slot);
         }
     }
-    Some(MoxelFontProjection { fonts, font_slots })
+    Ok(MoxelFontProjection { fonts, font_slots })
 }
 
 fn format_moxel_spreadsheet_xml_with_plan(
@@ -12776,7 +12825,7 @@ fn render_moxel_spreadsheet_children_xml(
     }
     let emit_first_row_format_index =
         moxel_column_format_slots(&spreadsheet.column_sets, spreadsheet.column_count) == 0;
-    let font_projection = moxel_font_projection(spreadsheet, output_format_indices);
+    let font_projection = moxel_font_projection(spreadsheet, output_format_indices)?;
     // The published format pool, rendered up front so that a reference into it
     // can be normalised against the bytes it names rather than against the
     // internal slot it came from.
@@ -12788,7 +12837,7 @@ fn render_moxel_spreadsheet_children_xml(
                 &mut body,
                 spreadsheet,
                 *format_index,
-                font_projection.as_ref(),
+                Some(&font_projection),
             );
             body
         })
@@ -12829,7 +12878,7 @@ fn render_moxel_spreadsheet_children_xml(
             .checked_sub(1)
             .and_then(|at| spreadsheet.source_formats.get(at))?;
         let mut body = String::new();
-        push_moxel_format_body_xml(&mut body, spreadsheet, format, font_projection.as_ref());
+        push_moxel_format_body_xml(&mut body, spreadsheet, format, Some(&font_projection));
         published_formats
             .iter()
             .position(|entry| *entry == body)
@@ -12904,7 +12953,7 @@ fn render_moxel_spreadsheet_children_xml(
     // the second, so neither pool order alone accounts for them.
     let leading_default_format_body = spreadsheet.leading_default_format.as_ref().map(|format| {
         let mut body = String::new();
-        push_moxel_format_body_xml(&mut body, spreadsheet, format, font_projection.as_ref());
+        push_moxel_format_body_xml(&mut body, spreadsheet, format, Some(&font_projection));
         body
     });
     let last_source_published_format = |body: &String| -> Option<usize> {
@@ -13035,21 +13084,14 @@ fn render_moxel_spreadsheet_children_xml(
     for line in &spreadsheet.lines {
         push_moxel_line_xml(&mut xml, line);
     }
-    match &font_projection {
-        Some(projection) => {
-            for font in projection
-                .fonts
-                .iter()
-                .filter_map(|slot| spreadsheet.fonts.get(*slot))
-            {
-                push_moxel_font_xml(&mut xml, font);
-            }
-        }
-        None => {
-            for font in &spreadsheet.fonts {
-                push_moxel_font_xml(&mut xml, font);
-            }
-        }
+    for slot in &font_projection.fonts {
+        let font = spreadsheet.fonts.get(*slot).ok_or_else(|| {
+            MxlDiagnostic::writer(
+                "mxl.writer.font",
+                format!("missing projected font slot {slot}"),
+            )
+        })?;
+        push_moxel_font_xml(&mut xml, font);
     }
     for body in published_formats
         .iter()
@@ -16929,6 +16971,28 @@ e5fdc112-5c84-4a16-9728-72b85692b6e2,{{17,{0,{11},{99,0,0}},0}},0}";
     /// `widthWeightFactor` (member 41) each is written with.
     const RECONCILIATION_REPORT_HEADERS_RAW: &str =
         include_str!("../../../tests/fixtures/moxel_reconciliation_report_headers_raw.txt");
+
+    #[test]
+    fn malformed_font_cannot_shift_later_fonts_or_publish_a_dangling_slot() {
+        for mask in [63, 575] {
+            let raw = RECONCILIATION_REPORT_HEADERS_RAW.replacen(
+                r#"{7,0,575,100,0,0,0,700,0,0,0,0,0,0,0,0,"Arial",1,100}"#,
+                &format!(r#"{{7,0,{mask},100,0,0,0,700,0,0,0,0,0,0,0,0,"Arial",1,-1}}"#),
+                1,
+            );
+            let Err(error) =
+                try_parse_moxel_spreadsheet_text(&raw, &BTreeMap::new(), no_builtin_types)
+            else {
+                panic!("bad scale must reject the spreadsheet");
+            };
+            assert_eq!(error.code(), "mxl.decoder.font");
+            assert!(error.to_string().contains(",1,-1}"));
+        }
+        let mut sheet = reconciliation_report_headers();
+        sheet.fonts.clear();
+        let error = format_moxel_spreadsheet_xml(&sheet).unwrap_err();
+        assert_eq!(error.code(), "mxl.writer.font");
+    }
 
     fn reconciliation_report_headers() -> MoxelSpreadsheet {
         parse_moxel_spreadsheet_text(
