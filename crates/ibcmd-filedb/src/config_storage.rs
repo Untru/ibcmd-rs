@@ -265,7 +265,16 @@ fn oid(row: &Fields<'_>, field: &str) -> Result<Oid> {
 }
 
 fn by_oid<'a>(pager: &mut Pager<'_>, table: &'a Table, id: &Oid) -> Result<Fields<'a>> {
-    let row = general::indexed_record(pager, table, &["OID"], id, SERVICE_LIMIT as u64)?
+    indexed_oid(pager, table, id, SERVICE_LIMIT as u64)
+}
+
+fn indexed_oid<'a>(
+    pager: &mut Pager<'_>,
+    table: &'a Table,
+    id: &Oid,
+    max_bytes: u64,
+) -> Result<Fields<'a>> {
+    let row = general::indexed_record(pager, table, &["OID"], id, max_bytes)?
         .ok_or_else(|| corrupt(format!("{}: missing OID", table.name)))?;
     if oid(&row, "OID")? != *id {
         return Err(corrupt("OID differs from index key"));

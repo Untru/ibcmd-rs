@@ -1,5 +1,5 @@
 //! Read-only projection of an 8.5.4 generation. No old rows participate
-//! after storage selection, even if a complete CONFIGSAVE is still present.
+//! in the projection. An empty store can still have a pending classic import.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
@@ -31,6 +31,10 @@ pub struct ObjectConfiguration {
     /// The full config tree identity, independent of the commit.
     pub generation: String,
     pub pending: bool,
+    /// Physical CONFIGSAVE count only for a stage hidden by an empty store.
+    pub classic_staged_rows: usize,
+    /// Native XML stamps when no explicit versions tree exists.
+    pub blob_versions: Option<BTreeMap<String, String>>,
     /// Complete logical inventory, including external files.
     pub names: BTreeSet<String>,
     /// Logical CONFIG values requested, in raw DEFLATE form.
@@ -42,6 +46,7 @@ enum Payload {
     All,
     Descriptors,
     Inventory,
+    Pending,
 }
 
 impl FileDb {
@@ -60,20 +65,18 @@ impl FileDb {
         self.read_objects(ConfigHead::Database, Payload::Descriptors)
     }
 
-    /// A preparation is a complete tree. Count its logical rows only if
-    /// the two config trees differ, even after a reset left CONFIGSAVE rows.
+    /// Compare heads and count only the main inventory when they differ.
+    /// An empty store may hide a classic stage until the first apply.
     pub fn object_pending(&mut self) -> Result<Option<(bool, usize)>> {
         Ok(self
-            .read_objects(ConfigHead::Main, Payload::Inventory)?
+            .read_objects(ConfigHead::Main, Payload::Pending)?
             .map(|config| {
-                (
-                    config.pending,
-                    if config.pending {
-                        config.names.len()
-                    } else {
-                        0
-                    },
-                )
+                let count = if config.pending {
+                    config.names.len() + config.classic_staged_rows
+                } else {
+                    0
+                };
+                (config.pending, count)
             }))
     }
 
@@ -166,16 +169,23 @@ pub(super) fn decode(
 }
 
 struct Store<'a, 'p, 'f> {
-    images: Images<'a>,
+    images: Option<Images<'a>>,
+    tables: &'a BTreeMap<String, Table>,
     pager: &'p mut Pager<'f>,
     verified_files: BTreeSet<Oid>,
 }
 
 impl Store<'_, '_, '_> {
     fn unpack(&mut self, path: &str, id: &Oid, kind: &str, out: &mut impl Write) -> Result<()> {
-        self.images
-            .read(self.pager, id)
-            .and_then(|row| decode(self.pager, &row, id, kind, out))
+        let row = match &self.images {
+            Some(images) => images.read(self.pager, id),
+            // A directory of file names can exceed the service row limit.
+            None if matches!(path, "config/objects" | "config/externals") => {
+                super::indexed_oid(self.pager, &self.tables[BLOBS], id, u64::MAX)
+            }
+            None => by_oid(self.pager, &self.tables[BLOBS], id),
+        };
+        row.and_then(|row| decode(self.pager, &row, id, kind, out))
             .map_err(|e| corrupt(format!("{BLOBS} {path} OID {}: {e}", hex(id))))
     }
 
@@ -202,7 +212,12 @@ impl Store<'_, '_, '_> {
                 &parent,
                 SERVICE_LIMIT as u64,
             )?
-            .ok_or_else(|| corrupt(format!("missing PARENTID {}", hex(&parent))))?;
+            .ok_or_else(|| {
+                corrupt(format!(
+                    "{GENERATIONS}: missing row for PARENTID {}",
+                    hex(&parent)
+                ))
+            })?;
             if parent == root || oid(&prior, "GENID")? != parent {
                 return Err(corrupt("invalid generation PARENTID"));
             }
@@ -235,13 +250,16 @@ impl Store<'_, '_, '_> {
 
 fn validate_commit(bytes: &[u8], root: &Oid, parent: &Oid, kind: usize) -> Result<()> {
     let text = std::str::from_utf8(bytes).map_err(|_| corrupt("invalid UTF-8 commit"))?;
-    let mut lines = text.split('\n');
+    let mut lines = text.split('\n').peekable();
     if lines
         .next()
         .and_then(|s| s.strip_prefix("tree "))
         .is_none_or(|s| s != hex(root))
     {
         return Err(corrupt("commit tree differs from GENID"));
+    }
+    if *parent == [0; 20] && lines.peek().is_some_and(|s| s.starts_with("parent ")) {
+        return Err(corrupt("unverified commit parent with zero PARENTID"));
     }
     if *parent != [0; 20] || kind == 1 {
         let link = lines
@@ -327,10 +345,16 @@ fn read(
     })?;
     let (main, db) = refs(pager, &tables[REFS])?;
     let blobs = &tables[BLOBS];
-    let records = Object::open(pager, blobs.records_page)?.read_all(pager)?;
-    let images = Images::open(pager, blobs, &records, "OID", "DATA")?;
+    let records;
+    let images = if payload == Payload::Pending {
+        None
+    } else {
+        records = Object::open(pager, blobs.records_page)?.read_all(pager)?;
+        Some(Images::open(pager, blobs, &records, "OID", "DATA")?)
+    };
     let mut store = Store {
         images,
+        tables,
         pager,
         verified_files: BTreeSet::new(),
     };
@@ -339,8 +363,13 @@ fn read(
             .config_id(&tables[GENERATIONS], name, id)
             .map_err(|e| corrupt(format!("{name}: {e}")))
     };
-    let main = resolve("main:head", &main)?;
-    let db = resolve("db:head", &db)?;
+    let (main, db) = if main == db {
+        // db:head requires KIND 3, which is also valid for main:head.
+        let id = resolve("db:head", &db)?;
+        (id, id)
+    } else {
+        (resolve("main:head", &main)?, resolve("db:head", &db)?)
+    };
     let (selected, other) = match head {
         ConfigHead::Main => (main, db),
         ConfigHead::Database => (db, main),
@@ -348,7 +377,7 @@ fn read(
     // Check both live configurations. Only one supplies rows. Shared file
     // blobs need no second decompression on this locked descriptor.
     let config = store.configuration(selected, main != db, payload)?;
-    if selected != other {
+    if selected != other && payload != Payload::Pending {
         store.configuration(other, true, Payload::Inventory)?;
     }
     Ok(config)
@@ -370,6 +399,19 @@ impl Store<'_, '_, '_> {
                 _ => return Err(corrupt("unrecognized config tree entry or mode")),
             }
         }
+        let mut config = ObjectConfiguration {
+            generation: hex(&id),
+            pending,
+            classic_staged_rows: 0,
+            blob_versions: None,
+            rows: BTreeMap::new(),
+            names: BTreeSet::new(),
+        };
+        if payload == Payload::Pending && !pending && entries.contains_key(b"objects".as_slice()) {
+            entry(&entries, "info", false)?;
+            entry(&entries, "version", false)?;
+            return Ok(config);
+        }
         let info = self.body("config/info", &entry(&entries, "info", false)?, "blob")?;
         let version = self.body(
             "config/version",
@@ -383,19 +425,26 @@ impl Store<'_, '_, '_> {
             return Err(corrupt("config/version: unsupported future compatibility"));
         }
 
-        let mut config = ObjectConfiguration {
-            generation: hex(&id),
-            pending,
-            rows: BTreeMap::new(),
-            names: BTreeSet::new(),
-        };
         if root.configuration_uuid == NIL_UUID {
             if entries.len() != 2 || !root.is_unsigned() {
                 return Err(corrupt("config/info: invalid empty configuration"));
             }
+            if !pending {
+                let headers = crate::read_rows(self.pager, self.tables, "CONFIGSAVE", false)?;
+                if headers
+                    .iter()
+                    .any(|row| row.part_no == 0 && row.file_name.eq_ignore_ascii_case("versions"))
+                {
+                    config.pending = true;
+                    config.classic_staged_rows = headers.len();
+                }
+            }
             return Ok(config);
         }
 
+        if payload == Payload::All && !entries.contains_key(b"versions".as_slice()) {
+            config.blob_versions = Some(BTreeMap::new());
+        }
         let mut versions = BTreeMap::new();
         for directory in ["objects", "externals"] {
             if directory == "externals" && !entries.contains_key(directory.as_bytes()) {
@@ -406,23 +455,22 @@ impl Store<'_, '_, '_> {
             for (name, (subdir, blob)) in tree(&files)? {
                 let name =
                     std::str::from_utf8(name).map_err(|_| corrupt("non-UTF-8 config name"))?;
-                let (base, suffix) = name
-                    .split_once('.')
-                    .map_or((name, None), |(base, suffix)| (base, Some(suffix)));
+                let external = name.contains('.');
                 if subdir
-                    || !ibcmd_1c_text::is_uuid_like_ascii(base.as_bytes())
-                    || suffix.is_some() != (directory == "externals")
-                    || suffix.is_some_and(|s| {
-                        s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric())
-                    })
+                    || !valid_file_name(name)
+                    || external != (directory == "externals")
                     || !config.names.insert(name.to_ascii_lowercase())
                 {
                     return Err(corrupt(format!("{path}/{name}: invalid or aliased file")));
                 }
+                if payload == Payload::Pending {
+                    continue;
+                }
+                if let Some(ids) = &mut config.blob_versions {
+                    ids.insert(name.to_owned(), hex(&blob));
+                }
                 versions.insert(name.to_owned(), version_uuid(&blob));
-                if payload == Payload::Inventory
-                    || (payload == Payload::Descriptors && suffix.is_some())
-                {
+                if payload == Payload::Inventory || (payload == Payload::Descriptors && external) {
                     if self.verified_files.insert(blob) {
                         self.unpack(
                             &format!("{path}/{name}"),
@@ -441,6 +489,18 @@ impl Store<'_, '_, '_> {
                 config.rows.insert(name.to_owned(), row);
             }
         }
+        if payload == Payload::Pending {
+            if !config
+                .names
+                .contains(&root.configuration_uuid.to_ascii_lowercase())
+            {
+                return Err(corrupt("config/objects: missing root descriptor"));
+            }
+            config
+                .names
+                .extend(["root", "version", "versions"].map(str::to_owned));
+            return Ok(config);
+        }
         if !versions.contains_key(&root.configuration_uuid) {
             return Err(corrupt(format!(
                 "config/objects: missing root descriptor {}",
@@ -454,8 +514,16 @@ impl Store<'_, '_, '_> {
                 let name =
                     std::str::from_utf8(name).map_err(|_| corrupt("invalid version name"))?;
                 let (uuid, padding) = value.split_first_chunk::<16>().expect("20 byte OID");
-                if directory || padding != [0; 4] || !versions.contains_key(name) {
+                if directory || padding != [0; 4] {
                     return Err(corrupt(format!("config/versions/{name}: invalid version")));
+                }
+                // Converted stores retain version leaves for removed files.
+                // Native XML lists only live objects and externals.
+                if !versions.contains_key(name) {
+                    if !valid_file_name(name) || !config.names.insert(name.to_ascii_lowercase()) {
+                        return Err(corrupt(format!("config/versions/{name}: invalid version")));
+                    }
+                    continue;
                 }
                 ids.insert(name.to_owned(), Uuid::from_bytes_le(*uuid));
             }
@@ -484,6 +552,14 @@ impl Store<'_, '_, '_> {
         }
         Ok(config)
     }
+}
+
+fn valid_file_name(name: &str) -> bool {
+    let (base, suffix) = name
+        .split_once('.')
+        .map_or((name, None), |(base, suffix)| (base, Some(suffix)));
+    ibcmd_1c_text::is_uuid_like_ascii(base.as_bytes())
+        && suffix.is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 // Native conversion to CONFIG in both 80327 and 80501 uses the first

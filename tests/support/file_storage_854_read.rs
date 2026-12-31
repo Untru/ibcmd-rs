@@ -378,6 +378,76 @@ fn prepared_export_matches_classic_rows_including_versions() {
 }
 
 #[test]
+fn export_uses_full_blob_ids_but_saved_rows_use_uuids() {
+    let dir = common::temp_dir("storage-854-versions");
+    let db = empty(&dir, "en");
+    let values = tiny(&infobase(&dir, "tiny"));
+    install(&db, &values, false, false);
+    let out = dir.join("full");
+    ok(&export(&db, &out));
+    let manifest = out.join("ConfigDumpInfo.xml");
+    let xml = fs::read_to_string(&manifest).unwrap();
+    let cf = dir.join("saved.cf");
+    ok(&save(&db, &cf, false));
+    let rows = packed_cf_rows(&cf).1;
+    let saved =
+        parse_native_database_versions_plain(&inflate_complete_row(&rows["versions"]).unwrap())
+            .unwrap();
+    for (name, bytes) in &values {
+        if matches!(name.as_str(), "root" | "version" | "versions") {
+            continue;
+        }
+        let mut hash = Sha1::new();
+        hash.update(format!("blob {}\0", bytes.len()));
+        hash.update(bytes);
+        let id = hash.finalize();
+        let version = hex(&id);
+        assert!(xml.contains(&format!(r#"id="{name}" configVersion="{version}""#)));
+        assert_eq!(
+            uuid::Uuid::parse_str(&saved.entries[name])
+                .unwrap()
+                .to_bytes_le(),
+            id[..16]
+        );
+    }
+    ok(&command(&db, &["export"])
+        .arg("--base")
+        .arg(manifest)
+        .arg(dir.join("delta"))
+        .output()
+        .unwrap());
+    assert!(!dir.join("delta").exists());
+}
+
+#[test]
+fn converted_versions_keep_only_live_files() {
+    let dir = common::temp_dir("storage-854-retired");
+    let db = empty(&dir, "en");
+    let values = tiny(&infobase(&dir, "tiny"));
+    install_variant(&db, &values, false, true, |part, entries| {
+        if part == "versions" {
+            let mut id = [0; 20];
+            id[..16].fill(7);
+            let retired = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+            link(entries, "100600", retired, &id);
+            link(entries, "100600", &format!("{retired}.0"), &id);
+        }
+    });
+    let main = read(&db, ConfigHead::Main);
+    assert_values(&values, &main.rows);
+    let versions = parse_native_database_versions_plain(
+        &inflate_complete_row(&main.rows["versions"]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        versions.entries,
+        parse_native_database_versions_plain(&values["versions"])
+            .unwrap()
+            .entries
+    );
+}
+
+#[test]
 fn applied_then_prepared_selects_the_requested_head() {
     let dir = common::temp_dir("storage-854-heads");
     let db = empty(&dir, "ru");
@@ -549,6 +619,7 @@ fn malformed_trees_and_commit_fail_even_with_correct_object_hashes() {
     let values = tiny(&infobase(&dir, "tiny"));
     for (part, fault, expected) in [
         ("versions", "padding", "invalid version"),
+        ("versions", "invalid retired name", "invalid version"),
         ("versions", "missing", "missing version"),
         ("objects", "mode", "invalid tree mode"),
         ("objects", "duplicate", "duplicate tree entry"),
@@ -561,6 +632,7 @@ fn malformed_trees_and_commit_fail_even_with_correct_object_hashes() {
             if name == part {
                 match fault {
                     "padding" => *bytes.last_mut().unwrap() = 1,
+                    "invalid retired name" => link(bytes, "100600", "unknown", &[0; 20]),
                     "missing" => bytes.clear(),
                     "mode" => bytes[0] = b'9',
                     "duplicate" => bytes.extend_from_within(..),
@@ -570,7 +642,10 @@ fn malformed_trees_and_commit_fail_even_with_correct_object_hashes() {
                 }
             }
         });
-        let error = FileDb::open(&db).unwrap().object_pending().unwrap_err();
+        let error = FileDb::open(&db)
+            .unwrap()
+            .object_configuration(ConfigHead::Main)
+            .unwrap_err();
         assert!(error.to_string().contains(expected), "{fault}: {error}");
     }
 }
@@ -602,7 +677,9 @@ fn complete_multi_page_external_is_checked_even_when_discarded() {
         }])
         .unwrap();
     let mut db = FileDb::open(&db).unwrap();
-    assert!(db.object_pending().is_err());
+    // Status counts names without opening the damaged external file.
+    assert_eq!(db.object_pending().unwrap(), Some((true, values.len())));
+    assert!(db.object_configuration(ConfigHead::Main).is_err());
     assert!(db.object_configuration(ConfigHead::Database).is_err());
 }
 
@@ -631,11 +708,21 @@ fn corrupt_generation_fails_before_publication() {
         (GENERATIONS, "missing", GENERATIONS),
         (GENERATIONS, "GENID", "GENID"),
         (GENERATIONS, "PARENTID", "PARENTID"),
+        (
+            GENERATIONS,
+            "zero parent",
+            "commit parent with zero PARENTID",
+        ),
+        (GENERATIONS, "missing prior", "missing row for PARENTID"),
         (GENERATIONS, "KIND", "KIND"),
     ] {
         let case = common::temp_dir("storage-854-fault");
         let db = empty(&case, "en");
-        let generation = install(&db, &values, false, true);
+        let generation = if fault == "zero parent" {
+            install(&db, &modern(), true, false)
+        } else {
+            install(&db, &values, false, true)
+        };
         let mut writer = open_for_write(&db).unwrap();
         let mut rows = writer.rows(table).unwrap();
         match table {
@@ -671,6 +758,11 @@ fn corrupt_generation_fails_before_publication() {
                 match fault {
                     "missing" => {
                         rows.remove(index);
+                    }
+                    "zero parent" => rows[index][1] = Cell::Binary(vec![0; 20]),
+                    "missing prior" => {
+                        let parent = rows[index][1].clone();
+                        rows.retain(|row| row[0] != parent);
                     }
                     "GENID" => rows[index][0] = Cell::Binary(vec![9; 20]),
                     "PARENTID" => rows[index][1] = Cell::Binary(vec![9; 20]),

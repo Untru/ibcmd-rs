@@ -75,6 +75,7 @@ pub(super) struct OfflineRows {
     empty_postgres_main: bool,
     // A config tree OID does not fit in the classic versions UUID.
     pub(super) object_generation: Option<String>,
+    pub(super) blob_versions: Option<BTreeMap<String, String>>,
     /// The published view under the last overlay a query saw.
     overlay_view: Mutex<Option<Arc<OverlayView>>>,
 }
@@ -211,6 +212,7 @@ impl OfflineRows {
             rows,
             empty_postgres_main: false,
             object_generation: None,
+            blob_versions: None,
             overlay_view: Mutex::new(None),
         })
     }
@@ -224,11 +226,17 @@ impl OfflineRows {
                 .collect(),
             empty_postgres_main: false,
             object_generation: None,
+            blob_versions: None,
             overlay_view: Mutex::new(None),
         }
     }
 
-    pub(super) fn with_object_generation(mut self, generation: String) -> Self {
+    pub(super) fn with_object_generation(
+        mut self,
+        generation: String,
+        blob_versions: Option<BTreeMap<String, String>>,
+    ) -> Self {
+        self.blob_versions = blob_versions;
         self.object_generation = Some(generation);
         self
     }
@@ -310,6 +318,7 @@ impl OfflineRows {
             rows,
             empty_postgres_main: false,
             object_generation: None,
+            blob_versions: None,
             overlay_view: Mutex::new(None),
         })
     }

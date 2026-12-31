@@ -43,7 +43,7 @@ const PART_BYTES: usize = ibcmd_config_apply::portable::CONFIG_ROW_PART_BYTES;
 pub(crate) fn warn_after_stage(storage: ConfigStorage) {
     if storage == ConfigStorage::Objects {
         eprintln!(
-            "[WARN] Платформа 8.5.4 увидит конфигурацию только после выполнения команды ibcmd-rs infobase config apply."
+            "[WARN] Платформа 8.5.4 и команды чтения ibcmd-rs увидят конфигурацию только после выполнения команды ibcmd-rs infobase config apply."
         );
     }
 }
