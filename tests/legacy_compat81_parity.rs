@@ -1160,6 +1160,12 @@ fn format_only_builds_refuse_apply_before_database_io() {
                 for expected in [build, "XML", ".cf"] {
                     assert!(message.contains(expected), "{command:?} {output:?}");
                 }
+                if build == "8.5.4.2145" {
+                    for expected in ["используйте штатный config apply", "не увидит"]
+                    {
+                        assert!(message.contains(expected), "{command:?} {output:?}");
+                    }
+                }
                 assert!(!new.exists());
                 assert_eq!(fs::read(&data).unwrap(), b"must not be opened for apply");
             }
