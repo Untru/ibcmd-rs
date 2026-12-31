@@ -1,5 +1,7 @@
 //! Physical records and table mutations, independent of configuration semantics.
 
+pub(crate) mod images;
+
 use std::collections::BTreeSet;
 
 use crate::{
@@ -416,6 +418,14 @@ pub(crate) fn read(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<Row>> {
 
 /// Counts records without materializing any blob values or decoded cells.
 pub(crate) fn count(pager: &mut Pager<'_>, table: &Table) -> Result<usize> {
+    count_checked(pager, table, |_| Ok(()))
+}
+
+pub(crate) fn count_checked(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    mut on_live: impl FnMut(u64) -> Result<()>,
+) -> Result<usize> {
     let object = Object::open(pager, table.records_page)?;
     let size = table.record_size();
     if !object.len.is_multiple_of(size as u64) {
@@ -427,6 +437,7 @@ pub(crate) fn count(pager: &mut Pager<'_>, table: &Table) -> Result<usize> {
         object.read_at(pager, offset, &mut flag)?;
         match flag[0] {
             0 => {
+                on_live(offset / size as u64)?;
                 pager.materialize_record(0)?;
                 count += 1;
             }

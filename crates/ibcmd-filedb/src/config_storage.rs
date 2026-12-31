@@ -2,14 +2,16 @@
 //! The 8.5.4.2145 experiments in #1649 changed CONFIG.version one field at
 //! a time. CONFIGSAVE and leftover CONFIG rows never select the store.
 
+mod read;
+
+pub use read::{ConfigHead, ObjectConfiguration};
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use flate2::{Decompress, FlushDecompress, Status};
 use ibcmd_restructure::configuration_service::{
     ConfigurationVersion, inflate_complete_row_bounded, parse_version_plain,
 };
-use sha1::{Digest, Sha1};
 
 use crate::error::corrupt;
 use crate::pager::Pager;
@@ -23,10 +25,10 @@ const BLOBS: &str = "METADATABLOBSTORAGE";
 const BLOCKS: &str = "METADATABLOCKSTORAGE";
 const OBJECT_MODE: u32 = 80504;
 const OBJECT_FEATURE: &str = "3b294bed-fed0-4338-ba85-4a9e4d03f4ed";
-const REFUSAL: &str = "Конфигурация этой базы находится в хранилище платформы 8.5.4. ibcmd-rs пока не читает это хранилище. Используйте штатный ibcmd.";
+const REFUSAL: &str = "Конфигурация этой базы находится в хранилище платформы 8.5.4. ibcmd-rs пока не поддерживает запись в это хранилище. Используйте штатный ibcmd.";
 
-// Only service records, a commit and two shallow trees. Never inflate the
-// objects tree itself, let alone the configuration's module blobs.
+// The write guard reads only service records, a commit and two shallow trees.
+// It never inflates the objects tree or the configuration's module blobs.
 const SERVICE_LIMIT: usize = 64 * 1024;
 type Oid = [u8; 20];
 type Tree<'a> = BTreeMap<&'a [u8], (bool, Oid)>;
@@ -88,8 +90,7 @@ impl FileDb {
         storage(&mut self.pager, &self.tables, &self.locale)
     }
 
-    /// Admit ordinary main-configuration reads only on a classic or
-    /// demonstrably empty object store. Extension-only reads stay independent.
+    /// Preflight for operations that still require writable classic tables.
     pub fn require_main_config(&mut self) -> Result<ConfigStorage> {
         require_main(&mut self.pager, &self.tables, &self.locale)
     }
@@ -255,36 +256,12 @@ fn by_oid<'a>(pager: &mut Pager<'_>, table: &'a Table, id: &Oid) -> Result<Field
 
 fn object(pager: &mut Pager<'_>, table: &Table, id: &Oid, kind: &str) -> Result<Vec<u8>> {
     let row = by_oid(pager, table, id)?;
-    let Some(Cell::Binary(data)) = row.get("DATA") else {
-        return Err(corrupt("missing object DATA"));
-    };
-    let len = number(&row, "UNPACKED")?;
-    let header = format!("{kind} {len}\0");
-    if number(&row, "TYPE")? != (if kind == "commit" { 1 } else { 2 })
-        || number(&row, "PACKED")? != data.len()
-        || len > SERVICE_LIMIT
-    {
-        return Err(corrupt("invalid object type or size"));
+    if number(&row, "UNPACKED")? > SERVICE_LIMIT {
+        return Err(corrupt("oversized service object"));
     }
-    // Leave space for the decoder to consume the checksum, and require
-    // StreamEnd even if a truncated stream produced all expected bytes.
-    let size = header.len() + len;
-    pager.materialize_object((size + 1) as u64)?;
-    let mut raw = vec![0; size + 1];
-    let mut decoder = Decompress::new(true);
-    let status = decoder
-        .decompress(data, &mut raw, FlushDecompress::Finish)
-        .map_err(|_| corrupt("invalid zlib object"))?;
-    raw.truncate(size);
-    if status != Status::StreamEnd
-        || decoder.total_in() != data.len() as u64
-        || decoder.total_out() != size as u64
-        || !raw.starts_with(header.as_bytes())
-        || Sha1::digest(&raw)[..] != id[..]
-    {
-        return Err(corrupt("invalid object framing or SHA-1"));
-    }
-    Ok(raw.split_off(header.len()))
+    let mut body = Vec::new();
+    read::decode(pager, &row, id, kind, &mut body)?;
+    Ok(body)
 }
 
 fn tree(mut bytes: &[u8]) -> Result<Tree<'_>> {

@@ -52,13 +52,25 @@ pub(crate) fn read_object_chain(
     start: u32,
     expected: u64,
 ) -> Result<Vec<u8>> {
+    // Adjacent blocks typically share a page. A file read per 250 bytes
+    // would repeatedly allocate and reread that page for large values.
+    let mut page = vec![0; pager.page_size()];
+    let blocks_per_page = page.len() / BLOCK;
+    let mut cached = None;
     read_chain_from(
         object.len,
         start,
         Some(expected),
         &mut |block, bytes| {
             pager.check_read()?;
-            object.read_at(pager, (block as u64) * BLOCK as u64, bytes)
+            let index = block / blocks_per_page;
+            if cached != Some(index) {
+                pager.read_page_into(object.pages[index], &mut page)?;
+                cached = Some(index);
+            }
+            let at = (block % blocks_per_page) * BLOCK;
+            bytes.copy_from_slice(&page[at..at + BLOCK]);
+            Ok(())
         },
         &mut |_| Ok(()),
     )

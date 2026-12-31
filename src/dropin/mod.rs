@@ -122,10 +122,10 @@ pub fn program_name() -> String {
         .unwrap_or_else(|| "ibcmd".to_string())
 }
 
-/// Archive staging and an all-skipped partial selection can precede the
+/// Archive extraction and an all-skipped partial selection can precede the
 /// ordinary storage read. Admit the report first so refusals use its normal
 /// protection and failure path. Leave open errors to the command itself.
-fn preflight_file_output(common: &Common) -> ibcmd_filedb::Result<()> {
+fn preflight_file_import(common: &Common) -> ibcmd_filedb::Result<()> {
     if common.extension.is_none()
         && let Some(path) = common.db_path.as_deref()
         && let Ok(mut db) = ibcmd_filedb::FileDb::open(path)
@@ -891,12 +891,6 @@ fn run_export(mut request: ExportRequest) -> i32 {
         Ok(report) => report,
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
-    if request.archive
-        && let Err(error) = preflight_file_output(&request.common)
-    {
-        operation.start();
-        return report.fail(operation, &error.to_string());
-    }
     if let Err(message) = read_requested_password(&mut request.common) {
         operation.start();
         return report.fail(operation, &message);
@@ -1050,7 +1044,7 @@ fn run_import(mut request: ImportRequest) -> i32 {
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
     if (request.source_format == ImportSourceFormat::Edt || source.is_file())
-        && let Err(error) = preflight_file_output(&request.common)
+        && let Err(error) = preflight_file_import(&request.common)
     {
         operation.start();
         return report.fail(operation, &error.to_string());
@@ -1108,7 +1102,7 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
         Err(error) => return IMPORT_FILES.fail_with(&format!("{error:#}"), None),
     };
     if (request.partial || request.archive.is_some())
-        && let Err(error) = preflight_file_output(&request.common)
+        && let Err(error) = preflight_file_import(&request.common)
     {
         IMPORT_FILES.start();
         return report.fail(IMPORT_FILES, &error.to_string());
