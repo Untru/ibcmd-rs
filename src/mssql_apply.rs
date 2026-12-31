@@ -1061,35 +1061,46 @@ fn export_active_managed_form_fast(
     if descriptor_path != expected_descriptor {
         return Ok(None);
     }
-    let Some(form_xml) = crate::mssql_dump::extract_form_body_xml_strict(
+    export_active_managed_form_body(
+        active_root,
+        &form_root,
+        &descriptor_xml,
         &body_row.binary_data,
-        &std::collections::BTreeMap::new(),
-    ) else {
+        args.source_version,
+        generations.last().cloned(),
+    )
+}
+
+// After fetching the active rows, decide whether the complete fast export
+// is safe before publishing even the descriptor. None selects the full dump.
+fn export_active_managed_form_body(
+    active_root: &Path,
+    form_root: &str,
+    descriptor_xml: &[u8],
+    body: &[u8],
+    source_version: crate::cli::InfobaseConfigSourceVersion,
+    generation: Option<String>,
+) -> Result<Option<Option<String>>> {
+    let Some(form_xml) =
+        crate::mssql_dump::extract_form_body_xml_strict(body, &std::collections::BTreeMap::new())
+    else {
         return Ok(None);
     };
-    let parsed = crate::module_blob::parse_form_body_blob(&body_row.binary_data)?;
-    if !can_repack_active_form(
-        &body_row.binary_data,
-        form_xml.as_bytes(),
-        parsed.module_text.as_bytes(),
-    ) {
+    let parsed = crate::module_blob::parse_form_body_blob(body)?;
+    if !can_repack_active_form(body, form_xml.as_bytes(), parsed.module_text.as_bytes()) {
         return Ok(None);
     }
 
-    let descriptor_path = active_root.join(descriptor_path);
+    let descriptor_path = active_root.join(path_from_slashes(&format!("{form_root}.xml")));
     if let Some(parent) = descriptor_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::mssql_dump::write_source_xml_file(
-        &descriptor_path,
-        descriptor_xml,
-        args.source_version,
-    )?;
+    crate::mssql_dump::write_source_xml_file(&descriptor_path, descriptor_xml, source_version)?;
     let form_path = active_root.join(path_from_slashes(&format!("{form_root}/Ext/Form.xml")));
     if let Some(parent) = form_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::mssql_dump::write_source_xml_file(&form_path, form_xml, args.source_version)?;
+    crate::mssql_dump::write_source_xml_file(&form_path, form_xml, source_version)?;
     if !parsed.module_text.is_empty() {
         let module_path = active_root.join(path_from_slashes(&format!(
             "{form_root}/Ext/Form/Module.bsl"
@@ -1100,7 +1111,7 @@ fn export_active_managed_form_fast(
         fs::write(module_path, form_module_source_bytes(&parsed.module_text))?;
     }
 
-    Ok(Some(generations.last().cloned()))
+    Ok(Some(generation))
 }
 
 fn managed_form_fast_target(
@@ -2381,7 +2392,17 @@ mod tests {
         let xml = crate::mssql_dump::extract_form_body_xml_strict(&body.blob, &Default::default())
             .unwrap();
         assert_eq!(xml.matches(r#"<Event name="OnOpen">"#).count(), 2);
-        assert!(!can_repack_active_form(&body.blob, xml.as_bytes(), b""));
+        let root = crate::test_scratch::TestScratch::new("ibcmd-active-form");
+        let result = export_active_managed_form_body(
+            &root,
+            "CommonForms/Demo",
+            b"<MetaDataObject/>",
+            &body.blob,
+            crate::cli::InfobaseConfigSourceVersion::V2_20,
+            Some("active".to_owned()),
+        )?;
+        assert_eq!(result, None);
+        assert!(!root.join("CommonForms").exists());
         Ok(())
     }
 
