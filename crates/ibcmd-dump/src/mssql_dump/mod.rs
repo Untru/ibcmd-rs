@@ -6108,6 +6108,11 @@ fn dump_table_rows_streamed(
         }
         _ => None,
     };
+    // Every row is written now, so the references the export spelled as bare
+    // identities are all known. A note, not a failure: the export stays valid.
+    if let Some(model) = &model {
+        model.log_raw_references();
+    }
     Ok(DumpedTable {
         rows: manifests,
         failed_rows: Vec::new(),

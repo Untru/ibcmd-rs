@@ -1393,6 +1393,7 @@ fn encode_xml_object_node(
         out.push_str(&format!("{inner_indent}<InternalInfo/>\r\n"));
     }
     out.push_str(&format!("{inner_indent}<Properties>\r\n"));
+    let owner = format!("{}.{}", object.kind.xml_name(), object.name());
     for spec in schema.xml_fields_iter() {
         if adopted_db && object.inherited_db_field(spec) {
             continue;
@@ -1496,7 +1497,15 @@ fn encode_xml_object_node(
                 bail!("FilterCriterion type contains an unresolved type id");
             }
         }
-        write_xml_field(out, &prop_indent, object.kind, spec, value, resolver)?;
+        write_xml_field(
+            out,
+            &prop_indent,
+            object.kind,
+            &owner,
+            spec,
+            value,
+            resolver,
+        )?;
     }
     out.push_str(&format!("{inner_indent}</Properties>\r\n"));
 
@@ -1681,12 +1690,14 @@ pub fn encode_form_element_properties_xml(
     check_profile_representability(object, profile)?;
     let schema = ResolvedSchema::resolve_cached(object.kind, profile);
     let mut out = String::new();
+    let owner = format!("{}.{}", object.kind.xml_name(), object.name());
     for spec in schema.xml_fields_iter() {
         if let Some(value) = object.get(spec.id) {
             write_xml_field(
                 &mut out,
                 indent,
                 object.kind,
+                &owner,
                 spec,
                 value,
                 &MapResolver::default(),
@@ -1729,6 +1740,7 @@ fn write_xml_field(
     out: &mut String,
     indent: &str,
     owner_kind: ObjectKind,
+    owner: &str,
     spec: &ibcmd_format_schema::FieldSpec,
     value: &IrValue,
     resolver: &dyn RefResolver,
@@ -1758,19 +1770,19 @@ fn write_xml_field(
             let value = IrValue::Str(crate::service_storage::handler_name(
                 module, method, resolver,
             )?);
-            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+            write_xml_field(out, indent, owner_kind, owner, spec, &value, resolver)?;
         }
         IrValue::StoredList(list) => {
-            let value = list.project(spec.id, resolver)?;
-            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+            let value = list.project(spec.id, owner, resolver)?;
+            write_xml_field(out, indent, owner_kind, owner, spec, &value, resolver)?;
         }
         IrValue::StoredCommandGroup(group) => {
             let value = IrValue::Ref(group.reference(resolver)?);
-            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+            write_xml_field(out, indent, owner_kind, owner, spec, &value, resolver)?;
         }
         IrValue::StoredPicture(picture) => {
             let value = IrValue::Picture(picture.project(Some(resolver))?);
-            write_xml_field(out, indent, owner_kind, spec, &value, resolver)?;
+            write_xml_field(out, indent, owner_kind, owner, spec, &value, resolver)?;
         }
         IrValue::Str(s) | IrValue::Uuid(s) | IrValue::Ref(s) => {
             if s.is_empty() {
@@ -1965,7 +1977,7 @@ fn write_xml_field(
         }
         IrValue::StandardTabularSections(sections) => {
             use crate::typed_value::{
-                write_leaf, write_localized_xml, write_standard_attributes_xml,
+                write_leaf, write_localized_xml, write_standard_attributes_xml_at,
             };
             if !sections.is_empty() {
                 out.push_str(&format!("{indent}<{tag}>\r\n"));
@@ -1982,11 +1994,12 @@ fn write_xml_field(
                     if section.attributes.is_empty() {
                         write_leaf(out, &inner, "xr:StandardAttributes", "");
                     } else {
-                        write_standard_attributes_xml(
+                        write_standard_attributes_xml_at(
                             out,
                             &inner,
                             "xr:StandardAttributes",
                             &section.attributes,
+                            owner,
                             resolver,
                         )?;
                     }
@@ -1996,13 +2009,15 @@ fn write_xml_field(
             }
         }
         IrValue::StandardAttributes(attrs) => {
-            crate::typed_value::write_standard_attributes_xml(out, indent, tag, attrs, resolver)?;
+            crate::typed_value::write_standard_attributes_xml_at(
+                out, indent, tag, attrs, owner, resolver,
+            )?;
         }
         IrValue::Characteristics(items) => {
             crate::typed_value::write_characteristics_xml(out, indent, tag, items, resolver)?;
         }
         IrValue::TypedValue(tv) => {
-            crate::typed_value::write_typed_value_xml(out, indent, tag, tv, resolver)?;
+            crate::typed_value::write_typed_value_xml(out, indent, tag, tv, owner, resolver)?;
         }
         IrValue::LinkByType(link) => {
             crate::typed_value::write_link_by_type_xml(out, indent, tag, link.as_ref());
@@ -2011,7 +2026,9 @@ fn write_xml_field(
             crate::typed_value::write_choice_parameter_links_xml(out, indent, tag, links);
         }
         IrValue::ChoiceParameters(params) => {
-            crate::typed_value::write_choice_parameters_xml(out, indent, tag, params, resolver)?;
+            crate::typed_value::write_choice_parameters_xml_at(
+                out, indent, tag, params, owner, resolver,
+            )?;
         }
         IrValue::EnumList(values) => {
             if values.is_empty() {

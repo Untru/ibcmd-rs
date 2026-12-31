@@ -953,6 +953,26 @@ pub trait RefResolver {
         self.allow_raw_unresolved_refs()
     }
 
+    /// Whether an object reference whose uuid has no name may be written as
+    /// the bare uuid. The export resolver narrows this to identities that do
+    /// not belong to a stored row it failed to name; everything else keeps
+    /// the database reference policy.
+    fn raw_object_ref_allowed(&self, _uuid: &str) -> bool {
+        self.allow_raw_unresolved_db_refs()
+    }
+
+    /// Whether a design-time type whose type id has no name may be written as
+    /// the `<type>.<value>` pair. The export resolver narrows this to a name
+    /// pass that named every stored row, because a failed row's generated
+    /// types are unknown.
+    fn raw_type_ref_allowed(&self, _type_id: &str) -> bool {
+        self.allow_raw_unresolved_db_refs()
+    }
+
+    /// Records one reference the projection writes as a bare identity instead
+    /// of a name. Only a diagnostic; the default resolver records nothing.
+    fn note_raw_reference(&self, _owner: &str, _field: &str, _uuid: &str) {}
+
     /// Whether an adopted tabular section inherits `LineNumberLength` when stored as `0`.
     fn inherits_tabular_line_length(&self, _ts_uuid: &str) -> bool {
         false

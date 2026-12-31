@@ -204,6 +204,17 @@ pub(crate) fn resolve_uuid_or_explicit(
 
 /// Resolve a stored metadata identity under the active database reference policy.
 pub fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Result<String> {
+    resolve_name_or_raw_when(uuid, resolver, false)
+}
+
+/// Resolve a stored metadata identity, permitting the bare uuid when the
+/// caller's field policy allows it. `raw_allowed` only widens the policy; the
+/// resolver's database reference policy still applies.
+pub fn resolve_name_or_raw_when(
+    uuid: &str,
+    resolver: &dyn RefResolver,
+    raw_allowed: bool,
+) -> Result<String> {
     let uuid = uuid.trim().to_ascii_lowercase();
     if uuid == NIL_UUID {
         return Ok(String::new());
@@ -211,7 +222,7 @@ pub fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Result<Str
     if let Some(name) = resolver.name_of(&uuid) {
         return Ok(name.to_owned());
     }
-    if resolver.allow_raw_unresolved_db_refs() {
+    if raw_allowed || resolver.allow_raw_unresolved_db_refs() {
         return Ok(uuid);
     }
     Err(anyhow!("no name for uuid {uuid}"))
@@ -665,6 +676,18 @@ pub fn decode_design_time_ref(
     value: &str,
     resolver: &dyn RefResolver,
 ) -> Result<String> {
+    decode_design_time_ref_at(type_id, value, "", "", resolver)
+}
+
+/// Like [`decode_design_time_ref`], but records the owner and field of a
+/// reference written as a raw `<type>.<value>` pair.
+pub fn decode_design_time_ref_at(
+    type_id: &str,
+    value: &str,
+    owner_place: &str,
+    field: &str,
+    resolver: &dyn RefResolver,
+) -> Result<String> {
     let type_id = type_id.to_ascii_lowercase();
     let value = value.to_ascii_lowercase();
     if type_id == NIL_UUID && value == NIL_UUID {
@@ -674,7 +697,7 @@ pub fn decode_design_time_ref(
         .type_name_of(&type_id)
         .and_then(design_time_owner)
         .or_else(|| resolver.base_design_time_owner(&type_id).map(str::to_owned));
-    if let Some(owner) = owner {
+    if let Some(owner) = owner.as_deref() {
         if value == NIL_UUID {
             return Ok(format!("{owner}.EmptyRef"));
         }
@@ -684,17 +707,22 @@ pub fn decode_design_time_ref(
         {
             return Ok(full.to_owned());
         }
-        if let Some(item) = resolver.predefined_item_in(&owner, &value) {
+        if let Some(item) = resolver.predefined_item_in(owner, &value) {
             return Ok(format!("{owner}.{item}"));
         }
-        if let Some(base_enum) = resolver.resolve_base_enum_value(&type_id, &owner, &value)? {
+        if let Some(base_enum) = resolver.resolve_base_enum_value(&type_id, owner, &value)? {
             return Ok(base_enum);
         }
         if local.is_some() || !resolver.allow_raw_unresolved_db_refs() {
             bail!("design-time value {value} does not belong to {owner} (type {type_id})");
         }
-    } else if !resolver.allow_raw_unresolved_db_refs() {
+    } else if !resolver.raw_type_ref_allowed(&type_id) {
         bail!("unknown design-time type {type_id} for value {value}");
+    }
+    if !field.is_empty() {
+        // The bare identity is written where a name belongs. The field is the
+        // XML tag; an EDT writer passes none and needs no place.
+        resolver.note_raw_reference(owner.as_deref().unwrap_or(owner_place), field, &type_id);
     }
     Ok(format!("{type_id}.{value}"))
 }
@@ -1009,6 +1037,7 @@ pub fn write_typed_value_xml(
     indent: &str,
     tag: &str,
     value: &TypedValueIr,
+    owner: &str,
     resolver: &dyn RefResolver,
 ) -> Result<()> {
     match value {
@@ -1044,9 +1073,9 @@ pub fn write_typed_value_xml(
             ));
         }
         TypedValueIr::StoredDesignTimeRef { type_id, value_id } => {
-            let name = decode_design_time_ref(type_id, value_id, resolver)?;
+            let name = decode_design_time_ref_at(type_id, value_id, owner, tag, resolver)?;
             let projected = TypedValueIr::DesignTimeRef(name);
-            write_typed_value_xml(out, indent, tag, &projected, resolver)?;
+            write_typed_value_xml(out, indent, tag, &projected, owner, resolver)?;
         }
         TypedValueIr::DesignTimeRef(r) => {
             if r.is_empty() {
@@ -1063,7 +1092,7 @@ pub fn write_typed_value_xml(
         TypedValueIr::StoredMdObjectRef(uuid) => {
             let name = resolve_name_or_raw(uuid, resolver)?;
             let projected = TypedValueIr::MdObjectRef(name);
-            write_typed_value_xml(out, indent, tag, &projected, resolver)?;
+            write_typed_value_xml(out, indent, tag, &projected, owner, resolver)?;
         }
         TypedValueIr::MdObjectRef(r) => {
             if r.is_empty() {
@@ -1102,7 +1131,7 @@ pub fn write_typed_value_xml(
                 out.push_str(&format!("{indent}<{tag} xsi:type=\"v8:FixedArray\">\r\n"));
                 let child_indent = format!("{indent}\t");
                 for member in items {
-                    write_typed_value_xml(out, &child_indent, "v8:Value", member, resolver)?;
+                    write_typed_value_xml(out, &child_indent, "v8:Value", member, owner, resolver)?;
                 }
                 out.push_str(&format!("{indent}</{tag}>\r\n"));
             }
@@ -1417,6 +1446,19 @@ pub fn write_choice_parameters_xml(
     params: &[ChoiceParameterIr],
     resolver: &dyn RefResolver,
 ) -> Result<()> {
+    write_choice_parameters_xml_at(out, indent, tag, params, "", resolver)
+}
+
+/// Like [`write_choice_parameters_xml`], with the owning object's name for
+/// diagnostics about references written as raw identities.
+pub fn write_choice_parameters_xml_at(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    params: &[ChoiceParameterIr],
+    owner: &str,
+    resolver: &dyn RefResolver,
+) -> Result<()> {
     if params.is_empty() {
         out.push_str(&format!("{indent}<{tag}/>\r\n"));
         return Ok(());
@@ -1428,7 +1470,14 @@ pub fn write_choice_parameters_xml(
             "{indent}\t<app:item name=\"{}\">\r\n",
             escape_xml(&param.name).replace('"', "&quot;")
         ));
-        write_typed_value_xml(out, &value_indent, "app:value", &param.value, resolver)?;
+        write_typed_value_xml(
+            out,
+            &value_indent,
+            "app:value",
+            &param.value,
+            owner,
+            resolver,
+        )?;
         out.push_str(&format!("{indent}\t</app:item>\r\n"));
     }
     out.push_str(&format!("{indent}</{tag}>\r\n"));
@@ -1956,6 +2005,19 @@ pub fn write_standard_attributes_xml(
     attrs: &[StandardAttributeIr],
     resolver: &dyn RefResolver,
 ) -> Result<()> {
+    write_standard_attributes_xml_at(out, indent, tag, attrs, "", resolver)
+}
+
+/// Like [`write_standard_attributes_xml`], with the owning object's name for
+/// diagnostics about references written as raw identities.
+pub fn write_standard_attributes_xml_at(
+    out: &mut String,
+    indent: &str,
+    tag: &str,
+    attrs: &[StandardAttributeIr],
+    owner: &str,
+    resolver: &dyn RefResolver,
+) -> Result<()> {
     if attrs.is_empty() {
         return Ok(());
     }
@@ -1991,7 +2053,14 @@ pub fn write_standard_attributes_xml(
                 "TransformValues"
             });
         write_leaf(out, &prop_indent, "xr:TypeReductionMode", trm);
-        write_typed_value_xml(out, &prop_indent, "xr:MaxValue", &attr.max_value, resolver)?;
+        write_typed_value_xml(
+            out,
+            &prop_indent,
+            "xr:MaxValue",
+            &attr.max_value,
+            owner,
+            resolver,
+        )?;
         write_localized_xml(out, &prop_indent, "xr:ToolTip", &attr.tool_tip);
         write_bool_leaf(out, &prop_indent, "xr:ExtendedEdit", attr.extended_edit);
         write_localized_xml(out, &prop_indent, "xr:Format", &attr.format);
@@ -2007,7 +2076,14 @@ pub fn write_standard_attributes_xml(
         write_bool_leaf(out, &prop_indent, "xr:PasswordMode", attr.password_mode);
         write_leaf(out, &prop_indent, "xr:DataHistory", &attr.data_history);
         write_bool_leaf(out, &prop_indent, "xr:MarkNegatives", attr.mark_negatives);
-        write_typed_value_xml(out, &prop_indent, "xr:MinValue", &attr.min_value, resolver)?;
+        write_typed_value_xml(
+            out,
+            &prop_indent,
+            "xr:MinValue",
+            &attr.min_value,
+            owner,
+            resolver,
+        )?;
         write_localized_xml(out, &prop_indent, "xr:Synonym", &attr.synonym);
         write_leaf(out, &prop_indent, "xr:Comment", &attr.comment);
         write_leaf(
@@ -2027,14 +2103,16 @@ pub fn write_standard_attributes_xml(
             &prop_indent,
             "xr:FillValue",
             &attr.fill_value,
+            owner,
             resolver,
         )?;
         write_leaf(out, &prop_indent, "xr:Mask", &attr.mask);
-        write_choice_parameters_xml(
+        write_choice_parameters_xml_at(
             out,
             &prop_indent,
             "xr:ChoiceParameters",
             &attr.choice_parameters,
+            owner,
             resolver,
         )?;
         out.push_str(&format!("{item_indent}</xr:StandardAttribute>\r\n"));
@@ -2293,6 +2371,7 @@ pub fn write_characteristics_xml(
             &field_indent,
             "xr:TypesFilterValue",
             &item.types_filter_value,
+            "",
             resolver,
         )?;
         write_leaf(

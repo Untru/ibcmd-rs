@@ -1,7 +1,7 @@
 //! Schema-bound list identities. Keep the original empty and versioned wrappers
 //! even when the normal writer would choose a different canonical form.
 use crate::ir::{IrObject, IrValue, RefResolver};
-use crate::typed_value::resolve_name_or_raw;
+use crate::typed_value::resolve_name_or_raw_when;
 use crate::wire::{as_i64, as_list, is_uuid};
 use anyhow::{Result, bail};
 use ibcmd_format_schema::{FieldId, ObjectKind, ValueKind, common_attribute};
@@ -139,12 +139,25 @@ impl StoredList {
         Ok(())
     }
 
-    pub(crate) fn project(&self, field: FieldId, resolver: &dyn RefResolver) -> Result<IrValue> {
+    pub(crate) fn project(
+        &self,
+        field: FieldId,
+        owner: &str,
+        resolver: &dyn RefResolver,
+    ) -> Result<IrValue> {
+        // Only Subsystem.Content preserves an identity of an object that the
+        // configuration no longer has. Every other retained list keeps the
+        // database reference policy.
+        let raw_object_refs = field == ibcmd_format_schema::subsystem::F_CONTENT;
         let name = |id: &str| -> Result<String> {
             if id.is_empty() {
                 return Ok(String::new());
             }
-            let name = resolve_name_or_raw(id, resolver)?;
+            let raw_allowed = raw_object_refs && resolver.raw_object_ref_allowed(id);
+            let name = resolve_name_or_raw_when(id, resolver, raw_allowed)?;
+            if raw_allowed && is_uuid(&name) && name != NIL_UUID {
+                resolver.note_raw_reference(owner, field.0, id);
+            }
             if matches!(
                 field,
                 common_attribute::F_DATA_SEPARATION_USE | common_attribute::F_DATA_SEPARATION_VALUE

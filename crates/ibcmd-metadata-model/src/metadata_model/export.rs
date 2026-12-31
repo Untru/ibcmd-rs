@@ -71,6 +71,35 @@ pub struct NameIndex {
     /// Any object or type UUID known to the extended configuration, used to
     /// refuse cross-owner base enum values instead of printing raw pairs.
     base_known_ids: HashSet<String>,
+    /// Stored rows the name pass could not name. A reference to such a row may
+    /// not be written as a bare uuid: its identity exists but its name was
+    /// lost, which is this exporter's own reading failure.
+    unnamed_rows: HashSet<String>,
+    /// Some stored row failed the name pass, so its generated types are
+    /// unknown. A type id with no name may then belong to that row.
+    name_pass_incomplete: bool,
+    /// References this export wrote as bare identities, with the first places
+    /// for the after-export warning. Shared with the clones the export makes
+    /// of this index, so every write is counted once in the original.
+    raw_references: std::sync::Arc<std::sync::Mutex<RawReferences>>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct RawReferences {
+    count: usize,
+    places: Vec<(String, String, String)>,
+}
+
+impl RawReferences {
+    const PLACES: usize = 5;
+
+    fn note(&mut self, owner: &str, field: &str, uuid: &str) {
+        self.count += 1;
+        if self.places.len() < Self::PLACES {
+            self.places
+                .push((owner.to_owned(), field.to_owned(), uuid.to_owned()));
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +218,62 @@ impl NameIndex {
 
     pub fn raw_unresolved_refs(&self) -> bool {
         self.raw_unresolved_refs
+    }
+
+    /// Records a stored row the name pass could not name. An object reference
+    /// to this uuid must keep failing instead of becoming a silent raw uuid.
+    pub fn mark_unnamed_row(&mut self, id: &str) {
+        self.unnamed_rows.insert(id.to_ascii_lowercase());
+    }
+
+    /// Records that some stored row failed the name pass: its generated types
+    /// are unknown, so no type id may be written as a raw pair.
+    pub fn mark_name_pass_incomplete(&mut self) {
+        self.name_pass_incomplete = true;
+    }
+
+    /// Whether a stored row with this uuid got no name.
+    pub(crate) fn row_has_no_name(&self, uuid: &str) -> bool {
+        self.unnamed_rows.contains(&uuid.to_ascii_lowercase())
+    }
+
+    /// Whether any stored row failed the name pass.
+    pub(crate) fn name_pass_incomplete(&self) -> bool {
+        self.name_pass_incomplete
+    }
+
+    /// Records a reference this export wrote as a bare identity. The caller
+    /// has already established that the raw form is permitted.
+    pub fn note_raw_reference(&self, owner: &str, field: &str, uuid: &str) {
+        if let Ok(mut log) = self.raw_references.lock() {
+            log.note(owner, field, uuid);
+        }
+    }
+
+    /// (how many references were written as bare identities, the first places
+    /// as `(owner, field, uuid)`).
+    pub fn raw_references(&self) -> (usize, Vec<(String, String, String)>) {
+        self.raw_references
+            .lock()
+            .map(|log| (log.count, log.places.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Merges another builder's raw-reference log into this one. A clone that
+    /// already shares this log is skipped, so nothing is counted twice.
+    pub(crate) fn absorb_raw_references(&mut self, other: &NameIndex) {
+        if std::sync::Arc::ptr_eq(&self.raw_references, &other.raw_references) {
+            return;
+        }
+        let (count, places) = other.raw_references();
+        if let Ok(mut log) = self.raw_references.lock() {
+            log.count += count;
+            for place in places {
+                if log.places.len() < RawReferences::PLACES {
+                    log.places.push(place);
+                }
+            }
+        }
     }
 
     #[doc(hidden)]

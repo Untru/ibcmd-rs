@@ -908,7 +908,13 @@ impl ModelExport {
                 Err((error, owner_name)) => {
                     if let Some(name) = owner_name {
                         index.insert_name(file_name, &name);
+                    } else {
+                        // The row is stored but got no name: a reference to its
+                        // uuid must not silently become a bare uuid.
+                        index.mark_unnamed_row(file_name);
                     }
+                    // Its descriptor failed, so its generated types are unknown.
+                    index.mark_name_pass_incomplete();
                     // The name pass can reject a present value before a relative
                     // path exists. Keep that refusal with the affected row only.
                     let line = format!("{error:#}");
@@ -956,6 +962,10 @@ impl ModelExport {
                     && index.insert_name(&row.file_name, &format!("{kind}.{}", header.name))
                 {
                     report.legacy_names += 1;
+                } else if row.header.is_none() {
+                    // A stored row that did not even yield a header got no
+                    // name; keep references to it fail-closed.
+                    index.mark_unnamed_row(&row.file_name);
                 }
             }
         }
@@ -967,6 +977,9 @@ impl ModelExport {
             .collect::<HashMap<_, _>>();
         for (owner, kind, uuid) in &plan.owned {
             let Some(owner_name) = index.name(owner).map(str::to_string) else {
+                // The owner got no name, so this owned row got none either.
+                index.mark_unnamed_row(uuid);
+                index.mark_name_pass_incomplete();
                 continue;
             };
             // A kind that reads its owned rows gives the object, its children
@@ -1049,6 +1062,8 @@ impl ModelExport {
                     }
                     Err(error) => {
                         let line = format!("{error:#}");
+                        index.mark_unnamed_row(uuid);
+                        index.mark_name_pass_incomplete();
                         if DeferredDescriptor::requires_reference_validation(kind)
                             && let Some(row) = raw_by_name.get(uuid.as_str())
                         {
@@ -1622,6 +1637,34 @@ impl ModelExport {
         for (failure, count) in report.failures.iter().take(10) {
             eprintln!("model export: object_names failed {count}x: {failure}");
         }
+    }
+
+    /// One line on stderr after the export: how many references were written
+    /// as bare identities and where. A diagnostic only; it never changes the
+    /// exit code or the publication set.
+    pub(super) fn log_raw_references(&self) {
+        if self.extension {
+            // Extensions deliberately keep inherited identities raw.
+            return;
+        }
+        let (count, places) = self.context.names.raw_references();
+        if count == 0 {
+            return;
+        }
+        let shown = places
+            .iter()
+            .map(|(owner, field, uuid)| {
+                [owner.as_str(), field.as_str(), uuid.as_str()]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        eprintln!(
+            "model export: {count} references written as UUIDs (owner, field, uuid): {shown}"
+        );
     }
 }
 
@@ -2662,20 +2705,154 @@ mod tests {
                 let report = result?;
                 assert_eq!(report.metadata_xml_rows, 3);
                 assert!(std::fs::read_to_string(path)?.contains(violet));
+            } else if missing_type {
+                // The value's type is not in the configuration: the native
+                // export writes the constant whole and the pair as-is.
+                let report = result?;
+                assert_eq!(report.metadata_xml_rows, 2);
+                let written = std::fs::read_to_string(path)?;
+                let pair = format!("{foreign}.{value}");
+                assert!(written.contains(&pair), "{written}");
             } else {
                 let error = result.err().expect("mismatched enum reference");
                 let detail = format!("{error:#}");
-                let expected = if missing_type {
-                    "unknown design-time type"
-                } else {
-                    "does not belong to"
-                };
-                assert!(detail.contains(expected), "{detail}");
+                assert!(detail.contains("does not belong to"), "{detail}");
                 assert!(detail.contains(foreign), "{detail}");
                 assert!(detail.contains(value), "{detail}");
                 assert!(!path.exists());
                 assert!(!out.join("Enums").exists());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn subsystem_and_catalog_export_whole_with_absent_references() -> Result<()> {
+        use crate::test_scratch::TestScratch;
+        use ibcmd_format_schema::{
+            ObjectKind as Kind, ProfileId, ResolvedSchema, ValueKind,
+            basic_db_object::F_STANDARD_ATTRIBUTES, md_object::F_NAME,
+        };
+        use ibcmd_ir::db_object_codec::{db_wire_spec, encode_db_object_row};
+        use ibcmd_ir::ir::{
+            DbWriteCompat, IrObject, IrValue, MapResolver, StandardAttributeIr, TypedValueIr,
+        };
+
+        let catalog_id = "20000000-0000-4000-8000-000000000001";
+        let subsystem_id = "20000000-0000-4000-8000-000000000002";
+        let gone_id = "e409bb6a-585a-4c31-be3b-f8e345c25269";
+        let unknown_type = "cab00000-0000-4000-8000-000000000001";
+        let nil = "00000000-0000-0000-0000-000000000000";
+        let dtr = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID;
+        let sub_col = ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
+        let id = |n: usize| format!("20000000-0000-4000-8000-{n:012}");
+
+        for (version, profile) in [
+            (InfobaseConfigSourceVersion::V2_20, ProfileId::V8_3_27),
+            (InfobaseConfigSourceVersion::V2_21, ProfileId::V8_5_1),
+        ] {
+            let schema = ResolvedSchema::resolve_cached(Kind::Catalog, profile);
+            let mut catalog = IrObject::new(Kind::Catalog, catalog_id);
+            catalog.set(F_NAME, IrValue::Str("Items".into()));
+            for (index, produced) in schema.produced_types.iter().enumerate() {
+                let key = 10 + 2 * index;
+                catalog.set_generated_type(produced.category, id(key), id(key + 1));
+            }
+            for field in schema.xml_fields_iter() {
+                if let Some(default) = field.xml.default_xml
+                    && matches!(
+                        field.value_kind,
+                        ValueKind::Bool | ValueKind::Int | ValueKind::UInt | ValueKind::Enum(_)
+                    )
+                {
+                    catalog.set(
+                        field.id,
+                        IrValue::parse_text(field.value_kind, Some(default))?,
+                    );
+                }
+            }
+            catalog.set(
+                F_STANDARD_ATTRIBUTES,
+                IrValue::StandardAttributes(vec![StandardAttributeIr {
+                    name: "Code".into(),
+                    link_by_type: None,
+                    fill_checking: "DontCheck".into(),
+                    multi_line: false,
+                    fill_from_filling_value: false,
+                    create_on_input: "Auto".into(),
+                    type_reduction_mode: Some("TransformValues".into()),
+                    max_value: TypedValueIr::Undefined,
+                    tool_tip: Vec::new(),
+                    extended_edit: false,
+                    format: Vec::new(),
+                    choice_form: String::new(),
+                    quick_choice: "Auto".into(),
+                    choice_history_on_input: "Auto".into(),
+                    edit_format: Vec::new(),
+                    password_mode: false,
+                    data_history: "Use".into(),
+                    mark_negatives: false,
+                    min_value: TypedValueIr::Undefined,
+                    synonym: Vec::new(),
+                    comment: String::new(),
+                    full_text_search: "Use".into(),
+                    choice_parameter_links: Vec::new(),
+                    fill_value: TypedValueIr::StoredDesignTimeRef {
+                        type_id: unknown_type.into(),
+                        value_id: nil.into(),
+                    },
+                    mask: String::new(),
+                    choice_parameters: Vec::new(),
+                }]),
+            );
+            let catalog_row = encode_db_object_row(
+                &catalog,
+                db_wire_spec(Kind::Catalog).expect("catalog wire spec"),
+                profile,
+                DbWriteCompat::Modern8_3_27,
+                &MapResolver::default(),
+            )?;
+
+            let header = format!(r#"{{0,{{0,0,{subsystem_id}}},"Root",{{0}},""}}"#);
+            let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
+            let content = format!(
+                "{{0,2,{{\"#\",{dtr},{{1,{catalog_id}}}}},{{\"#\",{dtr},{{1,{gone_id}}}}}}}"
+            );
+            let subsystem_text = format!(
+                "{{1,{{22,{header},1,{{0,0}},0,{picture},{{0}},{content},1}},1,{{{sub_col},0}}}}"
+            );
+            let subsystem_row = parse_row(subsystem_text.as_bytes())?;
+
+            let rows = vec![
+                descriptor_row(subsystem_id.into(), &subsystem_row),
+                descriptor_row(catalog_id.into(), &catalog_row),
+            ];
+            let out = TestScratch::new("issue-1646-unresolved");
+            let report = dump_table_rows_with_options(
+                &out, "Config", rows, false, false, false, true, version,
+            )?;
+            assert_eq!(report.metadata_xml_rows, 2);
+
+            let subsystem_xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
+            assert!(
+                subsystem_xml
+                    .contains(r#"<xr:Item xsi:type="xr:MDObjectRef">Catalog.Items</xr:Item>"#),
+                "{subsystem_xml}"
+            );
+            assert!(
+                subsystem_xml.contains(&format!(
+                    r#"<xr:Item xsi:type="xr:MDObjectRef">{gone_id}</xr:Item>"#
+                )),
+                "{subsystem_xml}"
+            );
+
+            let catalog_xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
+            assert!(
+                catalog_xml.contains(&format!(
+                    r#"<xr:FillValue xsi:type="xr:DesignTimeRef">{unknown_type}.{nil}</xr:FillValue>"#
+                )),
+                "{catalog_xml}"
+            );
         }
         Ok(())
     }

@@ -12,19 +12,24 @@ use ibcmd_format_schema::{
     web_service, websocket_client, ws_reference, xdto_package,
 };
 use ibcmd_ir::brace_codec::{
-    decode_bot_row, decode_http_service_row, decode_integration_service_row, decode_subsystem_row,
-    decode_web_service_row, decode_websocket_client_row, decode_ws_reference_row,
-    decode_xdto_package_row, encode_bot_row, encode_http_service_row,
-    encode_integration_service_row, encode_subsystem_row, encode_web_service_row,
-    encode_websocket_client_row, encode_ws_reference_row, encode_xdto_package_row,
+    decode_bot_row, decode_constant_row, decode_http_service_row, decode_integration_service_row,
+    decode_subsystem_row, decode_web_service_row, decode_websocket_client_row,
+    decode_ws_reference_row, decode_xdto_package_row, encode_bot_row, encode_constant_row,
+    encode_http_service_row, encode_integration_service_row, encode_subsystem_row,
+    encode_web_service_row, encode_websocket_client_row, encode_ws_reference_row,
+    encode_xdto_package_row,
 };
 use ibcmd_ir::edt_codec::{decode_edt_mdo_with_resolver, encode_edt_mdo_with_resolver};
-use ibcmd_ir::ir::{IrObject, IrValue, MapResolver, PictureIr, XdtoPackageRef};
+use ibcmd_ir::ir::{
+    ChoiceParameterIr, GeneratedTypeIr, IrObject, IrValue, MapResolver, PictureIr, TypedValueIr,
+    XdtoPackageRef,
+};
 use ibcmd_ir::si_project::project_subsystem_si;
 use ibcmd_ir::xml_codec::{decode_metadata_xml_with_resolver, encode_metadata_xml_with_resolver};
 use ibcmd_metadata_model::metadata_model::brace::{parse_row, serialize_row};
 use ibcmd_metadata_model::metadata_model::export::{
-    ExportContext, NameIndex, export_descriptor, object_names, owned_object_names,
+    DeferredDescriptor, ExportContext, NameIndex, export_descriptor, object_names,
+    owned_object_names,
 };
 use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
 use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
@@ -1242,4 +1247,149 @@ fn stored_subsystem_projects_late_children_and_renamed_content() {
             assert_eq!(si.content_uuids_reversed, [doc_id, cat_id]);
         }
     }
+}
+
+#[test]
+fn subsystem_content_keeps_uuid_of_a_deleted_object() -> anyhow::Result<()> {
+    let sub_id = "11111111-1111-4111-8111-111111111101";
+    let known_id = "11111111-1111-4111-8111-111111111102";
+    let gone_id = "e409bb6a-585a-4c31-be3b-f8e345c25269";
+    let dtr = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID;
+    let sub_col = ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
+    let header = format!(r#"{{0,{{0,0,{sub_id}}},"Root",{{0}},""}}"#);
+    let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
+    let content =
+        format!("{{0,2,{{\"#\",{dtr},{{1,{known_id}}}}},{{\"#\",{dtr},{{1,{gone_id}}}}}}}");
+    let text =
+        format!("{{1,{{22,{header},1,{{0,0}},0,{picture},{{0}},{content},1}},1,{{{sub_col},0}}}}");
+    let row = parse_row(text.as_bytes())?;
+
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        let (_, prepared) = DeferredDescriptor::prepare("Subsystem", &row, profile.xml_version())
+            .expect("subsystem descriptor");
+        let mut names = NameIndex::default();
+        names.insert_name(known_id, "CommonModule.Known");
+        let xml = prepared.render(&names)?;
+        assert!(
+            xml.contains(r#"<xr:Item xsi:type="xr:MDObjectRef">CommonModule.Known</xr:Item>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(&format!(
+                r#"<xr:Item xsi:type="xr:MDObjectRef">{gone_id}</xr:Item>"#
+            )),
+            "{xml}"
+        );
+
+        // A stored row that failed the name pass must keep the refusal.
+        let mut failed = names.clone();
+        failed.mark_unnamed_row(gone_id);
+        let error = prepared.render(&failed).unwrap_err();
+        assert!(error.to_string().contains(gone_id), "{error}");
+
+        // The same XML compiles back to the stored pair of identities.
+        let mut resolver = MapResolver::default();
+        resolver.insert("CommonModule.Known", known_id);
+        let decoded = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::Subsystem,
+            profile,
+            true,
+            &resolver,
+        )?;
+        let back = encode_subsystem_row(&decoded, profile, &resolver)?;
+        let stored = String::from_utf8(serialize_row(&back))?;
+        assert!(
+            stored.contains(&format!(r#"{{"#",{dtr},{{1,{known_id}}}}}"#)),
+            "{stored}"
+        );
+        assert!(
+            stored.contains(&format!(r#"{{"#",{dtr},{{1,{gone_id}}}}}"#)),
+            "{stored}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn constant_choice_parameter_keeps_absent_type_pair() -> anyhow::Result<()> {
+    use ibcmd_format_schema::basic_feature;
+
+    let const_id = "44444444-4444-4444-8444-444444444401";
+    let unknown_type = "cab00000-0000-4000-8000-000000000001";
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let pair = format!("{unknown_type}.{nil}");
+
+    let mut object = IrObject::new(ObjectKind::Constant, const_id);
+    object.generated_types = [
+        (
+            "Manager",
+            "44444444-4444-4444-8444-444444444402",
+            "44444444-4444-4444-8444-444444444403",
+        ),
+        (
+            "ValueManager",
+            "44444444-4444-4444-8444-444444444404",
+            "44444444-4444-4444-8444-444444444405",
+        ),
+        (
+            "ValueKey",
+            "44444444-4444-4444-8444-444444444406",
+            "44444444-4444-4444-8444-444444444407",
+        ),
+    ]
+    .map(|(category, type_id, value_id)| GeneratedTypeIr {
+        category: category.into(),
+        type_id: type_id.into(),
+        value_id: value_id.into(),
+    })
+    .into();
+    object.set(F_NAME, IrValue::Str("TenantFlag".into()));
+    object.set(
+        basic_feature::F_TYPE,
+        IrValue::TypePattern(parse_row(
+            br##"{"Pattern",{"#",11111111-1111-4111-8111-111111111111}}"##,
+        )?),
+    );
+    object.set(
+        basic_feature::F_CHOICE_PARAMETERS,
+        IrValue::ChoiceParameters(vec![ChoiceParameterIr {
+            name: "Filter.State".into(),
+            value: TypedValueIr::DesignTimeRef(pair.clone()),
+        }]),
+    );
+
+    let empty = MapResolver::default();
+    for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
+        let row = encode_constant_row(&object, profile, &empty)?;
+        let (_, prepared) = DeferredDescriptor::prepare("Constant", &row, profile.xml_version())
+            .expect("constant descriptor");
+        let xml = prepared.render(&NameIndex::default())?;
+        assert!(
+            xml.contains(&format!(
+                r#"<app:value xsi:type="xr:DesignTimeRef">{pair}</app:value>"#
+            )),
+            "{xml}"
+        );
+
+        // A failed name pass hides the generated types: the refusal stays.
+        let mut failed = NameIndex::default();
+        failed.mark_name_pass_incomplete();
+        let error = prepared.render(&failed).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown design-time type"),
+            "{error}"
+        );
+
+        // The pair in XML compiles back to the same stored value.
+        let decoded = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::Constant,
+            profile,
+            true,
+            &empty,
+        )?;
+        assert_eq!(encode_constant_row(&decoded, profile, &empty)?, row);
+    }
+    Ok(())
 }
