@@ -870,7 +870,7 @@ fn audit_root_metadata_inventory(
             let row = rows_by_uuid.get(uuid.as_str()).copied();
             let is_configuration = row.is_some_and(is_configuration_metadata_row);
             let expected_path = if is_configuration {
-                "Configuration.xml".to_string()
+                CONFIGURATION_XML.to_string()
             } else {
                 row.and_then(|row| row.header.as_ref().zip(row.folder))
                     .map(|(header, folder)| {
@@ -959,7 +959,31 @@ pub struct StorageImageSourceReceipt {
     assets: SourceAssetCompletenessReport,
 }
 
+const CONFIGURATION_XML: &str = "Configuration.xml";
+const CONFIGURATION_NOT_WRITTEN: &str = "Configuration.xml not written";
+const MISSING_CONFIGURATION: &str =
+    "Configuration.xml not written (missing or unreadable configuration descriptor)";
+
 impl StorageImageSourceExportReport {
+    /// Check the writer's own outputs for a full configuration export. An
+    /// unrelated opaque entry or a stale file cannot explain a missing root.
+    pub fn missing_configuration_reason(&self) -> Option<&str> {
+        if self.storage.entries.iter().any(|entry| {
+            entry.disposition == ibcmd_cf::export::StorageExportDisposition::Supported
+                && entry.outputs.iter().any(|path| path == CONFIGURATION_XML)
+        }) {
+            return None;
+        }
+        Some(
+            self.storage
+                .entries
+                .iter()
+                .filter_map(|entry| entry.message.as_deref())
+                .find(|message| message.starts_with(CONFIGURATION_NOT_WRITTEN))
+                .unwrap_or(MISSING_CONFIGURATION),
+        )
+    }
+
     /// Require the whole writer's output, not the primary path in each row
     /// (a single source body may emit XML and several companion files).
     /// A written module does not prove the form itself was convertible.
@@ -5570,7 +5594,7 @@ fn dump_table_rows_streamed(
     // from their rows; names come from an index of the whole row set, so a
     // run that fetched only part of it keeps the legacy converters.
     let mut field_rows = Vec::new();
-    let model = if let Some(plan) = model_plan {
+    let mut model = if let Some(plan) = model_plan {
         let started = Instant::now();
         let model_cpu = process_cpu_ms();
         let predefined_names = plan.predefined_body_file_names();
@@ -5628,6 +5652,35 @@ fn dump_table_rows_streamed(
             timings,
             incremental: None,
         });
+    }
+
+    if extract_metadata_xml && inventory_plan.is_strict_current_identity() {
+        use ibcmd_restructure::service_cache::configuration_rows as service;
+
+        let root = model
+            .as_ref()
+            .and_then(model_export::ModelExport::configuration_id);
+        if inventory_scope == RootMetadataInventoryScope::Full {
+            if root.is_none_or(|id| !file_names.contains(id)) {
+                bail!(MISSING_CONFIGURATION);
+            }
+        } else if root.is_none()
+            && let Some(row) = metadata_rows
+                .iter()
+                .find(|row| row.file_name == service::ROOT)
+        {
+            // An unreadable selected descriptor cannot identify itself. The
+            // service row still tells whether the selection includes it.
+            use ibcmd_restructure::configuration_service::{
+                inflate_complete_row, parse_root_plain,
+            };
+            let owner = inflate_complete_row(&row.binary_bytes()?)
+                .and_then(|plain| parse_root_plain(&plain))
+                .context("cannot locate Configuration.xml")?;
+            if file_names.contains(&owner.configuration_uuid) {
+                bail!("{CONFIGURATION_NOT_WRITTEN} (unreadable configuration descriptor)");
+            }
+        }
     }
 
     // `--base`/`--sync` (#362): the rows of the entries the base lists with
@@ -5704,7 +5757,7 @@ fn dump_table_rows_streamed(
             .collect::<BTreeSet<_>>(),
         None => file_names.clone(),
     };
-    if model_writer_enabled && let Some(model) = &model {
+    if model_writer_enabled && let Some(model) = &mut model {
         // A retained descriptor can point to a removed field in another
         // catalog. Validate that reference without rewriting the descriptor.
         let check_retained = selection
@@ -5717,6 +5770,13 @@ fn dump_table_rows_streamed(
         };
         model.validate_reference_publication(reference_rows)?;
         validate_selected_fields(model, &field_rows, reference_rows)?;
+        model
+            .prepare_configuration(
+                &convert_file_names,
+                &metadata_rows,
+                &metadata_texts_by_file_name,
+            )
+            .context(CONFIGURATION_NOT_WRITTEN)?;
     }
     prepare_dump_output(
         output_dir,
@@ -5926,6 +5986,22 @@ fn dump_table_rows_streamed(
             failures.len(),
             failures.join("\n")
         );
+    }
+    // Check this writer's receipt before advancing ConfigDumpInfo or pruning
+    // the tree. An unchanged root or an index-only dependency is not an output.
+    if let Some(id) = context
+        .model_export
+        .and_then(model_export::ModelExport::configuration_id)
+        && convert_file_names.contains(id)
+        && !manifests.iter().any(|row| {
+            row.file_name == id && row.metadata_xml_path.as_deref() == Some(CONFIGURATION_XML)
+        })
+    {
+        let reason = metadata_extraction_diagnostics
+            .get(id)
+            .map(|diagnostic| diagnostic.code.as_str())
+            .unwrap_or("descriptor row was not emitted");
+        bail!("{CONFIGURATION_NOT_WRITTEN} ({id}): {reason}");
     }
     // Native object selection must also cover nested descriptors, which the
     // top-level root inventory intentionally does not count. Diagnostics for
@@ -6875,9 +6951,20 @@ fn dump_table_row_bytes(
                     .or(context.model_export)
                     .and_then(|model| model.export_row(row, bytes))
             });
-        // A field belonging to another object cannot be exported by falling
-        // back to another reader. Keep the typed refusal for the caller.
+        // The root has no fallback. The database path propagates the failure,
+        // and the CF path retains it in the report for this storage entry.
         let modelled = match modelled {
+            Some(Err(error))
+                if context
+                    .model_export
+                    .and_then(model_export::ModelExport::configuration_id)
+                    == Some(file_name) =>
+            {
+                return Err(error)
+                    .with_context(|| format!("{CONFIGURATION_NOT_WRITTEN} ({file_name})"));
+            }
+            // A field belonging to another object cannot be exported by falling
+            // back to another reader. Keep the typed refusal for the caller.
             Some(Err(error)) if invalid_field_reference(&error) => {
                 return Err(error).context(file_name.to_owned());
             }
@@ -6976,7 +7063,7 @@ fn dump_table_row_bytes(
         {
             match root_result {
                 Ok(xml) => Ok(ExtractedMetadataSourceXml {
-                    relative_path: PathBuf::from("Configuration.xml"),
+                    relative_path: PathBuf::from(CONFIGURATION_XML),
                     xml: xml.into_bytes(),
                 }),
                 Err(rejection) => {

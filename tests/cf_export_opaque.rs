@@ -64,6 +64,13 @@ fn packed(name: &str, text: &str) -> Format15Element {
 /// Use the production metadata-model compiler's complete seven-section root, not
 /// a permissive fallback header that cannot own a ConfigDumpInfo inventory.
 fn canonical_configuration_entries(name: &str) -> Vec<Format15Element> {
+    configuration_entries_with(name, std::convert::identity)
+}
+
+fn configuration_entries_with(
+    name: &str,
+    edit: impl FnOnce(Vec<u8>) -> Vec<u8>,
+) -> Vec<Format15Element> {
     let mut internal = String::new();
     for (i, class) in section_class_ids().into_iter().enumerate() {
         internal.push_str(&format!(
@@ -113,7 +120,7 @@ fn canonical_configuration_entries(name: &str) -> Vec<Format15Element> {
     [
         ("root", root_row(&facts)),
         ("version", version_row(&facts).unwrap()),
-        (CONFIG, config_plain),
+        (CONFIG, edit(config_plain)),
     ]
     .into_iter()
     .map(|(entry_name, plain)| {
@@ -425,6 +432,62 @@ fn strict_successful_update_replaces_metadata_and_moves_the_index() {
     let again = success(run(&input, &tree, "2.21", &["--update"]));
     assert_eq!(again["update"]["mode"], "unchanged");
     assert!(again["export"].is_null());
+}
+
+#[test]
+fn missing_root_reports_the_decoder_error_even_after_other_opaque_entries() {
+    use ibcmd_rs::metadata_model::brace::{Brace, parse_row, serialize_row};
+
+    let temp = TempDirectory::new();
+    let input = temp.0.join("refused-root.cf");
+    let tree = temp.0.join("out");
+    let mut elements = configuration_entries_with("OfflineDemo", |plain| {
+        let mut row = parse_row(&plain).unwrap();
+        let fields = row.as_list_mut().unwrap()[3].as_list_mut().unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        fields[40].as_list_mut().unwrap()[0] = Brace::num(0);
+        serialize_row(&row)
+    });
+    elements.insert(2, packed(OPAQUE, "unrelated body"));
+    let bytes = write_format15_to_vec(&Format15Document::new(7, elements)).unwrap();
+    fs::write(&input, bytes).unwrap();
+
+    let output = run(&input, &tree, "2.20", &["--index"]);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let error = &report["errors"][0];
+    assert_eq!(error["code"], "missing_root_descriptor");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("Configuration.xml"), "{message}");
+    assert!(message.contains("field 40"), "{message}");
+    assert!(!tree.join(".ibcmd/index.tsv").exists());
+
+    let converted = temp.0.join("converted");
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .arg("convert")
+        .arg(&input)
+        .arg(&converted)
+        .args([
+            "--source-format",
+            "cf",
+            "--target-format",
+            "xml",
+            "--source-profile",
+            "platform-8.3.27.1989",
+            "--target-profile",
+            "xml-2.20",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let error = &report["errors"][0];
+    assert_eq!(error["path"], "Configuration.xml", "{report}");
+    assert!(error["message"].as_str().unwrap().contains("field 40"));
+    assert!(!converted.exists());
 }
 
 #[test]

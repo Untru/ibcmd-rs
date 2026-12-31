@@ -375,14 +375,16 @@ impl Inventory {
         };
         let root = service
             .get("root")
-            .ok_or_else(|| anyhow!("the Config table has no root row"))?;
-        let uuid = root_configuration(&parse_stored("root", root)?)
-            .ok_or_else(|| anyhow!("the root row names no configuration"))?;
+            .context("cannot locate Configuration.xml: the Config table has no root row")?;
+        let root = parse_stored("root", root).context("cannot locate Configuration.xml")?;
+        let uuid = root_configuration(&root)
+            .context("cannot locate Configuration.xml: the root row names no configuration")?;
         let rows = table.rows(&BTreeSet::from([uuid.clone()]))?;
-        let row = rows
-            .get(&uuid)
-            .ok_or_else(|| anyhow!("the root row names {uuid}, which has no row"))?;
-        let configuration_row = parse_stored(&uuid, row)?;
+        let row = rows.get(&uuid).with_context(|| {
+            format!("cannot read Configuration.xml: the root row names {uuid}, which has no row")
+        })?;
+        let configuration_row =
+            parse_stored(&uuid, row).context("cannot read Configuration.xml")?;
         let name = own_header(&configuration_row)
             .map(|(_, name)| name)
             .unwrap_or_else(|| uuid.clone());

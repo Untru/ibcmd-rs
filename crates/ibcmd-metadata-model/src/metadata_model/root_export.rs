@@ -1012,10 +1012,15 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             && (shape == ConfigurationShape::V68 || projected)
             && (compat_26, compat_43) == (80327, 80501)
             && compat_26 == platform.compatibility_packed();
-    if compat_26.max(compat_43) > platform.compatibility_packed() && !retained_extension {
+    let required = compat_26.max(compat_43);
+    if required > platform.compatibility_packed() && !retained_extension {
+        let hint = ibcmd_platform::known()?
+            .into_iter()
+            .find(|release| !release.is_exact_build() && release.compatibility_packed() == required)
+            .map(|release| format!(". Specify --platform {release}"))
+            .unwrap_or_default();
         bail!(
-            "compatibility {} is newer than the platform the tree is written for ({platform})",
-            compat_26.max(compat_43)
+            "compatibility {required} is newer than the platform the tree is written for ({platform}){hint}"
         );
     }
     let extension_compatibility = platform.compatibility_mode();
@@ -1136,30 +1141,37 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     let expected_40 =
         serialize(&permission_table(&permissions, all_incoming, &descriptions)).replace("\r\n", "");
     let expected_permissions = permission_flags(&legacy_permissions, &descriptions);
-    let stored_map = item(t, 40)?;
+    let stored_map = item(t, ConfigurationRecordLayout::PERMISSION_TABLE_SLOT)?;
     let stored_40 = serialize(stored_map).replace("\r\n", "");
     let stored_permissions = item(
         t,
         ibcmd_schema::configuration_mobile::LEGACY_PERMISSION_TABLE_FIELD,
     )?;
-    let matches_map = |expected: &str, permissions: &BTreeSet<u32>| {
+    // 8.5.4 reimports can omit the disabled Undefined key in a V79 base
+    // map. Compare the complete numeric map, including key order and flags.
+    let v79 = t.first().and_then(Brace::as_atom) == Some(ConfigurationRecordLayout::V79_TAG);
+    let matches_map = |expected: &str, permissions: &BTreeSet<u32>, numeric_only: bool| {
         stored_40 == expected
-            || (physical_v67
+            || (numeric_only
                 && !all_incoming
                 && descriptions.is_empty()
                 && stored_map == &super::permission_map(permissions, false, &descriptions, true))
     };
-    let current_matches =
-        matches_map(&expected_40, &permissions) && stored_permissions == &expected_permissions;
+    let current_map = matches_map(&expected_40, &permissions, physical_v67 || v79);
 
     let old_permissions = legacy_writer_permissions_of(&used);
     let old_expected_40 =
         serialize(&permission_table(&old_permissions, false, &BTreeMap::new())).replace("\r\n", "");
     let old_expected_permissions = legacy_writer_permission_flags(&old_permissions, &descriptions);
-    let old_writer_matches = matches_map(&old_expected_40, &old_permissions)
-        && stored_permissions == &old_expected_permissions;
-    if !current_matches && !old_writer_matches {
-        expect(t, 40, &expected_40)?;
+    let old_map = matches_map(&old_expected_40, &old_permissions, physical_v67);
+    if !current_map && !old_map {
+        bail!(
+            "Configuration field 40 mobile permission map disagrees with the functionality table or has an unsupported key layout"
+        );
+    }
+    if !(current_map && stored_permissions == &expected_permissions
+        || old_map && stored_permissions == &old_expected_permissions)
+    {
         bail!(
             "legacy mobile permission flags or descriptions disagree with the functionality table"
         );
@@ -1225,8 +1237,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         );
     }
 
-    let schema = shape
-        .schema(t.first().and_then(Brace::as_atom) == Some(ConfigurationRecordLayout::V79_TAG));
+    let schema = shape.schema(v79);
     let revision = if shape == ConfigurationShape::V67 {
         &cfg::V67
     } else {
@@ -2282,17 +2293,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn configuration_v79_round_trips_dynamic_data_restructuring_use_mode() {
-        let root = std::env::temp_dir().join(format!(
-            "ibcmd-root-v79-dyn-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or_default()
-        ));
-        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+    fn v79_source() -> (crate::test_scratch::TestScratch, String) {
+        let root = std::env::temp_dir().join(format!("ibcmd-root-v79-{}", uuid::Uuid::new_v4()));
+        let scratch = crate::test_scratch::TestScratch::adopt(&root);
         let root = root.as_path();
         let template = include_str!(
             "../../../../crates/ibcmd-dump/src/mssql_dump/empty_configuration/Configuration_8_5_4.xml"
@@ -2322,6 +2325,84 @@ mod tests {
 </MetaDataObject>"#;
         fs::create_dir_all(root.join("Languages")).unwrap();
         fs::write(root.join("Languages/Русский.xml"), lang_xml).unwrap();
+        (scratch, cfg_use)
+    }
+
+    #[test]
+    fn v79_numeric_permission_map_omits_only_disabled_undefined() {
+        use crate::metadata_model::brace::serialize_row;
+
+        let (root, xml) = v79_source();
+        let path = root.join("Configuration.xml");
+        fs::write(&path, &xml).unwrap();
+        let context = DescriptorContext::new(&root, "2.22").unwrap();
+        let bytes = compile_descriptor("Configuration", &path, xml.as_bytes(), &context).unwrap();
+        let mut row = parse_row(&bytes).unwrap();
+        fn fields(row: &mut Brace) -> &mut Vec<Brace> {
+            row.as_list_mut().unwrap()[3].as_list_mut().unwrap()[1]
+                .as_list_mut()
+                .unwrap()[1]
+                .as_list_mut()
+                .unwrap()
+        }
+        // After importing DontUse, 8.5.4 stored 80308. Reimporting with
+        // 80327 retained the numeric map. Both also occur with explicit "U".
+        for (mode, dialect) in [(80308, "2.21"), (80308, "2.22"), (80327, "2.22")] {
+            let export = ExportContext {
+                names: NameIndex::from_config_index(&context.index),
+                version: dialect.into(),
+                compat: compatibility(&context),
+            };
+            let render =
+                |row: &Brace| export_descriptor("Configuration", &serialize_row(row), &export);
+            let tuple = fields(&mut row);
+            assert_eq!(tuple[0], Brace::num(79));
+            tuple[26] = Brace::num(mode);
+            tuple[43] = Brace::num(mode);
+            tuple[80] = Brace::num(1);
+            let expected = render(&row).unwrap();
+            let mut numeric = row.clone();
+            let map = fields(&mut numeric)[40].as_list_mut().unwrap();
+            assert_eq!(map[0], Brace::num(28));
+            assert_eq!(map.remove(2).at(&[0, 0]), Some(&Brace::str("U")));
+            map[0] = Brace::num(27);
+            assert_eq!(render(&numeric).unwrap(), expected);
+
+            for defect in ["count", "order", "flag", "duplicate"] {
+                let mut invalid = numeric.clone();
+                let map = fields(&mut invalid)[40].as_list_mut().unwrap();
+                match defect {
+                    "count" => map[0] = Brace::num(28),
+                    "order" => map.swap(1, 2),
+                    "flag" => {
+                        map[1].as_list_mut().unwrap()[1].as_list_mut().unwrap()[1] = Brace::num(0)
+                    }
+                    "duplicate" => map[1] = map[2].clone(),
+                    _ => unreachable!(),
+                }
+                assert!(render(&invalid).is_err(), "{defect}");
+            }
+            let mut incoming = numeric.clone();
+            let table = fields(&mut incoming)[53].as_list_mut().unwrap();
+            let share = table
+                .iter_mut()
+                .find(|pair| pair.at(&[0]) == Some(&Brace::num(40)))
+                .unwrap();
+            share.as_list_mut().unwrap()[1] = Brace::flag(true);
+            assert!(render(&incoming).is_err());
+
+            // Removing the V79 tail must not broaden the V76 reader.
+            let shorter = fields(&mut numeric);
+            shorter[0] = Brace::num(76);
+            shorter.truncate(77);
+            assert!(render(&numeric).is_err());
+        }
+    }
+
+    #[test]
+    fn configuration_v79_round_trips_dynamic_data_restructuring_use_mode() {
+        let (scratch, cfg_use) = v79_source();
+        let root: &std::path::Path = &scratch;
 
         for (xml, expected_slot_80, expect_tag) in [
             (cfg_use.clone(), "0", true),

@@ -1711,7 +1711,7 @@ fn permission_map(
     let mut order = ibcmd_schema::metadata_record_upgrades::configuration_permission_map_order(
         with_13, with_14, with_15,
     );
-    // Only the base V67 order was observed without the disabled Undefined entry.
+    // Only the base order was observed without the disabled Undefined entry.
     if numeric_only && !all_incoming_share_types && !with_13 && !with_14 && !with_15 {
         order.retain(Option::is_some);
     }

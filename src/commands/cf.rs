@@ -1684,47 +1684,23 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     };
 
     let mut export = export;
-    let missing_root = !is_external
-        && !export.storage.entries.iter().any(|entry| {
-            entry.disposition == ibcmd_cf::export::StorageExportDisposition::Supported
-                && entry
-                    .outputs
-                    .iter()
-                    .any(|output| output == "Configuration.xml")
-        });
+    let missing_root = if is_external {
+        None
+    } else {
+        export.missing_configuration_reason().map(str::to_owned)
+    };
     if (args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0))
-        || missing_root
+        || missing_root.is_some()
     {
         // Full update exports are still isolated here: neither the original
         // tree nor its index has changed. Keep every per-entry reason in the
         // report even when the rejected temporary export is removed.
         export.output_dir = args.output_dir.clone();
         let mut errors = Vec::new();
-        if missing_root {
-            let reason = export
-                .storage
-                .entries
-                .iter()
-                .find(|entry| {
-                    entry.disposition != ibcmd_cf::export::StorageExportDisposition::Supported
-                        && (entry
-                            .outputs
-                            .iter()
-                            .any(|output| output == "Configuration.xml")
-                            || entry.message.is_some())
-                })
-                .and_then(|entry| {
-                    entry
-                        .message
-                        .as_deref()
-                        .map(|msg| format!(" ({}: {msg})", entry.logical_name))
-                })
-                .unwrap_or_default();
+        if let Some(message) = missing_root {
             errors.push(diagnostic(
                 "missing_root_descriptor",
-                format!(
-                    "CF export did not produce Configuration.xml{reason}; see export.storage.entries for names and reasons"
-                ),
+                format!("{message}. See export.storage.entries for names and reasons"),
             ));
         }
         if args.fail_on_opaque && export.storage.opaque > 0 {
