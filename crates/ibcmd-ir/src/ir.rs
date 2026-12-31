@@ -953,12 +953,10 @@ pub trait RefResolver {
         self.allow_raw_unresolved_refs()
     }
 
-    /// Whether the configuration provably has no object with this uuid: the
-    /// index that answers `name_of` has no name for it and the export proved
-    /// the identity absent from its inventory of stored rows. The default
-    /// resolver proves nothing, so an unresolved object stays an error.
-    fn absent_object(&self, _uuid: &str) -> bool {
-        false
+    /// After a name lookup misses, can a full export prove the lowercase
+    /// UUID absent? None keeps the caller's existing reference policy.
+    fn absent_object(&self, _uuid: &str) -> Option<bool> {
+        None
     }
 
     /// Whether the configuration provably has no type with this type id. The

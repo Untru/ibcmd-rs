@@ -204,17 +204,6 @@ pub(crate) fn resolve_uuid_or_explicit(
 
 /// Resolve a stored metadata identity under the active database reference policy.
 pub fn resolve_name_or_raw(uuid: &str, resolver: &dyn RefResolver) -> Result<String> {
-    resolve_name_or_raw_when(uuid, resolver, false)
-}
-
-/// Resolve a stored metadata identity, permitting the bare uuid when the
-/// caller's field policy allows it. `raw_allowed` only widens the policy; the
-/// resolver's database reference policy still applies.
-pub fn resolve_name_or_raw_when(
-    uuid: &str,
-    resolver: &dyn RefResolver,
-    raw_allowed: bool,
-) -> Result<String> {
     let uuid = uuid.trim().to_ascii_lowercase();
     if uuid == NIL_UUID {
         return Ok(String::new());
@@ -222,7 +211,7 @@ pub fn resolve_name_or_raw_when(
     if let Some(name) = resolver.name_of(&uuid) {
         return Ok(name.to_owned());
     }
-    if raw_allowed || resolver.allow_raw_unresolved_db_refs() {
+    if resolver.allow_raw_unresolved_db_refs() {
         return Ok(uuid);
     }
     Err(anyhow!("no name for uuid {uuid}"))
@@ -704,7 +693,12 @@ pub fn decode_design_time_ref(
         if local.is_some() || !resolver.allow_raw_unresolved_db_refs() {
             bail!("design-time value {value} does not belong to {owner} (type {type_id})");
         }
-    } else if !resolver.allow_raw_unresolved_db_refs() && !resolver.absent_type(&type_id) {
+    } else if !resolver.allow_raw_unresolved_db_refs()
+        && (type_id == NIL_UUID
+            || !is_uuid(&type_id)
+            || !is_uuid(&value)
+            || !resolver.absent_type(&type_id))
+    {
         bail!("unknown design-time type {type_id} for value {value}");
     }
     Ok(format!("{type_id}.{value}"))
@@ -2389,6 +2383,27 @@ pub(crate) fn write_localized_xml(
 // CommonAttribute.Content (Brace <-> Designer XML <-> EDT .mdo)
 // ---------------------------------------------------------------------------
 
+/// The platform omits an item only for an absent metadata target.
+/// Its conditional separation is an ordinary, strict database reference.
+pub(crate) fn common_attribute_target(
+    uuid: &str,
+    resolver: &dyn RefResolver,
+) -> Result<Option<String>> {
+    if uuid == NIL_UUID {
+        return Ok(Some(String::new()));
+    }
+    if let Some(name) = resolver.name_of(uuid) {
+        return Ok(Some(name.to_owned()));
+    }
+    if is_uuid(uuid) && resolver.absent_object(uuid) == Some(true) {
+        return Ok(None);
+    }
+    if resolver.allow_raw_unresolved_db_refs() {
+        return Ok(Some(uuid.to_owned()));
+    }
+    bail!("no name for uuid {uuid}")
+}
+
 pub fn decode_common_attribute_content_brace(
     node: &Brace,
     resolver: &dyn RefResolver,
@@ -2411,8 +2426,8 @@ pub fn decode_common_attribute_content_brace(
     }
     let mut out = Vec::with_capacity(count);
     for (idx, pair) in entries.chunks_exact(layout::CONTENT_ITEM_WIDTH).enumerate() {
-        let meta_uuid = as_atom(&pair[0], label)?.to_ascii_lowercase();
-        let metadata = resolve_name_or_raw(&meta_uuid, resolver)?;
+        let meta_uuid = as_atom(&pair[0], label)?.trim().to_ascii_lowercase();
+        let metadata = common_attribute_target(&meta_uuid, resolver)?;
         let usage = as_list(&pair[1], label)?;
         if usage.len() != layout::CONTENT_USE_FIELDS
             || as_i64(&usage[0], label)? != layout::CONTENT_USE_VERSION
@@ -2424,9 +2439,14 @@ pub fn decode_common_attribute_content_brace(
             &CONTENT_USE_VALUES,
         )?
         .ok_or_else(|| anyhow!("{label}: content item {idx} missing use mode"))?;
-        let cond_uuid = as_atom(item(usage, layout::CONTENT_CONDITION_SLOT, label)?, label)?
-            .to_ascii_lowercase();
-        let conditional_separation = resolve_name_or_raw(&cond_uuid, resolver)?;
+        let cond_uuid = as_atom(item(usage, layout::CONTENT_CONDITION_SLOT, label)?, label)?;
+        let Some(metadata) = metadata else {
+            if !is_uuid(cond_uuid) {
+                bail!("{label}: invalid conditional separation uuid");
+            }
+            continue;
+        };
+        let conditional_separation = resolve_name_or_raw(cond_uuid, resolver)?;
         out.push(CommonAttributeContentItemIr {
             metadata,
             use_mode,

@@ -1,7 +1,7 @@
 //! Schema-bound list identities. Keep the original empty and versioned wrappers
 //! even when the normal writer would choose a different canonical form.
 use crate::ir::{IrObject, IrValue, RefResolver};
-use crate::typed_value::resolve_name_or_raw_when;
+use crate::typed_value::{common_attribute_target, resolve_name_or_raw};
 use crate::wire::{as_i64, as_list, is_uuid};
 use anyhow::{Result, bail};
 use ibcmd_format_schema::{FieldId, ObjectKind, ValueKind, common_attribute};
@@ -140,18 +140,11 @@ impl StoredList {
     }
 
     pub(crate) fn project(&self, field: FieldId, resolver: &dyn RefResolver) -> Result<IrValue> {
-        // `Subsystem.Content` keeps the identity of an object the configuration
-        // no longer has; an absent `CommonAttribute.Content` entry is dropped.
-        // Every other retained list keeps the database reference policy.
-        let subsystem_content = field == ibcmd_format_schema::subsystem::F_CONTENT;
-        // A nil identity names nothing and is never "absent".
-        let absent = |id: &str| !id.is_empty() && id != NIL_UUID && resolver.absent_object(id);
         let name = |id: &str| -> Result<String> {
             if id.is_empty() {
                 return Ok(String::new());
             }
-            let raw_allowed = subsystem_content && absent(id);
-            let name = resolve_name_or_raw_when(id, resolver, raw_allowed)?;
+            let name = resolve_name_or_raw(id, resolver)?;
             if matches!(
                 field,
                 common_attribute::F_DATA_SEPARATION_USE | common_attribute::F_DATA_SEPARATION_VALUE
@@ -163,26 +156,56 @@ impl StoredList {
             }
             Ok(name)
         };
-        let mut value = self.identities().clone();
-        match &mut value {
-            IrValue::Ref(id) => *id = name(id)?,
+        match self.identities() {
+            IrValue::Ref(id) => Ok(IrValue::Ref(name(id)?)),
             IrValue::RefList(ids) => {
+                let mut projected = Vec::with_capacity(ids.len());
                 for id in ids {
-                    *id = name(id)?;
+                    if field == ibcmd_format_schema::subsystem::F_CONTENT {
+                        projected.push(subsystem_member(id, resolver, None)?);
+                    } else {
+                        projected.push(name(id)?);
+                    }
                 }
+                Ok(IrValue::RefList(projected))
             }
             IrValue::CommonAttributeContent(entries) => {
-                // The platform drops an entry whose metadata object is absent
-                // and keeps every other one, so only the metadata decides.
-                entries.retain(|entry| !absent(&entry.metadata));
-                for entry in entries.iter_mut() {
-                    entry.metadata = name(&entry.metadata)?;
-                    entry.conditional_separation = name(&entry.conditional_separation)?;
+                let mut projected = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    if let Some(metadata) = common_attribute_target(&entry.metadata, resolver)? {
+                        projected.push(crate::ir::CommonAttributeContentItemIr {
+                            metadata,
+                            use_mode: entry.use_mode.clone(),
+                            conditional_separation: name(&entry.conditional_separation)?,
+                        });
+                    }
                 }
+                Ok(IrValue::CommonAttributeContent(projected))
             }
             _ => unreachable!("only reference fields are retained"),
         }
-        Ok(value)
+    }
+}
+
+/// Direct inspection and retained lists have different historical defaults.
+/// A full export applies the same inventory check to both.
+pub(crate) fn subsystem_member(
+    uuid: &str,
+    resolver: &dyn RefResolver,
+    direct_label: Option<&str>,
+) -> Result<String> {
+    if let Some(name) = resolver.name_of(uuid) {
+        return Ok(name.to_owned());
+    }
+    match resolver.absent_object(uuid) {
+        Some(true) if is_uuid(uuid) && uuid != NIL_UUID => Ok(uuid.to_owned()),
+        None => match direct_label {
+            Some(_) if resolver.allow_raw_unresolved_refs() => Ok(uuid.to_owned()),
+            Some(label) => bail!("{label}: unresolved object uuid `{uuid}`"),
+            None if resolver.allow_raw_unresolved_db_refs() => Ok(uuid.to_owned()),
+            None => bail!("no name for uuid {uuid}"),
+        },
+        _ => bail!("no name for uuid {uuid}"),
     }
 }
 
@@ -217,8 +240,8 @@ mod tests {
         fn uuid_of(&self, _: &str) -> Option<&str> {
             None
         }
-        fn absent_object(&self, uuid: &str) -> bool {
-            uuid == GONE
+        fn absent_object(&self, uuid: &str) -> Option<bool> {
+            Some(uuid == GONE)
         }
     }
 

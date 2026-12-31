@@ -71,22 +71,15 @@ pub struct NameIndex {
     /// Any object or type UUID known to the extended configuration, used to
     /// refuse cross-owner base enum values instead of printing raw pairs.
     base_known_ids: HashSet<String>,
-    /// What this export proves about identities the index could not name,
-    /// built from the inventory of stored rows. `None` keeps every unresolved
-    /// reference an error, as before #1646.
-    absent_targets: Option<AbsentTargets>,
+    /// Present only for a full main-configuration export.
+    absent_targets: Option<std::sync::Arc<AbsentTargets>>,
 }
 
-/// The stored rows an export covers and whether the name pass read all of
-/// them. A reference is provably absent only against this inventory: the row
-/// that would carry it is not here, and no row failed to name itself.
-#[derive(Debug, Clone, Default)]
-pub struct AbsentTargets {
-    /// Every stored row id of the exported table, dotless descriptor rows and
-    /// body rows alike.
-    rows: HashSet<String>,
-    /// Whether every stored descriptor row got a name and its generated types
-    /// in the name pass. A row we failed to read hides types we cannot know.
+#[derive(Debug)]
+struct AbsentTargets {
+    /// Stored UUIDs (including unreadable rows) and missing declarations.
+    inventory: HashSet<String>,
+    /// Every declared row decoded its own identity and generated types.
     name_pass_complete: bool,
 }
 
@@ -197,23 +190,6 @@ impl NameIndex {
         }
     }
 
-    /// The index of a source tree that a row is exported *for comparison
-    /// with*: the tree is the authority, so an identity the tree does not hold
-    /// is written as itself, the way the source file holds it, and a real
-    /// mismatch is reported by the comparison instead of stopping the export
-    /// (#1646).
-    pub fn from_comparison_index(index: &ConfigIndex) -> Self {
-        let mut names = Self::from_config_index(index);
-        let rows = index
-            .objects_by_uuid
-            .keys()
-            .chain(index.children.values())
-            .cloned()
-            .collect();
-        names.set_absent_targets(rows, true);
-        names
-    }
-
     /// Enables raw-UUID fallback for unresolved object/form references (used
     /// when exporting a configuration extension whose references point into the
     /// extended configuration).
@@ -225,44 +201,39 @@ impl NameIndex {
         self.raw_unresolved_refs
     }
 
-    /// Switches on the proof that an unresolved identity is absent: the export
-    /// covers `rows`, and `name_pass_complete` says every stored descriptor row
-    /// of that inventory got a name and its generated types. Without this call
-    /// an unresolved reference stays an error.
-    pub fn set_absent_targets(&mut self, rows: HashSet<String>, name_pass_complete: bool) {
-        self.absent_targets = Some(AbsentTargets {
-            rows: rows.into_iter().map(|id| id.to_ascii_lowercase()).collect(),
+    /// Take ownership of the full export's lowercase UUID inventory.
+    /// Only a complete pass can also rule out missing generated types.
+    pub fn set_absent_targets(&mut self, inventory: HashSet<String>, name_pass_complete: bool) {
+        self.absent_targets = Some(std::sync::Arc::new(AbsentTargets {
+            inventory,
             name_pass_complete,
-        });
+        }));
     }
 
-    /// Whether the configuration provably has no object with this uuid: the
-    /// index has no name for it and no stored row of the export carries it.
-    pub(crate) fn absent_object(&self, uuid: &str) -> bool {
-        let Some(targets) = &self.absent_targets else {
-            return false;
-        };
-        let uuid = uuid.to_ascii_lowercase();
-        !self.has_name(&uuid) && !targets.rows.contains(&uuid)
+    /// Called only after the ordinary name lookup missed.
+    pub(crate) fn absent_object(&self, uuid: &str) -> Option<bool> {
+        let targets = self.absent_targets.as_ref()?;
+        Some(!targets.inventory.contains(uuid) && !self.known_reference_id(uuid))
     }
 
-    /// Whether the configuration provably has no type with this id: the index
-    /// knows it in no form and every stored row named its generated types.
     pub(crate) fn absent_type(&self, type_id: &str) -> bool {
-        let Some(targets) = &self.absent_targets else {
-            return false;
-        };
-        let type_id = type_id.to_ascii_lowercase();
-        targets.name_pass_complete && !self.knows_type(&type_id)
+        self.absent_targets.as_ref().is_some_and(|targets| {
+            targets.name_pass_complete
+                && !targets.inventory.contains(type_id)
+                && !self.has_name(type_id)
+                && !self.known_reference_id(type_id)
+        })
     }
 
-    /// A type id in any spelling this index holds: a generated type, an
-    /// explicit override, or an extended configuration owner or enum type.
-    fn knows_type(&self, type_id: &str) -> bool {
-        self.types.contains_key(type_id)
-            || self.type_overrides.contains_key(type_id)
-            || self.base_design_time_owners.contains_key(type_id)
-            || self.base_enum_types.contains_key(type_id)
+    fn known_reference_id(&self, id: &str) -> bool {
+        self.has_type(id)
+            || self.type_overrides.contains_key(id)
+            || self.string_types.contains(id)
+            || self.predefined.contains_key(id)
+            || self.base_known_ids.contains(id)
+            || self.base_design_time_owners.contains_key(id)
+            || self.base_enum_types.contains_key(id)
+            || self.base_enum_values.contains_key(id)
     }
 
     #[doc(hidden)]
@@ -287,9 +258,7 @@ impl NameIndex {
     }
 
     pub(crate) fn base_design_time_owner(&self, uuid: &str) -> Option<&str> {
-        self.base_design_time_owners
-            .get(&uuid.to_ascii_lowercase())
-            .map(String::as_str)
+        self.base_design_time_owners.get(uuid).map(String::as_str)
     }
 
     /// Registers an extended-configuration enum ref type id (`Enum.<Name>`).
@@ -511,6 +480,33 @@ pub struct ObjectNames {
     pub string_types: Vec<String>,
     /// Declared pattern for a DefinedType or Characteristic generated type.
     pub type_definition: Option<Brace>,
+}
+
+impl ObjectNames {
+    /// IR name extraction can return a partial set of generated types.
+    /// Other readers (configuration, forms and external source members)
+    /// either produce no types or require every type during decoding.
+    pub fn has_generated_types_for(&self, kind: &str) -> bool {
+        if !self
+            .types
+            .iter()
+            .all(|ty| ty.type_id != NIL_UUID && ibcmd_ir::typed_value::is_uuid(&ty.type_id))
+        {
+            return false;
+        }
+        let Some(codec) = super::ir_codec::for_kind(kind) else {
+            return true;
+        };
+        // Use the same schema as ModelNames::names.
+        let schema = ibcmd_format_schema::ResolvedSchema::resolve_cached(
+            codec.object_kind(),
+            ibcmd_format_schema::ProfileId::V8_3_27,
+        );
+        schema
+            .produced_types
+            .iter()
+            .all(|expected| self.types.iter().any(|ty| ty.category == expected.category))
+    }
 }
 
 /// Names a canonical model contributes to a [`NameIndex`].

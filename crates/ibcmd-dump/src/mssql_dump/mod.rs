@@ -1569,7 +1569,7 @@ pub fn dump_config_with(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, None)
+    dump_config_with_options(args, hooks, DescriptorScope::Export)
 }
 
 /// Validate an editor's selected map using the model exporter.
@@ -1578,7 +1578,7 @@ pub fn dump_config_with_selected_validation(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, None)
+    dump_config_with_options(args, hooks, DescriptorScope::Validate(None))
 }
 
 /// Point reads validate only the descriptor actually returned, on the same raw
@@ -1589,13 +1589,19 @@ pub fn dump_config_with_descriptor_validation(
     hooks: DumpHooks,
     path: &str,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, Some(path))
+    dump_config_with_options(args, hooks, DescriptorScope::Validate(Some(path)))
+}
+
+#[derive(Clone, Copy)]
+enum DescriptorScope<'a> {
+    Export,
+    Validate(Option<&'a str>),
 }
 
 fn dump_config_with_options(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
-    requested_descriptor: Option<&str>,
+    scope: DescriptorScope<'_>,
 ) -> Result<MssqlDumpConfigReport> {
     if args.chart_series_names != MoxelChartSeriesAutomaticName::Stored
         && (args.base.is_some() || args.sync)
@@ -1628,7 +1634,7 @@ fn dump_config_with_options(
         &args.database,
         args.runtime_journal.as_deref(),
     )?;
-    match dump_config_inner(args, hooks, requested_descriptor) {
+    match dump_config_inner(args, hooks, scope) {
         Ok(report) => {
             subprocess_journal.finish_passed()?;
             Ok(report)
@@ -1745,7 +1751,7 @@ mod object_selector_tests {
 fn dump_config_inner(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
-    requested_descriptor: Option<&str>,
+    scope: DescriptorScope<'_>,
 ) -> Result<MssqlDumpConfigReport> {
     // Lab aid: `IBCMD_RS_EXTENSION_MODE=1` runs this export as an extension
     // export's converters run (rows written by `IBCMD_RS_EXTENSION_NORMALIZED_ROWS_OUT`),
@@ -1911,6 +1917,11 @@ fn dump_config_inner(
         )?);
     }
 
+    // An object selection remains a selection even if it yields no rows.
+    let scope = match scope {
+        DescriptorScope::Export if !args.objects.is_empty() => DescriptorScope::Validate(None),
+        other => other,
+    };
     let mut reports = Vec::new();
     let mut manifest_tables = Vec::new();
     let mut total_timings = MssqlDumpTimingReport::default();
@@ -1947,7 +1958,7 @@ fn dump_config_inner(
                 .as_ref()
                 .filter(|_| role == MssqlConfigurationTableRole::Current),
             hooks.object_recursion.is_some() && !args.objects.is_empty(),
-            requested_descriptor,
+            scope,
         )?;
         let mut dumped = dumped;
         if dumped.incremental.is_some() {
@@ -2211,7 +2222,7 @@ pub fn export_staged_state(
             false,
             None,
             false,
-            None,
+            DescriptorScope::Export,
         )
     };
     dumped?;
@@ -3816,12 +3827,13 @@ fn dump_table_rows_with_options_mode(
     let active_extension = extension::active();
     let mut field_rows = Vec::new();
     let model_export = if extract_metadata_xml {
-        let plan = model_export::ModelPlan::from_inputs(
+        let plan = model_export::ModelPlan::from_rows(
             &rows,
             metadata_texts,
             source_version,
             true,
             descriptor_inputs,
+            active_extension.is_none().then_some(&file_names_owned),
         );
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
@@ -3838,19 +3850,10 @@ fn dump_table_rows_with_options_mode(
             };
             let complete = plan.names_from_rows_alone(metadata_texts);
             field_rows = field_reference_rows(&plan, &rows);
-            // This route exports every row it was given, so its own ids are
-            // the whole inventory of the table.
-            let stored_rows = rows
-                .iter()
-                .map(|row| row.file_name.as_str())
-                .filter(|file_name| !file_name.contains('.'))
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>();
             match model_export::ModelExport::build(
                 plan,
                 &rows,
                 metadata_texts,
-                Some(&stored_rows),
                 &predefined_rows,
                 (!complete || foreign.is_some()).then_some(&legacy),
                 foreign,
@@ -4274,8 +4277,12 @@ fn dump_table_rows_streamed(
     empty_configuration_from_rows: bool,
     incremental: Option<&incremental::IncrementalExport>,
     selected_object_export: bool,
-    requested_descriptor: Option<&str>,
+    scope: DescriptorScope<'_>,
 ) -> Result<DumpedTable> {
+    let requested_descriptor = match scope {
+        DescriptorScope::Export => None,
+        DescriptorScope::Validate(path) => path,
+    };
     let table = inventory_plan.role().sql_name();
     let inventory_only = sink.as_ref().is_some_and(|sink| sink.inventory_only());
     let generate_config_dump_info = inventory_plan.config_dump_info_eligible();
@@ -4846,12 +4853,20 @@ fn dump_table_rows_streamed(
     let plan_cpu = process_cpu_ms();
     let mut model_plan =
         (!inventory_only && extract_metadata_xml && broad_metadata_indexes).then(|| {
-            model_export::ModelPlan::from_inputs(
+            // Retained XML in a sync and selected descriptors must still
+            // refuse unresolved references, even with broad name indexes.
+            let full_export = selected_file_names.is_empty()
+                && !selected_object_export
+                && matches!(scope, DescriptorScope::Export)
+                && incremental.is_none()
+                && extension::active().is_none();
+            model_export::ModelPlan::from_rows(
                 &metadata_rows,
                 &index_metadata_texts,
                 source_version,
                 false,
                 std::mem::take(&mut descriptor_inputs),
+                full_export.then_some(&metadata_file_names),
             )
         });
     timings.prepare_model_index_ms += elapsed_ms(plan_started);
@@ -5599,17 +5614,10 @@ fn dump_table_rows_streamed(
         let complete = plan.names_from_rows_alone(&index_metadata_texts);
         field_rows = field_reference_rows(&plan, &metadata_rows);
         let active_extension = extension::active();
-        // An unfiltered export fetched every descriptor row of the table, so
-        // its names prove what the configuration does not have. A selection
-        // fetched part of the rows and can prove nothing.
-        let stored_rows = selected_file_names
-            .is_empty()
-            .then_some(&metadata_file_names);
         let model = model_export::ModelExport::build(
             plan,
             &metadata_rows,
             &index_metadata_texts,
-            stored_rows,
             &predefined_rows,
             (!complete).then_some(&legacy),
             None,

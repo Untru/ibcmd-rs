@@ -1266,13 +1266,25 @@ fn subsystem_content_keeps_uuid_of_a_deleted_object() -> anyhow::Result<()> {
     for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
         let (_, prepared) = DeferredDescriptor::prepare("Subsystem", &row, profile.xml_version())
             .expect("subsystem descriptor");
-        // The export covers an empty inventory, so both identities are
-        // provably absent from it: the known one has a name, the gone one does
-        // not and no stored row carries it.
         let mut names = NameIndex::default();
         names.insert_name(known_id, "CommonModule.Known");
+        let direct = |names| {
+            export_descriptor(
+                "Subsystem",
+                text.as_bytes(),
+                &ExportContext {
+                    names,
+                    version: profile.xml_version().into(),
+                    compat: Compat(8, 3, 27),
+                },
+            )
+        };
+        // Standalone direct inspection historically preserves raw content.
+        assert!(direct(names.clone())?.contains(gone_id));
+        assert!(prepared.render(&names).is_err());
         names.set_absent_targets(Default::default(), true);
         let xml = prepared.render(&names)?;
+        assert_eq!(direct(names.clone())?, xml);
         assert!(
             xml.contains(r#"<xr:Item xsi:type="xr:MDObjectRef">CommonModule.Known</xr:Item>"#),
             "{xml}"
@@ -1286,10 +1298,12 @@ fn subsystem_content_keeps_uuid_of_a_deleted_object() -> anyhow::Result<()> {
 
         // A stored row that failed the name pass hides an object the export
         // cannot rule out: the refusal stays.
-        let mut failed = names.clone();
-        failed.set_absent_targets([gone_id.to_owned()].into_iter().collect(), true);
+        let mut failed = names;
+        failed.set_absent_targets([gone_id.to_owned()].into(), true);
         let error = prepared.render(&failed).unwrap_err();
         assert!(error.to_string().contains(gone_id), "{error}");
+
+        assert!(direct(failed).unwrap_err().to_string().contains(gone_id));
 
         // The same XML compiles back to the stored pair of identities.
         let mut resolver = MapResolver::default();
@@ -1305,7 +1319,22 @@ fn subsystem_content_keeps_uuid_of_a_deleted_object() -> anyhow::Result<()> {
         // Both identities are stored again, the known one and the absent one,
         // in the same list the source row holds.
         let fields = back.as_list().unwrap()[1].as_list().unwrap();
-        assert!(fields.contains(&parse_row(content.as_bytes())?), "{back:?}");
+        let expected = parse_row(content.as_bytes())?;
+        assert!(fields.contains(&expected), "{back:?}");
+        let mut context = DescriptorContext::standalone(profile.xml_version());
+        context
+            .index
+            .children
+            .insert("CommonModule.Known".into(), known_id.into());
+        let compiled = compile_descriptor(
+            "Subsystem",
+            Path::new("Subsystems/Root.xml"),
+            xml.as_bytes(),
+            &context,
+        )?;
+        let compiled = parse_row(&compiled)?;
+        let fields = compiled.as_list().unwrap()[1].as_list().unwrap();
+        assert!(fields.contains(&expected), "{compiled:?}");
     }
     Ok(())
 }
@@ -1317,7 +1346,7 @@ fn constant_choice_parameter_keeps_absent_type_pair() -> anyhow::Result<()> {
     let const_id = "44444444-4444-4444-8444-444444444401";
     let unknown_type = "cab00000-0000-4000-8000-000000000001";
     let nil = "00000000-0000-0000-0000-000000000000";
-    let pair = format!("{unknown_type}.{nil}");
+    let value = "44444444-4444-4444-8444-444444444408";
 
     let mut object = IrObject::new(ObjectKind::Constant, const_id);
     object.generated_types = [
@@ -1346,53 +1375,65 @@ fn constant_choice_parameter_keeps_absent_type_pair() -> anyhow::Result<()> {
     object.set(F_NAME, IrValue::Str("TenantFlag".into()));
     object.set(
         basic_feature::F_TYPE,
-        IrValue::TypePattern(parse_row(
-            br##"{"Pattern",{"#",11111111-1111-4111-8111-111111111111}}"##,
-        )?),
+        IrValue::TypePattern(parse_row(br#"{"Pattern",{"N",10,0,0}}"#)?),
     );
-    object.set(
-        basic_feature::F_CHOICE_PARAMETERS,
-        IrValue::ChoiceParameters(vec![ChoiceParameterIr {
-            name: "Filter.State".into(),
-            value: TypedValueIr::DesignTimeRef(pair.clone()),
-        }]),
-    );
-
     let empty = MapResolver::default();
     for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
-        let row = encode_constant_row(&object, profile, &empty)?;
-        let (_, prepared) = DeferredDescriptor::prepare("Constant", &row, profile.xml_version())
-            .expect("constant descriptor");
-        // An empty inventory whose name pass named every row it covers: the
-        // type id is provably absent, so the pair is written.
-        let mut absent = NameIndex::default();
-        absent.set_absent_targets(Default::default(), true);
-        let xml = prepared.render(&absent)?;
-        assert!(
-            xml.contains(&format!(
-                r#"<app:value xsi:type="xr:DesignTimeRef">{pair}</app:value>"#
-            )),
-            "{xml}"
-        );
+        for target in [nil, value] {
+            let pair = format!("{unknown_type}.{target}");
+            object.set(
+                basic_feature::F_CHOICE_PARAMETERS,
+                IrValue::ChoiceParameters(vec![ChoiceParameterIr {
+                    name: "Filter.State".into(),
+                    value: TypedValueIr::DesignTimeRef(pair.clone()),
+                }]),
+            );
+            let row = encode_constant_row(&object, profile, &empty)?;
+            let (_, prepared) =
+                DeferredDescriptor::prepare("Constant", &row, profile.xml_version())
+                    .expect("constant descriptor");
+            // An empty inventory whose name pass named every row it covers: the
+            // type id is provably absent, so the pair is written.
+            let mut absent = NameIndex::default();
+            absent.set_absent_targets(Default::default(), true);
+            let xml = prepared.render(&absent)?;
+            assert!(
+                xml.contains(&format!(
+                    r#"<app:value xsi:type="xr:DesignTimeRef">{pair}</app:value>"#
+                )),
+                "{xml}"
+            );
 
-        // A failed name pass hides the generated types: the refusal stays.
-        let mut failed = NameIndex::default();
-        failed.set_absent_targets(Default::default(), false);
-        let error = prepared.render(&failed).unwrap_err();
-        assert!(
-            error.to_string().contains("unknown design-time type"),
-            "{error}"
-        );
+            // A type known only by an override is not absent.
+            absent.insert_type_override(unknown_type, "cfg:AnyRef");
+            assert!(prepared.render(&absent).is_err());
 
-        // The pair in XML compiles back to the same stored value.
-        let decoded = decode_metadata_xml_with_resolver(
-            xml.as_bytes(),
-            ObjectKind::Constant,
-            profile,
-            true,
-            &empty,
-        )?;
-        assert_eq!(encode_constant_row(&decoded, profile, &empty)?, row);
+            // A failed name pass hides the generated types: the refusal stays.
+            let mut failed = NameIndex::default();
+            failed.set_absent_targets(Default::default(), false);
+            let error = prepared.render(&failed).unwrap_err();
+            assert!(
+                error.to_string().contains("unknown design-time type"),
+                "{error}"
+            );
+
+            // The pair in XML compiles back to the same stored value.
+            let decoded = decode_metadata_xml_with_resolver(
+                xml.as_bytes(),
+                ObjectKind::Constant,
+                profile,
+                true,
+                &empty,
+            )?;
+            assert_eq!(encode_constant_row(&decoded, profile, &empty)?, row);
+            let compiled = compile_descriptor(
+                "Constant",
+                Path::new("Constants/TenantFlag.xml"),
+                xml.as_bytes(),
+                &DescriptorContext::standalone(profile.xml_version()),
+            )?;
+            assert_eq!(parse_row(&compiled)?, row);
+        }
     }
     Ok(())
 }

@@ -137,6 +137,8 @@ fn root_text_row(texts: &[MetadataTextRow]) -> Option<&MetadataTextRow> {
 pub(super) type DescriptorInputs = HashMap<String, DescriptorInput>;
 
 #[cfg(test)]
+mod absent_references;
+#[cfg(test)]
 mod measurements;
 
 pub(super) struct DescriptorInput {
@@ -250,6 +252,8 @@ pub(super) struct ModelPlan {
     version: String,
     compatibility_mode: Option<String>,
     compat: Compat,
+    /// Only a full main export can rule out stored but unreadable targets.
+    full_inventory: Option<std::collections::HashSet<String>>,
     /// The configuration's own row.
     root: Option<String>,
     /// Top-level objects, from the root row's lists.
@@ -274,7 +278,25 @@ impl ModelPlan {
         texts: &[MetadataTextRow],
         source_version: InfobaseConfigSourceVersion,
         seed_external_roots: bool,
+        inputs: DescriptorInputs,
+    ) -> Self {
+        Self::from_rows(
+            metadata_rows,
+            texts,
+            source_version,
+            seed_external_roots,
+            inputs,
+            None,
+        )
+    }
+
+    pub(super) fn from_rows(
+        metadata_rows: &[ConfigRow],
+        texts: &[MetadataTextRow],
+        source_version: InfobaseConfigSourceVersion,
+        seed_external_roots: bool,
         mut inputs: DescriptorInputs,
+        full_inventory: Option<&BTreeSet<String>>,
     ) -> Self {
         let raw_by_name = metadata_rows
             .iter()
@@ -379,12 +401,26 @@ impl ModelPlan {
             }
         }
         pending.reverse();
+        // Header names include rows that never reached the text audit. Only
+        // UUIDs can be metadata targets. A rootless selection or external
+        // package has no configuration roster against which to prove absence.
+        let full_inventory = full_inventory.filter(|_| root.is_some()).map(|files| {
+            files
+                .iter()
+                .filter(|id| is_uuid_text(id))
+                .map(|id| id.to_ascii_lowercase())
+                .collect()
+        });
         let mut owned = Vec::new();
         let mut owned_kinds = HashMap::new();
         while let Some((owner, list)) = pending.pop() {
             let list = nested_lists.remove(&owner).unwrap_or(list);
             for (kind, uuid) in list {
-                if !raw_by_name.contains_key(uuid.as_str()) || owned_kinds.contains_key(&uuid) {
+                // Keep missing declarations in a full export. Partial readers
+                // only plan the owned rows they actually fetched.
+                if (full_inventory.is_none() && !raw_by_name.contains_key(uuid.as_str()))
+                    || owned_kinds.contains_key(&uuid)
+                {
                     continue;
                 }
                 owned_kinds.insert(uuid.clone(), kind);
@@ -413,6 +449,7 @@ impl ModelPlan {
             version: source_version.as_str().to_string(),
             compatibility_mode,
             compat,
+            full_inventory,
             root: root.map(|row| row.file_name.clone()),
             kinds,
             owned,
@@ -719,15 +756,11 @@ fn subsystem_owner_name(kind: &str, tree: &Brace, id: &str) -> Option<String> {
 }
 
 impl ModelExport {
-    /// The name index and the decoders' context for one export. `stored_rows`
-    /// is the inventory of every stored descriptor row id of the exported
-    /// table, or `None` when the caller fetched only part of it and absence
-    /// cannot be proven.
+    /// The name index and the decoders' context for one export.
     pub(super) fn build(
         mut plan: ModelPlan,
         metadata_rows: &[ConfigRow],
         texts: &[MetadataTextRow],
-        stored_rows: Option<&BTreeSet<String>>,
         predefined_rows: &[ConfigRow],
         legacy: Option<&LegacyNames<'_>>,
         foreign: Option<&ForeignReferences>,
@@ -899,10 +932,22 @@ impl ModelExport {
             )
         });
         let mut index = NameIndex::default();
+        // Only successful decodes of the row itself contribute to the proof.
+        // Recovered headers, inline child names and legacy indexes still
+        // resolve references, but cannot vouch for a row's generated types.
+        let mut decoded = std::collections::HashSet::new();
+        let proves_identity = |id: &str, kind: &str, names: &ObjectNames| {
+            plan.full_inventory.is_some()
+                && names.uuid.eq_ignore_ascii_case(id)
+                && names.has_generated_types_for(kind)
+        };
         let mut prepared_rows = HashMap::new();
         for (kind, file_name, result) in named {
             match result {
                 Ok((names, prepared)) => {
+                    if proves_identity(file_name, kind, &names) {
+                        decoded.insert(file_name);
+                    }
                     *report.rows_by_kind.entry(kind.to_string()).or_default() += 1;
                     index.add(&names);
                     if let Some((file_name, row)) = prepared {
@@ -1045,6 +1090,9 @@ impl ModelExport {
                 })();
                 match names {
                     Ok(names) => {
+                        if proves_identity(uuid, kind, &names) {
+                            decoded.insert(uuid.as_str());
+                        }
                         index.set_name(&names.uuid, &names.full_name);
                         index.add(&names);
                         *report.rows_by_kind.entry(kind.to_string()).or_default() += 1;
@@ -1203,26 +1251,29 @@ impl ModelExport {
             }
         }
 
-        // One reconciliation instead of marks scattered through the passes:
-        // the export may spell an unresolved identity as it is stored only
-        // when it proves the configuration holds nothing under it. A stored
-        // descriptor row that was never read (inflation, UTF-8), that named
-        // nothing, or that named itself under another uuid hides an object
-        // and the generated types that belong to it.
         if extension_context.is_none()
-            && let Some(stored) = stored_rows
+            && let Some(mut inventory) = plan.full_inventory.take()
         {
-            let complete = stored.iter().all(|id| {
-                let Some(row) = texts_by_name.get(id.as_str()) else {
-                    return false;
-                };
-                // A row without an object code is a service row, not a
-                // descriptor: it names no identity of its own.
-                row.object_code.is_none() || index.has_name(&id.to_ascii_lowercase())
-            });
-            index.set_absent_targets(stored.clone(), complete);
+            let declared = plan
+                .root
+                .iter()
+                .chain(plan.kinds.keys())
+                .chain(plan.owned.iter().map(|(_, _, id)| id));
+            let mut complete = plan.has_root();
+            for id in declared {
+                if !decoded.contains(id.as_str()) {
+                    complete = false;
+                    // A declaration also protects an identity whose row is
+                    // missing from a partial ConfigSave.
+                    if !inventory.contains(id) {
+                        inventory.insert(id.to_ascii_lowercase());
+                    }
+                }
+            }
+            index.set_absent_targets(inventory, complete);
         }
 
+        drop(decoded);
         let (names, types, predefined) = index.sizes();
         report.names = names;
         report.types = types;
@@ -1855,7 +1906,6 @@ pub fn audit_name_index(
         plan,
         &metadata_rows,
         &texts,
-        None,
         &predefined_rows,
         (!complete).then_some(&legacy),
         None,
@@ -2051,7 +2101,7 @@ mod tests {
         descriptor_row(object.uuid, &tree)
     }
 
-    fn descriptor_row(file_name: String, tree: &Brace) -> ConfigRow {
+    pub(super) fn descriptor_row(file_name: String, tree: &Brace) -> ConfigRow {
         let bytes = ibcmd_metadata_model::metadata_model::brace::serialize_row(tree);
         let binary = ibcmd_module_blob::deflate_raw(&bytes).unwrap();
         config_row_from_binary(BinaryConfigRow {
@@ -2253,7 +2303,7 @@ mod tests {
                 true,
                 inputs,
             );
-            let model = ModelExport::build(plan, &rows, &audit.rows, None, &[], None, None, None)?;
+            let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
             assert_eq!(model.names().name(id), Some("ExchangePlan.Sample"), "{tag}");
             if tag == "31" {
                 let stored = rows[0].binary_bytes()?;
@@ -2385,7 +2435,7 @@ mod tests {
             true,
             inputs,
         );
-        let model = ModelExport::build(plan, &rows, &texts, None, &[], None, None, None)?;
+        let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None)?;
         assert_eq!(
             model.names().name(&recalc.uuid),
             Some("CalculationRegister.Example3.Recalculation.Example4")
@@ -2574,8 +2624,7 @@ mod tests {
                 raw_for_model(plan.inputs.get(id), &stored).unwrap(),
                 Cow::Borrowed(_)
             ));
-            let model =
-                ModelExport::build(plan, &rows, &texts, None, &[], None, None, None).unwrap();
+            let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None).unwrap();
             assert_eq!(model.names().name(id), Some("CommonModule.Модуль"));
             let decodes = || {
                 model
@@ -2679,6 +2728,23 @@ mod tests {
                 let id = index.uuid_of(&format!("{kind}.{name}")).unwrap();
                 rows.push(descriptor_row(id.into(), &parse_row(&bytes)?));
             }
+            if missing_type {
+                rows.push(absent_references::configuration(
+                    version,
+                    &[
+                        (
+                            "Constant",
+                            "CovExtendedEdit_true",
+                            index.uuid_of("Constant.CovExtendedEdit_true").unwrap(),
+                        ),
+                        (
+                            "Enum",
+                            "CovPaletteEnum",
+                            index.uuid_of("Enum.CovPaletteEnum").unwrap(),
+                        ),
+                    ],
+                )?);
+            }
             let out = TestScratch::new("ir-1481-publication");
             let result = dump_table_rows_with_options(
                 &out, "Config", rows, false, false, false, true, version,
@@ -2692,7 +2758,7 @@ mod tests {
                 // The value's type is not in the configuration: the native
                 // export writes the constant whole and the pair as-is.
                 let report = result?;
-                assert_eq!(report.metadata_xml_rows, 2);
+                assert_eq!(report.metadata_xml_rows, 3);
                 let written = std::fs::read_to_string(path)?;
                 let pair = format!("{foreign}.{value}");
                 assert!(written.contains(&pair), "{written}");
@@ -2706,291 +2772,6 @@ mod tests {
                 assert!(!out.join("Enums").exists());
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn subsystem_and_catalog_export_whole_with_absent_references() -> Result<()> {
-        use crate::test_scratch::TestScratch;
-        use ibcmd_format_schema::{
-            ObjectKind as Kind, ProfileId, ResolvedSchema, ValueKind,
-            basic_db_object::F_STANDARD_ATTRIBUTES, md_object::F_NAME,
-        };
-        use ibcmd_ir::db_object_codec::{db_wire_spec, encode_db_object_row};
-        use ibcmd_ir::ir::{
-            DbWriteCompat, IrObject, IrValue, MapResolver, StandardAttributeIr, TypedValueIr,
-        };
-
-        let catalog_id = "20000000-0000-4000-8000-000000000001";
-        let subsystem_id = "20000000-0000-4000-8000-000000000002";
-        let gone_id = "30000000-0000-4000-8000-000000000009";
-        let unknown_type = "cab00000-0000-4000-8000-000000000001";
-        let nil = "00000000-0000-0000-0000-000000000000";
-        let dtr = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID;
-        let sub_col = ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
-        let id = |n: usize| format!("20000000-0000-4000-8000-{n:012}");
-
-        for (version, profile) in [
-            (InfobaseConfigSourceVersion::V2_20, ProfileId::V8_3_27),
-            (InfobaseConfigSourceVersion::V2_21, ProfileId::V8_5_1),
-        ] {
-            let schema = ResolvedSchema::resolve_cached(Kind::Catalog, profile);
-            let mut catalog = IrObject::new(Kind::Catalog, catalog_id);
-            catalog.set(F_NAME, IrValue::Str("Items".into()));
-            for (index, produced) in schema.produced_types.iter().enumerate() {
-                let key = 10 + 2 * index;
-                catalog.set_generated_type(produced.category, id(key), id(key + 1));
-            }
-            for field in schema.xml_fields_iter() {
-                if let Some(default) = field.xml.default_xml
-                    && matches!(
-                        field.value_kind,
-                        ValueKind::Bool | ValueKind::Int | ValueKind::UInt | ValueKind::Enum(_)
-                    )
-                {
-                    catalog.set(
-                        field.id,
-                        IrValue::parse_text(field.value_kind, Some(default))?,
-                    );
-                }
-            }
-            catalog.set(
-                F_STANDARD_ATTRIBUTES,
-                IrValue::StandardAttributes(vec![StandardAttributeIr {
-                    name: "Code".into(),
-                    link_by_type: None,
-                    fill_checking: "DontCheck".into(),
-                    multi_line: false,
-                    fill_from_filling_value: false,
-                    create_on_input: "Auto".into(),
-                    type_reduction_mode: Some("TransformValues".into()),
-                    max_value: TypedValueIr::Undefined,
-                    tool_tip: Vec::new(),
-                    extended_edit: false,
-                    format: Vec::new(),
-                    choice_form: String::new(),
-                    quick_choice: "Auto".into(),
-                    choice_history_on_input: "Auto".into(),
-                    edit_format: Vec::new(),
-                    password_mode: false,
-                    data_history: "Use".into(),
-                    mark_negatives: false,
-                    min_value: TypedValueIr::Undefined,
-                    synonym: Vec::new(),
-                    comment: String::new(),
-                    full_text_search: "Use".into(),
-                    choice_parameter_links: Vec::new(),
-                    fill_value: TypedValueIr::StoredDesignTimeRef {
-                        type_id: unknown_type.into(),
-                        value_id: nil.into(),
-                    },
-                    mask: String::new(),
-                    choice_parameters: Vec::new(),
-                }]),
-            );
-            let catalog_row = encode_db_object_row(
-                &catalog,
-                db_wire_spec(Kind::Catalog).expect("catalog wire spec"),
-                profile,
-                DbWriteCompat::Modern8_3_27,
-                &MapResolver::default(),
-            )?;
-
-            let header = format!(r#"{{0,{{0,0,{subsystem_id}}},"Root",{{0}},""}}"#);
-            let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
-            let content = format!(
-                "{{0,2,{{\"#\",{dtr},{{1,{catalog_id}}}}},{{\"#\",{dtr},{{1,{gone_id}}}}}}}"
-            );
-            let subsystem_text = format!(
-                "{{1,{{22,{header},1,{{0,0}},0,{picture},{{0}},{content},1}},1,{{{sub_col},0}}}}"
-            );
-            let subsystem_row = parse_row(subsystem_text.as_bytes())?;
-
-            let rows = vec![
-                descriptor_row(subsystem_id.into(), &subsystem_row),
-                descriptor_row(catalog_id.into(), &catalog_row),
-            ];
-            let out = TestScratch::new("issue-1646-unresolved");
-            let report = dump_table_rows_with_options(
-                &out, "Config", rows, false, false, false, true, version,
-            )?;
-            assert_eq!(report.metadata_xml_rows, 2);
-
-            let subsystem_xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
-            assert!(
-                subsystem_xml
-                    .contains(r#"<xr:Item xsi:type="xr:MDObjectRef">Catalog.Items</xr:Item>"#),
-                "{subsystem_xml}"
-            );
-            assert!(
-                subsystem_xml.contains(&format!(
-                    r#"<xr:Item xsi:type="xr:MDObjectRef">{gone_id}</xr:Item>"#
-                )),
-                "{subsystem_xml}"
-            );
-
-            let catalog_xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
-            assert!(
-                catalog_xml.contains(&format!(
-                    r#"<xr:FillValue xsi:type="xr:DesignTimeRef">{unknown_type}.{nil}</xr:FillValue>"#
-                )),
-                "{catalog_xml}"
-            );
-        }
-        Ok(())
-    }
-
-    /// A stored row the export could not read hides an object and its
-    /// generated types, so nothing proves an identity absent and the refusal
-    /// stays for both kinds of reference (#1646).
-    #[test]
-    fn absent_reference_needs_a_complete_name_pass() -> Result<()> {
-        use crate::test_scratch::TestScratch;
-        use ibcmd_format_schema::{
-            ObjectKind as Kind, ProfileId, ResolvedSchema, ValueKind,
-            basic_db_object::F_STANDARD_ATTRIBUTES, md_object::F_NAME,
-        };
-        use ibcmd_ir::db_object_codec::{db_wire_spec, encode_db_object_row};
-        use ibcmd_ir::ir::{
-            DbWriteCompat, IrObject, IrValue, MapResolver, StandardAttributeIr, TypedValueIr,
-        };
-
-        let subsystem_id = "20000000-0000-4000-8000-000000000021";
-        let catalog_id = "20000000-0000-4000-8000-000000000022";
-        let gone_id = "20000000-0000-4000-8000-000000000023";
-        let unknown_type = "cab00000-0000-4000-8000-000000000024";
-        let nil = "00000000-0000-0000-0000-000000000000";
-        let dtr = ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID;
-        let sub_col = ibcmd_format_schema::SUBSYSTEM_CHILD_COLLECTION_ID;
-        let version = InfobaseConfigSourceVersion::V2_20;
-        let profile = ProfileId::V8_3_27;
-
-        // A stored descriptor row that cannot be inflated: it stays in the
-        // inventory of the export and never gets a name.
-        let unreadable = || {
-            config_row_from_binary(BinaryConfigRow {
-                file_name: gone_id.to_owned(),
-                part_no: 0,
-                data_size: 4,
-                binary: vec![0xff; 4],
-            })
-        };
-
-        let header = format!(r#"{{0,{{0,0,{subsystem_id}}},"Root",{{0}},""}}"#);
-        let picture = r#"{4,0,{0},"",-1,-1,1,0,""}"#;
-        let content = format!("{{0,1,{{\"#\",{dtr},{{1,{gone_id}}}}}}}");
-        let subsystem_text = format!(
-            "{{1,{{22,{header},1,{{0,0}},0,{picture},{{0}},{content},1}},1,{{{sub_col},0}}}}"
-        );
-        let subsystem_row = parse_row(subsystem_text.as_bytes())?;
-
-        let schema = ResolvedSchema::resolve_cached(Kind::Catalog, profile);
-        let mut catalog = IrObject::new(Kind::Catalog, catalog_id);
-        catalog.set(F_NAME, IrValue::Str("Items".into()));
-        for (index, produced) in schema.produced_types.iter().enumerate() {
-            let key = 40 + 2 * index;
-            catalog.set_generated_type(
-                produced.category,
-                format!("20000000-0000-4000-8000-{key:012}"),
-                format!("20000000-0000-4000-8000-{:012}", key + 1),
-            );
-        }
-        for field in schema.xml_fields_iter() {
-            if let Some(default) = field.xml.default_xml
-                && matches!(
-                    field.value_kind,
-                    ValueKind::Bool | ValueKind::Int | ValueKind::UInt | ValueKind::Enum(_)
-                )
-            {
-                catalog.set(
-                    field.id,
-                    IrValue::parse_text(field.value_kind, Some(default))?,
-                );
-            }
-        }
-        catalog.set(
-            F_STANDARD_ATTRIBUTES,
-            IrValue::StandardAttributes(vec![StandardAttributeIr {
-                name: "Code".into(),
-                link_by_type: None,
-                fill_checking: "DontCheck".into(),
-                multi_line: false,
-                fill_from_filling_value: false,
-                create_on_input: "Auto".into(),
-                type_reduction_mode: Some("TransformValues".into()),
-                max_value: TypedValueIr::Undefined,
-                tool_tip: Vec::new(),
-                extended_edit: false,
-                format: Vec::new(),
-                choice_form: String::new(),
-                quick_choice: "Auto".into(),
-                choice_history_on_input: "Auto".into(),
-                edit_format: Vec::new(),
-                password_mode: false,
-                data_history: "Use".into(),
-                mark_negatives: false,
-                min_value: TypedValueIr::Undefined,
-                synonym: Vec::new(),
-                comment: String::new(),
-                full_text_search: "Use".into(),
-                choice_parameter_links: Vec::new(),
-                fill_value: TypedValueIr::StoredDesignTimeRef {
-                    type_id: unknown_type.into(),
-                    value_id: nil.into(),
-                },
-                mask: String::new(),
-                choice_parameters: Vec::new(),
-            }]),
-        );
-        let catalog_row = encode_db_object_row(
-            &catalog,
-            db_wire_spec(Kind::Catalog).expect("catalog wire spec"),
-            profile,
-            DbWriteCompat::Modern8_3_27,
-            &MapResolver::default(),
-        )?;
-
-        // The object reference: the identity is the id of a row the export
-        // could not read.
-        let out = TestScratch::new("issue-1646-guard-object");
-        let result = dump_table_rows_with_options(
-            &out,
-            "Config",
-            vec![
-                descriptor_row(subsystem_id.into(), &subsystem_row),
-                unreadable(),
-            ],
-            false,
-            false,
-            false,
-            true,
-            version,
-        );
-        let error = result.err().expect("an unreadable row keeps the refusal");
-        let detail = format!("{error:#}");
-        assert!(detail.contains(gone_id), "{detail}");
-        assert!(!out.join("Subsystems/Root.xml").exists());
-
-        // The type reference: a failed row hides the types it would generate.
-        let out = TestScratch::new("issue-1646-guard-type");
-        let result = dump_table_rows_with_options(
-            &out,
-            "Config",
-            vec![
-                descriptor_row(catalog_id.into(), &catalog_row),
-                unreadable(),
-            ],
-            false,
-            false,
-            false,
-            true,
-            version,
-        );
-        let error = result.err().expect("an unreadable row keeps the refusal");
-        let detail = format!("{error:#}");
-        assert!(detail.contains("unknown design-time type"), "{detail}");
-        assert!(detail.contains(unknown_type), "{detail}");
-        assert!(!out.join("Catalogs/Items.xml").exists());
         Ok(())
     }
 
@@ -3048,7 +2829,7 @@ mod tests {
             Default::default(),
         );
         assert_eq!(plan.kind_of(id), Some("Subsystem"));
-        let model = ModelExport::build(plan, &rows, &audit.rows, None, &[], None, None, None)?;
+        let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
         model.validate_reference_publication(&BTreeSet::new())?;
         let error = model
             .validate_reference_publication(&BTreeSet::from([id.to_owned()]))
@@ -3101,7 +2882,7 @@ mod tests {
             Default::default(),
         );
         assert_eq!(plan.owned_kinds.get(branch), Some(&"Subsystem"));
-        let model = ModelExport::build(plan, &rows, &audit.rows, None, &[], None, None, None)?;
+        let model = ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None)?;
         assert_eq!(
             model
                 .plan
@@ -3213,7 +2994,7 @@ mod tests {
             );
             plan.kinds.insert(owner.to_owned(), "PaletteColor");
             let model =
-                ModelExport::build(plan, &rows, &audit.rows, None, &[], None, None, None).unwrap();
+                ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None).unwrap();
             model
                 .validate_reference_publication(&BTreeSet::new())
                 .unwrap();
@@ -3310,17 +3091,9 @@ mod tests {
                     plan.kinds.insert(entry.uuid.clone(), kind);
                 }
             }
-            let model = ModelExport::build(
-                plan,
-                &rows,
-                &audit.rows,
-                None,
-                &[],
-                None,
-                Some(&foreign),
-                None,
-            )
-            .unwrap();
+            let model =
+                ModelExport::build(plan, &rows, &audit.rows, &[], None, Some(&foreign), None)
+                    .unwrap();
             assert_eq!(audit.rows.len(), rows.len());
             for ((row, text), entry) in rows.iter().zip(&audit.rows).zip(&objects) {
                 let name = &entry.full_name;
@@ -3480,8 +3253,7 @@ mod tests {
                 .unwrap();
                 plan.kinds.insert(row.file_name.clone(), kind);
             }
-            let model =
-                ModelExport::build(plan, &rows, &texts, None, &[], None, None, None).unwrap();
+            let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None).unwrap();
             assert_eq!(texts.len(), rows.len());
             assert!(!context.index.generated_types.is_empty());
             for ty in context.index.generated_types.values() {
@@ -3567,7 +3339,7 @@ mod tests {
                     .insert(row.file_name.clone(), scheduled_job::KIND);
             }
             let model =
-                ModelExport::build(plan, &rows, &audit.rows, None, &[], None, None, None).unwrap();
+                ModelExport::build(plan, &rows, &audit.rows, &[], None, None, None).unwrap();
             let original = rows[0].binary_bytes().unwrap();
             let missing_error = model
                 .validate_descriptor_values(first, &original)
@@ -3732,7 +3504,7 @@ mod tests {
                     true,
                     None,
                     false,
-                    None,
+                    DescriptorScope::Export,
                 )
                 .err()
                 .unwrap(),
@@ -3788,8 +3560,7 @@ mod tests {
             assert!(inputs[&rows[0].file_name].tree.get().is_none());
             let texts = audit.rows;
             let plan = ModelPlan::from_inputs(&rows, &texts, version, true, inputs);
-            let model =
-                ModelExport::build(plan, &rows, &texts, None, &[], None, None, None).unwrap();
+            let model = ModelExport::build(plan, &rows, &texts, &[], None, None, None).unwrap();
             // Selecting just the job still needs the module name, but not its XML.
             let (selected, mut inputs) = audit_for_model(&rows[..1], true);
             let selected_tree = inputs[&rows[0].file_name].tree().unwrap();
@@ -3800,7 +3571,7 @@ mod tests {
             ));
             let partial = ModelPlan::from_inputs(&rows, &index, version, true, inputs);
             let partial =
-                ModelExport::build(partial, &rows, &index, None, &[], None, None, None).unwrap();
+                ModelExport::build(partial, &rows, &index, &[], None, None, None).unwrap();
             let module = &rows[1].file_name;
             assert!(matches!(
                 model.prepared_rows[module].descriptor,
@@ -3953,6 +3724,7 @@ mod tests {
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
+            full_inventory: None,
             root: None,
             kinds: HashMap::from([
                 (attribute.into(), "CommonAttribute"),
@@ -3999,6 +3771,7 @@ mod tests {
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
+            full_inventory: None,
             root: None,
             kinds: HashMap::from([(catalog.into(), "Catalog")]),
             owned: vec![],
@@ -4024,6 +3797,7 @@ mod tests {
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
+            full_inventory: None,
             root: None,
             kinds: HashMap::from([(catalog.into(), "Catalog")]),
             owned: vec![

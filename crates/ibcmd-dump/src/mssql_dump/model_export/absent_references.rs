@@ -1,0 +1,560 @@
+//! Stored references in full configuration exports (#1646).
+use super::tests::descriptor_row;
+use super::*;
+use crate::test_scratch::TestScratch;
+use ibcmd_format_schema::{
+    ObjectKind as Kind, ProfileId, ResolvedSchema, ValueKind, basic_db_object, basic_feature,
+    common_attribute, md_object::F_NAME,
+};
+use ibcmd_ir::brace_codec::{encode_common_attribute_row, encode_subsystem_row};
+use ibcmd_ir::db_object_codec::{db_wire_spec, encode_db_object_row};
+use ibcmd_ir::ir::{
+    CharacteristicIr, ChoiceParameterIr, CommonAttributeContentItemIr, DbWriteCompat, IrObject,
+    IrValue, MapResolver, StandardAttributeIr, TypedValueIr,
+};
+use ibcmd_metadata_model::metadata_model::{
+    DescriptorContext, compile_descriptor, export::export_descriptor, index::ObjectEntry,
+};
+
+const DIALECTS: [(InfobaseConfigSourceVersion, ProfileId); 2] = [
+    (InfobaseConfigSourceVersion::V2_20, ProfileId::V8_3_27),
+    (InfobaseConfigSourceVersion::V2_21, ProfileId::V8_5_1),
+];
+const ROOT: &str = "20000000-0000-4000-8000-000000000000";
+const CATALOG: &str = "20000000-0000-4000-8000-000000000001";
+const SUBSYSTEM: &str = "20000000-0000-4000-8000-000000000002";
+const COMMON: &str = "20000000-0000-4000-8000-000000000003";
+const ATTRIBUTE: &str = "20000000-0000-4000-8000-000000000004";
+const OTHER: &str = "50000000-0000-4000-8000-000000000005";
+const GONE: &str = "30000000-0000-4000-8000-000000000009";
+const TYPE: &str = "40000000-0000-4000-8000-000000000001";
+const NIL: &str = "00000000-0000-0000-0000-000000000000";
+
+pub(super) fn configuration(
+    version: InfobaseConfigSourceVersion,
+    members: &[(&str, &str, &str)],
+) -> Result<ConfigRow> {
+    let dialect = version.as_str();
+    let mut context = DescriptorContext::standalone(dialect);
+    let mut children = String::new();
+    for &(kind, name, uuid) in members {
+        let full_name = format!("{kind}.{name}");
+        context.index.objects.insert(
+            full_name.clone(),
+            ObjectEntry {
+                kind: kind.into(),
+                name: name.into(),
+                uuid: uuid.into(),
+                full_name,
+                path: PathBuf::from(format!("{kind}s/{name}.xml")),
+            },
+        );
+        children.push_str(&format!("<{kind}>{name}</{kind}>"));
+    }
+    let mode = if version == InfobaseConfigSourceVersion::V2_20 {
+        "Version8_3_27"
+    } else {
+        "Version8_5_1"
+    };
+    let xml = format!(
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{dialect}">
+        <Configuration uuid="{ROOT}"><Properties><Name>Example</Name>
+        <CompatibilityMode>{mode}</CompatibilityMode></Properties>
+        <ChildObjects>{children}</ChildObjects></Configuration></MetaDataObject>"#
+    );
+    let bytes = compile_descriptor(
+        "Configuration",
+        Path::new("Configuration.xml"),
+        xml.as_bytes(),
+        &context,
+    )?;
+    Ok(descriptor_row(ROOT.into(), &parse_row(&bytes)?))
+}
+
+fn binary_row(id: &str, binary: Vec<u8>) -> ConfigRow {
+    config_row_from_binary(BinaryConfigRow {
+        file_name: id.to_owned(),
+        part_no: 0,
+        data_size: binary.len() as i64,
+        binary,
+    })
+}
+
+fn subsystem(profile: ProfileId, members: &[&str]) -> Result<ConfigRow> {
+    subsystem_with_children(profile, members, Vec::new())
+}
+
+fn subsystem_with_children(
+    profile: ProfileId,
+    members: &[&str],
+    children: Vec<String>,
+) -> Result<ConfigRow> {
+    use ibcmd_format_schema::subsystem::F_CONTENT;
+    let mut object = IrObject::new(Kind::Subsystem, SUBSYSTEM);
+    object.set(F_NAME, IrValue::Str("Root".into()));
+    object.child_uuids = children;
+    object.set(
+        F_CONTENT,
+        IrValue::RefList(members.iter().map(|id| (*id).to_owned()).collect()),
+    );
+    let row = encode_subsystem_row(&object, profile, &MapResolver::default())?;
+    Ok(descriptor_row(SUBSYSTEM.into(), &row))
+}
+
+fn common(profile: ProfileId, separation: &str) -> Result<Brace> {
+    let mut object = IrObject::new(Kind::CommonAttribute, COMMON);
+    object.set(F_NAME, IrValue::Str("Shared".into()));
+    object.set(
+        basic_feature::F_TYPE,
+        IrValue::TypePattern(parse_row(br#"{"Pattern",{"N",10,0,0}}"#)?),
+    );
+    object.set(
+        common_attribute::F_CONTENT,
+        IrValue::CommonAttributeContent(vec![
+            CommonAttributeContentItemIr {
+                metadata: GONE.into(),
+                use_mode: "DontUse".into(),
+                conditional_separation: String::new(),
+            },
+            CommonAttributeContentItemIr {
+                metadata: CATALOG.into(),
+                use_mode: "Use".into(),
+                conditional_separation: separation.into(),
+            },
+        ]),
+    );
+    encode_common_attribute_row(&object, profile, &MapResolver::default())
+}
+
+fn standard(fill_value: TypedValueIr) -> StandardAttributeIr {
+    StandardAttributeIr {
+        name: "Code".into(),
+        link_by_type: None,
+        fill_checking: "DontCheck".into(),
+        multi_line: false,
+        fill_from_filling_value: false,
+        create_on_input: "Auto".into(),
+        type_reduction_mode: Some("TransformValues".into()),
+        max_value: TypedValueIr::Undefined,
+        tool_tip: Vec::new(),
+        extended_edit: false,
+        format: Vec::new(),
+        choice_form: String::new(),
+        quick_choice: "Auto".into(),
+        choice_history_on_input: "Auto".into(),
+        edit_format: Vec::new(),
+        password_mode: false,
+        data_history: "Use".into(),
+        mark_negatives: false,
+        min_value: TypedValueIr::Undefined,
+        synonym: Vec::new(),
+        comment: String::new(),
+        full_text_search: "Use".into(),
+        choice_parameter_links: Vec::new(),
+        fill_value,
+        mask: String::new(),
+        choice_parameters: Vec::new(),
+    }
+}
+
+fn object(kind: Kind, profile: ProfileId, id: &str, name: &str) -> Result<IrObject> {
+    let mut object = IrObject::new(kind, id);
+    object.set(F_NAME, IrValue::Str(name.into()));
+    let schema = ResolvedSchema::resolve_cached(kind, profile);
+    for (index, produced) in schema.produced_types.iter().enumerate() {
+        let key = 10 + 2 * index;
+        let uuid = |n: usize| format!("{}-{n:012}", id.rsplit_once('-').unwrap().0);
+        object.set_generated_type(produced.category, uuid(key), uuid(key + 1));
+    }
+    for field in schema.xml_fields_iter() {
+        if let Some(default) = field.xml.default_xml
+            && matches!(
+                field.value_kind,
+                ValueKind::Bool | ValueKind::Int | ValueKind::UInt | ValueKind::Enum(_)
+            )
+        {
+            object.set(
+                field.id,
+                IrValue::parse_text(field.value_kind, Some(default))?,
+            );
+        }
+    }
+    Ok(object)
+}
+
+fn catalog(profile: ProfileId, type_id: &str, value_id: &str) -> Result<ConfigRow> {
+    let mut catalog = object(Kind::Catalog, profile, CATALOG, "Items")?;
+    let pair = TypedValueIr::StoredDesignTimeRef {
+        type_id: type_id.into(),
+        value_id: value_id.into(),
+    };
+    catalog.set(
+        basic_db_object::F_STANDARD_ATTRIBUTES,
+        IrValue::StandardAttributes(vec![standard(pair.clone())]),
+    );
+    catalog.set(
+        basic_db_object::F_CHARACTERISTICS,
+        IrValue::Characteristics(vec![CharacteristicIr {
+            types_from: String::new(),
+            key_field: "-1".into(),
+            types_filter_field: "-1".into(),
+            types_filter_value: pair.clone(),
+            data_path_field: "-1".into(),
+            multiple_values_use_field: "-1".into(),
+            values_from: String::new(),
+            object_field: "-1".into(),
+            type_field: "-1".into(),
+            value_field: "-1".into(),
+            multiple_values_key_field: "-1".into(),
+            multiple_values_order_field: "-1".into(),
+        }]),
+    );
+    let mut attr = object(Kind::CatalogAttribute, profile, ATTRIBUTE, "State")?;
+    attr.set(
+        basic_feature::F_TYPE,
+        IrValue::TypePattern(parse_row(br#"{"Pattern",{"N",10,0,0}}"#)?),
+    );
+    attr.set(
+        basic_feature::F_FILL_VALUE,
+        IrValue::TypedValue(pair.clone()),
+    );
+    attr.set(
+        basic_feature::F_CHOICE_PARAMETERS,
+        IrValue::ChoiceParameters(vec![ChoiceParameterIr {
+            name: "Filter.State".into(),
+            value: pair,
+        }]),
+    );
+    catalog.children.push(attr);
+    let row = encode_db_object_row(
+        &catalog,
+        db_wire_spec(Kind::Catalog).unwrap(),
+        profile,
+        DbWriteCompat::Modern8_3_27,
+        &MapResolver::default(),
+    )?;
+    Ok(descriptor_row(CATALOG.into(), &row))
+}
+
+fn assert_common(xml: &str) {
+    let (_, tail) = xml.split_once("<Content>").unwrap();
+    let (content, _) = tail.split_once("</Content>").unwrap();
+    assert_eq!(
+        content.split_whitespace().collect::<String>(),
+        concat!(
+            "<xr:Item><xr:Metadata>Catalog.Items</xr:Metadata>",
+            "<xr:Use>Use</xr:Use><xr:ConditionalSeparation/></xr:Item>"
+        )
+    );
+}
+
+#[test]
+fn full_export_keeps_objects_and_projects_only_the_missing_references() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        for (table, value) in [("Config", NIL), ("ConfigSave", GONE)] {
+            let root = configuration(
+                version,
+                &[
+                    ("Catalog", "Items", CATALOG),
+                    ("Subsystem", "Root", SUBSYSTEM),
+                    ("CommonAttribute", "Shared", COMMON),
+                ],
+            )?;
+            let rows = vec![
+                root,
+                subsystem(profile, &[CATALOG, GONE])?,
+                descriptor_row(COMMON.into(), &common(profile, "")?),
+                catalog(profile, TYPE, value)?,
+                binary_row(
+                    "DynamicallyUpdated",
+                    b"\xef\xbb\xbf{1,1,60000000-0000-4000-8000-000000000001}".to_vec(),
+                ),
+            ];
+            let out = TestScratch::new("full-reference-export");
+            let report = dump_table_rows_with_options(
+                &out, table, rows, false, false, false, true, version,
+            )?;
+            assert_eq!(report.metadata_xml_rows, 4);
+            let xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
+            let live = r#"<xr:Item xsi:type="xr:MDObjectRef">Catalog.Items</xr:Item>"#;
+            let raw = format!(r#"<xr:Item xsi:type="xr:MDObjectRef">{GONE}</xr:Item>"#);
+            assert!(xml.find(live).unwrap() < xml.find(&raw).unwrap(), "{xml}");
+            assert_common(&std::fs::read_to_string(
+                out.join("CommonAttributes/Shared.xml"),
+            )?);
+
+            let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
+            assert!(xml.contains("<Name>State</Name>"), "{xml}");
+            for tag in [
+                "xr:FillValue",
+                "FillValue",
+                "app:value",
+                "xr:TypesFilterValue",
+            ] {
+                let expected =
+                    format!(r#"<{tag} xsi:type="xr:DesignTimeRef">{TYPE}.{value}</{tag}>"#);
+                assert!(xml.contains(&expected), "{xml}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_common_attribute_checks_only_the_content_target() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let mut context = ExportContext {
+            names: NameIndex::default(),
+            version: version.as_str().into(),
+            compat: Compat(8, 3, 27),
+        };
+        context.names.insert_name(CATALOG, "Catalog.Items");
+        let render = |separation, context: &ExportContext| {
+            let bytes = ibcmd_metadata_model::metadata_model::brace::serialize_row(&common(
+                profile, separation,
+            )?);
+            export_descriptor("CommonAttribute", &bytes, context)
+        };
+        assert!(render("", &context).unwrap_err().to_string().contains(GONE));
+        context.names.set_absent_targets(Default::default(), true);
+        assert_common(&render("", &context)?);
+        assert!(
+            render(GONE, &context)
+                .unwrap_err()
+                .to_string()
+                .contains(GONE)
+        );
+        context
+            .names
+            .set_absent_targets([GONE.to_owned()].into(), true);
+        assert!(render("", &context).unwrap_err().to_string().contains(GONE));
+    }
+    Ok(())
+}
+
+#[test]
+fn subsystem_refuses_declared_or_stored_but_unreadable_targets() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        // Exercise both sources of evidence independently and together.
+        for (declared, stored) in [(true, false), (false, true), (true, true)] {
+            let mut members = vec![("Subsystem", "Root", SUBSYSTEM)];
+            if declared {
+                members.push(("Catalog", "Other", OTHER));
+            }
+            let mut rows = vec![
+                configuration(version, &members)?,
+                subsystem(profile, &[OTHER])?,
+            ];
+            if stored {
+                rows.push(binary_row(OTHER, vec![0xff; 4]));
+            }
+            let out = TestScratch::new("unreadable-member");
+            let result = dump_table_rows_with_options(
+                &out, "Config", rows, false, false, false, true, version,
+            );
+            let error = result.err().expect("unresolved subsystem reference");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(&format!("no name for uuid {OTHER}")),
+                "{message}"
+            );
+            assert!(!out.join("Subsystems/Root.xml").exists());
+            assert!(!out.join("Configuration.xml").exists());
+        }
+    }
+    Ok(())
+}
+
+fn assert_catalog_omitted(
+    version: InfobaseConfigSourceVersion,
+    rows: Vec<ConfigRow>,
+) -> Result<()> {
+    let out = TestScratch::new("unresolved-catalog");
+    let report =
+        dump_table_rows_with_options(&out, "ConfigSave", rows, false, false, false, true, version)?;
+    assert!(!out.join("Catalogs/Items.xml").exists());
+    let inventory = report.metadata_root_inventory;
+    assert!(inventory.missing > 0);
+    let entry = inventory
+        .entries
+        .iter()
+        .find(|e| e.uuid == CATALOG)
+        .unwrap();
+    assert!(entry.emitted_path.is_none());
+    let diagnostic = entry.diagnostic.as_ref().unwrap();
+    assert_eq!(
+        diagnostic.structural_signature,
+        "metadata_model_export_failed"
+    );
+    assert_eq!(diagnostic.class, MetadataSourceFailureClass::Unknown);
+    Ok(())
+}
+
+#[test]
+fn unreadable_catalog_hides_its_reference_type() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let other = object(Kind::Catalog, profile, OTHER, "Other")?;
+        let type_id = &other.generated_type("Ref").unwrap().type_id;
+        let tree = encode_db_object_row(
+            &other,
+            db_wire_spec(Kind::Catalog).unwrap(),
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            &MapResolver::default(),
+        )?;
+        let members = [("Catalog", "Items", CATALOG), ("Catalog", "Other", OTHER)];
+        let rows = vec![
+            configuration(version, &members)?,
+            catalog(profile, type_id, NIL)?,
+            descriptor_row(OTHER.into(), &tree),
+        ];
+        let out = TestScratch::new("known-catalog");
+        dump_table_rows_with_options(&out, "ConfigSave", rows, false, false, false, true, version)?;
+        let xml = std::fs::read_to_string(out.join("Catalogs/Items.xml"))?;
+        assert!(
+            xml.contains(">Catalog.Other.EmptyRef</xr:FillValue>"),
+            "{xml}"
+        );
+
+        // The header still decodes when a generated type identity is lost.
+        let text = String::from_utf8(ibcmd_metadata_model::metadata_model::brace::serialize_row(
+            &tree,
+        ))?;
+        assert!(text.contains(type_id));
+        let incomplete = text.replace(type_id, NIL);
+        for broken in [
+            None,
+            Some(ibcmd_module_blob::deflate_raw(incomplete.as_bytes())?),
+            Some(vec![0xff; 4]),
+            Some(ibcmd_module_blob::deflate_raw(&[0xff])?),
+            Some(ibcmd_module_blob::deflate_raw(b"{0}")?),
+        ] {
+            let mut rows = vec![
+                configuration(version, &members)?,
+                catalog(profile, type_id, NIL)?,
+            ];
+            if let Some(bytes) = broken {
+                rows.push(binary_row(OTHER, bytes));
+            }
+            assert_catalog_omitted(version, rows)?;
+        }
+        // ConfigSave can contain just the changed descriptor without a root.
+        assert_catalog_omitted(version, vec![catalog(profile, type_id, NIL)?])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn known_manager_is_not_an_absent_reference_type() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let items = object(Kind::Catalog, profile, CATALOG, "Items")?;
+        let manager = &items.generated_type("Manager").unwrap().type_id;
+        let rows = vec![
+            configuration(version, &[("Catalog", "Items", CATALOG)])?,
+            catalog(profile, manager, NIL)?,
+        ];
+        let model = full_model(version, &rows)?;
+        assert_eq!(
+            model.names().type_name(manager),
+            Some("CatalogManager.Items")
+        );
+        assert_unknown_type(&rows, &model)?;
+        assert_catalog_omitted(version, rows)?;
+    }
+    Ok(())
+}
+
+fn full_model(version: InfobaseConfigSourceVersion, rows: &[ConfigRow]) -> Result<ModelExport> {
+    let (audit, inputs) = audit_for_model(rows, true);
+    let stored = rows.iter().map(|row| row.file_name.clone()).collect();
+    let plan = ModelPlan::from_rows(rows, &audit.rows, version, true, inputs, Some(&stored));
+    ModelExport::build(plan, rows, &audit.rows, &[], None, None, None)
+}
+
+fn assert_unknown_type(rows: &[ConfigRow], model: &ModelExport) -> Result<()> {
+    let row = rows.iter().find(|row| row.file_name == CATALOG).unwrap();
+    let error = export_descriptor("Catalog", &raw_row_text(row)?, &model.context).unwrap_err();
+    let detail = format!("{error:#}");
+    assert!(detail.contains("unknown design-time type"), "{detail}");
+    Ok(())
+}
+
+#[test]
+fn an_inline_name_cannot_cover_a_missing_or_mismatched_owned_row() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let members = [
+            ("Catalog", "Items", CATALOG),
+            ("Subsystem", "Root", SUBSYSTEM),
+        ];
+        let mut rows = vec![
+            configuration(version, &members)?,
+            catalog(profile, TYPE, NIL)?,
+            subsystem_with_children(profile, &[], vec![ATTRIBUTE.into()])?,
+        ];
+        // The catalog already named this UUID as its inline attribute.
+        // The declared nested subsystem still needs its own matching row.
+        let model = full_model(version, &rows)?;
+        assert_eq!(model.plan.kind_of(ATTRIBUTE), Some("Subsystem"));
+        assert!(model.names().has_name(ATTRIBUTE));
+        assert_unknown_type(&rows, &model)?;
+
+        let mut child = IrObject::new(Kind::Subsystem, OTHER);
+        child.set(F_NAME, IrValue::Str("Nested".into()));
+        let tree = encode_subsystem_row(&child, profile, &MapResolver::default())?;
+        rows.push(descriptor_row(ATTRIBUTE.into(), &tree));
+        let model = full_model(version, &rows)?;
+        assert!(model.names().has_name(ATTRIBUTE));
+        assert!(model.names().has_name(OTHER));
+        assert_unknown_type(&rows, &model)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result<()> {
+    #[derive(Default)]
+    struct CatalogSink(std::sync::OnceLock<String>);
+
+    impl FileSink for CatalogSink {
+        fn accept(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+            if path.ends_with("Catalogs/Items.xml") {
+                self.0.set(std::str::from_utf8(bytes)?.to_owned()).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let _engine = ibcmd_cancel::engine();
+    for (version, profile) in DIALECTS {
+        let root = configuration(version, &[("Catalog", "Items", CATALOG)])?;
+        let items = catalog(profile, TYPE, GONE)?;
+        let root_bytes = root.binary_bytes()?;
+        let items_bytes = items.binary_bytes()?;
+        let staged = [
+            StagedRow {
+                file_name: ROOT,
+                bytes: &root_bytes,
+            },
+            StagedRow {
+                file_name: CATALOG,
+                bytes: &items_bytes,
+            },
+        ];
+        let out = TestScratch::new("prepared-reference-export");
+        let sink = Arc::new(CatalogSink::default());
+        export_staged_state(
+            StateBase::Nothing,
+            &staged,
+            &[],
+            version,
+            &out,
+            sink.clone(),
+        )?;
+        let xml = sink.0.get().expect("staged catalog");
+        assert!(
+            xml.contains(&format!(">{TYPE}.{GONE}</xr:FillValue>")),
+            "{xml}"
+        );
+    }
+    Ok(())
+}

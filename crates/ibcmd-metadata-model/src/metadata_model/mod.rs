@@ -742,7 +742,7 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
         self.0.raw_unresolved_refs()
     }
 
-    fn absent_object(&self, uuid: &str) -> bool {
+    fn absent_object(&self, uuid: &str) -> Option<bool> {
         self.0.absent_object(uuid)
     }
 

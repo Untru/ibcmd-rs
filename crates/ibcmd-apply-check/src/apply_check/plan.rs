@@ -334,13 +334,6 @@ pub fn build(
         }
         plan.names = context.names;
     }
-    // The export of a stored row writes a reference as its bare identity only
-    // for an object the configuration provably has no more. A row this plan
-    // holds but could not name is a failure of our own reading: its identity
-    // and its generated types are unknown, so the reference stays an error
-    // (#1646).
-    plan.names
-        .set_absent_targets(descriptors.keys().cloned().collect(), errors.is_empty());
     plan.errors = errors;
     plan
 }
