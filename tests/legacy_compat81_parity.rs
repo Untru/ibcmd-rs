@@ -1102,50 +1102,6 @@ fn file_854_create_selects_the_seed_from_xml_before_import() {
 }
 
 #[test]
-fn format_only_854_refuses_file_staging_before_create_or_write() {
-    let scratch = common::temp_dir("format-only-file-stage");
-    let existing = scratch.join("existing");
-    fs::create_dir_all(&existing).unwrap();
-    let data = existing.join("1Cv8.1CD");
-    fs::write(&data, b"unchanged").unwrap();
-    let new = scratch.join("new");
-    let settings = scratch.join("settings.json");
-    fs::write(&settings, r#"{"platform-version":"8.5.4.2145"}"#).unwrap();
-    for action in ["import", "load"] {
-        for create in [false, true] {
-            for selector in ["flag", "settings", "environment"] {
-                let mut command = ibcmd_rs();
-                command.env_remove("IBCMD_RS_PLATFORM").arg("infobase");
-                let path = if create {
-                    command.arg("create").arg(format!("--{action}=unused"));
-                    &new
-                } else {
-                    command.args(["config", action, "unused"]);
-                    &existing
-                };
-                command
-                    .arg("--no-prompt")
-                    .arg(format!("--db-path={}", path.display()));
-                match selector {
-                    "flag" => command.arg("--platform=8.5.4.2145"),
-                    "settings" => command.arg(format!("--settings={}", settings.display())),
-                    _ => command.env("IBCMD_RS_PLATFORM", "8.5.4.2145"),
-                };
-                let output = command.output().unwrap();
-                let message = String::from_utf8_lossy(&output.stderr);
-                assert!(!output.status.success(), "{command:?}");
-                for expected in ["8.5.4.2145", "штатный ibcmd", "cf bootstrap", "cf export"]
-                {
-                    assert!(message.contains(expected), "{command:?} {output:?}");
-                }
-                assert!(!new.exists());
-                assert_eq!(fs::read(&data).unwrap(), b"unchanged");
-            }
-        }
-    }
-}
-
-#[test]
 fn format_only_builds_refuse_apply_before_database_io() {
     let scratch = common::temp_dir("format-only-apply");
     fs::create_dir_all(&*scratch).unwrap();

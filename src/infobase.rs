@@ -839,42 +839,10 @@ fn load_sql(
     })
 }
 
-/// Check the physical target before XML selection can reduce an exact
-/// build to its release dialect. SQL publication has its own admission.
-pub(crate) fn check_file_staging(
-    db_path: Option<&Path>,
-    platform: Option<PlatformSpec>,
-    settings: Option<&Path>,
-    native_config: Option<&Path>,
-) -> Result<()> {
-    let Some(path) = db_path else {
-        return Ok(());
-    };
-    let target = match platform {
-        Some(platform) => Some(platform),
-        None => crate::dropin::configured_file_platform(path, settings, native_config)?,
-    };
-    if let Some(build) = target
-        && build.release() == [8, 5, 4]
-        && build.has_only_format_evidence()
-    {
-        bail!(
-            "Сборка {build} читает подготовленную конфигурацию файловой базы из таблиц METADATA*. Для импорта XML и загрузки .cf нужен штатный ibcmd. В ibcmd-rs доступны cf bootstrap и cf export."
-        );
-    }
-    Ok(())
-}
-
 /// `infobase config load <file.cf>` (#353): the file's elements staged in
 /// `ConfigSave` for `config apply`, in a file infobase or on PostgreSQL. On
 /// SQL Server `mssql-load-config --script-only` writes the stage's scripts.
 pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImportReport> {
-    check_file_staging(
-        args.db_path.as_deref(),
-        args.platform,
-        args.settings.as_deref(),
-        args.native_config.as_deref(),
-    )?;
     let config = resolve_connection(args.connection())?;
     let input = absolute_path(&args.input)?;
     if config.file_infobase.is_some() {
@@ -915,12 +883,6 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
 }
 
 pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigImportReport> {
-    check_file_staging(
-        args.db_path.as_deref(),
-        args.platform,
-        args.settings.as_deref(),
-        args.native_config.as_deref(),
-    )?;
     let original_source_dir = args.source_dir.clone();
     let is_edt = args.edt_source_profile.is_some();
     let (_edt_stage, staged_args) = if let Some(profile) = args.edt_source_profile.as_deref() {
@@ -1913,18 +1875,6 @@ mod tests {
             let settings = Some(serde_json::json!({ "source-version": build }));
             assert!(resolve_legacy_adapter(&settings, None).is_err(), "{build}");
         }
-    }
-
-    #[test]
-    fn file_staging_guard_only_blocks_format_only_builds_of_854() {
-        let file = Some(Path::new("unused"));
-        for target in ["8.5.1.1621", "8.5.4", "8.5.4.2072"] {
-            let platform = crate::platform::parse(target).unwrap();
-            check_file_staging(file, Some(platform), None, None).unwrap();
-        }
-        let build = crate::platform::parse("8.5.4.2145").unwrap();
-        check_file_staging(None, Some(build), None, None).unwrap();
-        assert!(check_file_staging(file, Some(build), None, None).is_err());
     }
 
     #[test]

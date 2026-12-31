@@ -1005,16 +1005,6 @@ fn full_export_required_message(sync: bool) -> String {
     )
 }
 
-// Archive extraction creates a private tree before import_config runs.
-fn check_archive_target(common: &Common) -> anyhow::Result<()> {
-    crate::infobase::check_file_staging(
-        common.db_path.as_deref(),
-        common.platform,
-        common.settings.as_deref(),
-        common.native_config.as_deref(),
-    )
-}
-
 fn run_import(mut request: ImportRequest) -> i32 {
     let operation = if request.source_format == ImportSourceFormat::Edt {
         IMPORT_EDT
@@ -1045,10 +1035,6 @@ fn run_import(mut request: ImportRequest) -> i32 {
         std::env::var_os("IBCMD_RS_VERBOSE").is_none_or(|value| value != "1"),
     );
     let _extracted_archive = if Path::new(&request.path).is_file() {
-        if let Err(error) = check_archive_target(&request.common) {
-            operation.start();
-            return report.fail(operation, &format!("{error:#}"));
-        }
         let dir = match xml_archive::PrivateTempDir::new("import-archive") {
             Ok(dir) => dir,
             Err(error) => {
@@ -1097,9 +1083,6 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
     );
     IMPORT_FILES.start();
     let _extracted_archive = if let Some(archive) = request.archive.as_deref() {
-        if let Err(error) = check_archive_target(&request.common) {
-            return report.fail(IMPORT_FILES, &format!("{error:#}"));
-        }
         let dir = match xml_archive::PrivateTempDir::new("import-files-archive") {
             Ok(dir) => dir,
             Err(error) => return report.fail(IMPORT_FILES, &format!("{error:#}")),

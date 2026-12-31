@@ -229,14 +229,6 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
     if args.edt_source_profile.is_some() && args.import_dir.is_none() {
         bail!("Параметры --source-format edt и --source-profile требуют --import");
     }
-    if args.import_dir.is_some() || args.load_cf.is_some() {
-        crate::infobase::check_file_staging(
-            args.db_path.as_deref(),
-            args.platform,
-            args.settings.as_deref(),
-            args.native_config.as_deref(),
-        )?;
-    }
     let prepared_edt = match (
         args.import_dir.as_deref(),
         args.edt_source_profile.as_deref(),
