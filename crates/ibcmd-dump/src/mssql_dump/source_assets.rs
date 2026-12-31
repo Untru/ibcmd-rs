@@ -2631,8 +2631,13 @@ fn write_source_asset_inner(
             // the same writer in the same dialect.
             // An extension's form of an adopted object (`<uuid>.0`) is
             // adopted whether or not it keeps a base form record.
-            let adoption = super::form_extension::form_adoption(
+            let (adoption_body, export_8_5) = super::form_extension::form_export_layout(
+                context.source_version,
                 original_body,
+                body,
+            );
+            let adoption = super::form_extension::form_adoption(
+                adoption_body,
                 &form_context,
                 context.source_version,
                 context.object_refs,
@@ -2661,20 +2666,8 @@ fn write_source_asset_inner(
                     xml,
                     diagnostics: extraction_diagnostics,
                 } => {
-                    // Diagnostic: `IBCMD_RS_XML_2_21_FORM_PASS=off` writes what the 8.3.27
-                    // codec reads from the (down-converted) body, without the 2.21
-                    // pass -- the XML a 2.21 load hands the 8.3.27 form writer.
-                    let xml_2_21_pass_off = std::env::var("IBCMD_RS_XML_2_21_FORM_PASS")
-                        .is_ok_and(|value| value == "off");
-                    // The 2.20 dialect is 8.3.27's reading of an 8.5 body: the
-                    // down-conversion alone, without the members only 8.5 has
-                    // (ИТК `_open`, saved by 8.5 and dumped by 8.3.27.2214:
-                    // no `ShowCommandBar`, `ButtonImportance`, and
-                    // `WindowOpeningMode LockOwnerWindow`; fixture `v85_form`).
-                    let xml_2_21_pass_off = xml_2_21_pass_off
-                        || context.source_version == InfobaseConfigSourceVersion::V2_20;
                     let (xml, item_assets_8_5_1) = match &facts_8_5_1 {
-                        _ if xml_2_21_pass_off => (xml, Vec::new()),
+                        _ if !export_8_5 => (xml, Vec::new()),
                         Some(facts) => super::form::apply_form_facts_8_5_1_for_export(
                             xml,
                             facts,
