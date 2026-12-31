@@ -3168,6 +3168,7 @@ struct DumpRowContext<'a> {
     forms_declare_dcs_schema_namespace: bool,
     /// What written forms spell by the configuration's compatibility mode.
     form_compatibility: FormCompatibility,
+    template_font_scale: AbsoluteFontScale,
 }
 
 #[allow(dead_code)]
@@ -3884,6 +3885,7 @@ fn dump_table_rows_with_options_mode(
     } else {
         output
     };
+    let mode = configuration_compatibility_mode_from_texts(metadata_texts, source_version);
     let context = DumpRowContext {
         output: &output,
         fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
@@ -3934,9 +3936,17 @@ fn dump_table_rows_with_options_mode(
         file_names: &file_names_owned,
         body_owners: &body_owners,
         configuration_module_groups: &configuration_module_groups,
-        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(
-            configuration_compatibility_mode_from_texts(metadata_texts, source_version).as_deref(),
-        ),
+        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(mode.as_deref()),
+        template_font_scale: if foreign.is_some() {
+            // Adapted EPF/ERF packages have no configuration mode.
+            if source_version == InfobaseConfigSourceVersion::V2_22 {
+                AbsoluteFontScale::ExternalExplicit
+            } else {
+                AbsoluteFontScale::PreserveMask
+            }
+        } else {
+            template_font_scale(mode.as_deref())
+        },
         form_compatibility: form_compatibility_from_texts(metadata_texts, source_version),
     };
     let dumped_rows = parallel::install(|| {
@@ -5746,6 +5756,7 @@ fn dump_table_rows_streamed(
     } else {
         output
     };
+    let mode = configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version);
     let context = DumpRowContext {
         output: &output,
         fail_on_model_fallback: model_writer_enabled && model_export::fail_on_fallback(),
@@ -5796,10 +5807,8 @@ fn dump_table_rows_streamed(
         file_names: &file_names,
         body_owners: &body_owners,
         configuration_module_groups: &configuration_module_groups,
-        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(
-            configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version)
-                .as_deref(),
-        ),
+        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(mode.as_deref()),
+        template_font_scale: template_font_scale(mode.as_deref()),
         form_compatibility: form_compatibility_from_texts(&index_metadata_texts, source_version),
     };
 

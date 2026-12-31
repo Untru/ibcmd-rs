@@ -88,7 +88,28 @@ pub fn try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
     generated_types: &BTreeMap<String, String>,
     policy: MoxelChartSeriesAutomaticName,
 ) -> Result<String, MxlDiagnostic> {
-    extract_for_source_layout(bytes, object_refs, generated_types, policy, false)
+    extract_for_source_layout(
+        bytes,
+        object_refs,
+        generated_types,
+        policy,
+        AbsoluteFontScale::PreserveMask,
+    )
+}
+
+// Native export reads the mode applied to the base. We use the mode of
+// the configuration being exported, including when it has not been applied.
+pub(super) fn template_font_scale(mode: Option<&str>) -> AbsoluteFontScale {
+    use ibcmd_metadata_model::metadata_model::objects::parts::Compat;
+
+    if mode
+        .and_then(Compat::parse)
+        .is_some_and(|mode| mode < Compat(8, 3, 7))
+    {
+        AbsoluteFontScale::OmitDefault
+    } else {
+        AbsoluteFontScale::Stored
+    }
 }
 
 pub(super) fn extract_for_source_layout(
@@ -96,7 +117,7 @@ pub(super) fn extract_for_source_layout(
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     policy: MoxelChartSeriesAutomaticName,
-    explicit_absolute_scale: bool,
+    font_scale: AbsoluteFontScale,
 ) -> Result<String, MxlDiagnostic> {
     let body = ibcmd_compiler::compiler::bodies::mxl::decode_compatible_mxl(bytes)
         .map_err(|error| binary_container_diagnostic(error.to_string()))?;
@@ -111,7 +132,7 @@ pub(super) fn extract_for_source_layout(
         ibcmd_1c_vocab::standard_picture_name,
         None,
         policy.into(),
-        explicit_absolute_scale,
+        font_scale,
     )
 }
 

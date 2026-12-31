@@ -2113,8 +2113,18 @@ pub fn extract_moxel_body_xml_with_policy(
         standard_picture_name,
         trace_sink,
         policy,
-        false,
+        AbsoluteFontScale::PreserveMask,
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AbsoluteFontScale {
+    Stored,
+    OmitDefault,
+    /// Standalone decoders, embedded sheets and external XML 2.20/2.21.
+    PreserveMask,
+    /// External XML 2.22 historically filled missing scales after decoding.
+    ExternalExplicit,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2126,31 +2136,45 @@ pub fn extract_moxel_body_xml_with_layout(
     standard_picture_name: fn(&str) -> Option<&'static str>,
     trace_sink: Option<&dyn MoxelLineTraceSink>,
     policy: MoxelChartSeriesAutomaticName,
-    explicit_absolute_scale: bool,
+    font_scale: AbsoluteFontScale,
 ) -> Result<String, MxlDiagnostic> {
     let _scope = SplitCacheScope::new(text);
     let mut decoded = decode_moxel_spreadsheet_ir(
         text,
         object_refs,
         generated_types,
-        builtin_type_reference,
-        standard_picture_name,
+        MoxelDecodeOptions {
+            builtin_type_reference,
+            standard_picture_name,
+            font_scale,
+        },
         trace_sink,
     )?;
-    if explicit_absolute_scale {
-        apply_explicit_absolute_scale(&mut decoded.spreadsheet);
-    }
+    // Keep default omission out of sparse font index reconstruction.
+    apply_absolute_font_scale(&mut decoded.spreadsheet, font_scale);
     write_moxel_spreadsheet_xml_with_policy(&decoded, policy)
 }
 
-fn apply_explicit_absolute_scale(spreadsheet: &mut MoxelSpreadsheet) {
+fn apply_absolute_font_scale(spreadsheet: &mut MoxelSpreadsheet, policy: AbsoluteFontScale) {
+    if matches!(
+        policy,
+        AbsoluteFontScale::Stored | AbsoluteFontScale::PreserveMask
+    ) {
+        return;
+    }
     for font in &mut spreadsheet.fonts {
         if font.kind == "Absolute" {
-            font.scale.get_or_insert(100);
+            match policy {
+                AbsoluteFontScale::OmitDefault if font.scale == Some(100) => font.scale = None,
+                AbsoluteFontScale::ExternalExplicit => {
+                    font.scale.get_or_insert(100);
+                }
+                _ => {}
+            }
         }
     }
     if let Some(base_sheet) = spreadsheet.base_sheet.as_deref_mut() {
-        apply_explicit_absolute_scale(base_sheet);
+        apply_absolute_font_scale(base_sheet, policy);
     }
 }
 
@@ -2161,20 +2185,19 @@ fn decode_moxel_spreadsheet_ir(
     text: &str,
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
-    builtin_type_reference: BuiltinTypeReference,
-    standard_picture_name: fn(&str) -> Option<&'static str>,
+    options: MoxelDecodeOptions,
     trace_sink: Option<&dyn MoxelLineTraceSink>,
 ) -> Result<DecodedMoxelSpreadsheet, MxlDiagnostic> {
     // The palette is read off the same root fields the spreadsheet is.
     let mut palette = None;
-    let spreadsheet = parse_moxel_spreadsheet_text_with_line_trace(
+    let spreadsheet = parse_moxel_spreadsheet_text_with_depth(
         text,
         object_refs,
         generated_types,
-        builtin_type_reference,
-        standard_picture_name,
+        options,
         trace_sink,
         Some(&mut palette),
+        0,
     )?
     .ok_or_else(|| {
         MxlDiagnostic::decoder(
@@ -2251,14 +2274,18 @@ pub fn try_parse_moxel_spreadsheet_text(
     builtin_type_reference: BuiltinTypeReference,
 ) -> Result<Option<MoxelSpreadsheet>, MxlDiagnostic> {
     let _scope = SplitCacheScope::new(text);
-    parse_moxel_spreadsheet_text_with_line_trace(
+    parse_moxel_spreadsheet_text_with_depth(
         text,
         object_refs,
         &NO_MOXEL_GENERATED_TYPES,
-        builtin_type_reference,
-        |_| None,
+        MoxelDecodeOptions {
+            builtin_type_reference,
+            standard_picture_name: |_| None,
+            font_scale: AbsoluteFontScale::PreserveMask,
+        },
         None,
         None,
+        0,
     )
 }
 
@@ -2296,34 +2323,11 @@ fn strip_moxel_base_sheet_tail(
     (trimmed, Some((candidate, extension_method)))
 }
 
-fn parse_moxel_spreadsheet_text_with_line_trace(
-    text: &str,
-    object_refs: &BTreeMap<String, String>,
-    generated_types: &BTreeMap<String, String>,
-    builtin_type_reference: BuiltinTypeReference,
-    standard_picture_name: fn(&str) -> Option<&'static str>,
-    trace_sink: Option<&dyn MoxelLineTraceSink>,
-    palette: Option<&mut Option<MxlPaletteProvenance>>,
-) -> Result<Option<MoxelSpreadsheet>, MxlDiagnostic> {
-    parse_moxel_spreadsheet_text_with_depth(
-        text,
-        object_refs,
-        generated_types,
-        builtin_type_reference,
-        standard_picture_name,
-        trace_sink,
-        palette,
-        0,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn parse_moxel_spreadsheet_text_with_depth(
     text: &str,
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
-    builtin_type_reference: BuiltinTypeReference,
-    standard_picture_name: fn(&str) -> Option<&'static str>,
+    options: MoxelDecodeOptions,
     trace_sink: Option<&dyn MoxelLineTraceSink>,
     palette: Option<&mut Option<MxlPaletteProvenance>>,
     depth: usize,
@@ -2365,10 +2369,7 @@ fn parse_moxel_spreadsheet_text_with_depth(
         fields,
         object_refs,
         generated_types,
-        MoxelVocabularyLookups {
-            builtin_type_reference,
-            standard_picture_name,
-        },
+        options,
         trace_sink,
         palette,
     ) else {
@@ -2385,8 +2386,7 @@ fn parse_moxel_spreadsheet_text_with_depth(
             base_text,
             object_refs,
             generated_types,
-            builtin_type_reference,
-            standard_picture_name,
+            options,
             None,
             None,
             depth + 1,
@@ -2403,7 +2403,9 @@ fn parse_moxel_spreadsheet_text_with_depth(
     Ok(Some(spreadsheet))
 }
 
-struct MoxelVocabularyLookups {
+#[derive(Clone, Copy)]
+struct MoxelDecodeOptions {
+    font_scale: AbsoluteFontScale,
     builtin_type_reference: BuiltinTypeReference,
     standard_picture_name: fn(&str) -> Option<&'static str>,
 }
@@ -2413,14 +2415,15 @@ fn parse_moxel_spreadsheet_fields(
     fields: Vec<&str>,
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
-    lookups: MoxelVocabularyLookups,
+    options: MoxelDecodeOptions,
     trace_sink: Option<&dyn MoxelLineTraceSink>,
     palette: Option<&mut Option<MxlPaletteProvenance>>,
 ) -> Option<MoxelSpreadsheet> {
-    let MoxelVocabularyLookups {
+    let MoxelDecodeOptions {
+        font_scale,
         builtin_type_reference,
         standard_picture_name,
-    } = lookups;
+    } = options;
     let raw_declared_column_count = fields.get(2)?.trim().parse::<usize>().ok()?;
     let mut rows = parse_moxel_rows(&fields);
     // Keep an unmeasured list in its row until admission: returning None for
@@ -2463,7 +2466,7 @@ fn parse_moxel_spreadsheet_fields(
         }
     }
     compact_moxel_empty_row_ranges(&mut rows);
-    let fonts = parse_moxel_fonts(&fields, object_refs);
+    let fonts = parse_moxel_fonts_with_scale(&fields, object_refs, font_scale);
     let pictures =
         parse_moxel_pictures_with_standard_names(&fields, object_refs, standard_picture_name);
     let style_refs = parse_moxel_style_refs(&fields, object_refs);
@@ -3402,7 +3405,7 @@ pub fn parse_moxel_column_sets(
 }
 
 /// What [`parse_moxel_column_sets_with_source_format_order`] reads, in the
-/// order `parse_moxel_spreadsheet_text_with_line_trace` binds it:
+/// order `parse_moxel_spreadsheet_text_with_depth` binds it:
 /// `column_sets`, `row_column_ids`, `declared_sheet_height`,
 /// `source_column_format_order` and `has_explicit_sparse_column_set_default`.
 type MoxelColumnSetsWithSourceFormatOrder = (
@@ -5259,6 +5262,14 @@ pub fn parse_moxel_fonts(
     fields: &[&str],
     object_refs: &BTreeMap<String, String>,
 ) -> Vec<MoxelFont> {
+    parse_moxel_fonts_with_scale(fields, object_refs, AbsoluteFontScale::PreserveMask)
+}
+
+fn parse_moxel_fonts_with_scale(
+    fields: &[&str],
+    object_refs: &BTreeMap<String, String>,
+    policy: AbsoluteFontScale,
+) -> Vec<MoxelFont> {
     let shapes = root_shapes(fields);
     fields
         .iter()
@@ -5269,7 +5280,14 @@ pub fn parse_moxel_fonts(
                 shape.leads_with(7) || shape.leads_with(6)
             })
         })
-        .filter_map(|(_, field)| parse_moxel_font(field, object_refs))
+        .filter_map(|(_, field)| match policy {
+            AbsoluteFontScale::Stored | AbsoluteFontScale::OmitDefault => {
+                parse_moxel_font(field, object_refs)
+            }
+            AbsoluteFontScale::PreserveMask | AbsoluteFontScale::ExternalExplicit => {
+                parse_masked_font(field, object_refs)
+            }
+        })
         .collect()
 }
 
@@ -5278,9 +5296,7 @@ pub fn parse_moxel_fonts(
 /// Evidence: the 3 143 font descriptors of the 674 distinct MOXCEL bodies
 /// behind the 683 spreadsheet templates of 1С:УТ 11.5.27.75 use bits 0..=5 and
 /// bit 9 and no other bit, and the variable-length forms carry exactly one
-/// field per member bit. A member the mask omits is a member the platform omits
-/// from the XML: reconstructing every published `<font>` element from these
-/// bits reproduces all 683 published tables with no counterexample.
+/// field per member bit. Absolute descriptors have a fixed layout instead.
 const MOXCEL_FONT_FACE_NAME_BIT: usize = 0;
 const MOXCEL_FONT_HEIGHT_BIT: usize = 1;
 /// Presence mask of the height member in a MOXCEL font descriptor.
@@ -5341,21 +5357,17 @@ mod native_font_tests {
     }
 
     #[test]
-    fn absolute_font_mask_63_omits_scale_while_mask_575_emits_scale() {
-        assert_eq!(
-            xml(r#"{7,0,63,90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100}"#),
-            Some(
-                "\t<font faceName=\"Arial\" height=\"9\" bold=\"false\" italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\"/>\r\n"
-                    .to_owned()
-            )
-        );
-        assert_eq!(
-            xml(r#"{7,0,575,90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100}"#),
-            Some(
-                "\t<font faceName=\"Arial\" height=\"9\" bold=\"false\" italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\" scale=\"100\"/>\r\n"
-                    .to_owned()
-            )
-        );
+    fn absolute_font_keeps_the_stored_scale_for_every_mask() {
+        for mask in [63, 127, 575] {
+            for scale in [100, 110] {
+                let record =
+                    format!(r#"{{7,0,{mask},90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,{scale}}}"#);
+                let font = parse_moxel_font(&record, &BTreeMap::new()).unwrap();
+                assert_eq!(font.scale, Some(scale));
+                let masked = parse_masked_font(&record, &BTreeMap::new()).unwrap();
+                assert_eq!(masked.scale, (mask != 63).then_some(scale));
+            }
+        }
     }
 
     #[test]
@@ -5512,7 +5524,21 @@ pub fn moxel_system_font_index(reference: &str) -> Option<&'static str> {
         .find_map(|(code, candidate)| (*candidate == name).then_some(*code))
 }
 
+// Charts, embedded sheets and standalone decoders keep their previous XML
+// until the template measurements are confirmed for those surfaces.
+fn parse_masked_font(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelFont> {
+    parse_font_record(text, object_refs, AbsoluteFontScale::PreserveMask)
+}
+
 pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> Option<MoxelFont> {
+    parse_font_record(text, object_refs, AbsoluteFontScale::Stored)
+}
+
+fn parse_font_record(
+    text: &str,
+    object_refs: &BTreeMap<String, String>,
+    policy: AbsoluteFontScale,
+) -> Option<MoxelFont> {
     let fields = split_1c_braced_fields(text, 0)?;
     let legacy_absolute = match fields.first()?.trim() {
         "6" if fields.len() == 18 && fields[1].trim() == "0" && fields[17].trim() == "1" => true,
@@ -5575,11 +5601,11 @@ pub fn parse_moxel_font(text: &str, object_refs: &BTreeMap<String, String>) -> O
                 underline: Some(fields.get(9)?.trim() != "0"),
                 strikeout: Some(fields.get(10)?.trim() != "0"),
                 kind: "Absolute",
-                // Mask 63 (all 6 face/height/weight/style bits set, bit 9 =
-                // MOXCEL_FONT_SCALE_BIT clear) omits `scale` in native XML.
                 scale: if legacy_absolute {
                     Some(100)
-                } else if mask == MOXCEL_FONT_KNOWN_MASK & !(1 << MOXCEL_FONT_SCALE_BIT) {
+                } else if policy == AbsoluteFontScale::PreserveMask
+                    && mask == MOXCEL_FONT_KNOWN_MASK & !(1 << MOXCEL_FONT_SCALE_BIT)
+                {
                     None
                 } else {
                     Some(fields.get(18)?.trim().parse::<usize>().ok()?)
@@ -7794,15 +7820,15 @@ fn parse_moxel_chart_with_stage(
     // `"0"`/`false`.
     let transparent = parse_moxel_chart_bool(tail.get(20)?)?;
     // `ttlFont`/`legFont`/`chFont` share the general font descriptor shape
-    // (`parse_moxel_font`, extended with an `AutoFont` arm for this corpus):
+    // (`parse_masked_font`, extended with an `AutoFont` arm for this corpus):
     // both `GanttChart` templates diverge from the pre-existing corpus's
     // uniform `ref="style:TextFont" kind="StyleItem"` -- one spells
     // `AutoFont`/`AutoFont`/`ref="style:SmallTextFont"`, the other an
     // identical explicit `faceName="Arial" height="8" ... kind="Absolute"`
     // for all three.
-    let ttl_font = parse_moxel_font(tail.get(31)?, &BTreeMap::new())?;
-    let leg_font = parse_moxel_font(tail.get(32)?, &BTreeMap::new())?;
-    let ch_font = parse_moxel_font(tail.get(33)?, &BTreeMap::new())?;
+    let ttl_font = parse_masked_font(tail.get(31)?, &BTreeMap::new())?;
+    let leg_font = parse_masked_font(tail.get(32)?, &BTreeMap::new())?;
+    let ch_font = parse_masked_font(tail.get(33)?, &BTreeMap::new())?;
     // Evidence: `ДлительностьОтложенногоОбновления/...` is the only one of
     // the two `GanttChart` templates (plus the 13-record corpus) whose
     // `tail[65]`/`tail[81]` diverge from the shared default, matching its
@@ -8064,7 +8090,7 @@ fn parse_gantt_points_data(text: &str) -> Option<MoxelGanttSeriesLikeData> {
     if compact_moxel_chart_token(value.get(2)?) != "{4,0,{0},\"\",-1,-1,1,0,\"\"}" {
         return None;
     }
-    let font = parse_moxel_font(value.get(3)?, &BTreeMap::new())?;
+    let font = parse_masked_font(value.get(3)?, &BTreeMap::new())?;
     // The points-value emitter represents only a plain AutoFont. Refuse
     // other fonts until their members can be retained through the model.
     if font.kind != "AutoFont" || font.height.is_some() {
@@ -8927,7 +8953,7 @@ fn parse_moxel_chart_scale(
     }
     let label_font = match compact_moxel_chart_token(fields.get(10 + grid)?).as_str() {
         "{7,3,0,1,100}" => None,
-        _ => Some(parse_moxel_font(fields.get(10 + grid)?, &BTreeMap::new())?),
+        _ => Some(parse_masked_font(fields.get(10 + grid)?, &BTreeMap::new())?),
     };
     let label_color = if compact_moxel_chart_token(fields.get(11 + grid)?) == "{3,4,{0}}" {
         None
