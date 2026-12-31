@@ -43,6 +43,18 @@ mod tests {
 </Form>"#;
 
     #[test]
+    fn template_ignores_empty_repetitions_before_packing() {
+        let profile = ManagedFormCodecProfile::fixture();
+        let source = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+            <AutoCommandBar name="FormCommandBar" id="-1"/>
+            <Events><Event name="OnOpen">First</Event><Event name="OnOpen"/>
+            <Event name="OnOpen">  </Event></Events></Form>"#;
+        let blob = compile_managed_form(&profile, source, None, None).unwrap();
+        let body = decode_managed_form(&profile, &blob).unwrap();
+        assert_eq!(body.parsed().layout.matches(r#""First""#).count(), 1);
+    }
+
+    #[test]
     fn marker_50_form_compiles_deterministically_without_base_blob() {
         let profile = ManagedFormCodecProfile::fixture();
         let module = b"&AtClient\r\nProcedure Run(Command)\r\nEndProcedure";

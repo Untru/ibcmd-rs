@@ -59,6 +59,15 @@ pub(super) fn parse_template_form(xml: &[u8]) -> Result<crate::FormXmlBodyProper
     for block in form_elements(document.root(), "Events") {
         let mut names = BTreeSet::new();
         for event in form_elements(block, FORM_EVENT_ELEMENT) {
+            // The writable model drops blank handlers. They neither occupy
+            // a slot nor compete with a live handler of the same name.
+            if event.children().iter().all(|child| match child {
+                XmlNode::Text(text) => text.value().trim().is_empty(),
+                XmlNode::CData(text) => text.value().trim().is_empty(),
+                _ => false,
+            }) {
+                continue;
+            }
             for attribute in event.attributes() {
                 let AttributeKind::Ordinary(key) = attribute.kind() else {
                     continue;
