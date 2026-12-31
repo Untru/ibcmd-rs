@@ -5014,6 +5014,54 @@ fn suppresses_document_field_defaults_and_restores_html_typed_events() {
 }
 
 #[test]
+fn calendar_selection_survives_an_unbound_foreign_event() {
+    let selection = "2feb1ee9-b750-4352-bb4c-67ba1c608dc6";
+    let drag = "6d4d6747-a823-4f61-ab31-a426572f2c6c";
+    let mut options = document_field_option_fields_for_test("8");
+    options[14] = format!(r#"{{2,{selection},"Sel",{drag},"",1,0,{selection},2,1,{drag},0,1}}"#);
+    let record = document_field_record_with_options_for_test(
+        "8",
+        "{1,0}",
+        format!("{{{}}}", options.join(",")),
+    );
+    let read = |raw: &str| {
+        parse_form_child_item_with_attrs(
+            raw,
+            None,
+            None,
+            &BTreeMap::from([("5".to_string(), "Payload".to_string())]),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap()
+    };
+    let mut calendar = read(&record);
+    let adoption = crate::adoption_without_base_form(&record).unwrap();
+    assert_eq!(adoption.stored_events.len(), 1);
+    adoption.mark_events(&calendar.name, &mut calendar.events);
+    let xml = format_form_child_items_xml(&[calendar], 1);
+    assert_eq!(xml.matches("<Event ").count(), 1);
+    assert!(
+        xml.contains(r#"<Event name="Selection" callType="Override">Sel</Event>"#),
+        "{xml}"
+    );
+    for invalid in [
+        format!("{selection},0,1"),
+        format!(r#"{drag},0,2,"Bound",1"#),
+    ] {
+        assert!(
+            read(&record.replace(&format!("{drag},0,1"), &invalid))
+                .events
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn parses_calendar_tooltip_and_extended_tooltip() {
     let attribute_names = BTreeMap::from([("5".to_string(), "Payload".to_string())]);
     let options = document_field_option_fields_for_test("8");

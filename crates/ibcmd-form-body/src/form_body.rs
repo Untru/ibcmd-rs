@@ -24519,9 +24519,7 @@ fn parse_form_schema_backed_event_record(
     for event_index in 0..count {
         let event_id = fields[1 + event_index * 2].trim();
         let handler_field = fields[2 + event_index * 2].trim();
-        let Some(name) = schema.event_name(event_id) else {
-            return Vec::new();
-        };
+        let name = schema.event_name(event_id);
         let Some((handler, consumed)) = parse_1c_quoted_string_with_len(handler_field) else {
             return Vec::new();
         };
@@ -24588,6 +24586,9 @@ fn parse_form_schema_backed_event_record(
             return Vec::new();
         }
         if !handler.is_empty() {
+            let Some(name) = name else {
+                return Vec::new();
+            };
             events.push(FormBodyEvent {
                 name: name.to_string(),
                 handler: handler.to_string(),
@@ -24623,6 +24624,9 @@ fn parse_form_schema_backed_event_record(
             {
                 return Vec::new();
             }
+            let Some(name) = name else {
+                return Vec::new();
+            };
             events.push(FormBodyEvent {
                 name: name.to_string(),
                 handler: extra.to_string(),
