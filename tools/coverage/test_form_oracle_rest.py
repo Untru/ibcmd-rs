@@ -648,6 +648,19 @@ class PipelineTests(unittest.TestCase):
             rest.main(["build", *self.common, "--out", str(out)])
         self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
 
+    def test_build_reads_the_scene_of_several_collections(self):
+        """A build of several collections lists their manifests."""
+        rest.main(["run", *self.native, "--platforms", self.spec])
+        out = self.work.parent / "out"
+        out.mkdir()
+        rest.save(out / "manifest.json", dict(collections=[dict(scene="values")] * 2))
+        before = (out / "manifest.json").read_bytes()
+        with self.assertRaisesRegex(ValueError, "reports of values, not of stage 1"):
+            rest.main(["build", *self.common, "--out", str(out)])
+        self.assertEqual((out / "manifest.json").read_bytes(), before)
+        rest.save(out / "manifest.json", dict(collections=[{}, {}]))
+        rest.main(["build", *self.common, "--out", str(out)])
+
     def test_failed_host_checks_are_local(self):
         refused, stalled = "RowActionsPanel", "SelectedItemsActionsPanel"
         rest.inventory()["Visible.visible"]["hosts"].extend([refused, stalled])
@@ -1140,6 +1153,7 @@ class XmlTests(unittest.TestCase):
                 (r"[ERROR] \\srv\share\alice\db refused", "[ERROR] <path> refused"),
                 ("[ERROR] file:" + "/" * 3 + "C:/Users/alice/db refused",
                  "[ERROR] <path> refused"),
+                (r"[ERROR] C:\work.log\alice\db\Form.xml:7 refused", "[ERROR] <path>:7 refused"),
                 (r"[ERROR] C:\Users\alice\My Work", "[ERROR] <path> Work")):
             with self.subTest(text=text):
                 self.assertEqual(rest.diagnostic(text), expected)

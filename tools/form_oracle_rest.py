@@ -1778,7 +1778,7 @@ def diagnostic(text, root=None, *, multiline=False):
     # ends at a position (`:7`), a colon and a space, or a quote, a line break
     # or the end of the line. Only a path that holds a space goes that far:
     # the words after a directory are never read as part of its last name.
-    end = (r"""(?:[^:\r\n"'<>]*?\.(?:xml|bsl|1cd|cfe?|exe|log)\b"""
+    end = (r"""(?:[^:\r\n"'<>]*?\.(?:xml|bsl|1cd|cfe?|exe|log)\b(?![\\/])"""
            r"""|[^:\r\n"'<>]*?(?=:\s|:\d)"""
            r"""|(?=[^:\r\n"'<>]* )(?:[^:\r\n"'<>\\/]*[\\/])*[^:\r\n"'<>\\/ ]+(?=[\r\n"'<>]|$))""")
     text = re.sub(start + end, "<path>", text)
@@ -4179,7 +4179,9 @@ def build(work, meta, out, additional=()):
     # The directory says whose reports it holds: its manifest is not replaced
     # by a build of another scene either.
     if out.resolve() != work.resolve() and (out / "manifest.json").exists():
-        held = read(out / "manifest.json").get("scene")
+        manifest = read(out / "manifest.json")
+        # A build of several collections lists their manifests.
+        held = manifest.get("collections", [manifest])[0].get("scene")
         if held != meta.get("scene"):
             raise ValueError(f"the output directory holds the reports of "
                              f"{held or 'stage 1'}, not of {meta.get('scene') or 'stage 1'}")
