@@ -4039,7 +4039,8 @@ fn role_object_right_value_replacements(
             let uuid = plain[id.clone()].trim();
             let name = role_right_name(uuid)
                 .ok_or_else(|| anyhow!("unsupported base Role right UUID {uuid}"))?;
-            if !CONFIGURATION_RIGHT_ORDER.contains(&name) || !stored.insert(name) {
+            let first = stored.insert(name);
+            if modern && (!CONFIGURATION_RIGHT_ORDER.contains(&name) || !first) {
                 anyhow::bail!("unexpected base Configuration right {name}");
             }
         }
@@ -15125,6 +15126,28 @@ mod tests {
         assert_eq!(parsed.module_text, "");
         assert_eq!(parsed.trailing, vec!["{0}"]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_base_configuration_right_is_rejected_only_in_222() -> anyhow::Result<()> {
+        let admin = ibcmd_1c_vocab::role_right_uuid("Administration").unwrap();
+        let base = super::deflate_raw(
+            format!("{{10,{{1,{{{{1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,0,0}},{{0,{admin},-1,{admin},-1}}}}}},{{0}},0,1,0,4294967295}}").as_bytes(),
+        )?;
+        let xml = r#"<Rights version="2.22"><setForNewObjects>false</setForNewObjects>
+            <object><name>Configuration.Example</name>
+            <right><name>Administration</name><value>true</value></right></object></Rights>"#;
+        for version in ["2.20", "2.21"] {
+            let source = xml.replace("2.22", version);
+            let packed = super::pack_role_rights_blob_from_xml(&base, source.as_bytes())?;
+            let text = String::from_utf8(super::inflate_raw(&packed.blob)?)?;
+            assert!(text.contains(&format!(",{admin},1,{admin},1")));
+        }
+        let error = super::pack_role_rights_blob_from_xml(&base, xml.as_bytes()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unexpected base Configuration right Administration")
+        );
         Ok(())
     }
 

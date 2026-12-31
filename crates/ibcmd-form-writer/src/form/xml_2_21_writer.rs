@@ -345,11 +345,15 @@ fn apply_rules(
                 edits.remove(child);
             }
             if writes_picture_color {
-                if let Some(node) = fact_node(rule.source, facts, item, command)? {
-                    let _ =
-                        fact_object_xml(rule.object, rule.element, node, object_refs, &mut None)?;
+                let text_color = child_text(edits, element, "TextColor")?;
+                if let Some(node) = fact_node(rule.source, facts, item, command)?
+                    && fact_object_xml(rule.object, rule.element, node, object_refs, &mut None)?
+                        .is_some()
+                    && text_color.is_none()
+                {
+                    bail!("{tag} has stored {} without TextColor", rule.element);
                 }
-                if let Some((_, text)) = child_text(edits, element, "TextColor")? {
+                if let Some((_, text)) = text_color {
                     add_simple(edits, element, rule.element, text)?;
                 }
             }
@@ -756,6 +760,42 @@ mod tests {
             // main-server-unavailable behavior.
             record: vec![Node::Leaf("0".to_owned()); 60],
             ..FormItemFactsV8_5_1::default()
+        }
+    }
+
+    #[test]
+    fn picture_color_without_text_color_is_refused_in_221() {
+        for (tag, revision) in [("PictureField", "12"), ("PictureDecoration", "6")] {
+            let xml = form(&format!(
+                "\t\t<{tag} name=\"Icon\" id=\"1\">\r\n\t\t</{tag}>\r\n"
+            ));
+            let mut facts = FormFactsV8_5_1::default();
+            facts.items.insert(
+                "1".into(),
+                FormItemFactsV8_5_1 {
+                    bag_revision: Some(revision.into()),
+                    bag_tail: vec![
+                        Node::Leaf("0".into()),
+                        ibcmd_form_body::layout_8_5_1::parse_node("{3,0,{255}}").unwrap(),
+                    ],
+                    ..Default::default()
+                },
+            );
+            let render = |writes| {
+                apply_form_facts_for_dialect(
+                    xml.clone(),
+                    &facts,
+                    &BTreeMap::new(),
+                    None,
+                    false,
+                    writes,
+                )
+            };
+            let Err(error) = render(true) else {
+                panic!("accepted a standalone PictureColor on {tag}");
+            };
+            assert!(error.to_string().contains("PictureColor without TextColor"));
+            assert!(!render(false).unwrap().0.contains("PictureColor"));
         }
     }
 

@@ -223,6 +223,8 @@ pub fn source_input_matches(
     }
     let mut expected = parse_rights_xml(expected)?;
     let mut actual = parse_rights_xml(actual)?;
+    // Compare the parsed rights after each document has applied its own dialect.
+    actual.profile = expected.profile;
     expected.objects = collapse_nonprinting_objects(std::mem::take(&mut expected.objects));
     expected
         .objects
@@ -1867,6 +1869,22 @@ mod tests {
         format!(
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Rights xmlns=\"http://v8.1c.ru/8.2/roles\" version=\"2.20\">\r\n\t<setForNewObjects>false</setForNewObjects>\r\n\t<setForAttributesByDefault>true</setForAttributesByDefault>\r\n\t<independentRightsOfChildObjects>false</independentRightsOfChildObjects>\r\n{objects}</Rights>"
         )
+    }
+
+    #[test]
+    fn readback_accepts_missing_or_different_rights_versions_but_checks_values() {
+        let xml = rights_document(&object_block("Catalog.A", "Read", true));
+        let actual = xml.replace("2.20", "2.22");
+        let changed = actual.replace("<value>true</value>", "<value>false</value>");
+        for expected in [
+            xml.replace(r#" version="2.20""#, ""),
+            xml.replace("2.20", "2.21"),
+        ] {
+            assert!(source_input_matches(expected.as_bytes(), actual.as_bytes(), &Fixed).unwrap());
+            assert!(
+                !source_input_matches(expected.as_bytes(), changed.as_bytes(), &Fixed).unwrap()
+            );
+        }
     }
 
     /// The installed-EDT 2026.2.2 export of ЗУП 3.1.38 carries one object with

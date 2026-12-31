@@ -325,7 +325,7 @@ fn role_object_ref_name(fields: &[&str], base_name: &str) -> String {
 
 /// The Rights.xml text the exporter writes for a stored Role rights row, or
 /// `None` where the exporter refuses the row: `parse_role_rights_blob` then
-/// `format_role_rights_xml`, for callers outside the exporter that need to
+/// `format_role_rights_xml_for_version`, for callers outside the exporter that need to
 /// read a row back the way the export does (the base-free writer's audit and
 /// its self-check).
 #[doc(hidden)]
@@ -334,8 +334,9 @@ pub fn role_rights_xml_from_blob(
     object_refs: &BTreeMap<String, String>,
     field_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
-    parse_role_rights_blob(bytes, object_refs, field_refs)
-        .map(|rights| format_role_rights_xml(&rights))
+    parse_role_rights_blob(bytes, object_refs, field_refs).and_then(|rights| {
+        format_role_rights_xml_for_version(&rights, InfobaseConfigSourceVersion::V2_20).ok()
+    })
 }
 
 /// Read a freshly written role against adoption information in the source tree.
@@ -371,7 +372,7 @@ pub fn read_role_rights_for_profile(
             ibcmd_format_schema::ProfileId::V8_5_1 => InfobaseConfigSourceVersion::V2_21,
             ibcmd_format_schema::ProfileId::V8_5_4 => InfobaseConfigSourceVersion::V2_22,
         };
-        let xml = format_role_rights_xml_for_version(&rights, version);
+        let xml = format_role_rights_xml_for_version(&rights, version).ok()?;
         String::from_utf8(super::source_assets::source_xml_file_bytes(xml, version)).ok()
     })
 }
@@ -1022,14 +1023,23 @@ pub(super) fn parse_role_restriction_templates(
     Some(templates)
 }
 
+#[cfg(test)]
 pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
-    format_role_rights_xml_for_version(rights, InfobaseConfigSourceVersion::V2_20)
+    format_role_rights_xml_for_version(rights, InfobaseConfigSourceVersion::V2_20).unwrap()
 }
 
 pub(super) fn format_role_rights_xml_for_version(
     rights: &RoleRights,
     version: InfobaseConfigSourceVersion,
-) -> String {
+) -> Result<String> {
+    format_role_rights_for_context(rights, version, super::extension::active().is_some())
+}
+
+fn format_role_rights_for_context(
+    rights: &RoleRights,
+    version: InfobaseConfigSourceVersion,
+    extension_active: bool,
+) -> Result<String> {
     let mut xml = format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <Rights xmlns=\"http://v8.1c.ru/8.2/roles\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"Rights\" version=\"2.20\">\r\n\
@@ -1041,14 +1051,24 @@ pub(super) fn format_role_rights_xml_for_version(
         xml_bool(rights.independent_rights_of_child_objects)
     );
     for object in &rights.objects {
+        let root = is_configuration_root_rights_object(&object.name);
+        let extension =
+            extension_active || object.adopted || (root && object.has_conditionless_restrictions);
+        if extension
+            && let Some(right) = object
+                .rights
+                .iter()
+                .find(|right| CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()))
+        {
+            bail!(
+                "unsupported extension right {} on {}",
+                right.name,
+                object.name
+            );
+        }
         let mut object_rights = role_rights_for_xml(rights, object);
         let mut inherited = Vec::new();
-        if version == InfobaseConfigSourceVersion::V2_22
-            && is_configuration_root_rights_object(&object.name)
-            && !object.adopted
-            && !object.has_conditionless_restrictions
-            && super::extension::active().is_none()
-        {
+        if version == InfobaseConfigSourceVersion::V2_22 && root && !extension {
             if let Some(admin) = object
                 .rights
                 .iter()
@@ -1124,7 +1144,7 @@ pub(super) fn format_role_rights_xml_for_version(
         xml.push_str("\r\n\t</restrictionTemplate>\r\n");
     }
     xml.push_str("</Rights>");
-    xml
+    Ok(xml)
 }
 
 fn push_role_condition_xml(xml: &mut String, condition: &str) {

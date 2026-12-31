@@ -31,7 +31,7 @@ fn configuration_rights_222_inherit_only_missing_pairs() {
             InfobaseConfigSourceVersion::V2_21,
             InfobaseConfigSourceVersion::V2_22,
         ] {
-            let xml = format_role_rights_xml_for_version(&rights, version);
+            let xml = format_role_rights_xml_for_version(&rights, version).unwrap();
             let mut tail = xml.as_str();
             for name in CONFIGURATION_RIGHTS_222 {
                 if version == InfobaseConfigSourceVersion::V2_22 && name != "UsersRead" {
@@ -46,7 +46,8 @@ fn configuration_rights_222_inherit_only_missing_pairs() {
         rights.objects[0]
             .rights
             .retain(|right| right.name != "Administration");
-        let xml = format_role_rights_xml_for_version(&rights, InfobaseConfigSourceVersion::V2_22);
+        let xml = format_role_rights_xml_for_version(&rights, InfobaseConfigSourceVersion::V2_22)
+            .unwrap();
         assert!(!xml.contains("MainConfigurationChange"));
         assert!(xml.contains("Debug"));
     }

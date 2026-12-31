@@ -2339,7 +2339,7 @@ mod tests {
     }
 
     #[test]
-    fn picture_color_load_uses_the_221_alias_only() {
+    fn picture_color_alias_in_221_and_direct_load_item_for_222_without_production_routing() {
         for tag in ["PictureField", "PictureDecoration"] {
             let xml = hierarchy_table("\t\t\t<TextColor>#112233</TextColor>\r\n\t\t\t<PictureColor>#445566</PictureColor>\r\n")
                 .replace("Table", tag);

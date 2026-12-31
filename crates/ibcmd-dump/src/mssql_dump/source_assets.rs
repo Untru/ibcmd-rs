@@ -3306,7 +3306,9 @@ fn write_source_asset_inner(
             }
             context.output.write_xml(
                 &path,
-                format_role_rights_xml_for_version(&rights, context.source_version),
+                format_role_rights_xml_for_version(&rights, context.source_version).with_context(
+                    || format!("failed to export {}", asset.primary_path.display()),
+                )?,
                 context.source_version,
             )?;
         }
