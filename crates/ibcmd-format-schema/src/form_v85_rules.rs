@@ -138,6 +138,8 @@ pub enum FactLoadBehavior {
     Take,
     /// Same as `Take`, plus reject when compiling into the 8.3 layout if present.
     TakeDisallowV83,
+    /// Validate the scalar and retain it in both the XML projection and the bag.
+    Keep,
     /// Peek the element, map via `rule.values_for(tag)` into the `FactSource`
     /// slot, and keep the element in 8.3.27 XML only when its value is in this list.
     KeepOnly(&'static [&'static str]),
@@ -405,7 +407,9 @@ pub const FACT_RULES: &[FactRule] = &[
         element: "PasswordMode",
         replaces: &[],
         values: &form_schema::TRI_STATE_VALUES,
-        load: FactLoadBehavior::TakeDisallowV83,
+        // 8.3.27.2214, 8.5.1.1621 and 8.5.4.2145 use the same member
+        // for explicit false and true on labels in both layouts.
+        load: FactLoadBehavior::Keep,
     },
     FactRule {
         tags: &["PictureDecoration"],

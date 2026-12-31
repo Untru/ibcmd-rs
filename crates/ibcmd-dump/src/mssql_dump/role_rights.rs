@@ -3,8 +3,9 @@ use ibcmd_format_schema::role_rights::{
     restriction_standard_attribute, restriction_standard_attribute_slot,
 };
 use ibcmd_schema::configuration_rights::{
-    CONFIGURATION_MODE_GROUP_ANCHOR, CONFIGURATION_RIGHT_ORDER,
-    EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START, EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START_UUID,
+    ADMINISTRATION, CONFIGURATION_MODE_GROUP_ANCHOR, CONFIGURATION_RIGHT_ORDER,
+    CONFIGURATION_RIGHTS_222, EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START,
+    EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START_UUID,
 };
 use ibcmd_schema::role_rights::{
     ADOPTED_OBJECT_MARKER, DECLARED_FIELD_MARKER, OWN_FIELD_REFERENCE_MARKER,
@@ -345,10 +346,34 @@ pub fn role_rights_xml_from_blob_with_source(
     field_refs: &BTreeMap<String, String>,
     source: &dyn ibcmd_metadata_blob::role_rights_writer::RoleRightsSource,
 ) -> Option<String> {
+    read_role_rights_for_profile(
+        bytes,
+        object_refs,
+        field_refs,
+        source,
+        ibcmd_format_schema::ProfileId::V8_3_27,
+    )
+}
+
+pub fn read_role_rights_for_profile(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    field_refs: &BTreeMap<String, String>,
+    source: &dyn ibcmd_metadata_blob::role_rights_writer::RoleRightsSource,
+    profile: ibcmd_format_schema::ProfileId,
+) -> Option<String> {
     parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |owner| {
         source.is_adopted_object(owner).unwrap_or(false)
     })
-    .map(|rights| format_role_rights_xml(&rights))
+    .and_then(|rights| {
+        let version = match profile {
+            ibcmd_format_schema::ProfileId::V8_3_27 => InfobaseConfigSourceVersion::V2_20,
+            ibcmd_format_schema::ProfileId::V8_5_1 => InfobaseConfigSourceVersion::V2_21,
+            ibcmd_format_schema::ProfileId::V8_5_4 => InfobaseConfigSourceVersion::V2_22,
+        };
+        let xml = format_role_rights_xml_for_version(&rights, version);
+        String::from_utf8(super::source_assets::source_xml_file_bytes(xml, version)).ok()
+    })
 }
 
 /// Name suffix (everything after `Kind.Name.`) and intra-owner print order of
@@ -998,6 +1023,13 @@ pub(super) fn parse_role_restriction_templates(
 }
 
 pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
+    format_role_rights_xml_for_version(rights, InfobaseConfigSourceVersion::V2_20)
+}
+
+pub(super) fn format_role_rights_xml_for_version(
+    rights: &RoleRights,
+    version: InfobaseConfigSourceVersion,
+) -> String {
     let mut xml = format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <Rights xmlns=\"http://v8.1c.ru/8.2/roles\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"Rights\" version=\"2.20\">\r\n\
@@ -1010,6 +1042,43 @@ pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
     );
     for object in &rights.objects {
         let mut object_rights = role_rights_for_xml(rights, object);
+        let mut inherited = Vec::new();
+        if version == InfobaseConfigSourceVersion::V2_22
+            && is_configuration_root_rights_object(&object.name)
+            && !object.adopted
+            && !object.has_conditionless_restrictions
+            && super::extension::active().is_none()
+        {
+            if let Some(admin) = object
+                .rights
+                .iter()
+                .find(|right| right.name == ADMINISTRATION)
+                && admin.value != rights.set_for_new_objects
+            {
+                for name in CONFIGURATION_RIGHTS_222 {
+                    if !object.rights.iter().any(|right| right.name == name) {
+                        inherited.push(RoleRight {
+                            name: name.to_owned(),
+                            value: admin.value,
+                            restrictions: Vec::new(),
+                        });
+                    }
+                }
+                object_rights.extend(&inherited);
+            }
+            if object_rights
+                .iter()
+                .any(|right| CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()))
+            {
+                object_rights.sort_by_key(|right| {
+                    CONFIGURATION_RIGHT_ORDER
+                        .iter()
+                        .position(|name| *name == right.name)
+                });
+            }
+        } else {
+            object_rights.retain(|right| !CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()));
+        }
         if object_rights.is_empty() {
             // The platform never prints an empty `<object>` block, for any
             // object kind or reason: 0/0 across a direct scan of every

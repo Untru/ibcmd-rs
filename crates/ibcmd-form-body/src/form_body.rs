@@ -2311,6 +2311,7 @@ pub struct FormChildItem {
     pub(super) show_check_boxes_in_drop_list: Option<bool>,
     pub(super) show_percent: Option<bool>,
     pub(super) password_mode: Option<bool>,
+    pub(super) invalid_label_password_mode: Option<String>,
     pub(super) multi_line: Option<bool>,
     pub(super) wrap: Option<bool>,
     pub(super) extended_edit: Option<bool>,
@@ -2527,6 +2528,9 @@ pub(super) type CanonicalFormChoiceParameterCluster = FormChoiceParameterCluster
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum FormSchemaWriteError {
+    UnknownLabelPasswordMode {
+        code: String,
+    },
     Corpus(SchemaError),
     WriterRule(WriterRuleLookupError),
     CanonicalDcs(CanonicalDcsSettingsAdapterError),
@@ -2650,10 +2654,20 @@ fn verified_form_choice_parameters_policy_uncached() -> Result<WriterPolicy, For
     }
 }
 
+impl FormChildItem {
+    fn validate_password_mode(&self) -> Result<(), FormSchemaWriteError> {
+        if let Some(code) = &self.invalid_label_password_mode {
+            return Err(FormSchemaWriteError::UnknownLabelPasswordMode { code: code.clone() });
+        }
+        Ok(())
+    }
+}
+
 fn validate_form_choice_list_writer_rules(
     items: &[FormChildItem],
 ) -> Result<(), FormSchemaWriteError> {
     fn visit(item: &FormChildItem) -> Result<(), FormSchemaWriteError> {
+        item.validate_password_mode()?;
         validate_canonical_form_choice_list(&item.choice_list)?;
         if let Some(cluster) = &item.choice_parameter_cluster {
             match cluster.links() {
@@ -2694,6 +2708,7 @@ fn validate_form_writer_policy_availability(
     items: &[FormChildItem],
 ) -> Result<(), FormSchemaWriteError> {
     fn visit(item: &FormChildItem) -> Result<(), FormSchemaWriteError> {
+        item.validate_password_mode()?;
         if !matches!(&item.choice_list, CanonicalFormChoiceList::Absent) {
             verified_form_choice_list_policy().map(|_| ())?;
         }
@@ -16903,7 +16918,7 @@ fn parse_form_child_item_with_metadata_owners(
         password_mode: if tag == "LabelField" {
             label_field_options
                 .as_ref()
-                .and_then(|options| options.password_mode)
+                .and_then(|options| options.password_mode.as_ref().ok().copied().flatten())
         } else if tag == "InputField" && form_input_field_layout_is_extended(fields) {
             parse_form_input_field_password_mode(input_field_extended_options.as_deref())
         } else {
@@ -17479,6 +17494,9 @@ fn parse_form_child_item_with_metadata_owners(
                 FormFieldSchema::allow_multiple_values_duplicates_from_bag(&members)
             },
         ),
+        invalid_label_password_mode: label_field_options
+            .as_ref()
+            .and_then(|options| options.password_mode.as_ref().err().cloned()),
     };
     if conditional_group_schema.is_some() {
         sanitize_form_conditional_group_descendants(&mut item.child_items);
@@ -17852,7 +17870,7 @@ pub(super) struct FormLabelFieldOptions {
     pub(super) font_xml: Option<String>,
     pub(super) text_color: Option<String>,
     pub(super) mark_negatives: Option<bool>,
-    pub(super) password_mode: Option<bool>,
+    pub(super) password_mode: Result<Option<bool>, String>,
     pub(super) hyperlink_style: bool,
 }
 
@@ -17963,13 +17981,18 @@ pub(super) fn parse_form_label_field_options(
         text_color: options
             .get(LabelFieldSlot::TextColor.index())
             .and_then(|field| parse_form_label_field_text_color(field, object_refs)),
-        password_mode: match options
+        password_mode: options
             .get(LabelFieldSlot::PasswordMode.index())
-            .map(|field| field.trim())
-        {
-            Some("0") => Some(false),
-            _ => None,
-        },
+            .and_then(|raw| {
+                let code = raw.trim();
+                match ibcmd_format_schema::form::TRI_STATE_VALUES.from_brace(code) {
+                    Some(entry) => entry
+                        .xml
+                        .map(|value| value.parse::<bool>().map_err(|_| code.to_owned())),
+                    None => Some(Err(code.to_owned())),
+                }
+            })
+            .transpose(),
         mark_negatives: parse_form_option_mark_negatives(
             &options,
             LabelFieldSlot::MarkNegatives.index(),

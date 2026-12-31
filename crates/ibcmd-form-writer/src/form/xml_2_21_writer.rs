@@ -331,10 +331,28 @@ fn apply_rules(
     object_refs: &std::collections::BTreeMap<String, String>,
     adoption: Option<&ibcmd_form_body::FormAdoption>,
     assets: &mut Vec<ibcmd_form_body::FormItemAsset>,
+    writes_picture_color: bool,
 ) -> Result<()> {
     let tag = edits.elements[element].tag.clone();
     for rule in FACT_OBJECT_RULES {
         if !rule.tags.contains(&tag.as_str()) {
+            continue;
+        }
+        if rule.object == FactObject::Color {
+            // Native 8.5.1.1621 pairs PictureColor with TextColor. Native
+            // 8.5.4.2145 omits it, even for an 8.5.1 property bag.
+            for child in edits.direct_children(element, rule.element) {
+                edits.remove(child);
+            }
+            if writes_picture_color {
+                if let Some(node) = fact_node(rule.source, facts, item, command)? {
+                    let _ =
+                        fact_object_xml(rule.object, rule.element, node, object_refs, &mut None)?;
+                }
+                if let Some((_, text)) = child_text(edits, element, "TextColor")? {
+                    add_simple(edits, element, rule.element, text)?;
+                }
+            }
             continue;
         }
         let Some(node) = fact_node(rule.source, facts, item, command)? else {
@@ -572,6 +590,24 @@ pub fn apply_form_facts_8_5_1(
     adoption: Option<&ibcmd_form_body::FormAdoption>,
     writes_default_button_importance: bool,
 ) -> Result<(String, Vec<ibcmd_form_body::FormItemAsset>)> {
+    apply_form_facts_for_dialect(
+        xml,
+        facts,
+        object_refs,
+        adoption,
+        writes_default_button_importance,
+        true,
+    )
+}
+
+pub fn apply_form_facts_for_dialect(
+    xml: String,
+    facts: &FormFactsV8_5_1,
+    object_refs: &std::collections::BTreeMap<String, String>,
+    adoption: Option<&ibcmd_form_body::FormAdoption>,
+    writes_default_button_importance: bool,
+    writes_picture_color: bool,
+) -> Result<(String, Vec<ibcmd_form_body::FormItemAsset>)> {
     let mut assets = Vec::new();
     let mut edits = XmlEdits::new(&xml)?;
     let root = edits.root()?;
@@ -584,6 +620,7 @@ pub fn apply_form_facts_8_5_1(
         object_refs,
         adoption,
         &mut assets,
+        writes_picture_color,
     )?;
     apply_choice_value_pictures(&mut edits, facts, object_refs)?;
     match facts.root_scale.as_deref() {
@@ -636,6 +673,7 @@ pub fn apply_form_facts_8_5_1(
                 object_refs,
                 adoption,
                 &mut assets,
+                writes_picture_color,
             )?;
             if edits.elements[element].tag == "HTMLDocumentField"
                 && let Some(Node::List(tuple)) = item.bag_tail.first()
@@ -677,6 +715,7 @@ pub fn apply_form_facts_8_5_1(
                 object_refs,
                 adoption,
                 &mut assets,
+                writes_picture_color,
             )?;
         }
     }
@@ -717,6 +756,32 @@ mod tests {
             // main-server-unavailable behavior.
             record: vec![Node::Leaf("0".to_owned()); 60],
             ..FormItemFactsV8_5_1::default()
+        }
+    }
+
+    #[test]
+    fn picture_facts_follow_the_target_dialect() {
+        for tag in ["PictureField", "PictureDecoration"] {
+            let xml = form(&format!(
+                "\t\t<{tag} name=\"Icon\" id=\"1\">\r\n\t\t\t<TextColor>#112233</TextColor>\r\n\t\t</{tag}>\r\n"
+            ));
+            let mut facts = FormFactsV8_5_1::default();
+            facts
+                .items
+                .insert("1".into(), FormItemFactsV8_5_1::default());
+            for writes in [false, true] {
+                let (out, _) = apply_form_facts_for_dialect(
+                    xml.clone(),
+                    &facts,
+                    &BTreeMap::new(),
+                    None,
+                    false,
+                    writes,
+                )
+                .unwrap();
+                assert!(out.contains("<TextColor>#112233</TextColor>"));
+                assert_eq!(out.contains("<PictureColor>#112233</PictureColor>"), writes);
+            }
         }
     }
 

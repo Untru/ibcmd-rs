@@ -10627,11 +10627,8 @@ impl FormLabelFieldOptionSlot {
             Self::Hiperlink => 7,
             Self::TextColor => 8,
             Self::Font => 10,
-            // Of the 25 156 traced `LabelField` option tuples of UT
-            // 11.5.27.75, slot 11 reads `2` on the 25 154 that carry no
-            // `<PasswordMode>` and `0` on the one the platform writes
-            // `<PasswordMode>false</PasswordMode>` on.  No other code occurs,
-            // so the raised state stays unread rather than guessed.
+            // 8.3.27.2214, 8.5.1.1621 and 8.5.4.2145: both bag revisions
+            // encode false/true/absent as 0/1/2 (true measured synthetically).
             Self::PasswordMode => 11,
             Self::AutoMaxWidth => 15,
             Self::MaxWidth => 16,

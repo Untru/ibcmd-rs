@@ -69,8 +69,11 @@ use ibcmd_1c_vocab::{
     role_right_uuid, role_standard_attribute_slot, role_standard_tabular_section_attribute_slot,
     role_standard_tabular_section_slot,
 };
+use ibcmd_format_schema::ProfileId;
 use ibcmd_format_schema::role_rights::restriction_standard_attribute_slot;
-use ibcmd_schema::configuration_rights::CONFIGURATION_MODE_RIGHT_NAMES;
+use ibcmd_schema::configuration_rights::{
+    CONFIGURATION_MODE_RIGHT_NAMES, CONFIGURATION_RIGHT_ORDER, CONFIGURATION_RIGHTS_222,
+};
 
 /// Why a role was not written. `class` is a stable key an audit can count
 /// by; `detail` names the object or the construct.
@@ -120,13 +123,27 @@ pub trait RoleRightsSource {
 
 /// A parsed `Rights.xml`, text exactly as the file spells it (entities
 /// resolved, line breaks untouched).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RightsDocument {
+    pub profile: ProfileId,
     pub set_for_new_objects: bool,
     pub set_for_attributes_by_default: bool,
     pub independent_rights_of_child_objects: bool,
     pub objects: Vec<RightsObject>,
     pub templates: Vec<RightsTemplate>,
+}
+
+impl Default for RightsDocument {
+    fn default() -> Self {
+        Self {
+            profile: ProfileId::V8_3_27,
+            set_for_new_objects: false,
+            set_for_attributes_by_default: false,
+            independent_rights_of_child_objects: false,
+            objects: Vec::new(),
+            templates: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -165,12 +182,11 @@ pub fn restriction_field_key(object: &str, uuid: &str) -> String {
 /// references and the name of every restriction field uuid.
 #[derive(Clone, Debug)]
 pub struct WrittenRoleRights {
+    pub profile: ProfileId,
     pub plain: Vec<u8>,
     pub object_refs: BTreeMap<String, String>,
     pub field_refs: BTreeMap<String, String>,
 }
-
-use ibcmd_schema::configuration_rights::CONFIGURATION_RIGHT_ORDER;
 
 /// Compiles a `Rights.xml` into the stored row's plain text.
 pub fn write_role_rights(
@@ -482,7 +498,8 @@ pub fn write_role_rights_document(
                 object_refs.insert(reference.uuid.clone(), reference.base_name.clone());
             }
         }
-        let rights = write_object_rights(document, object, source, &mut field_refs)?;
+        let rights =
+            write_object_rights(document, object, reference.adopted, source, &mut field_refs)?;
         hashes.push(uuid_first_group(&reference.uuid)?);
         entries.push(format!("{{\r\n{},\r\n{}\r\n}}", reference.text(), rights));
     }
@@ -543,6 +560,7 @@ pub fn write_role_rights_document(
     plain.push_str(",4294967295}");
 
     Ok(WrittenRoleRights {
+        profile: document.profile,
         plain: plain.into_bytes(),
         object_refs,
         field_refs,
@@ -554,6 +572,7 @@ pub fn write_role_rights_document(
 fn write_object_rights(
     document: &RightsDocument,
     object: &RightsObject,
+    adopted: bool,
     source: &dyn RoleRightsSource,
     field_refs: &mut BTreeMap<String, String>,
 ) -> Result<String, RoleRightsRefusal> {
@@ -564,7 +583,7 @@ fn write_object_rights(
         ));
     }
     let mut seen = HashSet::new();
-    let mut rights = Vec::with_capacity(object.rights.len() + 6);
+    let mut rights = Vec::with_capacity(object.rights.len() + CONFIGURATION_MODE_RIGHT_NAMES.len());
     for right in &object.rights {
         let uuid = role_right_uuid(&right.name).ok_or_else(|| {
             RoleRightsRefusal::new(
@@ -596,14 +615,22 @@ fn write_object_rights(
                 object.name.clone(),
             ));
         }
-        rights = with_configuration_mode_rights(rights, document.set_for_new_objects).map_err(
-            |detail| {
-                RoleRightsRefusal::new(
-                    "Configuration rights out of the platform order",
-                    format!("{}: {detail}", object.name),
-                )
-            },
-        )?;
+        if adopted
+            && rights
+                .iter()
+                .any(|(name, ..)| CONFIGURATION_RIGHTS_222.contains(name))
+        {
+            return Err(RoleRightsRefusal::new(
+                "unsupported adopted Configuration right",
+                object.name.clone(),
+            ));
+        }
+        rights = with_configuration_mode_rights(rights, document, adopted).map_err(|detail| {
+            RoleRightsRefusal::new(
+                "Configuration rights out of the platform order",
+                format!("{}: {detail}", object.name),
+            )
+        })?;
     }
 
     let mut pairs = String::with_capacity(rights.len() * 40);
@@ -698,24 +725,48 @@ fn restriction_field(
     ))
 }
 
-fn is_configuration_root(name: &str) -> bool {
+pub(super) fn rights_profile(
+    root: &quick_xml::events::BytesStart<'_>,
+    decoder: quick_xml::encoding::Decoder,
+) -> Result<ProfileId, String> {
+    let Some(attribute) = root
+        .try_get_attribute(ibcmd_schema::role_rights::SOURCE_VERSION_ATTRIBUTE)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(ProfileId::V8_3_27);
+    };
+    let version = attribute
+        .decode_and_unescape_value(decoder)
+        .map_err(|error| error.to_string())?;
+    ProfileId::from_xml_version(&version)
+        .ok_or_else(|| format!("unsupported Rights version {version}"))
+}
+
+pub(super) fn is_configuration_root(name: &str) -> bool {
     name.starts_with("Configuration.") && name.matches('.').count() == 1
 }
 
 type RightEntry<'a> = (&'a str, &'static str, bool, &'a [RightsRestriction]);
 
-/// Adds the launch-mode rights the XML omits, at the place the platform's
-/// order gives them, valued so that the export omits them again.
+/// Native 8.5.4.2145 fills omitted configuration rights in the same
+/// order as the modes, using setForNewObjects even when Administration differs.
 fn with_configuration_mode_rights<'a>(
     rights: Vec<RightEntry<'a>>,
-    set_for_new_objects: bool,
+    document: &RightsDocument,
+    adopted: bool,
 ) -> Result<Vec<RightEntry<'a>>, String> {
+    let additional = if !adopted && document.profile == ProfileId::V8_5_4 {
+        CONFIGURATION_RIGHTS_222.as_slice()
+    } else {
+        &[]
+    };
     let missing = CONFIGURATION_MODE_RIGHT_NAMES
         .iter()
+        .chain(additional)
         .filter(|mode| !rights.iter().any(|(name, _, _, _)| name == *mode))
         .copied()
         .collect::<Vec<_>>();
-    if missing.is_empty() {
+    if missing.is_empty() && additional.is_empty() {
         return Ok(rights);
     }
     let rank = |name: &str| {
@@ -734,7 +785,7 @@ fn with_configuration_mode_rights<'a>(
     let mut merged = rights;
     for mode in missing {
         let uuid = role_right_uuid(mode).ok_or_else(|| format!("{mode} has no uuid"))?;
-        merged.push((mode, uuid, set_for_new_objects, &[]));
+        merged.push((mode, uuid, document.set_for_new_objects, &[]));
     }
     merged.sort_by_key(|(name, _, _, _)| rank(name));
     Ok(merged)
@@ -1090,7 +1141,12 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
             text.clear();
             let parent = path.iter().map(String::as_str).collect::<Vec<_>>();
             match (parent.as_slice(), local.as_str()) {
-                ([], "Rights") => {}
+                ([], "Rights") => {
+                    if let Event::Start(root) | Event::Empty(root) = &event {
+                        document.profile =
+                            rights_profile(root, reader.decoder()).map_err(refuse)?;
+                    }
+                }
                 (
                     ["Rights"],
                     "setForNewObjects"
@@ -1241,11 +1297,16 @@ pub fn parse_rights_xml(xml: &[u8]) -> Result<RightsDocument, RoleRightsRefusal>
                     .push(right);
             }
             (["Rights"], "object") => {
-                let object = object
+                let mut object = object
                     .take()
                     .ok_or_else(|| refuse("unbalanced object".into()))?;
                 if object.name.is_empty() {
                     return Err(refuse("object without a name".into()));
+                }
+                if document.profile != ProfileId::V8_5_4 || !is_configuration_root(&object.name) {
+                    object
+                        .rights
+                        .retain(|right| !CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()));
                 }
                 document.objects.push(object);
             }
@@ -1769,6 +1830,37 @@ mod tests {
             "\t<object>\r\n\t\t<name>{name}</name>\r\n\t\t<right>\r\n\t\t\t<name>{right}</name>\r\n\t\t\t<value>{}</value>\r\n\t\t</right>\r\n\t</object>\r\n",
             if value { "true" } else { "false" }
         )
+    }
+
+    #[test]
+    fn configuration_rights_222_store_defaults_independently_of_administration() {
+        for flag in [false, true] {
+            let xml = rights_document(&object_block("Configuration.C", "Administration", !flag))
+                .replace(
+                    "setForNewObjects>false",
+                    &format!("setForNewObjects>{flag}"),
+                );
+            for version in ["2.20", "2.21", "2.22"] {
+                let input = xml.replace("2.20", version);
+                let written = write_role_rights(input.as_bytes(), &Fixed).unwrap();
+                let plain = String::from_utf8(written.plain).unwrap();
+                for name in CONFIGURATION_RIGHTS_222 {
+                    let uuid = role_right_uuid(name).unwrap();
+                    let code = if flag { "1" } else { "-1" };
+                    assert_eq!(
+                        plain.contains(&format!(",{uuid},{code}")),
+                        version == "2.22"
+                    );
+                    for object in ["Configuration.C", "CommonForm.F"] {
+                        let xml = rights_document(&object_block(object, name, !flag))
+                            .replace("2.20", version);
+                        let stored = version == "2.22" && object == "Configuration.C";
+                        let row = write_role_rights(xml.as_bytes(), &Fixed).unwrap();
+                        assert_eq!(String::from_utf8(row.plain).unwrap().contains(uuid), stored);
+                    }
+                }
+            }
+        }
     }
 
     fn rights_document(objects: &str) -> String {

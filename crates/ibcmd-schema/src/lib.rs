@@ -19322,6 +19322,8 @@ pub mod metadata_storage_facts {
         pub const SUFFIX: &'static str = "0";
         pub const XML_DIALECT_83: &'static str = "2.20";
         pub const XML_DIALECT_85: &'static str = "2.21";
+        // Native 8.5.4.2145 and 8.5.1.1621 wrote identical revision 2 style bodies.
+        pub const XML_DIALECT_854: &'static str = "2.22";
         pub const XML_ITEM: &'static str = "Item";
         pub const XML_COLOR: &'static str = "Color";
         pub const XML_FONT: &'static str = "Font";

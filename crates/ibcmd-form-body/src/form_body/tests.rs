@@ -13345,6 +13345,7 @@ fn formats_table_search_additions_as_direct_sections() {
         show_check_boxes_in_drop_list: None,
         show_percent: None,
         password_mode: None,
+        invalid_label_password_mode: None,
         multi_line: None,
         wrap: None,
         extended_edit: None,
@@ -13624,6 +13625,7 @@ fn formats_table_search_additions_as_direct_sections() {
                 show_check_boxes_in_drop_list: None,
                 show_percent: None,
                 password_mode: None,
+                invalid_label_password_mode: None,
                 multi_line: None,
                 wrap: None,
                 extended_edit: None,
@@ -13904,6 +13906,7 @@ fn formats_table_search_additions_as_direct_sections() {
                 show_check_boxes_in_drop_list: None,
                 show_percent: None,
                 password_mode: None,
+                invalid_label_password_mode: None,
                 multi_line: None,
                 wrap: None,
                 extended_edit: None,
@@ -20775,6 +20778,20 @@ fn reads_label_field_hyperlink_and_geometry_from_their_own_option_slots() {
 
     // The all-default tuple writes nothing at all.
     let quiet = options("0", "0", "2", "2", "0", "1", "0", "1", "0");
+    for (code, expected) in [("0", Some(false)), ("1", Some(true)), ("2", None)] {
+        let bag = quiet.replace(",2,{0,1,0}", &format!(",{code},{{0,1,0}}"));
+        assert_eq!(parse(&bag).password_mode, Ok(expected));
+    }
+    let invalid = quiet.replace(",2,{0,1,0}", ",9,{0,1,0}");
+    let item = FormChildItem {
+        tag: "LabelField",
+        invalid_label_password_mode: parse(&invalid).password_mode.err(),
+        ..Default::default()
+    };
+    assert_eq!(
+        item.validate_password_mode(),
+        Err(FormSchemaWriteError::UnknownLabelPasswordMode { code: "9".into() })
+    );
     let parsed = parse(&quiet);
     assert!(!parsed.hyperlink_style);
     assert_eq!(parsed.width, None);

@@ -3187,10 +3187,19 @@ fn audit_one_role_rights(
     let round_trip = match crate::compiler::families::native::deflate_bytes(&written.plain)
         .ok()
         .and_then(|blob| {
-            crate::mssql_dump::role_rights_xml_from_blob(
+            if written.profile == ibcmd_format_schema::ProfileId::V8_3_27 {
+                return crate::mssql_dump::role_rights_xml_from_blob(
+                    &blob,
+                    &written.object_refs,
+                    &written.field_refs,
+                );
+            }
+            ibcmd_dump::mssql_dump::role_rights::read_role_rights_for_profile(
                 &blob,
                 &written.object_refs,
                 &written.field_refs,
+                source.role_rights_source(),
+                written.profile,
             )
         }) {
         None => Err(None),
