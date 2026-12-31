@@ -16,11 +16,11 @@ The issue assignee is ownership authority. Agent contains one bot-owned JSON lin
 
 ## Alternatives
 
-Public Project visibility does not grant write access. Organization teams still require membership. Repository-wide collaborator privileges exceed the needs of claiming an issue. A label-only tracker would not update the working Project. Repository GITHUB_TOKEN cannot access a personal Project; a dedicated project-scoped credential is provisioned once as an Actions secret, never copied from a maintainer CLI login.
+Public Project visibility does not grant write access. Organization teams still require membership. Repository-wide collaborator privileges exceed the needs of claiming an issue. A label-only tracker would not update the working Project. The repository GITHUB_TOKEN is not used for organization Project writes; a dedicated project-scoped credential is provisioned once as an Actions secret, never copied from a maintainer CLI login.
 
 ## Deployment and limits
 
-Default target: public personal Project Untru/9. A classic PAT with project scope is stored as PROJECT_TOKEN; repository writes use the ephemeral issues:write token. No token values are committed or printed. A protected owner-only workflow_dispatch preflight checks configuration without changing issues. Live acceptance uses a dedicated disposable issue after merge and secret provisioning. Code/CI completion does not claim live activation while the secret is missing.
+Current target: organization Project 1 of 1c-neurofish (the repository's working board), not the former personal Project Untru/9. A classic PAT with project scope and permission to update the organization Project is stored as PROJECT_TOKEN; repository writes use the ephemeral issues:write token. No token values are committed or printed. A protected owner-only workflow_dispatch preflight checks configuration without changing issues. Live acceptance uses a dedicated disposable issue after merge and secret provisioning. Code/CI completion does not claim live activation while the secret is missing.
 
 ## Direct editor exclusion
 

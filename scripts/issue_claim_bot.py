@@ -14,8 +14,8 @@ import urllib.parse
 import urllib.request
 
 REPOSITORY = "1c-neurofish/ibcmd-rs"
-PROJECT_OWNER = "Untru"
-PROJECT_NUMBER = 9
+PROJECT_OWNER = "1c-neurofish"
+PROJECT_NUMBER = 1
 AGENT_PREFIX = "Claim bot: "
 RECEIPT_PREFIX = "<!-- ibcmd-issue-claim-bot:v1 "
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
@@ -131,7 +131,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class GitHub:
     PROJECT_QUERY = """query($issue:Int!){
-      user(login:"Untru"){projectV2(number:9){id closed viewerCanUpdate fields(first:100){pageInfo{hasNextPage} nodes{
+      organization(login:"1c-neurofish"){projectV2(number:1){id closed viewerCanUpdate fields(first:100){pageInfo{hasNextPage} nodes{
         __typename ...on ProjectV2Field{id name dataType}
         ...on ProjectV2SingleSelectField{id name options{id name}}
       }}}}
@@ -183,7 +183,7 @@ class GitHub:
     @staticmethod
     def profile(project):
         if not project or project.get("closed") is not False or project.get("viewerCanUpdate") is not True:
-            raise Refusal("Открытый Project №9 и права его обновления не подтверждены.")
+            raise Refusal("Открытый Project №1 (1c-neurofish) и права его обновления не подтверждены.")
         fields = project["fields"]
         if fields["pageInfo"]["hasNextPage"]:
             raise Refusal("Неполная схема полей Project; изменений нет.")
@@ -206,11 +206,11 @@ class GitHub:
         query = self.PROJECT_QUERY.split('      repository(', 1)[0] + '}'
         query = query.replace('query($issue:Int!)', 'query')
         data = self.gql(query, {})
-        self.profile((data.get("user") or {}).get("projectV2"))
+        self.profile((data.get("organization") or {}).get("projectV2"))
 
     def snapshot(self, number, *, add_for=None):
         data = self.gql(self.PROJECT_QUERY, {"issue": number})
-        project = (data.get("user") or {}).get("projectV2")
+        project = (data.get("organization") or {}).get("projectV2")
         status, agent, options = self.profile(project)
         issue = (data.get("repository") or {}).get("issue")
         if not issue or issue.get("number") != number or issue.get("url") != f"https://github.com/{REPOSITORY}/issues/{number}":
@@ -233,7 +233,7 @@ class GitHub:
                 raise ApiFailure("Добавленная карточка не подтверждена.")
             return actual
         if len(matches) != 1 or matches[0]["isArchived"]:
-            raise Refusal("Не удалось подтвердить активную карточку в Project №9.")
+            raise Refusal("Не удалось подтвердить активную карточку в Project №1 (1c-neurofish).")
         item = matches[0]
         sv, av = item["status"], item["agent"]
         if sv is not None and (sv.get("__typename") != "ProjectV2ItemFieldSingleSelectValue"
@@ -465,7 +465,7 @@ def main():
             single_writer_confirmed=os.environ.get("ISSUE_BOT_SINGLE_WRITER_CONFIRMED") == "true")
         if sys.argv[1:] == ["--check-config"]:
             api.check_configuration()
-            print("Project №9: схема и право обновления подтверждены; записи не выполнялись.")
+            print("Project №1 (1c-neurofish): схема и право обновления подтверждены; записи не выполнялись.")
             return 0
         with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
             event = json.load(stream)
