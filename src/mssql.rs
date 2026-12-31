@@ -7218,6 +7218,10 @@ fn prepare_form_body_row(
     } else {
         crate::module_blob::SourceBytes::Owned(Vec::new())
     };
+    let form_xml = ibcmd_form_writer::form::load_8_5_1::form_with_descriptor_version(
+        &form_xml,
+        Some(&axes.xml_dialect().to_string()),
+    )?;
     let module_text = if has_module {
         Some(
             read_stage_source(source, &module_path)
@@ -12289,6 +12293,47 @@ mod tests {
 
         assert!(error.to_string().contains("unsupported Form body"));
         assert!(error.to_string().contains("XML dialect 2.23"));
+    }
+
+    #[test]
+    fn versionless_form_uses_the_descriptors_command_layout() -> anyhow::Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("ibcmd-form-version-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        let properties = test_simple_metadata_properties(
+            "CommonForm",
+            "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+            "Item",
+        );
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><AutoCommandBar name="FormCommandBar" id="-1"/><Commands><Command name="Run" id="1000001"><Action>Start</Action><Action callType="After">Finish</Action></Command></Commands></Form>"#;
+        fs::write(&form, source)?;
+        for version in ["2.20", "2.22"] {
+            let descriptor = format!(
+                r#"<MetaDataObject version="{version}"><CommonForm><Properties><ObjectBelonging>Own</ObjectBelonging><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
+            );
+            fs::write(&metadata, &descriptor)?;
+            let rows = super::prepare_form_body_row(
+                &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+                "",
+                &metadata,
+                descriptor.as_bytes(),
+                &properties,
+                None,
+                &super::mssql_compile_axes_from_metadata_xml(descriptor.as_bytes())?,
+            )?;
+            let body = crate::module_blob::parse_form_body_blob(&rows[0].blob)?;
+            let command = &body.trailing[2];
+            assert_eq!(command.contains(r#""Start",3,0,0,"#), version == "2.20");
+            assert_eq!(command.contains(r#""Finish",3,0,0,"#), version == "2.22");
+            assert_eq!(
+                command.contains(r#",2,0,"Finish",1,0,2}"#),
+                version == "2.20"
+            );
+        }
+        Ok(())
     }
 
     #[test]

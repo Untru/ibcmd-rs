@@ -24,7 +24,7 @@ pub fn project_form_handler_slots(expected: &[u8], rules: FormHandlerListRules) 
     let root = document.root();
     if root.name().raw() != "Form"
         || namespace(root) != Some(FORM_NAMESPACE)
-        || !matches!(attr(root, "version"), Some("2.20" | "2.21" | "2.22"))
+        || !attr(root, "version").is_some_and(ibcmd_form_schema::supports_form_xml_version)
         || root
             .attributes()
             .iter()

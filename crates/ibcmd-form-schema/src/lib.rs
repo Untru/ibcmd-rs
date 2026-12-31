@@ -51,6 +51,11 @@ pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 /// *malformed*.
 pub const FORM_ABSENT_MEMBER: &str = "\u{1}absent";
 
+/// Designer dialects with a supported managed-form writer.
+pub fn supports_form_xml_version(version: &str) -> bool {
+    matches!(version, "2.20" | "2.21" | "2.22")
+}
+
 /// Managed-form XML event element and its extension interceptor attribute.
 pub const FORM_EVENT_ELEMENT: &str = "Event";
 pub const FORM_EVENT_CALL_TYPE_ATTRIBUTE: &str = "callType";

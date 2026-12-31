@@ -68,39 +68,87 @@ fn form_root_declares_version(xml: &[u8], version: &str) -> bool {
     form_root_version(xml).is_some_and(|(value, _)| value == version)
 }
 
-/// The slice reader borrows the actual attribute value from the input.
-/// Keep its span so the 2.21 pass changes only that value, in either quote style.
-fn form_root_version(xml: &[u8]) -> Option<(String, std::ops::Range<usize>)> {
+fn form_root(xml: &[u8]) -> Option<quick_xml::events::BytesStart<'_>> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_reader(xml);
     loop {
         match reader.read_event().ok()? {
             Event::Start(root) | Event::Empty(root) => {
-                if root.name().as_ref() != b"Form" {
+                if root.local_name().as_ref() != b"Form" {
                     return None;
                 }
-                for attr in root.attributes() {
-                    let attr = attr.ok()?;
-                    if attr.key.as_ref() == b"version" {
-                        let value = attr
-                            .decode_and_unescape_value(reader.decoder())
-                            .ok()?
-                            .into_owned();
-                        let std::borrow::Cow::Borrowed(raw) = attr.value else {
-                            return None;
-                        };
-                        let start = raw.as_ptr().addr().checked_sub(xml.as_ptr().addr())?;
-                        let span = start..start.checked_add(raw.len())?;
-                        return (xml.get(span.clone()) == Some(raw)).then_some((value, span));
-                    }
-                }
-                return None;
+                return Some(root);
             }
             Event::Decl(_) | Event::PI(_) | Event::Comment(_) | Event::DocType(_) => {}
             Event::Text(text) if text.as_ref().iter().all(u8::is_ascii_whitespace) => {}
             _ => return None,
         }
     }
+}
+
+/// The slice reader borrows the actual attribute value from the input.
+/// Keep its span so the 2.21 pass changes only that value, in either quote style.
+fn form_root_version(xml: &[u8]) -> Option<(String, std::ops::Range<usize>)> {
+    version_attribute(xml, &form_root(xml)?).ok().flatten()
+}
+
+fn version_attribute(
+    xml: &[u8],
+    root: &quick_xml::events::BytesStart<'_>,
+) -> Result<Option<(String, std::ops::Range<usize>)>> {
+    for attr in root.attributes() {
+        let attr = attr?;
+        if attr.key.as_ref() == b"version" {
+            let value = attr.unescape_value()?.into_owned();
+            return Ok(Some((value, borrowed_span(xml, attr.value.as_ref())?)));
+        }
+    }
+    Ok(None)
+}
+
+fn borrowed_span(xml: &[u8], token: &[u8]) -> Result<std::ops::Range<usize>> {
+    let start = token
+        .as_ptr()
+        .addr()
+        .checked_sub(xml.as_ptr().addr())
+        .context("missing Form root span")?;
+    let end = start
+        .checked_add(token.len())
+        .context("invalid Form root span")?;
+    anyhow::ensure!(xml.get(start..end) == Some(token), "invalid Form root span");
+    Ok(start..end)
+}
+
+/// Supply the owning descriptor's dialect before dispatching to any writer.
+/// Insert at the borrowed root name so BOM, comments and handler spans survive.
+pub fn form_with_descriptor_version<'a>(
+    xml: &'a [u8],
+    descriptor: Option<&str>,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    use std::borrow::Cow;
+    let Some(root) = form_root(xml) else {
+        // Empty module-only input and standalone Events fragments have no form root.
+        return Ok(Cow::Borrowed(xml));
+    };
+    let declared = version_attribute(xml, &root)?.map(|(version, _)| version);
+    let Some(version) = declared.as_deref().or(descriptor) else {
+        return Ok(Cow::Borrowed(xml));
+    };
+    if !ibcmd_form_schema::supports_form_xml_version(version) {
+        bail!("unsupported Form XML dialect {version:?}");
+    }
+    if declared.is_some() {
+        return Ok(Cow::Borrowed(xml));
+    }
+    let end = borrowed_span(xml, root.name().as_ref())?.end;
+    let mut out = xml[..end].to_vec();
+    out.extend_from_slice(format!(r#" version="{version}""#).as_bytes());
+    out.extend_from_slice(&xml[end..]);
+    Ok(Cow::Owned(out))
+}
+
+pub(crate) fn validate_form_dialect(xml: &[u8]) -> Result<()> {
+    form_with_descriptor_version(xml, None).map(|_| ())
 }
 
 /// What a 2.21 `Form.xml` says that only the members 8.5 appends hold.
@@ -1962,6 +2010,20 @@ pub(crate) fn compile_xml_2_21_form_body_with_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_version_fills_only_a_missing_unqualified_version() {
+        let source =
+            "\u{feff}<!-- <Form version='2.20'/> --><Form xmlns:x='urn:other' x:version='2.21'/>";
+        let versioned = form_with_descriptor_version(source.as_bytes(), Some("2.22")).unwrap();
+        assert!(is_xml_2_22_form(&versioned));
+        assert!(versioned.starts_with(b"\xef\xbb\xbf"));
+        assert_eq!(
+            form_with_descriptor_version(&versioned, Some("2.20")).unwrap(),
+            versioned
+        );
+        assert!(validate_form_dialect(br#"<f:Form xmlns:f="urn:test" version="2.19"/>"#).is_err());
+    }
 
     #[test]
     fn dialect_comes_from_the_real_form_root() {

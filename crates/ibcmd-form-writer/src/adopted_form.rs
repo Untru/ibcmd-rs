@@ -55,6 +55,7 @@ fn has_event_interceptors(root: &XmlElement) -> bool {
 
 /// The template stores event names and handlers with a fixed Before code.
 pub(super) fn parse_template_form(xml: &[u8]) -> Result<crate::FormXmlBodyProperties> {
+    crate::form::load_8_5_1::validate_form_dialect(xml)?;
     let document = ibcmd_xml::XmlReader::from_slice(xml)?;
     for block in form_elements(document.root(), "Events") {
         let mut names = BTreeSet::new();
@@ -368,6 +369,7 @@ type Bindings = Vec<(String, String)>;
 pub fn without_adoption(
     xml: &str,
 ) -> Result<(String, std::collections::BTreeMap<String, Bindings>)> {
+    crate::form::load_8_5_1::validate_form_dialect(xml.as_bytes())?;
     let document = ibcmd_xml::XmlReader::from_slice(xml.as_bytes())
         .context("adopted Form.xml is malformed")?;
     let handlers: BTreeSet<_> = form_elements(document.root(), FORM_EVENT_ELEMENT)
@@ -862,6 +864,25 @@ mod tests {
 
     const STANDALONE_COMMAND_EVENTS: &str =
         r#"<Events><Event name="OnCreateAtServer" callType="After">ProbeOpen</Event></Events>"#;
+
+    #[test]
+    fn unsupported_form_dialects_cannot_reach_the_command_writer() {
+        for version in ["2.19", "2.23", "", "unknown"] {
+            let source = standalone_command_form(
+                version,
+                STANDALONE_COMMAND_EVENTS,
+                r#"<Action callType="After">Finish</Action>"#,
+            );
+            assert!(super::without_adoption(&source).is_err(), "{version}");
+            assert!(
+                crate::compile_native_form_body_through(source.as_bytes(), None, None, None)
+                    .is_err()
+            );
+            let ordinary = standalone_command_form(version, "", "<Action>Run</Action>");
+            assert!(crate::validate_form_xml_document(ordinary.as_bytes()).is_err());
+            assert!(super::parse_template_form(ordinary.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn base_snapshot_preserves_both_untyped_command_bindings() -> anyhow::Result<()> {

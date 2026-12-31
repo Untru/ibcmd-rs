@@ -1418,7 +1418,10 @@ pub(crate) fn verify_source(
 
 /// A form can be adopted without an inherited layout in Form.xml.
 pub(crate) fn form_descriptor_adopted(descriptor: &[u8]) -> Result<bool> {
-    let metadata = MetadataXml::parse(descriptor)?;
+    descriptor_is_adopted(&MetadataXml::parse(descriptor)?)
+}
+
+fn descriptor_is_adopted(metadata: &MetadataXml) -> Result<bool> {
     let object = metadata.object()?;
     anyhow::ensure!(
         matches!(object.name.as_str(), "CommonForm" | "Form"),
@@ -1444,8 +1447,19 @@ pub(crate) fn project_extension_handler_slots(
 ) -> Option<Vec<u8>> {
     let owner = relative.strip_suffix("/Ext/Form.xml")?;
     let descriptor = std::fs::read(root.join(format!("{owner}.xml"))).ok()?;
-    let adopted = form_descriptor_adopted(&descriptor).ok()?;
-    ibcmd_form_writer::project_form_handler_slots_with_adoption(source, adopted)
+    let metadata = MetadataXml::parse(&descriptor).ok()?;
+    let adopted = descriptor_is_adopted(&metadata).ok()?;
+    let source = ibcmd_form_writer::form::load_8_5_1::form_with_descriptor_version(
+        source,
+        metadata.version(),
+    )
+    .ok()?;
+    ibcmd_form_writer::project_form_handler_slots_with_adoption(&source, adopted).or_else(|| {
+        match source {
+            std::borrow::Cow::Owned(versioned) => Some(versioned),
+            std::borrow::Cow::Borrowed(_) => None,
+        }
+    })
 }
 
 fn form_source_roundtrip_matches(
@@ -1837,6 +1851,25 @@ mod tests {
             "<Action>HandleRun</Action><Action>Extra</Action>"
         )));
         assert!(!compare(&exported.replace("name='Run'", "name='Other'")));
+    }
+
+    #[test]
+    fn versionless_source_projects_with_its_descriptor_dialect() -> Result<()> {
+        let root = source_fixture();
+        let relative = "CommonForms/Example/Ext/Form.xml";
+        std::fs::create_dir_all(root.0.join("CommonForms"))?;
+        std::fs::write(
+            root.0.join("CommonForms/Example.xml"),
+            r#"<MetaDataObject version="2.22"><CommonForm><Properties/></CommonForm></MetaDataObject>"#,
+        )?;
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><Commands><Command name="Run" id="1"><Action>Start</Action><Action callType="After">Finish</Action></Command></Commands></Form>"#;
+        let projected =
+            super::project_extension_handler_slots(&root.0, relative, source.as_bytes()).unwrap();
+        let projected = std::str::from_utf8(&projected)?;
+        assert!(projected.contains(r#"version="2.22""#));
+        assert!(projected.contains("<Action>Finish</Action>"));
+        assert!(!projected.contains("Start"));
+        Ok(())
     }
 
     #[test]
