@@ -8,7 +8,7 @@ use flate2::write::ZlibEncoder;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use sha1::{Digest, Sha1};
 
-use super::{Oid, limit};
+use super::{Oid, packed_limit, unpacked_limit};
 use crate::error::corrupt;
 use crate::object::Object;
 use crate::pager::Pager;
@@ -122,8 +122,8 @@ impl Inventory {
         if image.kind != kind {
             return Err(corrupt("incorrect object TYPE"));
         }
-        limit(image.packed)?;
-        limit(image.unpacked)?;
+        packed_limit(image.packed)?;
+        unpacked_limit(image.unpacked)?;
         pager.materialize_record(image.packed as u64)?;
         let packed = blob::read_object_chain(&self.data, pager, image.start, image.packed as u64)?;
         let header = kind.header(image.unpacked);
@@ -189,7 +189,7 @@ impl<'a, 'p> Store<'a, 'p> {
 
     pub(super) fn put(&mut self, kind: Kind, body: &[u8]) -> Result<Oid> {
         self.pager.check_read()?;
-        limit(body.len())?;
+        unpacked_limit(body.len())?;
         let header = kind.header(body.len());
         let id: Oid = Sha1::new()
             .chain_update(header.as_bytes())
@@ -209,7 +209,7 @@ impl<'a, 'p> Store<'a, 'p> {
         encoder.write_all(header.as_bytes())?;
         encoder.write_all(body)?;
         let packed = encoder.finish()?;
-        limit(packed.len())?;
+        packed_limit(packed.len())?;
         if self.bytes + packed.len() > BATCH_BYTES || self.batch.len() >= BATCH_ROWS {
             self.flush()?;
         }

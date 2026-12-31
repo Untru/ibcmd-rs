@@ -19,12 +19,12 @@ use crate::{
     Cell, Collation, ConfigRow, Error, FileDb, Result, Table, WriteSession, config, general, index,
 };
 
-const REFS: &str = "METADATAGENERATIONREFS";
-const GENERATIONS: &str = "METADATAGENERATIONS";
-const BLOBS: &str = "METADATABLOBSTORAGE";
-const BLOCKS: &str = "METADATABLOCKSTORAGE";
-const OBJECT_MODE: u32 = 80504;
-const OBJECT_FEATURE: &str = "3b294bed-fed0-4338-ba85-4a9e4d03f4ed";
+pub(crate) const REFS: &str = "METADATAGENERATIONREFS";
+pub(crate) const GENERATIONS: &str = "METADATAGENERATIONS";
+pub(crate) const BLOBS: &str = "METADATABLOBSTORAGE";
+pub(crate) const BLOCKS: &str = "METADATABLOCKSTORAGE";
+pub(crate) const OBJECT_MODE: u32 = 80504;
+pub(crate) const OBJECT_FEATURE: &str = "3b294bed-fed0-4338-ba85-4a9e4d03f4ed";
 const REFUSAL: &str = "Конфигурация этой базы находится в хранилище платформы 8.5.4. ibcmd-rs пока не поддерживает запись в это хранилище. Используйте штатный ibcmd.";
 
 // The write guard reads only service records, a commit and two shallow trees.
@@ -87,7 +87,7 @@ impl ConfigStorage {
 impl FileDb {
     /// Select the authoritative store without following any generation.
     pub fn configuration_storage(&mut self) -> Result<ConfigStorage> {
-        storage(&mut self.pager, &self.tables, &self.locale)
+        storage(&mut self.pager, &self.tables, &self.locale).map(|(selected, _)| selected)
     }
 
     /// Preflight for operations that still require writable classic tables.
@@ -158,7 +158,10 @@ fn version_number(pager: &mut Pager<'_>, table: &Table, locale: &str) -> Result<
     for header in config::read_records(pager, table, false)? {
         if header.row.file_name.eq_ignore_ascii_case("version") {
             if header.row.part_no != 0 || found.is_some() {
-                return Err(corrupt("CONFIG.version: orphan or duplicate part"));
+                return Err(corrupt(format!(
+                    "{}.version: orphan or duplicate part",
+                    table.name
+                )));
             }
             found = Some(header.number);
         }
@@ -166,35 +169,51 @@ fn version_number(pager: &mut Pager<'_>, table: &Table, locale: &str) -> Result<
     Ok(found)
 }
 
-fn storage(
+/// Keep the applied mode for marker selection without a second CONFIG lookup.
+pub(crate) fn storage(
     pager: &mut Pager<'_>,
     tables: &BTreeMap<String, Table>,
     locale: &str,
-) -> Result<ConfigStorage> {
+) -> Result<(ConfigStorage, Option<u32>)> {
     if !has_object_tables(tables)? {
-        return Ok(ConfigStorage::Classic);
+        return Ok((ConfigStorage::Classic, None));
     }
     let table = crate::config_table(tables, "CONFIG")?;
-    let Some(record) = version_number(pager, &table, locale)? else {
-        return Ok(ConfigStorage::Objects);
+    let Some(version) = table_version(pager, &table, locale)? else {
+        return Ok((ConfigStorage::Objects, None));
     };
-    let row = general::record_at(pager, &table, record, SERVICE_LIMIT as u64)?;
+    let selected = ConfigStorage::for_version(
+        version.compatibility,
+        version.features.iter().map(String::as_str),
+    );
+    Ok((selected, Some(version.compatibility)))
+}
+
+pub(crate) fn table_version(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    locale: &str,
+) -> Result<Option<ConfigurationVersion>> {
+    let Some(record) = version_number(pager, table, locale)? else {
+        return Ok(None);
+    };
+    let row = general::record_at(pager, table, record, SERVICE_LIMIT as u64)?;
     let Some(Cell::Binary(bytes)) = row.get("BINARYDATA") else {
-        return Err(corrupt("CONFIG.version: missing BINARYDATA"));
+        return Err(corrupt(format!(
+            "{}.version: missing BINARYDATA",
+            table.name
+        )));
     };
     if !matches!(row.get("FILENAME"), Some(Cell::String(name)) if name.eq_ignore_ascii_case("version"))
         || number(&row, "PARTNO")? != 0
         || number(&row, "DATASIZE")? != bytes.len()
     {
-        return Err(corrupt(
-            "CONFIG.version: invalid indexed row or incomplete value",
-        ));
+        return Err(corrupt(format!(
+            "{}.version: invalid indexed row or incomplete value",
+            table.name
+        )));
     }
-    let version = decode_version(bytes)?;
-    Ok(ConfigStorage::for_version(
-        version.compatibility,
-        version.features.iter().map(String::as_str),
-    ))
+    decode_version(bytes).map(Some)
 }
 
 fn decode_version(bytes: &[u8]) -> Result<ConfigurationVersion> {
@@ -212,7 +231,7 @@ fn require_main(
     tables: &BTreeMap<String, Table>,
     locale: &str,
 ) -> Result<ConfigStorage> {
-    let selected = storage(pager, tables, locale)?;
+    let (selected, _) = storage(pager, tables, locale)?;
     match selected {
         ConfigStorage::Classic => {}
         ConfigStorage::FutureObjects(mode) => {
