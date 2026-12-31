@@ -34,6 +34,7 @@ fn named_platform(
 }
 
 fn as_profile(platform: PlatformSpec) -> Result<BootstrapProfile> {
+    crate::platform::require_apply_profile(platform)?;
     match platform.release() {
         [8, 3, 27] => Ok(BootstrapProfile::Platform83),
         [8, 5, 1] => Ok(BootstrapProfile::Platform85),
@@ -183,6 +184,9 @@ pub(super) fn existing_platform(
     let target = existing_platform_with(common, config, || {
         Settings::load(common.native_config.as_deref())
     })?;
+    if let Some(platform) = target {
+        crate::platform::require_apply_profile(platform)?;
+    }
     ensure!(
         config.file_infobase.is_some() || !target.is_some_and(|p| p.release() == [8, 5, 4]),
         "8.5.4 first publication requires a file database"
@@ -260,6 +264,24 @@ pub(super) fn for_create(common: &Common) -> Result<Option<PlatformSpec>> {
         let config = postgres_apply::resolve(common)?;
         if !crate::infobase::is_postgres(&config.dbms) {
             crate::infobase::ensure_mssql(&config.dbms)?;
+            // create_args normalizes named instances. Check the binding under
+            // that spelling too, without changing the existing selection order.
+            if common.platform.is_none()
+                && config
+                    .legacy_adapter
+                    .version_axes()
+                    .platform_build()
+                    .is_none()
+                && config.db_server.contains('/')
+            {
+                let server = super::sql_server_name(&config.db_server);
+                let settings = Settings::load(common.native_config.as_deref())?;
+                if let Some(bound) = DatabaseTarget::new(Some(&server), &config.db_name)
+                    .and_then(|target| settings.database_binding(target))
+                {
+                    crate::platform::require_apply_profile(bound.value)?;
+                }
+            }
         }
         existing_platform(common, &config)?
     };
@@ -359,6 +381,34 @@ mod tests {
             as_profile(selected.unwrap()).unwrap(),
             BootstrapProfile::Platform85
         );
+    }
+
+    #[test]
+    fn first_publication_requires_more_than_format_evidence() {
+        for (release, build) in [("8.5.1", "8.5.1.1621"), ("8.5.4", "8.5.4.2145")] {
+            let selected = named_platform(None, None, None, || {
+                Ok(synthetic_settings(Some(build), None))
+            })
+            .unwrap()
+            .unwrap();
+            let error = as_profile(selected).unwrap_err();
+            assert!(error.to_string().contains(build));
+            let common = Common {
+                db_path: Some("synthetic".into()),
+                platform: Some(selected),
+                ..Default::default()
+            };
+            let error = for_create(&common).unwrap_err();
+            assert!(error.to_string().contains(build));
+            let release = crate::platform::parse(release).unwrap();
+            as_profile(release).unwrap();
+            let common = Common {
+                platform: Some(release),
+                ..common
+            };
+            assert_eq!(for_create(&common).unwrap(), Some(release));
+        }
+        as_profile(crate::platform::parse("8.5.4.2072").unwrap()).unwrap();
     }
 
     #[test]

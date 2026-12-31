@@ -130,6 +130,8 @@ pub(crate) enum PlatformNeed<'a> {
     Given,
     /// Create or stage a CF without inferring the platform from an existing database.
     Publish,
+    /// Own SQL apply must check the build before the release-wide storage guard.
+    Apply,
     /// Explicit or configured export platform, otherwise infer from the
     /// same held extension snapshot (no independent database probe).
     HeldExtensionExport,
@@ -233,6 +235,18 @@ impl ConnectionConfig {
                 self.legacy_adapter.xml_dialect()
             )
         })
+    }
+
+    /// A legacy JSON build can accompany an independent XML selector.
+    /// Keep existing profile selection for all other builds.
+    pub(crate) fn check_apply_build(&self, flag: Option<PlatformSpec>) -> Result<()> {
+        if let Some(platform) = flag.or_else(|| {
+            let build = self.legacy_adapter.version_axes().platform_build()?;
+            crate::platform::parse(&build.to_string()).ok()
+        }) {
+            crate::platform::require_apply_profile(platform)?;
+        }
+        Ok(())
     }
 
     /// A JSON profile may select an older XML dialect for a newer database.
@@ -1288,20 +1302,25 @@ fn resolve_connection_with_guard(
     settle_platform(&mut config, &request, &mut defaults)?;
     if matches!(
         request.need,
-        PlatformNeed::Publish | PlatformNeed::Import { .. }
+        PlatformNeed::Publish | PlatformNeed::Apply | PlatformNeed::Import { .. }
     ) {
         let file_only = if config.xml_version_given {
+            if matches!(request.need, PlatformNeed::Apply) {
+                config.check_apply_build(request.platform)?;
+            }
             config.targets_file_854()?
         } else {
-            crate::settings::resolve_platform_with_source(
+            let platform = crate::settings::resolve_platform_with_source(
                 None,
                 defaults.get()?,
                 DatabaseTarget::new(Some(&config.db_server), &config.db_name),
                 PlatformHint::None,
             )?
-            .value
-            .xml_version()
-                == InfobaseConfigSourceVersion::V2_22
+            .value;
+            if matches!(request.need, PlatformNeed::Apply) {
+                crate::platform::require_apply_profile(platform)?;
+            }
+            platform.xml_version() == InfobaseConfigSourceVersion::V2_22
         };
         if file_only {
             bail!("8.5.4 publication requires a file database (--db-path)");
@@ -1431,7 +1450,7 @@ fn settle_platform(
 ) -> Result<()> {
     config.postgres_snapshot = None;
     match request.need {
-        PlatformNeed::Given | PlatformNeed::Publish => Ok(()),
+        PlatformNeed::Given | PlatformNeed::Publish | PlatformNeed::Apply => Ok(()),
         PlatformNeed::HeldExtensionExport => {
             settle_held_extension_platform(config, request, defaults)
         }
@@ -2577,6 +2596,27 @@ mod tests {
         let target = config.postgres().unwrap().unwrap();
         assert_eq!(target.user, "postgres");
         assert_eq!(target.password.as_deref(), Some("synthetic-secret"));
+    }
+
+    #[test]
+    fn sql_apply_checks_database_bindings_but_accepts_a_release_override() {
+        let scratch = Scratch::new("apply-binding");
+        fs::write(
+            scratch.0.join("ibcmd-rs.toml"),
+            "[[database]]\nname = \"app\"\nplatform = \"8.5.1.1621\"\n",
+        )
+        .unwrap();
+        let load = settings_in(&scratch.0, &[]);
+        for dbms in ["MSSQLServer", "PostgreSQL"] {
+            let mut args = export_args("app");
+            args.dbms = Some(dbms.to_string());
+            let mut request = args.connection();
+            request.need = PlatformNeed::Apply;
+            let error = resolve_connection_with(request, &load).unwrap_err();
+            assert!(error.to_string().contains("8.5.1.1621"), "{error}");
+            request.platform = Some(crate::platform::parse("8.5.1").unwrap());
+            resolve_connection_with(request, &load).unwrap();
+        }
     }
 
     #[test]

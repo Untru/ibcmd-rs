@@ -1102,6 +1102,68 @@ fn file_854_create_selects_the_seed_from_xml_before_import() {
 }
 
 #[test]
+fn format_only_builds_refuse_apply_before_database_io() {
+    let scratch = common::temp_dir("format-only-apply");
+    fs::create_dir_all(&*scratch).unwrap();
+    let settings = scratch.join("settings.json");
+    let existing = scratch.join("existing");
+    fs::create_dir(&existing).unwrap();
+    let data = existing.join("1Cv8.1CD");
+    fs::write(&data, b"must not be opened for apply").unwrap();
+    let new = scratch.join("new");
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        fs::write(&settings, format!(r#"{{"platform-version":"{build}"}}"#)).unwrap();
+        fs::write(
+            scratch.join("ibcmd-rs.toml"),
+            format!("platform = \"{build}\""),
+        )
+        .unwrap();
+        for dbms in ["File", "MSSQLServer", "PostgreSQL"] {
+            for create in [false, true] {
+                let mut command = ibcmd_rs();
+                command.env_remove("IBCMD_RS_PLATFORM").arg("infobase");
+                if create {
+                    command.args(["create", "--apply", "--import=unused"]);
+                } else {
+                    command.args(["config", "apply"]);
+                }
+                command.arg("--no-prompt");
+                match dbms {
+                    "File" => {
+                        let path = if create { &new } else { &existing };
+                        command
+                            .arg(format!("--db-path={}", path.display()))
+                            .env("IBCMD_RS_PLATFORM", build);
+                    }
+                    "MSSQLServer" => {
+                        command.arg(format!("--settings={}", settings.display()));
+                    }
+                    _ => {
+                        command.current_dir(&*scratch);
+                    }
+                }
+                if dbms != "File" {
+                    if create {
+                        command.arg("--create-database");
+                    }
+                    command
+                        .arg(format!("--dbms={dbms}"))
+                        .args(["--db-server=127.0.0.1:1", "--db-name=test1645"]);
+                }
+                let output = command.output().unwrap();
+                let message = String::from_utf8_lossy(&output.stderr);
+                assert!(!output.status.success(), "{command:?}");
+                for expected in [build, "XML", ".cf"] {
+                    assert!(message.contains(expected), "{command:?} {output:?}");
+                }
+                assert!(!new.exists());
+                assert_eq!(fs::read(&data).unwrap(), b"must not be opened for apply");
+            }
+        }
+    }
+}
+
+#[test]
 fn file_854_refuses_server_publication_before_connecting() {
     let scratch = common::temp_dir("file-854-server");
     fs::create_dir_all(&*scratch).unwrap();

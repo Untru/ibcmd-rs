@@ -579,9 +579,11 @@ pub(crate) fn resolve_ibcmd(
 }
 
 fn installed_ibcmd(roots: &[PathBuf], xml: InfobaseConfigSourceVersion) -> Result<Option<PathBuf>> {
-    // The registry lists exact builds in version order. Probe only directories
-    // of builds that declare the requested dialect.
-    for platform in crate::platform::known()?.into_iter().rev() {
+    // Stable ordering keeps the newest build first within each group.
+    let mut platforms = crate::platform::known()?;
+    platforms.reverse();
+    platforms.sort_by_key(crate::platform::PlatformSpec::has_only_format_evidence);
+    for platform in platforms {
         if platform.is_exact_build() && platform.xml_version() == xml {
             for root in roots {
                 let exe = root.join(platform.display()).join("bin").join("ibcmd.exe");
@@ -830,6 +832,28 @@ mod tests {
             installed_ibcmd(&roots, V2_21).unwrap(),
             Some(exe("8.5.1.1150"))
         );
+    }
+
+    #[test]
+    fn installed_oracle_prefers_bundled_profiles_across_roots() {
+        use InfobaseConfigSourceVersion::{V2_21, V2_22};
+        let root = crate::test_scratch::TestScratch::new("ibcmd-profile-search");
+        let roots = [root.join("first"), root.join("second")];
+        let install = |index: usize, build: &str| {
+            let path = roots[index].join(build).join("bin").join("ibcmd.exe");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, []).unwrap();
+            path
+        };
+        for (xml, newer, previous) in [
+            (V2_21, "8.5.1.1621", "8.5.1.1529"),
+            (V2_22, "8.5.4.2145", "8.5.4.2072"),
+        ] {
+            let fallback = install(0, newer);
+            assert_eq!(installed_ibcmd(&roots, xml).unwrap(), Some(fallback));
+            let preferred = install(1, previous);
+            assert_eq!(installed_ibcmd(&roots, xml).unwrap(), Some(preferred));
+        }
     }
 
     #[test]

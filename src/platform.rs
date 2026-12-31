@@ -19,6 +19,14 @@ pub use ibcmd_platform_spec::platform::{
     parse_flag,
 };
 
+pub(crate) fn require_apply_profile(platform: PlatformSpec) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !platform.has_only_format_evidence(),
+        "Для сборки {platform} подтверждена только работа с XML и .cf. ibcmd-rs не применяет конфигурацию на этой сборке. Для конфигурации, подготовленной штатными средствами, используйте штатный config apply."
+    );
+    Ok(())
+}
+
 pub(crate) use ibcmd_platform_spec::platform::{clear_export_platform, of_xml_dialect};
 // The tests' per-thread override of the export platform (the crate's
 // `test-fixtures` feature).

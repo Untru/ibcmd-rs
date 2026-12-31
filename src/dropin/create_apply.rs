@@ -33,6 +33,7 @@ pub(super) fn preflight(common: &Common) -> Result<()> {
         );
     }
     if let Some(platform) = common.platform {
+        crate::platform::require_apply_profile(platform)?;
         ensure!(
             matches!(platform.release(), [8, 3, 27] | [8, 5, 1])
                 || (common.db_path.is_some() && platform.release() == [8, 5, 4]),
@@ -248,6 +249,22 @@ mod tests {
             tables_created: 18,
             ibparams_profile: profile,
             import: None,
+        }
+    }
+
+    #[test]
+    fn sql_apply_checks_the_build_before_creation_or_connection() {
+        for dbms in ["MSSQLServer", "PostgreSQL"] {
+            let common = request(dbms, Some("8.5.1.1621")).common;
+            let release = request(dbms, Some("8.5.1")).common;
+            let error = preflight(&common).unwrap_err();
+            assert!(error.to_string().contains("8.5.1.1621"));
+            preflight(&release).unwrap();
+            if dbms == "PostgreSQL" {
+                let error = postgres_apply::require_unmanaged_main(&common).unwrap_err();
+                assert!(error.to_string().contains("8.5.1.1621"));
+                postgres_apply::require_unmanaged_main(&release).unwrap();
+            }
         }
     }
 

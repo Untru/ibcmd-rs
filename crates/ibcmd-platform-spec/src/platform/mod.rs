@@ -256,6 +256,12 @@ impl PlatformSpec {
         self.entry.platform.is_exact_build()
     }
 
+    /// An exact build known only through its release formats. A bundled
+    /// file-only profile counts even when there is no MSSQL profile.
+    pub fn has_only_format_evidence(&self) -> bool {
+        self.is_exact_build() && self.entry.platform.profile().is_none()
+    }
+
     /// `[8, 5, 1]`: the release, also the compatibility mode the platform
     /// runs a configuration in that names none.
     pub fn release(&self) -> [u32; 3] {
