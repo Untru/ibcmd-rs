@@ -226,8 +226,12 @@ fn catalog(profile: ProfileId, type_id: &str, value_id: &str) -> Result<ConfigRo
         }]),
     );
     catalog.children.push(attr);
+    catalog_row(profile, &catalog)
+}
+
+fn catalog_row(profile: ProfileId, catalog: &IrObject) -> Result<ConfigRow> {
     let row = encode_db_object_row(
-        &catalog,
+        catalog,
         db_wire_spec(Kind::Catalog).unwrap(),
         profile,
         DbWriteCompat::Modern8_3_27,
@@ -277,7 +281,7 @@ fn full_export_keeps_objects_and_projects_only_the_missing_references() -> Resul
             assert_eq!(report.metadata_xml_rows, 4);
             let xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
             let live = r#"<xr:Item xsi:type="xr:MDObjectRef">Catalog.Items</xr:Item>"#;
-            let raw = format!(r#"<xr:Item xsi:type="xr:MDObjectRef">{GONE}</xr:Item>"#);
+            let raw = raw_member(GONE);
             assert!(xml.find(live).unwrap() < xml.find(&raw).unwrap(), "{xml}");
             assert_common(&std::fs::read_to_string(
                 out.join("CommonAttributes/Shared.xml"),
@@ -353,11 +357,7 @@ fn subsystem_refuses_declared_or_stored_but_unreadable_targets() -> Result<()> {
                 &out, "Config", rows, false, false, false, true, version,
             );
             let error = result.err().expect("unresolved subsystem reference");
-            let message = format!("{error:#}");
-            assert!(
-                message.contains(&format!("no name for uuid {OTHER}")),
-                "{message}"
-            );
+            assert_missing_member(error, OTHER);
             assert!(!out.join("Subsystems/Root.xml").exists());
             assert!(!out.join("Configuration.xml").exists());
         }
@@ -510,20 +510,33 @@ fn an_inline_name_cannot_cover_a_missing_or_mismatched_owned_row() -> Result<()>
     Ok(())
 }
 
-#[test]
-fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result<()> {
-    #[derive(Default)]
-    struct CatalogSink(std::sync::OnceLock<String>);
+struct DescriptorSink {
+    path: &'static str,
+    xml: std::sync::OnceLock<String>,
+}
 
-    impl FileSink for CatalogSink {
-        fn accept(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-            if path.ends_with("Catalogs/Items.xml") {
-                self.0.set(std::str::from_utf8(bytes)?.to_owned()).unwrap();
-            }
-            Ok(())
+impl DescriptorSink {
+    fn new(path: &'static str) -> Self {
+        Self {
+            path,
+            xml: std::sync::OnceLock::new(),
         }
     }
+}
 
+impl FileSink for DescriptorSink {
+    fn accept(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        if path.ends_with(self.path) {
+            self.xml
+                .set(std::str::from_utf8(bytes)?.to_owned())
+                .unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     for (version, profile) in DIALECTS {
         let root = configuration(version, &[("Catalog", "Items", CATALOG)])?;
@@ -541,7 +554,7 @@ fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result
             },
         ];
         let out = TestScratch::new("prepared-reference-export");
-        let sink = Arc::new(CatalogSink::default());
+        let sink = Arc::new(DescriptorSink::new("Catalogs/Items.xml"));
         export_staged_state(
             StateBase::Nothing,
             &staged,
@@ -550,11 +563,266 @@ fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result
             &out,
             sink.clone(),
         )?;
-        let xml = sink.0.get().expect("staged catalog");
+        let xml = sink.xml.get().expect("staged catalog");
         assert!(
             xml.contains(&format!(">{TYPE}.{GONE}</xr:FillValue>")),
             "{xml}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn partial_config_save_cannot_rule_out_children_of_a_missing_owner() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let root = configuration(
+            version,
+            &[
+                ("CalculationRegister", "Owner", OTHER),
+                ("CommonAttribute", "Shared", COMMON),
+                ("Catalog", "Items", CATALOG),
+            ],
+        )?;
+        // Only the missing register could declare GONE as a recalculation.
+        let rows = vec![
+            root,
+            descriptor_row(COMMON.into(), &common(profile, "")?),
+            catalog_row(profile, &object(Kind::Catalog, profile, CATALOG, "Items")?)?,
+        ];
+        assert_partial_refused(version, rows, "CommonAttributes/Shared.xml");
+
+        let root = configuration(
+            version,
+            &[
+                ("Subsystem", "Owner", OTHER),
+                ("Subsystem", "Root", SUBSYSTEM),
+            ],
+        )?;
+        let rows = vec![root, subsystem(profile, &[GONE])?];
+        assert_partial_refused(version, rows, "Subsystems/Root.xml");
+    }
+    Ok(())
+}
+
+fn assert_partial_refused(version: InfobaseConfigSourceVersion, rows: Vec<ConfigRow>, path: &str) {
+    let out = TestScratch::new("partial-reference-export");
+    let result =
+        dump_table_rows_with_options(&out, "ConfigSave", rows, false, false, false, true, version);
+    let error = result.err().expect("cannot rule out an undeclared child");
+    assert_missing_member(error, GONE);
+    assert!(!out.join(path).exists());
+}
+
+fn assert_missing_member(error: anyhow::Error, id: &str) {
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&format!("no name for uuid {id}")),
+        "{message}"
+    );
+}
+
+type Snapshot = BTreeMap<String, Arc<Vec<u8>>>;
+
+fn snapshot(rows: &[ConfigRow]) -> Result<Snapshot> {
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.file_name.clone(),
+                Arc::new(row.binary_bytes()?.into_owned()),
+            ))
+        })
+        .collect()
+}
+
+fn stream_args(out: &Path, version: InfobaseConfigSourceVersion) -> Result<MssqlDumpConfigArgs> {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Command {
+        #[command(flatten)]
+        args: MssqlDumpConfigArgs,
+    }
+
+    let mut args = Command::try_parse_from([
+        "mssql-dump-config",
+        "--output-dir",
+        "unused",
+        "--extract-metadata-xml",
+        "--no-binary-rows",
+    ])?
+    .args;
+    args.output_dir = out.to_owned();
+    args.source_version = version;
+    Ok(args)
+}
+
+fn stream_hooks(rows: Snapshot) -> DumpHooks {
+    DumpHooks {
+        rows_snapshot: Some(Arc::new(rows)),
+        sql: Some(crate::sql::SqlExec::detached("offline reference export")),
+        select_objects: Some(|_, names, _| {
+            assert_eq!(names, ["Subsystem.Root"]);
+            Ok(BTreeSet::from([SUBSYSTEM.to_owned()]))
+        }),
+        ..DumpHooks::default()
+    }
+}
+
+#[test]
+fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    for (version, profile) in DIALECTS {
+        let root = configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?;
+        let mut rows = snapshot(&[root, subsystem(profile, &[GONE])?])?;
+        let service_version = if version == InfobaseConfigSourceVersion::V2_20 {
+            "{{216,0,{80327,0}}}"
+        } else {
+            "{{217,0,{80501,0}}}"
+        };
+        let versions = format!(r#"{{1,3,"",{TYPE},"{ROOT}",{OTHER},"{SUBSYSTEM}",{ATTRIBUTE}}}"#);
+        for (name, plain) in [
+            ("root", format!("{{2,{ROOT},}}")),
+            ("version", service_version.to_owned()),
+            ("versions", versions),
+        ] {
+            rows.insert(
+                name.into(),
+                Arc::new(ibcmd_module_blob::deflate_raw(plain.as_bytes())?),
+            );
+        }
+        let out = TestScratch::new("streamed-reference-export");
+        let args = stream_args(&out.join("full"), version)?;
+        dump_config_with(&args, stream_hooks(rows.clone()))?;
+        let xml = std::fs::read_to_string(args.output_dir.join("Subsystems/Root.xml"))?;
+        assert!(xml.contains(&raw_member(GONE)), "{xml}");
+
+        for route in ["object", "file-name", "sync"] {
+            let mut args = stream_args(&out.join(route), version)?;
+            match route {
+                "object" => args.objects.push("Subsystem.Root".into()),
+                "file-name" => args.file_names.push(SUBSYSTEM.into()),
+                _ => {
+                    args.sync = true;
+                    args.extract_module_text = true;
+                }
+            }
+            let error = dump_config_with(&args, stream_hooks(rows.clone())).unwrap_err();
+            assert_missing_member(error, GONE);
+            assert!(!args.output_dir.join("Subsystems/Root.xml").exists());
+        }
+
+        let active = rows
+            .into_iter()
+            .map(|(id, bytes)| (id, Arc::unwrap_or_clone(bytes)))
+            .collect();
+        let checked = config_check::checked_settled((active, BTreeMap::new()))?;
+        let error = checked
+            .verify(stream_args(&out.join("check"), version)?)
+            .unwrap_err();
+        assert_missing_member(error, GONE);
+    }
+    Ok(())
+}
+
+fn raw_member(id: &str) -> String {
+    format!(r#"<xr:Item xsi:type="xr:MDObjectRef">{id}</xr:Item>"#)
+}
+
+#[test]
+fn staged_removal_keeps_the_reference_in_an_unstaged_subsystem() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    for (version, profile) in DIALECTS {
+        let base = snapshot(&[
+            configuration(
+                version,
+                &[
+                    ("Subsystem", "Root", SUBSYSTEM),
+                    ("Catalog", "Items", CATALOG),
+                ],
+            )?,
+            subsystem(profile, &[CATALOG])?,
+            catalog_row(profile, &object(Kind::Catalog, profile, CATALOG, "Items")?)?,
+        ])?;
+        let root = configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?;
+        let bytes = root.binary_bytes()?;
+        let staged = [StagedRow {
+            file_name: ROOT,
+            bytes: &bytes,
+        }];
+        let out = TestScratch::new("staged-removal");
+        let sink = Arc::new(DescriptorSink::new("Subsystems/Root.xml"));
+        let report = export_staged_state(
+            StateBase::Memory(&base),
+            &staged,
+            &[CATALOG.into()],
+            version,
+            &out,
+            sink.clone(),
+        )?;
+        assert_eq!(report.state_rows, 2);
+        let xml = sink.xml.get().expect("unstaged subsystem");
+        assert!(xml.contains(&raw_member(CATALOG)), "{xml}");
+    }
+    Ok(())
+}
+
+#[test]
+fn streamed_extension_preserves_inherited_members_and_refuses_a_missing_style() -> Result<()> {
+    // Extension mode affects all exports in the process.
+    if std::env::var_os("IBCMD_RS_EXTENSION_MODE").is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "mssql_dump::model_export::absent_references::streamed_extension_preserves_inherited_members_and_refuses_a_missing_style",
+                "--nocapture",
+            ])
+            .env("IBCMD_RS_EXTENSION_MODE", "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let _engine = ibcmd_cancel::engine();
+    let out = TestScratch::new("streamed-extension");
+    for (version, profile) in DIALECTS {
+        let rows = snapshot(&[
+            configuration(
+                version,
+                &[
+                    ("CommonAttribute", "Shared", COMMON),
+                    ("Subsystem", "Root", SUBSYSTEM),
+                ],
+            )?,
+            subsystem(profile, &[GONE])?,
+            descriptor_row(COMMON.into(), &common(profile, "")?),
+        ])?;
+        let args = stream_args(&out.join(version.as_str()), version)?;
+        dump_config_with(&args, stream_hooks(rows))?;
+        let xml = std::fs::read_to_string(args.output_dir.join("Subsystems/Root.xml"))?;
+        assert!(xml.contains(&raw_member(GONE)), "{xml}");
+        let xml = std::fs::read_to_string(args.output_dir.join("CommonAttributes/Shared.xml"))?;
+        assert!(
+            xml.contains(&format!("<xr:Metadata>{GONE}</xr:Metadata>")),
+            "{xml}"
+        );
+    }
+
+    // Palette XML requires a resolved style name even for extensions.
+    let version = InfobaseConfigSourceVersion::V2_21;
+    let rows = snapshot(&[
+        configuration(version, &[("PaletteColor", "Example", OTHER)])?,
+        descriptor_row(OTHER.into(), &super::tests::palette_tree(OTHER, GONE)),
+    ])?;
+    let args = stream_args(&out.join("palette"), version)?;
+    let error = dump_config_with(&args, stream_hooks(rows)).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("MissingTarget") && message.contains(GONE),
+        "{message}"
+    );
     Ok(())
 }

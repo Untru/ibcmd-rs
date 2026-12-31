@@ -2222,6 +2222,8 @@ pub fn export_staged_state(
             false,
             None,
             false,
+            // The overlay is the complete post-import state. The platform accepts
+            // references to removed objects even in descriptors outside the patch.
             DescriptorScope::Export,
         )
     };

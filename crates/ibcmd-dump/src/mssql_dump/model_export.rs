@@ -1252,24 +1252,15 @@ impl ModelExport {
         }
 
         if extension_context.is_none()
-            && let Some(mut inventory) = plan.full_inventory.take()
+            && let Some(inventory) = plan.full_inventory.take()
         {
-            let declared = plan
-                .root
-                .iter()
-                .chain(plan.kinds.keys())
-                .chain(plan.owned.iter().map(|(_, _, id)| id));
-            let mut complete = plan.has_root();
-            for id in declared {
-                if !decoded.contains(id.as_str()) {
-                    complete = false;
-                    // A declaration also protects an identity whose row is
-                    // missing from a partial ConfigSave.
-                    if !inventory.contains(id) {
-                        inventory.insert(id.to_ascii_lowercase());
-                    }
-                }
-            }
+            let complete = plan.has_root()
+                && plan
+                    .root
+                    .iter()
+                    .chain(plan.kinds.keys())
+                    .chain(plan.owned.iter().map(|(_, _, id)| id))
+                    .all(|id| decoded.contains(id.as_str()));
             index.set_absent_targets(inventory, complete);
         }
 
@@ -2969,15 +2960,19 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn selected_palette_refuses_a_missing_style_before_publication() {
-        let owner = "11111111-2222-4333-8444-555555555555";
-        let target = "11111111-2222-4333-8444-666666666666";
+    pub(super) fn palette_tree(owner: &str, target: &str) -> Brace {
         let header = format!(
             r#"{{3,{{1,0,{owner}}},"Example",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
         );
         let wire = format!("{{1,{{0,{header},{{4,3,{{0,{target}}},3}}}},0}}");
-        let tree = parse_row(wire.as_bytes()).unwrap();
+        parse_row(wire.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn selected_palette_refuses_a_missing_style_before_publication() {
+        let owner = "11111111-2222-4333-8444-555555555555";
+        let target = "11111111-2222-4333-8444-666666666666";
+        let tree = palette_tree(owner, target);
         let rows = [descriptor_row(owner.to_owned(), &tree)];
         let selected = BTreeSet::from([owner.to_owned()]);
         for retain in [true, false] {

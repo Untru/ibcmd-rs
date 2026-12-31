@@ -77,7 +77,7 @@ pub struct NameIndex {
 
 #[derive(Debug)]
 struct AbsentTargets {
-    /// Stored UUIDs (including unreadable rows) and missing declarations.
+    /// Stored UUIDs, including unreadable rows.
     inventory: HashSet<String>,
     /// Every declared row decoded its own identity and generated types.
     name_pass_complete: bool,
@@ -202,7 +202,7 @@ impl NameIndex {
     }
 
     /// Take ownership of the full export's lowercase UUID inventory.
-    /// Only a complete pass can also rule out missing generated types.
+    /// Missing owners can hide both child identities and generated types.
     pub fn set_absent_targets(&mut self, inventory: HashSet<String>, name_pass_complete: bool) {
         self.absent_targets = Some(std::sync::Arc::new(AbsentTargets {
             inventory,
@@ -213,7 +213,11 @@ impl NameIndex {
     /// Called only after the ordinary name lookup missed.
     pub(crate) fn absent_object(&self, uuid: &str) -> Option<bool> {
         let targets = self.absent_targets.as_ref()?;
-        Some(!targets.inventory.contains(uuid) && !self.known_reference_id(uuid))
+        Some(
+            targets.name_pass_complete
+                && !targets.inventory.contains(uuid)
+                && !self.known_reference_id(uuid),
+        )
     }
 
     pub(crate) fn absent_type(&self, type_id: &str) -> bool {
