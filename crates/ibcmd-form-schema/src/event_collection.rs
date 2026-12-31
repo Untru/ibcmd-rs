@@ -32,9 +32,10 @@ impl FormEventCollectionSchema {
         Self::parse_native(fields, call_types, true)
     }
 
-    /// An unbound later event still occupies a complete handler/code pair.
-    pub fn empty_later_handler(field: &str) -> bool {
-        field.trim() == r#""""#
+    /// An unbound later event still occupies a complete handler/code pair. A
+    /// pair without a code is damage: skipping it would hide a live handler.
+    pub fn empty_later_handler(field: &str, code: &str) -> bool {
+        field.trim() == r#""""# && code.trim().parse::<u8>().is_ok()
     }
 
     fn parse_native(fields: &[&str], call_types: usize, stored: bool) -> Option<Self> {
@@ -77,7 +78,7 @@ impl FormEventCollectionSchema {
             let later_start = bindings.len();
             while at < end {
                 let code = at.checked_add(1)?;
-                if stored && Self::empty_later_handler(fields[at]) {
+                if stored && Self::empty_later_handler(fields[at], fields[code]) {
                     at += Self::EXTRA_WIDTH;
                     continue;
                 }
@@ -271,6 +272,8 @@ fn stored_empty_handlers_consume_pairs_without_using_a_live_slot() {
     );
     assert!(FormEventCollectionSchema::native(&record, 4).is_none());
     assert!(FormEventCollectionSchema::stored(&record[..11], 4).is_none());
+    record[9] = r#""D""#;
+    assert!(FormEventCollectionSchema::stored(&record, 4).is_none());
     record[8] = "C";
     record[9] = "1";
     assert!(FormEventCollectionSchema::stored(&record, 4).is_none());

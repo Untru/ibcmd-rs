@@ -483,8 +483,12 @@ pub struct ExtensionContext {
     /// The uuid of the md header of the extension's root object: the owner
     /// of the root's module and command-interface rows.
     root_header: Option<String>,
-    /// Converter refusals and adopted form event errors, by row name.
+    /// Why the ordinary converters printed nothing for a row, by row name.
     diagnostics: Mutex<BTreeMap<String, String>>,
+    /// Adopted forms whose stored events are missing from the written XML, by
+    /// row name. Apart from `diagnostics`: every form body row has one there,
+    /// because it carries no descriptor.
+    form_event_errors: Mutex<BTreeMap<String, String>>,
     /// The references the export resolved: type id -> `cfg:` name, and
     /// object id -> metadata reference. The projection prints values that
     /// were stored as ids with them.
@@ -550,6 +554,7 @@ impl ExtensionContext {
             packed_sha1: None,
             root_header: None,
             diagnostics: Mutex::default(),
+            form_event_errors: Mutex::default(),
             indexes: OnceLock::new(),
             compatibility: OnceLock::new(),
             base_provider: None,
@@ -604,11 +609,23 @@ impl ExtensionContext {
         self.base_indexes()?.compatibility_mode.as_deref()
     }
 
-    /// Remembers the first diagnostic for `row`.
+    /// Remembers why the converters printed nothing for `row`.
     pub(crate) fn note_diagnostic(&self, row: &str, text: String) {
         if let Ok(mut diagnostics) = self.diagnostics.lock() {
             diagnostics.entry(row.to_owned()).or_insert(text);
         }
+    }
+
+    /// Remembers that the form of `row` lost a stored event: the form pass
+    /// fails the entry and removes its outputs.
+    pub(crate) fn note_form_event_error(&self, row: &str, text: String) {
+        if let Ok(mut errors) = self.form_event_errors.lock() {
+            errors.insert(row.to_owned(), text);
+        }
+    }
+
+    fn form_event_error(&self, row: &str) -> Option<String> {
+        self.form_event_errors.lock().ok()?.get(row).cloned()
     }
 
     fn diagnostic(&self, row: &str) -> Option<String> {
@@ -2340,7 +2357,7 @@ fn adjust_form_files(
             continue;
         }
         if adopted.is_some()
-            && let Some(reason) = context.diagnostic(&entry.logical_name)
+            && let Some(reason) = context.form_event_error(&entry.logical_name)
         {
             bail!("{reason}");
         }

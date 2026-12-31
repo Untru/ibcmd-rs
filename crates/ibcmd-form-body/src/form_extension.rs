@@ -98,6 +98,7 @@ pub fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding>> {
             let flag = fields.get(at + 1)?;
             at += 2;
             if extra.is_empty() {
+                flag.trim().parse::<u8>().ok()?;
                 continue;
             }
             let later = later_event_code(code, flag, out.len() > later_start)?;

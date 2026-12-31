@@ -2712,7 +2712,7 @@ fn write_source_asset_inner(
                     {
                         // Check while the model is available. The extension pass
                         // fails the entry and removes all its recorded outputs.
-                        extension.note_diagnostic(file_name, format!("{error:#}"));
+                        extension.note_form_event_error(file_name, format!("{error:#}"));
                     }
                     diagnostics = extraction_diagnostics;
                     let form_write_started = Instant::now();

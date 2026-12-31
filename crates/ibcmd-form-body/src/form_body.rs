@@ -24604,7 +24604,10 @@ fn parse_form_schema_backed_event_record(
             else {
                 return Vec::new();
             };
-            if ibcmd_form_schema::FormEventCollectionSchema::empty_later_handler(handler_field) {
+            if ibcmd_form_schema::FormEventCollectionSchema::empty_later_handler(
+                handler_field,
+                flag,
+            ) {
                 metadata_start += 2;
                 continue;
             }
@@ -24757,7 +24760,10 @@ fn parse_child_event_bindings(
             else {
                 return None;
             };
-            if ibcmd_form_schema::FormEventCollectionSchema::empty_later_handler(handler_field) {
+            if ibcmd_form_schema::FormEventCollectionSchema::empty_later_handler(
+                handler_field,
+                flag,
+            ) {
                 index += 2;
                 continue;
             }
