@@ -82,7 +82,7 @@ templates and named variants.
 The 36 extra reads belong to the expanded inventory alone. The
 `--inventory historical` denominators stay at 4,243, 4,291 and 4,833
 (13,367 total, including the ten explicit zeros outside the dictionary).
-At fixture revision `013a6f95`, the expanded inventory selects 4,973,
+At fixture revision `060e58e4`, the expanded inventory selects 4,973,
 4,652 and 5,222 reads respectively. The 48 new owners on 8.3.27.2214
 add 359 reads. Two new forms on 8.5.1.1529 add two. These are selection
 counts. The original measurements below retain their own fixture revision.

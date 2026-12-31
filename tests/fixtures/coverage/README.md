@@ -18,7 +18,7 @@ Source probe refusal and native parity expectations remain in
 
 ## Stage 1 export baselines (#1646)
 
-For [fixtures 013a6f95](https://github.com/Untru/1c-fixtures/tree/013a6f953fc674483b0e4a6a40cc2a863ca383e9/coverage/8.3.27.2214),
+For [fixtures 060e58e4](https://github.com/Untru/1c-fixtures/tree/060e58e425112cdd7617afc71e125d96aad7ffc5/coverage/8.3.27.2214),
 converter `dc6680fe1` exported the platform CF of each set below on
 8.3.27.2214. The comparison against `native/` was byte-for-byte. Each
 combined tree matched all 2,707 files. Counts below include control cases
