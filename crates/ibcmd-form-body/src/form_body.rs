@@ -22654,7 +22654,7 @@ fn form_table_event_collection_is_valid(field: &str) -> bool {
     if count == 0 {
         return fields.len() == 3;
     }
-    parse_form_event_block(field).is_some()
+    ibcmd_form_schema::FormEventCollectionSchema::stored(&fields, crate::CALL_TYPES.len()).is_some()
 }
 
 fn form_table_child_owner_section_starts_at(fields: &[&str], index: usize) -> bool {
@@ -23798,7 +23798,8 @@ pub(super) fn parse_form_child_item_extended_tooltip(
                 .collect::<Vec<_>>()
         });
         let nested = normalized.as_deref().unwrap_or(&raw_nested);
-        if nested.get(5).map(|value| value.trim()) == Some("1") {
+        let discriminator = nested.get(5).map(|value| value.trim());
+        if discriminator == Some("1") {
             return None;
         }
         let identity = split_1c_braced_fields(nested.get(1)?.trim(), 0)?;
@@ -23840,10 +23841,10 @@ pub(super) fn parse_form_child_item_extended_tooltip(
         else {
             return Some(tooltip);
         };
-        let Some(schema) = FormExtendedTooltipSchema::from_raw_layout(
+        let Some(schema) = FormExtendedTooltipSchema::from_stored_layout(
             nested.first()?.trim(),
             nested.len(),
-            nested.get(5).map(|field| field.trim()),
+            discriminator,
             &options,
             &title,
             &event_fields,

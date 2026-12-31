@@ -23,6 +23,24 @@ impl FormEventCollectionSchema {
     const TAIL_WIDTH: usize = 3;
     const EXTRA_WIDTH: usize = 2;
     pub fn native(fields: &[&str], call_types: usize) -> Option<Self> {
+        Self::parse_native(
+            fields,
+            call_types,
+            call_types.min(Self::CHANGE_AND_VALIDATE),
+        )
+    }
+
+    /// A previously stored collection can also have a later binding with
+    /// code 3. Initial publication still requires the native layout.
+    pub fn stored(fields: &[&str], call_types: usize) -> Option<Self> {
+        Self::parse_native(
+            fields,
+            call_types,
+            call_types.min(Self::CHANGE_AND_VALIDATE + 1),
+        )
+    }
+
+    fn parse_native(fields: &[&str], call_types: usize, later_types: usize) -> Option<Self> {
         let n = fields.get(Self::COUNT)?.trim().parse::<usize>().ok()?;
         let head_end = Self::FIRST.checked_add(n.checked_mul(Self::HEAD_WIDTH)?)?;
         let mut at = head_end.checked_add(Self::NATIVE_SECTION_HEADER)?;
@@ -61,10 +79,7 @@ impl FormEventCollectionSchema {
             while at < end {
                 let code = at.checked_add(1)?;
                 let later = fields.get(code)?.trim().parse::<usize>().ok()?;
-                if later >= call_types
-                    || later >= Self::CHANGE_AND_VALIDATE
-                    || (change_and_validate && later != 1)
-                {
+                if later >= later_types || (change_and_validate && later != 1) {
                     return None;
                 }
                 bindings.push(FormEventHandlerSlots {
@@ -213,5 +228,6 @@ fn initial_admission_checks_later_event_call_types() {
     ];
     assert!(FormEventCollectionSchema::native(&record, 4).is_some());
     record[9] = "3";
+    assert!(FormEventCollectionSchema::stored(&record, 4).is_some());
     assert!(FormEventCollectionSchema::native(&record, 4).is_none());
 }

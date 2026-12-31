@@ -15213,6 +15213,10 @@ fn extended_tooltip_keeps_title_color_and_typed_click() {
     for (mode, slots) in [
         ("After", format!(r#"{click},"",1,0,{click},0,2,"Open",1"#)),
         ("Override", format!(r#"{click},"Open",1,0,{click},2,1"#)),
+        (
+            "ChangeAndValidate",
+            format!(r#"{click},"First",1,0,{click},0,2,"Open",3"#),
+        ),
     ] {
         let record = format!(
             r#"{{12,{{3,02023637-7868-4a5f-8576-835a76e0c9ba}},0,0,0,0,"Hint",{{1,1,{{"en","Tip"}}}},{{1,0}},1,0,0,2,2,{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,0,0}},1,{{5,0,0,3,0,{{1,{slots}}},{{3,0,{{255}}}},{{3,4,{{0}}}},{{3,0,{{0}},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}}}},0,1,2,{{1,{{1,1,{{"en","Tip"}}}},0}},0,0,1,0,0,1,0,3,3,0,0}}"#

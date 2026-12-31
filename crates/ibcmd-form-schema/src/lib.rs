@@ -2709,6 +2709,30 @@ impl FormExtendedTooltipSchema {
         title: &[&str],
         event_fields: &[&str],
     ) -> Option<Self> {
+        FormEventCollectionSchema::native(event_fields, 4)?;
+        Self::from_frame(wrapper, field_count, direct_discriminator, options, title)
+    }
+
+    /// Read a stored tooltip without imposing initial-publication rules.
+    pub fn from_stored_layout(
+        wrapper: &str,
+        field_count: usize,
+        direct_discriminator: Option<&str>,
+        options: &[&str],
+        title: &[&str],
+        event_fields: &[&str],
+    ) -> Option<Self> {
+        FormEventCollectionSchema::stored(event_fields, 4)?;
+        Self::from_frame(wrapper, field_count, direct_discriminator, options, title)
+    }
+
+    fn from_frame(
+        wrapper: &str,
+        field_count: usize,
+        direct_discriminator: Option<&str>,
+        options: &[&str],
+        title: &[&str],
+    ) -> Option<Self> {
         if !matches!(
             (
                 wrapper,
@@ -2730,8 +2754,7 @@ impl FormExtendedTooltipSchema {
                 Some("1"),
                 Some("0" | "1")
             )
-        ) || !Self::event_fields_are_exact(event_fields)
-        {
+        ) {
             return None;
         }
         Some(Self {
@@ -2781,10 +2804,6 @@ impl FormExtendedTooltipSchema {
             title_values_slot: 1,
             title_formatted_slot: 2,
         })
-    }
-
-    fn event_fields_are_exact(fields: &[&str]) -> bool {
-        FormEventCollectionSchema::native(fields, 4).is_some()
     }
 
     pub const fn width_slot(self) -> usize {
