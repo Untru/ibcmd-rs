@@ -6668,47 +6668,9 @@ fn native_embedded_chart(
     if close <= open {
         return Err(missing());
     }
-    let settings = native_chart_style_colours(&block[open..close], source);
-    let settings = settings.as_str();
-    if gantt {
-        crate::form_chart::format_form_embedded_gantt_chart(settings)
-    } else {
-        crate::form_chart::format_form_embedded_chart(settings)
-    }
-}
-
-/// The chart's `style:<name>` colours that name a style item of the
-/// configuration, spelled `0:<uuid>` the way the chart record stores them
-/// (`{3,3,{0,<uuid>}}`) and the exporter prints one it cannot name
-/// (Документооборот 3.0 `DataProcessors/ПротоколРаботыСотрудников`,
-/// `style:ПользовательВыбранный`). The platform's own styles stay as they are.
-fn native_chart_style_colours(settings: &str, source: Option<&dyn MetadataSource>) -> String {
-    let Some(source) = source else {
-        return settings.to_string();
-    };
-    let mut out = String::with_capacity(settings.len());
-    let mut rest = settings;
-    while let Some(at) = rest.find(">style:") {
-        let name_start = at + ">style:".len();
-        let Some(end) = rest[name_start..].find('<') else {
-            break;
-        };
-        let name = &rest[name_start..name_start + end];
-        out.push_str(&rest[..at + 1]);
-        match source.resolve_style_item_uuid(&format!("StyleItem.{name}")) {
-            Ok(uuid) => {
-                out.push_str("0:");
-                out.push_str(&uuid);
-            }
-            Err(_) => {
-                out.push_str("style:");
-                out.push_str(name);
-            }
-        }
-        rest = &rest[name_start + end..];
-    }
-    out.push_str(rest);
-    out
+    crate::form_chart::encode_form_chart(&block[open..close], gantt, |name| {
+        source?.resolve_style_item_uuid(name).ok()
+    })
 }
 
 /// A column's `<View>` and `<Edit>`, each the default tuple when absent.

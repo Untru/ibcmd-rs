@@ -166,6 +166,10 @@ pub struct InitialFormAttribute<'a> {
     pub columns: &'a [&'a str],
 }
 impl<'a> InitialFormAttribute<'a> {
+    pub const fn settings_slot(column_count: usize) -> usize {
+        14 + column_count
+    }
+
     pub fn from_raw(fields: &'a [&'a str]) -> Option<Self> {
         let [
             marker,
