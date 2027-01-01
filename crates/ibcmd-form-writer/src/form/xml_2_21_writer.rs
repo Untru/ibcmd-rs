@@ -64,6 +64,10 @@ pub(super) mod slots {
     // native field header precedes the kind-specific options on all 20 kinds.
     pub(crate) fn child_order(tag: &str) -> Option<Cow<'static, [&'static str]>> {
         let base = ibcmd_format_schema::form_xml_order::child_order_2_21(tag);
+        // The tooltip is a service owner outside the isolated slot sweeps.
+        if tag == "ExtendedTooltip" {
+            return ibcmd_form_schema::measured_order::modern(tag, base, ["Border"].into_iter());
+        }
         let Some(properties) = Build::V854.controls().get(tag) else {
             return base;
         };
@@ -925,6 +929,29 @@ mod tests {
             record: vec![Node::Leaf("0".to_owned()); 60],
             ..FormItemFactsV8_5_1::default()
         }
+    }
+
+    #[test]
+    fn auto_edit_follows_the_column_header_footer_and_required_mark() -> Result<()> {
+        let xml = concat!(
+            "<InputField>\r\n",
+            "\t<EditMode>EnterOnInput</EditMode>\r\n",
+            "\t<ShowInHeader>false</ShowInHeader>\r\n",
+            "\t<FooterDataPath>Rows</FooterDataPath>\r\n",
+            "\t<MarkRequiredComplete>true</MarkRequiredComplete>\r\n",
+            "\t<CellHyperlinkRepresentation>Show</CellHyperlinkRepresentation>\r\n",
+            "</InputField>"
+        );
+        let mut edits = XmlEdits::new(xml)?;
+        add_simple(&mut edits, 0, "AutoEditMode", "true")?;
+        assert_eq!(
+            edits.finish_with_order(slots::child_order)?,
+            xml.replace(
+                "\t<CellHyperlinkRepresentation>",
+                "\t<AutoEditMode>true</AutoEditMode>\r\n\t<CellHyperlinkRepresentation>"
+            )
+        );
+        Ok(())
     }
 
     #[test]

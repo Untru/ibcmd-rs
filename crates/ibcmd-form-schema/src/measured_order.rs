@@ -148,11 +148,12 @@ pub fn modern(
         _ if field => "ContextMenu",
         _ => "ExtendedTooltip",
     };
-    // Keep the known neighbouring options together when several are set.
-    // See native_order.rs for the table and group runs. The two modern
-    // sweeps place both scale properties before UseForFoldersAndItems.
+    // Both sweeps place the scales before UseForFoldersAndItems. The
+    // multi-property anchors come from the native 2.21 and 2.22 sibling
+    // census (form-slots-85.md). Keep 2.20's FIELD and rank unchanged.
     let additions: &[(&'static str, &str)] = match tag {
         "Form" => &[
+            ("ChildrenAlign", "AutoFillCheck"),
             ("CreateButtonsGroupPicture", anchor),
             ("Scale", anchor),
             ("ScaleVariant", anchor),
@@ -162,8 +163,16 @@ pub fn modern(
             ("OnMainServerUnavalableBehavior", "MobileDeviceTableType"),
             ("MaxCardHeight", anchor),
             ("CardBehaviorOnVerticalCompression", anchor),
+            ("BehaviorOnHorizontalCompression", anchor),
         ],
-        "Page" => &[("ChildItemsTitleLocation", "ShowTitle")],
+        "Page" => &[
+            ("GroupVerticalAlign", "Group"),
+            ("ChildItemsTitleLocation", "ShowTitle"),
+        ],
+        "Popup" => &[("Height", "ShapeRepresentation")],
+        "ExtendedTooltip" => &[("MaxHeight", "Title")],
+        "GanttChartField" => &[("Table", "Events")],
+        "PDFDocumentField" => &[("ViewStatusAddition", "Events")],
         "UsualGroup" => &[
             ("ChildItemsTitleLocation", "ShowLeftMargin"),
             ("BackPictureEffect", "Hyperlink"),
@@ -180,6 +189,13 @@ pub fn modern(
         if !order.contains(&name) {
             insert_before(&mut order, anchor, name);
         }
+    }
+    if field {
+        order.retain(|&name| name != "AutoEditMode");
+        let mark = order
+            .iter()
+            .position(|&name| name == "MarkRequiredComplete")?;
+        order.insert(mark + 1, "AutoEditMode");
     }
     Some(Cow::Owned(order))
 }
