@@ -1565,10 +1565,10 @@ pub fn audit_native_form_writer(root: &Path, bodies: &Path) -> Result<NativeForm
                 // go into the record. The writer needs the directory to read
                 // them from.
                 let items_root = path.with_file_name("Form").join("Items");
-                // Diagnostic: the 8.3.27 reading of a 2.21 form, mirrored
+                // Diagnostic: the 8.3.27 reading of an 8.5 form, mirrored
                 // under `IBCMD_RS_WRITE_X20_DIR` by the form's relative path.
                 if let Some(dir) = std::env::var_os("IBCMD_RS_WRITE_X20_DIR")
-                    && crate::mssql_dump::is_xml_2_21_form(&form_xml)
+                    && crate::mssql_dump::writes_8_5_layout(&form_xml)
                     && let Ok(text) = std::str::from_utf8(&form_xml)
                 {
                     let target = Path::new(&dir).join(&relative);

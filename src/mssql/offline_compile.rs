@@ -848,6 +848,120 @@ use ibcmd_form_writer::adopted_form;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn form_patch_checks_stored_roots_and_reuses_unresolved_storage() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("form-root-patch");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        std::fs::create_dir_all(form.parent().unwrap())?;
+        let id = "aaaaaaaa-0000-4000-8000-000000000001";
+        let key = format!("{id}.0");
+        let stage = |version: &str, base: Vec<u8>, source: &str| -> anyhow::Result<Vec<u8>> {
+            let descriptor = format!(
+                r#"<MetaDataObject version="{version}"><CommonForm uuid="{id}"><Properties>
+                <Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
+            );
+            std::fs::write(&metadata, &descriptor)?;
+            std::fs::write(&form, source)?;
+            let session = super::session::Session::new(&root, [(key.clone(), base)].into());
+            let xml = descriptor.as_bytes();
+            let rows = session.run(|| {
+                super::prepare_form_body_row(
+                    &crate::sql::SqlExec::detached(super::DETACHED),
+                    super::OFFLINE_DATABASE,
+                    &metadata,
+                    xml,
+                    &super::parse_simple_metadata_xml_properties(xml)?,
+                    None,
+                    &super::mssql_compile_axes_from_metadata_xml(xml)?,
+                    None,
+                )
+            })?;
+            crate::module_blob::inflate_raw(&rows[0].blob)
+        };
+        let source =
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ReadOnly>true</ReadOnly></Form>"#;
+        let minimal = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"/>"#;
+        let first = ibcmd_form_writer::pack_new_form_2_22(minimal.as_bytes(), None, None, None)?;
+        let expected = crate::module_blob::inflate_raw(&first.blob)?;
+        assert_eq!(stage("2.22", first.blob.clone(), minimal)?, expected);
+        assert!(stage("2.22", first.blob, source).is_err());
+
+        // Keep the command count explicit so the slot check can distinguish
+        // an empty command list from an unreadable envelope.
+        let partial = |marker: &str| {
+            let plain = format!(
+                r#"{{4,{{{marker},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}},"stored",{{0}},{{0}},{{0,0}},{{0}},{{0}},0,0}}"#
+            );
+            crate::module_blob::deflate_raw(plain.as_bytes())
+        };
+        let xml = ibcmd_form_writer::form::load_8_5_1::form_with_descriptor_version(
+            source.as_bytes(),
+            Some("2.21"),
+        )?;
+        for marker in ["48", "59", "99"] {
+            let base = partial(marker)?;
+            let patched =
+                crate::module_blob::pack_form_body_blob_from_form_xml_with_source_and_assets(
+                    &base, &xml, None, None, None,
+                )?;
+            let expected = format!(
+                r#"{{4,{{{marker},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}},"stored",{{0}},{{0}},{{0,0}},{{0}},{{0}},0,0}}"#
+            );
+            assert_eq!(
+                crate::module_blob::inflate_raw(&patched.blob)?.as_slice(),
+                expected.as_bytes()
+            );
+
+            // The range writer can edit ReadOnly in isolation. Staging also
+            // needs a recognized root to exclude hidden handler bindings.
+            let updated = stage("2.21", base, source);
+            if marker == "59" {
+                assert_eq!(updated?.as_slice(), expected.as_bytes());
+            } else {
+                let error = updated.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cannot compile implicit handler slots")
+                );
+            }
+        }
+        let error = stage("2.22", partial("48")?, source).unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("stored Form root 48"), "{reason}");
+        assert!(reason.contains("base-free"), "{reason}");
+        for marker in ["59", "99"] {
+            let error = stage("2.22", partial(marker)?, source).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("stored Form root"),
+                "{error:#}"
+            );
+        }
+
+        // The native writer needs a resolver even for a bare storage UUID.
+        // A range patch can retain that binding and change only ReadOnly.
+        let context = super::MetadataSourceContext::new(root.to_path_buf());
+        let pack = |xml: &str| {
+            crate::module_blob::pack_native_form_body_blob(
+                xml.as_bytes(),
+                Some(b"stored"),
+                Some(&context),
+                None,
+            )
+        };
+        let original = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+            <SettingsStorage>bbbbbbbb-0000-4000-8000-000000000002</SettingsStorage>
+            <ReadOnly>false</ReadOnly><AutoCommandBar name="Bar" id="-1"/></Form>"#;
+        let edited = original.replace("false", "true");
+        let base = pack(original)?;
+        let expected = pack(&edited)?;
+        assert_ne!(base.blob, expected.blob);
+        let updated = stage("2.21", base.blob, &edited)?;
+        assert_eq!(updated, crate::module_blob::inflate_raw(&expected.blob)?);
+        Ok(())
+    }
+
+    #[test]
     fn offline_extension_update_compiles_adopted_form_role_and_schema_together()
     -> anyhow::Result<()> {
         const CHILD: &str = "IBCMD_TEST_ADOPTED_FORM_WITHOUT_BODY_CHILD";
