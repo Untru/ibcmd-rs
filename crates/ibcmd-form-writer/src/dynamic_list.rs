@@ -1501,12 +1501,29 @@ pub(crate) mod available {
         reference: &str,
         projected: &BTreeSet<String>,
         extensions: bool,
+        sections: &[(String, String)],
     ) -> Option<BTreeSet<String>> {
         let (kind, name) = reference.split_once('.')?;
         let table = object(xml, kind)?;
         let props = children(&table, "Properties")?;
         if scalar(&props, "Name")? != name {
             return None;
+        }
+        if !sections.is_empty() {
+            if !matches!(kind, CATALOG | DOCUMENT) {
+                return None;
+            }
+            let mut declared = BTreeSet::new();
+            for (tag, raw) in children(&table, "ChildObjects")? {
+                if tag == schema::SECTION {
+                    let section = direct_children(inner_of(&raw)?).ok()?;
+                    let props = children(&section, "Properties")?;
+                    declared.insert(scalar(&props, "Name")?);
+                }
+            }
+            if sections.iter().any(|(_, name)| !declared.contains(name)) {
+                return None;
+            }
         }
         let mut keys = BTreeSet::new();
         match kind {
@@ -1553,6 +1570,9 @@ pub(crate) mod available {
         decl: &Declarations,
     ) -> Option<BTreeSet<String>> {
         let implicit = query.implicit_results()?;
+        if !query.stars().is_empty() {
+            return None;
+        }
         let mut fields = query.aliases().clone();
         let (alias, pairs) = if reference.is_empty() {
             if fields
@@ -1577,6 +1597,13 @@ pub(crate) mod available {
             }
             (Some(main_alias(query, reference)?.to_lowercase()), pairs)
         };
+        if query
+            .section_stars()
+            .iter()
+            .any(|(owner, _)| alias.as_ref() != Some(&owner.to_lowercase()))
+        {
+            return None;
+        }
         let mut projected = BTreeSet::new();
         for (owner, field, result) in query.plain_path_occurrences() {
             if schema::presentation_token(field) {
@@ -1607,7 +1634,13 @@ pub(crate) mod available {
         }
         fields.retain(|field| !decl.hidden.contains(field));
         if !reference.is_empty() {
-            for key in missing_keys(xml, reference, &projected, query.has_extensions())? {
+            for key in missing_keys(
+                xml,
+                reference,
+                &projected,
+                query.has_extensions(),
+                query.section_stars(),
+            )? {
                 let local = pairs.iter().find(|(_, en)| *en == key).map(|(ru, _)| *ru);
                 let name = local.filter(|ru| decl.named.contains(*ru)).unwrap_or(&key);
                 if local.is_some_and(|ru| fields.contains(ru)) || !fields.insert(name.to_owned()) {

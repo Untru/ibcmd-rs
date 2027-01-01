@@ -9662,9 +9662,15 @@ pub struct FormDynamicListQuerySelection {
     implicit_results: Option<BTreeSet<String>>,
     has_extensions: bool,
     parameter_group: Option<bool>,
+    section_stars: Vec<(String, String)>,
 }
 
 impl FormDynamicListQuerySelection {
+    #[doc(hidden)]
+    pub fn section_stars(&self) -> &[(String, String)] {
+        &self.section_stars
+    }
+
     /// Whether a failed field search also visits the query parameters.
     #[doc(hidden)]
     pub fn parameter_group(&self) -> Option<bool> {
@@ -10329,7 +10335,9 @@ fn parse_form_dynamic_list_query_selection_projected(
             [_, .., keyword, name]
                 if is_1c_query_keyword(keyword, Q_AS) && is_1c_query_ident(name)
         );
-        if let Some(implicit) = &mut selection.implicit_results {
+        if let Some(implicit) = &mut selection.implicit_results
+            && result.as_deref() != Some(automatic_list::STAR)
+        {
             let plain = matches!(
                 item.as_slice(),
                 [owner, dot, field]
@@ -10390,8 +10398,14 @@ fn parse_form_dynamic_list_query_selection_projected(
                     && is_1c_query_ident(&item[0])
                     && is_1c_query_ident(&item[2]) =>
             {
-                selection.aliases.insert(item[2].clone());
+                let unique = selection.aliases.insert(item[2].clone());
                 if diagnostic_projection {
+                    if !unique {
+                        selection.implicit_results = None;
+                    }
+                    selection
+                        .section_stars
+                        .push((item[0].clone(), item[2].clone()));
                     selection.unclassified_selection_expression_count += 1;
                 }
             }

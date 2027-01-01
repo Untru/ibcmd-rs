@@ -299,3 +299,37 @@ fn calculated_fields_are_searched_before_physical_fields_in_both_orders() {
     let duplicate = super::direct_children(&field("Z").repeat(2)).unwrap();
     assert!(Declarations::read(&duplicate).is_none());
 }
+
+#[test]
+fn a_section_star_contributes_one_outer_name() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let xml = "<MetaDataObject><Catalog><Properties><Name>Probe</Name>\
+               <Hierarchical>false</Hierarchical><Owners/></Properties>\
+               <ChildObjects><TabularSection><Properties><Name>Lines</Name></Properties>\
+               <ChildObjects><Attribute><Properties><Name>Amount</Name></Properties></Attribute>\
+               </ChildObjects></TabularSection></ChildObjects></Catalog></MetaDataObject>";
+    let fields = |star: &str| {
+        let query = parse(&format!(
+            "ВЫБРАТЬ T.Ссылка КАК X, {star}, 1 КАК Z, 1 КАК Я ИЗ Справочник.Probe КАК T"
+        ))?;
+        projection(&query, "Catalog.Probe", xml, &Declarations::default())
+    };
+    let paths = ["Rows.Z", "Rows.Я", "~Rows.Absent"]
+        .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+    let map = FieldMap::from_search_fields(
+        fields("T.Lines.*").unwrap(),
+        &paths,
+        Some(false),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        map.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [4, 8, 12]
+    );
+    for bad in ["T.*", "U.Lines.*", "T.Unknown.*", "T.Lines.*, T.Lines.*"] {
+        assert!(fields(bad).is_none());
+    }
+}
