@@ -214,7 +214,89 @@ fn a_missing_subsystem_interface_blocks_streamed_overwrite_and_sync() -> anyhow:
         }
         assert_eq!(common::files(&out), before);
     }
+    // Missing files remain fatal even without an optional strict gate.
+    let fresh = temp.join("diagnostics");
+    let output = run_dump(
+        &rows,
+        &fresh,
+        &["--collect-all-source-asset-diagnostics".as_ref()],
+    );
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&fs::read(fresh.join("manifest.json"))?)?;
+    let failed = report["tables"][0]["failed_rows"].as_array().unwrap();
+    for body in [&id, &help] {
+        assert!(failed.iter().any(|row| row["file_name"] == body.as_str()));
+    }
     Ok(())
+}
+
+fn candidate_manifest(dir: &Path, output: &std::process::Output) -> Value {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let candidate = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".ibcmd-diagnostics-")
+        })
+        .unwrap_or_else(|| panic!("missing candidate manifest: {stderr}"))
+        .join("manifest.json");
+    assert!(stderr.contains("Candidate manifest"), "{stderr}");
+    serde_json::from_slice(&fs::read(candidate).unwrap()).unwrap()
+}
+
+#[test]
+fn collect_all_reports_the_withheld_form_before_refusing_publication() {
+    let temp = common::temp_dir("streamed-collect-all");
+    let rows = temp.join("rows");
+    rows_of(&fixture("external/export_notes/withheld_form.cf"), &rows);
+    for existing in [false, true] {
+        let out = temp.join(if existing { "previous" } else { "fresh" });
+        if existing {
+            put(&out, "manifest.json", "previous manifest");
+            put(&out, "Configuration.xml", "previous tree");
+        }
+        let before = common::files(&out);
+        let output = run_dump(
+            &rows,
+            &out,
+            &[
+                "--overwrite".as_ref(),
+                "--inflate".as_ref(),
+                "--require-complete-source-assets".as_ref(),
+                "--collect-all-source-asset-diagnostics".as_ref(),
+            ],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            error.contains("strict full source asset check failed"),
+            "{error}"
+        );
+        assert!(error.contains("Form.xml withheld"), "{error}");
+        let report = if existing {
+            assert_eq!(common::files(&out), before);
+            candidate_manifest(&temp, &output)
+        } else {
+            serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap()
+        };
+        let table = &report["tables"][0];
+        assert!(table["metadata_root_inventory"]["entries"].is_array());
+        let failures = table["failed_rows"].as_array().unwrap();
+        assert!(failures.iter().any(|row| {
+            let message = row["message"].as_str().unwrap();
+            message.contains("Form.xml withheld") && message.contains("choice_list")
+        }));
+        assert!(
+            report["source_assets"]["affected_assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["code"].as_str().unwrap().contains("choice_list"))
+        );
+    }
 }
 
 #[test]

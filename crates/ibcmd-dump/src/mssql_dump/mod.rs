@@ -1128,6 +1128,8 @@ struct MssqlDumpTableManifest {
     source_assets: SourceAssetCompletenessReport,
     metadata_root_inventory: RootMetadataInventoryReport,
     rows: Vec<MssqlDumpRowManifest>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failed_rows: Vec<FailedDumpRow>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2038,6 +2040,7 @@ fn dump_config_inner(
 
     let mut reports = Vec::new();
     let mut manifest_tables = Vec::new();
+    let mut missing_files = Vec::new();
     let mut warnings = Vec::new();
     let mut total_timings = MssqlDumpTimingReport::default();
     let mut incremental_summary = None;
@@ -2154,12 +2157,14 @@ fn dump_config_inner(
             timings: dumped.timings.clone(),
         });
         total_timings.add_assign(&dumped.timings);
+        missing_files.extend(dumped.failed_rows.iter().map(|row| row.message.clone()));
         if write_manifest {
             manifest_tables.push(MssqlDumpTableManifest {
                 table: table.to_string(),
                 source_assets: dumped.source_assets,
                 metadata_root_inventory: dumped.metadata_root_inventory,
                 rows: dumped.rows,
+                failed_rows: dumped.failed_rows,
             });
         }
     }
@@ -2197,6 +2202,7 @@ fn dump_config_inner(
             args.require_complete_root_metadata,
             &source_assets,
             args.require_complete_source_assets,
+            missing_files,
         )
     } else {
         source_assets
@@ -2512,8 +2518,8 @@ fn ensure_collect_all_strict_gates(
     require_complete_root_metadata: bool,
     source_assets: &SourceAssetCompletenessReport,
     require_complete_source_assets: bool,
+    mut failures: Vec<String>,
 ) -> Result<()> {
-    let mut failures = Vec::new();
     if require_complete_root_metadata {
         let root_result = root_metadata_inventory
             .ok_or_else(|| anyhow!("current Config root metadata report is missing"))
@@ -2567,7 +2573,7 @@ mod collect_all_strict_gate_tests {
         )]);
         source.finish_inventory(SourceAssetCompletenessScope::Full, true, 1);
 
-        let error = ensure_collect_all_strict_gates(Some(&root), true, &source, true)
+        let error = ensure_collect_all_strict_gates(Some(&root), true, &source, true, Vec::new())
             .unwrap_err()
             .to_string();
 
@@ -2589,7 +2595,7 @@ mod collect_all_strict_gate_tests {
         let mut source = SourceAssetCompletenessReport::default();
         source.finish_inventory(SourceAssetCompletenessScope::Full, true, 0);
 
-        ensure_collect_all_strict_gates(Some(&root), true, &source, true).unwrap();
+        ensure_collect_all_strict_gates(Some(&root), true, &source, true, Vec::new()).unwrap();
     }
 }
 
@@ -3678,6 +3684,7 @@ struct DumpedTable {
     incremental: Option<incremental::IncrementalExportSummary>,
 }
 
+#[derive(Debug, Serialize)]
 struct FailedDumpRow {
     file_name: String,
     message: String,
@@ -7135,7 +7142,7 @@ fn dump_table_rows_streamed(
             }
         }
     }
-    if !failed_rows.is_empty() {
+    if !failed_rows.is_empty() && (!collect_all_source_asset_diagnostics || incremental.is_some()) {
         let messages = failed_rows
             .iter()
             .map(|row| row.message.as_str())
@@ -7144,7 +7151,9 @@ fn dump_table_rows_streamed(
     }
     drop(context);
     output.drain()?;
-    if generate_config_dump_info {
+    // Keep the candidate diagnostics, but never checkpoint or publish a
+    // partial tree while the caller is still assembling the manifest.
+    if generate_config_dump_info && failed_rows.is_empty() {
         let started = Instant::now();
         let mut emitted_source_asset_paths = BTreeMap::<String, PathBuf>::new();
         for manifest in &manifests {
@@ -7210,7 +7219,7 @@ fn dump_table_rows_streamed(
     Ok(DumpedTable {
         skipped_warnings,
         rows: manifests,
-        failed_rows: Vec::new(),
+        failed_rows,
         configuration_id: None,
         binary_bytes,
         inflated_rows,
