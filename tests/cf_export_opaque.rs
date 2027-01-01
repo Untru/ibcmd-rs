@@ -372,6 +372,73 @@ fn unrecognized_body_warns_by_default_and_fails_in_strict_mode() {
 }
 
 #[test]
+fn external_objects_warn_about_unknown_rows_and_protect_strict_overwrites() {
+    use ibcmd_core::artifact::StorageProfileId;
+    use ibcmd_module_blob::deflate_raw;
+
+    let temp = TempDirectory::new();
+    for (folder, extension) in [("test_processor", "epf"), ("test_report", "erf")] {
+        let fixture = common::fixture(folder);
+        let file = fs::File::open(fixture.join(format!("input.{extension}"))).unwrap();
+        let archive = ibcmd_cf::archive::decode_packed_archive(
+            file,
+            ResourceLimits::default(),
+            StorageProfileId::parse("storage:cf-cli").unwrap(),
+        )
+        .unwrap();
+        let mut entries = archive
+            .entries()
+            .iter()
+            .filter(|entry| entry.name() != "versions")
+            .map(|entry| (entry.name().to_owned(), entry.payload().to_vec()))
+            .collect::<Vec<_>>();
+        entries.push((OPAQUE.to_owned(), deflate_raw(b"unknown").unwrap()));
+        let names = entries
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        let inventory = ibcmd_rs::metadata_model::root::versions_row(&names, || {
+            uuid::Uuid::new_v4().to_string()
+        });
+        entries.push(("versions".to_owned(), deflate_raw(&inventory).unwrap()));
+        let elements = entries
+            .into_iter()
+            .map(|(name, data)| Format15Element::named(&name, Some(data)))
+            .collect();
+        let input = temp.0.join(format!("unknown.{extension}"));
+        fs::write(
+            &input,
+            write_format15_to_vec(&Format15Document::new(7, elements)).unwrap(),
+        )
+        .unwrap();
+        let tree = temp.0.join(extension);
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("old"), "old").unwrap();
+        let output = run(&input, &tree, "2.20", &["--overwrite"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(OPAQUE) && stderr.contains("warning"),
+            "{stderr}"
+        );
+        let report = success(output);
+        let rows = report["export"]["storage"]["entries"].as_array().unwrap();
+        let extra = rows
+            .iter()
+            .find(|row| row["logical_name"] == OPAQUE)
+            .unwrap();
+        assert_eq!(extra["warning"], "unknown_storage_row");
+        common::assert_tree_eq(&fixture.join("expected"), &tree);
+        fs::write(tree.join("keep"), "original").unwrap();
+        let before = common::files(&tree);
+        refused(
+            run(&input, &tree, "2.20", &["--overwrite", "--fail-on-opaque"]),
+            OPAQUE,
+        );
+        assert_eq!(common::files(&tree), before);
+    }
+}
+
+#[test]
 fn an_unrouted_companion_names_its_declared_owner() {
     let temp = TempDirectory::new();
     let input = temp.0.join("body.cf");

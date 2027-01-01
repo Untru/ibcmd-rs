@@ -3082,7 +3082,7 @@ impl DumpRowContext<'_> {
             row.omission_identity = Some(self.row_identity(id));
             let diagnosis = diagnostics.get(id).map(String::as_str);
             let miss = discovery.get(id).map(String::as_str);
-            self.classify_omission(row, templates, diagnosis, miss);
+            self.classify_omission(row, source, templates, diagnosis, miss);
         } else if !dumped.source_assets.affected_assets.is_empty() {
             row.omission_identity = Some(self.row_identity(id));
         }
@@ -3093,6 +3093,7 @@ impl DumpRowContext<'_> {
     fn classify_omission(
         &self,
         row: &mut MssqlDumpRowManifest,
+        source: SourceOrigin<'_>,
         templates: &BTreeMap<String, TemplateSourceReference>,
         diagnostic: Option<&str>,
         discovery: Option<&str>,
@@ -3133,10 +3134,17 @@ impl DumpRowContext<'_> {
             || self.refused_output_paths.module_text.contains_key(id)
         {
             row.omission_failure = Some("required source file not written".to_owned());
-        } else if let Some(root) = self
-            .model_export
-            .and_then(model_export::ModelExport::configuration_id)
-        {
+        } else {
+            let root = self
+                .model_export
+                .and_then(model_export::ModelExport::configuration_id);
+            // The external adapter sets the qualified owner only after
+            // decoding the main row and requires its XML before publication.
+            let external = matches!(source, SourceOrigin::External(refs)
+                if refs.external_help_owner.is_some());
+            if root.is_none() && !external {
+                return;
+            }
             row.warning = Some(
                 if declared.is_none()
                     && eds.is_none()
@@ -3146,7 +3154,7 @@ impl DumpRowContext<'_> {
                         .is_some_and(|row| row.header.is_some())
                 {
                     "orphan_descriptor"
-                } else if (root == owner || self.configuration_module_groups.contains(owner))
+                } else if (root == Some(owner) || self.configuration_module_groups.contains(owner))
                     && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
                 {
                     UNRESOLVED_PARENT_BODY
