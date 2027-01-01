@@ -46,16 +46,12 @@ mod measured_slots {
     pub(super) fn check_patch(item: &FormXmlChildItem, top: bool) -> Result<()> {
         use ibcmd_form_schema::FormControlKind;
         for name in item.scalars.keys() {
-            if form_slots::requires_native_writer(&item.tag, name, top) {
+            if form_slots::requires_native_writer(&item.tag, name) {
                 return Err(anyhow!("cannot patch {}.{name} in this layout", item.tag));
             }
         }
-        if !(top
-            && matches!(
-                FormControlKind::from_xml_tag(&item.tag),
-                Some(FormControlKind::Button | FormControlKind::Table)
-            ))
-        {
+        let kind = FormControlKind::from_xml_tag(&item.tag);
+        if kind != Some(FormControlKind::Table) && !(top && kind == Some(FormControlKind::Button)) {
             for &(name, _) in form_slots::supplements(&item.tag) {
                 if item.scalars.contains_key(name)
                     || item.localized.contains_key(name)
@@ -20606,10 +20602,41 @@ fn patch_table_measured_properties(
     })
     .is_none()
     {
-        if !Template::matches_layout(&raw) {
-            return Err(anyhow!("unsupported stored Table layout {:?}", raw.first()));
+        use ibcmd_form_schema::FormTableTemplate73;
+        let layout = raw.first().copied().unwrap_or("missing");
+        let unsupported = |name: &str| {
+            anyhow!(
+                "cannot patch Table.{name} on {} in layout {layout} ({} members)",
+                item.name,
+                raw.len()
+            )
+        };
+        let template = FormTableTemplate73::recognize(&raw);
+        if template.is_none() && !Template::matches_layout(&raw) {
+            return Err(unsupported(
+                item.scalars.keys().next().map_or("record", String::as_str),
+            ));
         }
-        measured_slots::check_patch(item, false)?;
+        for name in [
+            "RefreshRequest",
+            "MinWidth",
+            "OnMainServerUnavalableBehavior",
+        ] {
+            if item.scalars.contains_key(name) {
+                return Err(unsupported(name));
+            }
+        }
+        if let Some(kind) = template {
+            for (name, value) in &item.scalars {
+                if !kind.supports(name, value)
+                    || ibcmd_schema::form_slots::property(&item.tag, name)
+                        .is_some_and(|spec| spec.bag_key.is_some())
+                {
+                    return Err(unsupported(name));
+                }
+            }
+            return Ok(false);
+        }
         for (property, value) in [
             (
                 Template::UseAlternationRowColor,
@@ -20719,11 +20746,12 @@ fn form_layout_table_raw_slot(
     fields: &[Range<usize>],
     resolve_slot: impl FnOnce(FormTableSchema, &[&str]) -> Option<usize>,
 ) -> Option<usize> {
-    let wrapper = fields.first().map(|range| text[range.clone()].trim())?;
-    let raw_fields = fields
+    let mut raw_fields = fields
         .iter()
         .map(|range| &text[range.clone()])
         .collect::<Vec<_>>();
+    FormTableSchema::normalize_patch_revision(&mut raw_fields);
+    let wrapper = raw_fields.first()?.trim();
     let conditional_schema =
         if FormTableSchema::from_raw_layout(wrapper, "Table", &raw_fields).is_some() {
             None
@@ -21010,7 +21038,7 @@ fn patch_form_layout_child_item_entry(
         replacements.push((tooltip_range, tooltip));
     }
     if item.tag == "Table" {
-        // Only a validated short template may enter the fixed fallback below.
+        // The fixed fallback belongs only to the recognized patch templates.
         let full_table = patch_table_measured_properties(text, fields, item, &mut replacements)?;
         if !full_table {
             if let Some(representation) = &item.table_representation
@@ -21073,8 +21101,11 @@ fn patch_form_layout_child_item_entry(
                 initial_list_view.raw_code().to_string(),
             ));
         }
+        let binding =
+            form_layout_table_raw_slot(text, fields, |schema, _| Some(schema.data_path_slot()))
+                .unwrap_or_else(|| FormTableSchema.data_path_slot());
         if let Some(data_path) = &item.data_path
-            && let Some(data_path_range) = fields.get(11)
+            && let Some(data_path_range) = fields.get(binding)
             && text[data_path_range.clone()].trim_start().starts_with('{')
             && let Some(data_path_ref) = form_attribute_data_path_replacement(
                 &text[data_path_range.clone()],
@@ -21222,18 +21253,32 @@ fn patch_form_layout_child_item_entry(
                 text,
                 fields,
                 TableBagKey::AllowGettingCurrentRowUrl,
-            )
-            .filter(|range| is_complete_stored_form_property_bag_bool(&text[range.clone()]))
-            .ok_or_else(|| anyhow!("missing or invalid Table.AllowGettingCurrentRowURL"))?;
-            replacements.push((
-                url_range.clone(),
-                if allow_getting_current_row_url {
-                    r#"{"B",1}"#
-                } else {
-                    r#"{"B",0}"#
+            );
+            if let Some(range) = url_range {
+                if !is_complete_stored_form_property_bag_bool(&text[range.clone()]) {
+                    return Err(anyhow!(
+                        "invalid Table.AllowGettingCurrentRowURL on {} in layout {wrapper}",
+                        item.name
+                    ));
                 }
-                .to_string(),
-            ));
+                replacements.push((
+                    range,
+                    format!(r#"{{"B",{}}}"#, u8::from(allow_getting_current_row_url)),
+                ));
+            } else if !(full_table
+                && allow_getting_current_row_url
+                && form_layout_table_property_bag_value_range(
+                    text,
+                    fields,
+                    TableBagKey::AutoRefresh,
+                )
+                .is_some_and(|range| is_complete_stored_form_property_bag_bool(&text[range])))
+            {
+                return Err(anyhow!(
+                    "missing Table.AllowGettingCurrentRowURL on {} in layout {wrapper}",
+                    item.name
+                ));
+            }
         }
     }
     let long_button =
@@ -22186,22 +22231,18 @@ fn form_layout_direct_child_items_span(
     fields: &[Range<usize>],
 ) -> Option<FormLayoutDirectChildItemsSpan> {
     let wrapper = fields.first().map(|range| text[range.clone()].trim())?;
-    let item_type = fields.get(5).map(|range| text[range.clone()].trim());
-    let (count_index, first_uuid_index) = if (wrapper == "22"
-        && form_layout_usual_group_extended_options_range(text, fields).is_some())
-        || (wrapper == "22"
-            && item_type == Some("9")
-            && form_layout_direct_child_items_span_at(text, fields, 21, 22).is_some())
-        || (wrapper == "22"
-            && matches!(item_type, Some("3" | "4"))
-            && form_layout_direct_child_items_span_at(text, fields, 21, 22).is_some())
-    {
-        (21, 22)
-    } else if matches!(wrapper, "22" | "73") {
-        (10, 11)
-    } else {
-        return None;
-    };
+    let raw: Vec<_> = fields
+        .iter()
+        .map(|range| text[range.clone()].trim())
+        .collect();
+    let (count_index, first_uuid_index) =
+        if let Some(pair) = ibcmd_form_schema::group_child_pairs(wrapper, &raw) {
+            pair
+        } else if matches!(wrapper, "22" | "73") {
+            (10, 11)
+        } else {
+            return None;
+        };
     form_layout_direct_child_items_span_at(text, fields, count_index, first_uuid_index)
 }
 
@@ -22213,7 +22254,7 @@ fn form_layout_direct_child_items_span_at(
 ) -> Option<FormLayoutDirectChildItemsSpan> {
     let count_range = fields.get(count_index)?.clone();
     let count = text[count_range.clone()].trim().parse::<usize>().ok()?;
-    if fields.len() < first_uuid_index + count * 2 {
+    if fields.len() < first_uuid_index.checked_add(count.checked_mul(2)?)? {
         return None;
     }
     for index in 0..count {
@@ -22781,7 +22822,7 @@ fn collect_form_layout_table_ids_by_name(
 ) -> Result<()> {
     let fields = scan_braced_fields(text, 0)?;
     let wrapper = fields.first().map(|range| text[range.clone()].trim());
-    if matches!(wrapper, Some("73" | "55"))
+    if wrapper.is_some_and(FormTableSchema::is_table_wrapper)
         && let Some(identity_range) = fields.get(1)
         && let Ok(identity) = scan_braced_fields(text, identity_range.start)
         && let Some(id) = identity
@@ -22808,7 +22849,7 @@ fn collect_form_layout_table_column_ids_by_name(
 ) -> Result<()> {
     let fields = scan_braced_fields(text, 0)?;
     let wrapper = fields.first().map(|range| text[range.clone()].trim());
-    if matches!(wrapper, Some("73" | "55"))
+    if wrapper.is_some_and(FormTableSchema::is_table_wrapper)
         && let Some(table_name) =
             wrapper.and_then(|wrapper| form_layout_child_item_name(text, wrapper, &fields))
     {
@@ -22968,14 +23009,12 @@ fn form_layout_table_property_bag_value_range(
         })?;
         return fields.get(index).cloned();
     }
-    let key = key.key();
-    fields.windows(2).find_map(|window| {
-        let key_range = &window[0];
-        let value_range = &window[1];
-        (text[key_range.clone()].trim() == key
-            && text[value_range.clone()].trim_start().starts_with('{'))
-        .then(|| value_range.clone())
-    })
+    let raw: Vec<_> = fields
+        .iter()
+        .map(|range| text[range.clone()].trim())
+        .collect();
+    let slot = ibcmd_form_schema::FormTableTemplateProperty::value_slot(&raw, key.key())?;
+    fields.get(slot).cloned()
 }
 
 fn is_form_property_bag_number_value(value: &str) -> bool {
@@ -23038,8 +23077,7 @@ fn form_layout_child_item_tag(
     fields: &[Range<usize>],
 ) -> Option<&'static str> {
     use ibcmd_format_schema::form::FormWrapperKind;
-    // Recognize the prior table revision for refusal. Treating it as an
-    // absent item would append a second table with the same identity.
+    // Revision 54 keeps the table identity and drops one trailing member.
     if ibcmd_form_schema::FormTableSchema::is_previous_revision(wrapper) {
         return ibcmd_format_schema::form::FormWrapperKind::Table.single_tag();
     }
@@ -23095,8 +23133,12 @@ fn form_layout_child_item_name_range(
     fields: &[Range<usize>],
 ) -> Option<Range<usize>> {
     let indexes: &[usize] = match wrapper {
-        _ if ibcmd_form_schema::FormTableSchema::is_previous_revision(wrapper) => &[5],
-        "73" | "55" | "31" | "34" => &[5],
+        _ if FormTableSchema::is_table_wrapper(wrapper) => FormTableSchema::name_slots(wrapper),
+        _ if ibcmd_format_schema::form::form_wrapper_kind(wrapper)
+            == Some(ibcmd_format_schema::form::FormWrapperKind::Button) =>
+        {
+            &[5]
+        }
         "37" | "48" => &[6, 7],
         _ => &[6],
     };
@@ -23115,7 +23157,10 @@ fn form_layout_child_item_title_range(
     fields: &[Range<usize>],
 ) -> Option<Range<usize>> {
     let indexes: &[usize] = match wrapper {
-        "73" | "55" => &[9],
+        _ if FormTableSchema::is_table_wrapper(wrapper) => {
+            let slot = *FormTableSchema::name_slots(wrapper).first()?;
+            FormTableSchema::title_slots(wrapper, &text[fields.get(slot)?.clone()])
+        }
         "31" | "34" => &[6],
         "37" | "48" => &[9, 10],
         _ => &[7],

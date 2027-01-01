@@ -9730,13 +9730,17 @@ impl FormTableTemplateProperty {
     }
 
     pub fn slot(self, fields: &[&str]) -> Option<usize> {
-        let pairs = Self::pairs(fields)?;
         let key = match self {
             Self::UseAlternationRowColor => "9",
             Self::DefaultItem => "11",
             Self::RestoreCurrentRow => "12",
             Self::RowPictureDataPath => "19",
         };
+        Self::value_slot(fields, key)
+    }
+
+    pub fn value_slot(fields: &[&str], key: &str) -> Option<usize> {
+        let pairs = Self::pairs(fields)?;
         let mut found = pairs
             .chunks_exact(2)
             .enumerate()
@@ -9749,8 +9753,105 @@ impl FormTableTemplateProperty {
     }
 }
 
+/// Container kinds with child pairs after the common group payload.
+pub fn group_child_pairs(wrapper: &str, fields: &[&str]) -> Option<(usize, usize)> {
+    if wrapper != "22" {
+        return None;
+    }
+    let offset = usize::from(fields.get(5)?.trim().starts_with('{'));
+    let kind = fields.get(5 + offset)?.trim();
+    let payload = fields.get(20 + offset)?.trim();
+    (matches!(kind, "2" | "3" | "4" | "5" | "9") && payload.starts_with('{'))
+        .then_some((21 + offset, 22 + offset))
+}
+
+/// The overlay's wrapper 73 stores either child pairs, a direct binding,
+/// or the extended drag settings. Quoted event pairs follow the record.
+/// None of these variants has a counted property bag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FormTableTemplate73 {
+    Children,
+    Bound,
+    Extended,
+}
+
+impl FormTableTemplate73 {
+    pub fn supports(self, property: &str, value: &str) -> bool {
+        match property {
+            "Representation" => value == "List",
+            "HeightInTableRows" | "SkipOnInput" => self != Self::Children,
+            "RowSelectionMode" => self == Self::Extended && value == "Cell",
+            "EnableStartDrag" | "EnableDrag" => self == Self::Extended,
+            "FileDragMode" => self == Self::Extended && value == "AsFile",
+            "CommandBarLocation"
+            | "DefaultItem"
+            | "UseAlternationRowColor"
+            | "RowPictureDataPath" => false,
+            _ => true,
+        }
+    }
+
+    pub fn recognize(fields: &[&str]) -> Option<Self> {
+        let events = |start| {
+            fields.get(start..).is_some_and(|tail| {
+                tail.len().is_multiple_of(2)
+                    && tail.iter().all(|value| value.trim().starts_with('"'))
+            })
+        };
+        if fields.first()?.trim() != "73" || !fields.get(5)?.trim().starts_with('"') {
+            return None;
+        }
+        if fields.get(10)?.trim().starts_with('{')
+            && fields.get(11)?.trim().starts_with('{')
+            && fields.get(22)?.trim().starts_with('{')
+            && events(23)
+        {
+            return Some(Self::Bound);
+        }
+        let count = fields.get(10)?.trim().parse::<usize>().ok()?;
+        if count == 0 && fields.get(11)?.trim().starts_with('{') && events(31) {
+            return Some(Self::Extended);
+        }
+        let end = count.checked_mul(2)?.checked_add(11)?;
+        (events(end)
+            && fields.get(11..end)?.chunks_exact(2).all(|pair| {
+                uuid::Uuid::parse_str(pair[0].trim()).is_ok() && pair[1].trim().starts_with('{')
+            }))
+        .then_some(Self::Children)
+    }
+}
+
 impl FormTableSchema {
-    /// Legacy tables must still be identified by name before refusing a patch.
+    /// Revision 54 drops exactly the final member (296 measured records,
+    /// uh-form-item-tree-revision-map-20260825). Pad only the lookup view.
+    /// The writer bounds every returned slot by the original record.
+    pub fn normalize_patch_revision(fields: &mut Vec<&str>) {
+        if fields
+            .first()
+            .is_some_and(|v| Self::is_previous_revision(v.trim()))
+            && fields.len() >= Self::BASE_FIELD_COUNT - 1
+        {
+            fields[0] = "55";
+            fields.push("");
+        }
+    }
+
+    pub fn is_table_wrapper(wrapper: &str) -> bool {
+        matches!(wrapper, "73" | "54" | "55")
+    }
+
+    pub fn name_slots(wrapper: &str) -> &'static [usize] {
+        if wrapper == "73" { &[5] } else { &[5, 6] }
+    }
+
+    pub fn title_slots(wrapper: &str, first_name_slot: &str) -> &'static [usize] {
+        if wrapper != "73" && first_name_slot.trim().starts_with('{') {
+            &[10]
+        } else {
+            &[9]
+        }
+    }
+
     pub fn is_previous_revision(wrapper: &str) -> bool {
         wrapper == "54"
     }

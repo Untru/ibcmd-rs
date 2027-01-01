@@ -179,32 +179,31 @@ pub fn plain_table_attribute(types: &[String]) -> bool {
 }
 
 /// Explicitly refuse native-only bindings on the stored-template route.
-pub fn requires_native_writer(tag: &str, name: &str, top_level: bool) -> bool {
-    match (tag, name) {
+pub fn requires_native_writer(tag: &str, name: &str) -> bool {
+    matches!(
+        (tag, name),
         ("PeriodField", "FooterDataPath")
-        | ("ColumnGroup", "HeaderDataPath")
-        | ("ButtonGroup", "TitleTextColor")
-        | ("Popup", "GroupHorizontalAlign" | "GroupVerticalAlign")
-        | (
-            "InputField",
-            "MultipleValueDataPath"
-            | "MultipleValuePictureDataPath"
-            | "MultipleValuePresentDataPath",
-        ) => true,
-        (
-            "InputField",
-            "AutoShowClearButtonMode"
-            | "AutoShowOpenButtonMode"
-            | "AutoCorrectionOnTextInput"
-            | "SpellCheckingOnTextInput"
-            | "AutoCapitalizationOnTextInput"
-            | "SpecialTextInputMode"
-            | "OnScreenKeyboardReturnKeyText"
-            | "AutofillHint",
-        ) => true,
-        ("Table", "RefreshRequest" | "AllowGettingCurrentRowURL") => !top_level,
-        _ => false,
-    }
+            | ("ColumnGroup", "HeaderDataPath")
+            | ("ButtonGroup", "TitleTextColor")
+            | ("Popup", "GroupHorizontalAlign" | "GroupVerticalAlign")
+            | (
+                "InputField",
+                "MultipleValueDataPath"
+                    | "MultipleValuePictureDataPath"
+                    | "MultipleValuePresentDataPath",
+            )
+            | (
+                "InputField",
+                "AutoShowClearButtonMode"
+                    | "AutoShowOpenButtonMode"
+                    | "AutoCorrectionOnTextInput"
+                    | "SpellCheckingOnTextInput"
+                    | "AutoCapitalizationOnTextInput"
+                    | "SpecialTextInputMode"
+                    | "OnScreenKeyboardReturnKeyText"
+                    | "AutofillHint",
+            )
+    )
 }
 
 fn shared_property(tag: &str, name: &str) -> bool {

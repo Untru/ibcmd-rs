@@ -525,7 +525,6 @@ fn refused_overlays_report_the_unapplied_property() -> Result<()> {
         ("ChartField", "FooterBackColor", "web:AliceBlue"),
         ("AutoCommandBar", "Width", "10"),
         ("Button", "PlacementArea", "autoCmds"),
-        ("Table", "OnMainServerUnavalableBehavior", "MakeDisable"),
     ] {
         let item = xml_item(tag, name, value)?;
         let error = measured_slots::check_patch(&item, false).unwrap_err();
@@ -549,6 +548,80 @@ fn isolated_table_settings_require_a_declared_non_list_attribute() -> Result<()>
     for attrs in [&[][..], &duplicate[..]] {
         let bag = native_table_property_bag(&item, &items, attrs)?;
         assert!(bag.iter().any(|(key, _)| *key == "20"));
+    }
+    Ok(())
+}
+
+fn overlay_group_table(table: &str, properties: &str) -> Result<String> {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let group = format!(
+        r#"{{22,{{1,{uuid}}},0,0,0,5,"Group",{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,0,0}},1,{{29,0,0,0,0,{{0}},{{1,0}},{{"Pattern"}},"",{{3,4,{{0}}}},0,0,0,1,{{1,0}},0,0,3,3,2,0,1,0,{{3,4,{{0}}}},0,2,0,0,0}},1,{uuid},{table},1,0,0,0,3,3,0}}"#
+    );
+    let plain = format!(r#"{{4,{{59,1,{uuid},{group}}},"Module",{{0}}}}"#);
+    let xml = format!(
+        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems>
+        <UsualGroup name="Group" id="1"><ChildItems><Table name="Rows" id="2">{properties}</Table>
+        </ChildItems></UsualGroup></ChildItems></Form>"#
+    );
+    let props = adopted_form::parse_template_form(xml.as_bytes())?;
+    let packed = pack_form_template(plain, Some(&props), None, None, None)?;
+    let text = String::from_utf8(inflate_raw(&packed.blob)?)?;
+    Ok(at(&text, &[1, 3, 23])?.to_owned())
+}
+
+#[test]
+fn nested_table_templates_use_only_their_own_slots() -> Result<()> {
+    let short = r#"{73,{2,11111111-1111-4111-8111-111111111111},0,1,0,"Rows",0,0,0,{1,0},0}"#;
+    let patched = overlay_group_table(short, "<Representation>List</Representation>")?;
+    assert_eq!(at(&patched, &[8])?, "1");
+    assert_eq!(at(&patched, &[10])?, "0");
+    for (name, value) in [
+        ("EnableDrag", "true"),
+        ("OnMainServerUnavalableBehavior", "MakeDisable"),
+    ] {
+        let xml = format!("<{name}>{value}</{name}>");
+        let error = overlay_group_table(short, &xml).unwrap_err();
+        for part in ["Rows", name, "73"] {
+            assert!(format!("{error:#}").contains(part), "{error:#}");
+        }
+    }
+
+    let mut fields = vec!["0"; 52];
+    fields[0] = "55";
+    fields[1] = "{2,11111111-1111-4111-8111-111111111111}";
+    fields[5] = r#""Rows""#;
+    fields[49..].copy_from_slice(&["1", "20", r#"{"B",1}"#]);
+    let record = format!("{{{}}}", fields.join(","));
+    let patched = overlay_group_table(
+        &record,
+        "<AllowGettingCurrentRowURL>false</AllowGettingCurrentRowURL>",
+    )?;
+    assert_eq!(at(&patched, &[51])?, r#"{"B",0}"#);
+    Ok(())
+}
+
+#[test]
+fn nested_list_tables_keep_their_own_suffix_and_prefix() -> Result<()> {
+    for (wrapper, length) in [("54", 100), ("55", 101)] {
+        for prefix in [false, true] {
+            let mut fields = vec!["0"; length];
+            fields[0] = wrapper;
+            fields[1] = "{2,11111111-1111-4111-8111-111111111111}";
+            fields[5] = r#""Rows""#;
+            fields[54..57].copy_from_slice(&["1", "20", r#"{"B",1}"#]);
+            if prefix {
+                fields[4] = "1";
+                fields.insert(5, r#"{0,{0,{"B",0},0}}"#);
+            }
+            let original = format!("{{{}}}", fields.join(","));
+            let xml = "<RefreshRequest>PullFromTop</RefreshRequest><AllowGettingCurrentRowURL>false</AllowGettingCurrentRowURL>";
+            let edited = overlay_group_table(&original, xml)?;
+            let offset = usize::from(prefix);
+            fields[56 + offset] = r#"{"B",0}"#;
+            fields[85 + offset] = "1";
+            assert_eq!(edited, format!("{{{}}}", fields.join(",")));
+            assert_eq!(overlay_group_table(&edited, xml)?, edited);
+        }
     }
     Ok(())
 }
