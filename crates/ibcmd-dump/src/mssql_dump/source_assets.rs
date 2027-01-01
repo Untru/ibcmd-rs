@@ -1,6 +1,7 @@
 pub(crate) use super::additional_indexes::AdditionalIndexesOwner;
 mod help_html;
 use super::eds_export::SourceRows;
+use super::moxel_entry::AbsoluteFontScale;
 use super::{
     BTreeMap, BTreeSet, BusinessProcessFlowchart, ConfigRow, ConstantValueType, DeclaredFormType,
     DetailedFormBodyExtraction, DumpRowContext, FamilyId, FormParseContext,
@@ -2780,6 +2781,16 @@ fn write_source_asset_inner(
                             diagnostics: extraction_diagnostics,
                         });
                     }
+                    if let super::FormSchemaWriteError::UnsupportedChartSettings {
+                        attribute,
+                        reason,
+                    } = &error
+                    {
+                        bail!(
+                            "form source asset {} was rejected: attribute {attribute}, {reason}",
+                            asset.primary_path.display()
+                        );
+                    }
                     let diagnostic_codes = extraction_diagnostics
                         .iter()
                         .map(|diagnostic| diagnostic.code)
@@ -3547,7 +3558,7 @@ fn write_source_asset_inner(
                 context.object_refs,
                 context.moxel_generated_types,
                 context.chart_series_names,
-                context.source_version == InfobaseConfigSourceVersion::V2_22,
+                context.template_font_scale,
                 &asset.primary_path,
             )?;
             let xml = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
@@ -3623,7 +3634,7 @@ fn extract_moxel_source_asset_xml(
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     chart_series_names: MoxelChartSeriesAutomaticName,
-    explicit_absolute_scale: bool,
+    font_scale: AbsoluteFontScale,
     source_path: &Path,
 ) -> Result<String> {
     super::moxel_entry::extract_for_source_layout(
@@ -3631,7 +3642,7 @@ fn extract_moxel_source_asset_xml(
         object_refs,
         generated_types,
         chart_series_names,
-        explicit_absolute_scale,
+        font_scale,
     )
     .with_context(|| {
         format!(
@@ -3646,13 +3657,125 @@ mod mxl_source_asset_tests {
     use super::*;
 
     #[test]
+    fn absolute_template_font_scale_follows_origin_and_configuration_mode() {
+        use super::super::SourceOrigin::{FullCf, FullInfobase, Infobase, Standalone};
+        use super::super::template_font_scale;
+        use super::super::tests::configuration_properties_row;
+        use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+        use ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body;
+        use ibcmd_compiler_families::compiler::families::native::deflate_bytes;
+
+        let source = r#"<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet">
+            <columns><size>1</size></columns>
+            <rowsItem><index>0</index><row><c><c><f>1</f></c></c></row></rowsItem>
+            <font faceName="Arial" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute"/>
+            <format><font>0</font></format>
+        </document>"#;
+        let body = write_native_moxel_body(source.as_bytes(), None).unwrap();
+        let record = r#"{7,0,63,90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100}"#;
+        assert!(body.contains(record), "{body}");
+        for mask in [63, 127, 575] {
+            for scale in [100, 110] {
+                let replacement =
+                    format!(r#"{{7,0,{mask},90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,{scale}}}"#);
+                let body = body.replace(record, &replacement);
+                let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
+                let blob = deflate_bytes(plain.as_bytes()).unwrap();
+                for (origin, version, stored, omit) in [
+                    (FullInfobase, V2_22, "80306", scale == 100),
+                    (FullCf, V2_22, "80306", mask == 63),
+                    (Infobase, V2_20, "1", scale == 100),
+                    (Infobase, V2_21, "1", scale == 100),
+                    (Infobase, V2_22, "80306", scale == 100),
+                    (Standalone, V2_20, "1", mask == 63),
+                    (Standalone, V2_21, "1", mask == 63),
+                    (Standalone, V2_22, "80306", mask == 63),
+                    (Infobase, V2_20, "80307", false),
+                    (Infobase, V2_21, "80307", false),
+                    (Infobase, V2_22, "80307", false),
+                    (Standalone, V2_20, "80307", false),
+                    (Infobase, V2_20, "80316", false),
+                    (Infobase, V2_20, "0", false),
+                    (Standalone, V2_20, "0", false),
+                ] {
+                    let root = configuration_properties_row(68, 61, &[(26, stored)]);
+                    let xml = extract_moxel_source_asset_xml(
+                        &blob,
+                        &BTreeMap::new(),
+                        &BTreeMap::new(),
+                        MoxelChartSeriesAutomaticName::Stored,
+                        template_font_scale(origin, &[root], version),
+                        Path::new("Templates/Example/Ext/Template.xml"),
+                    )
+                    .unwrap();
+                    let suffix = if omit {
+                        String::new()
+                    } else {
+                        format!(r#" scale="{scale}""#)
+                    };
+                    assert!(
+                        xml.contains(&format!(r#"kind="Absolute"{suffix}/>"#)),
+                        "mode {stored} mask {mask} scale {scale}: {xml}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn template_scale_preserves_mixed_font_order_and_format_references() {
+        use ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body;
+        use ibcmd_compiler_families::compiler::families::native::deflate_bytes;
+
+        let source = r#"<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet">
+            <columns><size>4</size></columns>
+            <rowsItem><index>0</index><row>
+                <c><c><f>1</f></c></c><c><c><f>2</f></c></c>
+                <c><c><f>3</f></c></c><c><c><f>4</f></c></c>
+            </row></rowsItem>
+            <font faceName="Arial" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>
+            <font faceName="Tahoma" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>
+            <font faceName="Verdana" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute"/>
+            <font ref="style:TextFont" kind="StyleItem"/>
+            <format><font>0</font></format><format><font>1</font></format>
+            <format><font>2</font></format><format><font>3</font></format>
+        </document>"#;
+        let body = write_native_moxel_body(source.as_bytes(), None).unwrap();
+        assert_eq!(body.matches("{7,0,575,").count(), 2);
+        assert_eq!(body.matches("{7,0,63,").count(), 1);
+        let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
+        let blob = deflate_bytes(plain.as_bytes()).unwrap();
+        let export = |policy| {
+            extract_moxel_source_asset_xml(
+                &blob,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                MoxelChartSeriesAutomaticName::Stored,
+                policy,
+                Path::new("Templates/Example/Ext/Template.xml"),
+            )
+            .unwrap()
+        };
+        let original = export(AbsoluteFontScale::PreserveMask);
+        for name in ["Arial", "Tahoma", "Verdana", "style:TextFont"] {
+            assert!(original.contains(name), "{original}");
+        }
+        let implicit = original.replace(r#" scale="100""#, "");
+        assert_eq!(export(AbsoluteFontScale::OmitDefault), implicit);
+        assert_eq!(
+            export(AbsoluteFontScale::Stored),
+            implicit.replace(r#"kind="Absolute""#, r#"kind="Absolute" scale="100""#)
+        );
+    }
+
+    #[test]
     fn typed_mxl_diagnostic_survives_source_asset_context() {
         let error = extract_moxel_source_asset_xml(
             &[0],
             &BTreeMap::new(),
             &BTreeMap::new(),
             MoxelChartSeriesAutomaticName::Stored,
-            false,
+            AbsoluteFontScale::Stored,
             Path::new("Templates/Example/Ext/Template.xml"),
         )
         .unwrap_err();

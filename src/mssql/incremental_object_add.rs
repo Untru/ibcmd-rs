@@ -13,7 +13,7 @@
 //!   - **Tier 2 (automatic fallback)**: when an object references another object
 //!     or generated type (e.g. `CatalogRef.*`, `CommonModule.*`, `Role` rights,
 //!     `Subsystem` content), builds `ConfigIndex` from `source_root` and compiles
-//!     only the selected object(s) via `empty_stage::prepare_empty_object`.
+//!     only the selected object(s) via `empty_stage::prepare_object`.
 //! - Patches only the affected top-level collection slot(s) in the active
 //!   `Configuration` root descriptor (via `patch_root_collections`) and/or the
 //!   affected owned-group slot (`FORMS`/`TEMPLATES`) on an existing parent object
@@ -30,8 +30,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::empty_stage::{
-    EmptyStageContext, EmptyStageObject, descriptor_xmls_of, prepare_empty_object,
-    read_descriptor_xmls,
+    EmptyStageContext, EmptyStageObject, descriptor_xmls_of, prepare_object, read_descriptor_xmls,
 };
 use super::files_stage::{FilesRefused, FilesSelection};
 use super::override_stage::StageOverrides;
@@ -291,6 +290,7 @@ pub(super) fn try_stage_new_objects(
     // the parent's descriptor row itself still comes from the in-place patch).
     let to_compile: Vec<&CandidateObject> = candidates.iter().collect();
 
+    let verify = stage_guard::wanted(args.verify);
     let (context, compiled_objects) = compile_candidates_two_tier(
         &args.source_root,
         version,
@@ -298,6 +298,7 @@ pub(super) fn try_stage_new_objects(
         &fallback_facts,
         Some(cfg_facts.module_group_uuid.clone()),
         &to_compile,
+        verify,
     )?;
 
     let mut metadata_objects: Vec<PreparedMetadataObjectStage> = Vec::new();
@@ -480,7 +481,9 @@ pub(super) fn try_stage_new_objects(
         .collect();
     let mut verify_descriptors: Vec<(&CandidateObject, Vec<u8>, Vec<(PathBuf, String, Vec<u8>)>)> =
         Vec::new();
-    for (candidate, empty_obj) in to_compile.iter().zip(compiled_objects) {
+    let mut warnings = Vec::new();
+    for (candidate, mut empty_obj) in to_compile.iter().zip(compiled_objects) {
+        let issues = std::mem::take(&mut empty_obj.warnings);
         let is_new = !existing_blobs.contains_key(&candidate.uuid);
         let is_patched_existing_parent =
             !is_new && existing_parent_rels.contains(&candidate.relative_xml.to_ascii_lowercase());
@@ -529,6 +532,12 @@ pub(super) fn try_stage_new_objects(
                 })
             });
         }
+        collect_form_warnings(
+            &args.source_root,
+            &prepared.body_rows,
+            issues,
+            &mut warnings,
+        );
         if is_new {
             new_ids.insert(candidate.uuid.clone());
             built_files.push(format!("new {}", candidate.relative_xml));
@@ -578,7 +587,9 @@ pub(super) fn try_stage_new_objects(
     }
 
     // 4. Round-trip verification before writing anything to ConfigSave.
-    let verification = if stage_guard::wanted(args.verify) {
+    let verification = if verify {
+        warnings.sort();
+        warnings.dedup();
         let started = Instant::now();
         let mut checked_files = 0usize;
         let mut identical_files = 0usize;
@@ -642,6 +653,7 @@ pub(super) fn try_stage_new_objects(
         }
         let elapsed = started.elapsed().as_secs_f64();
         Some(StageVerification {
+            warnings,
             checked_files,
             identical_files,
             state_rows: metadata_objects
@@ -746,6 +758,7 @@ fn compile_candidates_two_tier(
     fallback_facts: &ConfigurationFacts,
     fallback_module_group: Option<String>,
     candidates: &[&CandidateObject],
+    verify: bool,
 ) -> Result<(EmptyStageContext, Vec<EmptyStageObject>)> {
     // Tier 1: minimal context without walking the source tree.
     if let Ok(ctx) = EmptyStageContext::for_incremental(
@@ -758,7 +771,7 @@ fn compile_candidates_two_tier(
     ) {
         let compiled: Vec<EmptyStageObject> = candidates
             .iter()
-            .map(|c| prepare_empty_object(&ctx, &c.xml_path, true))
+            .map(|c| prepare_object(&ctx, &c.xml_path, true, false, verify))
             .collect();
         if compiled.iter().all(|obj| obj.failures.is_empty()) {
             return Ok((ctx, compiled));
@@ -781,7 +794,7 @@ fn compile_candidates_two_tier(
     drop(files);
     let compiled: Vec<EmptyStageObject> = candidates
         .iter()
-        .map(|c| prepare_empty_object(&ctx, &c.xml_path, true))
+        .map(|c| prepare_object(&ctx, &c.xml_path, true, false, verify))
         .collect();
     let failures: Vec<ObjectFailure> = compiled
         .iter()
@@ -803,6 +816,23 @@ fn compile_candidates_two_tier(
         return Err(patch_refusal::refusal(source_root, failures));
     }
     Ok((ctx, compiled))
+}
+
+fn collect_form_warnings(
+    root: &Path,
+    bodies: &[PreparedMetadataBodyStage],
+    issues: Vec<crate::extension::build::BuildIssue>,
+    warnings: &mut Vec<String>,
+) {
+    for issue in issues {
+        if issue.code == "form_handler_dropped"
+            && bodies
+                .iter()
+                .any(|body| source_relative_path(root, &body.path) == issue.element)
+        {
+            warnings.push(issue.message);
+        }
+    }
 }
 
 fn into_prepared(root: &Path, object: EmptyStageObject) -> Result<PreparedMetadataObjectStage> {
@@ -1407,6 +1437,74 @@ mod tests {
     }
 
     #[test]
+    fn incremental_form_addition_warns_only_for_a_dropped_action() {
+        const BODY: &str = "CommonForms/Item/Ext/Form.xml";
+        for extra in ["<Action>Old</Action>", ""] {
+            let root = crate::test_scratch::TestScratch::new("ibcmd-inc-form");
+            let body = root.join(BODY);
+            std::fs::create_dir_all(body.parent().unwrap()).unwrap();
+            std::fs::write(
+                &body,
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+<AutoCommandBar name="FormCommandBar" id="-1"/>
+<Commands><Command name="Run" id="1000001">{extra}<Action>New</Action></Command></Commands>
+</Form>"#
+                ),
+            )
+            .unwrap();
+            let descriptor = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+<CommonForm uuid="{FORM_NEW}"><Properties><Name>Item</Name><Synonym/><Comment/><FormType>Managed</FormType></Properties></CommonForm>
+</MetaDataObject>"#
+            );
+            let candidate = CandidateObject {
+                xml_path: root.join("CommonForms/Item.xml"),
+                relative_xml: "CommonForms/Item.xml".into(),
+                uuid: FORM_NEW.into(),
+                kind: "CommonForm".into(),
+                name: "Item".into(),
+                raw_xml: Arc::new(descriptor.into_bytes()),
+                is_top_level: true,
+                parent_relative_xml: None,
+            };
+            std::fs::write(&candidate.xml_path, candidate.raw_xml.as_slice()).unwrap();
+            let files = [(candidate.xml_path.clone(), candidate.raw_xml.clone())];
+            let facts = ConfigurationFacts {
+                uuid: "66193438-abc5-410b-a1f1-a204102d1a62".to_owned(),
+                compatibility: 80327,
+                shape: ConfigurationShape::V68,
+                features: Vec::new(),
+            };
+            let (_, mut objects) = compile_candidates_two_tier(
+                &root,
+                Some("2.20"),
+                &files,
+                &facts,
+                None,
+                &[&candidate],
+                true,
+            )
+            .unwrap();
+            let mut object = objects.pop().unwrap();
+            let issues = std::mem::take(&mut object.warnings);
+            let prepared = into_prepared(&root, object).unwrap();
+            assert!(prepared.body_rows.iter().any(|row| row.path == body));
+            let mut warnings = Vec::new();
+            collect_form_warnings(&root, &prepared.body_rows, issues, &mut warnings);
+            if extra.is_empty() {
+                assert!(warnings.is_empty());
+            } else {
+                assert_eq!(warnings.len(), 1);
+                for part in [BODY, "Run", "Old"] {
+                    assert!(warnings[0].contains(part));
+                }
+                assert!(!warnings[0].contains("New"));
+            }
+        }
+    }
+
+    #[test]
     fn compiles_and_round_trip_verifies_multiple_new_metadata_kinds() {
         let dir =
             std::env::temp_dir().join(format!("ibcmd-rs-inc-add-test-{}", std::process::id()));
@@ -1522,7 +1620,7 @@ mod tests {
                 "Roles/AddedRole.xml",
             ),
         ] {
-            let empty_obj = prepare_empty_object(&ctx, path, true);
+            let empty_obj = prepare_object(&ctx, path, true, false, true);
             assert!(
                 empty_obj.failures.is_empty(),
                 "{kind}: {:?}",

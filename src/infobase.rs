@@ -150,9 +150,8 @@ pub(crate) enum PlatformNeed<'a> {
         /// active CAS snapshot, not through a separate main-tree probe.
         named_extension: bool,
     },
-    /// An import of `source_dir`: the settings, then the tree's own
-    /// `Configuration.xml`; a platform named for the database must be the
-    /// tree's.
+    /// Import uses the selected platform or the tree's own Configuration.xml.
+    /// The 8.5.4 file writer also accepts supported earlier XML dialects.
     Import { source_dir: &'a Path },
 }
 
@@ -906,6 +905,11 @@ pub(crate) fn import_config_for(
     let args = staged_args.as_ref().unwrap_or(args);
 
     let finish_report = |mut report: InfobaseConfigImportReport| -> InfobaseConfigImportReport {
+        if let Some(verification) = &report.verification {
+            for warning in &verification.warnings {
+                eprintln!("[WARN] {warning}");
+            }
+        }
         if is_edt {
             report.format = "edt";
             report.source_dir =
@@ -1444,6 +1448,23 @@ fn settle_held_extension_platform(
     Ok(())
 }
 
+fn check_import_tree(
+    config: &ConnectionConfig,
+    platform: PlatformSpec,
+    source_root: &Path,
+) -> Result<()> {
+    if config.file_infobase.is_some()
+        && platform.xml_version() == InfobaseConfigSourceVersion::V2_22
+        && matches!(
+            crate::metadata_model::export::tree_version(source_root).as_deref(),
+            Some("2.20" | "2.21")
+        )
+    {
+        return Ok(());
+    }
+    crate::settings::commands::check_tree(platform, source_root, &config.db_name)
+}
+
 /// The XML version the command line and `--settings` left open, from the
 /// platform the settings give the database (`crate::settings`), and the
 /// check of an import's tree against a platform named for it.
@@ -1479,13 +1500,17 @@ fn settle_platform(
             let platform = {
                 let known: &ConnectionConfig = config;
                 let probe = || {
-                    // The probe reads the database: a directory that holds
-                    // files is refused first, as the export always did
-                    // before reading it (`--base`/`--sync` update one).
+                    // Check the destination before reading the database.
+                    // Only the exporter can replace it, after validating
+                    // the effective inventory and descriptor references.
                     if !incremental {
                         let path = absolute_path(output_dir)?;
-                        if known.file_infobase.is_none() || (!overwrite && path.exists()) {
-                            prepare_output_dir(&path, overwrite)?;
+                        if known.file_infobase.is_none() || path.exists() {
+                            if overwrite {
+                                crate::mssql_dump::incremental::prepare_output_dir(&path)?;
+                            } else {
+                                prepare_output_dir(&path, false)?;
+                            }
                         }
                     }
                     let (compatible, snapshot) = ibcmd_cancel::exclusive(|| {
@@ -1525,15 +1550,7 @@ fn settle_platform(
             crate::platform::clear_export_platform();
             if let Some(platform) = request.platform {
                 let source_root = absolute_path(source_dir)?;
-                // Native 8.5.4 can import the older 2.20 file tree. Keep the
-                // selected writer dialect when compiling its descriptors.
-                let older_file_tree = config.file_infobase.is_some()
-                    && platform.xml_version() == InfobaseConfigSourceVersion::V2_22
-                    && crate::metadata_model::export::tree_version(&source_root).as_deref()
-                        == Some(InfobaseConfigSourceVersion::V2_20.as_str());
-                if !older_file_tree {
-                    crate::settings::commands::check_tree(platform, &source_root, &config.db_name)?;
-                }
+                check_import_tree(config, platform, &source_root)?;
                 crate::platform::note_export_platform(platform);
                 return Ok(());
             }
@@ -1558,11 +1575,7 @@ fn settle_platform(
             // Configuration.xml to say it: each file is read in the format
             // it declares, as before the settings existed.
             if resolved.source != SettingSource::Default {
-                crate::settings::commands::check_tree(
-                    resolved.value,
-                    &source_root,
-                    &config.db_name,
-                )?;
+                check_import_tree(config, resolved.value, &source_root)?;
                 if !matches!(resolved.source, SettingSource::SourceTree { .. }) {
                     crate::platform::note_export_platform(resolved.value);
                 }
@@ -2116,13 +2129,9 @@ mod tests {
         }
     }
 
-    // The low-level exporter shares process-wide offline rows with editor
-    // operations. An ordinary command must wait for an existing owner,
-    // including inventory-only and selected-object reads.
-    fn assert_ordinary_export_waits_for_engine(action: &str) {
-        use std::{io::Read, sync::mpsc, thread, time::Duration};
+    fn tiny_export_args(scratch: &Path) -> InfobaseConfigExportArgs {
+        use std::io::Read;
 
-        let scratch = crate::test_scratch::TestScratch::new("main-export-engine");
         let db = scratch.join("db");
         fs::create_dir(&db).unwrap();
         let fixture =
@@ -2137,8 +2146,58 @@ mod tests {
         args.dbms = None;
         args.db_server = None;
         args.db_name = None;
-        args.source_version = Some(InfobaseConfigSourceVersion::V2_21);
         args.output_dir = scratch.join("out");
+        args
+    }
+
+    #[test]
+    fn platform_probe_preserves_output_until_the_file_inventory_is_checked() {
+        let scratch = crate::test_scratch::TestScratch::new("file-export-inventory");
+        let mut args = tiny_export_args(&scratch);
+        args.overwrite = true;
+        let db = args.db_path.as_deref().unwrap();
+        let mut rows = ibcmd_filedb::FileDb::open(db)
+            .unwrap()
+            .config_rows("CONFIG")
+            .unwrap();
+        let body = rows
+            .iter()
+            .position(|row| row.file_name.ends_with(".0"))
+            .unwrap();
+        let missing = rows.remove(body).file_name;
+        ibcmd_filedb::replace_config_table(db, "CONFIG", &rows).unwrap();
+
+        fs::create_dir(&args.output_dir).unwrap();
+        let previous = args.output_dir.join("previous.xml");
+        fs::write(&previous, b"<previous/>").unwrap();
+        let load = settings_in(&scratch, &[]);
+        let config = resolve_connection_with(args.connection(), &load).unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), b"<previous/>");
+        let error = export_config_report(
+            &config,
+            None,
+            &args.db_pwd_env,
+            &args.output_dir,
+            true,
+            false,
+            Vec::new(),
+            None,
+            false,
+        )
+        .expect_err("missing module body");
+        assert!(format!("{error:#}").contains(&missing), "{error:#}");
+        assert_eq!(fs::read(previous).unwrap(), b"<previous/>");
+    }
+
+    // The low-level exporter shares process-wide offline rows with editor
+    // operations. An ordinary command must wait for an existing owner,
+    // including inventory-only and selected-object reads.
+    fn assert_ordinary_export_waits_for_engine(action: &str) {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let scratch = crate::test_scratch::TestScratch::new("main-export-engine");
+        let mut args = tiny_export_args(&scratch);
+        args.source_version = Some(InfobaseConfigSourceVersion::V2_21);
 
         let owner = ibcmd_cancel::engine();
         let (started_tx, started_rx) = mpsc::channel();
@@ -2627,6 +2686,42 @@ mod tests {
         assert_eq!(config.db_server, "sql01");
         assert_eq!(config.db_user.as_deref(), Some("sa"));
         assert_eq!(config.db_pwd.as_deref(), Some("flag"));
+    }
+
+    #[test]
+    fn file_854_accepts_supported_input_dialects_and_keeps_its_writer() {
+        let scratch = crate::test_scratch::TestScratch::new("file-import-dialects");
+        let tree = scratch.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let args = tiny_export_args(&scratch);
+        let mut request = args.connection();
+        request.need = PlatformNeed::Import { source_dir: &tree };
+        let write_tree = |version: &str| {
+            fs::write(
+                tree.join("Configuration.xml"),
+                format!(r#"<MetaDataObject version="{version}"><Configuration/></MetaDataObject>"#),
+            )
+            .unwrap();
+        };
+        let load = settings_in(&scratch, &[("IBCMD_RS_PLATFORM", "8.5.4")]);
+        for platform in [Some(crate::platform::parse("8.5.4").unwrap()), None] {
+            request.platform = platform;
+            for version in ["2.20", "2.21", "2.22"] {
+                write_tree(version);
+                let config = resolve_connection_with(request, &load).unwrap();
+                assert_eq!(
+                    config.legacy_source_version().unwrap(),
+                    InfobaseConfigSourceVersion::V2_22
+                );
+            }
+            for version in ["2.19", "2.23"] {
+                write_tree(version);
+                assert!(resolve_connection_with(request, &load).is_err());
+            }
+        }
+        request.platform = Some(crate::platform::parse("8.5.1").unwrap());
+        write_tree("2.22");
+        assert!(resolve_connection_with(request, &load).is_err());
     }
 
     #[test]

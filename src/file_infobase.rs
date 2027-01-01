@@ -191,7 +191,17 @@ pub(crate) fn import(
         .file_infobase
         .as_deref()
         .ok_or_else(|| anyhow!("no file infobase"))?;
-    let (source_root, source_version) = import_source(config, args)?;
+    let (source_root, writer_version) = import_source(config, args)?;
+    // A new 8.5.4 descriptor uses V79 even for an earlier XML tree. The
+    // overlay and the verification export must read that tree's dialect.
+    let source_version = if writer_version == InfobaseConfigSourceVersion::V2_22 {
+        crate::settings::source_tree_platform(&source_root)?
+            .context("Configuration.xml declares no source version")?
+            .value
+            .xml_version()
+    } else {
+        writer_version
+    };
     // The lock is taken before the tree is compiled and held until the stage
     // is written: an open infobase is refused at once, and nothing changes
     // CONFIG between the read the stage is built on and the write.
@@ -215,6 +225,7 @@ pub(crate) fn import(
             target,
             &source_root,
             source_version,
+            writer_version,
             args,
             StageStorage::Objects,
         )?;
@@ -259,7 +270,14 @@ pub(crate) fn import(
         } else {
             None
         };
-        let (stage, mode) = plan_target(target, &source_root, source_version, args, staging)?;
+        let (stage, mode) = plan_target(
+            target,
+            &source_root,
+            source_version,
+            writer_version,
+            args,
+            staging,
+        )?;
         if staging == StageStorage::Classic || purpose == StagePurpose::Creation {
             session.require_config_write(&stage.rows)?;
         }
@@ -289,7 +307,7 @@ pub(crate) fn import(
     Ok(report)
 }
 
-/// The tree an import reads and the XML version it reads it in.
+/// The source tree and the XML dialect selected for new descriptors.
 pub(crate) fn import_source(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
@@ -395,6 +413,7 @@ pub(crate) fn plan_stage(
         target,
         source_root,
         source_version,
+        source_version,
         args,
         StageStorage::Classic,
     )?
@@ -405,6 +424,7 @@ fn plan_target(
     target: crate::mssql_dump::FileInfobaseConfig,
     source_root: &Path,
     source_version: InfobaseConfigSourceVersion,
+    writer_version: InfobaseConfigSourceVersion,
     args: &InfobaseConfigImportArgs,
     storage: StageStorage,
 ) -> Result<(Stage, CompatibilityMode)> {
@@ -476,10 +496,16 @@ fn plan_target(
     } else {
         None
     };
+    let mut warnings = Vec::new();
     let mut entries = if base_free {
-        crate::mssql::base_free_cf::base_free_entries(source_root, source_version)?
+        crate::mssql::base_free_cf::file_import_entries(
+            source_root,
+            writer_version,
+            &published,
+            &mut warnings,
+        )?
     } else {
-        load_onto_target(source_root, published, source_version, args)?
+        load_onto_target(source_root, published, source_version, args, &mut warnings)?
     };
     for service in ["root", "version", "versions"] {
         if !entries.contains_key(service) {
@@ -520,7 +546,7 @@ fn plan_target(
                     bytes,
                 })
                 .collect::<Vec<_>>();
-            Some(crate::mssql::verify_staged_state(
+            let mut verified = crate::mssql::verify_staged_state(
                 &crate::mssql::GuardRequest {
                     kind: if base_free {
                         crate::mssql::StageKind::BaseFree
@@ -532,18 +558,17 @@ fn plan_target(
                     original: None,
                     removed: &[],
                     path_prefix: &[],
-                    // Verify staged bytes against the input dialect, even when
-                    // the target writer upgraded the descriptor layout.
-                    source_version: if source_version == InfobaseConfigSourceVersion::V2_22 {
-                        None
-                    } else {
-                        Some(source_version)
-                    },
+                    source_version: Some(source_version),
                 },
                 crate::mssql_dump::StateBase::Nothing,
                 &staged,
-            )?)
+            )?;
+            crate::mssql::merge_form_warnings(&mut verified.warnings, warnings);
+            Some(verified)
         } else {
+            for warning in warnings {
+                eprintln!("[WARN] {warning}");
+            }
             None
         };
 
@@ -857,6 +882,7 @@ fn load_onto_target(
     published: BTreeMap<String, Vec<u8>>,
     source_version: InfobaseConfigSourceVersion,
     args: &InfobaseConfigImportArgs,
+    warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let scratch = scratch_dir(args)?;
     let result = (|| {
@@ -864,8 +890,11 @@ fn load_onto_target(
         let output = scratch.join("staged.cf");
         crate::mssql_dump::config_save::write_rows_cf(published, &base, false)
             .context("не удалось собрать .cf из CONFIG файловой базы")?;
-        match crate::load::load_file_edit(source_root, &base, &output, source_version) {
-            Ok(_) => read_cf_entries(&output),
+        match crate::load::load_file_edit(source_root, &base, &output, source_version, None) {
+            Ok(report) => {
+                warnings.extend(report.warnings);
+                read_cf_entries(&output)
+            }
             // The tree is the target's configuration: the stage is its rows.
             Err(crate::load::LoadError::NoChanges) => read_cf_entries(&base),
             Err(error) => Err(anyhow!("{error}"))

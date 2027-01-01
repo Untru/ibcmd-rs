@@ -17,12 +17,12 @@ use ibcmd_ir::md_header::IndexedHeaders;
 use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row};
 use ibcmd_metadata_model::metadata_model::export::names::{
     IndexComparison, compare, has_decoder, has_names, has_owned_names, may_own_objects,
-    owned_objects, predefined_items, predefined_suffix, root_kinds,
+    owned_objects, predefined_names_from_row, predefined_suffix, root_kinds, visit_root_members,
 };
 use ibcmd_metadata_model::metadata_model::export::values::UnsupportedDescriptorValue;
 use ibcmd_metadata_model::metadata_model::export::{
     CommonCommandDescriptor, DeferredDescriptor, ExportContext, IndexedDescriptor, NameIndex,
-    ObjectNames, PreparedConfiguration, decode_object, has_ir_codec, is_independent_leaf,
+    NamePass, ObjectNames, PreparedConfiguration, decode_object, has_ir_codec, is_independent_leaf,
     object_names, owned_object_names, prepare_independent_xml, qualify_prepared_names,
     try_decode_descriptor_ir, try_export_descriptor_xml, write_document,
 };
@@ -137,6 +137,8 @@ fn root_text_row(texts: &[MetadataTextRow]) -> Option<&MetadataTextRow> {
 pub(super) type DescriptorInputs = HashMap<String, DescriptorInput>;
 
 #[cfg(test)]
+mod absent_references;
+#[cfg(test)]
 mod measurements;
 
 pub(super) struct DescriptorInput {
@@ -250,6 +252,8 @@ pub(super) struct ModelPlan {
     version: String,
     compatibility_mode: Option<String>,
     compat: Compat,
+    /// Main configuration rows checked against their own versions inventory.
+    full_inventory: Option<std::collections::HashSet<String>>,
     /// The configuration's own row.
     root: Option<String>,
     /// Top-level objects, from the root row's lists.
@@ -274,7 +278,25 @@ impl ModelPlan {
         texts: &[MetadataTextRow],
         source_version: InfobaseConfigSourceVersion,
         seed_external_roots: bool,
+        inputs: DescriptorInputs,
+    ) -> Self {
+        Self::from_rows(
+            metadata_rows,
+            texts,
+            source_version,
+            seed_external_roots,
+            inputs,
+            None,
+        )
+    }
+
+    pub(super) fn from_rows(
+        metadata_rows: &[ConfigRow],
+        texts: &[MetadataTextRow],
+        source_version: InfobaseConfigSourceVersion,
+        seed_external_roots: bool,
         mut inputs: DescriptorInputs,
+        full_inventory: Option<&BTreeSet<String>>,
     ) -> Self {
         let raw_by_name = metadata_rows
             .iter()
@@ -379,12 +401,21 @@ impl ModelPlan {
             }
         }
         pending.reverse();
+        // Keep dotted body names as well as UUIDs, including rows that never
+        // reached the decoder. A rootless package has no configuration roster.
+        let full_inventory = full_inventory
+            .filter(|_| root.is_some())
+            .map(|files| files.iter().map(|id| id.to_ascii_lowercase()).collect());
         let mut owned = Vec::new();
         let mut owned_kinds = HashMap::new();
         while let Some((owner, list)) = pending.pop() {
             let list = nested_lists.remove(&owner).unwrap_or(list);
             for (kind, uuid) in list {
-                if !raw_by_name.contains_key(uuid.as_str()) || owned_kinds.contains_key(&uuid) {
+                // Keep missing declarations in a full export. Partial readers
+                // only plan the owned rows they actually fetched.
+                if (full_inventory.is_none() && !raw_by_name.contains_key(uuid.as_str()))
+                    || owned_kinds.contains_key(&uuid)
+                {
                     continue;
                 }
                 owned_kinds.insert(uuid.clone(), kind);
@@ -413,6 +444,7 @@ impl ModelPlan {
             version: source_version.as_str().to_string(),
             compatibility_mode,
             compat,
+            full_inventory,
             root: root.map(|row| row.file_name.clone()),
             kinds,
             owned,
@@ -459,6 +491,49 @@ impl ModelPlan {
                 .iter()
                 .filter(|row| !row.file_name.contains('.') && row.header.is_some())
                 .all(|row| self.kind_of(&row.file_name).is_some())
+    }
+
+    fn name_pass(
+        &self,
+        decoded: &std::collections::HashSet<&str>,
+        value_owners: std::collections::HashSet<String>,
+        raw: &HashMap<&str, &ConfigRow>,
+    ) -> Result<NamePass> {
+        let mut missing = self
+            .root
+            .iter()
+            .chain(self.kinds.keys())
+            .chain(self.owned.iter().map(|(_, _, id)| id))
+            .filter(|id| !decoded.contains(id.as_str()));
+        let Some(first) = missing.next() else {
+            return Ok(NamePass::Complete(value_owners));
+        };
+        let count = 1 + missing.count();
+        let mut first_uuid = first.clone();
+        // The top-level map is unordered. Only on failure, consult the
+        // original declarations to report the first one in stored order.
+        if count > 1 && self.kinds.contains_key(first) {
+            let root = self.root.as_deref().context("missing configuration root")?;
+            let row = raw.get(root).context("missing configuration row")?;
+            let tree = parse_row(&raw_row_text(row)?)?;
+            let mut found = None;
+            visit_root_members(&tree, &mut |_, id| {
+                if found.is_none() {
+                    let id = id.to_ascii_lowercase();
+                    if !decoded.contains(id.as_str()) {
+                        found = Some(id);
+                    }
+                }
+            });
+            if let Some(id) = found {
+                first_uuid = id;
+            }
+        }
+        Ok(NamePass::Incomplete {
+            first_kind: self.kind_of(&first_uuid).context("missing declared kind")?,
+            first_uuid,
+            count,
+        })
     }
 
     /// The predefined-data bodies the index reads: `<owner>.<suffix>` of every
@@ -809,7 +884,12 @@ impl ModelExport {
                                                 // index as in an ordinary export.
                                                 let checked_without_input = input.is_none()
                                                     && PreparedDescriptor::checked(kind);
-                                                if (selected || checked_without_input)
+                                                let check_values = plan.full_inventory.is_some()
+                                                    && kind
+                                                        == ibcmd_format_schema::enum_object::KIND;
+                                                if (selected
+                                                    || checked_without_input
+                                                    || check_values)
                                                     && !upgraded
                                                     && let Some((names, descriptor)) =
                                                         PreparedDescriptor::prepare(
@@ -895,10 +975,26 @@ impl ModelExport {
             )
         });
         let mut index = NameIndex::default();
+        // Only successful decodes of the row itself contribute to the proof.
+        // Recovered headers, inline child names and legacy indexes still
+        // resolve references, but cannot vouch for a row's generated types.
+        let mut decoded = std::collections::HashSet::new();
+        let mut enum_owners = Vec::new();
+        let proves_identity = |id: &str, kind: &str, names: &ObjectNames| {
+            plan.full_inventory.is_some()
+                && names.uuid.eq_ignore_ascii_case(id)
+                && names.has_generated_types_for(kind)
+        };
         let mut prepared_rows = HashMap::new();
         for (kind, file_name, result) in named {
             match result {
                 Ok((names, prepared)) => {
+                    if proves_identity(file_name, kind, &names) {
+                        decoded.insert(file_name);
+                        if kind == ibcmd_format_schema::enum_object::KIND {
+                            enum_owners.push(file_name);
+                        }
+                    }
                     *report.rows_by_kind.entry(kind.to_string()).or_default() += 1;
                     index.add(&names);
                     if let Some((file_name, row)) = prepared {
@@ -1041,6 +1137,9 @@ impl ModelExport {
                 })();
                 match names {
                     Ok(names) => {
+                        if proves_identity(uuid, kind, &names) {
+                            decoded.insert(uuid.as_str());
+                        }
                         index.set_name(&names.uuid, &names.full_name);
                         index.add(&names);
                         *report.rows_by_kind.entry(kind.to_string()).or_default() += 1;
@@ -1172,6 +1271,20 @@ impl ModelExport {
             }
         }
 
+        // Header-only recovery can skip an absent collection. Only the
+        // indexed decoder required every enum value. Resolve deferred colors
+        // now that the names are available regardless of descriptor order.
+        let mut value_owners = std::collections::HashSet::new();
+        for id in enum_owners {
+            if let Some(row) = prepared_rows.get_mut(id)
+                && let PreparedDescriptor::Indexed(descriptor) = &mut row.descriptor
+                && descriptor.finish_enum_values(&index)
+                && let Some(owner) = index.name(id)
+            {
+                value_owners.insert(owner.to_owned());
+            }
+        }
+
         // Predefined items, from the bodies, under their owner's full name.
         let items = parallel::install_memory_bound_or_inline(|| {
             predefined_rows
@@ -1180,25 +1293,47 @@ impl ModelExport {
                     let (owner, suffix) = row.file_name.split_once('.')?;
                     let kind = *plan.kinds.get(owner)?;
                     (predefined_suffix(kind) == Some(suffix)).then_some(())?;
-                    let text = raw_row_text(row).ok()?;
-                    if text.is_empty() {
-                        return None;
-                    }
-                    let body = parse_row(&text).ok()?;
-                    Some((owner, predefined_items(kind, &body).ok()?))
+                    let names =
+                        raw_row_text(row).and_then(|text| predefined_names_from_row(kind, &text));
+                    Some((owner, names))
                 })
                 .collect::<Vec<_>>()
         });
-        report.predefined_bodies = items.len();
-        for (owner, owner_items) in items {
+        for (owner, result) in items {
+            let Ok(names) = result else {
+                // An unreadable body contributes no proof of absence.
+                continue;
+            };
+            report.predefined_bodies += 1;
             let Some(owner) = index.name(owner).map(str::to_string) else {
                 continue;
             };
-            for (uuid, name) in owner_items {
+            for (uuid, name) in names.items {
                 index.insert_predefined(&owner, &uuid, &name);
+            }
+            if names.complete && plan.full_inventory.is_some() {
+                value_owners.insert(owner);
             }
         }
 
+        if extension_context.is_none()
+            && let Some(inventory) = plan.full_inventory.take()
+        {
+            // Only a verified inventory distinguishes an empty list
+            // from a body that was present but skipped or unreadable.
+            for (uuid, kind) in &plan.kinds {
+                if let Some(suffix) = predefined_suffix(kind)
+                    && !inventory.contains(&format!("{uuid}.{suffix}"))
+                    && let Some(owner) = index.name(uuid)
+                {
+                    value_owners.insert(owner.to_owned());
+                }
+            }
+            let pass = plan.name_pass(&decoded, value_owners, &raw_by_name)?;
+            index.set_absent_targets(inventory, pass);
+        }
+
+        drop(decoded);
         let (names, types, predefined) = index.sizes();
         report.names = names;
         report.types = types;
@@ -2026,7 +2161,7 @@ mod tests {
         descriptor_row(object.uuid, &tree)
     }
 
-    fn descriptor_row(file_name: String, tree: &Brace) -> ConfigRow {
+    pub(super) fn descriptor_row(file_name: String, tree: &Brace) -> ConfigRow {
         let bytes = ibcmd_metadata_model::metadata_model::brace::serialize_row(tree);
         let binary = ibcmd_module_blob::deflate_raw(&bytes).unwrap();
         config_row_from_binary(BinaryConfigRow {
@@ -2584,7 +2719,7 @@ mod tests {
     }
 
     #[test]
-    fn constant_choice_parameter_publication_rejects_foreign_enum_uuid() -> Result<()> {
+    fn constant_choice_parameter_round_trips_foreign_enum_pair() -> Result<()> {
         use crate::test_scratch::TestScratch;
         use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
 
@@ -2612,23 +2747,17 @@ mod tests {
             r#"<ChoiceParameters><app:item name="Filter.Status"><app:value xsi:type="xr:DesignTimeRef">{pair}</app:value></app:item></ChoiceParameters>"#
         ));
         assert!(xml.contains(&pair));
-        let bad_xml = xml.replace(&pair, &format!("{foreign}.{value}"));
-        let error = compile_descriptor(
-            "Constant",
-            &root.join(constant),
-            bad_xml.as_bytes(),
-            &context,
-        )
-        .unwrap_err();
-        let detail = format!("{error:#}");
-        assert!(
-            detail.contains("does not belong to") && detail.contains(value),
-            "{detail}"
-        );
+        let foreign_pair = format!("{foreign}.{value}");
         for (valid, missing_type) in [(true, false), (false, false), (false, true)] {
+            let source = if valid {
+                xml.clone()
+            } else {
+                xml.replace(&pair, &foreign_pair)
+            };
             let mut rows = Vec::new();
+            let mut members = Vec::new();
             for (kind, name, source) in [
-                ("Constant", "CovExtendedEdit_true", xml.clone()),
+                ("Constant", "CovExtendedEdit_true", source),
                 (
                     "Enum",
                     "CovPaletteEnum",
@@ -2644,38 +2773,21 @@ mod tests {
                     continue;
                 }
                 let path = root.join(format!("{kind}s/{name}.xml"));
-                let mut bytes = compile_descriptor(kind, &path, source.as_bytes(), &context)?;
-                if kind == "Constant" && !valid {
-                    let stored = String::from_utf8(bytes)?;
-                    assert_eq!(stored.matches(correct).count(), 1);
-                    bytes = stored.replace(correct, foreign).into_bytes();
-                }
+                let bytes = compile_descriptor(kind, &path, source.as_bytes(), &context)?;
                 let id = index.uuid_of(&format!("{kind}.{name}")).unwrap();
+                members.push((kind, name, id));
                 rows.push(descriptor_row(id.into(), &parse_row(&bytes)?));
             }
+            rows.push(absent_references::configuration(version, &members)?);
             let out = TestScratch::new("ir-1481-publication");
-            let result = dump_table_rows_with_options(
-                &out, "Config", rows, false, false, false, true, version,
+            let report = absent_references::dump_full_rows(&out, rows, version)?;
+            assert_eq!(report.metadata_xml_rows, members.len() + 1);
+            let written = std::fs::read_to_string(out.join(constant))?;
+            let expected = if valid { violet } else { foreign_pair.as_str() };
+            assert!(
+                written.contains(&format!(">{expected}</app:value>")),
+                "{written}"
             );
-            let path = out.join(constant);
-            if valid {
-                let report = result?;
-                assert_eq!(report.metadata_xml_rows, 3);
-                assert!(std::fs::read_to_string(path)?.contains(violet));
-            } else {
-                let error = result.err().expect("mismatched enum reference");
-                let detail = format!("{error:#}");
-                let expected = if missing_type {
-                    "unknown design-time type"
-                } else {
-                    "does not belong to"
-                };
-                assert!(detail.contains(expected), "{detail}");
-                assert!(detail.contains(foreign), "{detail}");
-                assert!(detail.contains(value), "{detail}");
-                assert!(!path.exists());
-                assert!(!out.join("Enums").exists());
-            }
         }
         Ok(())
     }
@@ -2874,15 +2986,19 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn selected_palette_refuses_a_missing_style_before_publication() {
-        let owner = "11111111-2222-4333-8444-555555555555";
-        let target = "11111111-2222-4333-8444-666666666666";
+    pub(super) fn palette_tree(owner: &str, target: &str) -> Brace {
         let header = format!(
             r#"{{3,{{1,0,{owner}}},"Example",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
         );
         let wire = format!("{{1,{{0,{header},{{4,3,{{0,{target}}},3}}}},0}}");
-        let tree = parse_row(wire.as_bytes()).unwrap();
+        parse_row(wire.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn selected_palette_refuses_a_missing_style_before_publication() {
+        let owner = "11111111-2222-4333-8444-555555555555";
+        let target = "11111111-2222-4333-8444-666666666666";
+        let tree = palette_tree(owner, target);
         let rows = [descriptor_row(owner.to_owned(), &tree)];
         let selected = BTreeSet::from([owner.to_owned()]);
         for retain in [true, false] {
@@ -3409,7 +3525,7 @@ mod tests {
                     true,
                     None,
                     false,
-                    None,
+                    DescriptorScope::Export,
                 )
                 .err()
                 .unwrap(),
@@ -3629,6 +3745,7 @@ mod tests {
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
+            full_inventory: None,
             root: None,
             kinds: HashMap::from([
                 (attribute.into(), "CommonAttribute"),
@@ -3675,6 +3792,7 @@ mod tests {
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
+            full_inventory: None,
             root: None,
             kinds: HashMap::from([(catalog.into(), "Catalog")]),
             owned: vec![],
@@ -3700,6 +3818,7 @@ mod tests {
             version: "2.20".into(),
             compatibility_mode: None,
             compat: Compat(8, 3, 27),
+            full_inventory: None,
             root: None,
             kinds: HashMap::from([(catalog.into(), "Catalog")]),
             owned: vec![

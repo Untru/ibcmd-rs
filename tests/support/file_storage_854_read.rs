@@ -811,6 +811,9 @@ fn unmeasured_create_apply_refuses_before_creation_and_reset_clears_a_classic_st
 
 #[test]
 fn classic_80501_create_and_module_edit_apply_with_the_same_version() {
+    use ibcmd_metadata_model::metadata_model::root::export::stored_shape_and_v79;
+    use ibcmd_restructure::{brace::parse_row_strict, configuration_service::parse_root_plain};
+
     let dir = common::temp_dir("storage-854-classic-edit");
     let db = dir.join("ib");
     let tree = dir.join("source");
@@ -833,6 +836,11 @@ fn classic_80501_create_and_module_edit_apply_with_the_same_version() {
         .output()
         .unwrap());
     let applied = tiny(&db);
+    let owner = parse_root_plain(&applied["root"])
+        .unwrap()
+        .configuration_uuid;
+    let descriptor = parse_row_strict(&applied[&owner]).unwrap();
+    assert!(stored_shape_and_v79(&descriptor).unwrap().1);
     assert_eq!(
         applied["version"],
         b"\xef\xbb\xbf{\r\n{216,0,\r\n{80501,0}\r\n}\r\n}"
@@ -841,14 +849,21 @@ fn classic_80501_create_and_module_edit_apply_with_the_same_version() {
     let text = fs::read_to_string(&module).unwrap();
     assert!(text.contains("Возврат 42;"));
     fs::write(module, text.replace("Возврат 42;", "Возврат 43;")).unwrap();
+    let report = dir.canonicalize().unwrap().join("import.json");
     ok(&command(&db, &["import", "--platform=8.5.4"])
+        .arg("--report")
+        .arg(&report)
         .arg(&tree)
         .output()
         .unwrap());
+    let import: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(import["stage_mode"], "patch");
+    assert_eq!(import["source_version"], "2.21");
     ok(&command(&db, &["apply", "--force", "--platform=8.5.4"])
         .output()
         .unwrap());
     let updated = tiny(&db);
+    assert_eq!(updated[&owner], applied[&owner]);
     assert_eq!(updated["version"], applied["version"]);
     assert_ne!(updated["versions"], applied["versions"]);
 }

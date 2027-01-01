@@ -330,11 +330,24 @@ fn legacy_compat81_xml_to_cf_and_edt_conversion() {
         "{}",
         String::from_utf8_lossy(&export.stderr)
     );
-    let restored_files = crate::common::files(&restored);
-    for (name, bytes) in crate::common::files(&patched_xml) {
-        if name != "ConfigDumpInfo.xml" {
-            assert!(restored_files.get(&name) == Some(&bytes), "{name} differs");
-        }
+    // Native 8.3.27.2214 writes scale="100" for an Absolute font in
+    // Version8_3_27 even when the imported XML omitted the attribute.
+    let mut expected = common::files(&patched_xml);
+    let template = expected
+        .get_mut("CommonTemplates/CovLegacyMxl/Ext/Template.xml")
+        .unwrap();
+    let xml = std::str::from_utf8(template).unwrap();
+    let implicit = r#"kind="Absolute"/>"#;
+    assert_eq!(xml.matches(implicit).count(), 1);
+    *template = xml
+        .replace(implicit, r#"kind="Absolute" scale="100"/>"#)
+        .into_bytes();
+    let mut actual = common::files(&restored);
+    expected.remove("ConfigDumpInfo.xml");
+    actual.remove("ConfigDumpInfo.xml");
+    assert!(expected.keys().eq(actual.keys()), "file sets differ");
+    for (name, bytes) in expected {
+        assert!(actual.get(&name) == Some(&bytes), "{name} differs");
     }
 
     // 3. XML -> EDT convert no longer blocks on `Configuration/Properties/Content/Item`.

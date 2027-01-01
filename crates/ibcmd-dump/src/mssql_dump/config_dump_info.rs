@@ -532,9 +532,8 @@ fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<Co
     Ok(parse_main_versions(text, false)?.1)
 }
 
-/// The same measured pair layout serves generation-id, including the
-/// native uncounted tail. Its stricter read checks are opt-in and do not
-/// change the existing export/manifest path.
+/// Generation and reference checks require unambiguous names, including
+/// those in the native uncounted tail.
 fn parse_main_versions(
     text: &str,
     require_complete: bool,
@@ -690,11 +689,29 @@ fn without_unstored_nil_versions(
     versions: Vec<ConfigVersionEntry>,
     file_names: &BTreeSet<String>,
 ) -> Vec<ConfigVersionEntry> {
+    inventory_entries(versions, file_names).0
+}
+
+/// Return the object entries and whether any unstored object was omitted.
+/// A stored deletion marker belongs to the service rows, like the optional
+/// marker in `manifest_names`. A real stamp still requires a physical row.
+fn inventory_entries(
+    mut versions: Vec<ConfigVersionEntry>,
+    file_names: &BTreeSet<String>,
+) -> (Vec<ConfigVersionEntry>, bool) {
     let nil = config_version(Uuid::nil());
-    versions
-        .into_iter()
-        .filter(|entry| entry.version != nil || file_names.contains(&entry.id))
-        .collect()
+    let mut omitted = false;
+    versions.retain(|entry| {
+        if entry.id == OPTIONAL_SERVICE_NAME {
+            return entry.version != nil && !file_names.contains(&entry.id);
+        }
+        if entry.version == nil && !file_names.contains(&entry.id) {
+            omitted = true;
+            return false;
+        }
+        true
+    });
+    (versions, omitted)
 }
 
 /// The names the `versions` row accounts for: its own entries and the service
@@ -747,12 +764,16 @@ pub fn validate_effective_inventory(blob: &[u8], names: &BTreeSet<String>) -> Re
     validate_versions_inventory(&versions, names, origin)
 }
 
-pub(super) fn read_effective_generation(blob: &[u8], names: &BTreeSet<String>) -> Result<Uuid> {
+fn complete_main_versions(blob: &[u8]) -> Result<(Uuid, Vec<ConfigVersionEntry>)> {
     let plain = ibcmd_restructure::configuration_service::inflate_complete_row(blob)
         .context("Config versions is not a complete stored row")?;
     ibcmd_restructure::brace::parse_row_strict(&plain).context("Config versions framing")?;
     let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
-    let (generation, versions) = parse_main_versions(text, true)?;
+    parse_main_versions(text, true)
+}
+
+pub(super) fn read_effective_generation(blob: &[u8], names: &BTreeSet<String>) -> Result<Uuid> {
+    let (generation, versions) = complete_main_versions(blob)?;
     let origin = VersionsBlobOrigin::MssqlConfigTable;
     let versions = without_unstored_nil_versions(versions, names);
     validate_versions_inventory(&versions, names, origin)?;
@@ -777,14 +798,31 @@ pub fn validate_ordinary_inventory(blob: &[u8], names: &BTreeSet<String>) -> Res
 /// A standalone CF carries the complete archive inventory, including service
 /// rows under the CF-specific manifest rules. Validate its own framing and
 /// all entry identities before an atomic source export recognizes them.
-pub(super) fn validate_cf_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
-    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(blob)?;
-    ibcmd_restructure::brace::parse_row_strict(&plain).context("CF versions framing")?;
-    let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
-    let (_, versions) = parse_main_versions(text, true)?;
-    let origin = VersionsBlobOrigin::CfStorageImage;
-    let versions = without_unstored_nil_versions(versions, names);
-    validate_versions_inventory(&versions, names, origin)
+/// The result says whether the inventory also proves absence.
+#[doc(hidden)]
+pub fn validate_cf_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<bool> {
+    check_reference_inventory(Some(blob), names, VersionsBlobOrigin::CfStorageImage, true)
+}
+
+/// A missing row with a real stamp invalidates the snapshot. An unstored
+/// nil-stamped object or an extra physical row prevents proving absence.
+pub(super) fn check_reference_inventory(
+    versions_blob: Option<&[u8]>,
+    names: &BTreeSet<String>,
+    origin: VersionsBlobOrigin,
+    require_exact: bool,
+) -> Result<bool> {
+    let Some(blob) = versions_blob else {
+        if require_exact || names.contains(STAGE_INVENTORY_ROW) {
+            bail!("full Config export has no versions row");
+        }
+        // Unversioned inputs can still supply names for positive lookups.
+        return Ok(false);
+    };
+    let (_, versions) = complete_main_versions(blob)?;
+    let (versions, omitted) = inventory_entries(versions, names);
+    let exact = compare_versions_inventory(&versions, names, origin, require_exact)?;
+    Ok(exact && !omitted)
 }
 
 fn validate_versions_inventory(
@@ -792,10 +830,23 @@ fn validate_versions_inventory(
     file_names: &BTreeSet<String>,
     origin: VersionsBlobOrigin,
 ) -> Result<()> {
+    compare_versions_inventory(versions, file_names, origin, true)?;
+    Ok(())
+}
+
+fn compare_versions_inventory(
+    versions: &[ConfigVersionEntry],
+    file_names: &BTreeSet<String>,
+    origin: VersionsBlobOrigin,
+    require_exact: bool,
+) -> Result<bool> {
     let version_names = listed_names(versions, origin);
     let manifest_names = manifest_names(file_names.iter().map(String::as_str));
     if version_names == manifest_names {
-        return Ok(());
+        return Ok(true);
+    }
+    if !require_exact && version_names.is_subset(&manifest_names) {
+        return Ok(false);
     }
 
     let missing = manifest_names
@@ -1491,14 +1542,19 @@ mod tests {
         validate_versions_inventory(&kept, &names, VersionsBlobOrigin::CfStorageImage).unwrap();
     }
 
+    const GENERATION: &str = "00000000-0000-0000-0000-000000000001";
+
     /// A `versions` row as the `Config` table holds it: the generation entry,
     /// the three service entries and one entry per name.
     fn versions_row(names: &[&str]) -> Vec<u8> {
+        stamped_versions_row(names, GENERATION)
+    }
+
+    fn stamped_versions_row(names: &[&str], version: &str) -> Vec<u8> {
         use flate2::{Compression, write::DeflateEncoder};
         use std::io::Write;
 
-        let version = "00000000-0000-0000-0000-000000000001";
-        let mut text = format!("{{1,{},\"\",{version}", names.len() + 4);
+        let mut text = format!("{{1,{},\"\",{GENERATION}", names.len() + 4);
         for name in ["root", "version", "versions"].iter().chain(names) {
             text.push_str(&format!(",\"{name}\",{version}"));
         }
@@ -1506,6 +1562,44 @@ mod tests {
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(text.as_bytes()).unwrap();
         encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn stored_deletion_marker_is_service_only_but_a_real_stamp_requires_a_row() {
+        let mut names = ["root", "version", "versions"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let row = versions_row(&["deleted"]);
+        assert!(validate_cf_inventory(&row, &names).is_err());
+        names.insert("deleted".into());
+        assert!(validate_cf_inventory(&row, &names).unwrap());
+        let nil = Uuid::nil().to_string();
+        let marker = stamped_versions_row(&["deleted"], &nil);
+        assert!(validate_cf_inventory(&marker, &names).unwrap());
+        let body = stamped_versions_row(&["deleted", "object.0"], &nil);
+        assert!(!validate_cf_inventory(&body, &names).unwrap());
+        names.insert("object.0".into());
+        assert!(validate_cf_inventory(&body, &names).unwrap());
+    }
+
+    #[test]
+    fn extra_rows_prevent_proof_even_when_the_manifest_is_optional() {
+        let row = versions_row(&["kept"]);
+        let names = ["root", "version", "versions", "kept", "extra.0"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        let check = |required| {
+            check_reference_inventory(
+                Some(&row),
+                &names,
+                VersionsBlobOrigin::CfStorageImage,
+                required,
+            )
+        };
+        assert!(!check(false).unwrap());
+        assert!(check(true).unwrap_err().to_string().contains("extra.0"));
     }
 
     #[test]

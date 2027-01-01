@@ -936,6 +936,21 @@ pub fn decode_tuple_members_for_profile(
                         )?;
                         crate::list_storage::retain(value, &items[index], kind, &label)?
                     }
+                    (
+                        _,
+                        ValueKind::DesignTimeRefList {
+                            expected_kind: None,
+                        },
+                    ) if spec.id == ibcmd_format_schema::subsystem::F_CONTENT => {
+                        let members = decode_reference_ids(&items[index], &label)?
+                            .into_iter()
+                            .map(|mut id| {
+                                id.make_ascii_lowercase();
+                                crate::list_storage::subsystem_member(&id, resolver, Some(&label))
+                            })
+                            .collect::<Result<_>>()?;
+                        IrValue::RefList(members)
+                    }
                     (_, ValueKind::CommandGroup) if schema.kind == ObjectKind::CommonCommand => {
                         IrValue::StoredCommandGroup(
                             crate::command_storage::StoredCommandGroup::decode(
