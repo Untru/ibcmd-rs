@@ -473,6 +473,9 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             report
                 .errors
                 .push(diagnostic(error.code(), error.to_string()));
+            if let crate::load::LoadError::NoChangesWithWarnings(warnings) = error {
+                report.warnings = warnings;
+            }
             Err(CfCommandError {
                 report: Box::new(CfCommandReport::Load(report)),
             })

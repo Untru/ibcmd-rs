@@ -157,6 +157,12 @@ pub(super) fn load_external(
             .warnings
             .push(warning.strip_prefix(&prefix).unwrap_or(&warning).to_owned());
     }
+    let retained = edit
+        .retained
+        .iter()
+        .map(|path| path.strip_prefix(&prefix).unwrap_or(path).to_owned())
+        .collect();
+    compiled::check_package_edit(diff, &retained, &edit.rows, &edit.dropped, report)?;
     // The object's row goes back into the main row, under the main entry.
     let original_main = entries_text(&archive, &main.main_uuid)?;
     let mut rows = BTreeMap::new();
@@ -181,7 +187,7 @@ pub(super) fn load_external(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    report.applied = compiled::applied_paths(diff);
+    report.applied = compiled::applied_paths(diff, &retained);
     Ok(Some(()))
 }
 
@@ -455,11 +461,24 @@ mod tests {
             let edit = dir.join("edit");
             export_base(&input, &edit, version)?;
             assert!(fs::read_to_string(edit.join(&path))?.contains("cfg:External"));
+            let unchanged = dir.join(format!("unchanged.{ext}"));
+            let error = load_onto_base(&edit, &input, &unchanged, version).unwrap_err();
+            assert_eq!(error.code(), "no_changes");
+            let LoadError::NoChangesWithWarnings(warnings) = error else {
+                panic!("missing retention warning");
+            };
+            assert_eq!(warnings.len(), 1);
+            assert!(
+                warnings[0].starts_with(&path) && warnings[0].contains("Сохранён тип вызова After")
+            );
+            assert!(!unchanged.exists());
+
             let module = format!("{name}/Ext/ObjectModule.bsl");
             let source = fs::read_to_string(edit.join(&module))? + "\r\n// edited\r\n";
             fs::write(edit.join(&module), &source)?;
             let out = dir.join(format!("output.{ext}"));
             let report = load_onto_base(&edit, &input, &out, version).unwrap();
+            assert_eq!(report.applied, [module.as_str()]);
             assert!(report.warnings.iter().any(|warning| {
                 warning.starts_with(&path) && warning.contains("Сохранён тип вызова After")
             }));

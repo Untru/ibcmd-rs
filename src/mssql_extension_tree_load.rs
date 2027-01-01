@@ -62,6 +62,11 @@ pub(crate) struct TreeEdit {
     pub compiled_objects: Vec<String>,
     /// The rows that replace or add an active row.
     pub replaced_rows: usize,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TreeCompilation {
+    pub edit: Option<TreeEdit>,
     pub warnings: Vec<String>,
 }
 
@@ -117,7 +122,7 @@ pub(crate) fn compile_tree_edit_for_restructure(
     input_dir: &Path,
     active: &StorageImage,
     prefixes: &[String],
-) -> Result<Option<TreeEdit>> {
+) -> Result<TreeCompilation> {
     let base_export = Scratch::new("base");
     let report = crate::mssql_dump::extension::export_extension_image_to_source(
         active,
@@ -173,7 +178,7 @@ fn compile_tree_edit_from_export(
         InfobaseConfigSourceVersion,
     )>,
     verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<Vec<String>>,
-) -> Result<Option<TreeEdit>> {
+) -> Result<TreeCompilation> {
     let mut full_diff = diff_trees_normalized(base_export, input_dir)?;
     let compile_context = context.map(|(main, version)| {
         let mut ctx = crate::load::ExtensionCompileContext::new(main);
@@ -196,7 +201,7 @@ fn compile_tree_edit_from_export(
         diff.changed.iter().chain(&diff.added).chain(&diff.removed),
     );
     if diff.changed.is_empty() && diff.added.is_empty() && diff.removed.is_empty() {
-        return Ok(None);
+        return Ok(TreeCompilation::default());
     }
     let root_edit = compilation_root_edit(base_export, input_dir, &diff, &prefixes)?;
     let default_roles_uuids = match &root_edit.default_roles {
@@ -329,10 +334,13 @@ fn compile_tree_edit_from_export(
 
     let image = proposed_image(active, &edit.rows, &edit.dropped)?;
     let mut warnings = verify(&image, &expected)?;
-    if edit.rows.is_empty() && edit.dropped.is_empty() {
-        return Ok(None);
-    }
     crate::mssql::merge_form_warnings(&mut warnings, edit.warnings);
+    if edit.rows.is_empty() && edit.dropped.is_empty() {
+        return Ok(TreeCompilation {
+            edit: None,
+            warnings,
+        });
+    }
 
     let rows = image
         .entries()
@@ -349,16 +357,19 @@ fn compile_tree_edit_from_export(
         .iter()
         .chain(&diff.added)
         .chain(&diff.removed)
+        .filter(|path| !edit.retained.contains(*path))
         .cloned()
         .collect::<Vec<_>>();
     changed_files.sort();
-    Ok(Some(TreeEdit {
-        rows,
-        changed_files,
-        compiled_objects: edit.prefixes.into_iter().collect(),
-        replaced_rows: edit.rows.len(),
+    Ok(TreeCompilation {
+        edit: Some(TreeEdit {
+            rows,
+            changed_files,
+            compiled_objects: edit.prefixes.into_iter().collect(),
+            replaced_rows: edit.rows.len(),
+        }),
         warnings,
-    }))
+    })
 }
 
 /// A module's text as the platform stores it: no byte order mark of its own
@@ -1739,11 +1750,11 @@ mod tests {
         let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"/><Events><Event name="OnOpen" callType="After">Finish</Event></Events></Form>"#;
         let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
             xml.as_bytes(),
-            None,
+            Some(b"// original\r\n"),
             None,
             None,
         )?;
-        let (archive, _) = crate::load::compiled::decode_base(&base)?;
+        let (archive, limits) = crate::load::compiled::decode_base(&base)?;
         let unwritable = crate::load::with_unwritable_root(&stored.blob)?;
         let active = proposed_image(
             archive.image(),
@@ -1773,9 +1784,11 @@ mod tests {
                 },
             )
         };
-        assert!(load("Configuration.xml")?.is_none());
-        let edit = load(path)?.context("missing hidden slot edit")?;
-        assert_eq!(edit.replaced_rows, 1);
+        assert!(load("Configuration.xml")?.edit.is_none());
+        let edit = load(path)?;
+        let proposal = edit.edit.context("missing hidden slot edit")?;
+        assert_eq!(proposal.replaced_rows, 1);
+        assert_eq!(proposal.changed_files, [path]);
         assert_eq!(edit.warnings.len(), 1);
         assert!(
             edit.warnings[0].contains(path)
@@ -1783,11 +1796,8 @@ mod tests {
                 && edit.warnings[0].contains("Before")
         );
 
-        let retained = proposed_image(
-            &active,
-            &BTreeMap::from([(key, unwritable)]),
-            &BTreeSet::new(),
-        )?;
+        let replacement = BTreeMap::from([(key, unwritable)]);
+        let retained = proposed_image(&active, &replacement, &BTreeSet::new())?;
         let unchanged = Scratch::new("retained-after");
         let report = crate::mssql_dump::extension::export_extension_image_to_source(
             &retained,
@@ -1804,7 +1814,57 @@ mod tests {
             None,
             |image, expected| verify_export(image, expected, version, None, None),
         )?;
-        assert!(edit.is_none());
+        assert!(edit.edit.is_none());
+        assert_eq!(edit.warnings.len(), 1);
+        assert!(edit.warnings[0].starts_with(path));
+        assert!(edit.warnings[0].contains("Сохранён тип вызова After"));
+
+        // A module edit shares the retained layout's row.
+        let changed = Scratch::new("retained-module");
+        crate::mssql_dump::extension::export_extension_image_to_source(
+            &retained, &changed.0, version, None,
+        )?;
+        let module = path.replace("/Ext/Form.xml", "/Ext/Form/Module.bsl");
+        let file = changed.0.join(&module);
+        let source = std::fs::read_to_string(&file)?;
+        std::fs::write(file, format!("{source}// edited\r\n"))?;
+        let mixed = compile_tree_edit_from_export(
+            &changed.0,
+            &retained,
+            &[],
+            &unchanged.0,
+            keys_by_output(&report),
+            None,
+            |image, expected| verify_export(image, expected, version, None, None),
+        )?;
+        assert_eq!(mixed.warnings, edit.warnings);
+        let proposal = mixed.edit.context("missing module edit")?;
+        assert_eq!(proposal.changed_files, [module]);
+
+        let dir = crate::test_scratch::TestScratch::new("retained-cfe");
+        let input = dir.join("base.cfe");
+        crate::load::compiled::write_edit(&archive, replacement, &BTreeSet::new(), &input, limits)?;
+        let source_dir = dir.join("source");
+        crate::load::export_base(&input, &source_dir, version)?;
+        let output = dir.join("output.cfe");
+        let error = crate::commands::cf::run(crate::cli::CfArgs {
+            command: crate::cli::CfCommands::Load(crate::cli::CfLoadArgs {
+                source_dir,
+                output: output.clone(),
+                base: input,
+                base_source: None,
+                platform: None,
+                source_version: version,
+            }),
+        })
+        .unwrap_err();
+        let crate::commands::cf::CfCommandReport::Load(report) = error.report() else {
+            panic!("expected a load report");
+        };
+        assert_eq!(report.errors[0].code, "no_changes");
+        assert_eq!(report.warnings, edit.warnings);
+        assert!(report.applied.is_empty());
+        assert!(!output.exists());
         Ok(())
     }
 
@@ -2664,6 +2724,7 @@ mod tests {
                 verify_export(image, expected, version, None, Some(&main))
             },
         )?
+        .edit
         .context("missing register edit")?;
         assert_eq!(edit.changed_files, ["Configuration.xml", register]);
         assert_eq!(edit.replaced_rows, 2);
@@ -2864,6 +2925,7 @@ mod tests {
             },
         )
         .unwrap()
+        .edit
         .unwrap();
         assert!(
             edit.changed_files

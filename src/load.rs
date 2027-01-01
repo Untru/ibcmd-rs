@@ -305,6 +305,7 @@ const LISTED_PATHS: usize = 20;
 #[derive(Debug)]
 pub enum LoadError {
     NoChanges,
+    NoChangesWithWarnings(Vec<String>),
     Unsupported(Vec<String>),
     Failed(anyhow::Error),
 }
@@ -312,7 +313,9 @@ pub enum LoadError {
 impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoChanges => write!(f, "the tree has no changes against the base"),
+            Self::NoChanges | Self::NoChangesWithWarnings(_) => {
+                write!(f, "the tree has no changes against the base")
+            }
             Self::Unsupported(paths) => {
                 write!(
                     f,
@@ -338,7 +341,7 @@ impl std::fmt::Display for LoadError {
 impl LoadError {
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::NoChanges => "no_changes",
+            Self::NoChanges | Self::NoChangesWithWarnings(_) => "no_changes",
             Self::Unsupported(_) => "unsupported_changes",
             Self::Failed(_) => "load_failed",
         }
@@ -527,6 +530,7 @@ fn adopted_form(root: &Path, stem: &str) -> Result<bool> {
     let descriptor = fs::read(root.join(format!("{stem}.xml")))
         .with_context(|| format!("missing form descriptor for {stem}"))?;
     crate::extension::build::form_descriptor_adopted(&descriptor)
+        .with_context(|| format!("{stem}.xml"))
 }
 
 pub(crate) fn include_hidden_forms(

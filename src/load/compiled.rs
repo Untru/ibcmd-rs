@@ -146,6 +146,8 @@ pub(crate) struct CompiledEdit {
     pub prefixes: BTreeSet<String>,
     pub removed: BTreeSet<String>,
     pub warnings: Vec<String>,
+    /// A changed module may share a row with a retained layout.
+    pub retained: BTreeSet<String>,
 }
 
 pub(crate) fn compile_edit_with_base_references(
@@ -464,7 +466,10 @@ pub(crate) fn compile_edit(
             }
         }
     }
+    let mut retained = forms.retained_layouts();
+    retained.retain(|path| layouts.contains_key(path.as_str()));
     Ok(CompiledEdit {
+        retained,
         warnings: forms.warnings_for(|path| layouts.contains_key(path)),
         rows,
         dropped,
@@ -529,27 +534,54 @@ pub(crate) fn load_compiled(
         super::LoadTarget::Archive(main) => main,
     };
     let context = main.map(super::CompileContext::Extension);
+    let extension = base_rows.contains_key("configinfo") && !base_rows.contains_key("root");
     let mut edit = compile_edit(edited, base_rows, diff, keys, context, forms)?;
+    report.applied = applied_paths(diff, &edit.retained);
     report.warnings.extend(edit.warnings);
     for (owner, body, stored) in template_owners {
         if edit.rows.contains_key(body) && !is_dropped(&edit.dropped, owner) {
             edit.rows.entry(owner.clone()).or_insert(stored);
         }
     }
+    if extension {
+        check_package_edit(diff, &edit.retained, &edit.rows, &edit.dropped, report)?;
+    }
     write_edit(&archive, edit.rows, &edit.dropped, output, limits)?;
     report.compiled_objects = edit.prefixes.into_iter().collect();
     report.removed_objects = edit.removed.into_iter().collect();
-    report.applied = applied_paths(diff);
+    Ok(())
+}
+
+/// Only implicit, retained layouts can bypass readback. An explicit edit
+/// that compiles to the same bytes still needs verification.
+pub(super) fn check_package_edit(
+    diff: &TreeDiff,
+    retained: &BTreeSet<String>,
+    rows: &BTreeMap<String, Vec<u8>>,
+    dropped: &BTreeSet<String>,
+    report: &mut LoadReport,
+) -> std::result::Result<(), LoadError> {
+    if !retained.is_empty()
+        && rows.is_empty()
+        && dropped.is_empty()
+        && diff.added.is_empty()
+        && diff.removed.is_empty()
+        && diff.changed.iter().all(|path| retained.contains(path))
+    {
+        return Err(LoadError::NoChangesWithWarnings(std::mem::take(
+            &mut report.warnings,
+        )));
+    }
     Ok(())
 }
 
 /// The files of `diff` a load took, sorted.
-pub(crate) fn applied_paths(diff: &TreeDiff) -> Vec<String> {
+pub(super) fn applied_paths(diff: &TreeDiff, retained: &BTreeSet<String>) -> Vec<String> {
     let mut applied = diff
         .changed
         .iter()
         .chain(&diff.added)
-        .filter(|path| path.as_str() != CONFIG_DUMP_INFO)
+        .filter(|path| path.as_str() != CONFIG_DUMP_INFO && !retained.contains(*path))
         .cloned()
         .collect::<Vec<_>>();
     applied.sort();

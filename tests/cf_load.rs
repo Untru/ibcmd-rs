@@ -208,6 +208,18 @@ fn adopted_form_event_edit_preserves_base_form_events() {
     assert!(
         round_trip.contains("<Event name=\"BeforeClose\" callType=\"Before\">Расш_Общий</Event>")
     );
+
+    // The same edit must identify a broken descriptor before compilation.
+    let descriptor = "Catalogs/Справочник/Forms/ФормаЭлемента.xml";
+    fs::write(tree.join(descriptor), b"<broken").unwrap();
+    let refused = fresh_output("load-adopted-broken-descriptor", "cfe");
+    let result = load(&tree, &refused, &base);
+    assert!(!result.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+    let error = &report["errors"][0];
+    assert_eq!(error["code"], "load_failed");
+    assert!(error["message"].as_str().unwrap().contains(descriptor));
+    assert!(!refused.exists());
 }
 
 #[test]

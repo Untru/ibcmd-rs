@@ -612,12 +612,17 @@ pub(super) fn slot_warning(path: &str, stored: &[u8], compiled: Option<&[u8]>) -
     })
 }
 
+struct FormWarning {
+    message: String,
+    retained: bool,
+}
+
 /// Evidence from the export comparison, scoped to one compilation attempt.
 /// A rejected writer may retain a known binding only for this exact source.
 pub(crate) struct FormImports {
     root: std::path::PathBuf,
     matching: HashMap<String, (String, bool)>,
-    warnings: std::sync::Mutex<BTreeMap<String, String>>,
+    warnings: std::sync::Mutex<BTreeMap<String, FormWarning>>,
 }
 
 impl FormImports {
@@ -683,7 +688,13 @@ impl FormImports {
                 } else {
                     stored.to_vec()
                 };
-                self.warnings.lock().unwrap().insert(path, message);
+                self.warnings.lock().unwrap().insert(
+                    path,
+                    FormWarning {
+                        message,
+                        retained: true,
+                    },
+                );
                 Ok(blob)
             }
         }
@@ -694,11 +705,24 @@ impl FormImports {
             return;
         }
         if let Some(message) = slot_warning(path, stored, Some(compiled)) {
-            self.warnings
-                .lock()
-                .unwrap()
-                .insert(path.to_owned(), message);
+            self.warnings.lock().unwrap().insert(
+                path.to_owned(),
+                FormWarning {
+                    message,
+                    retained: false,
+                },
+            );
         }
+    }
+
+    pub(crate) fn retained_layouts(&self) -> std::collections::BTreeSet<String> {
+        self.warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, warning)| warning.retained)
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     pub(crate) fn warnings_for(&self, include: impl Fn(&str) -> bool) -> Vec<String> {
@@ -707,7 +731,7 @@ impl FormImports {
             .unwrap()
             .iter()
             .filter(|(path, _)| include(path))
-            .map(|(_, warning)| warning.clone())
+            .map(|(_, warning)| warning.message.clone())
             .collect()
     }
 }
