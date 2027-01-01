@@ -211,6 +211,40 @@ fn wants_file_854(args: &InfobaseCreateArgs) -> bool {
             == Some(InfobaseConfigSourceVersion::V2_22)
 }
 
+/// Read just the service element before creating a database from the 8.5.4
+/// template. The ordinary load still validates the complete archive and
+/// checks the actual stage under the database lock.
+fn require_classic_cf(path: &Path) -> Result<()> {
+    use ibcmd_core::limits::ResourceLimits;
+    use ibcmd_core::source_policy::SourceOperationPolicy;
+    use ibcmd_core::storage::StorageBuildError;
+    use ibcmd_v8::reader::StreamingReader;
+
+    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let limits = ResourceLimits::for_input_bytes(file.metadata()?.len());
+    let mut check = || {
+        crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+    };
+    let mut reader =
+        StreamingReader::open_with_policy(file, limits, SourceOperationPolicy::Source, &mut check)?;
+    let (index, entry) = reader
+        .index()
+        .entry("version")
+        .context("missing CF version")?;
+    ensure!(
+        entry
+            .data
+            .as_ref()
+            .is_some_and(|data| data.data_size <= ibcmd_filedb::ConfigStorage::MAX_VERSION_BYTES),
+        "invalid CF version extent"
+    );
+    let version = reader
+        .read_entry_data_checked(index, &mut check)?
+        .context("empty CF version")?;
+    ibcmd_filedb::ConfigStorage::require_classic_version(&version)?;
+    Ok(())
+}
+
 fn wants_platform_8_5(args: &InfobaseCreateArgs) -> bool {
     if let Some(platform) = args.platform {
         return platform.xml_version() != InfobaseConfigSourceVersion::V2_20;
@@ -238,17 +272,23 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
         ),
         _ => None,
     };
-    let mut configured;
-    let args = if let Some(path) = args.db_path.as_deref()
-        && args.platform.is_none()
-        && args.source_version.is_none()
+    let staging = args.import_dir.is_some() || args.load_cf.is_some();
+    let mut target = args.platform;
+    if let Some(path) = args.db_path.as_deref()
+        && target.is_none()
+        && (args.source_version.is_none() || (staging && wants_file_854(args)))
     {
-        configured = args.clone();
-        configured.platform = crate::dropin::configured_file_platform(
+        target = crate::dropin::configured_file_platform(
             path,
             args.settings.as_deref(),
             args.native_config.as_deref(),
         )?;
+    }
+    let mut configured;
+    let args = if args.db_path.is_some() && args.platform.is_none() && args.source_version.is_none()
+    {
+        configured = args.clone();
+        configured.platform = target;
         // The 8.5.4 empty schema must already be present before import.
         // Keep the existing 2.20/2.21 creation defaults and named targets.
         if let Some(root) = prepared_edt
@@ -286,6 +326,18 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             ));
     let mut initial = InitialRows::generate(locale, platform_8_5)?;
     if wants_file_854(args) {
+        if staging {
+            crate::file_infobase::require_visible_stage(target)?;
+        }
+        if let Some(root) = prepared_edt
+            .as_ref()
+            .map(|stage| stage.stage_root())
+            .or(args.import_dir.as_deref())
+        {
+            crate::file_infobase::require_classic_xml(root)?;
+        } else if let Some(path) = args.load_cf.as_deref() {
+            require_classic_cf(path)?;
+        }
         initial.ibparams_profile = "8.5.4";
         for (name, value) in &mut initial.params {
             match *name {

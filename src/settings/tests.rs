@@ -656,6 +656,18 @@ fn a_tree_in_an_unsupported_xml_format_is_refused() {
 }
 
 #[test]
+fn settings_show_preserves_the_build_when_using_release_formats() {
+    let scratch = Scratch::new("release-formats");
+    for (build, xml) in [("8.5.1.1621", "2.21"), ("8.5.4.2145", "2.22")] {
+        scratch.write("cwd/ibcmd-rs.toml", &format!("platform = \"{build}\""));
+        let settings = Layers::new(&scratch).load().unwrap();
+        let report = show::settings_report(&settings, None, None, None).unwrap();
+        assert_eq!(report.platform.version.display(), build);
+        assert_eq!(report.platform.xml_version, xml);
+    }
+}
+
+#[test]
 fn settings_show_names_every_source_and_never_the_password() {
     let scratch = Scratch::new("show");
     scratch.write(

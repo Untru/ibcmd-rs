@@ -903,6 +903,7 @@ dependencies = [
  "flate2",
  "ibcmd-restructure",
  "libc",
+ "sha1",
  "sha2",
 ]
 

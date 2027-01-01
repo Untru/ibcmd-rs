@@ -66,9 +66,12 @@ pub struct ObjectsSourceArgs {
     /// Environment variable containing the SQL Server password.
     #[arg(long, default_value = "IBCMD_DB_PSW")]
     pub sql_pwd_env: String,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build;
-    /// by default the settings' (`ibcmd-rs.toml`), else 8.3.27.
-    #[arg(long, value_name = "VERSION", value_parser = crate::platform::parse_flag)]
+    #[arg(
+        long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
+        value_name = "VERSION",
+        value_parser = crate::platform::parse_flag
+    )]
     pub platform: Option<PlatformSpec>,
 }
 

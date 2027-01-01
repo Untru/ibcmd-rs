@@ -19,7 +19,9 @@ fn every_known_build_and_release_declares_its_xml_layout_and_features() {
             "8.3.27.2342",
             "8.5.1.1150",
             "8.5.1.1529",
+            "8.5.1.1621",
             "8.5.4.2072",
+            "8.5.4.2145",
             "8.3.27",
             "8.5.1",
             "8.5.4"
@@ -129,6 +131,25 @@ fn every_known_build_and_release_declares_its_xml_layout_and_features() {
 }
 
 #[test]
+fn builds_with_only_format_evidence_keep_their_identity_and_use_release_defaults() {
+    for (name, version) in [("8.5.1.1621", "8.5.1"), ("8.5.4.2145", "8.5.4")] {
+        let build = parse(name).unwrap();
+        let release = parse(version).unwrap();
+        assert_eq!(build.display(), name);
+        assert!(build.is_exact_build());
+        assert!(build.profile().is_none());
+        assert_eq!(build.release_platform().unwrap(), release);
+        assert_eq!(build.xml_format(), release.xml_format());
+        assert_eq!(build.form_layout(), release.form_layout());
+        assert_eq!(build.features(), release.features());
+        assert_eq!(
+            build.writes_default_button_importance(),
+            release.writes_default_button_importance()
+        );
+    }
+}
+
+#[test]
 fn a_feature_uuid_comes_from_the_builds_that_declare_it() {
     assert_eq!(feature_uuid(FEATURE_PALETTE_COLORS).unwrap(), PALETTE);
     assert_eq!(
@@ -171,6 +192,8 @@ fn empty_dcs_picture_spelling_is_an_explicit_build_policy() {
         ("8.5.1", false),
         ("8.5.1.1150", false),
         ("8.5.1.1529", true),
+        ("8.5.1.1621", true),
+        ("8.5.4.2145", true),
     ] {
         assert_eq!(
             parse(name).unwrap().writes_readable_empty_dcs_picture(),
@@ -219,7 +242,7 @@ fn only_the_1529_build_writes_the_importance_of_a_default_button() {
 #[test]
 fn unknown_and_unsupported_versions_are_refused_by_name() {
     let message = |text: &str| format!("{:#}", parse(text).unwrap_err());
-    let known = "releases 8.3.27, 8.5.1, 8.5.4; builds 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1.1150, 8.5.1.1529, 8.5.4.2072";
+    let known = "releases 8.3.27, 8.5.1, 8.5.4; builds 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1.1150, 8.5.1.1529, 8.5.1.1621, 8.5.4.2072, 8.5.4.2145";
     for build in ["8.3.24.1819", "8.3.25.1633", "8.3.26.1656"] {
         assert_eq!(
             message(build),
@@ -232,6 +255,12 @@ fn unknown_and_unsupported_versions_are_refused_by_name() {
         message("8.3.27.9999"),
         format!("unknown platform build 8.3.27.9999: ibcmd-rs knows {known}")
     );
+    for build in ["8.5.1.9999", "8.5.4.2146"] {
+        assert_eq!(
+            message(build),
+            format!("unknown platform build {build}: ibcmd-rs knows {known}")
+        );
+    }
     assert_eq!(
         message("8.5.5"),
         format!("unknown platform release 8.5.5: ibcmd-rs knows {known}")
