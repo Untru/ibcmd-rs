@@ -16,9 +16,13 @@ fn hex(id: &[u8]) -> String {
 }
 
 fn tiny(donor: &Path) -> Values {
+    tiny_rows(donor, "CONFIG")
+}
+
+fn tiny_rows(donor: &Path, table: &str) -> Values {
     FileDb::open(donor)
         .unwrap()
-        .config_rows("CONFIG")
+        .config_rows(table)
         .unwrap()
         .into_iter()
         .map(|row| (row.file_name, inflate_complete_row(&row.binary).unwrap()))
@@ -895,7 +899,9 @@ fn selected_older_owner_names_the_file_and_both_dialects_before_staging() {
 
 #[test]
 fn earlier_configuration_version_edits_patch_the_v79_descriptor() {
-    use ibcmd_metadata_model::metadata_model::root::export::stored_shape_and_v79;
+    use ibcmd_metadata_model::metadata_model::root::export::{
+        configuration_version_and_comment, stored_shape_and_v79,
+    };
     use ibcmd_restructure::{brace::parse_row_strict, configuration_service::parse_root_plain};
 
     for (platform, dialect) in [("8.3.27", "2.20"), ("8.5.1", "2.21")] {
@@ -907,11 +913,15 @@ fn earlier_configuration_version_edits_patch_the_v79_descriptor() {
         let owner = parse_root_plain(&before["root"])
             .unwrap()
             .configuration_uuid;
-        let v79 = |rows: &Values| {
+        let descriptor_version = |rows: &Values| {
             let descriptor = parse_row_strict(&rows[&owner]).unwrap();
-            stored_shape_and_v79(&descriptor).unwrap().1
+            assert!(
+                stored_shape_and_v79(&descriptor).unwrap().1,
+                "XML {dialect}"
+            );
+            configuration_version_and_comment(&descriptor).unwrap().0
         };
-        assert!(v79(&before));
+        assert_eq!(descriptor_version(&before), "", "XML {dialect}");
         let root = tree.join("Configuration.xml");
         let xml = fs::read_to_string(&root).unwrap();
         assert!(xml.contains("<Version/>"));
@@ -930,20 +940,22 @@ fn earlier_configuration_version_edits_patch_the_v79_descriptor() {
         let import: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
         assert_eq!(import["stage_mode"], "patch");
         assert_eq!(import["source_version"], dialect);
-        ok(&command(&db, &["apply", "--force", "--platform=8.5.4"])
-            .output()
-            .unwrap());
-        let after = tiny(&db);
-        assert!(v79(&after));
-        assert_ne!(after[&owner], before[&owner]);
-        assert_eq!(after["version"], before["version"]);
+        // Export reads a complete CONFIGSAVE stage. Applying a changed descriptor
+        // to an existing 8.5.4 base requires a separate structural publication.
+        let staged = tiny_rows(&db, "CONFIGSAVE");
+        assert_eq!(descriptor_version(&staged), "1.2.3.4", "XML {dialect}");
+        assert_eq!(staged["version"], before["version"], "XML {dialect}");
+        assert_eq!(tiny(&db), before, "XML {dialect}");
         let out = dir.join("export");
         ok(&command(&db, &["export", "--platform=8.5.4"])
             .arg(&out)
             .output()
             .unwrap());
         let exported = fs::read_to_string(out.join("Configuration.xml")).unwrap();
-        assert!(exported.contains("<Version>1.2.3.4</Version>"));
+        assert!(
+            exported.contains("<Version>1.2.3.4</Version>"),
+            "XML {dialect}"
+        );
     }
 }
 
