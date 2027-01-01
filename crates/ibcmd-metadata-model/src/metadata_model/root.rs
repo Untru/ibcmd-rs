@@ -364,11 +364,27 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
                 Brace::List(items)
             }
             Wrapper::Directory => {
-                let mut items = vec![
-                    Brace::num(1),
-                    brace_list![identity, Brace::nil_uuid()],
-                    count,
-                ];
+                let mut forms = properties.children_named("DefaultConstantsForm");
+                let form = match forms.next() {
+                    Some(element)
+                        if forms.next().is_some()
+                            || !element.children.is_empty()
+                            || !element.attrs.is_empty() =>
+                    {
+                        bail!("Configuration.DefaultConstantsForm must be a CommonForm reference");
+                    }
+                    Some(element) if !element.text.trim().is_empty() => {
+                        let id = resolve(
+                            element.text.trim(),
+                            ibcmd_schema::metadata_kind::COMMON_FORM_KIND,
+                            context,
+                        )
+                        .context("Configuration.DefaultConstantsForm")?;
+                        Brace::uuid(&id)
+                    }
+                    _ => Brace::nil_uuid(),
+                };
+                let mut items = vec![Brace::num(1), brace_list![identity, form], count];
                 items.extend(slots);
                 brace_list![Brace::num(6), Brace::List(items)]
             }
@@ -649,7 +665,6 @@ fn properties_tuple(
         "StandaloneConfigurationRestrictionRoles",
         "MobileApplicationURLs",
         "DatabaseTablespacesUseMode",
-        "DefaultConstantsForm",
     ] {
         use ibcmd_schema::ConfigurationPropertyEvidencedDefault::{Empty, Text};
         let expected = match defaults.evidenced_default_property(name) {
@@ -1918,7 +1933,6 @@ mod tests {
             ("DefaultDataHistoryVersionDifferencesForm", "CommonForm.A"),
             ("DefaultCollaborationSystemUsersChoiceForm", "CommonForm.A"),
             ("DefaultReportAppearanceTemplate", "CommonTemplate.A"),
-            ("DefaultConstantsForm", "CommonForm.A"),
             (
                 "StandaloneConfigurationRestrictionRoles",
                 "<Item>Role.A</Item>",

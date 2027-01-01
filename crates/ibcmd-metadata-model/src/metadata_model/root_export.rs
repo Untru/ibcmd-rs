@@ -36,6 +36,7 @@ struct RootRow<T> {
     tuple: T,
     shape: ConfigurationShape,
     properties_header: Header,
+    default_constants_form: Option<String>,
 }
 
 fn identity_of(node: &Brace) -> Result<String> {
@@ -121,6 +122,7 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
     let mut objects = Vec::new();
     let mut tuple = None;
     let mut properties_header = None;
+    let mut default_constants_form = None;
     for (index, section) in SECTIONS.iter().enumerate() {
         if index >= count {
             contained.push((
@@ -165,8 +167,15 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
                     bail!("the directory section body does not open with 1");
                 }
                 let identity = list(item(inner, 1)?)?;
-                if atom(item(identity, 1)?)? != NIL_UUID {
-                    bail!("the directory section keeps a second uuid");
+                let [_, form] = identity else {
+                    bail!("invalid directory identity for Configuration.DefaultConstantsForm");
+                };
+                let id = atom(form)?.to_ascii_lowercase();
+                if id != NIL_UUID {
+                    if !crate::metadata_model::types::is_uuid(&id) {
+                        bail!("Configuration.DefaultConstantsForm has invalid UUID {id}");
+                    }
+                    default_constants_form = Some(id);
                 }
                 (identity_of(item(identity, 0)?)?, &inner[2..])
             }
@@ -252,6 +261,7 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
         objects,
         tuple,
         shape,
+        default_constants_form,
         properties_header: properties_header
             .ok_or_else(|| anyhow!("the Configuration row has no properties header"))?,
     })
@@ -335,6 +345,7 @@ pub fn replace_child_roster(stored: &[u8], compiled: &[u8]) -> Result<Vec<u8>> {
     let desired = read_row(&desired_row)?;
     if current.uuid != desired.uuid
         || current.contained != desired.contained
+        || current.default_constants_form != desired.default_constants_form
         || serialize_row(&row) != stored
     {
         bail!("Configuration roster replacement requires a matching stored descriptor");
@@ -761,6 +772,7 @@ impl PreparedConfiguration {
                 objects: parsed.objects,
                 shape: parsed.shape,
                 properties_header: parsed.properties_header,
+                default_constants_form: parsed.default_constants_form,
             }),
         ))
     }
@@ -1539,7 +1551,22 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         push(leaf(cfg::F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE.0, mode));
     }
     push(property(cfg::F_COMPATIBILITY_MODE)?);
-    push(el("DefaultConstantsForm"));
+    let constants_form = match &parsed.default_constants_form {
+        Some(id) => context
+            .names
+            .name(id)
+            .filter(|name| {
+                name.split_once('.').is_some_and(|(kind, short)| {
+                    kind == ibcmd_schema::metadata_kind::COMMON_FORM_KIND
+                        && ibcmd_1c_text::is_source_path_segment(short)
+                })
+            })
+            .ok_or_else(|| {
+                anyhow!("Configuration.DefaultConstantsForm has no CommonForm for {id}")
+            })?,
+        None => "",
+    };
+    push(leaf("DefaultConstantsForm", constants_form));
 
     // The enum also covers modes outside the supported root layouts.
     // The V79 projection to XML 2.20 already proved the legacy 0/0 pair
@@ -2145,6 +2172,40 @@ mod tests {
                 assert!(render(&row).is_err());
             }
         }
+    }
+
+    #[test]
+    fn directory_reference_is_the_default_constants_form() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty-xml-8.5.1");
+        let path = root.join("Configuration.xml");
+        let mut writer = DescriptorContext::new(&root, "2.21").unwrap();
+        let id = "20000000-0000-4000-8000-000000000001";
+        let name = "CommonForm.Options";
+        writer.index.external_objects.insert(name.into(), id.into());
+        let xml = fs::read_to_string(&path).unwrap().replace(
+            "<DefaultConstantsForm/>",
+            &format!("<DefaultConstantsForm>{name}</DefaultConstantsForm>"),
+        );
+        let bytes = compile_descriptor("Configuration", &path, xml.as_bytes(), &writer).unwrap();
+        let tree = parse_row(&bytes).unwrap();
+        let (_, prepared) = super::PreparedConfiguration::prepare(&tree).unwrap();
+        assert_eq!(prepared.0.default_constants_form.as_deref(), Some(id));
+        let mut reader = ExportContext {
+            names: NameIndex::from_config_index(&writer.index),
+            version: "2.21".into(),
+            compat: compatibility(&writer),
+        };
+        reader.names.set_name(id, "Language.Options");
+        let error = prepared.render(&reader).unwrap_err();
+        assert!(error.to_string().contains("DefaultConstantsForm"));
+        reader.names.set_name(id, name);
+        assert!(
+            prepared
+                .render(&reader)
+                .unwrap()
+                .contains("<DefaultConstantsForm>CommonForm.Options</DefaultConstantsForm>")
+        );
     }
 
     #[test]
