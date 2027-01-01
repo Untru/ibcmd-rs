@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
+    super::warn_ignored_export_login(&request.export.common);
     let kind = request.kind;
     let command = match kind {
         ExportQueryKind::Info => "infobase config export info",

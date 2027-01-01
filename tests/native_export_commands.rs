@@ -109,6 +109,50 @@ fn info_stdout_and_directory_match_native_bytes_without_database_changes() {
     assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
 }
 #[test]
+fn export_warns_once_for_ignored_infobase_login_without_disclosing_values() {
+    let (root, db) = lab("compat-login");
+    let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let expected = fs::read(fixture().join("tiny-xml/ConfigDumpInfo.xml")).unwrap();
+    let out = root.join("info");
+    fs::create_dir(&out).unwrap();
+    let info = run(
+        &db,
+        &["info"],
+        &[
+            "--user=nobody1610".into(),
+            "--password=wrong1610".into(),
+            opt("out", &out),
+        ],
+    );
+    let redirected = run(&db, &["info"], &["-P".into(), "wrong1610".into()]);
+    let full = run(
+        &db,
+        &[],
+        &[
+            "-u".into(),
+            "nobody1610".into(),
+            root.join("full").into_os_string(),
+        ],
+    );
+    for result in [&info, &redirected, &full] {
+        assert!(result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(stderr.matches("[WARN]").count(), 1);
+        assert!(stderr.contains("--user") && stderr.contains("--password"));
+        for value in ["nobody1610", "wrong1610"] {
+            assert!(!stderr.contains(value));
+            assert!(!String::from_utf8_lossy(&result.stdout).contains(value));
+        }
+    }
+    assert_eq!(
+        redirected.stdout,
+        redirected_inventory(&expected).as_bytes()
+    );
+    assert_eq!(fs::read(out.join("ConfigDumpInfo.xml")).unwrap(), expected);
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+}
+
+#[test]
 fn status_protocol_and_reference_changes_match_native() {
     let (root, db) = lab("status");
     let current = run(&db, &["info"], &[]);
