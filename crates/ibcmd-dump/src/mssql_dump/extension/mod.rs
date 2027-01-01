@@ -632,6 +632,28 @@ impl ExtensionContext {
         self.diagnostics.lock().ok()?.get(row).cloned()
     }
 
+    fn explain_omission(&self, entry: &mut StorageExportEntryReport) {
+        let Some(reason) = self.diagnostic(&entry.logical_name) else {
+            return;
+        };
+        match entry.disposition {
+            StorageExportDisposition::Failed => match &mut entry.message {
+                Some(message) if !message.contains(&reason) => {
+                    message.push_str(": ");
+                    message.push_str(&reason);
+                }
+                None => entry.message = Some(reason),
+                Some(_) => {}
+            },
+            StorageExportDisposition::Opaque => {
+                entry.message = Some(format!(
+                    "no legacy family decoder recognized this storage entry: {reason}"
+                ));
+            }
+            StorageExportDisposition::Supported => {}
+        }
+    }
+
     pub(crate) fn with_packed_sha1(mut self, packed_sha1: BTreeMap<String, [u8; 20]>) -> Self {
         self.packed_sha1 = Some(packed_sha1);
         self
@@ -1752,24 +1774,17 @@ fn export_extension_records_to_source(
             entry.message = Some(reason);
             continue;
         }
-        if entry.disposition == StorageExportDisposition::Opaque
-            && let Some(reason) = context.diagnostic(&entry.logical_name)
-        {
-            entry.message = Some(format!(
-                "no legacy family decoder recognized this storage entry: {reason}"
-            ));
+        if entry.disposition != StorageExportDisposition::Supported {
+            context.explain_omission(entry);
+            continue;
         }
-        if entry.disposition == StorageExportDisposition::Supported
-            && let Err(error) = adjust_form_files(output_dir, entry, &context).and_then(|()| {
-                adjust_predefined_files(output_dir, entry, &context, &original_payloads)
-            })
+        if let Err(error) = adjust_form_files(output_dir, entry, &context)
+            .and_then(|()| adjust_predefined_files(output_dir, entry, &context, &original_payloads))
         {
             fail_outputs(output_dir, entry, error);
             continue;
         }
-        if !adopted_rows.contains_key(&entry.logical_name)
-            || entry.disposition != StorageExportDisposition::Supported
-        {
+        if !adopted_rows.contains_key(&entry.logical_name) {
             continue;
         }
         if let Err(error) = project_outputs(output_dir, entry, &context) {
@@ -2431,6 +2446,25 @@ fn project_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_extension_rows_keep_the_output_and_decoder_diagnostics() {
+        let context = ExtensionContext::new([]);
+        let id = "10000000-0000-4000-8000-000000000001";
+        context.note_diagnostic(id, "unsupported controlled property".to_owned());
+        let mut entry = StorageExportEntryReport::failed_packed(
+            id,
+            id,
+            1,
+            16,
+            format!("required source file not written [id={id}]"),
+        );
+        context.explain_omission(&mut entry);
+        assert_eq!(entry.disposition, StorageExportDisposition::Failed);
+        let message = entry.message.unwrap();
+        assert!(message.contains(id) && message.contains("required source file not written"));
+        assert!(message.contains("unsupported controlled property"));
+    }
 
     #[test]
     fn controlled_common_form_type_does_not_inherit_the_base_declaration() {
