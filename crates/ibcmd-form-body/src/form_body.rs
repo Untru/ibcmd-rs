@@ -9657,9 +9657,10 @@ pub struct FormDynamicListQuerySelection {
     named_projection: bool,
     implicit_paths: bool,
     conditional: bool,
-    // Writer diagnostics only. None if any outer item lacks a unique
-    // explicit alias or a simple two-part path.
+    // Writer diagnostics only. Require a unique alias or a simple two-part
+    // path for each outer result. Wildcards are checked separately.
     implicit_results: Option<BTreeSet<String>>,
+    alias_before_extension: Option<String>,
     has_extensions: bool,
     has_union: bool,
     parameter_group: Option<bool>,
@@ -9668,6 +9669,11 @@ pub struct FormDynamicListQuerySelection {
 }
 
 impl FormDynamicListQuerySelection {
+    #[doc(hidden)]
+    pub fn alias_before_extension(&self) -> Option<&str> {
+        self.alias_before_extension.as_deref()
+    }
+
     #[doc(hidden)]
     pub fn star_with_parameter(&self) -> bool {
         self.star_with_parameter
@@ -10480,6 +10486,19 @@ fn parse_form_dynamic_list_query_selection_projected(
     }
     if index < batch.len() {
         index += 1;
+        // A braced join or filter can follow the alias without starting
+        // another top-level clause. Preserve the reader's source parsing.
+        if diagnostic_projection
+            && let [kind, dot, table, keyword, alias, brace, ..] = &batch[index..]
+            && is_1c_query_ident(kind)
+            && FormQueryLexeme::classify(dot).is_member_separator()
+            && is_1c_query_ident(table)
+            && is_1c_query_keyword(keyword, Q_AS)
+            && is_1c_query_ident(alias)
+            && matches!(FormQueryLexeme::classify(brace), FormQueryLexeme::OpenBrace)
+        {
+            selection.alias_before_extension = Some(alias.clone());
+        }
         let mut clause = Vec::new();
         let mut depth = 0i64;
         while index < batch.len() {

@@ -1515,7 +1515,9 @@ pub(crate) mod available {
         reference: &str,
     ) -> Option<&'a str> {
         let ((table, alias), others) = query.sources().split_first()?;
-        let alias = alias.as_deref()?;
+        let alias = alias
+            .as_deref()
+            .or_else(|| query.alias_before_extension())?;
         if table.as_deref()? != reference
             || others.iter().any(|(table, other)| {
                 table

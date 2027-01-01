@@ -125,6 +125,14 @@ fn joined_results_take_keys_only_from_the_main_source() {
     assert!(fields(&text.replace("Other", "Probe")).is_none());
     assert!(fields(&format!("{text} ОБЪЕДИНИТЬ ВСЕ {text}")).is_none());
     assert!(fields(&text.replace("КАК D", "КАК Код")).is_none());
+    let extended = text.replace("ЛЕВОЕ", "{ЛЕВОЕ") + "}";
+    assert_eq!(fields(&extended), fields(text));
+    let filtered = "ВЫБРАТЬ T.Ссылка КАК X ИЗ Справочник.Probe КАК T {ГДЕ T.Код КАК Код}";
+    assert_eq!(
+        fields(filtered).unwrap(),
+        BTreeSet::from(["DeletionMark", "X"].map(String::from))
+    );
+    assert!(fields(&filtered.replace(" КАК T {", " {")).is_none());
 }
 
 #[test]
