@@ -1034,7 +1034,7 @@ pub(super) fn current_versioned_names<'a>(
     Ok(names)
 }
 
-fn config_dump_top_name(
+pub(super) fn config_dump_top_name(
     id: &str,
     canonical_refs: &BTreeMap<String, String>,
     module_text_paths: &BTreeMap<String, PathBuf>,

@@ -2124,6 +2124,7 @@ fn dump_config_inner(
                 ))
                 .map_err(before_publication)?;
         }
+        warnings.append(&mut dumped.skipped_warnings);
         warnings.extend(dumped.rows.iter().filter_map(|row| {
             let code = row.warning?;
             let detail = match code {
@@ -3025,6 +3026,7 @@ fn validate_cf_service(row: &ConfigRow, source: SourceOrigin<'_>) -> Result<()> 
     Ok(())
 }
 
+const UNKNOWN_STORAGE_ROW: &str = "unknown_storage_row";
 const UNRESOLVED_PARENT_LIST: &str = "unresolved_parent_configurations";
 const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
 
@@ -3157,12 +3159,12 @@ impl DumpRowContext<'_> {
                         .is_some_and(|row| row.header.is_some())
                 {
                     "orphan_descriptor"
-                } else if (root == Some(owner) || self.configuration_module_groups.contains(owner))
+                } else if (root == Some(owner) || self.is_configuration_group(owner))
                     && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
                 {
                     UNRESOLVED_PARENT_BODY
                 } else {
-                    "unknown_storage_row"
+                    UNKNOWN_STORAGE_ROW
                 },
             );
         }
@@ -3654,6 +3656,7 @@ fn export_entry_note(notes: Option<&Vec<(String, String)>>, outputs: &[String]) 
 
 #[derive(Default)]
 struct DumpedTable {
+    skipped_warnings: Vec<String>,
     rows: Vec<MssqlDumpRowManifest>,
     failed_rows: Vec<FailedDumpRow>,
     configuration_id: Option<String>,
@@ -4902,6 +4905,7 @@ fn dump_table_rows_with_options_mode(
     }
     let (_, written_paths) = output.finish_with_written()?;
     Ok(DumpedTable {
+        skipped_warnings: Vec::new(),
         rows: manifests,
         failed_rows,
         configuration_id: model_export
@@ -4938,8 +4942,53 @@ fn read_native_inventory_versions(
     .ok_or_else(|| anyhow!("full Config export has no versions row"))
 }
 
+impl ConfigDumpInfoInventory<'_> {
+    // Native sync skips unlisted bodies when the inventory matches. Report
+    // what the index establishes without pretending to have decoded them.
+    fn skipped_sync_warnings(
+        &self,
+        current: &config_dump_info::CurrentVersions,
+        names: &BTreeMap<String, String>,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for id in current.tail.keys() {
+            let owner = id.split_once('.').map_or(id.as_str(), |(owner, _)| owner);
+            if cf_service_kind(id, SourceOrigin::FullInfobase).is_some()
+                || cf_dynamic_alias(id)
+                || self
+                    .template_refs
+                    .get(owner)
+                    .is_some_and(|template| template.orphaned)
+                || self.source_assets.contains_key(id)
+            {
+                continue;
+            }
+            if let Err(error) = config_dump_info::config_dump_top_name(
+                id,
+                names,
+                self.module_text_paths,
+                self.source_assets,
+                self.emitted_source_asset_paths,
+            ) {
+                warnings.push(format!(
+                    "{UNKNOWN_STORAGE_ROW}: skipped by sync [id={id}] {error}"
+                ));
+            }
+        }
+        for id in current.vendors.keys() {
+            if !self.source_assets.contains_key(id) {
+                warnings.push(format!(
+                    "{UNRESOLVED_PARENT_BODY}: vendor .cf has no unique supplier name [id={id}]"
+                ));
+            }
+        }
+        warnings
+    }
+}
+
 fn native_inventory_table_report(timings: MssqlDumpTimingReport) -> DumpedTable {
     DumpedTable {
+        skipped_warnings: Vec::new(),
         rows: Vec::new(),
         failed_rows: Vec::new(),
         configuration_id: None,
@@ -5096,6 +5145,7 @@ fn dump_table_rows_streamed(
             ..RootMetadataInventoryReport::default()
         };
         return Ok(DumpedTable {
+            skipped_warnings: Vec::new(),
             rows: Vec::new(),
             failed_rows: Vec::new(),
             configuration_id: None,
@@ -6423,6 +6473,7 @@ fn dump_table_rows_streamed(
             incremental::prepare_output_dir(output_dir)?;
         }
         return Ok(DumpedTable {
+            skipped_warnings: Vec::new(),
             rows: Vec::new(),
             failed_rows: Vec::new(),
             configuration_id: None,
@@ -6471,6 +6522,7 @@ fn dump_table_rows_streamed(
     // `--base`/`--sync` (#362): the rows of the entries the base lists with
     // their version and name are not converted. The batches below leave
     // out the versions row already checked against the effective headers.
+    let mut skipped_warnings = Vec::new();
     let (mut selection, restore_only) = match incremental {
         Some(plan) => {
             let started = PartClock::start();
@@ -6543,10 +6595,8 @@ fn dump_table_rows_streamed(
                 && selection.full_reason.is_none()
                 && selection.changed.is_empty();
             if unchanged_sync {
-                if missing_root.is_none() {
-                    let mut report = native_inventory_table_report(timings);
-                    report.incremental = Some(plan.summary(0, Vec::new(), &selection));
-                    return Ok(report);
+                if let Some(names) = &names {
+                    skipped_warnings = inventory.skipped_sync_warnings(&current, &names.rows);
                 }
             } else if plan.sync && !current.tail.is_empty() && selection.full_reason.is_none() {
                 // A tail may contain an entire object with no previous
@@ -6580,6 +6630,25 @@ fn dump_table_rows_streamed(
                     },
                     |ids| fetch_binary_rows(sql, database, table, ids, false),
                 )?;
+            }
+            // Supplier lists were already read for the index. An unchanged
+            // list can still name a missing body when other rows changed.
+            if plan.sync {
+                for id in &parent_list_ids {
+                    if (unchanged_sync || selection.unchanged.contains(id))
+                        && let Some(SourceAssetKind::UnresolvedParentList(detail)) =
+                            source_assets.get(id).map(|asset| &asset.kind)
+                    {
+                        skipped_warnings
+                            .push(format!("{UNRESOLVED_PARENT_LIST}: {detail} [id={id}]"));
+                    }
+                }
+            }
+            if unchanged_sync && missing_root.is_none() {
+                let mut report = native_inventory_table_report(timings);
+                report.skipped_warnings = skipped_warnings;
+                report.incremental = Some(plan.summary(0, Vec::new(), &selection));
+                return Ok(report);
             }
             // A missing file is not a changed reference target. Comparing
             // it with the previous descriptor would force a full rewrite.
@@ -7135,6 +7204,7 @@ fn dump_table_rows_streamed(
         .zip(selection.as_ref())
         .map(|(plan, selection)| plan.summary(written.files as usize, removed_files, selection));
     Ok(DumpedTable {
+        skipped_warnings,
         rows: manifests,
         failed_rows: Vec::new(),
         configuration_id: None,
