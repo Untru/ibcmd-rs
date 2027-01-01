@@ -132,6 +132,50 @@ fn automatic_style_color_preserves_stored_minus_one() -> anyhow::Result<()> {
 }
 
 #[test]
+fn revision_eight_absolute_font_exports_all_explicit_fields() -> anyhow::Result<()> {
+    use ibcmd_ir::style_codec::decode_font_brace;
+
+    let font = r#"{8,0,831,100,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100,0}"#;
+    for profile in [ProfileId::V8_5_1, ProfileId::V8_5_4] {
+        let header = sample_header(profile);
+        let value = format!(r##"{{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{font},0}}"##);
+        let row = parse_row(format!("{{1,{{3,1,{value},{header}}},0}}").as_bytes())?;
+        let object = decode_style_item_row(&row, profile, &NoLookup)?;
+        let xml = encode_metadata_xml_with_resolver(&object, profile, &NoLookup)?;
+        assert!(xml.contains(concat!(
+            r#"<Value xsi:type="v8ui:Font" faceName="Arial" height="10" bold="false" "#,
+            r#"italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>"#,
+        )));
+        let restored = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::StyleItem,
+            profile,
+            true,
+            &NoLookup,
+        )?;
+        let canonical = encode_style_item_row(&restored, profile, &NoLookup)?;
+        let decoded = decode_style_item_row(&canonical, profile, &NoLookup)?;
+        let again = encode_metadata_xml_with_resolver(&decoded, profile, &NoLookup)?;
+        assert_eq!(again, xml);
+    }
+
+    let row = parse_row(font.as_bytes())?;
+    for index in [0, 2, 4, 5, 6, 11, 12, 13, 14, 15, 17, 19] {
+        let mut bad = row.clone();
+        bad.as_list_mut().unwrap()[index] = ibcmd_restructure::brace::Brace::num(9);
+        assert!(decode_font_brace(&bad, &NoLookup, "font").is_err());
+    }
+    for bad in [
+        font.replacen("{8,", "{7,", 1),
+        font.replace("100,0}", "100}"),
+        font.replace("100,0}", "100,0,0}"),
+    ] {
+        assert!(decode_font_brace(&parse_row(bad.as_bytes())?, &NoLookup, "font").is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn combined_styles_keep_wire_identity_and_project_like_native_xml() -> anyhow::Result<()> {
     for (platform, profile) in [
         ("8.3.27.2214", ProfileId::V8_3_27),
