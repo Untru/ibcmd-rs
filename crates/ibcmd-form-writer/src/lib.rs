@@ -4691,7 +4691,7 @@ fn native_root_property_bag(
                 }
                 bag.push(("0", folders.storage()));
             }
-            if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT {
+            if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT || write_defaults {
                 bag.extend(
                     CATALOG_STORAGE_DEFAULTS
                         .into_iter()
@@ -4719,7 +4719,16 @@ fn native_root_property_bag(
         | "cfg:BusinessProcessObject"
         | "cfg:ChartOfAccountsObject"
         | "cfg:ChartOfCalculationTypesObject" => {
-            bag.push(("24", "{\"B\",0}".to_string()));
+            // Both the short and complete stored sets have fixed values.
+            // validate_destination checked the entire set before this point.
+            if write_defaults || defaults.stored_keys.len() == CATALOG_STORAGE_DEFAULTS.len() {
+                bag.extend(CATALOG_STORAGE_DEFAULTS.map(|(key, value)| (key, value.to_owned())));
+            } else {
+                bag.push((
+                    FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY,
+                    r#"{"B",0}"#.to_owned(),
+                ));
+            }
         }
         // A report form's bag carries stored keys nothing in Form.xml decides
         // -- the default forms, the variant name, a settings value, the
@@ -29368,6 +29377,10 @@ mod tests {
         assert!(!Schema::admits_stored_patch_keys(&["0", "1"]));
         assert!(!Schema::admits_stored_patch_keys(&["2", "24"]));
         assert!(!Schema::admits_stored_patch_keys(&["24", "24"]));
+        assert!(!Schema::admits_stored_keys_for_class(
+            "cfg:TaskObject",
+            &["24", "25"]
+        ));
         assert!(!Schema::admits_stored_keys_for_class(
             "cfg:CatalogObject",
             &["1"]
