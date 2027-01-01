@@ -55,6 +55,21 @@ pub(super) fn fail_on_fallback() -> bool {
     env_is("IBCMD_RS_FAIL_ON_MODEL_FALLBACK", "1")
 }
 
+pub(super) fn check_fallbacks(fallbacks: BTreeMap<String, String>) -> Result<()> {
+    if fallbacks.is_empty() {
+        return Ok(());
+    }
+    let failures = fallbacks
+        .into_iter()
+        .map(|(name, reason)| format!("{name}: {reason}"))
+        .collect::<Vec<_>>();
+    bail!(
+        "metadata model refused {} descriptor rows:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// Inflates a stored row without applying legacy layout upgrades.
 fn raw_row_bytes(stored: &[u8]) -> Result<Vec<u8>> {
     inflate_raw_deflate(stored)
@@ -1468,6 +1483,19 @@ impl ModelExport {
 
     pub(super) fn configuration_id(&self) -> Option<&str> {
         self.plan.root.as_deref()
+    }
+
+    /// A rejected value can leave the root without a child name. If root
+    /// preflight stops the batches, report the same stored value errors
+    /// that export_row would have returned before looking up a path.
+    pub(super) fn invalid_values(&self, selected: &BTreeSet<String>) -> BTreeMap<String, String> {
+        selected
+            .iter()
+            .filter_map(|id| match &self.prepared_rows.get(id)?.descriptor {
+                PreparedDescriptor::Invalid(value) => Some((id.clone(), value.to_string())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Render the selected main root before an overwrite or sync can change

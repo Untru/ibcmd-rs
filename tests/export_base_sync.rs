@@ -126,7 +126,9 @@ fn strict_model_export_reports_http_service_fallback() {
     let temp = common::temp_dir("strict-model-fallback");
     let rows = temp.join("rows");
     rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
-    assert_service_refused(&rows, &temp.join("strict"), &[]);
+    let out = temp.join("strict");
+    assert_service_refused(&rows, &out, &[]);
+    assert!(common::files(&out).is_empty());
 }
 
 fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
@@ -163,6 +165,9 @@ fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
+    // The invalid row cannot supply a child name. Root preflight must
+    // retain the model's row diagnostic even though no batches run.
+    assert!(stderr.contains("Configuration.xml not written"), "{stderr}");
     assert!(stderr.contains("metadata model refused"), "{stderr}");
     assert!(
         stderr.contains("839141d0-9eb6-4c48-a445-9d5a2d58f77e: code 1001 is not mapped"),
