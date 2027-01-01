@@ -357,7 +357,9 @@ fn encode_db_row(
                     attribute.name
                 );
             };
-            if attribute.name == "Owner" || Some(code) != default {
+            if Some(mode) == ibcmd_format_schema::basic_feature::TYPE_REDUCTION_DENY.xml
+                || Some(code) != default
+            {
                 storage = DbWriteCompat::Modern8_3_27;
             }
         }

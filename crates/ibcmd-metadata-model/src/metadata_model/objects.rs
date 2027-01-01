@@ -215,7 +215,11 @@ mod tests {
         let folder = root.join("Catalogs");
         fs::create_dir(&folder)?;
         let path = folder.join("ДемоНовыйСправочник.xml");
-        let xml = include_bytes!("../../../../scripts/restructure-lab/s1k/skeleton_catalog.xml");
+        // An explicit Owner.Deny selects the native import layout even in
+        // compatibility mode. Leave it implicit to exercise the 56 -> 57 path.
+        let source = include_str!("../../../../scripts/restructure-lab/s1k/skeleton_catalog.xml");
+        let implicit = source.replace("<xr:TypeReductionMode>Deny</xr:TypeReductionMode>", "");
+        let xml = implicit.as_bytes();
         fs::write(&path, xml)?;
         let context = DescriptorContext::new(&root, "2.20")?;
         let tag_of = |row: Vec<u8>| {
@@ -233,6 +237,15 @@ mod tests {
         );
         assert_eq!(
             tag_of(compile_patch_descriptor("Catalog", &path, xml, &context)?),
+            "57"
+        );
+        assert_eq!(
+            tag_of(compile_descriptor(
+                "Catalog",
+                &path,
+                source.as_bytes(),
+                &context
+            )?),
             "57"
         );
         Ok(())
