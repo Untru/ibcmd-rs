@@ -868,6 +868,7 @@ fn subsystem_refuses_declared_or_stored_but_unreadable_targets() -> Result<()> {
 fn assert_catalog_omitted(
     version: InfobaseConfigSourceVersion,
     table: &str,
+    expected_type: &str,
     rows: Vec<ConfigRow>,
 ) -> Result<()> {
     let out = TestScratch::new("unresolved-catalog");
@@ -886,11 +887,15 @@ fn assert_catalog_omitted(
         .unwrap();
     assert!(entry.emitted_path.is_none());
     let diagnostic = entry.diagnostic.as_ref().unwrap();
+    assert_eq!(diagnostic.structural_signature, "unknown_design_time_type");
+    assert_eq!(diagnostic.class, MetadataSourceFailureClass::Unresolved);
+    let detail = diagnostic.design_time_reference.as_ref().unwrap();
     assert_eq!(
-        diagnostic.structural_signature,
-        "metadata_model_export_failed"
+        detail.path,
+        "Catalog.Items.StandardAttributes.Code.FillValue"
     );
-    assert_eq!(diagnostic.class, MetadataSourceFailureClass::Unknown);
+    assert_eq!(detail.type_uuid, expected_type);
+    assert_eq!(detail.value_uuid, NIL);
     Ok(())
 }
 
@@ -940,10 +945,15 @@ fn unreadable_catalog_hides_its_reference_type() -> Result<()> {
             if let Some(bytes) = broken {
                 rows.push(binary_row(OTHER, bytes));
             }
-            assert_catalog_omitted(version, "Config", rows)?;
+            assert_catalog_omitted(version, "Config", type_id, rows)?;
         }
         // ConfigSave can contain just the changed descriptor without a root.
-        assert_catalog_omitted(version, "ConfigSave", vec![catalog(profile, type_id, NIL)?])?;
+        assert_catalog_omitted(
+            version,
+            "ConfigSave",
+            type_id,
+            vec![catalog(profile, type_id, NIL)?],
+        )?;
     }
     Ok(())
 }
@@ -963,7 +973,7 @@ fn known_manager_is_not_an_absent_reference_type() -> Result<()> {
             Some("CatalogManager.Items")
         );
         assert_unknown_type(&rows, &model)?;
-        assert_catalog_omitted(version, "Config", rows)?;
+        assert_catalog_omitted(version, "Config", manager, rows)?;
     }
     Ok(())
 }
