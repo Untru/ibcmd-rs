@@ -182,6 +182,8 @@ fn an_unknown_extension_property_is_named_before_replacing_the_indexed_tree() {
     assert!(!ok, "{report}");
     assert_eq!(common::files(&tree), before);
     let message = report["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("previous export was kept"), "{message}");
+    assert!(message.contains("empty directory"), "{message}");
     assert!(
         message.contains("ffffffff-0000-4000-8000-000000000001"),
         "{message}"

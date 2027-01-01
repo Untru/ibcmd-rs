@@ -950,8 +950,8 @@ pub struct StorageImageSourceExportReport {
     pub source_version: String,
     pub files_written: usize,
     pub storage: StorageExportReport,
-    /// The model identifies the descriptor even when decoding failed before
-    /// the writer could record a path.
+    /// The configuration model or extension manifest identifies the descriptor
+    /// even when decoding failed before the writer could record a path.
     #[serde(skip)]
     pub configuration_id: Option<String>,
     /// Not the legacy per-row manifest: this is the writer's complete
@@ -1002,17 +1002,17 @@ impl StorageImageSourceExportReport {
         {
             return None;
         }
-        let failed_root = self
+        let refused_root = self
             .configuration_output(StorageExportDisposition::Failed)
             .or_else(|| {
                 let id = self.configuration_id.as_deref()?;
                 self.storage.entries.iter().find(|entry| {
-                    entry.disposition == StorageExportDisposition::Failed
+                    entry.disposition != StorageExportDisposition::Supported
                         && entry.logical_name == id
                 })
             });
         Some(
-            failed_root
+            refused_root
                 .and_then(|entry| entry.message.as_deref())
                 .unwrap_or(MISSING_CONFIGURATION),
         )

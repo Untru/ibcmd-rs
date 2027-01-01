@@ -157,6 +157,10 @@ fn a_failed_overwrite_keeps_the_complete_export_and_user_files() {
     assert!(message.contains("previous export was kept"), "{message}");
     assert!(message.contains("empty directory"), "{message}");
     assert!(message.contains("partial result"), "{message}");
+    assert!(
+        message.contains("ffffffff-0000-4000-8000-000000000001"),
+        "{message}"
+    );
 }
 
 #[test]
