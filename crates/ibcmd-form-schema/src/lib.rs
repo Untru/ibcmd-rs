@@ -12175,8 +12175,18 @@ pub fn form_list_row_command_requires_main_attribute(command: &str) -> bool {
 /// occurs in 8.3.27 forms and must retain the revision 7 interpretation.
 pub struct FormFontMaskLayout;
 impl FormFontMaskLayout {
+    pub const AUTO_KIND: &'static str = "3";
+    pub const EMPTY_MASK: &'static str = "0";
+
     pub fn recognizes_revision(revision: &str) -> bool {
         matches!(revision, "7" | "8")
+    }
+
+    /// The single-style AutoFont tuples measured on decorations and fields.
+    pub fn is_auto_style([revision, kind, mask, value, tail, scale]: [&str; 6]) -> bool {
+        Self::recognizes_revision(revision)
+            && (kind, tail, scale) == (Self::AUTO_KIND, "1", "100")
+            && matches!((mask, value), ("4", "700") | ("8", "1"))
     }
 }
 

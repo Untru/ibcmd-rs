@@ -29,7 +29,8 @@ use ibcmd_1c_text::{crlf_line_breaks, format_1c_string as quote_1c};
 use super::xml_2_21_writer::{FIELD_TAGS, XmlEdits, child_text, element_name, simple_text, slots};
 use ibcmd_form_body::FormLayout;
 use ibcmd_form_body::layout_8_5_1::{
-    Node, is_height_only_auto_font_tuple, parse_raw_node as parse_raw, short_tuple_end as tuple_end,
+    Node, is_single_property_auto_font_tuple, parse_raw_node as parse_raw,
+    short_tuple_end as tuple_end,
 };
 use ibcmd_form_schema::FormFieldSchema as Field;
 use ibcmd_format_schema::ProfileId;
@@ -1706,7 +1707,10 @@ fn is_font_8_3(members: &[Node]) -> bool {
         return false;
     }
     match kind {
-        "3" => (members.len() == 5 && mask == "0") || is_height_only_auto_font_tuple(members),
+        ibcmd_form_schema::FormFontMaskLayout::AUTO_KIND => {
+            (members.len() == 5 && mask == ibcmd_form_schema::FormFontMaskLayout::EMPTY_MASK)
+                || is_single_property_auto_font_tuple(members)
+        }
         "1" | "2" => matches!(members[3], Node::List(_)),
         _ => false,
     }
@@ -2799,6 +2803,8 @@ mod tests {
     fn auto_font_up_conversion_keeps_known_profiles_and_unknown_bytes() {
         for (input, expected) in [
             ("{7,3,0,1,100}", "{8,3,0,1,100}"),
+            ("{7,3,4,700,1,100}", "{8,3,4,700,1,100}"),
+            ("{7,3,8,1,1,100}", "{8,3,8,1,1,100}"),
             (
                 "{7,1,3,{1},120,\"Arial\",1,100}",
                 "{8,1,3,{1},120,\"Arial\",1,100}",
@@ -2816,6 +2822,8 @@ mod tests {
             "{8,3,2,90,1,100}",
             "{7,3,0,90,1,100}",
             "{7,3,4,90,1,100}",
+            "{7,3,8,0,1,100}",
+            "{7,3,4,700,1,110}",
             "{7,3,514,90,1,100}",
             "{7,3,2,90,91,1,100}",
             "{7,3,2,\"90\",1,100}",

@@ -454,6 +454,25 @@ pub fn is_height_only_auto_font_tuple(members: &[Node]) -> bool {
         && scale == "100"
 }
 
+/// Both conversion directions accept the same isolated height, bold and italic records.
+pub fn is_single_property_auto_font_tuple(members: &[Node]) -> bool {
+    if is_height_only_auto_font_tuple(members) {
+        return true;
+    }
+    let [
+        Node::Leaf(rev),
+        Node::Leaf(kind),
+        Node::Leaf(mask),
+        Node::Leaf(value),
+        Node::Leaf(tail),
+        Node::Leaf(scale),
+    ] = members
+    else {
+        return false;
+    };
+    ibcmd_form_schema::FormFontMaskLayout::is_auto_style([rev, kind, mask, value, tail, scale])
+}
+
 /// `{8,<kind>,<mask>,...,1,<scale>}`: the 8.5 font tuple, the 8.3.27 `{7,...}`
 /// member for member.
 fn is_font_8_5_1(members: &[Node]) -> bool {
@@ -470,7 +489,10 @@ fn is_font_8_5_1(members: &[Node]) -> bool {
         return false;
     }
     match kind {
-        "3" => (members.len() == 5 && mask == "0") || is_height_only_auto_font_tuple(members),
+        ibcmd_form_schema::FormFontMaskLayout::AUTO_KIND => {
+            (members.len() == 5 && mask == ibcmd_form_schema::FormFontMaskLayout::EMPTY_MASK)
+                || is_single_property_auto_font_tuple(members)
+        }
         "1" | "2" => members[3].list().is_some(),
         _ => false,
     }
@@ -1038,6 +1060,10 @@ mod tests {
     fn auto_font_profile_controls_preserve_unknown_tuples() {
         for (input, expected) in [
             ("{8,3,0,1,100}", "{7,3,0,1,100}"),
+            ("{8,3,4,700,1,100}", "{7,3,4,700,1,100}"),
+            ("{8,3,8,1,1,100}", "{7,3,8,1,1,100}"),
+            ("{8,3,8,0,1,100}", "{8,3,8,0,1,100}"),
+            ("{8,3,4,700,1,110}", "{8,3,4,700,1,110}"),
             (
                 "{8,1,3,{1},120,\"Arial\",1,100}",
                 "{7,1,3,{1},120,\"Arial\",1,100}",
