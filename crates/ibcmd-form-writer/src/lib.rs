@@ -3240,6 +3240,22 @@ fn native_context_menu(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    if menu.display_importance.is_some()
+        || menu.scalars.contains_key("Shortcut")
+        || menu.user_visible.is_some()
+    {
+        return format_native_child_item(
+            menu,
+            false,
+            data_paths,
+            command_ids,
+            items,
+            main_attribute_class,
+            source,
+            items_root,
+        )
+        .map(|(_, record)| record);
+    }
     if data_paths.anonymous_skeleton_services
         && menu.autofill.is_none()
         && menu.child_items.is_empty()
@@ -8489,6 +8505,13 @@ fn format_native_form_body_with_bindings(
                     kind: 9,
                     name: &bar.name,
                     children: &bar_children,
+                    shortcut: bar
+                        .appearance
+                        .as_deref()
+                        .map(native_item_shortcut)
+                        .transpose()?
+                        .as_deref()
+                        .unwrap_or("{0,0,0}"),
                     payload: &payload,
                     display_importance: ibcmd_form_native::native_display_importance(
                         bar.display_importance.as_deref(),

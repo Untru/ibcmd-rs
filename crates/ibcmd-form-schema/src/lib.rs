@@ -4545,7 +4545,8 @@ impl FormPeriodFieldSchema {
     pub fn supports_xml_property(name: &str) -> bool {
         matches!(
             name,
-            "Title"
+            "Shortcut"
+                | "Title"
                 | "ToolTip"
                 | "WarningOnEdit"
                 | "WarningOnEditRepresentation"
@@ -4641,6 +4642,7 @@ impl FormPeriodFieldSchema {
     pub fn xml_scalar_is_measured(name: &str, value: &str) -> bool {
         let trimmed = value.trim();
         match name {
+            "Shortcut" => !trimmed.is_empty() && trimmed == value,
             "FooterDataPath" => {
                 !trimmed.contains('.') && Self::xml_scalar_is_measured("DataPath", value)
             }
@@ -4820,6 +4822,10 @@ impl FormFieldSchema {
                     | "ChartField"
             )
     }
+
+    pub const SHORTCUT: usize = 37;
+    pub const GROUP_SHORTCUT: usize = 18;
+    pub const BUTTON_SHORTCUT: usize = 23;
 
     pub fn has_common_header(tag: &str) -> bool {
         FormControlKind::from_xml_tag(tag).is_some_and(|kind| {

@@ -1253,3 +1253,23 @@ fn importance_survives_field_services_and_empty_groups() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn common_shortcut_survives_field_group_and_button_headers() -> Result<()> {
+    for tag in [
+        "PeriodField",
+        "TrackBarField",
+        "PDFDocumentField",
+        "ContextMenu",
+        "Popup",
+        "ColumnGroup",
+        "Button",
+        "Pages",
+    ] {
+        let shortcut = "<Shortcut>F9</Shortcut>";
+        let source = form(tag, "Shortcut", shortcut);
+        let xml = round_trip_control(&source, "2.20")?;
+        assert_eq!(xml.matches(shortcut).count(), 1, "{tag}: {xml}");
+    }
+    Ok(())
+}

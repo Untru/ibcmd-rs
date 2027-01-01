@@ -1869,6 +1869,7 @@ pub struct FormBodyEvent {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FormAutoCommandBar {
+    shortcut: Option<String>,
     measured: measured_slots::Properties,
     pub(super) id: String,
     pub(super) name: String,
@@ -4239,6 +4240,7 @@ pub(super) fn extract_form_auto_command_bar(
             )
     {
         return Some(FormAutoCommandBar {
+            shortcut: None,
             measured: Vec::new(),
             id: id.to_owned(),
             name: name.to_owned(),
@@ -4384,6 +4386,9 @@ pub(super) fn parse_form_auto_command_bar_fields(
     // all carry id `-1`.
     let (name, _) = parse_1c_quoted_string_with_len(fields.get(6)?.trim())?;
     Some(FormAutoCommandBar {
+        shortcut: fields
+            .get(FormFieldSchema::GROUP_SHORTCUT)
+            .and_then(|raw| parse_common_command_shortcut_value(raw)),
         measured: measured_slots::read("AutoCommandBar", fields, object_refs, true),
         id: id.to_string(),
         name,
@@ -14475,62 +14480,11 @@ fn parse_form_child_item_with_metadata_owners(
             .then(|| parse_form_special_field_layout(wrapper, fields))
             .flatten()
     });
-    let input_field_top_level_offset = matches!(
-        tag,
-        "InputField"
-            | "LabelField"
-            | "CheckBoxField"
-            | "PictureField"
-            | "RadioButtonField"
-            | "TextDocumentField"
-            | "CalendarField"
-            | "GraphicalSchemaField"
-            | "SpreadSheetDocumentField"
-            | "HTMLDocumentField"
-            | "ProgressBarField"
-            | "TrackBarField"
-            | "ChartField"
-            // The two field kinds the list used to leave out. The shift is not
-            // a property of the kind: `form_input_field_top_level_offset`
-            // detects it by whether slot 6 holds a name string, and
-            // `form_child_item_tag` already applies it to every wrapper-`37`
-            // field -- these two included -- to find their discriminator at
-            // all. Leaving them out here read every slot of such a record one
-            // member off. Evidence: ERP УХ 3.2.12.6
-            // `Documents/ВерсияДокументацииЗакупочныхПроцедур/Forms/
-            // ФормаРедактированияТекстаЗакупочнойПроцедуры`,
-            // FormattedDocumentField `ФорматированныйДокумент`, whose record
-            // carries the conditional `UserVisible` tuple in slot 5, its
-            // discriminator `17` in slot 6 and `0` in slot 8, and the platform
-            // writes `<TitleLocation>None</TitleLocation>`.
-            | "FormattedDocumentField"
-            | "PDFDocumentField"
-            // The Gantt chart carries the same conditional prefix on 3 of the
-            // 20 items the eight stand corpora have -- ERP УХ
-            // `DataProcessors/ДиаграммаГантаОперации/Forms/Форма`,
-            // `Catalogs/УдалитьПанелиОтчетов/Forms/ФормаЭлемента_Управляемая`
-            // and `Reports/ИсполнениеСтадийМеропритияДиаграммаГанта/Forms/
-            // ФормаОтчета` -- each with its discriminator `12` at slot 6 and
-            // its name at slot 7.
-            | "GanttChartField"
-    )
-    .then(|| {
-        form_input_field_layout_is_extended(fields)
-            .then(|| form_input_field_top_level_offset(fields))
-    })
-    .flatten()
-    .unwrap_or(0);
     let input_field_top_level_offset =
-        if ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag)
-            || ibcmd_form_schema::FormSpecialFieldSchema::is_dendrogram_tag(tag)
-        {
-            if form_input_field_layout_is_extended(fields) {
-                form_input_field_top_level_offset(fields)
-            } else {
-                0
-            }
+        if FormFieldSchema::has_common_header(tag) && form_input_field_layout_is_extended(fields) {
+            form_input_field_top_level_offset(fields)
         } else {
-            input_field_top_level_offset
+            0
         };
     let display_importance_top_level_offset = if tag == "Button" {
         button_top_level_offset
@@ -15990,19 +15944,15 @@ fn parse_form_child_item_with_metadata_owners(
         header_height: (tag == "Table")
             .then(|| parse_form_table_header_height(fields))
             .flatten(),
-        // The item `Shortcut` is the same `{0, virtual-key, modifier-mask}` tuple
-        // the platform writes for a `Command`: slot `37 + offset` on the five
-        // field kinds and slot 18 on a `Page`. Decoding every attributable item
-        // with the shared `Command` reader reproduces the native value on all
-        // 91 949 field items and all 6 668 `Page` items with no mismatch.
         item_shortcut: match tag {
-            "InputField" | "LabelField" | "CheckBoxField" | "PictureField" | "RadioButtonField" => {
-                fields
-                    .get(37 + input_field_top_level_offset)
-                    .and_then(|field| parse_common_command_shortcut_value(field))
-            }
-            "Page" => fields
-                .get(18)
+            tag if FormFieldSchema::has_common_header(tag) => fields
+                .get(FormFieldSchema::SHORTCUT + input_field_top_level_offset)
+                .and_then(|field| parse_common_command_shortcut_value(field)),
+            "Button" if wrapper == "31" => fields
+                .get(FormFieldSchema::BUTTON_SHORTCUT + button_top_level_offset)
+                .and_then(|field| parse_common_command_shortcut_value(field)),
+            _ if wrapper == "22" && tag != "UsualGroup" => fields
+                .get(FormFieldSchema::GROUP_SHORTCUT)
                 .and_then(|field| parse_common_command_shortcut_value(field)),
             // A `Table` spells the same tuple in slot 51 of its own head.
             // Census of all 4 543 traced `Table` items of UT 11.5.27.75: the
@@ -33262,7 +33212,8 @@ fn format_form_body_open_xml_with_dcs_profiles(
             .display_importance
             .map(|value| format!(" DisplayImportance=\"{}\"", escape_xml_text(value)))
             .unwrap_or_default();
-        if !command_bar.measured.is_empty()
+        if command_bar.shortcut.is_some()
+            || !command_bar.measured.is_empty()
             || command_bar.horizontal_align.is_some()
             || command_bar.autofill == Some(false)
             || !command_bar.child_items.is_empty()
@@ -33273,6 +33224,12 @@ fn format_form_body_open_xml_with_dcs_profiles(
                 escape_xml_text(&command_bar.id)
             ));
             measured_slots::emit(&mut xml, &command_bar.measured, 2);
+            if let Some(shortcut) = &command_bar.shortcut {
+                xml.push_str(&format!(
+                    "\t\t<Shortcut>{}</Shortcut>\r\n",
+                    escape_xml_text(shortcut)
+                ));
+            }
             if let Some(horizontal_align) = command_bar.horizontal_align {
                 xml.push_str(&format!(
                     "\t\t<HorizontalAlign>{}</HorizontalAlign>\r\n",
@@ -34479,6 +34436,7 @@ pub(super) fn format_form_child_item_xml(
         .unwrap_or_default();
     if ibcmd_form_schema::FormNestedAutoCommandBarSchema::is_item_tag(item.tag)
         && item.auto_command_bar_empty_element
+        && item.item_shortcut.is_none()
         && item.title.is_empty()
         && item.tooltip.is_empty()
         && item.measured.is_empty()
@@ -35064,10 +35022,12 @@ pub(super) fn format_form_child_item_xml(
     // precedes `GroupHorizontalAlign`, `HeaderPicture`, the geometry block,
     // `ChoiceList`, `CheckBoxType`, `ValuesPicture`, `ContextMenu` and
     // `ExtendedTooltip`, with no counter-example in the native tree.
-    if matches!(
-        item.tag,
-        "InputField" | "LabelField" | "CheckBoxField" | "PictureField" | "RadioButtonField"
-    ) && let Some(shortcut) = &item.item_shortcut
+    if (FormFieldSchema::has_common_header(item.tag)
+        || matches!(
+            item.tag,
+            "CommandBar" | "Popup" | "ColumnGroup" | "Pages" | "ButtonGroup" | "AutoCommandBar"
+        ))
+        && let Some(shortcut) = &item.item_shortcut
     {
         xml.push_str(&format!(
             "{tab}\t<Shortcut>{}</Shortcut>\r\n",
@@ -35524,6 +35484,14 @@ pub(super) fn format_form_child_item_xml(
         xml.push_str(&format!(
             "{tab}\t<DataPath>{}</DataPath>\r\n",
             escape_xml_text(data_path)
+        ));
+    }
+    if item.tag == "Button"
+        && let Some(shortcut) = &item.item_shortcut
+    {
+        xml.push_str(&format!(
+            "{tab}\t<Shortcut>{}</Shortcut>\r\n",
+            escape_xml_text(shortcut)
         ));
     }
     // A button's colour triple trails its `DataPath`: over all eight native
@@ -38783,13 +38751,23 @@ pub(super) fn format_form_context_menu_xml(
         .display_importance
         .map(|value| format!(" DisplayImportance=\"{value}\""))
         .unwrap_or_default();
-    if !item.measured.is_empty() || item.autofill == Some(false) || !item.child_items.is_empty() {
+    if item.item_shortcut.is_some()
+        || !item.measured.is_empty()
+        || item.autofill == Some(false)
+        || !item.child_items.is_empty()
+    {
         let mut xml = format!(
             "{tab}<ContextMenu name=\"{}\" id=\"{}\"{importance}>\r\n",
             escape_xml_text(&item.name),
             escape_xml_text(&item.id)
         );
         measured_slots::emit(&mut xml, &item.measured, indent + 1);
+        if let Some(shortcut) = &item.item_shortcut {
+            xml.push_str(&format!(
+                "{tab}\t<Shortcut>{}</Shortcut>\r\n",
+                escape_xml_text(shortcut)
+            ));
+        }
         if item.autofill == Some(false) {
             xml.push_str(&format!("{tab}\t<Autofill>false</Autofill>\r\n"));
         }
