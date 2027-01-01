@@ -22287,6 +22287,37 @@ fn rejects_malformed_sequence_generated_type_guards() {
 }
 
 #[test]
+fn extension_type_index_warns_by_name_only_for_rejected_owners() {
+    let uuid = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee";
+    let tail = exchange_plan_default_owner_tail_for_test();
+    let read = |raw| {
+        let row = metadata_text_row_from_text(uuid, raw).unwrap();
+        let mut warnings = Vec::new();
+        let indexes = build_metadata_type_indexes_with_warnings(&[row], |msg| warnings.push(msg));
+        (indexes.references, warnings)
+    };
+
+    let (types, warnings) = read(exact_exchange_plan_root_for_test(uuid, "37", &tail));
+    assert_eq!(types.len(), 5);
+    assert!(warnings.is_empty());
+
+    // Revision 37 without its final field still identifies the family.
+    let owner = exchange_plan_owner_object_for_test(uuid, "37", &tail, None);
+    let (types, warnings) = read(format!("{{1,{owner},0}}"));
+    assert!(types.is_empty());
+    assert_eq!(
+        warnings,
+        [
+            "warning: ExchangePlan.Sync: cannot index generated types for owner revision 37 (50 fields)"
+        ]
+    );
+
+    let (types, warnings) = read(format!("{{1,{{26,{}}},0}}", index_test_header("3", uuid)));
+    assert!(types.is_empty());
+    assert!(warnings.is_empty());
+}
+
+#[test]
 fn builds_exchange_plan_code_36_generated_type_index_entries() {
     let exchange_uuid = "99999999-9999-4999-8999-999999999999";
     let object_type_id = "22222222-2222-4222-8222-222222222221";

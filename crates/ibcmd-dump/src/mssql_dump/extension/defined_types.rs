@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use uuid::Uuid;
 
 use super::super::{
-    ConstantValueType, DefinedTypeIndexFields, build_metadata_type_indexes_from_texts,
+    ConstantValueType, DefinedTypeIndexFields, build_extension_type_indexes,
     fetch::fetch_metadata_rows, metadata::metadata_text_row_from_text,
     nested_headers_with_offsets_from_text, parse_information_register_child_value_types,
     register_child_object_tag,
@@ -49,7 +49,7 @@ pub fn read_base_defined_type(
     };
     let fields = DefinedTypeIndexFields::from_row(owner)
         .with_context(|| format!("base descriptor {descriptor} is not a defined type"))?;
-    let types = build_metadata_type_indexes_from_texts(&rows).references;
+    let types = build_extension_type_indexes(&rows).references;
     let value_types = fields
         .value_types(&target, &types)
         .context("cannot read base defined-type properties")?;

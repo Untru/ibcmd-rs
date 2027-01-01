@@ -11936,6 +11936,19 @@ fn build_metadata_type_index_from_texts(rows: &[MetadataTextRow]) -> BTreeMap<St
 }
 
 fn build_metadata_type_indexes_from_texts(rows: &[MetadataTextRow]) -> MetadataTypeIndexes {
+    build_metadata_type_indexes_with_warnings(rows, |_| {})
+}
+
+// Base owners are not rendered during extension export, so a rejected layout
+// would otherwise leave no diagnostic explaining the missing type names.
+fn build_extension_type_indexes(rows: &[MetadataTextRow]) -> MetadataTypeIndexes {
+    build_metadata_type_indexes_with_warnings(rows, |message| eprintln!("{message}"))
+}
+
+fn build_metadata_type_indexes_with_warnings(
+    rows: &[MetadataTextRow],
+    mut warn: impl FnMut(String),
+) -> MetadataTypeIndexes {
     let mut indexes = MetadataTypeIndexes::default();
     let recalculation_refs = build_calculation_recalculation_reference_index(rows);
     for (type_id, qname) in DCS_BUILTIN_REFERENCE_TYPE_SETS {
@@ -11949,17 +11962,22 @@ fn build_metadata_type_indexes_from_texts(rows: &[MetadataTextRow]) -> MetadataT
     // Each row's generated types read in parallel, merged in row order (which
     // type id a collision keeps depends on it).
     let per_row = |row: &MetadataTextRow| {
-        recalculation_refs
+        let mut warning = None;
+        let entries = recalculation_refs
             .get(&row.file_name)
             .and_then(|recalculation_ref| {
                 parse_indexed_recalculation_generated_types_from_text(row, recalculation_ref)
             })
-            .or_else(|| parse_indexed_generated_types_from_text(row))
-            .or_else(|| parse_indexed_generated_types_from_source_xml_text(&row.text))
+            .or_else(|| read_indexed_generated_types(row, |message| warning = Some(message)))
+            .or_else(|| parse_indexed_generated_types_from_source_xml_text(&row.text));
+        (entries, warning)
     };
     let found = parallel::install(|| rows.par_iter().map(per_row).collect::<Vec<_>>())
         .unwrap_or_else(|_| rows.iter().map(per_row).collect());
-    for entries in found {
+    for (entries, warning) in found {
+        if let Some(message) = warning {
+            warn(message);
+        }
         let Some(entries) = entries else { continue };
         for entry in entries {
             let type_id = entry.type_id.to_ascii_lowercase();
@@ -12016,13 +12034,32 @@ fn parse_generated_type_entries_from_text(row: &MetadataTextRow) -> Option<Vec<(
 fn parse_indexed_generated_types_from_text(
     row: &MetadataTextRow,
 ) -> Option<Vec<IndexedGeneratedType>> {
+    read_indexed_generated_types(row, |_| {})
+}
+
+fn read_indexed_generated_types(
+    row: &MetadataTextRow,
+    warn: impl FnOnce(String),
+) -> Option<Vec<IndexedGeneratedType>> {
     let text = row.text.as_str();
     let header = row.header.as_ref()?;
     let root_fields = split_1c_braced_fields(text, 0)?;
     let object_text = *root_fields.get(1)?;
     let fields = split_1c_braced_fields(object_text, 0)?;
-    let mut entries =
-        generated_types::index_owner(row, &root_fields, &fields, header).unwrap_or_default();
+    let Some(mut entries) = generated_types::index_owner(row, &root_fields, &fields, header) else {
+        if let (Some(kind), Some(code)) = (row.kind.as_deref(), row.object_code)
+            && ibcmd_format_schema::generated_types::OWNERS
+                .iter()
+                .any(|owner| owner.kind.xml_name() == kind)
+        {
+            warn(format!(
+                "warning: {kind}.{}: cannot index generated types for owner revision {code} ({} fields)",
+                header.name,
+                fields.len()
+            ));
+        }
+        return Some(Vec::new());
+    };
     push_indexed_tabular_section_generated_types(&mut entries, text, &header.name);
 
     Some(entries)

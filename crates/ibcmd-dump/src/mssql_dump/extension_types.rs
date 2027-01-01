@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use super::metadata::{MetadataTextRowAudit, metadata_text_row_audit_from_blob};
 use super::{
-    ConstantValueType, build_metadata_type_index_from_texts, format_metadata_types_xml_with_indent,
+    ConstantValueType, build_extension_type_indexes, format_metadata_types_xml_with_indent,
     parse_metadata_type_pattern, split_1c_braced_fields,
 };
 
@@ -35,7 +35,7 @@ impl ExtensionTypes {
             )
             .collect::<Vec<_>>();
         Self {
-            index: build_metadata_type_index_from_texts(&rows),
+            index: build_extension_type_indexes(&rows).references,
         }
     }
 

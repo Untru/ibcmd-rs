@@ -1865,7 +1865,7 @@ pub fn read_base_descriptor_sources(
             descriptors: BTreeMap::new(),
         });
     }
-    let types = super::build_metadata_type_indexes_from_texts(&texts);
+    let types = super::build_extension_type_indexes(&texts);
     let forms = super::build_complete_form_source_reference_index(&texts);
     let templates = super::refs::build_template_source_reference_index_from_texts(&rows, &texts);
     // The base reader deliberately renders upgraded text. Only unchanged
@@ -1992,7 +1992,7 @@ fn base_indexes_from_texts(
     texts: &[super::MetadataTextRow],
     source_version: InfobaseConfigSourceVersion,
 ) -> ResolvedIndexes {
-    let types = super::build_metadata_type_indexes_from_texts(texts);
+    let types = super::build_extension_type_indexes(texts);
     let objects = super::refs::build_metadata_object_reference_indexes_from_texts(texts);
     let declarations = super::refs::build_metadata_field_declaration_index_from_texts(
         texts,
