@@ -70,6 +70,17 @@ pub fn is_form_child_localized_property(name: &str) -> bool {
 /// The managed-form attribute type that gives a table dynamic-list commands.
 pub const DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE: &str = "cfg:DynamicList";
 
+/// A conditional appearance value can itself carry a field binding.
+pub mod appearance {
+    pub const FILTER: &[u8] = b"dcsset:filter";
+    pub const FIELD: &[u8] = b"dcscor:Field";
+    pub const VALUE: &[u8] = b"dcsset:value";
+
+    pub fn filter_operand(name: &[u8]) -> bool {
+        matches!(name, b"dcsset:left" | b"dcsset:right")
+    }
+}
+
 /// Whether the authored type declares its own form columns.
 pub fn is_declared_form_column_collection_type(name: &str) -> bool {
     matches!(name, "v8:ValueTable" | "v8:ValueTree")

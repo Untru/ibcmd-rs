@@ -8362,26 +8362,27 @@ fn native_conditional_appearance_settings(
     ))
 }
 
-/// A layout without attribute descriptors cannot resolve filter field types.
-fn unresolved_conditional_appearance_bindings(subtree: &str) -> Result<String> {
+fn appearance_fields(subtree: &str, include_values: bool) -> Result<Vec<String>> {
+    use ibcmd_form_schema::appearance;
+
     let mut reader = quick_xml::Reader::from_str(subtree);
     let mut filter_depth = 0usize;
     let mut fields = Vec::new();
 
     loop {
         match reader.read_event()? {
-            Event::Start(element) if element.name().as_ref() == b"dcsset:filter" => {
+            Event::Start(element) if element.name().as_ref() == appearance::FILTER => {
                 filter_depth += 1;
             }
-            Event::End(element) if element.name().as_ref() == b"dcsset:filter" => {
+            Event::End(element) if element.name().as_ref() == appearance::FILTER => {
                 filter_depth -= 1;
             }
             Event::Start(element)
-                if filter_depth != 0
-                    && matches!(element.name().as_ref(), b"dcsset:left" | b"dcsset:right")
+                if ((filter_depth != 0 && appearance::filter_operand(element.name().as_ref()))
+                    || (include_values && element.name().as_ref() == appearance::VALUE))
                     && element
                         .try_get_attribute("xsi:type")?
-                        .is_some_and(|attribute| attribute.value.as_ref() == b"dcscor:Field") =>
+                        .is_some_and(|attribute| attribute.value.as_ref() == appearance::FIELD) =>
             {
                 let value = reader.read_text(element.name())?;
                 let field = quick_xml::escape::unescape(&value)?.trim().to_owned();
@@ -8393,6 +8394,54 @@ fn unresolved_conditional_appearance_bindings(subtree: &str) -> Result<String> {
             _ => {}
         }
     }
+    Ok(fields)
+}
+
+/// Only declared columns have a local ID. Leave the whole section to the
+/// existing writer when resolving a path would require a metadata lookup.
+fn declared_appearance_bindings(
+    subtree: &str,
+    attributes: &[FormXmlAttribute],
+) -> Result<Option<String>> {
+    let fields = appearance_fields(subtree, true)?;
+    let mut bindings = fields.len().to_string();
+    for field in fields {
+        if !field.split('.').all(|part| {
+            let mut chars = part.chars();
+            chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+                && chars.all(|c| c == '_' || c.is_alphanumeric())
+        }) {
+            return Ok(None);
+        }
+        let (head, rest) = field.split_once('.').unwrap_or((&field, ""));
+        let path = format_1c_string(&field);
+        if let Some(attribute) = attributes.iter().find(|attr| attr.name == head) {
+            let id = &attribute.id;
+            if rest.is_empty() {
+                bindings.push_str(&format!(",{path},{path},{{1,{{{id}}}}},{{0}}"));
+                continue;
+            }
+            if rest.contains('.')
+                || !attribute.type_sets.is_empty()
+                || !matches!(attribute.types.as_slice(), [ty] if ibcmd_form_schema::is_declared_form_column_collection_type(ty))
+            {
+                return Ok(None);
+            }
+            if let Some(column) = attribute.columns.iter().find(|c| c.name == rest) {
+                bindings.push_str(&format!(
+                    ",{path},{path},{{2,{{{id}}},{{{}}}}},{{1,{{{id}}}}}",
+                    column.id
+                ));
+                continue;
+            }
+        }
+        bindings.push_str(&format!(",{path},\"\",{{0}},{{0}}"));
+    }
+    Ok(Some(bindings))
+}
+
+fn unresolved_conditional_appearance_bindings(subtree: &str) -> Result<String> {
+    let fields = appearance_fields(subtree, false)?;
     let mut bindings = fields.len().to_string();
     for field in fields {
         bindings.push_str(&format!(",{},\"\",{{0}},{{0}}", format_1c_string(&field)));
@@ -8766,6 +8815,7 @@ fn format_native_form_body_with_bindings(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
+    let bind_appearance = defaults.new_2_20;
     let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
     let one_slot_commands = defaults.one_slot_commands;
     if defaults.new_2_20
@@ -9119,10 +9169,19 @@ fn format_native_form_body_with_bindings(
             .attributes_conditional_appearance_source
             .as_deref()
         {
-            Some(subtree) if properties.attributes.is_empty() && sub_table_count == 0 => {
-                unresolved_conditional_appearance_bindings(subtree)?
+            Some(subtree) => {
+                if bind_appearance
+                    && let Some(section) =
+                        declared_appearance_bindings(subtree, &properties.attributes)?
+                {
+                    section
+                } else if properties.attributes.is_empty() && sub_table_count == 0 {
+                    unresolved_conditional_appearance_bindings(subtree)?
+                } else {
+                    "0".to_owned()
+                }
             }
-            _ => "0".to_owned(),
+            None => "0".to_owned(),
         },
         settings = match properties
             .attributes_conditional_appearance_source
@@ -28996,6 +29055,34 @@ mod tests {
                 super::FORM_STANDARD_PERIOD_UUID,
             )
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn appearance_bindings_keep_column_parents_and_first_use() -> anyhow::Result<()> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<Attributes><Attribute name='Rows' id='8'>\
+             <Type><v8:Type>v8:ValueTree</v8:Type></Type><Columns>\
+             <Column name='Cost' id='3'><Type><v8:Type>xs:decimal</v8:Type></Type></Column>\
+             </Columns></Attribute></Attributes></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let section = r#"<ConditionalAppearance>
+            <dcsset:filter>
+                <dcsset:left xsi:type="dcscor:Field">Rows.Cost</dcsset:left>
+                <dcsset:right xsi:type="dcscor:Field">Rows.Missing</dcsset:right>
+            </dcsset:filter>
+            <dcsset:value xsi:type="dcscor:Field">Rows</dcsset:value>
+            <dcsset:value xsi:type="dcscor:Field">Rows.Cost</dcsset:value>
+        </ConditionalAppearance>"#;
+        let bind = |section| super::declared_appearance_bindings(section, &properties.attributes);
+        assert_eq!(
+            bind(section)?.as_deref(),
+            Some(
+                r#"3,"Rows.Cost","Rows.Cost",{2,{8},{3}},{1,{8}},"Rows.Missing","",{0},{0},"Rows","Rows",{1,{8}},{0}"#
+            )
+        );
+        assert_eq!(bind(&section.replace("Rows.Cost", "Rows.Cost.Code"))?, None);
         Ok(())
     }
 
