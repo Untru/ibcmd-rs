@@ -92,6 +92,8 @@ pub struct Preflight {
     pub ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 /// Optional untrusted-input limits, retained by the plan for publication.
 /// The callback must remain valid for the whole prepare/confirm/publish lifetime.
@@ -329,7 +331,7 @@ fn prepare_locked(
     crate::mssql_dump::config_save::write_rows_cf(effective.published, &base, false)?;
     let version = platform.xml_version();
     crate::platform::note_export_platform(platform);
-    crate::load::export_base(&base, &tree, version)?;
+    let export = crate::load::export_base(&base, &tree, version)?;
     let baseline = crate::load::relative_files(&tree)?;
     let source_paths = source
         .baseline()
@@ -397,6 +399,11 @@ fn prepare_locked(
             .cloned()
             .collect()
     };
+    let hidden = crate::load::hidden_forms(
+        &base,
+        &crate::load::keys_by_output(&export),
+        Some(&selected),
+    )?;
     let mut changed = Vec::new();
     let mut selected_bytes = Vec::new();
     for path in selected {
@@ -408,7 +415,7 @@ fn prepare_locked(
             format!("missing or changed selected file {path}; deletions are not supported")
         })?;
         let expected = tree.join(&path);
-        if *bytes != fs::read(&expected)? {
+        if hidden.contains(&path) || *bytes != fs::read(&expected)? {
             if let Some((old_owner, now_owner, old_entries, now_entries)) = &sync_indices {
                 let old_id = old_owner.exact(&path).or_else(|| old_owner.folder(&path));
                 let now_id = now_owner.exact(&path).or_else(|| now_owner.folder(&path));
@@ -464,9 +471,10 @@ fn prepare_locked(
         }
     }
     let ready = missing_references.is_empty();
+    let mut warnings = Vec::new();
     let rows = if ready {
         let output = scratch.join("staged.cf");
-        crate::load::load_file_edit(&tree, &base, &output, version)
+        let loaded = crate::load::load_file_edit(&tree, &base, &output, version, Some(hidden))
             .map_err(|error| anyhow!("{error}"))?;
         let mut entries = crate::file_infobase::read_cf_entries(&output)?;
         entries.remove("deleted");
@@ -475,7 +483,7 @@ fn prepare_locked(
             .map(|(file_name, bytes)| crate::mssql_dump::StagedRow { file_name, bytes })
             .collect::<Vec<_>>();
         // Always verify; diagnostic environment switches cannot disable editor safety.
-        crate::mssql::verify_staged_state_locked(
+        warnings = crate::mssql::verify_staged_state_locked(
             &crate::mssql::GuardRequest {
                 kind: crate::mssql::StageKind::Patch,
                 source_root: &tree,
@@ -487,7 +495,9 @@ fn prepare_locked(
             },
             crate::mssql_dump::StateBase::Nothing,
             &staged,
-        )?;
+        )?
+        .warnings;
+        crate::mssql::merge_form_warnings(&mut warnings, loaded.warnings);
         let deleted = effective
             .stored_names
             .iter()
@@ -517,6 +527,7 @@ fn prepare_locked(
             target,
             files: changed,
             missing_references,
+            warnings,
             ready,
             warning,
         },

@@ -688,6 +688,7 @@ fn format_only_build_refuses_invisible_stage_before_creation_or_write() {
 #[test]
 fn classic_mode_import_warns_once_and_apply_makes_the_tree_exportable() {
     let dir = common::temp_dir("storage-854-roundtrip");
+    fs::create_dir(&*dir).unwrap();
     let db = dir.join("ib");
     let source = classic_xml();
     let out = dir.join("xml");
