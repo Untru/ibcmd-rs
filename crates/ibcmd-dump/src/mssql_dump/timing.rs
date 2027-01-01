@@ -409,6 +409,7 @@ impl MssqlDumpTimingReportExt for MssqlDumpTimingReport {
             | SourceAssetKind::ClientApplicationInterface
             | SourceAssetKind::InflatedBinary
             | SourceAssetKind::ParentConfigurationFile
+            | SourceAssetKind::UnresolvedParentList
             | SourceAssetKind::InflatedBase64OrBinary
             | SourceAssetKind::HomePageWorkArea
             | SourceAssetKind::WsDefinition => {

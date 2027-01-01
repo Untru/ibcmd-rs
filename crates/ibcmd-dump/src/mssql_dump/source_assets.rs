@@ -781,6 +781,8 @@ pub(crate) enum SourceAssetKind {
     /// A vendor configuration kept for support: the row holds the `.cf`
     /// deflated once more than the storage layer's own deflate.
     ParentConfigurationFile,
+    /// Preserve the list itself when it cannot name all stored files.
+    UnresolvedParentList,
     PredefinedData {
         model: PredefinedDataSourceModel,
         /// The metadata object that owns the body. A chart of accounts names
@@ -1133,7 +1135,7 @@ pub(super) fn source_asset_paths_with_indexes(
             Some((list_id, inflated_row_text(&bytes)?))
         })
         .collect::<BTreeMap<_, _>>();
-    insert_parent_configuration_assets(&mut paths, &list_texts, &file_names);
+    insert_parent_configuration_assets(&mut paths, &list_texts, &file_names, metadata_texts);
     let discoveries = parallel::install(|| {
         metadata_texts
             .par_iter()
@@ -1497,53 +1499,93 @@ pub(super) fn form_body_asset_paths(
     paths
 }
 
-/// The vendor configurations a configuration on support keeps, each
-/// exported whole as `Ext/ParentConfigurations/<name>.cf`.
-///
-/// `Ext/ParentConfigurations.bin` lists them: `{6,0,<count>,<uuid>,0,<uuid>,
-/// "<version>","<vendor>","<name>",...}`, and the configuration root keeps
-/// each one's `.cf` in the row suffixed by that first uuid. 8.5.1.1150 BSP
-/// 3.2.1.356: one entry, `БиблиотекаСтандартныхПодсистемДемо`, whose row
-/// inflates to the native file byte for byte. A record naming more than one
-/// vendor configuration is left alone: where the next entry starts is not on
-/// record.
+/// The list and the vendor files can have different owners. The list belongs
+/// to the configuration header, the vendor UUIDs suffix its descriptor ID.
 pub(super) fn insert_parent_configuration_assets(
     paths: &mut BTreeMap<String, SourceAsset>,
     list_texts: &BTreeMap<String, String>,
     file_names: &BTreeSet<&str>,
+    metadata: &[MetadataTextRow],
 ) {
     for (list_id, text) in list_texts {
-        if paths
-            .get(list_id)
-            .is_none_or(|asset| asset.primary_path != Path::new("Ext/ParentConfigurations.bin"))
-        {
+        let Some(list) = paths.get_mut(list_id) else {
+            continue;
+        };
+        if list.primary_path != Path::new("Ext/ParentConfigurations.bin") {
             continue;
         }
-        let Some((uuid, name)) = parent_configuration_entry(text) else {
+        let Some(fields) = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0) else {
             continue;
         };
-        let suffix = format!(".{uuid}");
-        let bodies = file_names
-            .iter()
-            .filter(|file_name| file_name.ends_with(suffix.as_str()))
-            .collect::<Vec<_>>();
-        let [body] = bodies.as_slice() else {
+        let bodies = if let Some((uuid, name)) = single_parent_fields(&fields) {
+            // Retain the single-supplier lookup even for a detached row set.
+            let suffix = format!(".{uuid}");
+            let mut matches = file_names.iter().filter(|id| id.ends_with(suffix.as_str()));
+            let (Some(body), None) = (matches.next(), matches.next()) else {
+                continue;
+            };
+            vec![(body.to_string(), name)]
+        } else if ibcmd_schema::configuration_root::has_multiple_suppliers(&fields) {
+            let Some(bodies) = parent_configuration_bodies(&fields, file_names, metadata) else {
+                list.kind = SourceAssetKind::UnresolvedParentList;
+                continue;
+            };
+            bodies
+        } else {
             continue;
         };
-        paths.insert(
-            (*body).to_string(),
-            SourceAsset {
-                primary_path: PathBuf::from("Ext/ParentConfigurations").join(format!("{name}.cf")),
-                kind: SourceAssetKind::ParentConfigurationFile,
-            },
-        );
+        for (body, name) in bodies {
+            paths.insert(
+                body,
+                SourceAsset {
+                    primary_path: PathBuf::from("Ext/ParentConfigurations")
+                        .join(format!("{name}.cf")),
+                    kind: SourceAssetKind::ParentConfigurationFile,
+                },
+            );
+        }
     }
+}
+
+fn parent_configuration_bodies(
+    fields: &[&str],
+    file_names: &BTreeSet<&str>,
+    metadata: &[MetadataTextRow],
+) -> Option<Vec<(String, String)>> {
+    let suppliers = ibcmd_schema::configuration_root::distribution_suppliers(fields)?;
+    let mut roots = metadata
+        .iter()
+        .filter(|row| super::is_configuration_metadata_row(row));
+    let root = &roots.next()?.file_name;
+    if roots.next().is_some() {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut bodies = Vec::new();
+    for (id, quoted) in suppliers {
+        let (name, used) = parse_1c_quoted_string_with_len(quoted)?;
+        let key = format!("{root}.{id}");
+        if used != quoted.len()
+            || !ibcmd_1c_text::is_source_path_segment(&name)
+            || !file_names.contains(key.as_str())
+            || !ids.insert(id.to_ascii_lowercase())
+            || !names.insert(name.to_lowercase())
+        {
+            return None;
+        }
+        bodies.push((key, name));
+    }
+    Some(bodies)
 }
 
 /// The single-parent layout supported by both export and sync cleanup.
 pub(super) fn parent_configuration_entry(text: &str) -> Option<(String, String)> {
     let text = text.trim_start_matches('\u{feff}');
-    let fields = split_1c_braced_fields(text, 0)?;
+    single_parent_fields(&split_1c_braced_fields(text, 0)?)
+}
+
+fn single_parent_fields(fields: &[&str]) -> Option<(String, String)> {
     if fields.first().map(|field| field.trim()) != Some("6")
         || fields.get(2).map(|field| field.trim()) != Some("1")
     {
@@ -3320,7 +3362,7 @@ fn write_source_asset_inner(
                 .write(&path, cf)
                 .with_context(|| format!("failed to write {}", path.display()))?;
         }
-        SourceAssetKind::InflatedBinary => {
+        SourceAssetKind::InflatedBinary | SourceAssetKind::UnresolvedParentList => {
             let inflated = inflate_raw_deflate(bytes).with_context(|| {
                 format!(
                     "failed to inflate source asset {}",

@@ -30,6 +30,21 @@ fn index_test_header(tag: &str, id: &str) -> String {
 }
 
 #[test]
+fn supplier_body_requires_the_full_archive_before_update() {
+    let out = TestScratch::new("supplier-update");
+    let body =
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned();
+    let result = export_cf_update_to_source(
+        "2.20",
+        vec![(body.clone(), Vec::new())],
+        &BTreeSet::from([body]),
+        &out,
+        InfobaseConfigSourceVersion::V2_20,
+    );
+    assert!(result.is_err_and(|error| error.is::<FullCfExportRequired>()));
+}
+
+#[test]
 fn innermost_walk_keeps_old_wrapper_rules_and_skips_only_direct_v4_headers() {
     let id = "10000000-1111-4111-8111-111111111111";
     let innermost = |text: &str| {

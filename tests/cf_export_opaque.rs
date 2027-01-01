@@ -577,6 +577,81 @@ fn dynamic_aliases_are_counted_without_rendering_a_second_generation() {
     assert!(!tree.join("Ext/ParentConfigurations.bin").exists());
 }
 
+fn vendor_archive(second_name: &str, items: &str) -> Vec<u8> {
+    let mut entries = vec![configuration("Demo")];
+    let list = format!(
+        r#"{{6,0,2,{FIRST_VERSION},0,{CONFIG},"1","A, Inc.","First",1,{items},{NEXT_VERSION},0,{CONFIG},"2","B","{second_name}",0,0,0,0,1,0,0,0,1,0,1,0,1,1,1,1}}"#
+    );
+    entries.push(packed("00000000-0000-0000-0000-000000000002.4", &list));
+    for (id, content) in [(NEXT_VERSION, "second body"), (FIRST_VERSION, "first body")] {
+        let inner = packed(id, content).data.unwrap();
+        let outer = encode_payload(
+            PayloadEncoding::RawDeflate,
+            &inner,
+            ResourceLimits::default(),
+        )
+        .unwrap();
+        entries.push(Format15Element::named(
+            &format!("{CONFIG}.{id}"),
+            Some(outer),
+        ));
+    }
+    write_format15_to_vec(&Format15Document::new(7, entries)).unwrap()
+}
+
+#[test]
+fn vendor_names_follow_supplier_ids_across_counted_items() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("vendors.cf");
+    let tree = temp.0.join("tree");
+    fs::write(
+        &input,
+        vendor_archive("Second", &format!("1,-1,{CONFIG},{CONFIG}")),
+    )
+    .unwrap();
+    let report = success(run(&input, &tree, "2.20", &["--fail-on-opaque"]));
+    assert_eq!(report["export"]["storage"]["opaque"], 0);
+    for (name, body) in [("First", "first body"), ("Second", "second body")] {
+        let file = tree.join(format!("Ext/ParentConfigurations/{name}.cf"));
+        assert_eq!(fs::read_to_string(file).unwrap(), body);
+    }
+}
+
+#[test]
+fn unresolved_supplier_lists_warn_and_leave_the_other_files_available() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("vendors.cf");
+    for (case, name, items) in [
+        ("collision", "FIRST", format!("1,-1,{CONFIG},{CONFIG}")),
+        ("unsafe", "../outside", format!("1,-1,{CONFIG},{CONFIG}")),
+        ("unknown", "Second", "unexpected".to_owned()),
+    ] {
+        let tree = temp.0.join(case);
+        fs::write(&input, vendor_archive(name, &items)).unwrap();
+        let output = run(&input, &tree, "2.20", &[]);
+        let warning = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            warning.contains("ParentConfigurations.bin") && warning.contains(FIRST_VERSION),
+            "{warning}"
+        );
+        let report = success(output);
+        let entries = report["export"]["storage"]["entries"].as_array().unwrap();
+        assert_eq!(entries[1]["warning"], "unresolved_parent_configurations");
+        assert_eq!(
+            entries[2]["warning"],
+            "unresolved_parent_configuration_body"
+        );
+        assert!(tree.join("Configuration.xml").is_file());
+        assert!(tree.join("Ext/ParentConfigurations.bin").is_file());
+        assert!(!tree.join("Ext/ParentConfigurations").exists());
+        assert!(!tree.join("Ext/outside.cf").exists());
+        refused(
+            run(&input, &tree, "2.20", &["--overwrite", "--fail-on-opaque"]),
+            &format!("{CONFIG}.{FIRST_VERSION}"),
+        );
+    }
+}
+
 #[test]
 fn a_service_name_does_not_excuse_a_malformed_deletion_list() {
     let temp = TempDirectory::new();

@@ -2967,6 +2967,9 @@ fn validate_cf_service(row: &ConfigRow, source: SourceOrigin<'_>) -> Result<()> 
     Ok(())
 }
 
+const UNRESOLVED_PARENT_LIST: &str = "unresolved_parent_configurations";
+const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
+
 impl DumpRowContext<'_> {
     /// A recognized descriptor or routed companion owes a file. An unknown
     /// suffix alone cannot establish that obligation, even on a known owner.
@@ -3004,6 +3007,12 @@ impl DumpRowContext<'_> {
             || self.refused_output_paths.module_text.contains_key(id)
         {
             return None;
+        }
+        if (model.configuration_id() == Some(owner)
+            || self.configuration_module_groups.contains(owner))
+            && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
+        {
+            return Some(UNRESOLVED_PARENT_BODY);
         }
         Some("unknown_storage_row")
     }
@@ -3118,6 +3127,16 @@ pub fn export_cf_update_to_source(
     use ibcmd_metadata_model::metadata_model::{
         export::names::predefined_suffix, index::ROOT_COLLECTIONS,
     };
+
+    // Supplier files are named by a separate list. A subset can omit either
+    // side of the join and cannot account for a rename or a changed body.
+    if entries.iter().any(|(name, _)| {
+        name.split_once('.').is_some_and(|(owner, id)| {
+            is_uuid_like_ascii(owner.as_bytes()) && is_uuid_like_ascii(id.as_bytes())
+        })
+    }) {
+        return Err(FullCfExportRequired("supplier lists and bodies require a full export").into());
+    }
 
     // A suffix alone does not establish ownership. Keep candidates packed
     // until the same owner indexes as a full export select the actual lists.
@@ -3299,7 +3318,13 @@ fn export_direct_storage_rows_to_source(
                 let identity = row
                     .and_then(|row| row.omission_identity.as_deref())
                     .unwrap_or("kind=unknown name=unknown");
-                let reason = note.as_deref().unwrap_or("no source file written");
+                let reason = note.as_deref().unwrap_or_else(|| {
+                    if row.and_then(|row| row.warning) == Some(UNRESOLVED_PARENT_BODY) {
+                        "no unique supplier name in ParentConfigurations.bin, vendor .cf not written"
+                    } else {
+                        "no source file written"
+                    }
+                });
                 format!("{reason} [id={} {identity}]", record.logical_name)
             };
             let mut entry = StorageExportEntryReport::opaque_packed(
@@ -3332,6 +3357,13 @@ fn export_direct_storage_rows_to_source(
                     .and_then(|row| row.omission_identity.as_deref())
                     .unwrap_or("kind=unknown name=unknown");
                 entry.message = Some(format!("{reason} [id={} {identity}]", record.logical_name));
+            } else if let Some(code) = row.and_then(|row| row.warning) {
+                entry.disposition = StorageExportDisposition::Opaque;
+                entry.warning = Some(code);
+                entry.message = Some(format!(
+                    "ParentConfigurations.bin saved, vendor .cf files skipped: supplier names or stored IDs could not be matched uniquely [id={}]",
+                    record.logical_name
+                ));
             }
             entries.push(entry);
         }
@@ -5840,6 +5872,7 @@ fn dump_table_rows_streamed(
             &mut source_assets,
             &list_texts,
             &index_file_names,
+            sources.texts,
         );
     }
     detail_ms(
@@ -8117,7 +8150,9 @@ fn dump_table_row_bytes(
             emitted_help,
             no_file_kind,
             omission_identity: None,
-            warning: None,
+            warning: static_source_asset
+                .filter(|asset| matches!(asset.kind, SourceAssetKind::UnresolvedParentList))
+                .map(|_| UNRESOLVED_PARENT_LIST),
         },
         binary_bytes: bytes.len(),
         inflated_rows,

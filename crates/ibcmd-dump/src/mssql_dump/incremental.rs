@@ -804,6 +804,7 @@ impl ReferenceInputs<'_> {
                 | InflatedBase64OrBinary
                 | InflatedBinary
                 | ParentConfigurationFile
+                | UnresolvedParentList
                 | Schedule
                 | TemplateGeographicalSchema
                 | UndeclaredFormType
