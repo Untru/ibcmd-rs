@@ -69,13 +69,24 @@ in `source.inputSha256`.
 | `variants.csv` | `93dcd343d5b35862a939d0f1f458bf028bfe52a36075a6ebd00a80e31a2bd11f` |
 | `slotmap.csv` | `da4875da2ea01e34d784892b23549d9a7389f39c3e3d4fcc49a6661869eb3f0f` |
 
+## PeriodField.MinWidth
+
+The 8.3.27.2214 sample contains widths 1 and 2. In a separate comparison,
+native 8.3.27.2214 imported, applied, saved and exported 17 and 300 unchanged.
+Only cell `[39][11]` changed in the body, from 0 in the control to the
+literal input number. Zero omits the XML property. The codec uses the same
+`u32` type as the other dimensions. The probes establish the encoding,
+not the platform's upper bound.
+
+The 8.5.1.1621 (XML 2.21) and 8.5.4.2145 (XML 2.22) sweeps covered 1 and 2.
+Both codecs use the same numeric rule. Native 8.5 measurements for 17 and
+300 are still pending.
+
 ## Limits
 
 A single-property comparison cannot establish interactions between edits,
 all legal values of a structured property, or layouts on other builds.
-A measured coordinate alone does not authorize a stored edit. For example,
-the field writer can encode `PeriodField.MinWidth` at `[39][11]`, while the
-stored body reader requires zero there.
+A measured coordinate alone does not authorize a stored edit.
 
 The [Rust matrix](../../crates/ibcmd-form-writer/src/slot_matrix_tests.rs)
 derives 3,369 cases from the JSON. It checks 2,790 mapped values, six defaults

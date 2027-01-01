@@ -4776,23 +4776,13 @@ impl FormPeriodFieldSchema {
             .then_some(Self::XML_TAG)
     }
 
+    pub fn record_options_are_measured(fields: &[&str], options: &[&str]) -> bool {
+        matches!(fields.first().copied(), Some("37" | "48")) && Self::options_are_measured(options)
+    }
+
     /// Admit the measured geometry cohort; event and appearance variants
     /// remain errors until independently measured rather than disappearing.
     pub fn options_are_measured(options: &[&str]) -> bool {
-        Self::measured_geometry(options, false)
-    }
-
-    /// Only the 8.5 field record carries the two nonzero MinWidth probes
-    /// from the 2.21 and 2.22 slot sweeps. Stored 8.3.27 fields require zero.
-    pub fn record_options_are_measured(fields: &[&str], options: &[&str]) -> bool {
-        match fields.first().copied() {
-            Some("37") => Self::options_are_measured(options),
-            Some("48") => Self::measured_geometry(options, true),
-            _ => false,
-        }
-    }
-
-    fn measured_geometry(options: &[&str], modern: bool) -> bool {
         if options.len() != 14 || options.first().copied() != Some("2") {
             return false;
         }
@@ -4802,7 +4792,14 @@ impl FormPeriodFieldSchema {
                 .filter(|c| !c.is_whitespace())
                 .collect::<String>()
         };
-        [Self::WIDTH, Self::HEIGHT, Self::MAX_WIDTH, Self::MAX_HEIGHT]
+        let dimensions = [
+            Self::WIDTH,
+            Self::HEIGHT,
+            Self::MIN_WIDTH,
+            Self::MAX_WIDTH,
+            Self::MAX_HEIGHT,
+        ];
+        dimensions
             .iter()
             .all(|slot| options[*slot].parse::<u32>().is_ok())
             && [
@@ -4818,8 +4815,6 @@ impl FormPeriodFieldSchema {
             && compact(options[Self::EVENTS]) == "{0,1,0}"
             && (compact(options[Self::BORDER]).starts_with("{3,0,")
                 || compact(options[Self::BORDER]).starts_with("{4,0,"))
-            && (options[Self::MIN_WIDTH] == "0"
-                || modern && matches!(options[Self::MIN_WIDTH], "1" | "2"))
     }
 }
 

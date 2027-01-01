@@ -502,28 +502,6 @@ fn export(parsed: &ParsedFormBodyBlob) -> Result<String> {
 fn check_probe(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -> Result<()> {
     let source = form(tag, name, &element(name, value));
     let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
-    if tag == "PeriodField" && name == "MinWidth" && value != "0" {
-        // The field codec knows this slot, but the stored body requires zero.
-        // Check the writer before admission and the refusal on both edit paths.
-        check_storage(at(&body, &[1])?, tag, name, value, spec)?;
-        let reason = "PeriodField has an unmeasured property bag";
-        let error = parse_form_body_plain(&body).unwrap_err();
-        anyhow::ensure!(error.to_string().contains(reason), "{error:#}");
-        let base = deflate_raw(body.as_bytes())?;
-        let edit = format!("{FORM}<ReadOnly>true</ReadOnly></Form>");
-        for xml in [edit.as_bytes(), &[]] {
-            let error = pack_form_body_blob_from_form_xml_through(
-                &base,
-                xml,
-                Some(b"// module"),
-                None,
-                None,
-            )
-            .unwrap_err();
-            anyhow::ensure!(error.to_string().contains(reason), "{error:#}");
-        }
-        return Ok(());
-    }
     let parsed = parse_form_body_plain(&body)?;
     let storage = check_storage(&parsed.layout, tag, name, value, spec);
     let xml = export(&parsed)?;
@@ -547,6 +525,25 @@ fn check_probe(tag: &str, name: &str, value: &str, spec: &form_slots::Property) 
         "expected {expected:?}, got {actual:?}, storage {storage:?}"
     );
     storage?;
+    Ok(())
+}
+
+#[test]
+fn period_field_min_width_round_trips_as_u32() -> Result<()> {
+    let tag = "PeriodField";
+    let name = "MinWidth";
+    let spec = form_slots::property(tag, name).unwrap();
+    for value in ["1", "17", "300", "4294967295"] {
+        check_probe(tag, name, value, spec)?;
+    }
+    let source = form(tag, name, &element(name, "0"));
+    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    let parsed = parse_form_body_plain(&body)?;
+    check_storage(&parsed.layout, tag, name, "0", spec)?;
+    assert_eq!(
+        projection(&export(&parsed)?, tag, name)?,
+        projection(&form(tag, name, ""), tag, name)?
+    );
     Ok(())
 }
 
@@ -686,22 +683,25 @@ fn both_modern_sweeps_round_trip_storage_and_ordered_xml() {
 }
 
 #[test]
-fn modern_period_field_refuses_unmeasured_stored_min_width() -> Result<()> {
-    for dialect in ["2.21", "2.22"] {
-        let source = modern_xml(
-            "PeriodField",
-            "MinWidth",
-            "<MinWidth>17</MinWidth>",
-            dialect,
-        );
+fn modern_period_field_min_width_round_trips_as_u32() -> Result<()> {
+    let tag = "PeriodField";
+    let name = "MinWidth";
+    for (build, dialect) in [(Build::V851, "2.21"), (Build::V854, "2.22")] {
+        let spec = build.property(tag, name).unwrap();
+        for value in ["1", "17", "300", "4294967295"] {
+            modern_round_trip(dialect, tag, name, value, spec)?;
+        }
+        let source = modern_xml(tag, name, &element(name, "0"), dialect);
         let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
-        let error = parse_form_body_plain(&body).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("PeriodField has an unmeasured property bag"),
-            "{dialect}: {error:#}"
+        let parsed = parse_form_body_plain(&body)?;
+        let layout = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+        check_storage(&layout, tag, name, "0", spec)?;
+        assert_eq!(
+            projection(&modern_export(&parsed, dialect)?, tag, name)?,
+            projection(&modern_xml(tag, name, "", dialect), tag, name)?
         );
+        let invalid = modern_xml(tag, name, &element(name, "not-number"), dialect);
+        assert!(compile_native_form_body_through(invalid.as_bytes(), None, None, None).is_err());
     }
     Ok(())
 }
