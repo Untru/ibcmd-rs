@@ -1490,3 +1490,40 @@ fn representable_document_has_its_own_kind_and_no_html_border() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn modern_unprojected_members_only_accept_recorded_defaults() -> Result<()> {
+    use ibcmd_form_body::layout_8_5_1::{Node, down_convert_form_body_8_5_1};
+    for (tag, index, message) in [
+        ("CalendarField", 5, "item revision 48 tail member 5"),
+        ("Table", 21, "item revision 73 tail member 21"),
+        ("ColumnGroup", 1, "property bag 5 tail member 1"),
+    ] {
+        let source = modern_xml(tag, "", "", "2.22");
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        modern_export(&parsed, "2.22")?;
+        let (base, mut facts) = down_convert_form_body_8_5_1(&parsed)?;
+        let item = facts.items.get_mut("1").unwrap();
+        let tail = if tag == "ColumnGroup" {
+            &mut item.bag_tail
+        } else {
+            &mut item.tail
+        };
+        tail[index] = Node::Leaf("99".to_owned());
+        let result = crate::form::xml_2_21_writer::apply_form_facts_for_dialect(
+            export(&base)?,
+            &facts,
+            &BTreeMap::new(),
+            None,
+            true,
+            false,
+        );
+        let Err(error) = result else {
+            panic!("unexpected success for {tag}")
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains(tag) && text.contains(message), "{text}");
+    }
+    Ok(())
+}

@@ -419,6 +419,33 @@ fn apply_rules(
     writes_picture_color: bool,
 ) -> Result<()> {
     let tag = edits.elements[element].tag.clone();
+    if let Some(item) = item {
+        for &(index, default) in rules::unprojected_item_defaults(&item.revision) {
+            if let Some(node) = item.tail.get(index)
+                && node.as_leaf() != Some(default)
+            {
+                bail!(
+                    "unwritten item revision {} tail member {index}",
+                    item.revision
+                );
+            }
+        }
+        let bag = item.bag_revision.as_deref();
+        for (index, &default) in
+            rules::unprojected_bag_defaults(&item.revision, item.kind.as_deref(), bag)
+                .iter()
+                .enumerate()
+        {
+            if let Some(node) = item.bag_tail.get(index)
+                && node.as_leaf() != Some(default)
+            {
+                bail!(
+                    "unwritten property bag {} tail member {index}",
+                    bag.unwrap_or_default()
+                );
+            }
+        }
+    }
     let read = |source, property: &str| {
         fact_node(source, facts, item, command).with_context(|| format!("<{property}>"))
     };

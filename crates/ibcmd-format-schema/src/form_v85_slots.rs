@@ -82,3 +82,37 @@ pub fn period_companion(name: &str, value: Option<&str>) -> bool {
         _ => false,
     }
 }
+
+/// Scalar extension members with no XML projection. Offsets are relative
+/// to the suffix, never to the variable-length record. Exclude generated
+/// service counts and paired values such as ScrollOnCompress.
+pub fn unprojected_item_defaults(revision: &str) -> &'static [(usize, &'static str)] {
+    match revision {
+        "48" => &[(5, "0"), (9, "0"), (10, "1"), (11, "2")],
+        "73" => &[(21, "0"), (22, "0")],
+        _ => &[],
+    }
+}
+
+/// Only the first two ColumnGroup members and the AutoCommandBar
+/// extension have no XML projection in these group bags.
+pub fn unprojected_bag_defaults(
+    revision: &str,
+    kind: Option<&str>,
+    bag: Option<&str>,
+) -> &'static [&'static str] {
+    let count = match (revision, kind, bag) {
+        ("22", Some("2"), Some("5")) => 2,
+        ("22", Some("9"), Some("1")) => 1,
+        _ => return &[],
+    };
+    crate::form::FORM_BAG_REVISIONS
+        .iter()
+        .find(|spec| {
+            spec.owner_v8_3_rev == revision
+                && Some(spec.kind_code) == kind
+                && Some(spec.bag_v8_5_1_rev) == bag
+        })
+        .and_then(|spec| spec.appended_defaults.get(..count))
+        .unwrap_or_default()
+}

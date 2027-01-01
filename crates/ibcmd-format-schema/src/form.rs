@@ -93,9 +93,10 @@ pub const FORM_ITEMS_SUFFIX: &str = "Ext/Form/Items";
 pub const EMPTY_PICTURE_BRACE: &str = "{4,0,{0},\"\",-1,-1,1,0,\"\"}";
 /// Unset color in 8.3.27 encoding (`{3,4,{0}}`; becomes `{4,4,{0},4}` in 8.5.1).
 pub const UNSET_COLOR_8_3_BRACE: &str = "{3,4,{0}}";
-/// Default control border in 8.3.27 encoding (appended by HTMLDocumentField in 8.5.1).
+/// Explicit zero width with the platform appearance identifier.
 pub const ZERO_WIDTH_BORDER_WITH_APPEARANCE: &str =
     "{3,0,{0},0,0,0,48312c09-257f-4b29-b280-284dd89efc1e}";
+/// Default control border in 8.3.27 encoding (appended by HTMLDocumentField in 8.5.1).
 pub const DEFAULT_BORDER_8_3_BRACE: &str = "{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}";
 
 /// Checks that `text` is a canonical hyphenated UUID (`8-4-4-4-12` ASCII hex).
