@@ -326,7 +326,12 @@ pub(super) trait MetadataFieldDeclarationIndexExt {
 
 impl MetadataFieldDeclarationIndexExt for MetadataFieldDeclarationIndex {
     fn written_as(mut self, source_version: InfobaseConfigSourceVersion) -> Self {
-        self.writes_value_storage_constants = source_version == InfobaseConfigSourceVersion::V2_21;
+        // Native 8.5.1.1621 and 8.5.4.2145 include ValueStorage in the
+        // ConstantsSet delta. Only 8.3.27.2214 omits it (145 forms per build).
+        self.writes_value_storage_constants = matches!(
+            source_version,
+            InfobaseConfigSourceVersion::V2_21 | InfobaseConfigSourceVersion::V2_22
+        );
         self
     }
 }

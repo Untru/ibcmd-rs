@@ -312,6 +312,21 @@ static ROLE_RIGHT_UUIDS_BY_NAME: LazyLock<HashMap<&'static str, &'static str>> =
     });
 
 pub const ROLE_RIGHT_NAMES: &[(&str, &str)] = &[
+    // Native 8.5.4.2145 configuration root pairs in XML 2.22 order.
+    (
+        "51ba8628-5990-4de9-8604-de8d39eb9ee3",
+        "MainConfigurationChange",
+    ),
+    (
+        "dda4cf6e-2683-4236-aa92-4f5cbcca27a1",
+        "MainConfigurationRead",
+    ),
+    (
+        "c5e68b78-9f70-4e1e-b125-2a438b18fa65",
+        "ConfigurationExtensionsRead",
+    ),
+    ("f2c94373-c301-4ac6-b5ac-15b3393f0e8a", "UsersRead"),
+    ("978ef320-d570-419e-bb4b-216150a956b3", "Debug"),
     ("fd05f656-7a23-43a4-8996-f480a806fb97", "ActiveUsers"),
     ("900e3c92-6e18-4874-846a-b28780b5b54c", "Administration"),
     (

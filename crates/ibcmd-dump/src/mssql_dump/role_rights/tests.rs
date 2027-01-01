@@ -42,6 +42,31 @@ fn role(objects: Vec<RoleObjectRights>) -> RoleRights {
     }
 }
 
+#[test]
+fn extension_refuses_stored_configuration_rights_before_default_filtering() {
+    for name in CONFIGURATION_RIGHTS_222 {
+        for (adopted, conditionless, active) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut root = object("Configuration.Sample", &[name]);
+            root.adopted = adopted;
+            root.has_conditionless_restrictions = conditionless;
+            root.rights[0].value = false;
+            let rights = role(vec![root]);
+            for version in [
+                InfobaseConfigSourceVersion::V2_20,
+                InfobaseConfigSourceVersion::V2_21,
+                InfobaseConfigSourceVersion::V2_22,
+            ] {
+                let error = format_role_rights_for_context(&rights, version, active).unwrap_err();
+                assert!(error.to_string().contains(name));
+            }
+        }
+    }
+}
+
 fn printed_rights(xml: &str) -> Vec<&str> {
     xml.split("\t\t<right>\r\n")
         .skip(1)

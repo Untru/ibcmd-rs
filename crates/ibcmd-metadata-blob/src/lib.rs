@@ -229,6 +229,7 @@ pub struct PackedHelpBlob {
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[doc(hidden)]
 pub struct RoleRightsXml {
+    profile: Option<ibcmd_format_schema::ProfileId>,
     set_for_new_objects: bool,
     #[doc(hidden)]
     pub set_for_attributes_by_default: Option<bool>,
@@ -1786,8 +1787,31 @@ mod style_body_profile_tests {
     }
 
     #[test]
-    fn style_paired_value_tags_preserve_both_dialects() -> Result<()> {
-        for dialect in ["2.20", "2.21"] {
+    fn style_222_matches_221_with_and_without_brand() -> Result<()> {
+        for items in [
+            "",
+            r##"<Item name="FirstBrand"><Color>#010203</Color></Item>"##,
+        ] {
+            let pack = |version: &str| {
+                let xml = format!(r#"<Style version="{version}">{items}</Style>"#);
+                pack_style_body_blob_from_xml(xml.as_bytes(), None)
+            };
+            let modern = inflate_raw(&pack("2.22")?.blob)?;
+            assert_eq!(modern, inflate_raw(&pack("2.21")?.blob)?);
+            let text = String::from_utf8(modern)?.replace(['\r', '\n'], "");
+            let expected = if items.is_empty() {
+                "{2,0,{0}}"
+            } else {
+                "{2,0,{1,{0,{4,0,{197121},0}}}}"
+            };
+            assert_eq!(text.trim_start_matches('\u{feff}'), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn style_paired_value_tags_preserve_all_dialects() -> Result<()> {
+        for dialect in ["2.20", "2.21", "2.22"] {
             let xml = format!(
                 r#"<Style version="{dialect}"><Item name="TextFont"><Font ref="style:TextFont" kind="StyleItem"/></Item><Item name="ControlBorder"><Border ref="style:ControlBorder"/></Item></Style>"#
             );
@@ -1900,17 +1924,15 @@ pub fn pack_style_body_blob_from_xml_with_base(
     // the optional FirstBrand value happens to be present. Native 8.5
     // writes revision 2 and an explicit empty brand trailer even when the
     // configuration's compatibility mode is 8.3.
+    use ibcmd_schema::metadata_storage_facts::StyleBodyLayout;
     let layout_8_5 = match dialect.as_deref() {
-        Some(ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_83) => {
+        Some(StyleBodyLayout::XML_DIALECT_83) => {
             if brand.is_some() {
                 anyhow::bail!("FirstBrand is not a 2.20 Style body value");
             }
             false
         }
-        Some(
-            ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_85
-            | ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_854,
-        ) => true,
+        Some(StyleBodyLayout::XML_DIALECT_85 | StyleBodyLayout::XML_DIALECT_854) => true,
         None => brand.is_some(),
         Some(other) => anyhow::bail!("unsupported Style body XML dialect {other}"),
     };
@@ -3010,8 +3032,7 @@ pub fn pack_role_rights_blob_from_xml_with_source(
         .get(3)
         .ok_or_else(|| anyhow!("base Role rights body has no setForNewObjects field"))?
         .clone();
-    let mut replacements =
-        role_right_value_replacements(&plain, objects_range, &rights.objects, source)?;
+    let mut replacements = role_right_value_replacements(&plain, objects_range, &rights, source)?;
     replacements.extend(role_restriction_template_value_replacements(
         &plain,
         templates_range,
@@ -3564,9 +3585,10 @@ pub fn business_process_flowchart_base_free_blockers(xml: &[u8]) -> Result<Vec<S
 fn role_right_value_replacements(
     plain: &str,
     objects_range: Range<usize>,
-    objects: &[RoleObjectRightsXml],
+    document: &RoleRightsXml,
     source: Option<&MetadataSourceContext>,
 ) -> Result<Vec<(Range<usize>, String)>> {
+    let objects = &document.objects;
     let object_fields = scan_braced_fields(plain, objects_range.start)?;
     let base_count_range = object_fields
         .first()
@@ -3598,61 +3620,40 @@ fn role_right_value_replacements(
         let object_ref_range = entry_fields.first().ok_or_else(|| {
             anyhow!("base Role object rights entry {object_index} has no object reference")
         })?;
-        validate_role_object_ref(plain, object_ref_range.clone())
+        let key = role_object_ref_key(plain, object_ref_range.clone())
             .with_context(|| format!("base Role object rights entry {object_index}"))?;
         let rights_range = entry_fields.get(1).ok_or_else(|| {
             anyhow!("base Role object rights entry {object_index} has no rights payload")
         })?;
-        let key = source
-            .map(|_| role_object_ref_key(plain, object_ref_range.clone()))
-            .transpose()?;
         base_entries.push((key, rights_range.clone()));
     }
 
     let mut replacements = Vec::new();
-    if let Some(source) = source {
-        let mut objects_by_key = role_objects_by_ref_key(objects, source)?;
-        for (object_index, (key, rights_range)) in base_entries.into_iter().enumerate() {
-            let key = key.ok_or_else(|| {
-                anyhow!("base Role object rights entry {object_index} has no key")
-            })?;
-            let object = objects_by_key
+    let mut objects_by_key = source
+        .map(|source| role_objects_by_ref_key(document, source))
+        .transpose()?;
+    for (object_index, (key, rights_range)) in base_entries.into_iter().enumerate() {
+        let object = if let Some(by_key) = &mut objects_by_key {
+            by_key
                 .get_mut(&key)
                 .and_then(VecDeque::pop_front)
                 .ok_or_else(|| {
                     anyhow!("Role Rights.xml has no object matching base entry {object_index}")
-                })?;
-            replacements.extend(role_object_right_value_replacements(
-                plain,
-                rights_range,
-                object,
-            )?);
-        }
-    } else {
-        for (object_index, (_, rights_range)) in base_entries.into_iter().enumerate() {
-            let object = objects.get(object_index).ok_or_else(|| {
+                })?
+        } else {
+            objects.get(object_index).ok_or_else(|| {
                 anyhow!("Role Rights.xml has no object for base entry {object_index}")
-            })?;
-            replacements.extend(role_object_right_value_replacements(
-                plain,
-                rights_range,
-                object,
-            )?);
-        }
+            })?
+        };
+        replacements.extend(role_object_right_value_replacements(
+            plain,
+            rights_range,
+            &key,
+            object,
+            document,
+        )?);
     }
     Ok(replacements)
-}
-
-fn validate_role_object_ref(plain: &str, object_ref_range: Range<usize>) -> Result<()> {
-    let fields = scan_braced_fields(plain, object_ref_range.start)?;
-    let uuid_range = fields
-        .get(1)
-        .ok_or_else(|| anyhow!("object reference has no UUID field"))?;
-    let uuid = plain[uuid_range.clone()].trim();
-    if !is_uuid_like_ascii(uuid.as_bytes()) {
-        return Err(anyhow!("object reference has invalid UUID {uuid}"));
-    }
-    Ok(())
 }
 
 fn role_object_ref_key(plain: &str, object_ref_range: Range<usize>) -> Result<RoleObjectRefKey> {
@@ -3676,11 +3677,21 @@ fn role_object_ref_key(plain: &str, object_ref_range: Range<usize>) -> Result<Ro
 }
 
 fn role_objects_by_ref_key<'a>(
-    objects: &'a [RoleObjectRightsXml],
+    document: &'a RoleRightsXml,
     source: &MetadataSourceContext,
 ) -> Result<BTreeMap<RoleObjectRefKey, VecDeque<&'a RoleObjectRightsXml>>> {
     let mut objects_by_key = BTreeMap::<RoleObjectRefKey, VecDeque<&RoleObjectRightsXml>>::new();
-    for object in objects {
+    for object in &document.objects {
+        use role_rights_writer::RoleRightsSource;
+        // Resolve adoption before matching by key: an adopted root has a
+        // different reference marker and would otherwise look missing.
+        role_rights_writer::omit_configuration_rights(
+            &object.name,
+            object.rights.iter().map(|right| right.name.as_str()),
+            document.profile,
+            || source.role_rights_source().is_adopted_object(&object.name),
+            false,
+        )?;
         let key = resolve_role_object_ref_key(&object.name, source)
             .with_context(|| format!("failed to resolve Role Rights.xml object {}", object.name))?;
         objects_by_key.entry(key).or_default().push_back(object);
@@ -4148,7 +4159,9 @@ fn role_restriction_template_value_replacements(
 fn role_object_right_value_replacements(
     plain: &str,
     rights_range: Range<usize>,
+    key: &RoleObjectRefKey,
     object: &RoleObjectRightsXml,
+    document: &RoleRightsXml,
 ) -> Result<Vec<(Range<usize>, String)>> {
     let fields = scan_braced_fields(plain, rights_range.start)?;
     let marker = fields
@@ -4177,17 +4190,94 @@ fn role_object_right_value_replacements(
             required_fields
         ));
     }
+    use ibcmd_schema::configuration_rights::{
+        CONFIGURATION_MODE_RIGHT_NAMES, CONFIGURATION_RIGHT_ORDER, CONFIGURATION_RIGHTS_222,
+    };
+    use ibcmd_schema::role_rights::{ADOPTED_OBJECT_MARKER, PLAIN_OBJECT_REFERENCE};
+    let modern = document.profile == Some(ibcmd_format_schema::ProfileId::V8_5_4);
+    let reference_marker = key.slot_code.as_deref();
+    let plain_object = key.kind_code.as_deref() == Some(PLAIN_OBJECT_REFERENCE)
+        && reference_marker == Some(PLAIN_OBJECT_REFERENCE);
+    let omit = role_rights_writer::omit_configuration_rights(
+        &object.name,
+        object.rights.iter().map(|right| right.name.as_str()),
+        document.profile,
+        || {
+            if plain_object {
+                Ok(false)
+            } else if reference_marker == Some(ADOPTED_OBJECT_MARKER) {
+                Ok(true)
+            } else {
+                Err("unsupported object reference".to_string())
+            }
+        },
+        true,
+    )?;
     let rights_by_name = object
         .rights
         .iter()
+        .filter(|right| !omit || !CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()))
         .map(|right| (right.name.as_str(), right))
         .collect::<BTreeMap<_, _>>();
+    if modern && role_rights_writer::is_configuration_root(&object.name) {
+        let mut stored = BTreeSet::new();
+        for pair in fields[start..required_fields].chunks_exact(2) {
+            let [id, _] = pair else { unreachable!() };
+            let uuid = plain[id.clone()].trim();
+            let name = role_right_name(uuid)
+                .ok_or_else(|| anyhow!("unsupported base Role right UUID {uuid}"))?;
+            if CONFIGURATION_RIGHTS_222.contains(&name) && !plain_object {
+                anyhow::bail!("cannot patch stored right {name} on {}", object.name);
+            }
+            if !CONFIGURATION_RIGHT_ORDER.contains(&name) || !stored.insert(name) {
+                anyhow::bail!("unexpected base Configuration right {name}");
+            }
+        }
+        if marker != ibcmd_schema::role_rights::RoleRightsLayout::ZERO
+            || fields.len() != required_fields
+            || rights_by_name.len() != object.rights.len()
+        {
+            anyhow::bail!("invalid Configuration rights table");
+        }
+        for right in &object.rights {
+            if right.restriction_by_condition.is_some()
+                || !CONFIGURATION_RIGHT_ORDER.contains(&right.name.as_str())
+            {
+                anyhow::bail!("unsupported Configuration right {}", right.name);
+            }
+        }
+        let mut pairs = String::from("{0");
+        for name in CONFIGURATION_RIGHT_ORDER {
+            let include = CONFIGURATION_RIGHTS_222.contains(&name)
+                || stored.contains(name)
+                || rights_by_name.contains_key(name)
+                || CONFIGURATION_MODE_RIGHT_NAMES.contains(&name);
+            if include {
+                let uuid = ibcmd_1c_vocab::role_right_uuid(name)
+                    .ok_or_else(|| anyhow!("unknown Configuration right {name}"))?;
+                let value = rights_by_name
+                    .get(name)
+                    .map_or(document.set_for_new_objects, |right| right.value);
+                pairs.push(',');
+                pairs.push_str(uuid);
+                pairs.push(',');
+                pairs.push_str(if value { "1" } else { "-1" });
+            }
+        }
+        pairs.push('}');
+        return Ok(vec![(rights_range, pairs)]);
+    }
     let mut restrictions_by_uuid = BTreeMap::<String, RoleRightRestrictionXml>::new();
     let mut replacements = Vec::with_capacity(count);
     for right_index in 0..count {
         let uuid = plain[fields[start + right_index * 2].clone()].trim();
         let name = role_right_name(uuid)
             .ok_or_else(|| anyhow!("unsupported base Role right UUID {uuid}"))?;
+        // Older XML cannot describe a stored 2.22 table. Rebuilding it
+        // would also erase duplicate and unranked pairs.
+        if CONFIGURATION_RIGHTS_222.contains(&name) {
+            anyhow::bail!("cannot patch stored right {name} on {}", object.name);
+        }
         let right = rights_by_name.get(name).copied();
         let value_range = fields[start + right_index * 2 + 1].clone();
         replacements.push((
@@ -4399,6 +4489,7 @@ pub fn parse_role_rights_xml(xml: &[u8]) -> Result<RoleRightsXml> {
     let mut set_for_new_objects = None::<bool>;
     let mut set_for_attributes_by_default = None::<bool>;
     let mut independent_rights_of_child_objects = None::<bool>;
+    let mut profile = None;
     let mut objects = Vec::<RoleObjectRightsXml>::new();
     let mut restriction_templates = Vec::<RoleRestrictionTemplateXml>::new();
     let mut current_object = None::<RoleObjectRightsXml>;
@@ -4410,6 +4501,10 @@ pub fn parse_role_rights_xml(xml: &[u8]) -> Result<RoleRightsXml> {
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if path.is_empty() {
+                    profile = role_rights_writer::rights_profile(&event, reader.decoder())
+                        .map_err(anyhow::Error::msg)?;
+                }
                 if local == "object" && path_ends_with(&path, &["Rights"]) {
                     current_object = Some(RoleObjectRightsXml {
                         name: String::new(),
@@ -4697,6 +4792,7 @@ pub fn parse_role_rights_xml(xml: &[u8]) -> Result<RoleRightsXml> {
     }
 
     Ok(RoleRightsXml {
+        profile,
         set_for_new_objects: set_for_new_objects
             .ok_or_else(|| anyhow!("Rights.xml has no setForNewObjects"))?,
         set_for_attributes_by_default,
@@ -15215,6 +15311,106 @@ mod tests {
         assert_eq!(parsed.module_text, "");
         assert_eq!(parsed.trailing, vec!["{0}"]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_base_configuration_right_is_rejected_only_in_222() -> anyhow::Result<()> {
+        let admin = ibcmd_1c_vocab::role_right_uuid("Administration").unwrap();
+        let base = super::deflate_raw(
+            format!("{{10,{{1,{{{{1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,0,0}},{{0,{admin},-1,{admin},-1}}}}}},{{0}},0,1,0,4294967295}}").as_bytes(),
+        )?;
+        let xml = r#"<Rights version="2.22"><setForNewObjects>false</setForNewObjects>
+            <object><name>Configuration.Example</name>
+            <right><name>Administration</name><value>true</value></right></object></Rights>"#;
+        for version in ["2.20", "2.21"] {
+            let source = xml.replace("2.22", version);
+            let packed = super::pack_role_rights_blob_from_xml(&base, source.as_bytes())?;
+            let text = String::from_utf8(super::inflate_raw(&packed.blob)?)?;
+            assert!(text.contains(&format!(",{admin},1,{admin},1")));
+        }
+        let error = super::pack_role_rights_blob_from_xml(&base, xml.as_bytes()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unexpected base Configuration right Administration")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn patches_configuration_rights_across_dialects() -> anyhow::Result<()> {
+        let base = super::deflate_raw(
+            b"{10,{1,{{1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,0,0},{0,900e3c92-6e18-4874-846a-b28780b5b54c,-1}}},{0},0,1,0,4294967295}",
+        )?;
+        let xml = r#"<Rights version="2.22"><setForNewObjects>true</setForNewObjects>
+            <object><name>Configuration.Example</name>
+            <right><name>Administration</name><value>false</value></right>
+            <right><name>Debug</name><value>false</value></right></object></Rights>"#;
+        let packed = super::pack_role_rights_blob_from_xml(&base, xml.as_bytes())?;
+        let text = String::from_utf8(super::inflate_raw(&packed.blob)?)?;
+        for name in ibcmd_schema::configuration_rights::CONFIGURATION_RIGHTS_222 {
+            let uuid = ibcmd_1c_vocab::role_right_uuid(name).unwrap();
+            let code = if name == "Debug" { "-1" } else { "1" };
+            assert!(text.contains(&format!(",{uuid},{code}")));
+        }
+        let old = xml.replace("<right><name>Debug</name><value>false</value></right>", "");
+        for version in ["2.20", "2.21", ""] {
+            let input = if version.is_empty() {
+                old.replace(r#" version="2.22""#, "")
+            } else {
+                old.replace("2.22", version)
+            };
+            let error =
+                super::pack_role_rights_blob_from_xml(&packed.blob, input.as_bytes()).unwrap_err();
+            assert!(error.to_string().contains("Configuration.Example"));
+            assert!(error.to_string().contains("MainConfigurationChange"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn old_patch_refuses_a_new_right_among_duplicate_and_unranked_pairs() -> anyhow::Result<()> {
+        let admin = ibcmd_1c_vocab::role_right_uuid("Administration").unwrap();
+        let read = ibcmd_1c_vocab::role_right_uuid("Read").unwrap();
+        let debug = ibcmd_1c_vocab::role_right_uuid("Debug").unwrap();
+        let base = super::deflate_raw(
+            format!("{{10,{{1,{{{{1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,0,0}},{{0,{admin},-1,{admin},1,{read},1,{debug},1}}}}}},{{0}},0,1,0,4294967295}}").as_bytes(),
+        )?;
+        let xml = br#"<Rights version="2.21"><setForNewObjects>false</setForNewObjects>
+            <object><name>Configuration.Example</name>
+            <right><name>Administration</name><value>true</value></right></object></Rights>"#;
+        let error = super::pack_role_rights_blob_from_xml(&base, xml).unwrap_err();
+        assert!(error.to_string().contains("Debug on Configuration.Example"));
+        Ok(())
+    }
+
+    #[test]
+    fn patch_checks_the_target_before_ignoring_debug() -> anyhow::Result<()> {
+        let plain = "{10,{1,{{1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,0,0},{0,900e3c92-6e18-4874-846a-b28780b5b54c,-1}}},{0},0,1,0,4294967295}";
+        let main = super::deflate_raw(plain.as_bytes())?;
+        let extension = super::deflate_raw(plain.replace(",0,0}", ",0,3}").as_bytes())?;
+        let xml = r#"<Rights version="2.20"><setForNewObjects>false</setForNewObjects>
+            <object><name>Configuration.Example</name>
+            <right><name>Debug</name><value>true</value></right></object></Rights>"#;
+        for version in ["2.20", "2.21", "2.22", ""] {
+            let input = if version.is_empty() {
+                xml.replace(r#" version="2.20""#, "")
+            } else {
+                xml.replace("2.20", version)
+            };
+            let patch = |base: &[u8]| super::pack_role_rights_blob_from_xml(base, input.as_bytes());
+            let error = patch(&extension).unwrap_err();
+            assert!(error.to_string().contains("Configuration.Example"));
+            assert!(error.to_string().contains("Debug"));
+            if version.is_empty() {
+                assert!(patch(&main).unwrap_err().to_string().contains("Debug"));
+            } else if version == "2.22" {
+                let text = String::from_utf8(super::inflate_raw(&patch(&main)?.blob)?)?;
+                let uuid = ibcmd_1c_vocab::role_right_uuid("Debug").unwrap();
+                assert!(text.contains(&format!(",{uuid},1")));
+            } else {
+                assert_eq!(patch(&main)?.blob, main);
+            }
+        }
         Ok(())
     }
 

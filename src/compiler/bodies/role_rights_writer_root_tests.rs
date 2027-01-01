@@ -25,6 +25,35 @@ mod tests {
     }
 
     #[test]
+    fn configuration_role_round_trips_222_defaults_and_overrides() {
+        let _export = crate::test_scratch::extension_export_lock();
+        for flag in [false, true] {
+            let xml = format!(
+                r#"<Rights version="2.22"><setForNewObjects>{flag}</setForNewObjects>
+                <object><name>Configuration.C</name>
+                <right><name>Administration</name><value>{}</value></right>
+                <right><name>Debug</name><value>{}</value></right>
+                </object></Rights>"#,
+                !flag, !flag
+            );
+            let row = write_role_rights(xml.as_bytes(), &Fixed).unwrap();
+            let blob = crate::module_blob::deflate_raw(&row.plain).unwrap();
+            let exported = ibcmd_dump::mssql_dump::role_rights::read_role_rights_for_profile(
+                &blob,
+                &row.object_refs,
+                &row.field_refs,
+                &Fixed,
+                row.profile,
+            )
+            .unwrap();
+            assert!(exported.contains(r#"version="2.22""#));
+            assert!(!exported.contains("MainConfigurationChange"));
+            assert!(exported.contains("Debug"));
+            assert!(source_input_matches(xml.as_bytes(), exported.as_bytes(), &Fixed).unwrap());
+        }
+    }
+
+    #[test]
     fn mixed_standard_restriction_fields_pack_without_a_readback_change() {
         use crate::module_blob::{MetadataSourceContext, pack_role_rights_blob_base_free};
         use ibcmd_dump::mssql_dump::role_rights_xml_from_blob;
