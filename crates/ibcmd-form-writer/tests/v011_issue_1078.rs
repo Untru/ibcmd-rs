@@ -102,6 +102,32 @@ fn probe_record_slot(compiled: &str, slot: usize) -> Result<String> {
 }
 
 #[test]
+fn label_password_mode_round_trips_in_all_dialects() -> Result<()> {
+    use ibcmd_form_schema::FormLabelFieldOptionSlot;
+    for version in ["2.20", "2.21", "2.22"] {
+        for (property, code) in [
+            ("", "2"),
+            ("<PasswordMode>false</PasswordMode>", "0"),
+            ("<PasswordMode>true</PasswordMode>", "1"),
+        ] {
+            let xml = make_form(version, "LabelField", property, "");
+            let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+            let slot = FormLabelFieldOptionSlot::PasswordMode.index();
+            assert_eq!(probe_options_slot(&body, slot)?, code, "{version}");
+            let modern =
+                ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(&parse_form_body_plain(&body)?);
+            let exported = export_form(&body, if modern { "2.21" } else { "2.20" })?;
+            assert_eq!(
+                exported.matches("<PasswordMode>").count(),
+                usize::from(!property.is_empty())
+            );
+            assert!(exported.contains(property));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn ten_field_properties_exact_slots_and_round_trip_in_both_editions() -> Result<()> {
     // (field, property, non_default_value, default_value, option_slot, non_default_code, default_code)
     let scalar_cases: [(&str, &str, &str, &str, usize, &str, &str); 11] = [

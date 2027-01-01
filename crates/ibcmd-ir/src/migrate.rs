@@ -71,7 +71,6 @@ pub fn migrate_form(form: &mut FormIr, from: ProfileId, to: ProfileId) -> Result
                 ObjectKind::FormButton => upgrade_button(control)?,
                 ObjectKind::FormPage => upgrade_page(control),
                 ObjectKind::FormUsualGroup => upgrade_usual_group(control)?,
-                ObjectKind::FormPictureDecoration => upgrade_picture_color(control),
                 ObjectKind::FormInputField
                 | ObjectKind::FormField
                 | ObjectKind::FormCheckBoxField
@@ -81,6 +80,22 @@ pub fn migrate_form(form: &mut FormIr, from: ProfileId, to: ProfileId) -> Result
         }
     }
 
+    // Native 8.5.1.1621 aliases PictureColor to TextColor. 8.5.4.2145
+    // discards PictureColor on load and never emits it (102 coloured controls).
+    for control in &mut form.controls {
+        if matches!(
+            control.kind,
+            ObjectKind::FormPictureDecoration | ObjectKind::FormPictureField
+        ) {
+            match to {
+                ProfileId::V8_5_1 => upgrade_picture_color(control),
+                ProfileId::V8_5_4 => {
+                    control.fields.remove(&form_schema::F_ITEM_PICTURE_COLOR);
+                }
+                ProfileId::V8_3_27 => {}
+            }
+        }
+    }
     check_profile_representability(&form.root, to)?;
     for control in &form.controls {
         check_profile_representability(control, to)?;
@@ -365,9 +380,6 @@ fn upgrade_field(field: &mut IrObject) -> Result<()> {
             == Some("Auto")
     {
         field.fields.remove(&form_schema::F_FIELD_CHECK_BOX_TYPE);
-    }
-    if field.kind == ObjectKind::FormPictureField {
-        upgrade_picture_color(field);
     }
     Ok(())
 }

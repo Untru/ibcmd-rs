@@ -15586,8 +15586,8 @@ fn format_empty_style_body_value(element: &str, attrs: &[(&str, String)]) -> Str
 /// nine-namespace `Style` root at the export dialect, and no trailing newline
 /// after `</Style>` -- exactly the frame `Styles/Основной/Ext/Style.xml`
 /// carries in both stand configurations that own a style. The extra
-/// `xmlns:pal` belongs to the 2.21 dialect only, the same way
-/// `format_web_service_source_xml` adds it there and not to 2.20.
+/// palette namespace and brand trailer appear on 8.5.1.1621 and
+/// 8.5.4.2145. Native 8.3.27.2214 omits both.
 fn format_style_body_xml(
     items: &[StyleBodyItem],
     source_version: InfobaseConfigSourceVersion,
@@ -15596,7 +15596,11 @@ fn format_style_body_xml(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <Style xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n",
     );
-    if source_version == InfobaseConfigSourceVersion::V2_21 {
+    let modern = matches!(
+        source_version,
+        InfobaseConfigSourceVersion::V2_21 | InfobaseConfigSourceVersion::V2_22
+    );
+    if modern {
         const STYLE_NAMESPACE_ATTRIBUTE: &str =
             " xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\"";
         const PALETTE_NAMESPACE_ATTRIBUTE: &str =
@@ -15605,7 +15609,7 @@ fn format_style_body_xml(
             xml.insert_str(style_index, PALETTE_NAMESPACE_ATTRIBUTE);
         }
     }
-    for item in items {
+    for item in items.iter().filter(|item| modern || !item.trailing) {
         xml.push_str(&format!(
             "\t<Item name=\"{}\">\r\n\t\t{}\r\n\t</Item>\r\n",
             escape_xml_text(&item.name),

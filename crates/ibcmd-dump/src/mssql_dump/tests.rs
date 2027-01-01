@@ -24164,6 +24164,36 @@ fn ws_definition_publishes_schema_local_qnames_with_the_later_prefix() {
     assert!(normalize_ws_definition_own_namespace_prefixes(text.as_bytes()).is_none());
 }
 
+#[test]
+fn style_brand_and_palette_follow_the_xml_dialect() {
+    let body = deflate_for_test(b"{2,0,{1,{0,{4,0,{197121},0}}}}");
+    for (version, modern) in [
+        (InfobaseConfigSourceVersion::V2_20, false),
+        (InfobaseConfigSourceVersion::V2_21, true),
+        (InfobaseConfigSourceVersion::V2_22, true),
+    ] {
+        let xml =
+            extract_style_body_xml(&body, &BTreeMap::new(), &BTreeMap::new(), version).unwrap();
+        assert_eq!(xml.contains("FirstBrand"), modern);
+        assert_eq!(xml.contains("xmlns:pal="), modern);
+        let published = super::source_assets::source_xml_file_bytes(xml, version);
+        let text = std::str::from_utf8(&published).unwrap();
+        assert!(text.contains(&format!(r#"version="{}""#, version.as_str())));
+    }
+}
+
+#[test]
+fn only_220_omits_value_storage_from_use_always() {
+    for (version, modern) in [
+        (InfobaseConfigSourceVersion::V2_20, false),
+        (InfobaseConfigSourceVersion::V2_21, true),
+        (InfobaseConfigSourceVersion::V2_22, true),
+    ] {
+        let index = MetadataFieldDeclarationIndex::default().written_as(version);
+        assert_eq!(index.writes_value_storage_constants(), modern);
+    }
+}
+
 /// Platform 8.5 writes a style body one revision up (`{2,...}`, colours `{4,...}`,
 /// fonts `{8,...}`) and closes it with the brand colour, which the export
 /// prints as the last item `FirstBrand`. The body is the one the БСП 8.5
