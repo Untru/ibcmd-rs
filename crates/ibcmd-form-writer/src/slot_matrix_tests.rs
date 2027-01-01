@@ -1273,3 +1273,25 @@ fn common_shortcut_survives_field_group_and_button_headers() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn conditional_visibility_preserves_controls_and_services() -> Result<()> {
+    let rights = "<UserVisible><xr:Common>false</xr:Common></UserVisible>";
+    for tag in [
+        "CalendarField",
+        "PeriodField",
+        "TrackBarField",
+        "PDFDocumentField",
+        "ContextMenu",
+        "ViewStatusAddition",
+    ] {
+        let source = form(tag, "UserVisible", rights);
+        let xml = round_trip_control(&source, "2.20")?;
+        assert_eq!(
+            xml.matches("<xr:Common>false</xr:Common>").count(),
+            1,
+            "{tag}: {xml}"
+        );
+    }
+    Ok(())
+}

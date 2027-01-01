@@ -4546,6 +4546,7 @@ impl FormPeriodFieldSchema {
         matches!(
             name,
             "Shortcut"
+                | "UserVisible"
                 | "Title"
                 | "ToolTip"
                 | "WarningOnEdit"
@@ -4625,6 +4626,7 @@ impl FormPeriodFieldSchema {
         matches!(
             name,
             "ContextMenu"
+                | "UserVisible"
                 | "ExtendedTooltip"
                 | "Font"
                 | "TitleFont"
@@ -4711,12 +4713,18 @@ impl FormPeriodFieldSchema {
 
     pub fn record_header_is_measured(fields: &[&str]) -> bool {
         let offset = usize::from(fields.get(5).is_some_and(|value| value.starts_with('{')));
-        offset == 0
+        let prefix = offset == 0
+            || fields.get(4) == Some(&"1")
+                && matches!(
+                    fields[5].split_whitespace().collect::<String>().as_str(),
+                    r#"{0,{0,{"B",0},0}}"# | r#"{0,{0,{"B",1},0}}"#
+                );
+        prefix
             && Self::has_item_namespace(fields)
             && Self::identity_tuple(fields)
                 .is_some_and(|(id, _)| id.trim().parse::<i64>().is_ok_and(|id| id > 0))
             && fields
-                .get(6)
+                .get(6 + offset)
                 .and_then(|name| name.strip_prefix('"')?.strip_suffix('"'))
                 .is_some_and(|name| !name.is_empty())
             && matches!(
@@ -6471,21 +6479,11 @@ impl FormChildItemUserVisibleSchema {
             top_level_offset,
             conditional_marker,
         ) {
-            ("31", 53, "Button", 1, Some("1"))
-            | (
-                "37",
-                60,
-                "PictureField"
-                | "LabelField"
-                | "InputField"
-                | "CheckBoxField"
-                | "RadioButtonField"
-                | "TextDocumentField"
-                | "FormattedDocumentField"
-                | "SpreadSheetDocumentField",
-                1,
-                Some("1"),
-            ) => user_visible,
+            ("31", 53, "Button", 1, Some("1")) => user_visible,
+            ("37", 60, tag, 1, Some("1")) if FormFieldSchema::has_common_header(tag) => {
+                user_visible
+            }
+            ("37", 61, "PDFDocumentField" | "GanttChartField", 1, Some("1")) => user_visible,
             _ => None,
         }
     }
@@ -8345,7 +8343,8 @@ impl FormSpecialFieldSchema {
             ) {
                 ("37", 59, 0, Some("9"), 16, Some("4"))
                 | ("37", 60, 1, Some("9"), 16, Some("4")) => FormSpecialFieldKind::ProgressBar,
-                ("37", 59, 0, Some("10"), 18, Some("2")) => FormSpecialFieldKind::TrackBar,
+                ("37", 59, 0, Some("10"), 18, Some("2"))
+                | ("37", 60, 1, Some("10"), 18, Some("2")) => FormSpecialFieldKind::TrackBar,
                 ("37", _, _, Some("11"), 11, Some("1")) => FormSpecialFieldKind::Chart,
                 ("37", _, _, Some("12"), 16, Some("3"))
                 | ("37", _, _, Some("12"), 12, Some("2")) => FormSpecialFieldKind::GanttChart,

@@ -3564,6 +3564,14 @@ fn format_native_child_item(
             })?,
             None => "{0,0,0}".to_string(),
         };
+        if item.tag == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG
+            && item
+                .user_visible
+                .as_ref()
+                .is_some_and(|rights| !rights.values.is_empty())
+        {
+            anyhow::bail!("PeriodField.UserVisible role overrides are not measured");
+        }
         let user_visible = native_user_visible(item, source)?;
         let record = native::format_field_item(&native::NativeFieldItem {
             footer_horizontal_align: item
@@ -4922,6 +4930,7 @@ fn native_implicit_table_services(table: &str, table_id: &str) -> Option<(String
             let name = format!("{table}{suffix}");
             let (menu, tip) = native::format_implicit_label_column_services(&name);
             native::format_implicit_table_addition(&native::NativeTableAddition {
+                user_visible: None,
                 id: "0",
                 kind: kind as u8,
                 name: &name,
@@ -5059,6 +5068,7 @@ fn native_table_addition(
     };
 
     let record = native::format_table_addition(&native::NativeTableAddition {
+        user_visible: native_user_visible(item, source)?.as_deref(),
         id: &item.id,
         kind,
         name: &item.name,
@@ -8505,6 +8515,13 @@ fn format_native_form_body_with_bindings(
                     kind: 9,
                     name: &bar.name,
                     children: &bar_children,
+                    functional_options: bar
+                        .appearance
+                        .as_deref()
+                        .map(|item| native_user_visible(item, source))
+                        .transpose()?
+                        .flatten()
+                        .as_deref(),
                     shortcut: bar
                         .appearance
                         .as_deref()

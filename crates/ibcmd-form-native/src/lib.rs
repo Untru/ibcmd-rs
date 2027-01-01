@@ -2838,6 +2838,7 @@ pub fn format_table_tail(tail: &NativeTableTail<'_>) -> Option<String> {
 /// property of the source decides -- the same class of fact as the navigator
 /// record. It is written as 0, which is what the other 32 568 carry.
 pub struct NativeTableAddition<'a> {
+    pub user_visible: Option<&'a str>,
     pub id: &'a str,
     /// Member 5: search string 0, view status 1, search control 2.
     pub kind: u8,
@@ -2919,9 +2920,12 @@ fn format_table_addition_with_identity(
         "0",
     )?;
     Some(format!(
-        "{{5,{identity},0,0,0,{kind},{name},{title},{tooltip_title},{visible},{enabled},\
+        "{{5,{identity},0,0,{rights},{kind},{name},{title},{tooltip_title},{visible},{enabled},\
          {tooltip_representation},1,{payload},1,{context_menu},1,{extended_tooltip},2,\
          {source_member},{children},{align},3,{importance}}}",
+        rights = addition
+            .user_visible
+            .map_or_else(|| "0".to_owned(), |value| format!("1,{value}")),
         kind = addition.kind,
         name = quoted(addition.name),
         title = addition.title,

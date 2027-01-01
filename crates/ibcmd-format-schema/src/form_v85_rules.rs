@@ -128,7 +128,13 @@ pub fn admits_property(tag: &str, property: &str) -> bool {
 /// the 2.21 insertion order. Admit those written by the common record or
 /// its kind-specific payload. PeriodField has its own restricted schema.
 fn stored_property(tag: &str, property: &str) -> bool {
-    if matches!(tag, "ContextMenu" | "AutoCommandBar") && property == "Shortcut" {
+    if (matches!(tag, "ContextMenu" | "AutoCommandBar")
+        && matches!(property, "Shortcut" | "UserVisible"))
+        || (matches!(
+            tag,
+            "ViewStatusAddition" | "SearchControlAddition" | "SearchStringAddition"
+        ) && property == "UserVisible")
+    {
         return true;
     }
     if tag != "PeriodField"

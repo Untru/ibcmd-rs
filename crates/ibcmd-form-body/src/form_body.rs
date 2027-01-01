@@ -1869,6 +1869,7 @@ pub struct FormBodyEvent {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FormAutoCommandBar {
+    user_visible: Option<FormRightsSetting>,
     shortcut: Option<String>,
     measured: measured_slots::Properties,
     pub(super) id: String,
@@ -4240,6 +4241,7 @@ pub(super) fn extract_form_auto_command_bar(
             )
     {
         return Some(FormAutoCommandBar {
+            user_visible: None,
             shortcut: None,
             measured: Vec::new(),
             id: id.to_owned(),
@@ -4386,6 +4388,10 @@ pub(super) fn parse_form_auto_command_bar_fields(
     // all carry id `-1`.
     let (name, _) = parse_1c_quoted_string_with_len(fields.get(6)?.trim())?;
     Some(FormAutoCommandBar {
+        user_visible: conditional_group_schema
+            .and_then(|schema| raw_fields.get(schema.prefix_slot()))
+            .and_then(|raw| parse_form_rights_setting(raw, object_refs))
+            .flatten(),
         shortcut: fields
             .get(FormFieldSchema::GROUP_SHORTCUT)
             .and_then(|raw| parse_common_command_shortcut_value(raw)),
@@ -33212,7 +33218,8 @@ fn format_form_body_open_xml_with_dcs_profiles(
             .display_importance
             .map(|value| format!(" DisplayImportance=\"{}\"", escape_xml_text(value)))
             .unwrap_or_default();
-        if command_bar.shortcut.is_some()
+        if command_bar.user_visible.is_some()
+            || command_bar.shortcut.is_some()
             || !command_bar.measured.is_empty()
             || command_bar.horizontal_align.is_some()
             || command_bar.autofill == Some(false)
@@ -33223,6 +33230,13 @@ fn format_form_body_open_xml_with_dcs_profiles(
                 escape_xml_text(&command_bar.name),
                 escape_xml_text(&command_bar.id)
             ));
+            if let Some(rights) = &command_bar.user_visible {
+                xml.push_str(&format_form_rights_setting_xml(
+                    "UserVisible",
+                    rights,
+                    "\t\t",
+                ));
+            }
             measured_slots::emit(&mut xml, &command_bar.measured, 2);
             if let Some(shortcut) = &command_bar.shortcut {
                 xml.push_str(&format!(
@@ -34436,6 +34450,7 @@ pub(super) fn format_form_child_item_xml(
         .unwrap_or_default();
     if ibcmd_form_schema::FormNestedAutoCommandBarSchema::is_item_tag(item.tag)
         && item.auto_command_bar_empty_element
+        && item.user_visible.is_none()
         && item.item_shortcut.is_none()
         && item.title.is_empty()
         && item.tooltip.is_empty()
@@ -38751,7 +38766,8 @@ pub(super) fn format_form_context_menu_xml(
         .display_importance
         .map(|value| format!(" DisplayImportance=\"{value}\""))
         .unwrap_or_default();
-    if item.item_shortcut.is_some()
+    if item.user_visible.is_some()
+        || item.item_shortcut.is_some()
         || !item.measured.is_empty()
         || item.autofill == Some(false)
         || !item.child_items.is_empty()
@@ -38761,6 +38777,13 @@ pub(super) fn format_form_context_menu_xml(
             escape_xml_text(&item.name),
             escape_xml_text(&item.id)
         );
+        if let Some(rights) = &item.user_visible {
+            xml.push_str(&format_form_rights_setting_xml(
+                "UserVisible",
+                rights,
+                &format!("{tab}\t"),
+            ));
+        }
         measured_slots::emit(&mut xml, &item.measured, indent + 1);
         if let Some(shortcut) = &item.item_shortcut {
             xml.push_str(&format!(
