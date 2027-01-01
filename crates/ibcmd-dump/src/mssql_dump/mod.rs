@@ -1153,6 +1153,34 @@ struct MssqlDumpRowManifest {
     warning: Option<&'static str>,
 }
 
+impl MssqlDumpRowManifest {
+    fn source_outputs(&self) -> Vec<String> {
+        [
+            self.metadata_xml_path.as_ref(),
+            self.module_text_path.as_ref(),
+            self.source_asset_path.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
+    }
+
+    // A written module does not discharge a withheld Form.xml. Prefer
+    // the inventory's decoder detail to the route-only diagnostic.
+    fn source_failure(&self, note: Option<&str>) -> Option<String> {
+        if self.no_file_kind.is_some() {
+            return None;
+        }
+        let reason = note.or(self.omission_failure.as_deref())?;
+        let identity = self
+            .omission_identity
+            .as_deref()
+            .unwrap_or("kind=unknown name=unknown");
+        Some(format!("{reason} [id={} {identity}]", self.file_name))
+    }
+}
+
 /// The export with no hooks. It has no reader of the stored objects, so it
 /// refuses `--object`; the command line runs `crate::stored_objects`'
 /// `dump_config`, which gives the export that reader.
@@ -2935,7 +2963,10 @@ fn cf_service_kind(name: &str, source: SourceOrigin<'_>) -> Option<&'static str>
     use ibcmd_restructure::service_cache::configuration_rows as service;
 
     match source {
-        SourceOrigin::FullCf | SourceOrigin::VerifiedCf(_) | SourceOrigin::CfUpdate(_) => {}
+        SourceOrigin::FullInfobase
+        | SourceOrigin::FullCf
+        | SourceOrigin::VerifiedCf(_)
+        | SourceOrigin::CfUpdate(_) => {}
         SourceOrigin::External(_) => {
             return match name {
                 service::ROOT => Some("ExternalRoot"),
@@ -3016,6 +3047,45 @@ impl DumpRowContext<'_> {
                     .then_some("Subsystem")
             })
             .or_else(|| self.body_owners.get(owner).map(|body| body.kind.as_str()))
+    }
+
+    fn row_error_context(&self, id: &str) -> String {
+        format!(
+            "failed to export {} row {id} [{}]",
+            self.table,
+            self.row_identity(id)
+        )
+    }
+
+    fn account_source_row(
+        &self,
+        dumped: &mut DumpedRow,
+        source: SourceOrigin<'_>,
+        templates: &BTreeMap<String, TemplateSourceReference>,
+        diagnostics: &BTreeMap<String, String>,
+        discovery: &BTreeMap<String, String>,
+    ) {
+        let row = &mut dumped.manifest;
+        if row.metadata_xml_path.is_some()
+            || row.source_asset_path.is_some()
+            || row.no_file_kind.is_some()
+        {
+            return;
+        }
+        let id = row.file_name.as_str();
+        if row.module_text_path.is_none() {
+            if cf_service_kind(id, source).is_some()
+                || (matches!(source, SourceOrigin::FullInfobase) && cf_dynamic_alias(id))
+            {
+                return;
+            }
+            row.omission_identity = Some(self.row_identity(id));
+            let diagnosis = diagnostics.get(id).map(String::as_str);
+            let miss = discovery.get(id).map(String::as_str);
+            self.classify_omission(row, templates, diagnosis, miss);
+        } else if !dumped.source_assets.affected_assets.is_empty() {
+            row.omission_identity = Some(self.row_identity(id));
+        }
     }
 
     /// A recognized descriptor or routed companion owes a file. An unknown
@@ -3363,30 +3433,19 @@ fn export_direct_storage_rows_to_source(
         }
         let row = successful.get(&record.logical_name);
         let outputs = row
-            .into_iter()
-            .flat_map(|manifest| {
-                [
-                    manifest.metadata_xml_path.as_ref(),
-                    manifest.module_text_path.as_ref(),
-                    manifest.source_asset_path.as_ref(),
-                ]
-            })
-            .flatten()
-            .cloned()
-            .collect::<Vec<_>>();
+            .map(MssqlDumpRowManifest::source_outputs)
+            .unwrap_or_default();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
-        if let Some(reason) = row.and_then(|row| row.omission_failure.as_deref()) {
-            let reason = note.as_deref().unwrap_or(reason);
-            let identity = row
-                .and_then(|row| row.omission_identity.as_deref())
-                .unwrap_or("kind=unknown name=unknown");
-            entries.push(StorageExportEntryReport::failed_packed(
+        if let Some(message) = row.and_then(|row| row.source_failure(note.as_deref())) {
+            let mut entry = StorageExportEntryReport::failed_packed(
                 record.logical_name.clone(),
                 record.logical_key.clone(),
                 record.part_count,
                 record.packed_bytes,
-                format!("{reason} [id={} {identity}]", record.logical_name),
-            ));
+                message,
+            );
+            entry.outputs = outputs;
+            entries.push(entry);
             continue;
         }
         let no_file_kind = if ordinary_cf && row.is_none() && cf_dynamic_alias(&record.logical_name)
@@ -3439,14 +3498,7 @@ fn export_direct_storage_rows_to_source(
             if entry.outputs.is_empty() {
                 entry.no_file_kind = no_file_kind.or(service);
             }
-            if let Some(reason) = note {
-                // A form module may have been written while Form.xml was withheld.
-                entry.disposition = ibcmd_cf::export::StorageExportDisposition::Failed;
-                let identity = row
-                    .and_then(|row| row.omission_identity.as_deref())
-                    .unwrap_or("kind=unknown name=unknown");
-                entry.message = Some(format!("{reason} [id={} {identity}]", record.logical_name));
-            } else if let Some(code) = row.and_then(|row| row.warning) {
+            if let Some(code) = row.and_then(|row| row.warning) {
                 entry.disposition = StorageExportDisposition::Opaque;
                 entry.warning = Some(code);
                 entry.message = Some(format!(
@@ -4602,38 +4654,22 @@ fn dump_table_rows_with_options_mode(
             }
             Err(error) => return Err(error),
         };
-        if dumped.manifest.module_text_path.is_none()
-            && dumped.manifest.metadata_xml_path.is_none()
-            && dumped.manifest.source_asset_path.is_none()
-            && source_asset_discovery_misses
-                .get(&row.file_name)
-                .map(String::as_str)
-                == Some(ACCUMULATION_REGISTER_AGGREGATES_EMPTY)
+        if source_asset_discovery_misses
+            .get(&row.file_name)
+            .map(String::as_str)
+            == Some(ACCUMULATION_REGISTER_AGGREGATES_EMPTY)
         {
-            // An empty aggregate set has no asset path, so discovery is
-            // the last stage that sees the decoded collection.
             dumped.manifest.no_file_kind = Some("EmptyAggregates");
             source_asset_discovery_misses.remove(&row.file_name);
         }
-        if continue_on_row_error
-            && dumped.manifest.metadata_xml_path.is_none()
-            && dumped.manifest.source_asset_path.is_none()
-            && dumped.manifest.no_file_kind.is_none()
-        {
-            let id = row.file_name.as_str();
-            if dumped.manifest.module_text_path.is_none() && cf_service_kind(id, source).is_none() {
-                context.classify_omission(
-                    &mut dumped.manifest,
-                    &template_refs,
-                    source_asset_diagnostics.get(id).map(String::as_str),
-                    source_asset_discovery_misses.get(id).map(String::as_str),
-                );
-            }
-            if dumped.manifest.module_text_path.is_none()
-                || !dumped.source_assets.affected_assets.is_empty()
-            {
-                dumped.manifest.omission_identity = Some(context.row_identity(id));
-            }
+        if continue_on_row_error {
+            context.account_source_row(
+                &mut dumped,
+                source,
+                &template_refs,
+                &source_asset_diagnostics,
+                &source_asset_discovery_misses,
+            );
             if let Err(error) = validate_cf_service(row, source) {
                 failed_rows.push(FailedDumpRow {
                     file_name: row.file_name.clone(),
@@ -6745,7 +6781,9 @@ fn dump_table_rows_streamed(
     let mut checked = BTreeMap::new();
     for batch in build_dump_file_name_batches(&headers, &asset_files) {
         for row in read_batch(&batch, false, &mut timings)? {
-            context.validate_asset_references(&row.file_name, &row.binary, false)?;
+            context
+                .validate_asset_references(&row.file_name, &row.binary, false)
+                .with_context(|| context.row_error_context(&row.file_name))?;
             let name = row.file_name.clone();
             if checked.insert(name.clone(), row).is_some() {
                 bail!("duplicate source asset row {name}");
@@ -6803,12 +6841,11 @@ fn dump_table_rows_streamed(
                     rows.par_iter()
                         .map(|row| {
                             let result = dump_table_binary_row(context, row);
-                            if replace_output
+                            if generate_config_dump_info
+                                || replace_output
                                 || inventory_plan.role() == MssqlConfigurationTableRole::Saved
                             {
-                                result.with_context(|| {
-                                    format!("failed to export {table} row {}", row.file_name)
-                                })
+                                result.with_context(|| context.row_error_context(&row.file_name))
                             } else {
                                 result
                             }
@@ -6827,30 +6864,14 @@ fn dump_table_rows_streamed(
             cpu_add(&mut timings, "process_rows", process_cpu);
             for dumped in dumped_rows? {
                 let mut dumped = dumped?;
-                let row = &mut dumped.manifest;
-                if generate_config_dump_info
-                    && row.metadata_xml_path.is_none()
-                    && row.module_text_path.is_none()
-                    && row.source_asset_path.is_none()
-                    && row.no_file_kind.is_none()
-                    && cf_service_kind(&row.file_name, SourceOrigin::FullCf).is_none()
-                    && !cf_dynamic_alias(&row.file_name)
-                    && source_asset_discovery_misses
-                        .get(&row.file_name)
-                        .map(String::as_str)
-                        != Some(ACCUMULATION_REGISTER_AGGREGATES_EMPTY)
-                {
-                    let diagnosed = source_asset_diagnostics.get(&row.file_name);
-                    let discovery = source_asset_discovery_misses.get(&row.file_name);
-                    context.classify_omission(
-                        row,
+                if generate_config_dump_info {
+                    context.account_source_row(
+                        &mut dumped,
+                        SourceOrigin::FullInfobase,
                         &template_refs,
-                        diagnosed.map(String::as_str),
-                        discovery.map(String::as_str),
+                        &source_asset_diagnostics,
+                        &source_asset_discovery_misses,
                     );
-                    if row.warning.is_some() {
-                        row.omission_identity = Some(context.row_identity(&row.file_name));
-                    }
                 }
                 binary_bytes += dumped.binary_bytes;
                 inflated_rows += dumped.inflated_rows;
@@ -6997,6 +7018,39 @@ fn dump_table_rows_streamed(
             + metadata_discovery_misses.len(),
     );
 
+    let metadata_root_inventory = if extract_metadata_xml {
+        let indexed_roots =
+            configuration_root_metadata_file_names_from_texts(&index_metadata_texts);
+        let (candidates, candidate_set_complete) = selected_root_metadata_candidates(
+            &selected_metadata_audit,
+            &metadata_file_names,
+            inventory_scope,
+            indexed_roots.as_ref(),
+        );
+        audit_root_metadata_inventory(
+            &candidates,
+            &selected_metadata_audit,
+            &manifests,
+            &metadata_extraction_diagnostics,
+            inventory_scope,
+            candidate_set_complete,
+        )
+    } else {
+        RootMetadataInventoryReport::default()
+    };
+    if generate_config_dump_info {
+        // The root audit also sees unchanged descriptors in an incremental
+        // run. Only converted rows can have failed to write this time.
+        let notes = export_entry_notes(&metadata_root_inventory, &source_asset_completeness);
+        for row in &manifests {
+            let note = notes
+                .get(&row.file_name)
+                .and_then(|entries| export_entry_note(Some(entries), &row.source_outputs()));
+            if let Some(message) = row.source_failure(note.as_deref()) {
+                bail!("{message}");
+            }
+        }
+    }
     drop(context);
     output.drain()?;
     if generate_config_dump_info {
@@ -7053,26 +7107,6 @@ fn dump_table_rows_streamed(
         timings.source_asset_config_dump_info_cpu_ms += elapsed_ms(started);
     }
 
-    let metadata_root_inventory = if extract_metadata_xml {
-        let indexed_roots =
-            configuration_root_metadata_file_names_from_texts(&index_metadata_texts);
-        let (candidates, candidate_set_complete) = selected_root_metadata_candidates(
-            &selected_metadata_audit,
-            &metadata_file_names,
-            inventory_scope,
-            indexed_roots.as_ref(),
-        );
-        audit_root_metadata_inventory(
-            &candidates,
-            &selected_metadata_audit,
-            &manifests,
-            &metadata_extraction_diagnostics,
-            inventory_scope,
-            candidate_set_complete,
-        )
-    } else {
-        RootMetadataInventoryReport::default()
-    };
     let removed_files = publication
         .map(|publication| output.publish(publication))
         .transpose()?
@@ -8155,6 +8189,11 @@ fn dump_table_row_bytes(
                 emitted.then_some(asset_path)
             }
             None => {
+                // Streamed discovery has only headers. Only the actual
+                // payload can prove the native empty-aggregate omission.
+                if empty_aggregate_body(context, file_name, bytes) {
+                    no_file_kind = Some("EmptyAggregates");
+                }
                 timings.source_asset_cpu_ms += elapsed_ms(started);
                 None
             }

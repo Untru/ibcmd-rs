@@ -75,7 +75,7 @@ fn a_metadata_object_not_written_is_named_with_its_reason() {
         "{report}"
     );
     let (disposition, message) = find_entry(&report, "5b6f3a52-0c0e-4d0b-9d49-3f7f2f8e1a12");
-    assert_eq!(disposition, "opaque");
+    assert_eq!(disposition, "failed");
     assert!(
         message.contains("CommonForm 5b6f3a52-0c0e-4d0b-9d49-3f7f2f8e1a12 not written (header"),
         "{message}"

@@ -115,6 +115,7 @@ fn streamed_and_sync_exports_warn_about_unknown_uncounted_rows() {
     let rows = temp.join("rows");
     rows_of(&fixture(HOME_PAGE), &rows);
     let id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.0";
+    dump(&rows, &temp.join("sync"), &[]);
     let versions = rows.join("versions__part0.bin");
     let encoding = PayloadEncoding::RawDeflate;
     let pack = |bytes: &[u8]| encode_payload(encoding, bytes, ResourceLimits::default()).unwrap();
@@ -134,7 +135,14 @@ fn streamed_and_sync_exports_warn_about_unknown_uncounted_rows() {
     fs::write(versions, pack(text.as_bytes())).unwrap();
     fs::write(rows.join(format!("{id}__part0.bin")), pack(b"unknown")).unwrap();
 
-    for (name, flags) in [("full", vec![]), ("sync", vec![OsStr::new("--sync")])] {
+    let base = temp.join("sync/ConfigDumpInfo.xml");
+    for (name, flags) in [
+        ("full", vec![]),
+        (
+            "sync",
+            vec![OsStr::new("--base"), base.as_os_str(), OsStr::new("--sync")],
+        ),
+    ] {
         let tree = temp.join(name);
         let output = run_dump(&rows, &tree, &flags);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -153,6 +161,69 @@ fn streamed_and_sync_exports_warn_about_unknown_uncounted_rows() {
         assert!(tree.join("Configuration.xml").is_file());
         assert!(!config_dump_info(&tree).contains(id));
     }
+}
+
+#[test]
+fn a_missing_subsystem_interface_blocks_streamed_overwrite_and_sync() -> anyhow::Result<()> {
+    use ibcmd_metadata_model::metadata_model::root::versions_row;
+    use ibcmd_module_blob::deflate_raw;
+
+    let temp = common::temp_dir("streamed-missing-body");
+    reference_archives(&temp)?;
+    let rows = temp.join("rows");
+    rows_of(&temp.join("initial.cf"), &rows);
+    let out = temp.join("tree");
+    dump(&rows, &out, &[]);
+    let before = common::files(&out);
+    let owner = entries(&config_dump_info(&out))
+        .into_iter()
+        .find(|(name, _)| name == "Subsystem.Section")
+        .unwrap()
+        .1;
+    let id = format!("{owner}.1");
+    fs::write(
+        rows.join(format!("{id}__part0.bin")),
+        deflate_raw(b"{8,0}")?,
+    )?;
+    let names = common::files(&rows)
+        .into_keys()
+        .filter_map(|path| path.strip_suffix("__part0.bin").map(str::to_owned))
+        .filter(|name| name != "versions")
+        .collect::<Vec<_>>();
+    let versions = versions_row(&names, || uuid::Uuid::new_v4().to_string());
+    fs::write(rows.join("versions__part0.bin"), deflate_raw(&versions)?)?;
+    let base = out.join("ConfigDumpInfo.xml");
+    for flags in [
+        vec![OsStr::new("--overwrite")],
+        vec![OsStr::new("--base"), base.as_os_str(), OsStr::new("--sync")],
+    ] {
+        let output = run_dump(&rows, &out, &flags);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{flags:?}");
+        for token in [id.as_str(), "Ext/CommandInterface.xml", "kind=Subsystem"] {
+            assert!(error.contains(token), "{error}");
+        }
+        assert_eq!(common::files(&out), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn withheld_xml_blocks_publication_even_when_the_module_was_written() {
+    let temp = common::temp_dir("streamed-withheld-xml");
+    let rows = temp.join("rows");
+    rows_of(&fixture("external/export_notes/withheld_form.cf"), &rows);
+    let out = temp.join("tree");
+    put(&out, "keep", "original");
+    let before = common::files(&out);
+    let output = run_dump(&rows, &out, &[OsStr::new("--overwrite")]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("Form.xml withheld") && error.contains("choice_list"),
+        "{error}"
+    );
+    assert_eq!(common::files(&out), before);
 }
 
 #[test]

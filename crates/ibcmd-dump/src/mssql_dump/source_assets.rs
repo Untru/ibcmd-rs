@@ -345,6 +345,20 @@ pub(super) fn dynamic_source_asset(
     None
 }
 
+pub(super) fn empty_aggregate_body(context: &DumpRowContext<'_>, id: &str, bytes: &[u8]) -> bool {
+    let Some((owner, suffix)) = id.split_once('.') else {
+        return false;
+    };
+    context
+        .owner_kind(owner)
+        .and_then(|kind| {
+            ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                .route_by_suffix(kind, suffix)
+        })
+        .is_some_and(|route| route.role() == SourceAssetRole::Aggregates)
+        && parse_accumulation_register_aggregates_blob(bytes).is_some_and(|items| items.is_empty())
+}
+
 pub(super) fn dynamic_owner_bound_source_asset(
     row_id: &ConfigRowId<'_>,
     owner: &BodyOwnerSourceReference,

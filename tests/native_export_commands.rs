@@ -2521,8 +2521,7 @@ fn install_unadmitted_form_asset(db: &Path, opaque: bool) {
     );
     let opaque_radio = r#"{37,{38,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,5,"OpaqueRadio",1,0,{1,0},{1,0},{0},{0},1,0,2,0,2,{1,0},{1,0},1,1,0,3,0,3,1,3,0,{4,0,{0},"",-1,-1,1,0,""},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{7,3,0,1,100},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{8,{9,2}}}"#;
     let body = if opaque {
-        // A diagnosed opaque ChoiceList is normally an observational report,
-        // rather than a conversion error. Selected export must reject it too.
+        // The module can be written even when ChoiceList withholds Form.xml.
         format!("{{4,{{50,1,cccccccc-cccc-4ccc-8ccc-cccccccccccc,{opaque_radio}}},\"Procedure KeepMe()\r\nEndProcedure\r\n\",{{0}}}}")
     } else {
         format!("{{4,{{0}},\"Procedure KeepMe()\r\nEndProcedure\r\n\",{{4,1,{attribute}}}}}")
@@ -2535,6 +2534,24 @@ fn install_unadmitted_form_asset(db: &Path, opaque: bool) {
         &form,
         Some(&body),
     );
+}
+
+#[test]
+fn sync_keeps_the_existing_tree_when_a_form_has_only_its_module() {
+    let (root, db) = lab("sync-withheld-form");
+    let out = root.join("tree");
+    ok(&run(&db, &[], &[out.clone().into_os_string()]));
+    fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    let before = tree(&out);
+    install_unadmitted_form_asset(&db, true);
+    let result = run(&db, &["--sync"], &[out.clone().into_os_string()]);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(FAILED), "{error}");
+    assert!(
+        error.contains("OpaqueForm/Ext/Form.xml") && error.contains("choice_list"),
+        "{error}"
+    );
+    assert_eq!(tree(&out), before);
 }
 
 #[test]
