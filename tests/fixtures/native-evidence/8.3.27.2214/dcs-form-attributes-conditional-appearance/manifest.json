@@ -74,12 +74,11 @@
     "only_native_delta_from_oracle_form": null,
     "reattested": {
       "date": "2027-01-01",
-      "compiler_commit": "6d5399b2fd03c53566bc80c304b16317de623310",
       "platform": "8.3.27.2214",
       "infobase": "file",
       "steps": "infobase create --load=<candidate> --apply --force, config save --db, config export",
       "reason": "Variant B preserves ChangeRowOrder at 1 with CommandBarLocation at 0. The platform saved the unpacked body verbatim and exported the exact oracle Form.xml.",
-      "candidate_source": "Reconstructed from the base fixture with the Form Attributes tail and compact picture binding and period. The commit identifies the target writer source. No binary was run for this reconstruction. Candidate CF and packed body measurements are omitted."
+      "candidate_source": "Reconstructed from the base fixture with the Form Attributes tail and compact picture binding and period. The reconstruction used no compiler binary, so compiler_commit does not apply. Candidate CF and packed body measurements are omitted."
     }
   },
   "configuration_cf": {
