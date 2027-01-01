@@ -298,6 +298,98 @@ pub fn picture_path(spec: &Property) -> Option<&[usize]> {
     (reference.strip_suffix(&[2])? == parent).then_some(parent)
 }
 
+/// Compact records have their own grammar. In particular a compact group
+/// with many children is still compact, irrespective of its total length.
+pub fn native_candidate(wrapper: &str, fields: &[&str]) -> bool {
+    match wrapper {
+        "37" | "31" | "5" | "35" => true,
+        "12" => fields.len() >= 36,
+        "22" => {
+            let offset = usize::from(fields.get(5).is_some_and(|v| v.starts_with('{')));
+            if fields
+                .get(8 + offset)
+                .is_some_and(|v| matches!(*v, "0" | "1" | "2" | "3" | "4"))
+            {
+                return false;
+            }
+            let kind = fields.get(5 + offset).copied();
+            let Some(options) = fields.get(20 + offset) else {
+                return fields.len() > 12;
+            };
+            let marker = options
+                .strip_prefix('{')
+                .and_then(|v| v.split_once(','))
+                .map(|(v, _)| v.trim());
+            // The paired extended group templates and retained typed
+            // column-group template have distinct option revisions.
+            match (kind, marker) {
+                (Some("5"), Some("38"))
+                | (Some("9"), Some("1"))
+                | (Some("2"), Some("5"))
+                | (Some("4"), Some("4")) => false,
+                (Some("3"), Some("4")) => {
+                    let end = fields
+                        .get(21 + offset)
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .and_then(|count| count.checked_mul(2)?.checked_add(22 + offset));
+                    !end.is_some_and(|start| {
+                        fields
+                            .get(start..)
+                            .is_some_and(|tail| tail.iter().all(|v| v.starts_with('"')))
+                    })
+                }
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn template_field_prefix(fields: &[&str]) -> Option<usize> {
+    (*fields.first()? == "48" && fields.get(5)?.starts_with('{')).then_some(5)
+}
+
+pub fn native_bar_options(options: &[&str]) -> bool {
+    matches!(options, ["0", "0" | "1" | "2" | "3", "0" | "1"])
+}
+
+/// The reader also recognizes some shorter revisions. Only the measured
+/// revision can use the complete set of oracle coordinates.
+pub fn measured_revision(tag: &str, options: &[&str]) -> bool {
+    let revision = match tag {
+        "UsualGroup" => "29",
+        "Page" => "18",
+        "Pages" | "PictureDecoration" => "4",
+        _ => return true,
+    };
+    options.first().copied() == Some(revision)
+}
+
+/// Group paths in the matrix assume an empty list and (except for service
+/// groups) an extended tooltip. Only the suffix moves when either varies.
+fn group_slot(tag: &str, fields: &[&str], index: usize) -> Option<usize> {
+    let pairs = fields.get(21)?.parse::<usize>().ok()?.checked_mul(2)?;
+    let tail = 22usize.checked_add(pairs)?;
+    let tooltip = match *fields.get(tail..)?.get(2)? {
+        "0" => 0,
+        "1" => 1,
+        _ => return None,
+    };
+    if fields.len() != tail + 7 + tooltip {
+        return None;
+    }
+    let service = matches!(tag, "ContextMenu" | "AutoCommandBar");
+    let slot = match index {
+        0..=21 => index,
+        22..=24 => index + pairs,
+        _ => index + pairs + tooltip - usize::from(!service),
+    };
+    (slot < fields.len()).then_some(slot)
+}
+
+pub const BUTTON_COMMAND_SLOT: usize = 8;
+pub const BUTTON_DATA_PATH_SLOT: usize = 9;
+
 pub fn overlay_slot(tag: &str, fields: &[&str], name: &str, index: usize) -> Option<usize> {
     let wrapper = fields.first()?.trim();
     match (wrapper, tag, name) {
@@ -326,6 +418,7 @@ pub fn overlay_slot(tag: &str, fields: &[&str], name: &str, index: usize) -> Opt
             let offset = usize::from(fields.get(5)?.trim().starts_with('{'));
             (fields.len() >= 29 + offset).then_some(index + offset)
         }
+        ("22", _, _) => group_slot(tag, fields, index),
         _ => record_slot(tag, fields, index),
     }
 }

@@ -2,7 +2,7 @@
 use super::*;
 use ibcmd_schema::form_slots;
 
-fn xml_item(tag: &str, property: &str, value: &str) -> Result<FormXmlChildItem> {
+pub(super) fn xml_item(tag: &str, property: &str, value: &str) -> Result<FormXmlChildItem> {
     let xml = format!(
         r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><{tag} name="Control" id="1"><{property}>{value}</{property}><ContextMenu name="Menu" id="2"/><ExtendedTooltip name="Tip" id="3"/></{tag}></ChildItems></Form>"#
     );
@@ -81,7 +81,7 @@ fn input_assist_codes_follow_the_oracle_including_explicit_defaults() -> Result<
     Ok(())
 }
 
-fn write_record(item: &FormXmlChildItem) -> Result<String> {
+pub(super) fn write_record(item: &FormXmlChildItem) -> Result<String> {
     let paths = NativeDataPaths {
         attributes: &[],
         items: &[],
@@ -659,7 +659,12 @@ fn nested_list_tables_keep_their_own_suffix_and_prefix() -> Result<()> {
     Ok(())
 }
 
-fn overlay_field(record: &str, tag: &str, property: &str, nested: bool) -> Result<String> {
+pub(super) fn overlay_field(
+    record: &str,
+    tag: &str,
+    property: &str,
+    nested: bool,
+) -> Result<String> {
     let uuid = "11111111-1111-4111-8111-111111111111";
     let field = format!(r#"<{tag} name="Control" id="1">{property}</{tag}>"#);
     let (stored, requested) = if nested {

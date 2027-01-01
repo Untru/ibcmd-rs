@@ -1,0 +1,104 @@
+use super::slot_tests::{at, overlay_field, write_record, xml_item};
+use super::*;
+
+#[test]
+fn stored_group_uses_three_group_codes_and_keeps_the_tooltip() -> Result<()> {
+    let tag = "UsualGroup";
+    let mut item = xml_item(tag, "Group", "Horizontal")?;
+    item.child_items.clear();
+    let mut record = write_record(&item)?;
+    let tip = r#"{1,1,{"en","Keep me"}}"#;
+    replace_braced_field(&mut record, 8, tip)?;
+    for nested in [false, true] {
+        let same = overlay_field(&record, tag, "<Group>Horizontal</Group>", nested)?;
+        assert_eq!(same, record);
+        let edited = overlay_field(&record, tag, "<Group>Vertical</Group>", nested)?;
+        let mut expected = record.clone();
+        let mut options = at(&record, &[20])?.to_owned();
+        for slot in [1, 22, 27] {
+            replace_braced_field(&mut options, slot, "0")?;
+        }
+        replace_braced_field(&mut expected, 20, &options)?;
+        assert_eq!(edited, expected);
+        assert_eq!(at(&edited, &[8])?, tip);
+    }
+    let invalid = record.replacen("{29,", "{99,", 1);
+    assert!(overlay_field(&invalid, tag, "<Group>Vertical</Group>", false).is_err());
+    Ok(())
+}
+
+#[test]
+fn text_document_dimensions_leave_the_header_intact() -> Result<()> {
+    let tag = "TextDocumentField";
+    let original = write_record(&xml_item(tag, "Width", "42")?)?;
+    let mut expected = original.clone();
+    let mut options = at(&original, &[39])?.to_owned();
+    replace_braced_field(&mut options, 2, "17")?;
+    replace_braced_field(&mut expected, 39, &options)?;
+    let xml = "<Width>42</Width><Height>17</Height>";
+    for nested in [false, true] {
+        assert_eq!(overlay_field(&original, tag, xml, nested)?, expected);
+        assert_eq!(overlay_field(&expected, tag, xml, nested)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn shifted_field_keeps_its_name_and_tooltip_when_rebinding() -> Result<()> {
+    let tag = "InputField";
+    let original = write_record(&xml_item(tag, "TitleLocation", "Left")?)?;
+    let mut record = original.replacen(",0,0,0,2,", r#",0,0,1,{0,{0,{"B",0},0}},2,"#, 1);
+    assert_eq!(at(&record, &[7])?, r#""Control""#);
+    let tip = r#"{1,1,{"en","Keep me"}}"#;
+    replace_braced_field(&mut record, 11, tip)?;
+    let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+        <ChildItems><InputField name="Control" id="1"><TitleLocation>Right</TitleLocation>
+        <DataPath>New</DataPath></InputField></ChildItems>
+        <Attributes><Attribute name="New" id="8"/></Attributes></Form>"#;
+    let props = adopted_form::parse_template_form(xml.as_bytes())?;
+    let mut layout = record.clone();
+    patch_form_layout_child_items(&mut layout, &props, &BTreeMap::new(), None, false)?;
+    measured_slots::overlay(&mut layout, &props, None, None)?;
+    replace_braced_field(&mut record, 8, "4")?;
+    replace_braced_field(&mut record, 12, "{1,{8}}")?;
+    assert_eq!(layout, record);
+    Ok(())
+}
+
+#[test]
+fn stored_addition_is_matched_without_appending_a_compact_copy() -> Result<()> {
+    for tag in [
+        "SearchStringAddition",
+        "SearchControlAddition",
+        "ViewStatusAddition",
+    ] {
+        let item = xml_item(tag, "Width", "42")?;
+        let record = write_record(&item)?;
+        assert_eq!(at(&record, &[0])?, "5");
+        for nested in [false, true] {
+            let uuid = "11111111-1111-4111-8111-111111111111";
+            let stored = if nested {
+                format!(r#"{{22,{{7,{uuid}}},0,0,0,5,"Group",{{1,0}},0,1,1,{uuid},{record}}}"#)
+            } else {
+                record.clone()
+            };
+            let child = format!(r#"<{tag} name="Control" id="1"/>"#);
+            let requested = if nested {
+                format!(
+                    r#"<UsualGroup name="Group" id="7"><ChildItems>{child}</ChildItems></UsualGroup>"#
+                )
+            } else {
+                child
+            };
+            let xml = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems>{requested}</ChildItems></Form>"#
+            );
+            let props = adopted_form::parse_template_form(xml.as_bytes())?;
+            let mut layout = format!("{{59,1,{uuid},{stored}}}");
+            let original = layout.clone();
+            patch_form_layout_child_items(&mut layout, &props, &BTreeMap::new(), None, true)?;
+            assert_eq!(layout, original);
+        }
+    }
+    Ok(())
+}
