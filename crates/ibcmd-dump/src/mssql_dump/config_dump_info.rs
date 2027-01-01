@@ -1554,6 +1554,31 @@ mod tests {
     }
 
     #[test]
+    fn nested_module_role_depends_on_the_external_source_child_kind() {
+        for (owner, module) in [
+            ("ExternalDataSource.Source.Table.Entries", "ObjectModule"),
+            ("ExternalDataSource.Source.Cube.Balance", "RecordSetModule"),
+            (
+                "ExternalDataSource.Source.Cube.Balance.DimensionTable.Dates",
+                "ObjectModule",
+            ),
+        ] {
+            let refs = BTreeMap::from([("id".to_owned(), owner.to_owned())]);
+            assert_eq!(
+                config_dump_top_name(
+                    "id.2",
+                    &refs,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &BTreeMap::new()
+                )
+                .unwrap(),
+                format!("{owner}.{module}"),
+            );
+        }
+    }
+
+    #[test]
     fn common_command_empty_help_has_typed_route_and_unknown_suffix_stays_closed() {
         let refs = BTreeMap::from([(
             "command".to_owned(),

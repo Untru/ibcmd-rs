@@ -160,7 +160,7 @@ impl SourceAssetRoute {
 }
 
 macro_rules! route {
-    ($family:literal, $role:ident, $suffix:literal, $path:literal, $codec:ident) => {
+    ($family:expr, $role:ident, $suffix:literal, $path:literal, $codec:ident) => {
         SourceAssetRoute {
             owner_family: $family,
             role: SourceAssetRole::$role,
@@ -212,6 +212,13 @@ const ROUTES: &[SourceAssetRoute] = &[
     route!("WebService", Module, ".0", "Ext/Module.bsl", Module),
     route!("Bot", Module, ".1", "Ext/Module.bsl", Module),
     route!("IntegrationService", Module, ".0", "Ext/Module.bsl", Module),
+    route!(
+        ibcmd_schema::external_data_source_children::TABLE_KIND,
+        ObjectModule,
+        ".2",
+        "Ext/ObjectModule.bsl",
+        Module
+    ),
     // External data source children carry their modules in their own rows;
     // the suffixes differ per kind and were measured on the CF corpus. The
     // family names come from the schema crate, as for the WebSocket client.
@@ -1811,6 +1818,23 @@ mod tests {
             provenance,
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn table_object_module_keeps_the_nested_owner_directory() {
+        use ibcmd_schema::external_data_source_children::TABLE_KIND;
+        let descriptor = Path::new("ExternalDataSources/Source/Tables/Entries.xml");
+        let route = SourceAssetRegistry
+            .module_routes(TABLE_KIND)
+            .find(|route| route.role() == SourceAssetRole::ObjectModule)
+            .unwrap();
+        assert_eq!(route.suffix(), ".2");
+        assert_eq!(
+            SourceAssetRegistry
+                .source_path_by_suffix(descriptor, TABLE_KIND, "2")
+                .unwrap(),
+            Path::new("ExternalDataSources/Source/Tables/Entries/Ext/ObjectModule.bsl"),
+        );
     }
 
     #[test]
