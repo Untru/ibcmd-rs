@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_filedb::{Cell, ConfigRow, FieldKind, Row, Table, WriteSession};
+use ibcmd_filedb::{
+    Cell, ConfigHead, ConfigRow, ConfigStorage, FieldKind, Row, Table, Timestamp, WriteSession,
+};
 
 use super::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp};
 
@@ -14,6 +16,7 @@ use super::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp};
 pub struct FileSnapshot {
     pub storage: ibcmd_filedb::ConfigStorage,
     pub configuration: ConfigurationSnapshot,
+    pub(crate) object_stage: Option<ibcmd_filedb::ObjectReferences>,
     source_identity: String,
     configuration_fingerprint: [u8; 32],
 }
@@ -57,6 +60,7 @@ impl FileSnapshot {
         let configuration_fingerprint = configuration.fingerprint()?;
         Ok(Self {
             storage: self.storage,
+            object_stage: self.object_stage.clone(),
             configuration,
             configuration_fingerprint,
             source_identity: self.source_identity.clone(),
@@ -186,6 +190,9 @@ pub fn read(session: &mut WriteSession) -> Result<FileSnapshot> {
 /// Same descriptor-owned physical preimages for ordinary selected staging.
 /// Its source planner checks native map dialect independently of apply.
 pub fn read_for_selected_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
+    session
+        .configuration_storage()?
+        .require_classic_operation("Частичная загрузка файлов")?;
     let result = read_physical(session)?;
     result.configuration.validate_selected_storage()?;
     Ok(result)
@@ -194,9 +201,95 @@ pub fn read_for_selected_stage(session: &mut WriteSession) -> Result<FileSnapsho
 /// Full physical source for a CF replacement. Unlike an apply, a load
 /// replaces its prior stage rather than interpreting or publishing it.
 pub fn read_for_cf_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
-    let result = read_physical(session)?;
+    let result = if session.configuration_storage()? == ConfigStorage::Objects {
+        let identity = session.snapshot()?;
+        let main = session
+            .object_configuration(ConfigHead::Main)?
+            .context("File configuration storage changed")?;
+        // A CF replaces the complete visible main tree. Neither stale
+        // CONFIG rows nor the physical version marker are its inventory.
+        let rows = object_rows(main.rows)?;
+        read_services(session, ConfigStorage::Objects, identity, rows, Vec::new())?
+    } else {
+        read_physical(session)?
+    };
     crate::config_reset::require_ordinary_stage_context(&result.configuration)?;
     Ok(result)
+}
+
+/// The first classic publication uses the file UUIDs from config/versions
+/// or the projected blob IDs. The native 8.5.4 transition assigns fresh
+/// generation and map UUIDs and nil root and version service UUIDs.
+fn classic_versions(rows: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    use crate::mssql_config_apply::versions::parse_versions_plain;
+    use ibcmd_restructure::brace::{Brace, serialize_row};
+    use ibcmd_restructure::configuration_service::inflate_complete_row;
+    use uuid::Uuid;
+
+    let packed = rows
+        .get_mut("versions")
+        .context("missing object inventory")?;
+    let mut map = parse_versions_plain(&inflate_complete_row(packed)?)?
+        .entries
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    map.insert("root".into(), Uuid::nil());
+    map.insert("version".into(), Uuid::nil());
+    map.insert("versions".into(), Uuid::new_v4());
+    let mut fields = vec![
+        Brace::num(1),
+        Brace::atom(map.len() + 1),
+        Brace::str(""),
+        Brace::atom(Uuid::new_v4()),
+    ];
+    for (name, id) in map {
+        crate::cancel::check()?;
+        fields.extend([Brace::str(name), Brace::atom(id)]);
+    }
+    *packed = ibcmd_restructure::names::deflate(&serialize_row(&Brace::list(fields)))?;
+    Ok(())
+}
+
+pub(crate) fn read_for_apply(session: &mut WriteSession) -> Result<(FileSnapshot, Option<String>)> {
+    if session.configuration_storage()? != ConfigStorage::Objects {
+        return Ok((read_physical(session)?, None));
+    }
+    let identity = session.snapshot()?;
+    let Some(stage) = session
+        .first_object_apply()
+        .context("Для применения этой конфигурации в хранилище 8.5.4 используйте штатный ibcmd.")?
+    else {
+        return Ok((read_physical(session)?, None));
+    };
+    let (mut rows, references) = match stage {
+        ibcmd_filedb::ObjectApplyStage::Settled { generation, rows } => {
+            let active = object_rows(rows)?;
+            let source = read_services(
+                session,
+                ConfigStorage::Objects,
+                identity,
+                active,
+                Vec::new(),
+            )?;
+            return Ok((source, Some(generation)));
+        }
+        ibcmd_filedb::ObjectApplyStage::First { rows, references } => (rows, references),
+    };
+    if !rows.is_empty() {
+        classic_versions(&mut rows)?;
+    }
+    let staged = object_rows(rows)?;
+    let mut source = read_services(
+        session,
+        ConfigStorage::Objects,
+        identity,
+        Vec::new(),
+        staged,
+    )?;
+    if !source.configuration.staged.is_empty() {
+        source.object_stage = Some(references);
+    }
+    Ok((source, None))
 }
 
 /// Reset discards a complete prepared stage, rather than applying it. Its
@@ -206,7 +299,6 @@ pub fn read_for_cf_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
 pub(crate) fn read_physical(session: &mut WriteSession) -> Result<FileSnapshot> {
     let storage = session.require_main_config()?;
     let source_identity = session.snapshot()?;
-    session.validate_table_layouts(&["DBSCHEMA", "SCHEMASTORAGE"])?;
     let active = session
         .config_rows("CONFIG")?
         .into_iter()
@@ -217,6 +309,44 @@ pub(crate) fn read_physical(session: &mut WriteSession) -> Result<FileSnapshot> 
         .into_iter()
         .map(stored)
         .collect();
+    read_services(session, storage, source_identity, active, staged)
+}
+
+// Object blobs have no File row clocks. The first publication planner
+// stamps every output part with its publication time.
+fn object_rows(rows: BTreeMap<String, Vec<u8>>) -> Result<Vec<StoredRow>> {
+    let clock = StoredTimestamp::File(Timestamp::now_utc().0);
+    let mut parts = Vec::new();
+    for (name, bytes) in rows {
+        let data_size = u64::try_from(bytes.len())?;
+        ensure!(data_size > 0, "empty packed object row {name}");
+        for (part, chunk) in bytes
+            .chunks(crate::portable::CONFIG_ROW_PART_BYTES)
+            .enumerate()
+        {
+            crate::cancel::check()?;
+            parts.push(StoredRow {
+                name: name.clone(),
+                part: u32::try_from(part)?,
+                creation: clock.clone(),
+                modified: clock.clone(),
+                attributes: 0,
+                data_size,
+                bytes: chunk.to_vec(),
+            });
+        }
+    }
+    Ok(parts)
+}
+
+pub(crate) fn read_services(
+    session: &mut WriteSession,
+    storage: ConfigStorage,
+    source_identity: String,
+    active: Vec<StoredRow>,
+    staged: Vec<StoredRow>,
+) -> Result<FileSnapshot> {
+    session.validate_table_layouts(&["DBSCHEMA", "SCHEMASTORAGE"])?;
     let params = session
         .config_rows("PARAMS")?
         .into_iter()
@@ -255,6 +385,7 @@ pub(crate) fn read_physical(session: &mut WriteSession) -> Result<FileSnapshot> 
     let configuration_fingerprint = configuration.fingerprint()?;
     let result = FileSnapshot {
         storage,
+        object_stage: None,
         configuration,
         source_identity,
         configuration_fingerprint,

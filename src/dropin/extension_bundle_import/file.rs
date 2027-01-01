@@ -25,6 +25,8 @@ fn settled_state(
     allow_prepared_extension: bool,
     allow_extension_schema: bool,
 ) -> Result<()> {
+    db.configuration_storage()?
+        .require_classic_operation("Загрузка или применение расширения")?;
     for table in ["CONFIGSAVE", "CONFIGCASSAVE"] {
         if allow_prepared_extension && table == "CONFIGCASSAVE" {
             continue;

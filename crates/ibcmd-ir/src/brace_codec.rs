@@ -10,6 +10,7 @@ use ibcmd_format_schema::{
 };
 use ibcmd_restructure::brace::{Brace, NIL_UUID};
 use ibcmd_restructure::brace_list;
+use ibcmd_restructure::configuration_service::CompatibilityMode;
 
 use crate::ir::{
     GeneratedTypeIr, IrObject, IrValue, LocalizedText, RefResolver, XdtoPackageRef,
@@ -358,42 +359,18 @@ fn encode_type_pattern(value: &IrValue, label: &str) -> Result<Brace> {
     Ok(pattern.clone())
 }
 
-fn decode_version_token(node: &Brace, label: &str) -> Result<String> {
+fn decode_version_token(node: &Brace, label: &str, profile: ProfileId) -> Result<String> {
     let packed = as_i64(node, label)?;
-    if packed == 1 {
-        return Ok("Version8_1".to_owned());
-    }
-    if packed == 2 {
-        return Ok("Version8_2".to_owned());
-    }
-    if packed < 80_000 {
-        bail!("{label}: unsupported packed compatibility version {packed}");
-    }
-    let major = packed / 10_000;
-    let minor = (packed / 100) % 100;
-    let patch = packed % 100;
-    Ok(format!("Version{major}_{minor}_{patch}"))
+    u32::try_from(packed)
+        .ok()
+        .and_then(|value| CompatibilityMode::stored_xml_name(value, profile).ok())
+        .ok_or_else(|| anyhow!("{label}: unsupported packed compatibility version {packed}"))
 }
 
-fn encode_version_token(token: &str, label: &str) -> Result<Brace> {
-    if token == "Version8_1" {
-        return Ok(Brace::num(1));
-    }
-    if token == "Version8_2" {
-        return Ok(Brace::num(2));
-    }
-    let rest = token
-        .strip_prefix("Version")
+fn encode_version_token(token: &str, label: &str, profile: ProfileId) -> Result<Brace> {
+    let mode = CompatibilityMode::from_xml_for(token, profile)
         .ok_or_else(|| anyhow!("{label}: invalid compatibility token `{token}`"))?;
-    let parts: Vec<i64> = rest
-        .split('_')
-        .map(str::parse::<i64>)
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|_| anyhow!("{label}: invalid compatibility token `{token}`"))?;
-    if parts.len() != 3 {
-        bail!("{label}: invalid compatibility token `{token}`");
-    }
-    Ok(Brace::num(parts[0] * 10_000 + parts[1] * 100 + parts[2]))
+    Ok(Brace::num(i64::from(mode.packed())))
 }
 
 /// Configuration and BasicForm store the same typed ApplicationUsePurpose list.
@@ -602,7 +579,13 @@ pub(crate) fn decode_field_value(
         ValueKind::Enum(map) => Ok(IrValue::Enum(crate::typed_value::decode_enum_wire(
             node, map,
         )?)),
-        ValueKind::VersionToken => Ok(IrValue::Enum(Some(decode_version_token(node, label)?))),
+        // The configuration tuple and patch paths supply the actual profile.
+        // Standalone fields retain the current platform convention.
+        ValueKind::VersionToken => Ok(IrValue::Enum(Some(decode_version_token(
+            node,
+            label,
+            ProfileId::V8_5_4,
+        )?))),
         ValueKind::FieldRefList
         | ValueKind::StandardTabularSections
         | ValueKind::StandardAttributes
@@ -745,7 +728,9 @@ fn encode_field_value(
                 .ok_or_else(|| anyhow!("{label}: unsupported enum value `{opt:?}`"))?;
             Ok(Brace::atom(entry.brace))
         }
-        (IrValue::Enum(Some(tok)), ValueKind::VersionToken) => encode_version_token(tok, label),
+        (IrValue::Enum(Some(tok)), ValueKind::VersionToken) => {
+            encode_version_token(tok, label, profile)
+        }
         _ => bail!("{label}: IR value {value:?} does not match schema kind {kind:?}"),
     }
 }
@@ -817,6 +802,18 @@ pub fn decode_tuple_members(
     schema: &ResolvedSchema,
     revision: &ibcmd_format_schema::RevisionSpec,
     resolver: &dyn RefResolver,
+) -> Result<IrObject> {
+    decode_tuple_members_for_profile(items, schema, revision, resolver, schema.profile)
+}
+
+/// A V67 configuration may come from any supported platform. The revision
+/// determines its fields, while the XML profile determines mode numbers.
+pub fn decode_tuple_members_for_profile(
+    items: &[Brace],
+    schema: &ResolvedSchema,
+    revision: &ibcmd_format_schema::RevisionSpec,
+    resolver: &dyn RefResolver,
+    profile: ProfileId,
 ) -> Result<IrObject> {
     if items.len() != revision.arity {
         bail!(
@@ -939,6 +936,9 @@ pub fn decode_tuple_members(
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", field_id.0))?;
                 let label = format!("{:?}.{}", schema.kind, field_id.0);
                 let val = match (spec.brace, spec.value_kind) {
+                    (_, ValueKind::VersionToken) => {
+                        IrValue::Enum(Some(decode_version_token(&items[index], &label, profile)?))
+                    }
                     (_, kind)
                         if resolver.retain_reference_lists()
                             && crate::list_storage::supports(schema.kind, kind) =>
@@ -1152,7 +1152,14 @@ pub fn encode_tuple_to(
     target: ibcmd_format_schema::md_object::WriteTarget,
 ) -> Result<Brace> {
     validate_profile_compatibility(object, schema.profile)?;
-    encode_tuple_with_deferred(object, schema, resolver, target, &mut std::iter::empty())
+    encode_tuple_with_deferred(
+        object,
+        schema,
+        resolver,
+        schema.profile,
+        target,
+        &mut std::iter::empty(),
+    )
 }
 
 /// Writes the physical Configuration record, with one envelope member per
@@ -1163,6 +1170,7 @@ pub fn encode_configuration_storage(
     object: &IrObject,
     schema: &ResolvedSchema,
     resolver: &dyn RefResolver,
+    writer: ProfileId,
     deferred: &mut dyn Iterator<Item = Brace>,
 ) -> Result<Brace> {
     anyhow::ensure!(
@@ -1173,6 +1181,7 @@ pub fn encode_configuration_storage(
         object,
         schema,
         resolver,
+        writer,
         ibcmd_format_schema::md_object::WriteTarget {
             schema: ibcmd_format_schema::SchemaRevision::V3,
             header: ibcmd_format_schema::md_object::MdHeaderRevision::for_profile(schema.profile),
@@ -1185,6 +1194,7 @@ fn encode_tuple_with_deferred(
     object: &IrObject,
     schema: &ResolvedSchema,
     resolver: &dyn RefResolver,
+    writer: ProfileId,
     target: ibcmd_format_schema::md_object::WriteTarget,
     deferred: &mut dyn Iterator<Item = Brace>,
 ) -> Result<Brace> {
@@ -1272,7 +1282,12 @@ fn encode_tuple_with_deferred(
                     let (first, _) = enum_pair(spec.value_kind, value, &label)?;
                     Brace::atom(first)
                 } else {
-                    encode_record_field(value, spec, schema.profile, resolver, &label)?
+                    let profile = if matches!(spec.value_kind, ValueKind::VersionToken) {
+                        writer
+                    } else {
+                        schema.profile
+                    };
+                    encode_record_field(value, spec, profile, resolver, &label)?
                 };
                 tuple_items.push(encoded);
             }
@@ -3322,8 +3337,15 @@ pub fn patch_tuple_fields(
                 }
             {
                 let label = format!("{:?}.{}", object.kind, spec.id.0);
-                let val =
-                    decode_field_value(&final_items[slot], spec.value_kind, resolver, &label)?;
+                let val = if matches!(spec.value_kind, ValueKind::VersionToken) {
+                    IrValue::Enum(Some(decode_version_token(
+                        &final_items[slot],
+                        &label,
+                        profile,
+                    )?))
+                } else {
+                    decode_field_value(&final_items[slot], spec.value_kind, resolver, &label)?
+                };
                 effective.set(*field, val);
             }
         }

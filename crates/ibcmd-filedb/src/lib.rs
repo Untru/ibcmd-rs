@@ -29,6 +29,7 @@ pub mod index;
 mod local_clock;
 mod lock;
 mod object;
+mod object_write;
 mod pager;
 mod read_limits;
 mod record;
@@ -55,6 +56,10 @@ pub use extensions::{
 };
 pub use general::{Cell, Row, regenerated_row_version};
 pub use index::Collation;
+pub use object_write::{
+    ObjectApplyStage, ObjectConfigRow, ObjectConfigSource, ObjectReferences, ObjectReset,
+    PreparedGeneration,
+};
 pub use read_limits::ReadLimits;
 pub use record::Timestamp;
 pub use write_paths::ReadDirectory;
@@ -1047,6 +1052,26 @@ impl WriteSession {
                 appends.insert(*table, plan);
             }
         }
+        self.publish_copy(source_identity, check, |session, copy, backup| {
+            session.write_mutation_copy(mutations, appends, copy, backup, registry_epoch, None)
+        })
+    }
+
+    fn initialize_copy(&self, copy: &mut File) -> Result<()> {
+        let mut original = &self.file;
+        original.seek(SeekFrom::Start(0))?;
+        keep_owner_and_mode(&self.file, copy, &self.path)?;
+        self.copy_checked(&mut original, copy)
+    }
+
+    /// Stage on a private file, keeping the same final gates and recovery
+    /// protocol for ordinary mutations and streaming object writes.
+    fn publish_copy<T>(
+        self,
+        source_identity: Option<&str>,
+        mut check: impl FnMut(&fs::Metadata) -> Result<()>,
+        stage: impl FnOnce(&Self, &mut File, &Path) -> Result<T>,
+    ) -> Result<T> {
         let work = sibling(&self.path, WORK_SUFFIX);
         let backup = sibling(&self.path, BACKUP_SUFFIX);
         let mut copy = match self.paths.create_new(&work, true) {
@@ -1060,8 +1085,9 @@ impl WriteSession {
             }
             Err(err) => return Err(Error::Io(err)),
         };
-        let result =
-            self.write_mutation_copy(mutations, appends, &mut copy, &backup, registry_epoch);
+        let result = self
+            .initialize_copy(&mut copy)
+            .and_then(|()| stage(&self, &mut copy, &backup));
         let report = match result {
             Ok(report) => report,
             Err(err) => {
@@ -1140,12 +1166,8 @@ impl WriteSession {
         copy: &mut File,
         backup: &Path,
         registry_epoch: Option<u32>,
+        staged: Option<(&str, BTreeSet<u32>)>,
     ) -> Result<Vec<ReplaceReport>> {
-        let mut original = &self.file;
-        original.seek(SeekFrom::Start(0))?;
-        keep_owner_and_mode(&self.file, copy, &self.path)?;
-        self.copy_checked(&mut original, copy)?;
-
         let (pages_before, rows_before, mut owners, mut target_owners) = {
             let mut pager = self.pager(&self.file)?;
             let mut names = vec![
@@ -1170,6 +1192,9 @@ impl WriteSession {
             for table in self.tables.values() {
                 let owner = names.len() as u32;
                 names.push(format!("таблице {}", table.name));
+                if staged.as_ref().is_some_and(|(name, _)| *name == table.name) {
+                    target_owners.insert(table.name.clone(), owner);
+                }
                 if let Some(mutation) = mutations.iter().find(|mutation| match mutation {
                     Mutation::Config { table: target, .. } => {
                         target.eq_ignore_ascii_case(&table.name)
@@ -1205,6 +1230,18 @@ impl WriteSession {
         }
         let mut pager = self.pager(&*copy)?;
         let mut written_pages = BTreeSet::new();
+        if let Some((name, pages)) = staged {
+            let owner = target_owners
+                .get(name)
+                .ok_or_else(|| Error::Corrupt(format!("missing owner for staged table {name}")))?;
+            for page in pages {
+                if page < pages_before && owners.get(&page) != Some(owner) {
+                    return Err(Error::Corrupt(format!("foreign page {page} in {name}")));
+                }
+                owners.insert(page, *owner);
+                written_pages.insert(page);
+            }
+        }
         let mut definitions = Vec::new();
         for mutation in mutations {
             let name = mutation.name();

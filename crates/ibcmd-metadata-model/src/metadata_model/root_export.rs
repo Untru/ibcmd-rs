@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_restructure::configuration_service::CompatibilityMode;
 
 use super::{
     ConfigurationShape, FUNCTIONALITIES, SECTIONS, SHARE_REQUEST_TYPE_CLASS_ID, VERSION_8_1_PACKED,
@@ -846,15 +847,9 @@ fn include_help_flag(tuple: &[Brace]) -> Result<&'static str> {
 /// `80324` -> `Version8_3_24`, `1` -> `Version8_1`.
 #[doc(hidden)]
 pub fn version_text(value: u32) -> String {
-    if value == VERSION_8_1_PACKED {
-        return "Version8_1".to_string();
-    }
-    format!(
-        "Version{}_{}_{}",
-        value / 10000,
-        (value / 100) % 100,
-        value % 100
-    )
+    CompatibilityMode::from_stored(value)
+        .map(CompatibilityMode::xml_name)
+        .unwrap_or_else(|_| value.to_string())
 }
 
 fn packed(tuple: &[Brace], index: usize) -> Result<u32> {
@@ -862,7 +857,7 @@ fn packed(tuple: &[Brace], index: usize) -> Result<u32> {
     value
         .parse::<u32>()
         .ok()
-        .filter(|value| *value == VERSION_8_1_PACKED || *value >= 80000)
+        .filter(|value| CompatibilityMode::from_stored(*value).is_ok())
         .ok_or_else(|| anyhow!("Configuration field {index} holds {value}, not a platform version"))
 }
 
@@ -1285,11 +1280,12 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     } else {
         &schema.revision
     };
-    let mut model = ibcmd_ir::brace_codec::decode_tuple_members(
+    let mut model = ibcmd_ir::brace_codec::decode_tuple_members_for_profile(
         t,
         schema,
         revision,
         &RootResolver(&context.names),
+        crate::metadata_model::profile_for_version(&context.version)?,
     )?;
     // The 60-field V67 tuple predates BinaryDataBlockStorageUseMode; use its
     // schema-declared default when the revision did not populate it.

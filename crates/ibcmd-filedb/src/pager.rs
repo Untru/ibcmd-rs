@@ -132,6 +132,15 @@ impl<'a> Pager<'a> {
         self.object_bytes
     }
 
+    // Bound inflation before the output length is known. The caller still
+    // charges the actual result against the shared budget.
+    pub(crate) fn object_limit(&self, maximum: usize) -> Result<usize> {
+        match &self.read_budget {
+            Some(budget) => Ok(budget.remaining_object_bytes()?.min(maximum as u64) as usize),
+            None => Ok(maximum),
+        }
+    }
+
     // The append plan has already paid for its buffers. Reuse that allowance
     // only during its read-back. Excess bytes still hit the session limit.
     pub(crate) fn with_object_credit(
