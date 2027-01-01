@@ -3661,6 +3661,7 @@ pub(super) fn extension_root_parts(
 /// extension mode used when the root carries only that second setting.
 pub(super) struct ConfigurationModes {
     pub(super) own: Option<String>,
+    own_is_version81: bool,
     extension: Option<String>,
 }
 
@@ -3673,9 +3674,13 @@ pub(super) fn configuration_modes(
     let header_uuid = parse_configuration_header_uuid(text)?;
     let fields = configuration_root_fields(text)?;
     let platform = ibcmd_platform_spec::platform::for_xml_version(source_version).ok()?;
+    let stored = |id| {
+        fields
+            .get(cfg::property_slot(id)?)
+            .map(|field| field.trim())
+    };
     let mode = |id| {
-        let field = fields.get(cfg::property_slot(id)?)?;
-        configuration_compatibility_mode_xml_under(field.trim(), platform.compatibility_packed())
+        configuration_compatibility_mode_xml_under(stored(id)?, platform.compatibility_packed())
     };
     // Native configurations export the reader's own extension mode, even
     // when the two stored settings differ (config_compat). An adopted root
@@ -3687,6 +3692,9 @@ pub(super) fn configuration_modes(
     };
     Some(ConfigurationModes {
         own: mode(cfg::F_COMPATIBILITY_MODE),
+        own_is_version81: stored(cfg::F_COMPATIBILITY_MODE)
+            .and_then(|value| value.parse::<u32>().ok())
+            == Some(ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED),
         extension,
     })
 }
@@ -4298,6 +4306,24 @@ pub(super) use ibcmd_form_body::{
     FormCompatibility, compatibility_mode_spells_any_ref, forms_mark_no_main_table_default_picture,
     forms_write_usual_group_behavior,
 };
+
+// Only spreadsheet templates interpret the stored sentinel before the
+// platform fallback. Forms and reference indexes keep their existing modes.
+pub(super) fn template_compatibility_mode_from_texts(
+    rows: &[MetadataTextRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> Option<String> {
+    use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
+
+    rows.iter().find_map(|row| {
+        let modes = configuration_modes(&row.text, source_version)?;
+        if modes.own_is_version81 {
+            Some(ConfigurationRecordLayout::LEGACY_CONFIGURATION_MODE.to_owned())
+        } else {
+            modes.own.or(modes.extension)
+        }
+    })
+}
 
 /// The compatibility mode the configuration (or extension) among `rows` runs
 /// in: its `CompatibilityMode`, or the extension compatibility where that is

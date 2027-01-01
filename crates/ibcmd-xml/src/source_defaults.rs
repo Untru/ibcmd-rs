@@ -28,7 +28,10 @@ mod extension_forms;
 mod extension_readback;
 mod handler_slots;
 pub use extension_forms::{extension_form_equal, extension_form_with_active_equal};
-pub use handler_slots::{FormHandlerListRules, project_form_handler_slots};
+pub use handler_slots::{
+    DroppedHandler, FormHandlerListRules, HandlerProjection, project_form_handler_slots,
+    project_form_handler_slots_with_losses,
+};
 mod spreadsheet_readback;
 mod structural_forms;
 pub use adopted_form_command_sets::project_inherited_table_command_sets;
@@ -854,6 +857,58 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
     )
     .ok()
 }
+
+const SPREADSHEET_NS: &str = "http://v8.1c.ru/8.2/data/spreadsheet";
+
+/// Only the sheet and its optional base sheet own font tables. Chart fonts
+/// and embedded documents have independent spelling rules.
+fn without_default_font_scale(sheet: &XmlElement) -> XmlElement {
+    let normalize = |child: &XmlNode| {
+        let XmlNode::Element(node) = child else {
+            return child.clone();
+        };
+        if namespace(node).is_some_and(|ns| ns != SPREADSHEET_NS) {
+            return child.clone();
+        }
+        if sheet.name().raw() == "document" && node.name().raw() == "baseSheet" {
+            return XmlNode::Element(without_default_font_scale(node));
+        }
+        if node.name().raw() != "font"
+            || attr(node, "kind") != Some("Absolute")
+            || attr(node, "scale") != Some("100")
+        {
+            return child.clone();
+        }
+        let attributes = node
+            .attributes()
+            .iter()
+            .filter(|a| !matches!(a.kind(), AttributeKind::Ordinary(name) if name.raw() == "scale"))
+            .cloned()
+            .collect();
+        XmlNode::Element(XmlElement::with_parts(
+            node.name().clone(),
+            attributes,
+            node.children().to_vec(),
+        ))
+    };
+    sheet.with_children(sheet.children().iter().map(normalize).collect())
+}
+
+/// Template readback may spell the default scale differently from the source
+/// because the exported configuration's compatibility mode selects the spelling.
+pub fn spreadsheet_font_scale_equal(expected: &[u8], actual: &[u8]) -> bool {
+    let normalize = |bytes: &[u8]| {
+        let doc = XmlReader::from_slice(bytes).ok()?;
+        let root = doc.root();
+        (root.name().raw() == "document" && namespace(root) == Some(SPREADSHEET_NS))
+            .then(|| doc.with_root(without_default_font_scale(root)))
+    };
+    match (normalize(expected), normalize(actual)) {
+        (Some(expected), Some(actual)) => documents_equal(&expected, &actual),
+        _ => false,
+    }
+}
+
 /// EDT can omit a picture placeholder's zero index and emit redundant height
 /// values or repeated regions on full-column merges.
 pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
@@ -915,13 +970,14 @@ pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
         root.with_children(children)
     }
 
-    fn without_zero_picture_indexes(root: &XmlElement) -> Option<XmlElement> {
+    fn without_sheet_defaults(root: &XmlElement) -> Option<XmlElement> {
         if root.name().raw() != "document"
-            || namespace(root) != Some("http://v8.1c.ru/8.2/data/spreadsheet")
+            || namespace(root) != Some(SPREADSHEET_NS)
             || attr(root, "xml:space").is_some()
         {
             return None;
         }
+        let root = without_default_font_scale(root);
         let children = root.children().iter().map(|child| {
             if let XmlNode::Element(drawing) = child
                 && drawing.name().raw() == "drawing"
@@ -946,8 +1002,8 @@ pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
         return false;
     };
     let (Some(a), Some(b)) = (
-        without_zero_picture_indexes(expected.root()),
-        without_zero_picture_indexes(actual.root()),
+        without_sheet_defaults(expected.root()),
+        without_sheet_defaults(actual.root()),
     ) else {
         return false;
     };
