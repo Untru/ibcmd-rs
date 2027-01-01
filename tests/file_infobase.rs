@@ -5892,6 +5892,7 @@ fn empty_configuration_supports_base_and_sync_exports() {
         let out = dir.join("xml");
         if sync {
             fs::create_dir_all(out.join("Catalogs")).unwrap();
+            fs::copy(&base, out.join("ConfigDumpInfo.xml")).unwrap();
             fs::write(out.join("Catalogs/Stale.xml"), "obsolete").unwrap();
             fs::write(out.join("notes.txt"), "keep me").unwrap();
         }
@@ -5925,7 +5926,10 @@ fn empty_configuration_supports_base_and_sync_exports() {
         assert!(actual.remove("manifest.json").is_some());
         if sync {
             assert_eq!(actual.remove("notes.txt").as_deref(), Some("keep me"));
-            assert!(!out.join("Catalogs/Stale.xml").exists());
+            assert_eq!(
+                actual.remove("Catalogs/Stale.xml").as_deref(),
+                Some("obsolete")
+            );
         }
         assert_eq!(masked(&base_out), actual, "{tag}");
     }

@@ -140,8 +140,10 @@ In a full export a missing name is not enough. The object must be proved absent:
 A target that is declared or stored but unreadable stops the export, and so does
 a target of a wrong kind (a live picture used as a command group). A deleted
 value of an existing type also requires that the owner's list of values was read
-in full. Tests show that selected exports (by object or by file name) and
-`--sync` refuse a deleted subsystem member, because they cannot prove it absent.
+in full. Selected exports by object or file name cannot prove that a
+subsystem member is absent and refuse the export. With a verified full
+inventory, `--sync` writes the same reference as a full export. An incomplete
+inventory stops sync before it can replace files or advance the checkpoint.
 
 Role rights and `ExchangePlan` content are an exception: an entry whose object is
 not known is omitted even without that proof, with a warning when some declared

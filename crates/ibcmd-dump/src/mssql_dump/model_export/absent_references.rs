@@ -1,4 +1,4 @@
-//! Stored references in full configuration exports (#1646).
+//! Stored references in configuration exports and views (#1646).
 use super::tests::descriptor_row;
 use super::*;
 use crate::test_scratch::TestScratch;
@@ -2625,10 +2625,45 @@ fn staged_descriptors_and_cf_subsets_cannot_rule_out_an_unchanged_body() -> Resu
             version,
             None,
         )
-        .expect_err("a CF update omits unchanged bodies");
+        .expect_err("detached descriptors omit unchanged bodies");
         assert_wrong_owner(error, Kind::Catalog);
 
         let base = snapshot(&[predefined_body(version, GONE)?])?;
+        let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(b"// edited\r\n", None)?;
+        let update = |lists: &Snapshot, suffix: &str, scratch: &Path| {
+            let changed = BTreeSet::from([format!("{OTHER}.{suffix}")]);
+            let entries = descriptors
+                .iter()
+                .chain(lists)
+                .map(|(id, bytes)| (id.clone(), bytes.as_ref().clone()))
+                .chain([(format!("{OTHER}.0"), module.blob.clone())])
+                .collect();
+            export_cf_update_to_source("storage:cf-cli", entries, &changed, scratch, version)
+        };
+        let flag = "Constants/Flag.xml";
+        let partial = out.join("partial");
+        let error = update(&Snapshot::new(), "0", &partial)
+            .expect_err("a module edit cannot prove an omitted list empty");
+        assert!(error.is::<FullCfExportRequired>(), "{error:#}");
+        assert_wrong_owner(error, Kind::Catalog);
+        assert!(!partial.join(flag).exists());
+
+        // A retained list supplies positive names even in a partial render.
+        let retained = out.join("retained");
+        update(&base, "0", &retained)?;
+        let xml = std::fs::read_to_string(retained.join(flag))?;
+        assert!(xml.contains(">Catalog.Targets.Open</app:value>"), "{xml}");
+        assert!(
+            !retained
+                .join("Catalogs/Targets/Ext/Predefined.xml")
+                .exists()
+        );
+
+        let changed = out.join("changed");
+        let error = update(&base, "1c", &changed)
+            .expect_err("a changed list can affect unchanged descriptors");
+        assert!(error.is::<FullCfExportRequired>(), "{error:#}");
+        assert!(!changed.join(flag).exists());
         let sink = Arc::new(DescriptorSink::new("Constants/Flag.xml"));
         export_staged_state(
             StateBase::Memory(&base),
@@ -3007,25 +3042,32 @@ fn staged_and_storage_exports_cannot_infer_an_empty_list_from_partial_rows() -> 
     Ok(())
 }
 
+// Native inventories can include pairs beyond the declared count.
+fn with_nil_tail(rows: &Snapshot, name: &str) -> Result<Snapshot> {
+    let mut text = String::from_utf8(inflate_raw_deflate(&rows["versions"])?)?;
+    assert_eq!(text.pop(), Some('}'));
+    let tail = format!(r#"{text},"{name}",{NIL}}}"#);
+    let mut result = rows.clone();
+    result.insert(
+        "versions".into(),
+        Arc::new(ibcmd_module_blob::deflate_raw(tail.as_bytes())?),
+    );
+    Ok(result)
+}
+
 #[test]
 fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     for (version, profile) in DIALECTS {
         let (ty, mut rows) = empty_catalog_rows(version, profile)?;
         rows.extend(service_rows(version, &[ROOT, OTHER, CONSTANT])?);
-        let mut base = snapshot(&rows)?;
-        // Native inventories can include pairs beyond the declared count.
-        let mut text = String::from_utf8(inflate_raw_deflate(&base["versions"])?)?;
-        assert_eq!(text.pop(), Some('}'));
+        let base = snapshot(&rows)?;
         let missing = format!("{OTHER}.1c");
         for name in ["deleted", missing.as_str()] {
-            let tail = format!(r#"{text},"{name}",{NIL}}}"#);
-            base.insert(
-                "versions".into(),
-                Arc::new(ibcmd_module_blob::deflate_raw(tail.as_bytes())?),
-            );
             let out = TestScratch::new("nil-inventory");
-            let result = dump_config_with(&stream_args(&out, version)?, stream_hooks(base.clone()));
+            let inventory = with_nil_tail(&base, name)?;
+            let hooks = stream_hooks(inventory.clone());
+            let result = dump_config_with(&stream_args(&out, version)?, hooks);
             if name == "deleted" {
                 result?;
                 let xml = std::fs::read_to_string(out.join("Constants/Flag.xml"))?;
@@ -3042,7 +3084,7 @@ fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
                     )
                 };
                 let refused = TestScratch::new("nil-verified-dead");
-                let mut graph = graph_snapshot(base.clone(), version, EMPTY_CATALOG_MEMBERS)?;
+                let mut graph = graph_snapshot(inventory, version, EMPTY_CATALOG_MEMBERS)?;
                 let error = verified(&graph, &refused).expect_err("unproven CF value");
                 assert_wrong_owner(error, Kind::Catalog);
                 assert!(!refused.join("Constants/Flag.xml").exists());
@@ -3059,7 +3101,7 @@ fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
                 args.extract_module_text = true;
                 args.overwrite = true;
                 std::fs::write(out.join("previous.xml"), b"<previous/>")?;
-                let mut clean_rows = base.clone();
+                let mut clean_rows = with_nil_tail(&base, name)?;
                 clean_rows.extend(clean_flag);
                 dump_config_with(&args, stream_hooks(clean_rows))?;
                 assert!(!out.join("previous.xml").exists());
@@ -3087,19 +3129,50 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
         assert_eq!(document.attr("version"), Some(version.as_str()));
         assert!(xml.contains(&raw_member(GONE)), "{xml}");
 
-        for route in ["object", "file-name", "sync"] {
+        let mut sync = stream_args(&out.join("sync"), version)?;
+        sync.sync = true;
+        sync.extract_module_text = true;
+        dump_config_with(&sync, stream_hooks(rows.clone()))?;
+        let path = "Subsystems/Root.xml";
+        assert_eq!(std::fs::read_to_string(sync.output_dir.join(path))?, xml);
+
+        // A listed body is missing even though all descriptor versions
+        // still match the base. Refuse before sync can prune or publish.
+        let index = sync.output_dir.join("ConfigDumpInfo.xml");
+        let before = std::fs::read(&index)?;
+        sync.base = Some(index.clone());
+        let missing = format!("{OTHER}.1c");
+        let partial = with_nil_tail(&rows, &missing)?;
+        let error = dump_config_with(&sync, stream_hooks(partial)).expect_err("incomplete sync");
+        assert!(format!("{error:#}").contains(&missing), "{error:#}");
+        assert_eq!(std::fs::read(&index)?, before);
+        assert_eq!(std::fs::read_to_string(sync.output_dir.join(path))?, xml);
+
+        // A point read over the whole main view has the same evidence.
+        let view = stream_args(&out.join("view"), version)?;
+        let sink = Arc::new(DescriptorSink::new(path));
+        let mut hooks = stream_hooks(rows.clone());
+        hooks.sink = Some(sink.clone());
+        dump_config_with_descriptor_validation(&view, hooks, path)?;
+        assert_eq!(sink.xml.get(), Some(&xml));
+
+        for route in ["object", "file-name", "point"] {
             let mut args = stream_args(&out.join(route), version)?;
-            match route {
-                "object" => args.objects.push("Subsystem.Root".into()),
-                "file-name" => args.file_names.push(SUBSYSTEM.into()),
-                _ => {
-                    args.sync = true;
-                    args.extract_module_text = true;
-                }
+            if route == "object" {
+                args.objects.push("Subsystem.Root".into());
+            } else {
+                args.file_names.push(SUBSYSTEM.into());
             }
-            let error = dump_config_with(&args, stream_hooks(rows.clone())).unwrap_err();
+            let hooks = stream_hooks(rows.clone());
+            let error = if route == "point" {
+                dump_config_with_descriptor_validation(&args, hooks, path)
+            } else {
+                dump_config_with(&args, hooks)
+            }
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("full export"), "{error:#}");
             assert_missing_member(error, GONE);
-            assert!(!args.output_dir.join("Subsystems/Root.xml").exists());
+            assert!(!args.output_dir.join(path).exists());
         }
 
         let active = graph_snapshot(rows, version, members)?
@@ -3107,10 +3180,7 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
             .map(|(id, bytes)| (id, Arc::unwrap_or_clone(bytes)))
             .collect();
         let checked = config_check::checked_settled((active, BTreeMap::new()))?;
-        let error = checked
-            .verify(stream_args(&out.join("check"), version)?)
-            .unwrap_err();
-        assert_missing_member(error, GONE);
+        checked.verify(stream_args(&out.join("check"), version)?)?;
     }
     Ok(())
 }
