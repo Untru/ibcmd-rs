@@ -164,6 +164,8 @@ pub struct InterfaceResolutionMemo {
     /// The commands an owner's file declares, name -> uuid, by path; `None`
     /// when it cannot be read.
     pub commands: BTreeMap<PathBuf, Option<Arc<BTreeMap<String, String>>>>,
+    /// Explicit common fields available to automatic lists, by main table.
+    pub list_common_fields: Option<BTreeMap<String, Vec<String>>>,
 }
 
 /// What a readable reference names in the source tree.

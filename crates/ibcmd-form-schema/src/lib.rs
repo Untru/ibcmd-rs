@@ -12550,6 +12550,42 @@ mod vertical_scroll_use_tests {
     }
 }
 
+/// Metadata selectors of the measured automatic dynamic-list queries.
+pub mod automatic_list {
+    pub const COMMON_ATTRIBUTE: &str = "CommonAttribute";
+    pub const CONTENT_ITEM: &str = "xr:Item";
+    pub const REGISTER: &str = "InformationRegister";
+    pub const RUSSIAN_SCRIPT: &str = "Russian";
+    pub const INDEPENDENT: &str = "Independent";
+
+    pub fn table_member(kind: &str) -> bool {
+        matches!(
+            kind,
+            "Attribute" | "Dimension" | "Resource" | "TabularSection"
+        )
+    }
+
+    pub fn register_period(value: &str) -> Option<bool> {
+        match value {
+            "Nonperiodical" => Some(false),
+            "Second" | "Day" | "Month" | "Quarter" | "Year" => Some(true),
+            _ => None,
+        }
+    }
+
+    pub fn explicit_use(value: &str) -> Option<bool> {
+        match value {
+            "Use" => Some(true),
+            "DontUse" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn independent_separator(separation: &str, usage: &str) -> bool {
+        separation == "Separate" && usage == "Independently"
+    }
+}
+
 /// Named DynamicList query properties shared by settings decode and diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FormDynamicListQueryProperty {

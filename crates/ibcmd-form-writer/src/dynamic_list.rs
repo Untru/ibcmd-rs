@@ -13,6 +13,9 @@ use anyhow::{Result, anyhow};
 use ibcmd_1c_text::{format_1c_string as quoted, platform_base64, platform_base64_token};
 use ibcmd_metadata_source::MetadataSource;
 
+#[cfg(test)]
+mod automatic_tests;
+
 const CORE: &str = "http://v8.1c.ru/8.1/data/core";
 const SCHEMA: &str = "http://v8.1c.ru/8.1/data-composition-system/schema";
 const UI: &str = "http://v8.1c.ru/8.1/data/ui";
@@ -351,7 +354,7 @@ impl FieldMap {
         }
         pairs.push((
             "FieldsMapSecondaryNamesLoaded".to_string(),
-            "{\"B\",1}".to_string(),
+            format!("{{\"B\",{}}}", u8::from(!self.entries.is_empty())),
         ));
         let mut required = required.to_vec();
         required.sort_by_key(|id| id.parse::<i64>().unwrap_or(i64::MAX));
@@ -1057,6 +1060,208 @@ fn element<'a>(children: &'a XmlChildren, name: &str) -> Option<&'a str> {
 
 fn scalar(children: &XmlChildren, name: &str) -> Option<String> {
     element(children, name).map(text_of)
+}
+
+pub(crate) mod automatic {
+    //! The searchable fields of a fresh automatic list. Only bindings become
+    //! entries, but each search also visits unbound names, including sections.
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use ibcmd_form_body::MetadataTableStandardAttributes;
+    use ibcmd_form_schema::automatic_list as schema;
+    use ibcmd_metadata_source::MetadataSource;
+
+    use super::{
+        CATALOG, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, XmlChildren, direct_children, element,
+        inner_of, scalar, settings_inner, text_of,
+    };
+
+    fn children(parent: &XmlChildren, tag: &str) -> Option<Vec<(String, String)>> {
+        let raw = element(parent, tag)?;
+        direct_children(inner_of(raw).unwrap_or_default()).ok()
+    }
+
+    fn object(xml: &str, kind: &str) -> Option<Vec<(String, String)>> {
+        let root = direct_children(xml).ok()?;
+        children(&children(&root, "MetaDataObject")?, kind)
+    }
+
+    fn identifier(name: &str) -> bool {
+        !name.is_empty() && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+    }
+
+    pub(super) fn common_fields(
+        xml: &str,
+        name: &str,
+        fields: &mut BTreeMap<String, Vec<String>>,
+    ) -> Option<()> {
+        let attr = object(xml, schema::COMMON_ATTRIBUTE)?;
+        let props = children(&attr, "Properties")?;
+        if scalar(&props, "Name")? != name {
+            return None;
+        }
+        if schema::explicit_use(&scalar(&props, "AutoUse")?)? {
+            return schema::independent_separator(
+                &scalar(&props, "DataSeparation")?,
+                &scalar(&props, "SeparatedDataUse")?,
+            )
+            .then_some(());
+        }
+        for (tag, raw) in children(&props, "Content")? {
+            if tag != schema::CONTENT_ITEM {
+                return None;
+            }
+            let item = direct_children(inner_of(&raw)?).ok()?;
+            if schema::explicit_use(&scalar(&item, "xr:Use")?)? {
+                fields
+                    .entry(scalar(&item, "xr:Metadata")?)
+                    .or_default()
+                    .push(name.to_owned());
+            }
+        }
+        Some(())
+    }
+
+    fn read_common_fields(source: &dyn MetadataSource) -> Option<BTreeMap<String, Vec<String>>> {
+        let root = source.source_root();
+        let xml = source.read_source(&root.join("Configuration.xml")).ok()?;
+        let configuration = object(std::str::from_utf8(&xml).ok()?, "Configuration")?;
+        let props = children(&configuration, "Properties")?;
+        if scalar(&props, "ScriptVariant")? != schema::RUSSIAN_SCRIPT {
+            return None;
+        }
+        let mut fields = BTreeMap::new();
+        for (tag, raw) in children(&configuration, "ChildObjects")? {
+            if tag != schema::COMMON_ATTRIBUTE {
+                continue;
+            }
+            let name = text_of(&raw);
+            if !identifier(&name) {
+                return None;
+            }
+            let path = root.join("CommonAttributes").join(format!("{name}.xml"));
+            let xml = source.read_source(&path).ok()?;
+            common_fields(std::str::from_utf8(&xml).ok()?, &name, &mut fields)?;
+        }
+        Some(fields)
+    }
+
+    fn extend_common_fields(
+        source: &dyn MetadataSource,
+        table: &str,
+        fields: &mut BTreeSet<String>,
+    ) -> Option<()> {
+        let memo = source.interface_memo();
+        // Read the tree outside the lock. Other form writers share this memo.
+        if memo.lock().ok()?.list_common_fields.is_none() {
+            let index = read_common_fields(source)?;
+            memo.lock().ok()?.list_common_fields.get_or_insert(index);
+        }
+        let cache = memo.lock().ok()?;
+        if let Some(names) = cache.list_common_fields.as_ref()?.get(table) {
+            fields.extend(names.iter().cloned());
+        }
+        Some(())
+    }
+
+    pub(crate) fn table_fields(xml: &str, kind: &str, name: &str) -> Option<BTreeSet<String>> {
+        let table = object(xml, kind)?;
+        let props = children(&table, "Properties")?;
+        if scalar(&props, "Name")? != name {
+            return None;
+        }
+        let mut declared = MetadataTableStandardAttributes::default();
+        let standard: &[&str] = match kind {
+            CATALOG => {
+                declared.code_length = Some(scalar(&props, "CodeLength")?.parse().ok()?);
+                declared.description_length =
+                    Some(scalar(&props, "DescriptionLength")?.parse().ok()?);
+                declared.owned = Some(!children(&props, "Owners")?.is_empty());
+                declared.hierarchical = Some(scalar(&props, "Hierarchical")?.parse().ok()?);
+                declared.folder_hierarchy =
+                    Some(scalar(&props, "HierarchyType")? == FOLDER_HIERARCHY);
+                &[
+                    "Code",
+                    DELETION_MARK,
+                    "Description",
+                    "IsFolder",
+                    "Owner",
+                    "Parent",
+                    "Predefined",
+                    "PredefinedDataName",
+                    "Ref",
+                ]
+            }
+            DOCUMENT if scalar(&props, "NumberLength")?.parse::<u32>().ok()? > 0 => &[
+                "Date",
+                DELETION_MARK,
+                "Number",
+                "PointInTime",
+                "Posted",
+                "Ref",
+            ],
+            schema::REGISTER if scalar(&props, "WriteMode")? == schema::INDEPENDENT => {
+                let period = scalar(&props, "InformationRegisterPeriodicity")?;
+                declared.periodical = Some(schema::register_period(&period)?);
+                &["Period"]
+            }
+            _ => return None,
+        };
+        let mut fields = standard
+            .iter()
+            .copied()
+            .filter(|field| declared.declares(field))
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        for (tag, raw) in children(&table, "ChildObjects")? {
+            if !schema::table_member(&tag) {
+                continue;
+            }
+            let member = direct_children(inner_of(&raw)?).ok()?;
+            let props = children(&member, "Properties")?;
+            if let Some(password) = scalar(&props, "PasswordMode")
+                && password.parse::<bool>().ok()?
+            {
+                continue;
+            }
+            if !fields.insert(scalar(&props, "Name")?) {
+                return None;
+            }
+        }
+        Some(fields)
+    }
+
+    pub(crate) fn fields(
+        form: &str,
+        attribute: &str,
+        source: &dyn MetadataSource,
+    ) -> Option<BTreeSet<String>> {
+        let settings = direct_children(settings_inner(form, attribute).ok()?).ok()?;
+        if scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?
+            || scalar(&settings, "AutoFillAvailableFields")
+                .map(|flag| flag.parse::<bool>())
+                .transpose()
+                .ok()?
+                == Some(false)
+            || element(&settings, "CalculatedField").is_some()
+        {
+            return None;
+        }
+        let table = scalar(&settings, "MainTable")?;
+        let (kind, name) = table.split_once('.')?;
+        if !matches!(kind, CATALOG | DOCUMENT | schema::REGISTER) || !identifier(name) {
+            return None;
+        }
+        let path = source
+            .source_root()
+            .join(format!("{kind}s"))
+            .join(format!("{name}.xml"));
+        let xml = source.read_source(&path).ok()?;
+        let mut fields = table_fields(std::str::from_utf8(&xml).ok()?, kind, name)?;
+        extend_common_fields(source, &table, &mut fields)?;
+        Some(fields)
+    }
 }
 
 pub(crate) fn native_query_fields(

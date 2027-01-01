@@ -2514,13 +2514,21 @@ fn native_data_path_form(
     form
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListReferenceOrder {
+    Reverse,
+    Document,
+    Bindings,
+}
+
 /// Every `Form.xml` string that walks into one dynamic list.
 fn native_dynamic_list_references(
     properties: &FormXmlBodyProperties,
     list: &str,
-    document_order: bool,
+    order: ListReferenceOrder,
 ) -> Vec<(bool, crate::dynamic_list::ListPath)> {
     use crate::dynamic_list::parse_list_path;
+    let document_order = order != ListReferenceOrder::Reverse;
     let mut tables = Vec::new();
     let mut stack = properties
         .child_items
@@ -2584,10 +2592,12 @@ fn native_dynamic_list_references(
             push(path, &tables);
         }
     }
-    // The form's conditional appearance: every leaf text that is a path.
-    if let Some(subtree) = properties
-        .attributes_conditional_appearance_source
-        .as_deref()
+    // Filter operands have their own bindings after the attributes. They
+    // do not claim a field ahead of UseAlways on a fresh automatic list.
+    if order != ListReferenceOrder::Bindings
+        && let Some(subtree) = properties
+            .attributes_conditional_appearance_source
+            .as_deref()
     {
         let mut rest = subtree;
         while let Some(at) = rest.find('>') {
@@ -2687,22 +2697,36 @@ fn native_dynamic_list_field_maps(
     form_text: Option<&str>,
     properties: &FormXmlBodyProperties,
     source: Option<&dyn MetadataSource>,
+    fresh: bool,
 ) -> Result<BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>> {
-    use crate::dynamic_list::{FieldMap, native_query_fields};
+    use crate::dynamic_list::{FieldMap, automatic, native_query_fields};
     let mut maps = BTreeMap::new();
     for attribute in &properties.attributes {
         if attribute.types.first().map(|value| value.trim()) != Some("cfg:DynamicList") {
             continue;
         }
-        let ordered = form_text
-            .and_then(|text| native_query_fields(text, &attribute.name, source))
-            .and_then(|fields| {
-                let references = native_dynamic_list_references(properties, &attribute.name, true);
-                let map = FieldMap::from_query_fields(fields, &references)?;
-                Some((references, map))
-            });
+        let ranked = |fields, order| {
+            let references = native_dynamic_list_references(properties, &attribute.name, order);
+            let map = FieldMap::from_query_fields(fields, &references)?;
+            Some((references, map))
+        };
+        let ordered = form_text.and_then(|text| {
+            if fresh
+                && let Some(source) = source
+                && let Some(fields) = automatic::fields(text, &attribute.name, source)
+                && let Some(result) = ranked(fields, ListReferenceOrder::Bindings)
+            {
+                return Some(result);
+            }
+            let fields = native_query_fields(text, &attribute.name, source)?;
+            ranked(fields, ListReferenceOrder::Document)
+        });
         let (references, mut map) = ordered.unwrap_or_else(|| {
-            let references = native_dynamic_list_references(properties, &attribute.name, false);
+            let references = native_dynamic_list_references(
+                properties,
+                &attribute.name,
+                ListReferenceOrder::Reverse,
+            );
             let automatic = attribute.settings.as_ref().is_some_and(|settings| {
                 settings.manual_query != Some(true) && settings.main_table.is_some()
             });
@@ -8478,12 +8502,13 @@ fn format_native_form_body_with_bindings(
     } else {
         form_text
     };
-    let dynamic_lists = native_dynamic_list_field_maps(query_source, properties, source)?;
+    let dynamic_lists =
+        native_dynamic_list_field_maps(query_source, properties, source, defaults.new_2_20)?;
     let inherited_dynamic_lists;
     let binding_lists = if std::ptr::eq(properties, bindings) {
         &dynamic_lists
     } else {
-        inherited_dynamic_lists = native_dynamic_list_field_maps(None, bindings, None)?;
+        inherited_dynamic_lists = native_dynamic_list_field_maps(None, bindings, None, false)?;
         &inherited_dynamic_lists
     };
     let data_paths = NativeDataPaths {
@@ -9217,7 +9242,7 @@ pub fn inherited_form_binding_records(
 ) -> Result<ibcmd_form_body::form_body::InheritedFormBindingRecords> {
     let properties = parse_inherited_form(form_xml, Some(source))?;
     let form_text = std::str::from_utf8(form_xml)?;
-    let lists = native_dynamic_list_field_maps(None, &properties, None).unwrap_or_default();
+    let lists = native_dynamic_list_field_maps(None, &properties, None, false).unwrap_or_default();
     let declarations = properties
         .attributes
         .iter()
@@ -19706,7 +19731,7 @@ fn patch_form_layout_child_items(
     // fails, the full record still refuses an unresolved fixed binding.
     if target == LayoutTarget::Template
         && needs_binding(&items)
-        && let Ok(lists) = native_dynamic_list_field_maps(None, properties, source)
+        && let Ok(lists) = native_dynamic_list_field_maps(None, properties, source, false)
     {
         let paths = NativeDataPaths {
             attributes,
@@ -30420,7 +30445,7 @@ mod tests {
         // order measured on the native catalog control.
         let xml = xml.replace("HasFiles", "ЕстьФайлы");
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
-        let lists = super::native_dynamic_list_field_maps(Some(&xml), &properties, None)?;
+        let lists = super::native_dynamic_list_field_maps(Some(&xml), &properties, None, true)?;
         let (map, required) = &lists["Rows"];
         let entries = map
             .entries
@@ -30437,6 +30462,54 @@ mod tests {
             ]
         );
         assert_eq!(required, &["12"]);
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_bindings_share_sparse_ids_with_paths_and_required_fields() -> anyhow::Result<()> {
+        use super::dynamic_list::{FieldMap, automatic};
+
+        let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">
+    <ChildItems><Table name="Grid" id="7"><DataPath>Rows</DataPath><ChildItems>
+        <LabelField name="Key" id="2"><DataPath>Rows.SortKey</DataPath></LabelField>
+        <LabelField name="Name" id="3"><DataPath>Rows.Description</DataPath></LabelField>
+        <LabelField name="Code" id="4"><DataPath>Rows.Code</DataPath></LabelField>
+        <LabelField name="Again" id="5"><DataPath>Rows.SortKey</DataPath></LabelField>
+    </ChildItems></Table></ChildItems>
+    <Attributes><Attribute name="Rows" id="1">
+        <Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+        <UseAlways><Field>Rows.Ref</Field><Field>Rows.Code</Field></UseAlways>
+    </Attribute></Attributes>
+</Form>"#;
+        let meta = r#"<MetaDataObject><Catalog><Properties>
+<Name>Probe</Name><CodeLength>9</CodeLength><DescriptionLength>100</DescriptionLength>
+<Hierarchical>false</Hierarchical><HierarchyType>HierarchyFoldersAndItems</HierarchyType><Owners/>
+</Properties><ChildObjects><Attribute><Properties><Name>SortKey</Name></Properties></Attribute>
+</ChildObjects></Catalog></MetaDataObject>"#;
+        let properties = super::parse_form_xml_body_properties(form.as_bytes())?;
+        let references = super::native_dynamic_list_references(
+            &properties,
+            "Rows",
+            super::ListReferenceOrder::Bindings,
+        );
+        let fields = automatic::table_fields(meta, "Catalog", "Probe").unwrap();
+        let map = FieldMap::from_query_fields(fields, &references).unwrap();
+        let ids = map.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids, [7, 10, 11, 15]);
+        let required = references
+            .iter()
+            .filter(|(required, _)| *required)
+            .map(|(_, path)| map.required_id(path).unwrap())
+            .collect::<Vec<_>>();
+        let pairs = map.pairs(&required);
+        assert!(pairs.contains(&("ReqMapFieldId0".into(), r#"{"N",11}"#.into())));
+        assert!(pairs.contains(&("ReqMapFieldId1".into(), r#"{"N",15}"#.into())));
+        let lists = [("Rows".to_owned(), (map, required))].into_iter().collect();
+        let paths = super::native_data_path_form(&properties, &lists);
+        assert_eq!(
+            ibcmd_form_native::resolve_form_data_path(&paths, None, "Rows.SortKey").as_deref(),
+            Some("{2,{1},{7}}")
+        );
         Ok(())
     }
 

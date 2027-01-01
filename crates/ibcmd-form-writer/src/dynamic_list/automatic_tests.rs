@@ -1,0 +1,57 @@
+use super::automatic::{common_fields, table_fields};
+use super::{DOCUMENT, FieldMap, parse_list_path};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[test]
+fn empty_map_has_no_loaded_secondary_names() {
+    let pairs = FieldMap::default().pairs(&[]);
+    assert_eq!(
+        pairs,
+        [(
+            "FieldsMapSecondaryNamesLoaded".to_owned(),
+            r#"{"B",0}"#.to_owned()
+        )]
+    );
+}
+
+#[test]
+fn document_search_counts_sections_but_not_their_columns() {
+    let xml = "<MetaDataObject><Document><Properties><Name>Doc</Name>\
+        <NumberLength>9</NumberLength></Properties><ChildObjects>\
+        <TabularSection><Properties><Name>Lines</Name></Properties><ChildObjects>\
+        <Attribute><Properties><Name>Amount</Name></Properties></Attribute>\
+        </ChildObjects></TabularSection></ChildObjects></Document></MetaDataObject>";
+    let fields = table_fields(xml, DOCUMENT, "Doc").unwrap();
+    let paths = ["Rows.Number", "Rows.Date", "Rows.Ref"]
+        .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+    let map = FieldMap::from_query_fields(fields, &paths).unwrap();
+    let ids = map.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(ids, [4, 5, 10]);
+    assert!(table_fields(&xml.replace(">9<", ">0<"), DOCUMENT, "Doc").is_none());
+}
+
+#[test]
+fn register_and_common_fields_require_their_own_declarations() {
+    let xml = "<MetaDataObject><InformationRegister><Properties><Name>Rates</Name>\
+        <WriteMode>Independent</WriteMode>\
+        <InformationRegisterPeriodicity>Day</InformationRegisterPeriodicity>\
+        </Properties><ChildObjects><Dimension><Properties><Name>Unit</Name></Properties>\
+        </Dimension><Resource><Properties><Name>Price</Name></Properties></Resource>\
+        </ChildObjects></InformationRegister></MetaDataObject>";
+    let fields = table_fields(xml, "InformationRegister", "Rates").unwrap();
+    assert_eq!(
+        fields,
+        BTreeSet::from(["Price", "Unit", "Period"].map(String::from))
+    );
+    let bound = xml.replace("Independent", "RecorderSubordinate");
+    assert!(table_fields(&bound, "InformationRegister", "Rates").is_none());
+
+    let attr = "<MetaDataObject><CommonAttribute><Properties><Name>Region</Name>\
+        <AutoUse>DontUse</AutoUse><Content><xr:Item><xr:Metadata>InformationRegister.Rates\
+        </xr:Metadata><xr:Use>Use</xr:Use></xr:Item></Content>\
+        </Properties></CommonAttribute></MetaDataObject>";
+    let mut index = BTreeMap::new();
+    common_fields(attr, "Region", &mut index).unwrap();
+    assert_eq!(index["InformationRegister.Rates"], ["Region"]);
+    assert!(common_fields(&attr.replace("DontUse", "Unknown"), "Region", &mut index).is_none());
+}
