@@ -162,3 +162,30 @@ fn adopted_form_interceptors_without_a_base_form() {
         "v85_extension_inputs/adopted_form_no_base/input.cfe",
     );
 }
+
+// The outer form and its embedded base must use the same target dialect.
+#[test]
+fn legacy_adopted_form_upgrades_both_levels_for_854() {
+    let scratch = crate::coverage_corpus::TempDirectory::new();
+    let export = crate::coverage_corpus::cf_export(
+        &common::fixture("adopted/form_events/input.cfe"),
+        &scratch.0.join("export"),
+        "2.22",
+    )
+    .unwrap();
+    assert!(export.refusal.is_none(), "{:?}", export.refusal);
+    let form = export
+        .files
+        .iter()
+        .find(|(path, _)| path.ends_with("/Form.xml"))
+        .unwrap()
+        .1;
+    let (outer, base) = std::str::from_utf8(form)
+        .unwrap()
+        .split_once("<BaseForm version=\"2.22\">")
+        .unwrap();
+    for level in [outer, base] {
+        assert!(level.contains("<WindowOpeningMode>DontBlock</WindowOpeningMode>"));
+        assert!(level.contains("<Group>Vertical</Group>"));
+    }
+}
