@@ -115,6 +115,8 @@ fn list_table_stores_defaults_around_its_settings_group() -> Result<()> {
         let parsed = parse_form_body_plain(&body)?;
         let table = only_child(&parsed.layout)?;
         assert!(table.contains(expected));
+        let blob = deflate_raw(body.as_bytes())?;
+        assert!(RootPatchDefaults::read_base(&blob, false)?.empty_group_list);
         let old = compile_native_form_body_ordinary_with_defaults(
             xml.as_bytes(),
             None,
@@ -202,6 +204,43 @@ fn table_defaults_follow_the_standard_command_target() -> Result<()> {
     let xml = dynamic_list_form("", &children);
     let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
     assert!(body.contains(r#",15,{"U"},16,{"N",0},19,{"S",""},20,"#));
+    Ok(())
+}
+
+#[test]
+fn only_main_list_tables_share_form_standard_commands() -> Result<()> {
+    for (root, button, defaults) in [
+        (
+            "",
+            standard_button("Form.StandardCommand.CustomizeForm"),
+            true,
+        ),
+        (
+            "<CommandSet><ExcludedCommand>CustomizeForm</ExcludedCommand></CommandSet>",
+            String::new(),
+            true,
+        ),
+        (
+            r#"<Events><Event name="OnOpen">OpenForm</Event></Events>"#,
+            String::new(),
+            false,
+        ),
+    ] {
+        let children = format!(
+            r#"<ChildItems><Table name="Probe" id="1">{PATH}
+            <TopLevelParent xsi:nil="true"/>{}</Table>{button}</ChildItems>"#,
+            table_services()
+        );
+        let xml = dynamic_list_form(root, &children);
+        let other = xml.replace("<MainAttribute>true</MainAttribute>", "");
+        let stored = r#",15,{"U"},16,{"N",0},19,{"S",""},20,"#;
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        assert_eq!(body.contains(stored), defaults);
+        let blob = deflate_raw(body.as_bytes())?;
+        assert!(RootPatchDefaults::read_base(&blob, false)?.empty_group_list);
+        let secondary = compile_native_form_body_through(other.as_bytes(), None, None, None)?;
+        assert!(!secondary.contains(stored));
+    }
     Ok(())
 }
 

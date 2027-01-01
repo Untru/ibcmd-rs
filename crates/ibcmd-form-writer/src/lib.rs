@@ -4365,7 +4365,7 @@ impl std::error::Error for LegacyFormRoot {}
 
 impl RootPatchDefaults {
     // A stored empty bag is evidence too. Only a fresh ordinary import
-    // derives the missing members from events and excluded commands.
+    // derives missing members from handlers, exclusions and standard commands.
     fn for_new_form(form_xml: &[u8]) -> Self {
         Self {
             new_2_20: form::load_8_5_1::form_root_declares_version(form_xml, "2.20"),
@@ -5562,6 +5562,10 @@ fn native_container_payload(
     }
 }
 
+fn form_standard_command_name(path: &str) -> Option<&str> {
+    path.strip_prefix("Form.StandardCommand.")
+}
+
 fn item_standard_command(path: &str) -> Option<(&str, &str)> {
     path.strip_prefix("Form.Item.")?
         .rsplit_once(".StandardCommand.")
@@ -5591,7 +5595,7 @@ fn native_button_command(
             .ok_or_else(|| anyhow!("a button runs {path}, which the form does not declare"))?;
         return Ok(format!("{{{id},{}}}", native::FORM_COMMAND_NAMESPACE_UUID));
     }
-    if let Some(name) = path.strip_prefix("Form.StandardCommand.") {
+    if let Some(name) = form_standard_command_name(path) {
         let uuid = if main_attribute_class == "cfg:DynamicList" && name == "Delete" {
             // The form itself is filed under the empty name, which no item takes.
             native::dynamic_list_delete_command_uuid(
@@ -5664,6 +5668,35 @@ struct NativeItemTarget {
     main_table_kind: Option<String>,
     /// The item's own `<DataPath>`, which splits `Ungroup` and `Choose`.
     data_path: Option<String>,
+}
+
+/// Resolve commands after visiting the entire tree, since a button may
+/// precede its target. Return whether the main list needs a GroupList
+/// reference. Form handlers alone do not populate the table's defaults.
+fn resolve_new_table_defaults(
+    items: &mut BTreeMap<String, NativeItemTarget>,
+    bindings: &FormXmlBodyProperties,
+    command_targets: &BTreeSet<&str>,
+    form_standard_command: bool,
+) -> bool {
+    let main = bindings
+        .attributes
+        .iter()
+        .find(|attr| attr.main_attribute == Some(true));
+    let mut group_list = form_standard_command;
+    for (name, item) in items {
+        let Some(active) = &mut item.fresh_table_defaults else {
+            continue;
+        };
+        *active |= command_targets.contains(name.as_str());
+        if item.dynamic_list
+            && main.is_some_and(|attr| item.data_path.as_deref() == Some(attr.name.as_str()))
+        {
+            group_list |= *active;
+            *active |= form_standard_command || !bindings.command_set_excluded_commands.is_empty();
+        }
+    }
+    group_list
 }
 
 /// `<ToolTipRepresentation>` as every record writer spells it.
@@ -8340,7 +8373,7 @@ fn format_native_form_body_with_bindings(
     module_text: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
-    defaults: RootPatchDefaults,
+    mut defaults: RootPatchDefaults,
 ) -> Result<String> {
     let blockers = native_form_body_blockers(properties);
     if !blockers.is_empty() {
@@ -8486,6 +8519,7 @@ fn format_native_form_body_with_bindings(
     // uuids of the same command name apart.
     let mut items = BTreeMap::new();
     let mut command_targets = BTreeSet::new();
+    let mut form_standard_command = false;
     let mut stack = bindings
         .child_items
         .iter()
@@ -8498,10 +8532,14 @@ fn format_native_form_body_with_bindings(
         .collect::<Vec<_>>();
     while let Some(item) = stack.pop() {
         if defaults.new_2_20
-            && item.tag == "Button"
-            && let Some((target, _)) = item.command_name.as_deref().and_then(item_standard_command)
+            && ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&item.tag)
+            && let Some(path) = item.command_name.as_deref()
         {
-            command_targets.insert(target);
+            if let Some((target, _)) = item_standard_command(path) {
+                command_targets.insert(target);
+            } else if form_standard_command_name(path).is_some() {
+                form_standard_command = true;
+            }
         }
         // Only an item bound to the list itself shows it: a table on
         // `<list>.SettingsComposer.Settings.Filter` is a plain table (its
@@ -8532,14 +8570,13 @@ fn format_native_form_body_with_bindings(
         );
         stack.extend(item.child_items.iter());
     }
-    // A button can precede its target or live in a different command bar.
-    for name in command_targets {
-        if let Some(active) = items
-            .get_mut(name)
-            .and_then(|t| t.fresh_table_defaults.as_mut())
-        {
-            *active = true;
-        }
+    if defaults.new_2_20 {
+        defaults.empty_group_list = resolve_new_table_defaults(
+            &mut items,
+            bindings,
+            &command_targets,
+            form_standard_command,
+        );
     }
     let main_attribute_class = declared_class;
     // The form's own standard commands ask for its list's main table too.
