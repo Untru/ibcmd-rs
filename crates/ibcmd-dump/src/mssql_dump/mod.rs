@@ -2050,16 +2050,16 @@ fn dump_config_inner(
     // A body can fail after descriptor preflight. Hold both tables and their
     // manifest together until all rows have converted. Profiling writes only
     // its manifest and must never withdraw a source tree.
-    let overwrite = if to_disk
-        && args.overwrite
-        && !profile_indexes_only()
+    let replacing = to_disk && args.overwrite && !profile_indexes_only();
+    let existing_tree = (replacing
+        || (incremental.is_some() && args.collect_all_source_asset_diagnostics && write_manifest))
         && args.output_dir.try_exists()?
         && fs::read_dir(&args.output_dir)
             .with_context(|| format!("cannot read output directory {}", args.output_dir.display()))?
             .next()
             .transpose()?
-            .is_some()
-    {
+            .is_some();
+    let overwrite = if replacing && existing_tree {
         Some(crate::overwrite::Overwrite::prepare(&args.output_dir)?)
     } else {
         None
@@ -2179,21 +2179,6 @@ fn dump_config_inner(
         source_assets.merge(&report.source_assets);
     }
 
-    // Collect-all records both inventories before evaluating the strict gates.
-    let manifest_path = output_dir.join("manifest.json");
-    if write_manifest {
-        let manifest = MssqlDumpManifest {
-            server: args.server.clone(),
-            database: args.database.clone(),
-            source_assets: source_assets.clone(),
-            tables: manifest_tables,
-            subprocess_journal,
-        };
-        let manifest_json = serde_json::to_string_pretty(&manifest)?;
-        fs::write(&manifest_path, manifest_json)
-            .with_context(|| format!("failed to write {}", manifest_path.display()))
-            .map_err(before_publication)?;
-    }
     let checks = if args.collect_all_source_asset_diagnostics {
         let root_metadata_inventory = reports
             .iter()
@@ -2212,19 +2197,34 @@ fn dump_config_inner(
             .context("strict full source asset check failed")
     };
 
-    if let Err(error) = checks {
-        let error = before_publication(error);
-        if overwrite.is_some() && args.collect_all_source_asset_diagnostics && write_manifest {
-            // The stage is discarded. Keep only the candidate manifest beside
-            // the destination, leaving the previous manifest with its tree.
-            let saved = save_candidate_manifest(&args.output_dir, &manifest_path);
+    if write_manifest {
+        let manifest = MssqlDumpManifest {
+            server: args.server.clone(),
+            database: args.database.clone(),
+            source_assets: source_assets.clone(),
+            tables: manifest_tables,
+            subprocess_journal,
+        };
+        let manifest_json = serde_json::to_string_pretty(&manifest)?;
+        // Incremental writes have their own stage. A failed candidate must
+        // never overwrite the manifest of the tree that survived the run.
+        if existing_tree
+            && args.collect_all_source_asset_diagnostics
+            && let Err(error) = checks
+        {
+            let error = before_publication(error);
+            let saved = save_candidate_manifest(&args.output_dir, &manifest_json);
             return Err(match saved {
                 Ok(path) => error.context(format!("Candidate manifest: {}", path.display())),
                 Err(cause) => error.context(format!("Cannot save candidate manifest: {cause:#}")),
             });
         }
-        return Err(error);
+        let manifest_path = output_dir.join("manifest.json");
+        fs::write(&manifest_path, manifest_json)
+            .with_context(|| format!("failed to write {}", manifest_path.display()))
+            .map_err(before_publication)?;
     }
+    checks.map_err(before_publication)?;
     if let Some(stage) = overwrite {
         stage.publish()?;
     }
@@ -2246,7 +2246,7 @@ fn dump_config_inner(
     })
 }
 
-fn save_candidate_manifest(output: &Path, manifest: &Path) -> Result<PathBuf> {
+fn save_candidate_manifest(output: &Path, manifest: &str) -> Result<PathBuf> {
     let output = fs::canonicalize(output)?;
     let dir = output
         .parent()
@@ -2254,7 +2254,7 @@ fn save_candidate_manifest(output: &Path, manifest: &Path) -> Result<PathBuf> {
         .join(format!(".ibcmd-diagnostics-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let path = dir.join("manifest.json");
-    fs::copy(manifest, &path).with_context(|| format!("cannot write {}", path.display()))?;
+    fs::write(&path, manifest).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(path)
 }
 
@@ -7052,7 +7052,8 @@ fn dump_table_rows_streamed(
         table,
         replace_output,
         write_binary_rows,
-        inflate,
+        // Staged writes create their own folders on publication.
+        inflate && incremental.is_none(),
         extract_module_text,
     )?;
     let mut fetch_batch = |chunk: &[String], timings: &mut MssqlDumpTimingReport| {
@@ -7308,7 +7309,7 @@ fn dump_table_rows_streamed(
             }
         }
     }
-    if !failed_rows.is_empty() && (!collect_all_source_asset_diagnostics || incremental.is_some()) {
+    if !failed_rows.is_empty() && !collect_all_source_asset_diagnostics {
         let messages = failed_rows
             .iter()
             .map(|row| row.message.as_str())
@@ -7375,6 +7376,7 @@ fn dump_table_rows_streamed(
     }
 
     let removed_files = publication
+        .filter(|_| failed_rows.is_empty())
         .map(|publication| output.publish(publication))
         .transpose()?
         .unwrap_or_default();
