@@ -33034,22 +33034,7 @@ fn format_form_body_open_xml_with_dcs_profiles(
     // `MobileDeviceCommandBarContent` (1), `CommandBarLocation` (14),
     // `VerticalScroll` (20) and `Customizable` (2), with no counter-example.
     append_form_document_properties_xml(&mut xml, properties);
-    // The isolated XML 2.20 folder variant places Scale before folder usage.
-    // Keep the existing position after the report settings on other forms.
-    let emit_scale = |xml: &mut String| {
-        if let Some(value) = &properties.scale {
-            ibcmd_form_schema::FormScalarXmlProperty::Scale.emit(
-                xml,
-                "\t",
-                &escape_xml_text(value),
-            );
-        }
-    };
-    let scale_before_usage =
-        properties.use_for_folders_and_items.is_some() && !properties.use_for_folders_and_items_nil;
-    if scale_before_usage {
-        emit_scale(&mut xml);
-    }
+    let usage_start = xml.len();
     // `ShowTitle` precedes `UseForFoldersAndItems` in the native tree (1
     // co-occurrence, no counter-example).
     if properties.use_for_folders_and_items_nil {
@@ -33060,6 +33045,7 @@ fn format_form_body_open_xml_with_dcs_profiles(
             escape_xml_text(value)
         ));
     }
+    let usage_end = xml.len();
     if let Some(value) = &properties.report_result {
         let xsi_type = value
             .xsi_type
@@ -33141,8 +33127,21 @@ fn format_form_body_open_xml_with_dcs_profiles(
             escape_xml_text(value)
         ));
     }
-    if !scale_before_usage {
-        emit_scale(&mut xml);
+    if let Some(value) = &properties.scale {
+        // Both XML 2.20 contrasts put Scale before a non-nil folder usage
+        // immediately followed by the collections. Keep the original trailing
+        // position when report settings or GroupList intervene.
+        let mut scale = String::new();
+        ibcmd_form_schema::FormScalarXmlProperty::Scale.emit(
+            &mut scale,
+            "\t",
+            &escape_xml_text(value),
+        );
+        if usage_end == xml.len() && !properties.use_for_folders_and_items_nil {
+            xml.insert_str(usage_start, &scale);
+        } else {
+            xml.push_str(&scale);
+        }
     }
     if let Some(command_bar) = auto_command_bar {
         let display_importance = command_bar

@@ -533,3 +533,22 @@ fn refused_overlays_report_the_unapplied_property() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn isolated_table_settings_require_a_declared_non_list_attribute() -> Result<()> {
+    let mut item = xml_item("Table", "AutoRefresh", "true")?;
+    item.data_path = Some("Rows".into());
+    let form = parse_writable_form(
+        br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">
+        <Attributes><Attribute name="Rows" id="7"><Type><v8:Type>cfg:CatalogObject.Example</v8:Type></Type></Attribute></Attributes></Form>"#,
+    )?;
+    let items = BTreeMap::new();
+    let bag = native_table_property_bag(&item, &items, &form.attributes)?;
+    assert_eq!(bag, [("5", r#"{"B",1}"#.to_string())]);
+    let duplicate = [form.attributes[0].clone(), form.attributes[0].clone()];
+    for attrs in [&[][..], &duplicate[..]] {
+        let bag = native_table_property_bag(&item, &items, attrs)?;
+        assert!(bag.iter().any(|(key, _)| *key == "20"));
+    }
+    Ok(())
+}

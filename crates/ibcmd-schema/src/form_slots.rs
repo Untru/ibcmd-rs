@@ -172,6 +172,12 @@ fn bindings(tag: &str, reader: bool) -> &'static [(&'static str, &'static Proper
         .map_or(&[], Vec::as_slice)
 }
 
+/// A local scalar or generated object declaration rules out an inherited
+/// DynamicList. Type sets, opaque ids and unknown aliases cannot establish it.
+pub fn plain_table_attribute(types: &[String]) -> bool {
+    matches!(types, [ty] if ty.starts_with("xs:") || crate::parse_generated_metadata_owner(ty).is_some())
+}
+
 /// Explicitly refuse native-only bindings on the stored-template route.
 pub fn requires_native_writer(tag: &str, name: &str, top_level: bool) -> bool {
     match (tag, name) {

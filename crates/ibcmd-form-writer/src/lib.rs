@@ -3615,7 +3615,7 @@ fn format_native_table_record(
     })
     .ok_or_else(|| anyhow!("<Table> names a spelling the tail writer cannot place"))?;
 
-    let mut bag = native_table_property_bag(item, items, source)?;
+    let mut bag = native_table_property_bag(item, items, data_paths.attributes)?;
     if nested_in_gantt_chart {
         bag.retain(|(key, value)| !(*key == "19" && value == "{\"S\",\"\"}"));
     }
@@ -4477,9 +4477,19 @@ fn form_slots_for_table_bag(item: &FormXmlChildItem) -> impl Iterator<Item = Str
 fn native_table_property_bag(
     item: &FormXmlChildItem,
     items: &BTreeMap<String, NativeItemTarget>,
-    source: Option<&dyn MetadataSource>,
+    attributes: &[FormXmlAttribute],
 ) -> Result<Vec<(&'static str, String)>> {
-    let _ = source;
+    // A path alone can refer to an inherited list. Only one concrete local
+    // declaration can establish that the isolated-key contrasts apply.
+    let plain_attribute = item.data_path.as_deref().is_some_and(|path| {
+        let mut matches = attributes.iter().filter(|attr| attr.name == path.trim());
+        let Some(attr) = matches.next() else {
+            return false;
+        };
+        matches.next().is_none()
+            && attr.type_sets.is_empty()
+            && ibcmd_schema::form_slots::plain_table_attribute(&attr.types)
+    });
     let scalar = |name: &str| item.scalars.get(name).map(String::as_str);
     let flag = |name: &str, default: bool| {
         format!(
@@ -4580,7 +4590,7 @@ fn native_table_property_bag(
         // Outside a dynamic list the platform also writes isolated keys
         // 5, 6 and 14. Do not synthesize the other dynamic-list settings.
         if !bound_to_list
-            && item.data_path.is_some()
+            && plain_attribute
             && item.period.is_none()
             && item.top_level_parent_nil.is_none()
             && item.row_filter_nil.is_none()
@@ -4628,9 +4638,9 @@ fn native_table_property_bag(
             bag.push(("13", "{\"U\"}".to_string()));
         }
         if item.allow_getting_current_row_url.is_some() {
-            if !bag.is_empty() || item.row_picture_data_path.is_some() {
+            if !plain_attribute || !bag.is_empty() || item.row_picture_data_path.is_some() {
                 return Err(anyhow!(
-                    "unsupported mixed Table.AllowGettingCurrentRowURL bag"
+                    "unsupported Table.AllowGettingCurrentRowURL binding or mixed bag"
                 ));
             }
             bag.push((
@@ -27496,7 +27506,7 @@ mod tests {
                 let bag = super::native_table_property_bag(
                     &properties.child_items[0],
                     &Default::default(),
-                    None,
+                    &[],
                 );
                 if valid {
                     assert!(bag?.contains(&(key, r#"{"U"}"#.to_owned())));
@@ -27516,7 +27526,7 @@ mod tests {
         let mut props = super::parse_form_xml_body_properties(xml.as_bytes())?;
         let item = &mut props.child_items[0];
         let period = super::TableBagKey::Period.key();
-        let bag = super::native_table_property_bag(item, &Default::default(), None)?;
+        let bag = super::native_table_property_bag(item, &Default::default(), &[])?;
         assert!(!bag.iter().any(|(key, _)| *key == period));
 
         item.period = Some(super::FormXmlTablePeriod {
@@ -27524,7 +27534,7 @@ mod tests {
             start_date: Some("20250101000000".into()),
             end_date: Some("20250131235959".into()),
         });
-        let explicit = super::native_table_property_bag(item, &Default::default(), None)?;
+        let explicit = super::native_table_property_bag(item, &Default::default(), &[])?;
         assert!(explicit.contains(&(
             period,
             format!(
