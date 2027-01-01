@@ -604,6 +604,55 @@ fn unowned_export_leftovers_warn_without_blocking_a_healthy_tree() {
 }
 
 #[test]
+fn overwrite_warns_and_preserves_an_unverified_export_temporary_file() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("base.cf");
+    let tree = temp.0.join("out");
+    fs::write(&input, archive("Example", false)).unwrap();
+    fs::create_dir(&tree).unwrap();
+    let name = format!(".ibcmd-export-{CONFIG}.tmp");
+    let leftover = tree.join(&name);
+    fs::write(&leftover, b"unknown owner").unwrap();
+    assert!(!run(&input, &tree, "2.20", &[]).status.success());
+
+    for _ in 0..2 {
+        fs::write(tree.join("stale"), b"old").unwrap();
+        let output = run(&input, &tree, "2.20", &["--overwrite"]);
+        let warning = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            warning.contains("warning") && warning.contains(&name),
+            "{warning}"
+        );
+        success(output);
+        assert_eq!(fs::read(&leftover).unwrap(), b"unknown owner");
+        assert!(tree.join("Configuration.xml").is_file());
+        assert!(!tree.join("stale").exists());
+    }
+}
+
+#[test]
+fn overwrite_still_refuses_unexpected_entries_with_the_export_prefix() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("base.cf");
+    fs::write(&input, archive("Example", false)).unwrap();
+    for directory in [false, true] {
+        let tree = temp.0.join(format!("out-{directory}"));
+        fs::create_dir(&tree).unwrap();
+        if directory {
+            let path = tree.join(format!(".ibcmd-export-{CONFIG}.tmp"));
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("personal"), b"keep").unwrap();
+        } else {
+            fs::write(tree.join(".ibcmd-export-personal.tmp"), b"keep").unwrap();
+        }
+        let before = common::files(&tree);
+        let output = run(&input, &tree, "2.20", &["--overwrite"]);
+        assert!(!output.status.success());
+        assert_eq!(common::files(&tree), before);
+    }
+}
+
+#[test]
 fn interrupted_overwrite_blocks_the_same_input_fast_path_and_preserves_recovery_data() {
     let temp = TempDirectory::new();
     let input = temp.0.join("base.cf");

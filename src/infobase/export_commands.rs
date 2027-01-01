@@ -164,6 +164,8 @@ impl ObjectSink {
         use crate::mssql_dump::incremental::{CONFIG_DUMP_INFO, SyncPublication};
 
         let files = self.files.lock().unwrap_or_else(|error| error.into_inner());
+        // Object selections have no inventory to trigger the sync guard.
+        ibcmd_xml::source_tree::check_overwrite(&self.root)?;
         // Check the complete set before replacing even its first file.
         for relative in files.iter() {
             let path = self.root.join(relative);
@@ -253,6 +255,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         std::env::current_dir()?.join(&args.output_dir)
     };
     validate_unlinked_path(&root)?;
+    ibcmd_xml::source_tree::check_overwrite(&root)?;
     if let Some(extension) = args.extension.as_deref() {
         return extension_objects(args, extension, &root, names, recursive);
     }

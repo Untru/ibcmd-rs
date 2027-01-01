@@ -139,6 +139,10 @@ pub(crate) fn validate_archive_destination(path: &Path) -> Result<PathBuf> {
             path.display()
         );
     }
+    let parent = absolute
+        .parent()
+        .context("archive destination has no parent")?;
+    ibcmd_xml::source_tree::check_overwrite(parent)?;
     Ok(absolute)
 }
 
