@@ -1510,6 +1510,29 @@ pub fn export_extension_entries_with_base_to_source(
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<BaseIndexProvider>,
 ) -> Result<StorageImageSourceExportReport> {
+    export_extension_entries_after_validation(
+        source_profile,
+        entries,
+        output_dir,
+        overwrite,
+        source_version,
+        base_provider,
+        || Ok(()),
+    )
+}
+
+/// Let the caller create and lock a new destination only after the complete
+/// manifest passes, without hashing the packed payloads a second time.
+#[doc(hidden)]
+pub fn export_extension_entries_after_validation(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    base_provider: Option<BaseIndexProvider>,
+    prepare_output: impl FnOnce() -> Result<()>,
+) -> Result<StorageImageSourceExportReport> {
     use std::collections::BTreeSet;
     let physical_entries = entries.len();
     let mut names = BTreeMap::new();
@@ -1547,6 +1570,7 @@ pub fn export_extension_entries_with_base_to_source(
         }
     }
     drop(names);
+    prepare_output()?;
     let records = entries
         .into_iter()
         .filter(|(name, _)| name != "configinfo")
