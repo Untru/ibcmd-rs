@@ -36,7 +36,7 @@ use ibcmd_ir::xml_codec::{decode_metadata_xml_with_resolver, encode_metadata_xml
 use ibcmd_restructure::brace::{Brace, parse_row, serialize_row};
 
 fn xml_header(version: &str) -> String {
-    let pal = if version == "2.21" {
+    let pal = if matches!(version, "2.21" | "2.22") {
         "xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" "
     } else {
         ""
@@ -1014,6 +1014,102 @@ fn catalog_scalar_presence_survives_designer_projection() {
             }
         }
     }
+}
+
+#[test]
+fn catalog_attribute_binary_storage_tail_round_trips() -> anyhow::Result<()> {
+    for &profile in ProfileId::ALL {
+        check_catalog_storage_tail(profile)?;
+    }
+    Ok(())
+}
+
+fn check_catalog_storage_tail(profile: ProfileId) -> anyhow::Result<()> {
+    use ibcmd_format_schema::basic_register::F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD;
+    use ibcmd_ir::db_object_codec::{encode_attribute_item, resolve_indexed_fields};
+
+    let resolver = demo_resolver();
+    let history = "\t\t\t\t\t<DataHistory>Use</DataHistory>";
+    for (tag, value, mode, target) in [
+        (
+            "BinaryDataStorageLocationUse",
+            "DontUse",
+            1,
+            Brace::nil_uuid(),
+        ),
+        (
+            "BinaryDataStorageLocationUseField",
+            "Catalog.DemoGroups",
+            0,
+            Brace::uuid("10000000-0000-4000-8000-000000000099"),
+        ),
+    ] {
+        let xml = make_catalog_xml(profile.xml_version()).replacen(
+            history,
+            &format!("{history}\r\n\t\t\t\t\t<{tag}>{value}</{tag}>"),
+            1,
+        );
+        let object = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::Catalog,
+            profile,
+            true,
+            &resolver,
+        )?;
+        let mut row = encode_catalog_row(&object, profile, DbWriteCompat::Modern8_3_27, &resolver)?;
+        let mut decoded = decode_catalog_row(&row, profile, &BeforeFieldIndex)?;
+        let index = decoded
+            .children
+            .iter()
+            .position(|c| c.kind == ObjectKind::CatalogAttribute)
+            .unwrap();
+        let reference = decoded.children[index].get(F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD);
+        if target == Brace::nil_uuid() {
+            assert_eq!(reference, Some(&IrValue::Ref(String::new())));
+        } else {
+            assert!(matches!(reference, Some(IrValue::Pending(_))));
+        }
+        resolve_indexed_fields(&mut decoded, &resolver)?;
+        let mdo = ibcmd_ir::edt_codec::encode_edt_mdo_with_resolver(&decoded, profile, &resolver)?;
+        if mode == 0 {
+            assert!(!mdo.contains("<binaryDataStorageLocationUse>"));
+        } else {
+            assert!(
+                mdo.contains(
+                    "<binaryDataStorageLocationUse>DontUse</binaryDataStorageLocationUse>"
+                )
+            );
+        }
+        let error = encode_attribute_item(
+            &decoded.children[index],
+            profile,
+            DbWriteCompat::Legacy8_3_24,
+            &resolver,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("SkuCode: binary storage settings require a modern attribute wrapper")
+        );
+        assert_eq!(
+            encode_metadata_xml_with_resolver(&decoded, profile, &resolver)?,
+            xml
+        );
+        let collection = row
+            .as_list_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c.at(&[0]).and_then(Brace::as_atom) == Some(catalog::CATALOG_ATTRIBUTE_CLASS))
+            .unwrap();
+        let wrapper = &mut collection.as_list_mut().unwrap()[2].as_list_mut().unwrap()[0];
+        assert_eq!(wrapper.at(&[6]), Some(&Brace::num(mode)));
+        assert_eq!(wrapper.at(&[7, 0]), Some(&Brace::num(1)));
+        assert_eq!(wrapper.at(&[7, 1]), Some(&target));
+        wrapper.as_list_mut().unwrap()[7] = parse_row(b"{0,00000000-0000-0000-0000-000000000000}")?;
+        assert!(decode_catalog_row(&row, profile, &resolver).is_err());
+    }
+    Ok(())
 }
 
 #[test]

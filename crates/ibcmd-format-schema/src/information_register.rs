@@ -34,8 +34,9 @@ use crate::basic_feature::{
 use crate::basic_form::INFORMATION_REGISTER_FORM_CLASS;
 use crate::basic_register::{
     BINARY_DATA_STORAGE_LOCATION_USE_FIELD, EDIT_TYPE_FIELD, EXTENDED_RECORD_PRESENTATION_FIELD,
-    F_BINARY_DATA_STORAGE_LOCATION_USE, F_DENY_INCOMPLETE_VALUES, F_EDIT_TYPE,
-    F_EXTENDED_RECORD_PRESENTATION, F_RECORD_PRESENTATION, RECORD_PRESENTATION_FIELD,
+    F_BINARY_DATA_STORAGE_LOCATION_USE, F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
+    F_DENY_INCOMPLETE_VALUES, F_EDIT_TYPE, F_EXTENDED_RECORD_PRESENTATION, F_RECORD_PRESENTATION,
+    RECORD_PRESENTATION_FIELD, STORAGE_LOCATION_REFERENCE,
 };
 use crate::common_command::INFORMATION_REGISTER_COMMAND_CLASS;
 use crate::md_object::{
@@ -436,6 +437,7 @@ const IR_RESOURCE_OWN_FIELDS: &[FieldSpec] = &[
     CHOICE_HISTORY_ON_INPUT_FIELD,
     INDEXING_FIELD,
     BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
+    STORAGE_LOCATION_REFERENCE,
 ];
 
 const IR_ATTRIBUTE_OWN_FIELDS: &[FieldSpec] = &[
@@ -477,7 +479,7 @@ const IR_DIMENSION_OWN_FIELDS: &[FieldSpec] = &[
     ),
 ];
 
-const IR_RESOURCE_ATTR_XML_ORDER: &[FieldId] = &[
+const IR_RESOURCE_XML_ORDER: &[FieldId] = &[
     F_OBJECT_BELONGING,
     F_NAME,
     F_SYNONYM,
@@ -509,7 +511,11 @@ const IR_RESOURCE_ATTR_XML_ORDER: &[FieldId] = &[
     F_FEATURE_FULL_TEXT_SEARCH,
     F_DATA_HISTORY,
     F_BINARY_DATA_STORAGE_LOCATION_USE,
+    F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
 ];
+
+// Only Resource has a measured non-nil reference in the last wrapper slot.
+const IR_ATTRIBUTE_XML_ORDER: &[FieldId] = IR_RESOURCE_XML_ORDER.split_last().unwrap().1;
 
 const IR_DIMENSION_XML_ORDER: &[FieldId] = &[
     F_OBJECT_BELONGING,
@@ -557,7 +563,7 @@ pub const INFORMATION_REGISTER_RESOURCE: ClassSchema = ClassSchema {
     transient: &[],
     produced_types: &[],
     inline_children: &[],
-    xml_order: Some(IR_RESOURCE_ATTR_XML_ORDER),
+    xml_order: Some(IR_RESOURCE_XML_ORDER),
     edt_order: None,
 };
 
@@ -570,7 +576,7 @@ pub const INFORMATION_REGISTER_ATTRIBUTE: ClassSchema = ClassSchema {
     transient: &[],
     produced_types: &[],
     inline_children: &[],
-    xml_order: Some(IR_RESOURCE_ATTR_XML_ORDER),
+    xml_order: Some(IR_ATTRIBUTE_XML_ORDER),
     edt_order: None,
 };
 
@@ -590,6 +596,16 @@ pub const INFORMATION_REGISTER_DIMENSION: ClassSchema = ClassSchema {
 // ---------------------------------------------------------------------------
 // Child wrapper revisions (modern 8.3.25+ and historical)
 // ---------------------------------------------------------------------------
+
+const IR_RESOURCE_MODERN_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::AttributeBody,
+    SlotAccounting::Field(F_INDEXING),
+    SlotAccounting::Field(F_FEATURE_FULL_TEXT_SEARCH),
+    SlotAccounting::Field(F_DATA_HISTORY),
+    SlotAccounting::Field(F_BINARY_DATA_STORAGE_LOCATION_USE),
+    SlotAccounting::Field(F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD),
+];
 
 const IR_PLAIN_MODERN_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::RevisionTag,
@@ -622,7 +638,7 @@ pub const RESOURCE_REVISIONS: &[RevisionSpec] = &[
     RevisionSpec {
         revision_tag: "8",
         arity: 7,
-        slots: IR_PLAIN_MODERN_SLOTS,
+        slots: IR_RESOURCE_MODERN_SLOTS,
     },
     RevisionSpec {
         revision_tag: "7",

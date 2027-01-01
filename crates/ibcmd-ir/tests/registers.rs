@@ -93,6 +93,158 @@ fn round_trip(
 }
 
 #[test]
+fn resource_binary_storage_field_is_a_wrapped_reference() -> Result<()> {
+    for &profile in ProfileId::ALL {
+        check_resource_storage_field(profile)?;
+    }
+    Ok(())
+}
+
+fn check_resource_storage_field(profile: ProfileId) -> Result<()> {
+    let mut resolver = MapResolver::default();
+    let target = "InformationRegister.Other";
+    resolver.insert(target, id(42));
+    let mut register = descriptor(Kind::InformationRegister, 1, profile)?;
+    register
+        .children
+        .push(descriptor(Kind::InformationRegisterResource, 2, profile)?);
+    let spec = db_wire_spec(register.kind).unwrap();
+    let mut row = encode_db_object_row(
+        &register,
+        spec,
+        profile,
+        DbWriteCompat::Modern8_3_27,
+        &resolver,
+    )?;
+    let resources = row
+        .as_list_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|c| {
+            c.at(&[0]).and_then(Brace::as_atom) == Some(info::INFORMATION_REGISTER_RESOURCE_CLASS)
+        })
+        .unwrap();
+    let wrapper = &mut resources.as_list_mut().unwrap()[2].as_list_mut().unwrap()[0];
+    wrapper.as_list_mut().unwrap()[6] = Brace::List(vec![Brace::num(1), Brace::uuid(&id(42))]);
+    let mut conflicting = wrapper.clone();
+    conflicting.as_list_mut().unwrap()[5] = Brace::num(1);
+    let decoded = decode_db_object_row(&row, spec, profile, &resolver)?;
+    let error = ibcmd_ir::db_object_codec::encode_attribute_item(
+        &decoded.children[0],
+        profile,
+        DbWriteCompat::Legacy8_3_24,
+        &resolver,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Example2: binary storage settings require a modern attribute wrapper")
+    );
+    let (rebuilt, xml) = round_trip(&decoded, profile, &resolver)?;
+    assert!(xml.contains(&format!(
+        "<BinaryDataStorageLocationUseField>{target}</BinaryDataStorageLocationUseField>"
+    )));
+    assert!(!xml.contains("<BinaryDataStorageLocationUse>"));
+    assert_eq!(rebuilt, row);
+    let mut resource = decoded.children[0].clone();
+    resource.set(
+        basic_register::F_BINARY_DATA_STORAGE_LOCATION_USE,
+        IrValue::Enum(Some("DontUse".into())),
+    );
+    let error = ibcmd_ir::db_object_codec::encode_attribute_item(
+        &resource,
+        profile,
+        DbWriteCompat::Modern8_3_27,
+        &resolver,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("unmeasured binary storage"));
+    let item = Brace::list(vec![conflicting, Brace::num(0)]);
+    let owner = ibcmd_ir::typed_value::OwnerContext {
+        kind: "InformationRegister",
+        full_name: "InformationRegister.Example1",
+    };
+    let error = ibcmd_ir::db_object_codec::decode_attribute_item(
+        &item,
+        resource.kind,
+        profile,
+        owner,
+        &resolver,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("unmeasured binary storage"));
+    Ok(())
+}
+
+#[test]
+fn chart_and_register_attributes_keep_the_reserved_reference() -> Result<()> {
+    use ibcmd_ir::db_object_codec::{decode_attribute_item, encode_attribute_item};
+    use ibcmd_ir::typed_value::OwnerContext;
+
+    let resolver = MapResolver::default();
+    for &profile in ProfileId::ALL {
+        for (kind, parent, tag, arity) in [
+            (
+                Kind::ChartOfCharacteristicTypesAttribute,
+                "ChartOfCharacteristicTypes",
+                3,
+                8,
+            ),
+            (
+                Kind::InformationRegisterAttribute,
+                "InformationRegister",
+                5,
+                7,
+            ),
+        ] {
+            let full_name = format!("{parent}.Sample");
+            let owner = OwnerContext {
+                kind: parent,
+                full_name: &full_name,
+            };
+            let encode = |field: &IrObject| {
+                encode_attribute_item(field, profile, DbWriteCompat::Modern8_3_27, &resolver)
+            };
+            let mut row = encode(&descriptor(kind, 2, profile)?)?;
+            let wrapper = row.at(&[0]).unwrap().as_list().unwrap();
+            assert_eq!(wrapper.len(), arity);
+            assert_eq!(wrapper[0], Brace::num(tag));
+            assert_eq!(wrapper[arity - 2], Brace::num(0));
+            assert_eq!(
+                wrapper[arity - 1],
+                Brace::list(vec![Brace::num(1), Brace::nil_uuid()])
+            );
+            let decoded = decode_attribute_item(&row, kind, profile, owner, &resolver)?;
+            assert_eq!(encode(&decoded)?, row);
+            let wrapper = row.as_list_mut().unwrap()[0].as_list_mut().unwrap();
+            wrapper[arity - 1] = Brace::list(vec![Brace::num(1), Brace::uuid(&id(42))]);
+            let err = decode_attribute_item(&row, kind, profile, owner, &resolver).unwrap_err();
+            assert!(err.to_string().contains("wrapper slot"));
+            if kind == Kind::ChartOfCharacteristicTypesAttribute {
+                let wrapper = row.as_list_mut().unwrap()[0].as_list_mut().unwrap();
+                wrapper[arity - 1] = Brace::list(vec![Brace::num(1), Brace::nil_uuid()]);
+                wrapper[arity - 2] = Brace::num(1);
+                assert!(decode_attribute_item(&row, kind, profile, owner, &resolver).is_err());
+            } else {
+                let short = |field: &IrObject| {
+                    encode_attribute_item(field, profile, DbWriteCompat::Legacy8_3_24, &resolver)
+                };
+                short(&decoded)?;
+                let mut explicit = decoded;
+                explicit.set(
+                    basic_register::F_BINARY_DATA_STORAGE_LOCATION_USE,
+                    IrValue::Enum(Some("DontUse".into())),
+                );
+                let error = short(&explicit).unwrap_err().to_string();
+                assert!(error.contains("modern attribute wrapper"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn information_register_adoption_storage_and_filter() -> Result<()> {
     for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
         let resolver = MapResolver::default();

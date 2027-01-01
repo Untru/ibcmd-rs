@@ -523,6 +523,9 @@ pub(crate) fn decode_field_value(
                 bail!("{label}: wrapped design-time ref must be {{1, <uuid>}}");
             }
             let uuid = as_atom(&items[1], label)?.to_ascii_lowercase();
+            if !is_uuid(&uuid) {
+                bail!("{label}: invalid wrapped design-time reference UUID");
+            }
             let name = crate::typed_value::resolve_name_or_raw(&uuid, resolver)?;
             if !name.is_empty()
                 && !is_uuid(&name)
@@ -600,7 +603,7 @@ pub(crate) fn decode_field_value(
     }
 }
 
-fn encode_field_value(
+pub(crate) fn encode_field_value(
     value: &IrValue,
     kind: ValueKind,
     profile: ProfileId,

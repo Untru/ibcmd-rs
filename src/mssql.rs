@@ -2650,6 +2650,36 @@ pub(crate) fn compile_dcs_template_body(
     }
 }
 
+// 2.20 can store an ActiveDocument declaration without a body row. Any
+// companion file still needs a codec, including files with unknown names.
+fn is_bodyless_active_document(
+    xml_path: &Path,
+    xml: &[u8],
+    template_type: &str,
+    source: Option<&MetadataSourceContext>,
+) -> Result<bool> {
+    if template_type != "ActiveDocument"
+        || source_xml_version_from_bytes(xml)?.as_deref() != Some("2.20")
+    {
+        return Ok(false);
+    }
+    if let Some(tree) = source.and_then(MetadataSourceContext::original_source) {
+        let relative = xml_path.strip_prefix(tree.canonical_root())?;
+        let companions = relative.with_extension("");
+        let mut found = false;
+        for (path, _) in tree.original_digests().context("missing template census")? {
+            let path = Path::new(path);
+            if path.starts_with(&companions) {
+                return Ok(false);
+            }
+            found |= path == relative;
+        }
+        return Ok(found);
+    }
+    Ok(fs::symlink_metadata(xml_path.with_extension(""))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+}
+
 fn template_bootstrap_rows(
     source_root: &Path,
     source_context: &MetadataSourceContext,
@@ -2661,6 +2691,9 @@ fn template_bootstrap_rows(
     let Some(template_type) = parse_template_type_from_xml(xml)? else {
         return Ok(Vec::new());
     };
+    if is_bodyless_active_document(xml_path, xml, &template_type, Some(source_context))? {
+        return Ok(Vec::new());
+    }
     let mut rows = Vec::new();
     let kind = match TemplateKind::parse(&template_type) {
         Ok(kind) => kind,
@@ -4315,15 +4348,17 @@ fn stage_source_objects_patch(
         && !plan.changed.is_empty()
         && !args.source_root.join("Configuration.xml").try_exists()?;
     let can_build = overriding && !verify_sparse_patch;
-    let leave_to_the_build =
-        |xml: &PathBuf| plan.is_added(&source_relative_path(&args.source_root, xml));
-    let metadata_xmls = metadata_xmls
-        .into_iter()
-        .filter(|xml| !leave_to_the_build(xml))
-        .collect::<Vec<_>>();
+    let metadata_xmls = metadata_patch_candidates(
+        &sql,
+        &args.database,
+        &args.source_root,
+        &source,
+        &plan,
+        metadata_xmls,
+    )?;
     let common_module_xmls = common_module_xmls
         .into_iter()
-        .filter(|xml| !leave_to_the_build(xml))
+        .filter(|xml| !plan.is_added(&source_relative_path(&args.source_root, xml)))
         .collect::<Vec<_>>();
     // A bulk stage reads the base rows it patches in one pass (in slices on
     // several connections; one bcp query with --sqlcmd) instead of one query
@@ -6198,6 +6233,66 @@ fn prepare_raw_deflated_body_row(
     Ok(vec![compiled_entry_body(entry, body_path, label)?])
 }
 
+// New descriptors bypass the patch loop and are compiled without target rows.
+// Existing templates get their body check only if the delta selects them.
+fn metadata_patch_candidates(
+    sql: &SqlExec,
+    database: &str,
+    root: &Path,
+    source: &MetadataSourceContext,
+    plan: &override_stage::Plan,
+    descriptors: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    let (added, candidates): (Vec<_>, Vec<_>) = descriptors
+        .into_iter()
+        .partition(|xml| plan.is_added(&source_relative_path(root, xml)));
+    check_active_document_targets(sql, database, &added, Some(source))?;
+    Ok(candidates)
+}
+
+fn check_active_document_targets(
+    sql: &SqlExec,
+    database: &str,
+    descriptors: &[PathBuf],
+    source: Option<&MetadataSourceContext>,
+) -> Result<()> {
+    for path in descriptors {
+        let folder = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str());
+        if !folder.is_some_and(|s| {
+            s.eq_ignore_ascii_case("Templates") || s.eq_ignore_ascii_case("CommonTemplates")
+        }) {
+            continue;
+        }
+        let xml = read_stage_source(source, path)?;
+        if parse_template_type_from_xml(&xml)?.as_deref() != Some("ActiveDocument") {
+            continue;
+        }
+        let properties = parse_simple_metadata_xml_properties(&xml)?;
+        if !is_bodyless_active_document(path, &xml, "ActiveDocument", source)? {
+            bail!(
+                "unsupported Template body: ActiveDocument {} requires a 2.20 declaration without companion files",
+                properties.uuid
+            );
+        }
+        ensure_active_document_target_empty(sql, database, &properties.uuid)?;
+    }
+    Ok(())
+}
+
+fn ensure_active_document_target_empty(sql: &SqlExec, database: &str, uuid: &str) -> Result<()> {
+    let body = format!("{uuid}.0");
+    if read_config_blob(sql, database, &body)
+        .with_context(|| format!("cannot check target ActiveDocument body {body}"))?
+        .is_some()
+    {
+        bail!("cannot import a declaration-only ActiveDocument over existing target body {body}");
+    }
+    Ok(())
+}
+
 fn prepare_template_body_row(
     sql: &SqlExec,
     database: &str,
@@ -6211,6 +6306,12 @@ fn prepare_template_body_row(
         return Ok(Vec::new());
     };
     ensure_template_axes(axes)?;
+    if is_bodyless_active_document(xml_path, xml, &template_type, source)? {
+        if !base_free(sql) {
+            ensure_active_document_target_empty(sql, database, &properties.uuid)?;
+        }
+        return Ok(Vec::new());
+    }
     let kind = TemplateKind::parse(&template_type)
         .map_err(|error| anyhow!("unsupported Template body: {error}"))?;
     match kind {
@@ -15876,6 +15977,210 @@ mod tests {
         );
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+    }
+
+    #[test]
+    fn active_document_patch_preserves_unselected_rows_and_checks_writes() {
+        let root = std::env::temp_dir().join(format!("ibcmd-rs-active-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let relative = "CommonTemplates/Sample.xml";
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let id = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
+        let body = format!("{id}.0");
+        let database = "missing-database";
+        for (version, stored) in [
+            ("2.20", true),
+            ("2.20", false),
+            ("2.21", true),
+            ("2.21", false),
+        ] {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><CommonTemplate uuid="{id}"><Properties>
+                <Name>Sample</Name><TemplateType>ActiveDocument</TemplateType>
+                </Properties></CommonTemplate></MetaDataObject>"#
+            );
+            fs::write(&path, &xml).unwrap();
+            let source = MetadataSourceContext::new(root.clone());
+            let mut rows = std::collections::HashMap::new();
+            if stored {
+                rows.insert(body.clone(), vec![1, 2, 3]);
+            }
+            super::offline_compile::with_test_rows(&root, rows, |sql| {
+                let candidates = |plan: &super::override_stage::Plan| {
+                    super::metadata_patch_candidates(
+                        sql,
+                        database,
+                        &root,
+                        &source,
+                        plan,
+                        vec![path.clone()],
+                    )
+                };
+                let mut plan = super::override_stage::Plan::default();
+                let paths = candidates(&plan).unwrap();
+                assert_eq!(paths.as_slice(), std::slice::from_ref(&path));
+                let prepares = |difference: &str| {
+                    use super::stage_guard::{Difference, FileDifference, TargetComparison};
+                    let comparison = TargetComparison {
+                        differences: vec![FileDifference {
+                            path: difference.into(),
+                            difference: Difference::Changed { leaves: vec![] },
+                        }],
+                        compared: 3,
+                        identical: 2,
+                        seconds: 0.0,
+                    };
+                    let mut overrides = super::override_stage::Plan::default();
+                    overrides.changed.push((id.into(), relative.into()));
+                    let super::delta_stage::Outcome::Active(delta) =
+                        super::delta_stage::plan_for_comparison(
+                            &root,
+                            &[&paths[0], &root.join("CommonModules/Edit.xml")],
+                            &mut overrides,
+                            &Default::default(),
+                            comparison,
+                        )
+                        .unwrap()
+                    else {
+                        panic!("both files have an owner");
+                    };
+                    assert_eq!(overrides.changed.is_empty(), difference != relative);
+                    delta.prepares(&root, &paths[0])
+                };
+                assert!(!prepares("CommonModules/Edit/Ext/Module.bsl"));
+                assert_eq!(
+                    super::read_config_blob(sql, database, &body).unwrap(),
+                    stored.then(|| vec![1, 2, 3])
+                );
+
+                assert!(prepares(relative));
+                let patch = super::prepare_template_body_row(
+                    sql,
+                    database,
+                    &paths[0],
+                    xml.as_bytes(),
+                    &test_simple_metadata_properties("CommonTemplate", id, "Sample"),
+                    Some(&source),
+                    &super::mssql_compile_axes_from_metadata_xml(xml.as_bytes()).unwrap(),
+                );
+                // A new descriptor bypasses the patch loop, even with a stale body.
+                plan.added.push(relative.to_owned());
+                let addition = candidates(&plan);
+                if version == "2.20" && !stored {
+                    assert!(patch.unwrap().is_empty());
+                    assert!(addition.unwrap().is_empty());
+                } else {
+                    for error in [patch.unwrap_err(), addition.unwrap_err()] {
+                        let message = error.to_string();
+                        assert!(message.contains("ActiveDocument"), "{message}");
+                        if version == "2.20" {
+                            assert!(message.contains(&body));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn active_document_only_stages_the_declaration_when_no_body_exists() {
+        let root = std::env::temp_dir().join(format!("ibcmd-rs-active-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let context = MetadataSourceContext::new(root.clone());
+        let id = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
+        for (kind, folder) in [
+            ("CommonTemplate", "CommonTemplates"),
+            ("Template", "Catalogs/Items/Templates"),
+        ] {
+            let path = root.join(folder).join("Sample.xml");
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind} uuid="{id}"><Properties>
+                <Name>Sample</Name><TemplateType>ActiveDocument</TemplateType>
+                </Properties></{kind}></MetaDataObject>"#
+            );
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &xml).unwrap();
+            let properties = test_simple_metadata_properties(kind, id, "Sample");
+            let stage = |sql: &crate::sql::SqlExec| {
+                super::prepare_template_body_row(
+                    sql,
+                    "missing-database",
+                    &path,
+                    xml.as_bytes(),
+                    &properties,
+                    None,
+                    &test_compile_axes(),
+                )
+            };
+            let inspect = || {
+                super::template_bootstrap_rows(
+                    &root,
+                    &context,
+                    &path,
+                    xml.as_bytes(),
+                    &properties,
+                    &format!("{kind}.Sample"),
+                )
+                .unwrap()
+            };
+            let empty = crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW);
+            assert!(stage(&empty).unwrap().is_empty());
+            super::offline_compile::with_test_rows(&root, Default::default(), |sql| {
+                assert!(stage(sql).unwrap().is_empty());
+            });
+            let body = format!("{id}.0");
+            super::offline_compile::with_test_rows(
+                &root,
+                [(body.clone(), vec![1])].into(),
+                |sql| {
+                    let error = stage(sql).unwrap_err().to_string();
+                    assert!(error.contains("ActiveDocument") && error.contains(&body));
+                    let error = super::check_active_document_targets(
+                        sql,
+                        "missing-database",
+                        std::slice::from_ref(&path),
+                        Some(&context),
+                    )
+                    .unwrap_err();
+                    assert!(error.to_string().contains(&body));
+                },
+            );
+            assert!(inspect().is_empty());
+            let held = || {
+                let tree =
+                    crate::mssql_source_change::HeldSourceRoot::open_compiler_operation(&root)
+                        .unwrap();
+                let canonical = tree
+                    .canonical_root()
+                    .join(path.strip_prefix(&root).unwrap());
+                let source = MetadataSourceContext::with_original_source(std::sync::Arc::new(tree));
+                super::is_bodyless_active_document(
+                    &canonical,
+                    xml.as_bytes(),
+                    "ActiveDocument",
+                    Some(&source),
+                )
+                .unwrap()
+            };
+            assert!(held());
+            assert!(
+                !super::is_bodyless_active_document(
+                    &path,
+                    xml.replace("2.20", "2.21").as_bytes(),
+                    "ActiveDocument",
+                    None,
+                )
+                .unwrap()
+            );
+
+            let ext = path.with_extension("").join("Ext");
+            fs::create_dir_all(&ext).unwrap();
+            fs::write(ext.join("Template.bin"), b"opaque").unwrap();
+            assert!(!held());
+            assert!(stage(&empty).is_err());
+            assert_eq!(inspect()[0].generation, "requires_base_blob");
+        }
     }
 
     #[test]
