@@ -16001,6 +16001,14 @@ fn prepare_output_dir(path: &Path, overwrite: bool) -> Result<()> {
 fn count_output_files(path: &Path) -> Result<usize> {
     WalkDir::new(path)
         .into_iter()
+        .filter_entry(|entry| {
+            !(entry.depth() == 1
+                && entry.file_type().is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(ibcmd_xml::source_tree::is_export_scratch))
+        })
         .try_fold(0_usize, |count, entry| {
             let entry = entry.with_context(|| format!("failed to walk {}", path.display()))?;
             Ok(count + usize::from(entry.file_type().is_file()))

@@ -901,10 +901,12 @@ name = "ibcmd-filedb"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "ibcmd-1c-text",
  "ibcmd-restructure",
  "libc",
  "sha1",
  "sha2",
+ "uuid",
 ]
 
 [[package]]

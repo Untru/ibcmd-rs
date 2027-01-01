@@ -1,15 +1,13 @@
-//! The export of a file infobase (`--db-path`, #373): the rows of its
-//! `CONFIG` table, with a completed import stage of `CONFIGSAVE` folded in the
-//! way the platform's export publishes it, become the offline rows that every
-//! read of the export answers from. The 1Cv8.1CD format itself is
-//! `ibcmd-filedb`'s.
+//! A file export reads one authoritative generation. Classic tables use
+//! CONFIG with a completed CONFIGSAVE stage folded in. An 8.5.4 object tree
+//! supplies the whole generation directly. Both become the same offline rows.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ibcmd_filedb::{ConfigRow, FileDb};
+use ibcmd_filedb::{ConfigHead, ConfigRow, FileDb, ObjectConfiguration};
 
 use super::offline_rows::OfflineRows;
 use super::{STAGE_COMMIT_ROW, STAGE_INVENTORY_ROW, STAGE_NEW_SUFFIX};
@@ -85,14 +83,13 @@ pub(super) fn read_scope_active() -> bool {
     READ_SCOPE.with(|scope| scope.borrow().is_some())
 }
 
-/// The `CONFIG` table of a file infobase alone, as offline rows: the
-/// database configuration (`config save --db`).
+/// The applied configuration alone (CONFIG or db:head) for `config save --db`.
 pub(super) fn load_stored(db_path: &Path) -> Result<OfflineRows> {
-    let mut db = open_main(db_path)?;
-    let config = assemble(
-        db.config_rows("CONFIG").map_err(|err| anyhow!("{err}"))?,
-        "CONFIG",
-    )?;
+    let mut db = open(db_path)?;
+    if let Some(config) = configuration(&mut db, ConfigHead::Database)? {
+        return Ok(object_rows(config).0);
+    }
+    let config = assemble(db.config_rows("CONFIG").map_err(read_error)?, "CONFIG")?;
     Ok(OfflineRows::from_memory(
         config
             .into_iter()
@@ -100,16 +97,42 @@ pub(super) fn load_stored(db_path: &Path) -> Result<OfflineRows> {
     ))
 }
 
-fn open_main(db_path: &Path) -> Result<FileDb> {
-    let mut db = open(db_path)?;
-    db.require_main_config()?;
-    Ok(db)
+fn object_rows(config: ObjectConfiguration) -> (OfflineRows, BTreeSet<String>) {
+    let rows = OfflineRows::from_memory(
+        config
+            .rows
+            .into_iter()
+            .map(|(name, bytes)| (name, Arc::new(bytes))),
+    )
+    .with_object_generation(config.generation, config.blob_versions);
+    (rows, config.names)
+}
+
+// FileDb adds storage context to errors from the read callback. Restore
+// the editor's typed cancellation while the operation scope is still live.
+fn read_error(error: ibcmd_filedb::Error) -> anyhow::Error {
+    match crate::cancel::check() {
+        Err(cancelled) => cancelled.into(),
+        Ok(()) => error.into(),
+    }
+}
+
+fn configuration(db: &mut FileDb, head: ConfigHead) -> Result<Option<ObjectConfiguration>> {
+    let config = db.object_configuration(head).map_err(read_error)?;
+    if config.as_ref().is_some_and(|c| c.classic_staged_rows > 0) {
+        eprintln!(
+            "[WARN] Конфигурация подготовлена в CONFIGSAVE. До применения изменений команды чтения вернут пустую конфигурацию. Выполните ibcmd-rs infobase config apply."
+        );
+    }
+    Ok(config)
 }
 
 fn open(db_path: &Path) -> Result<FileDb> {
-    FileDb::open(db_path)
-        .map_err(|err| anyhow!("{err}"))
-        .with_context(|| format!("не удалось прочитать файловую базу {}", db_path.display()))
+    FileDb::open_source(db_path, || {
+        crate::cancel::check().map_err(|err| ibcmd_filedb::Error::Refused(err.to_string()))
+    })
+    .map_err(read_error)
+    .with_context(|| format!("не удалось прочитать файловую базу {}", db_path.display()))
 }
 
 /// The configuration a file infobase publishes, as offline rows.
@@ -122,11 +145,10 @@ pub(super) fn load(db_path: &Path) -> Result<OfflineRows> {
 
 /// Effective rows read only through the caller's already locked descriptor.
 pub(super) fn load_from_reader(db: &mut FileDb) -> Result<OfflineRows> {
-    db.require_main_config()?;
-    let config = assemble(
-        db.config_rows("CONFIG").map_err(|err| anyhow!("{err}"))?,
-        "CONFIG",
-    )?;
+    if let Some(config) = configuration(db, ConfigHead::Main)? {
+        return Ok(object_rows(config).0);
+    }
+    let config = assemble(db.config_rows("CONFIG").map_err(read_error)?, "CONFIG")?;
     published_rows(db, config)
 }
 
@@ -148,12 +170,21 @@ pub(super) fn load_generation_with_stored_names(
 /// A prepared stage is not a settled declaration inventory.
 pub(super) fn load_settled_main(db_path: &Path) -> Result<(OfflineRows, BTreeSet<String>)> {
     crate::cancel::check()?;
-    let mut db = open_main(db_path)?;
+    let mut db = open(db_path)?;
+    if let Some(config) = configuration(&mut db, ConfigHead::Main)? {
+        ensure!(
+            !config.pending,
+            "prepared main configuration is not admitted for separator inventory"
+        );
+        return Ok(object_rows(config));
+    }
     ensure!(
-        db.config_headers("CONFIGSAVE")?.is_empty(),
+        db.config_headers("CONFIGSAVE")
+            .map_err(read_error)?
+            .is_empty(),
         "prepared main configuration is not admitted for separator inventory"
     );
-    let config = assemble_checked(db.config_rows("CONFIG")?, "CONFIG")?;
+    let config = assemble_checked(db.config_rows("CONFIG").map_err(read_error)?, "CONFIG")?;
     let names = config.keys().cloned().collect();
     Ok((
         OfflineRows::from_memory(
@@ -169,16 +200,31 @@ pub(super) fn load_settled_main(db_path: &Path) -> Result<(OfflineRows, BTreeSet
 pub(super) fn load_checked_main_tables(db_path: &Path) -> Result<super::config_check::MainTables> {
     crate::cancel::check()?;
     let mut db = open(db_path)?;
-    load_checked_main_tables_on(&mut db)
+    checked_tables(&mut db, false)
 }
 
 pub(super) fn load_checked_main_tables_on(
     db: &mut FileDb,
 ) -> Result<super::config_check::MainTables> {
-    db.require_main_config()?;
+    checked_tables(db, true)
+}
+
+fn checked_tables(db: &mut FileDb, settled: bool) -> Result<super::config_check::MainTables> {
+    if let Some(config) = configuration(db, ConfigHead::Main)? {
+        ensure!(
+            !settled || !config.pending,
+            "main source binding requires a settled active configuration"
+        );
+        // The main tree is complete. Applying a classic overlay would restore
+        // files removed by a preparation and would trust stale service rows.
+        return Ok((config.rows, BTreeMap::new()));
+    }
     Ok((
-        assemble_checked(db.config_rows("CONFIG")?, "CONFIG")?,
-        assemble_checked(db.config_rows("CONFIGSAVE")?, "CONFIGSAVE")?,
+        assemble_checked(db.config_rows("CONFIG").map_err(read_error)?, "CONFIG")?,
+        assemble_checked(
+            db.config_rows("CONFIGSAVE").map_err(read_error)?,
+            "CONFIGSAVE",
+        )?,
     ))
 }
 
@@ -188,11 +234,11 @@ fn load_with_assembler(
     db_path: &Path,
     assemble: Assemble,
 ) -> Result<(OfflineRows, BTreeSet<String>)> {
-    let mut db = open_main(db_path)?;
-    let config = assemble(
-        db.config_rows("CONFIG").map_err(|err| anyhow!("{err}"))?,
-        "CONFIG",
-    )?;
+    let mut db = open(db_path)?;
+    if let Some(config) = configuration(&mut db, ConfigHead::Main)? {
+        return Ok(object_rows(config));
+    }
+    let config = assemble(db.config_rows("CONFIG").map_err(read_error)?, "CONFIG")?;
     let stored_names = config.keys().cloned().collect();
     let published = published_rows_with_assembler(&mut db, config, assemble)?;
     Ok((published, stored_names))
@@ -209,14 +255,13 @@ fn published_rows_with_assembler(
 ) -> Result<OfflineRows> {
     let saved_names: BTreeSet<String> = db
         .config_headers("CONFIGSAVE")
-        .map_err(|err| anyhow!("{err}"))?
+        .map_err(read_error)?
         .into_iter()
         .map(|row| row.file_name)
         .collect();
     publish(config, &saved_names, || {
         assemble(
-            db.config_rows("CONFIGSAVE")
-                .map_err(|err| anyhow!("{err}"))?,
+            db.config_rows("CONFIGSAVE").map_err(read_error)?,
             "CONFIGSAVE",
         )
     })
@@ -371,15 +416,30 @@ pub fn file_extension_base_provider(
     db: &mut FileDb,
     version: crate::legacy_version::InfobaseConfigSourceVersion,
 ) -> Result<super::extension::BaseIndexProvider> {
-    db.require_main_config()?;
-    let rows = db.config_rows_bounded(
-        "CONFIG",
-        ibcmd_core::storage::MAX_STORAGE_IMAGE_RETAINED_BYTES as u64,
-        ibcmd_core::storage::MAX_STORAGE_ENTRIES,
-    )?;
-    let config = file_infobase_config(rows)?;
-    let rows = config
-        .published
+    use ibcmd_core::storage::{MAX_STORAGE_ENTRIES, MAX_STORAGE_IMAGE_RETAINED_BYTES};
+    let published = if let Some(config) = db.object_base_descriptors().map_err(read_error)? {
+        ensure!(
+            config.names.len() <= MAX_STORAGE_ENTRIES
+                && config
+                    .rows
+                    .values()
+                    .try_fold(MAX_STORAGE_IMAGE_RETAINED_BYTES, |budget, bytes| budget
+                        .checked_sub(bytes.len()))
+                    .is_some(),
+            "file base metadata exceeds the storage budget"
+        );
+        config.rows
+    } else {
+        let rows = db
+            .config_rows_bounded(
+                "CONFIG",
+                MAX_STORAGE_IMAGE_RETAINED_BYTES as u64,
+                MAX_STORAGE_ENTRIES,
+            )
+            .map_err(read_error)?;
+        file_infobase_config(rows)?.published
+    };
+    let rows = published
         .into_iter()
         .filter(|(name, _)| !name.contains('.'))
         .map(|(file_name, bytes)| {

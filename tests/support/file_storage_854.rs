@@ -1,4 +1,7 @@
-//! Native 8.5.4 storage selection and refusal before publication (#1649).
+//! Native 8.5.4 storage selection, reading and write guard (#1649).
+
+#[path = "file_storage_854_read.rs"]
+mod read;
 
 use std::fs;
 use std::io::Write;
@@ -68,6 +71,12 @@ fn object(rows: &mut Vec<Row>, kind: &str, body: &[u8]) -> Vec<u8> {
     let mut raw = format!("{kind} {}\0", body.len()).into_bytes();
     raw.extend(body);
     let oid = Sha1::digest(&raw).to_vec();
+    if rows
+        .iter()
+        .any(|row| matches!(&row[0], Cell::Binary(id) if *id == oid))
+    {
+        return oid;
+    }
     let mut writer = ZlibEncoder::new(Vec::new(), Compression::default());
     writer.write_all(&raw).unwrap();
     let data = writer.finish().unwrap();
@@ -87,79 +96,6 @@ fn object(rows: &mut Vec<Row>, kind: &str, body: &[u8]) -> Vec<u8> {
     oid
 }
 
-fn prepare(db: &Path) {
-    let mut writer = open_for_write(db).unwrap();
-    let mut blobs = writer.rows(BLOBS).unwrap();
-    let mut generations = writer.rows(GENERATIONS).unwrap();
-    let mut refs = writer.rows(REFS).unwrap();
-    let Cell::Binary(parent) = generations[0][0].clone() else {
-        panic!()
-    };
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let id = "11111111-1111-4111-8111-111111111111";
-    let descriptor = object(&mut blobs, "blob", b"{1}");
-    let objects = object(
-        &mut blobs,
-        "tree",
-        &[format!("100600 {id}\0").into_bytes(), descriptor].concat(),
-    );
-    let info = object(&mut blobs, "blob", format!("{{2,{id},}}").as_bytes());
-    let service = object(&mut blobs, "blob", b"{{216,0,{80327,0}}}");
-    let config = object(
-        &mut blobs,
-        "tree",
-        &[
-            b"100600 info\0".to_vec(),
-            info,
-            b"40000 objects\0".to_vec(),
-            objects,
-            b"100600 version\0".to_vec(),
-            service,
-        ]
-        .concat(),
-    );
-    let root = object(
-        &mut blobs,
-        "tree",
-        &[b"40000 config\0".to_vec(), config].concat(),
-    );
-    let commit = format!(
-        "tree {}\nparent {}\nauthor  <> 0 +0000\ncommitter  <> 0 +0000\nencoding utf-8\n\n",
-        hex(&root),
-        hex(&parent)
-    );
-    let head = Cell::Binary(object(&mut blobs, "commit", commit.as_bytes()));
-    generations.push(vec![
-        Cell::Binary(root),
-        Cell::Binary(parent),
-        Cell::Number("1".into()),
-        head.clone(),
-    ]);
-    refs.iter_mut()
-        .find(|r| r[0] == Cell::String("main:head".into()))
-        .unwrap()[1] = head;
-    writer
-        .mutate(&[
-            Mutation::Rows {
-                table: BLOBS,
-                rows: &blobs,
-            },
-            Mutation::Rows {
-                table: GENERATIONS,
-                rows: &generations,
-            },
-            Mutation::Rows {
-                table: REFS,
-                rows: &refs,
-            },
-            Mutation::Config {
-                table: "CONFIGSAVE",
-                rows: &[version(MARKED)],
-            },
-        ])
-        .unwrap();
-}
-
 fn refused(result: Output) {
     assert!(!result.status.success(), "{result:?}");
     let message = String::from_utf8_lossy(&result.stderr);
@@ -170,14 +106,15 @@ fn refused(result: Output) {
 }
 
 #[test]
-fn prepared_or_stale_database_refuses_before_any_output_or_write() {
+fn populated_object_storage_still_refuses_writes() {
     let dir = common::temp_dir("storage-854-prepared");
     let db = empty(&dir, "ru");
     assert_eq!(
         FileDb::open(&db).unwrap().require_main_config().unwrap(),
         ConfigStorage::Objects
     );
-    prepare(&db);
+    let donor = infobase(&dir, "tiny");
+    read::prepare_tiny(&db, &donor);
     // A readable, populated store should not be refused for a decoding error.
     let error = FileDb::open(&db)
         .unwrap()
@@ -186,9 +123,9 @@ fn prepared_or_stale_database_refuses_before_any_output_or_write() {
     assert!(error.to_string().ends_with("штатный ibcmd."), "{error}");
     let snapshot =
         ibcmd_dump::mssql_dump::file_db_rows_from_reader(&mut FileDb::open(&db).unwrap());
-    assert!(snapshot.unwrap_err().to_string().contains("штатный ibcmd"));
-    // All extension routes must reject stale base references before
-    // attempting to decode the (empty here) classic descriptor graph.
+    assert!(snapshot.unwrap().contains_key("root"));
+    // Readers see the empty db:head, not the staged main:head.
+    // The write provider still requires classic storage.
     use ibcmd_dump::mssql_dump::extension::{
         file_active_extension_base_provider, file_active_extension_base_provider_for_write,
     };
@@ -198,28 +135,17 @@ fn prepared_or_stale_database_refuses_before_any_output_or_write() {
             .unwrap()
             .xml_version(),
     );
-    assert!(xml.err().unwrap().to_string().contains("штатный ibcmd"));
+    assert!(xml.unwrap()().unwrap().object_refs.is_empty());
     let read = file_active_extension_base_provider(&mut FileDb::open(&db).unwrap());
-    assert!(read.err().unwrap().to_string().contains("штатный ibcmd"));
+    assert!(read.unwrap()().unwrap().object_refs.is_empty());
     let write = file_active_extension_base_provider_for_write(&mut open_for_write(&db).unwrap());
     assert!(write.err().unwrap().to_string().contains("штатный ibcmd"));
     let out = dir.join("out");
     let before = common::files(&db);
-    refused(export(&db, &out));
-    assert!(!out.exists());
-    for name in [
-        "generation-id",
-        "check",
-        "save",
-        "apply",
-        "reset",
-        "import",
-        "load",
-    ] {
+    for name in ["apply", "reset", "import", "load"] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
         cmd.args(["infobase", "config", name]).arg(db_path(&db));
         match name {
-            "save" => cmd.arg(&out),
             "apply" => cmd.arg("--force"),
             "import" => cmd.arg("--no-verify").arg(fixtures().join("tiny-xml")),
             "load" => cmd.arg(fixtures().join("tiny.cf")),
@@ -235,42 +161,8 @@ fn prepared_or_stale_database_refuses_before_any_output_or_write() {
             .arg(db_path(&db));
         cmd
     };
-    refused(command(&["save", "--db"]).arg(&out).output().unwrap());
-    refused(command(&["export", "info"]).output().unwrap());
-    refused(command(&["data-separation", "list"]).output().unwrap());
     let base = fixtures().join("tiny-xml");
-    refused(
-        command(&["export", "objects"])
-            .arg("--out")
-            .arg(dir.canonicalize().unwrap().join("out"))
-            .arg("CommonModule.ФайловаяБазаПроверка")
-            .output()
-            .unwrap(),
-    );
-    assert!(!out.exists());
-    refused(
-        command(&["export"])
-            .arg("--base")
-            .arg(base.join("ConfigDumpInfo.xml"))
-            .arg(&out)
-            .output()
-            .unwrap(),
-    );
-    assert!(!out.exists());
     let report = dir.canonicalize().unwrap().join("report.json");
-    refused(
-        command(&["export"])
-            .arg("--report")
-            .arg(&report)
-            .arg(&out)
-            .output()
-            .unwrap(),
-    );
-    let failure: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
-    assert_eq!(failure["operation"], "infobase config export");
-    assert_eq!(failure["ok"], false);
-    assert!(failure["error"].as_str().unwrap().contains("штатный ibcmd"));
-    assert!(!out.exists());
     let input = dir.join("invalid.zip");
     fs::write(&input, b"invalid archive").unwrap();
     refused(
@@ -300,7 +192,6 @@ fn prepared_or_stale_database_refuses_before_any_output_or_write() {
     assert!(!out.exists());
     assert!(before == common::files(&db));
 
-    let donor = infobase(&dir, "tiny");
     let mut rows = FileDb::open(&donor).unwrap().config_rows("CONFIG").unwrap();
     let slot = rows.iter().position(|r| r.file_name == "version").unwrap();
     let original = std::mem::replace(&mut rows[slot], version("{{217,0,{80504,0}}}"));
@@ -308,7 +199,7 @@ fn prepared_or_stale_database_refuses_before_any_output_or_write() {
         .unwrap()
         .replace("CONFIG", &rows)
         .unwrap();
-    refused(export(&db, &out));
+    refused(command(&["reset"]).output().unwrap());
     assert!(!out.exists());
     // Switching back to the old mode ignores the same populated object store.
     rows[slot] = original;
@@ -344,7 +235,8 @@ fn unknown_locale_reads_classic_config_and_follows_object_refs() {
         ConfigStorage::Objects
     );
     fs::write(&path, pristine).unwrap();
-    prepare(&db);
+    let donor = infobase(&dir, "tiny");
+    read::prepare_tiny(&db, &donor);
     let prepared = fs::read(&path).unwrap();
     change_locale();
     let error = FileDb::open(&db)
@@ -353,11 +245,10 @@ fn unknown_locale_reads_classic_config_and_follows_object_refs() {
         .unwrap_err();
     assert!(error.to_string().ends_with("штатный ibcmd."), "{error}");
     let out = dir.join("out");
-    refused(export(&db, &out));
-    assert!(!out.exists());
+    let object_out = dir.join("objects");
+    ok(&export(&db, &object_out));
 
     fs::write(&path, prepared).unwrap();
-    let donor = infobase(&dir, "tiny");
     let rows = FileDb::open(&donor).unwrap().config_rows("CONFIG").unwrap();
     open_for_write(&db)
         .unwrap()
@@ -379,6 +270,7 @@ fn unknown_locale_reads_classic_config_and_follows_object_refs() {
     );
     ok(&export(&db, &out));
     assert!(out.join("Configuration.xml").is_file());
+    super::assert_same_tree(&object_out, &out, &[]);
     ok(&super::save(&db, &dir.join("saved.cf"), true));
     ok(&Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["infobase", "config", "check"])
@@ -519,7 +411,21 @@ fn unreadable_head_is_not_an_empty_base() {
         }])
         .unwrap();
     let out = dir.join("xml");
-    refused(export(&db, &out));
+    let report = dir.canonicalize().unwrap().join("report.json");
+    refused(
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["infobase", "config", "export"])
+            .arg(db_path(&db))
+            .arg("--report")
+            .arg(&report)
+            .arg(&out)
+            .output()
+            .unwrap(),
+    );
+    let failure: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(failure["operation"], "infobase config export");
+    assert_eq!(failure["ok"], false);
+    assert!(failure["error"].as_str().unwrap().contains("штатный ibcmd"));
     assert!(!out.exists());
 }
 
@@ -702,12 +608,13 @@ fn classic_mode_import_warns_once_and_apply_makes_the_tree_exportable() {
         if let Some(path) = path {
             cmd.arg(path);
         }
-        if warnings > 0 {
+        let stage_report = warnings > 0 && args == ["config", "import"];
+        if stage_report {
             cmd.arg("--report").arg(&report);
         }
         let result = cmd.output().unwrap();
         ok(&result);
-        if warnings > 0 {
+        if stage_report {
             let json: serde_json::Value =
                 serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
             let warning = json["warning"].as_str().unwrap();
@@ -723,6 +630,19 @@ fn classic_mode_import_warns_once_and_apply_makes_the_tree_exportable() {
     };
     run(&["create", "--locale=ru_RU"], None, 0);
     run(&["config", "import"], Some(&source), 1);
+    {
+        let mut reader = FileDb::open(&db).unwrap();
+        let staged = reader.config_headers("CONFIGSAVE").unwrap();
+        assert!(!staged.is_empty());
+        assert_eq!(reader.object_pending().unwrap(), Some((true, staged.len())));
+        let main = reader
+            .object_configuration(ibcmd_filedb::ConfigHead::Main)
+            .unwrap()
+            .unwrap();
+        assert!(main.pending);
+        assert!(main.rows.is_empty());
+    }
+    run(&["config", "export"], Some(&dir.join("before-apply")), 1);
     run(&["config", "apply", "--force"], None, 0);
     run(&["config", "export"], Some(&out), 0);
     // Import renews generation IDs. Check the complete inventory and module
