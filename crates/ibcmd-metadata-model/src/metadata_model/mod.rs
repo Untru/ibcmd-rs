@@ -911,6 +911,25 @@ pub fn compile_patch_descriptor(
     )
 }
 
+/// Recompile an existing main-configuration row for XML import. New objects
+/// and standalone conversions keep the original localized entries.
+pub fn compile_changed_descriptor(
+    kind: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    context: &DescriptorContext,
+) -> Result<Vec<u8>> {
+    use ibcmd_schema::metadata_kind::{CHART_OF_ACCOUNTS_KIND, CHART_OF_CALCULATION_TYPES_KIND};
+    if matches!(
+        kind,
+        CHART_OF_ACCOUNTS_KIND | CHART_OF_CALCULATION_TYPES_KIND
+    ) {
+        compile_descriptor_with_layout(kind, xml_path, xml, context, Layout::ImportChart)
+    } else {
+        compile_patch_descriptor(kind, xml_path, xml, context)
+    }
+}
+
 /// A 2.21 CF can keep a writer-layout Report even under Version8_3_27.
 /// Reconstruct that exact revision with the regular writer. All fields and
 /// child collections must still match, including AuxiliaryVariantForm.
@@ -938,6 +957,7 @@ pub fn matches_report_writer_layout(
 enum Layout {
     Normal,
     Writer,
+    ImportChart,
     InitialExternalSource { dimension_ids: Option<[String; 2]> },
 }
 
@@ -974,8 +994,7 @@ fn compile_descriptor_with_layout(
 ) -> Result<Vec<u8>> {
     validate_orphan_characteristics_source(kind, xml, context)?;
     if let Some(codec) = ir_codec::for_kind(kind) {
-        let tree =
-            ir_codec::compile_row_from_xml(codec, xml, context, matches!(layout, Layout::Writer))?;
+        let tree = ir_codec::compile_row_from_xml(codec, xml, context, &layout)?;
         return Ok(serialize_row(&descriptor_for_dialect(
             tree,
             &context.version,
