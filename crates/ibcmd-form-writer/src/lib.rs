@@ -4345,7 +4345,7 @@ pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
 /// the stored bag. A catalog's optional storage keys are recovered separately.
 #[derive(Default)]
 pub(crate) struct RootPatchDefaults {
-    new_2_20: bool,
+    fresh_ordinary: bool,
     adopted_form: bool,
     one_slot_commands: bool,
     anonymous_skeleton_services: bool,
@@ -4394,13 +4394,15 @@ impl RootPatchDefaults {
     // derives missing members from handlers, exclusions and standard commands.
     fn for_new_form(form_xml: &[u8]) -> Self {
         Self {
-            new_2_20: form::load_8_5_1::form_root_declares_version(form_xml, "2.20"),
+            fresh_ordinary: form::load_8_5_1::form_root_declares_version(form_xml, "2.20")
+                || form::load_8_5_1::is_xml_2_21_form(form_xml)
+                || form::load_8_5_1::is_xml_2_22_form(form_xml),
             ..Self::default()
         }
     }
 
     fn initialize_report(&mut self, properties: &FormXmlBodyProperties, configuration: &str) {
-        if !self.new_2_20
+        if !self.fresh_ordinary
             || properties.report_form_type.is_none()
             || (properties.events.is_empty() && properties.command_set_excluded_commands.is_empty())
         {
@@ -4695,7 +4697,7 @@ fn native_root_property_bag(
     let mut bag: Vec<(&'static str, String)> = Vec::new();
     const CATALOG_OBJECT: &str = "cfg:CatalogObject";
     const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
-    let write_defaults = defaults.new_2_20
+    let write_defaults = defaults.fresh_ordinary
         && !main_attribute_class.is_empty()
         && (!properties.events.is_empty() || !properties.command_set_excluded_commands.is_empty());
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
@@ -5744,7 +5746,7 @@ fn native_button_command(
 struct NativeItemTarget {
     tag: String,
     id: String,
-    /// Only a fresh 2.20 table derives storage defaults from its handlers,
+    /// Only a fresh ordinary table derives storage defaults from its handlers,
     /// excluded commands and buttons that run a standard command on it.
     fresh_table_defaults: Option<bool>,
     /// Whether the item is bound to an attribute of type `cfg:DynamicList`,
@@ -8677,7 +8679,7 @@ fn format_native_form_body_with_bindings(
         form_text
     };
     let dynamic_lists =
-        native_dynamic_list_field_maps(query_source, properties, source, defaults.new_2_20)?;
+        native_dynamic_list_field_maps(query_source, properties, source, defaults.fresh_ordinary)?;
     let inherited_dynamic_lists;
     let binding_lists = if std::ptr::eq(properties, bindings) {
         &dynamic_lists
@@ -8730,7 +8732,7 @@ fn format_native_form_body_with_bindings(
         )
         .collect::<Vec<_>>();
     while let Some(item) = stack.pop() {
-        if defaults.new_2_20
+        if defaults.fresh_ordinary
             && ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&item.tag)
             && let Some(path) = item.command_name.as_deref()
         {
@@ -8760,7 +8762,8 @@ fn format_native_form_body_with_bindings(
             NativeItemTarget {
                 tag: item.tag.clone(),
                 id: item.id.clone(),
-                fresh_table_defaults: (defaults.new_2_20 && item.tag == FormTableSchema::XML_TAG)
+                fresh_table_defaults: (defaults.fresh_ordinary
+                    && item.tag == FormTableSchema::XML_TAG)
                     .then_some(!item.events.is_empty() || !item.excluded_commands.is_empty()),
                 dynamic_list: list.is_some(),
                 main_table_kind,
@@ -8769,7 +8772,7 @@ fn format_native_form_body_with_bindings(
         );
         stack.extend(item.child_items.iter());
     }
-    if defaults.new_2_20 {
+    if defaults.fresh_ordinary {
         defaults.empty_group_list = resolve_new_table_defaults(
             &mut items,
             bindings,
@@ -8911,10 +8914,10 @@ fn format_native_form_body_with_bindings(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
-    let fresh_layout = defaults.new_2_20;
+    let fresh_layout = defaults.fresh_ordinary;
     let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
     let one_slot_commands = defaults.one_slot_commands;
-    if defaults.new_2_20
+    if defaults.fresh_ordinary
         && properties.report_form_type.is_some()
         && let Some(configuration) = source.and_then(MetadataSource::configuration_uuid)
     {
@@ -30730,6 +30733,33 @@ mod tests {
                 values(&recompile(&patched)?)?,
                 [Some(expected.to_owned()), None, None]
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_root_defaults_follow_the_source_dialect_before_conversion() -> anyhow::Result<()> {
+        for version in ["2.20", "2.21", "2.22"] {
+            let head = FORM_XML_HEAD.replace("2.20", version);
+            let xml = format!(
+                "{head}<Events><Event name='OnOpen'>Start</Event></Events>\
+                 <Attributes><Attribute name='Rows' id='1'>\
+                 <Type><v8:Type>cfg:DynamicList</v8:Type></Type>\
+                 <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let bag = |defaults| {
+                super::native_root_property_bag(
+                    &props,
+                    &props.attributes,
+                    &Default::default(),
+                    "cfg:DynamicList",
+                    defaults,
+                )
+            };
+            let fresh = super::RootPatchDefaults::for_new_form(xml.as_bytes());
+            assert_eq!(bag(fresh)?, [("1", super::EMPTY_GROUP_LIST.to_owned())]);
+            assert!(bag(super::RootPatchDefaults::default())?.is_empty());
         }
         Ok(())
     }
