@@ -8433,11 +8433,61 @@ fn appearance_fields(subtree: &str, include_values: bool) -> Result<Vec<String>>
     Ok(fields)
 }
 
-/// Only declared columns have a local ID. Leave the whole section to the
-/// existing writer when resolving a path would require a metadata lookup.
+/// A metadata field binds its UUID. A section column also stores its
+/// parent path, whereas a direct object attribute has no table parent.
+fn object_appearance_binding(
+    objects: Option<&dyn ConfigurationObjects>,
+    ty: &str,
+    id: &str,
+    rest: &str,
+) -> Option<String> {
+    use ibcmd_form_schema::appearance::{ATTRIBUTE, SECTION};
+    use ibcmd_schema::{
+        GeneratedMetadataOwnerFamily as Family, GeneratedMetadataOwnerRole as Role,
+    };
+
+    let owner = ibcmd_schema::parse_generated_metadata_owner(ty)?;
+    if owner.role() != Role::Object
+        || !matches!(
+            owner.family(),
+            Family::Document | Family::Catalog | Family::DataProcessor
+        )
+    {
+        return None;
+    }
+    let object = objects?.object(&owner.owner_reference())?;
+    let (name, child) = rest.split_once('.').unwrap_or((rest, ""));
+    let [field] = object.fields.get(name)?.as_slice() else {
+        return None;
+    };
+    if !is_uuid_like_ascii(field.uuid.as_bytes()) {
+        return None;
+    }
+    let segment = format!("{{0,{}}}", field.uuid);
+    if child.is_empty() {
+        return (field.tag == ATTRIBUTE).then(|| format!("{{2,{{{id}}},{segment}}},{{0}}"));
+    }
+    let [column] = object.sections.get(name)?.get(child)?.as_slice() else {
+        return None;
+    };
+    if field.tag != SECTION
+        || column.tag != ATTRIBUTE
+        || !is_uuid_like_ascii(column.uuid.as_bytes())
+    {
+        return None;
+    }
+    let column = format!("{{0,{}}}", column.uuid);
+    Some(format!(
+        "{{3,{{{id}}},{segment},{column}}},{{2,{{{id}}},{segment}}}"
+    ))
+}
+
+/// Leave the whole section to the existing writer when any path goes
+/// beyond the measured declaration shapes.
 fn declared_appearance_bindings(
     subtree: &str,
     attributes: &[FormXmlAttribute],
+    objects: Option<&dyn ConfigurationObjects>,
 ) -> Result<Option<String>> {
     let fields = appearance_fields(subtree, true)?;
     let mut bindings = fields.len().to_string();
@@ -8457,10 +8507,20 @@ fn declared_appearance_bindings(
                 bindings.push_str(&format!(",{path},{path},{{1,{{{id}}}}},{{0}}"));
                 continue;
             }
-            if rest.contains('.')
-                || !attribute.type_sets.is_empty()
-                || !matches!(attribute.types.as_slice(), [ty] if ibcmd_form_schema::is_declared_form_column_collection_type(ty))
-            {
+            let [ty] = attribute.types.as_slice() else {
+                return Ok(None);
+            };
+            if !attribute.type_sets.is_empty() {
+                return Ok(None);
+            }
+            if !ibcmd_form_schema::is_declared_form_column_collection_type(ty) {
+                let Some(binding) = object_appearance_binding(objects, ty, id, rest) else {
+                    return Ok(None);
+                };
+                bindings.push_str(&format!(",{path},{path},{binding}"));
+                continue;
+            }
+            if rest.contains('.') {
                 return Ok(None);
             }
             if let Some(column) = attribute.columns.iter().find(|c| c.name == rest) {
@@ -9214,9 +9274,13 @@ fn format_native_form_body_with_bindings(
             .as_deref()
         {
             Some(subtree) => {
+                let objects = source.map(SourceConfigurationObjects);
                 if fresh_layout
-                    && let Some(section) =
-                        declared_appearance_bindings(subtree, &properties.attributes)?
+                    && let Some(section) = declared_appearance_bindings(
+                        subtree,
+                        &properties.attributes,
+                        objects.as_ref().map(|o| o as &dyn ConfigurationObjects),
+                    )?
                 {
                     section
                 } else if properties.attributes.is_empty() && sub_table_count == 0 {
@@ -29192,6 +29256,55 @@ mod tests {
     }
 
     #[test]
+    fn object_appearance_uses_section_and_field_uuids() {
+        use ibcmd_form_native::{ConfigurationField, ConfigurationObject, ConfigurationObjects};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        struct Source(ConfigurationObject);
+        impl ConfigurationObjects for Source {
+            fn object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
+                (key == "Document.Probe").then(|| Arc::new(self.0.clone()))
+            }
+        }
+        let section = "11111111-1111-1111-1111-111111111111";
+        let value = "22222222-2222-2222-2222-222222222222";
+        let field = |tag: &str, uuid: &str| {
+            vec![ConfigurationField {
+                tag: tag.to_owned(),
+                uuid: uuid.to_owned(),
+                ..Default::default()
+            }]
+        };
+        let source = Source(ConfigurationObject {
+            fields: BTreeMap::from([
+                ("Lines".to_owned(), field("TabularSection", section)),
+                ("Total".to_owned(), field("Attribute", value)),
+            ]),
+            sections: BTreeMap::from([(
+                "Lines".to_owned(),
+                BTreeMap::from([("Cost".to_owned(), field("Attribute", value))]),
+            )]),
+            ..Default::default()
+        });
+        let bind = |path| {
+            super::object_appearance_binding(Some(&source), "cfg:DocumentObject.Probe", "7", path)
+        };
+        assert_eq!(
+            bind("Lines.Cost"),
+            Some(format!(
+                "{{3,{{7}},{{0,{section}}},{{0,{value}}}}},{{2,{{7}},{{0,{section}}}}}"
+            ))
+        );
+        assert_eq!(
+            bind("Total"),
+            Some(format!("{{2,{{7}},{{0,{value}}}}},{{0}}"))
+        );
+        assert_eq!(bind("Lines.Missing"), None);
+        assert_eq!(bind("Lines"), None);
+    }
+
+    #[test]
     fn appearance_bindings_keep_column_parents_and_first_use() -> anyhow::Result<()> {
         let xml = format!(
             "{FORM_XML_HEAD}<Attributes><Attribute name='Rows' id='8'>\
@@ -29208,7 +29321,8 @@ mod tests {
             <dcsset:value xsi:type="dcscor:Field">Rows</dcsset:value>
             <dcsset:value xsi:type="dcscor:Field">Rows.Cost</dcsset:value>
         </ConditionalAppearance>"#;
-        let bind = |section| super::declared_appearance_bindings(section, &properties.attributes);
+        let bind =
+            |section| super::declared_appearance_bindings(section, &properties.attributes, None);
         assert_eq!(
             bind(section)?.as_deref(),
             Some(

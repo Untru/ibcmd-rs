@@ -72,6 +72,8 @@ pub const DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE: &str = "cfg:DynamicList";
 
 /// A conditional appearance value can itself carry a field binding.
 pub mod appearance {
+    pub const ATTRIBUTE: &str = "Attribute";
+    pub const SECTION: &str = "TabularSection";
     pub const FILTER: &[u8] = b"dcsset:filter";
     pub const FIELD: &[u8] = b"dcscor:Field";
     pub const VALUE: &[u8] = b"dcsset:value";
