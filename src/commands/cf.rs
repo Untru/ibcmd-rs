@@ -30,6 +30,7 @@ use ibcmd_core::{
     },
     version::XmlDialect,
 };
+use ibcmd_dump::mssql_dump::offline_context::{OfflineFormContext, OfflineFormContextFactory};
 use ibcmd_dump::overwrite::Overwrite;
 use ibcmd_v8::{
     format::Revision,
@@ -51,8 +52,7 @@ use crate::{
         compile_common_module_descriptor_blob, compile_or_patch_descriptor_blob,
     },
     module_blob::{
-        pack_command_interface_blob_from_xml, pack_form_body_blob_from_form_xml,
-        patch_versions_blob_bytes_allowing_additions,
+        pack_command_interface_blob_from_xml, patch_versions_blob_bytes_allowing_additions,
     },
     mssql_dump::StorageImageSourceExportReport,
     profile_registry::{BUNDLED_PROFILES, ProfileRegistryLimits, load_profile_registry},
@@ -1946,6 +1946,7 @@ struct OverlaySource {
 }
 
 struct CliOverlayCodec<'a> {
+    forms: Option<Result<OfflineFormContext, String>>,
     sources: BTreeMap<&'a str, &'a OverlaySource>,
     is_extension: bool,
 }
@@ -1987,8 +1988,31 @@ impl OverlayCodec for CliOverlayCodec<'_> {
                     .map(|packed| packed.blob)
             }
             OverlaySourceFamily::FormXml => {
-                pack_form_body_blob_from_form_xml(base.packed_payload(), &source.bytes, None)
-                    .map(|packed| packed.blob)
+                let Some(index) = self.forms.as_ref() else {
+                    return Err(format!("missing Form overlay metadata for {key}"));
+                };
+                let index = index.as_ref().map_err(Clone::clone)?;
+                let id = key.strip_suffix(".0").unwrap_or(key);
+                let collisions = BTreeSet::new();
+                let context = ibcmd_form_body::form_body::FormParseContext::new(
+                    &index.type_index,
+                    &collisions,
+                    &index.dcs_type_index,
+                    &index.object_refs,
+                    &index.field_type_refs,
+                    &index.information_register_field_refs,
+                    &index.information_register_master_dimensions,
+                    index.form_owner_references.get(id).map(String::as_str),
+                    None,
+                )
+                .with_stored_header_revision(index.form_header_revisions.get(id).copied());
+                ibcmd_form_writer::pack_form_overlay_with_context(
+                    base.packed_payload(),
+                    &source.bytes,
+                    context,
+                    &index.object_refs,
+                )
+                .map(|packed| packed.blob)
             }
         };
         packed.map_err(|error| format!("{error:#}"))
@@ -2160,7 +2184,21 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
             .any(|entry| entry.logical_key().as_str() == name)
     };
     let is_extension = !has_entry("versions") && has_entry("configinfo") && !has_entry("root");
+    let forms = sources
+        .iter()
+        .any(|s| matches!(s.family, OverlaySourceFamily::FormXml))
+        .then(|| {
+            let rows = archive.image().entries().iter().filter_map(|entry| {
+                let name = entry.logical_key().as_str();
+                uuid::Uuid::parse_str(name).ok()?;
+                let text = std::str::from_utf8(entry.unpacked_payload()).ok()?;
+                Some((name.to_owned(), text.to_owned()))
+            });
+            OfflineFormContextFactory::from_plain_rows(rows, None)
+                .map_err(|error| format!("cannot index CF metadata for Form overlay: {error:#}"))
+        });
     let mut codec = CliOverlayCodec {
+        forms,
         sources: sources
             .iter()
             .map(|source| (source.key.as_str(), source))

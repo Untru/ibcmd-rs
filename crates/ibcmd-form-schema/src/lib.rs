@@ -9,6 +9,8 @@
 //! depends on none of them, so it builds once and in parallel with the root
 //! crate.
 
+mod overlay_defaults;
+pub use overlay_defaults::form_overlay_default;
 mod historical;
 pub use historical::HistoricalForm;
 mod control_kind;
@@ -9638,6 +9640,8 @@ impl FormTableSchema {
     }
 
     pub const CHANGE_ROW_ORDER: &str = "ChangeRowOrder";
+    pub const SHOW_ROOT: &str = "ShowRoot";
+    pub const ALLOW_ROOT_CHOICE: &str = "AllowRootChoice";
 
     pub const fn representation_slot(self) -> usize {
         3
@@ -9708,6 +9712,14 @@ impl FormTableSchema {
     pub const fn change_row_order_slot(self) -> usize {
         FormTableSlot::ChangeRowOrder.index()
     }
+
+    // The short synthetic wrapper has its own vocabulary. These offsets
+    // must never be applied to a native table, including a truncated one.
+    pub const COMPACT_SKIP_ON_INPUT: usize = 12;
+    pub const COMPACT_ROW_SELECTION_MODE: usize = 24;
+    pub const COMPACT_ENABLE_START_DRAG: usize = 26;
+    pub const COMPACT_ENABLE_DRAG: usize = 29;
+    pub const COMPACT_FILE_DRAG_MODE: usize = 30;
 
     /// Only the short synthetic wrapper uses this member for Representation.
     pub fn compact_representation_slot(wrapper: &str, field_count: usize) -> Option<usize> {

@@ -95,7 +95,18 @@ fn project_refreshed_form_layout(expected: &[u8], main: &[u8]) -> Option<Vec<u8>
     Some(project_inherited_form_bindings(&refreshed, main).unwrap_or(refreshed))
 }
 
-fn elements(e: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+pub(crate) const DYNAMIC_LIST_DEFAULTS: [(&str, &str); 8] = [
+    ("AllowGettingCurrentRowURL", "true"),
+    ("UpdateOnDataChange", "Auto"),
+    ("AllowRootChoice", "false"),
+    ("ShowRoot", "true"),
+    ("RestoreCurrentRow", "false"),
+    ("ChoiceFoldersAndItems", "Items"),
+    ("AutoRefreshPeriod", "60"),
+    ("AutoRefresh", "false"),
+];
+
+pub(crate) fn elements(e: &XmlElement) -> impl Iterator<Item = &XmlElement> {
     e.children().iter().filter_map(|n| {
         if let XmlNode::Element(e) = n {
             Some(e)
@@ -104,13 +115,13 @@ fn elements(e: &XmlElement) -> impl Iterator<Item = &XmlElement> {
         }
     })
 }
-fn attr<'a>(e: &'a XmlElement, key: &str) -> Option<&'a str> {
+pub(crate) fn attr<'a>(e: &'a XmlElement, key: &str) -> Option<&'a str> {
     e.attributes().iter().find_map(|a| match a.kind() {
         AttributeKind::Ordinary(n) if n.raw() == key => Some(a.value()),
         _ => None,
     })
 }
-fn scalar<'a>(e: &'a XmlElement, name: &str) -> Option<&'a str> {
+pub(crate) fn scalar<'a>(e: &'a XmlElement, name: &str) -> Option<&'a str> {
     let mut found = elements(e).filter(|n| n.name().raw() == name);
     let e = found.next()?;
     if found.next().is_some() || !e.attributes().is_empty() {
@@ -289,16 +300,7 @@ fn normalized(
             {
                 // Insert backwards so each following property already exists.
                 // Values are the native list bag defaults, never copied from output.
-                for (name, value) in [
-                    ("AllowGettingCurrentRowURL", "true"),
-                    ("UpdateOnDataChange", "Auto"),
-                    ("AllowRootChoice", "false"),
-                    ("ShowRoot", "true"),
-                    ("RestoreCurrentRow", "false"),
-                    ("ChoiceFoldersAndItems", "Items"),
-                    ("AutoRefreshPeriod", "60"),
-                    ("AutoRefresh", "false"),
-                ] {
+                for (name, value) in DYNAMIC_LIST_DEFAULTS {
                     if actual.and_then(|a| scalar(a, name)).is_some() {
                         complete(&mut children, actual, name, value);
                     }

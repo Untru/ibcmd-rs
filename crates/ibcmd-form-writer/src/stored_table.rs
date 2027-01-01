@@ -239,7 +239,28 @@ fn patch_bag(
                 })
         } else if number == RootKey::RestoreCurrentRow.key() {
             Some(boolean(item.restore_current_row.unwrap_or(false))?)
+        } else if number == RootKey::TopLevelParent.key()
+            && is_form_property_bag_undefined_value(old)
+        {
+            anyhow::ensure!(
+                item.top_level_parent_nil != Some(false),
+                "unsupported Table TopLevelParent"
+            );
+            item.top_level_parent_nil.map(|_| old.to_owned())
+        } else if number == RootKey::ShowRoot.key() && dynamic {
+            Some(boolean(
+                native_scalar_tristate(item, FormTableSchema::SHOW_ROOT)?.unwrap_or(true),
+            )?)
+        } else if number == RootKey::AllowRootChoice.key() {
+            native_scalar_tristate(item, FormTableSchema::ALLOW_ROOT_CHOICE)?
+                .or(dynamic.then_some(false))
+                .map(boolean)
+                .transpose()?
         } else if key == TableBagKey::RowFilter.key() && is_form_property_bag_undefined_value(old) {
+            anyhow::ensure!(
+                item.row_filter_nil != Some(false),
+                "unsupported Table RowFilter"
+            );
             item.row_filter_nil.map(|_| old.to_owned())
         } else if key == TableBagKey::UpdateOnDataChange.key()
             && is_form_update_on_data_change_value(old)

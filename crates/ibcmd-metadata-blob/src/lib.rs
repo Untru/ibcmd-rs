@@ -14856,6 +14856,62 @@ mod tests {
     }
 
     #[test]
+    fn table_omission_resets_list_flags_and_removes_optional_pairs() -> anyhow::Result<()> {
+        let mut fields = vec!["0"; 99];
+        fields[..6].copy_from_slice(&[
+            "55",
+            "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}",
+            "0",
+            "1",
+            "0",
+            r#""Rows""#,
+        ]);
+        fields[54] = "8";
+        fields.splice(
+            55..55,
+            [
+                "5",
+                r#"{"B",1}"#,
+                "6",
+                r#"{"N",30}"#,
+                "9",
+                r#"{"B",1}"#,
+                "10",
+                r#"{"U"}"#,
+                "11",
+                r#"{"B",0}"#,
+                "12",
+                r#"{"B",1}"#,
+                "13",
+                r#"{"U"}"#,
+                "20",
+                r#"{"B",0}"#,
+            ],
+        );
+        let base = super::deflate_raw(
+            format!(
+                r#"{{4,{{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{{{}}}}},"Old module",{{0}}}}"#,
+                fields.join(",")
+            )
+            .as_bytes(),
+        )?;
+        let source = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Table name="Rows" id="1"><DefaultItem>true</DefaultItem><UseAlternationRowColor>true</UseAlternationRowColor></Table></ChildItems></Form>"#;
+        let result = super::pack_form_body_blob_from_form_xml(&base, source, None)?;
+        let body = super::parse_form_body_blob(&result.blob)?;
+        let layout = super::scan_braced_fields(&body.layout, 0)?;
+        let table = super::scan_braced_fields(&body.layout, layout[3].start)?;
+        for slot in [16, 36] {
+            assert_eq!(&body.layout[table[slot].clone()], "1");
+        }
+        assert_eq!(table.len(), 111);
+        assert_eq!(
+            &body.layout[table[54].start..table[66].end],
+            r#"6,5,{"B",0},6,{"N",60},9,{"B",0},11,{"B",1},12,{"B",0},20,{"B",1}"#
+        );
+        Ok(())
+    }
+
+    #[test]
     fn native_table_selection_and_drag_leave_unrelated_members_alone() -> anyhow::Result<()> {
         let mut fields = vec!["0"; 99];
         fields[..6].copy_from_slice(&[
