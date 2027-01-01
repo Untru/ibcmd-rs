@@ -1854,6 +1854,13 @@ pub fn pack_form_body_blob_from_form_xml_through(
     source: Option<&dyn MetadataSource>,
     form_item_assets_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
+    // An overlay edits the stored ranges. A full import would reset omitted
+    // properties, opaque members and the module when no BSL was supplied.
+    if form::load_8_5_1::is_xml_2_22_form(form_xml) {
+        anyhow::bail!(
+            "2.22 Form overlay cannot safely patch the stored layout and its 8.5 properties"
+        );
+    }
     let inflated = inflate_raw(base_blob).context("failed to inflate base Form body blob")?;
     let plain = String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
     let properties = (!form_xml.is_empty())
