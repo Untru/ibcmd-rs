@@ -580,7 +580,7 @@ fn an_unreadable_interface_of_a_removed_subsystem_only_warns() {
 
 // First contained object of the generated root (the properties section).
 const GROUP: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000101";
-const INTERFACE: &str = r#"{7,1,1,{0},{{0,{{"B",1}},0}},0,0,0,0,0}"#;
+const INTERFACE: &str = r#"{7,1,1,{0},{0,{0,{"B",1},0}},0,0,0,0,0}"#;
 
 #[test]
 fn uncounted_rows_cannot_claim_the_root_interfaces() {
@@ -624,6 +624,28 @@ fn interface_archive(id: &str, body: &str, stamp: &str) -> Vec<u8> {
         &format!(r#"{{1,3,"",{stamp},"{CONFIG}",{FIRST_VERSION},"{id}",{stamp}}}"#),
     ));
     write_format15_to_vec(&Format15Document::new(7, entries)).unwrap()
+}
+
+#[test]
+fn root_interface_fixture_accepts_a_role_visibility_override() {
+    // The fallback reader recognizes the common flag even inside a
+    // malformed wrapper. Only a counted visibility list preserves a role.
+    let temp = TempDirectory::new();
+    let input = temp.0.join("role.cf");
+    let tree = temp.0.join("tree");
+    let role = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let body = INTERFACE.replace(r#"{"B",1},0"#, &format!(r#"{{"B",1}},1,{role},{{"B",0}}"#));
+    fs::write(
+        &input,
+        interface_archive(&format!("{GROUP}.a"), &body, FIRST_VERSION),
+    )
+    .unwrap();
+    success(run(&input, &tree, "2.20", &[]));
+    let xml = fs::read_to_string(tree.join("Ext/CommandInterface.xml")).unwrap();
+    assert!(
+        xml.contains(&format!(r#"<xr:Value name="{role}">false</xr:Value>"#)),
+        "{xml}"
+    );
 }
 
 #[test]
