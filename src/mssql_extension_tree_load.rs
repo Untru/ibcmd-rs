@@ -1846,6 +1846,8 @@ mod tests {
         crate::load::compiled::write_edit(&archive, replacement, &BTreeSet::new(), &input, limits)?;
         let source_dir = dir.join("source");
         crate::load::export_base(&input, &source_dir, version)?;
+        // An infobase export can include this derived file even when the CFE omits it.
+        std::fs::write(source_dir.join(CONFIG_DUMP_INFO), "<ConfigDumpInfo/>")?;
         let output = dir.join("output.cfe");
         let error = crate::commands::cf::run(crate::cli::CfArgs {
             command: crate::cli::CfCommands::Load(crate::cli::CfLoadArgs {

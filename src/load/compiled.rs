@@ -564,9 +564,12 @@ pub(super) fn check_package_edit(
     if !retained.is_empty()
         && rows.is_empty()
         && dropped.is_empty()
-        && diff.added.is_empty()
+        && diff.added.iter().all(|path| path == CONFIG_DUMP_INFO)
         && diff.removed.is_empty()
-        && diff.changed.iter().all(|path| retained.contains(path))
+        && diff
+            .changed
+            .iter()
+            .all(|path| path == CONFIG_DUMP_INFO || retained.contains(path))
     {
         return Err(LoadError::NoChangesWithWarnings(std::mem::take(
             &mut report.warnings,
