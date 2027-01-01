@@ -22083,17 +22083,8 @@ fn patch_form_layout_child_item_entry(
         }
         if target == LayoutTarget::Stored
             && let Some(restore_current_row) = item.restore_current_row
-            && let Some(restore_range) =
-                stored_table_value_range(text, fields, Template::RestoreCurrentRow.key())
-            && is_form_property_bag_bool_value(&text[restore_range.clone()])
+            && let Some(range) = stored_restore_current_row_range(wrapper, text, fields)
         {
-            let range = form_layout_table_raw_slot(target, text, fields, |schema, raw| {
-                schema.patch_bag_bounds(raw)?;
-                schema.counted_property_bag_value_slot(raw, TableBagKey::RestoreCurrentRow)
-            })
-            .map(|slot| fields[slot].clone())
-            .filter(|range| is_complete_stored_form_property_bag_bool(&text[range.clone()]))
-            .unwrap_or(restore_range);
             replacements.push((
                 range,
                 format!(r#"{{"B",{}}}"#, u8::from(restore_current_row)),
@@ -23921,6 +23912,26 @@ fn form_layout_table_initial_tree_view_range(
         schema.initial_tree_view_slot(normalized_fields)
     })?;
     fields.get(slot).cloned()
+}
+
+fn stored_restore_current_row_range(
+    wrapper: &str,
+    text: &str,
+    fields: &[Range<usize>],
+) -> Option<Range<usize>> {
+    use ibcmd_form_schema::FormTableTemplateProperty as Template;
+
+    if !FormTableSchema::has_full_record_size(wrapper, fields.len()) {
+        return stored_table_value_range(text, fields, Template::RestoreCurrentRow.key())
+            .filter(|range| is_form_property_bag_bool_value(&text[range.clone()]));
+    }
+    // Key 12 is AllowRootChoice here, even when RestoreCurrentRow is absent.
+    let slot = form_layout_table_raw_slot(LayoutTarget::Stored, text, fields, |schema, raw| {
+        schema.patch_bag_bounds(raw)?;
+        schema.counted_property_bag_value_slot(raw, TableBagKey::RestoreCurrentRow)
+    })?;
+    let range = fields[slot].clone();
+    is_complete_stored_form_property_bag_bool(&text[range.clone()]).then_some(range)
 }
 
 fn stored_table_value_range(

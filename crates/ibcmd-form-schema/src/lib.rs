@@ -9986,6 +9986,12 @@ impl FormTableSchema {
         matches!(wrapper, "73" | "54" | "55")
     }
 
+    /// A damaged full record must never fall back to short-template keys.
+    /// Validate the header and the counted bag separately before writing.
+    pub fn has_full_record_size(wrapper: &str, field_count: usize) -> bool {
+        wrapper == "55" && field_count >= Self::BASE_FIELD_COUNT
+    }
+
     pub fn name_slots(wrapper: &str) -> &'static [usize] {
         if wrapper == "73" { &[5] } else { &[5, 6] }
     }

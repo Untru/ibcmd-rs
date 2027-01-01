@@ -191,6 +191,60 @@ fn table_restore_current_row_preserves_allow_root_choice() -> Result<()> {
     check_table("RestoreCurrentRow", "true", 56, r#"{"B",0}"#, r#"{"B",1}"#)
 }
 
+#[test]
+fn table_restore_current_row_does_not_require_allow_root_choice() -> Result<()> {
+    let record = full_table(&[("9", r#"{"B",1}"#.to_owned())]);
+    check_edit(
+        "Table",
+        record,
+        "RestoreCurrentRow",
+        "false",
+        56,
+        r#"{"B",1}"#,
+        r#"{"B",0}"#,
+    )
+}
+
+#[test]
+fn prefixed_table_restore_current_row_uses_the_shifted_bag() -> Result<()> {
+    let mut record = full_table(&[
+        ("9", r#"{"B",0}"#.to_owned()),
+        ("12", r#"{"B",0}"#.to_owned()),
+    ]);
+    let marker = scan_braced_fields(&record, 0)?[4].clone();
+    record.replace_range(marker, r#"1,{0,{0,{"B",0},0}}"#);
+    check_edit(
+        "Table",
+        record,
+        "RestoreCurrentRow",
+        "true",
+        57,
+        r#"{"B",0}"#,
+        r#"{"B",1}"#,
+    )
+}
+
+#[test]
+fn missing_or_invalid_restore_current_row_never_writes_allow_root_choice() -> Result<()> {
+    for mut bag in [
+        vec![],
+        vec![("9", r#"{"N",0}"#.to_owned())],
+        vec![("9", r#"{"B",0,1}"#.to_owned())],
+        vec![
+            ("9", r#"{"B",0}"#.to_owned()),
+            ("9", r#"{"B",0}"#.to_owned()),
+        ],
+    ] {
+        bag.push(("12", r#"{"B",0}"#.to_owned()));
+        let record = full_table(&bag);
+        assert_eq!(
+            overlay("Table", &record, "RestoreCurrentRow", "true")?,
+            record
+        );
+    }
+    Ok(())
+}
+
 fn check_button(property: &str, value: &str, slot: usize, before: &str, after: &str) -> Result<()> {
     let record = ibcmd_form_native::format_button_item(&ibcmd_form_native::NativeButtonItem {
         id: "1",
