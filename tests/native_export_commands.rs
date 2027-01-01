@@ -912,18 +912,27 @@ fn sync_with_equal_versions_skips_conversion_and_preserves_local_edits() {
 
 #[test]
 fn sync_warns_about_an_unknown_tail_even_without_conversion() {
-    const ID: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.0";
+    for id in [
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.0",
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.9",
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.a",
+    ] {
+        check_unknown_tail(id);
+    }
+}
+
+fn check_unknown_tail(id: &str) {
     let (root, db) = lab("sync-unknown-tail");
     let mut source = ibcmd_filedb::FileDb::open(&db).unwrap();
     let mut rows = source.config_rows("CONFIG").unwrap();
     drop(source);
     let mut row = rows[0].clone();
-    row.file_name = ID.into();
+    row.file_name = id.into();
     row.binary = ibcmd_module_blob::deflate_raw(b"unknown").unwrap();
     row.data_size = row.binary.len() as u64;
     rows.push(row);
     replace_config_with_fresh_versions(&db, rows);
-    move_to_uncounted_tail(&db, ID);
+    move_to_uncounted_tail(&db, id);
 
     let out = root.join("tree");
     let report = root.join("sync.json");
@@ -931,7 +940,7 @@ fn sync_warns_about_an_unknown_tail_even_without_conversion() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}");
         assert!(
-            stderr.contains("unknown_storage_row") && stderr.contains(ID),
+            stderr.contains("unknown_storage_row") && stderr.contains(id),
             "{stderr}"
         );
     };
@@ -944,7 +953,7 @@ fn sync_warns_about_an_unknown_tail_even_without_conversion() {
         &[opt("report", &report), out.clone().into_os_string()],
     ));
     let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
-    assert!(value["warnings"].to_string().contains(ID));
+    assert!(value["warnings"].to_string().contains(id));
     assert_eq!(value["incremental"]["reads"]["conversion_rows"], 0);
     assert_eq!(value["incremental"]["written_files"], 0);
     assert_eq!(tree(&out), before);
