@@ -113,12 +113,24 @@ pub(super) fn form_adoption(
     // The base form's own handlers are interceptors too (fixture
     // `adopted/form_events`: every event of the base form says `Before`).
     let base_adoption = FormAdoption::for_base_form();
-    let base_xml = match extract_form_body_xml_from_body_detailed_timed(
+    let base_xml = match extract_form_body_xml_for_dialect(
         &base,
         context,
         Some(&base_adoption),
         None,
-    ) {
+        |xml| match (v85, &facts) {
+            (false, _) => Ok(xml),
+            (true, Some(facts)) => super::form::apply_form_facts_8_5_1_for_export(
+                xml,
+                facts,
+                object_refs,
+                Some(&base_adoption),
+                source_version,
+            )
+            .map(|(xml, _)| xml),
+            (true, None) => super::form::upgrade_legacy_form(&xml, source_version),
+        },
+    )? {
         Some(DetailedFormBodyExtraction::Emitted { xml, .. }) => xml,
         Some(DetailedFormBodyExtraction::Rejected { error, diagnostics }) => {
             let classes = diagnostics
@@ -134,20 +146,6 @@ pub(super) fn form_adoption(
             anyhow::bail!("the adopted form's base form has opaque assets: {codes:?}");
         }
         None => anyhow::bail!("the adopted form's base form is not readable"),
-    };
-    let base_xml = match (v85, &facts) {
-        (false, _) => base_xml,
-        (true, Some(facts)) => {
-            super::form::apply_form_facts_8_5_1_for_export(
-                base_xml,
-                facts,
-                object_refs,
-                Some(&base_adoption),
-                source_version,
-            )?
-            .0
-        }
-        (true, None) => super::form::upgrade_legacy_form(&base_xml, source_version)?,
     };
     Ok(Some(FormAdoption {
         stored_events: Vec::new(),

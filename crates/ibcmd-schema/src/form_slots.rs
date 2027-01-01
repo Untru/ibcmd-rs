@@ -211,6 +211,11 @@ pub fn uses_nested_service_text(tag: &str, fields: &[&str], path: &[usize]) -> b
         && matches!(path, [slot] if record_slot(tag, fields, *slot).is_some())
 }
 
+/// Only these direct Form children share the form item id space.
+pub fn contains_controls(section: &[u8]) -> bool {
+    matches!(section, b"ChildItems" | b"AutoCommandBar")
+}
+
 pub fn needs_layout_check(tag: &str) -> bool {
     tag.ends_with("Field") || tag == "Table"
 }
@@ -231,6 +236,76 @@ pub fn supplements(tag: &str) -> &'static [(&'static str, &'static Property)] {
 /// readback, independently of the options codec's historical admission list.
 pub fn reader_bindings(tag: &str) -> &'static [(&'static str, &'static Property)] {
     bindings(tag, true)
+}
+
+/// Properties with one numeric baseline and one address. Multi-cell
+/// replacements and context-dependent table templates have their own codecs.
+pub fn scalar_checks(tag: &str) -> &'static [(&'static str, &'static Property)] {
+    type Checks = BTreeMap<&'static str, Vec<(&'static str, &'static Property)>>;
+    static CHECKS: OnceLock<Checks> = OnceLock::new();
+    CHECKS
+        .get_or_init(|| {
+            let mut checks = Checks::new();
+            for (control, properties) in &oracle().controls {
+                for (name, spec) in properties {
+                    // The modern table codec replaces the stored line and
+                    // alternation flags with the separate BWA properties.
+                    if control == "Table"
+                        && matches!(
+                            name.as_str(),
+                            "HorizontalLines" | "VerticalLines" | "UseAlternationRowColor"
+                        )
+                    {
+                        continue;
+                    }
+                    if matches!(spec.control_wire.as_slice(), [raw] if raw.parse::<i64>().is_ok())
+                        && spec.replacement.is_empty()
+                        && (spec.number_probe.is_some() || !spec.wire_mappings.is_empty())
+                        && spec.path().is_some_and(|path| matches!(path, [_] | [_, _]))
+                    {
+                        checks.entry(control).or_default().push((name, spec));
+                    }
+                }
+            }
+            checks
+        })
+        .get(tag)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The admitted group frame contains a counted list of child pairs.
+/// Read its fixed prefix and shifted suffix without widening overlay writes.
+pub fn scalar_check_slot(tag: &str, fields: &[&str], index: usize) -> Option<usize> {
+    if fields.first()?.trim() == "22"
+        && matches!(
+            tag,
+            "CommandBar"
+                | "Popup"
+                | "ColumnGroup"
+                | "Pages"
+                | "Page"
+                | "UsualGroup"
+                | "ButtonGroup"
+        )
+    {
+        const CHILD_COUNT: usize = 21;
+        const EMPTY_LEN: usize = 30;
+        let extra = fields
+            .get(CHILD_COUNT)?
+            .trim()
+            .parse::<usize>()
+            .ok()?
+            .checked_mul(2)?;
+        if EMPTY_LEN.checked_add(extra)? != fields.len() || index >= EMPTY_LEN {
+            return None;
+        }
+        return Some(if index > CHILD_COUNT {
+            index + extra
+        } else {
+            index
+        });
+    }
+    record_slot(tag, fields, index)
 }
 
 fn bindings(tag: &str, reader: bool) -> &'static [(&'static str, &'static Property)] {

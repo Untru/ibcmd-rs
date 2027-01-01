@@ -380,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_upgrade_preserves_explicit_picture_colors() {
+    fn legacy_upgrade_keeps_explicit_picture_colors_only_in_2_21() {
         let controls = concat!(
             "\t<ChildItems>\r\n",
             "\t\t<PictureDecoration name=\"Icon\" id=\"1\">\r\n",
@@ -397,7 +397,11 @@ mod tests {
             let xml =
                 migrate_form_xml(&input, ProfileId::V8_3_27, target, child_order_2_21).unwrap();
             assert!(xml.contains("<WindowOpeningMode>DontBlock</WindowOpeningMode>"));
-            assert!(xml.contains(controls), "{target:?}");
+            let expected: String = controls
+                .split_inclusive('\n')
+                .filter(|line| target == ProfileId::V8_5_1 || !line.contains("<PictureColor>"))
+                .collect();
+            assert!(xml.contains(&expected), "{target:?}");
         }
     }
 

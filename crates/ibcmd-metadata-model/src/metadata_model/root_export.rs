@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_restructure::configuration_service::CompatibilityMode;
 
 use super::{
@@ -36,6 +36,7 @@ struct RootRow<T> {
     tuple: T,
     shape: ConfigurationShape,
     properties_header: Header,
+    default_constants_form: Option<String>,
 }
 
 fn identity_of(node: &Brace) -> Result<String> {
@@ -121,6 +122,7 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
     let mut objects = Vec::new();
     let mut tuple = None;
     let mut properties_header = None;
+    let mut default_constants_form = None;
     for (index, section) in SECTIONS.iter().enumerate() {
         if index >= count {
             contained.push((
@@ -165,8 +167,15 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
                     bail!("the directory section body does not open with 1");
                 }
                 let identity = list(item(inner, 1)?)?;
-                if atom(item(identity, 1)?)? != NIL_UUID {
-                    bail!("the directory section keeps a second uuid");
+                let [_, form] = identity else {
+                    bail!("invalid directory identity for Configuration.DefaultConstantsForm");
+                };
+                let id = atom(form)?.to_ascii_lowercase();
+                if id != NIL_UUID {
+                    if !crate::metadata_model::types::is_uuid(&id) {
+                        bail!("Configuration.DefaultConstantsForm has invalid UUID {id}");
+                    }
+                    default_constants_form = Some(id);
                 }
                 (identity_of(item(identity, 0)?)?, &inner[2..])
             }
@@ -252,6 +261,7 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
         objects,
         tuple,
         shape,
+        default_constants_form,
         properties_header: properties_header
             .ok_or_else(|| anyhow!("the Configuration row has no properties header"))?,
     })
@@ -282,6 +292,16 @@ fn read_descriptor(row: &Brace, export: bool) -> Result<RootRow<&[Brace]>> {
 pub fn fold_split_compatibility(row: &Brace) -> Option<(Brace, u32)> {
     let parsed = read_row(row).ok()?;
     if parsed.shape != ConfigurationShape::V68 {
+        return None;
+    }
+    // Short codes belong only to the base descriptor. Its split is
+    // already readable as-is, and copying a service code into the
+    // extension slot would change its meaning or make it unreadable.
+    let slot = cfg::property_slot(cfg::F_COMPATIBILITY_MODE)?;
+    if cfg::ROOT_COMPATIBILITY_SENTINELS
+        .from_brace(parsed.tuple.get(slot)?.as_atom()?)
+        .is_some()
+    {
         return None;
     }
     let compatibility = stored_compatibility(parsed.tuple).ok()?;
@@ -335,6 +355,7 @@ pub fn replace_child_roster(stored: &[u8], compiled: &[u8]) -> Result<Vec<u8>> {
     let desired = read_row(&desired_row)?;
     if current.uuid != desired.uuid
         || current.contained != desired.contained
+        || current.default_constants_form != desired.default_constants_form
         || serialize_row(&row) != stored
     {
         bail!("Configuration roster replacement requires a matching stored descriptor");
@@ -761,6 +782,7 @@ impl PreparedConfiguration {
                 objects: parsed.objects,
                 shape: parsed.shape,
                 properties_header: parsed.properties_header,
+                default_constants_form: parsed.default_constants_form,
             }),
         ))
     }
@@ -862,7 +884,17 @@ fn packed(tuple: &[Brace], index: usize) -> Result<u32> {
 }
 
 fn stored_compatibility(tuple: &[Brace]) -> Result<u32> {
-    packed(tuple, 26)
+    let slot = cfg::property_slot(cfg::F_COMPATIBILITY_MODE)
+        .ok_or_else(|| anyhow!("missing compatibility slot"))?;
+    if let Some(name) = cfg::ROOT_COMPATIBILITY_SENTINELS
+        .from_brace(atom(item(tuple, slot)?)?)
+        .and_then(|entry| entry.xml)
+    {
+        return CompatibilityMode::from_xml(name)
+            .map(CompatibilityMode::packed)
+            .context("unknown Configuration.CompatibilityMode sentinel");
+    }
+    packed(tuple, slot)
 }
 
 /// The top-level objects by kind in `<ChildObjects>` order, as XML elements.
@@ -911,6 +943,45 @@ fn child_objects<T>(row: &RootRow<T>, context: &ExportContext) -> Result<Element
 /// Decodes the Configuration row into its `<Configuration>` element.
 pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     decode_parts(&read_descriptor(row, true)?, context)
+}
+
+fn mobile_urls(node: &Brace) -> Result<Element> {
+    let [count, entries @ ..] = list(node)? else {
+        bail!("missing URL count");
+    };
+    if usize::try_from(number(count)?)? != entries.len() {
+        bail!("mobile URL count mismatch");
+    }
+    let mut urls = el("MobileApplicationURLs");
+    for entry in entries {
+        let [marker, class, payload] = list(entry)? else {
+            bail!("expected a typed mobile URL");
+        };
+        if string(marker)? != cfg::MOBILE_URL_MARKER || atom(class)? != cfg::MOBILE_URL_CLASS_ID {
+            bail!("unknown mobile URL class");
+        }
+        let [version, url, android, ios, windows] = list(payload)? else {
+            bail!("unknown mobile URL shape");
+        };
+        if atom(version)? != cfg::MOBILE_URL_REVISION {
+            bail!("unknown mobile URL revision");
+        }
+        let boolean = |node: &Brace| {
+            let value = atom(node)?;
+            ibcmd_1c_text::parse_1c_bool_flag(value)
+                .map(ibcmd_1c_text::xml_bool)
+                .ok_or_else(|| anyhow!("invalid mobile URL flag {value}"))
+        };
+        urls.children.push(
+            el("v8:Value")
+                .attr("type", cfg::MOBILE_URL_TYPE)
+                .child(leaf("app:baseUrl", string(url)?))
+                .child(leaf("app:useAndroid", boolean(android)?))
+                .child(leaf("app:useIOS", boolean(ios)?))
+                .child(leaf("app:useWindows", boolean(windows)?)),
+        );
+    }
+    Ok(urls)
 }
 
 fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) -> Result<Element> {
@@ -987,38 +1058,16 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             }
         }
     }
-    for (index, expected) in [
-        (20, "{0,0}"),
-        (34, nil),
-        (35, nil),
-        (42, "\"\""),
-        (44, "1"),
-        (45, "0"),
-        (46, nil),
-        (47, nil),
-        (48, nil),
-        (49, "1"),
-        (50, nil),
-        (52, "{0,0}"),
-        (54, "{0}"),
-        (55, nil),
-        (56, "\"\""),
-        (58, "1"),
-    ] {
+    for (index, expected) in [(20, "{0,0}"), (42, "\"\""), (44, "1"), (49, "1"), (58, "1")] {
         expect(t, index, expected)?;
     }
     match shape {
         ConfigurationShape::V67 => {}
         ConfigurationShape::V68 => {}
         ConfigurationShape::V76 => {
-            for (index, expected) in [(61, "0"), (63, "0"), (66, "0")] {
-                expect(t, index, expected)?;
-            }
+            expect(t, 61, "0")?;
             // 67 and 68 are read below (`v76_window_migration`).
             v76_window_migration(t)?;
-            for index in 69..77 {
-                expect(t, index, nil)?;
-            }
         }
     }
 
@@ -1366,7 +1415,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         "ConfigurationExtensionCompatibilityMode",
         extension_compatibility,
     ));
-    super::validate_stored_controls(&model, false)?;
+    super::validate_stored_controls(&model)?;
     push(property(cfg::F_DEFAULT_RUN_MODE)?);
     let Some(IrValue::EnumList(purposes)) = model.get(cfg::F_USE_PURPOSES) else {
         bail!("missing Configuration UsePurposes");
@@ -1407,8 +1456,8 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     push(property(cfg::F_REPORTS_USER_SETTINGS_STORAGE)?);
     push(property(cfg::F_REPORTS_VARIANTS_STORAGE)?);
     push(property(cfg::F_FORM_DATA_SETTINGS_STORAGE)?);
-    push(el("DynamicListsUserSettingsStorage"));
-    push(el("URLExternalDataStorage"));
+    push(property(cfg::F_DYNAMIC_LISTS_STORAGE)?);
+    push(property(cfg::F_URL_STORAGE)?);
     push(
         el("Content").children(
             content_refs
@@ -1419,41 +1468,49 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     push(property(cfg::F_DEFAULT_REPORT_FORM)?);
     push(property(cfg::F_DEFAULT_REPORT_VARIANT_FORM)?);
     push(property(cfg::F_DEFAULT_REPORT_SETTINGS_FORM)?);
-    for name in [
-        "DefaultReportAppearanceTemplate",
-        "DefaultDynamicListSettingsForm",
-    ] {
-        push(el(name));
-    }
+    let template = property(cfg::F_APPEARANCE_TEMPLATE)?;
+    super::validate_appearance_template(&template.text)?;
+    push(template);
+    push(property(cfg::F_DYNAMIC_LIST_FORM)?);
     // Field 37, written by `root.rs` (Управление задачами names
     // `CommonForm.ФормаПоиска` there).
     push(property(cfg::F_DEFAULT_SEARCH_FORM)?);
-    for name in [
-        "DefaultDataHistoryChangeHistoryForm",
-        "DefaultDataHistoryVersionDataForm",
-        "DefaultDataHistoryVersionDifferencesForm",
-        "DefaultCollaborationSystemUsersChoiceForm",
+    for id in [
+        cfg::F_HISTORY_FORM,
+        cfg::F_VERSION_FORM,
+        cfg::F_DIFFERENCES_FORM,
+        cfg::F_USERS_CHOICE_FORM,
     ] {
-        push(el(name));
+        push(property(id)?);
     }
-    if xml_2_21 {
-        for name in [
-            "AuxiliaryReportForm",
-            "AuxiliaryReportVariantForm",
-            "AuxiliaryReportSettingsForm",
-            "AuxiliaryDynamicListSettingsForm",
-            "AuxiliaryDataHistoryChangeHistoryForm",
-            "AuxiliaryDataHistoryVersionDataForm",
-            "AuxiliaryDataHistoryVersionDifferencesForm",
-            "AuxiliaryCollaborationSystemUsersChoiceForm",
-        ] {
-            push(el(name));
+    for id in cfg::AUXILIARY_FORMS {
+        if xml_2_21 {
+            if shape == ConfigurationShape::V76 {
+                push(property(id)?);
+            } else {
+                push(el(id.0));
+            }
+        } else if model
+            .get(id)
+            .and_then(IrValue::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            bail!("Configuration.{} cannot be projected to XML 2.20", id.0);
         }
     }
     push(el("RequiredMobileApplicationPermissions"));
     push(functionalities);
-    push(el("StandaloneConfigurationRestrictionRoles"));
-    push(el("MobileApplicationURLs"));
+    push(
+        el(cfg::F_RESTRICTION_ROLES.0).children(
+            refs(cfg::F_RESTRICTION_ROLES)?
+                .iter()
+                .map(|role| leaf("xr:Item", role).attr("type", "xr:MDObjectRef")),
+        ),
+    );
+    push(
+        mobile_urls(item(t, cfg::MOBILE_URLS_SLOT)?)
+            .context("Configuration.MobileApplicationURLs")?,
+    );
     push(share_types);
     // A tuple older than 8.5 read by 8.5 gets the defaults 8.5 gives such a
     // configuration (ERP УХ); the 8.5 tuple stores either БСП's set or those
@@ -1464,13 +1521,24 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         cfg::WindowMigration::DIALOGS
     };
     if xml_2_21 {
-        push(leaf(
-            "MainClientApplicationWindowInterfaceVariant",
-            "NavigationLeft",
-        ));
-        push(leaf("ClientApplicationTheme", "Auto"));
+        if shape == ConfigurationShape::V76 {
+            push(property(cfg::F_WINDOW_INTERFACE)?);
+            push(property(cfg::F_THEME)?);
+        } else {
+            use ibcmd_schema::configuration_v85_projection as v85;
+            push(leaf(cfg::F_WINDOW_INTERFACE.0, v85::INTERFACE_VARIANT));
+            push(leaf(cfg::F_THEME.0, v85::THEME));
+        }
+    } else if shape == ConfigurationShape::V76 {
+        for id in [cfg::F_WINDOW_INTERFACE, cfg::F_THEME] {
+            if model.get(id).and_then(IrValue::as_str)
+                != schema.field(id).and_then(|field| field.xml.default_xml)
+            {
+                bail!("Configuration.{} cannot be projected to XML 2.20", id.0);
+            }
+        }
     }
-    push(leaf("MainClientApplicationWindowMode", "Normal"));
+    push(property(cfg::F_WINDOW_MODE)?);
     if xml_2_21 {
         push(leaf(cfg::F_WINDOWS_OPEN_VARIANT.0, pair.window));
     }
@@ -1531,7 +1599,22 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         push(leaf(cfg::F_DYNAMIC_DATA_RESTRUCTURING_USE_MODE.0, mode));
     }
     push(property(cfg::F_COMPATIBILITY_MODE)?);
-    push(el("DefaultConstantsForm"));
+    let constants_form = match &parsed.default_constants_form {
+        Some(id) => context
+            .names
+            .name(id)
+            .filter(|name| {
+                name.split_once('.').is_some_and(|(kind, short)| {
+                    kind == ibcmd_schema::metadata_kind::COMMON_FORM_KIND
+                        && ibcmd_1c_text::is_source_path_segment(short)
+                })
+            })
+            .ok_or_else(|| {
+                anyhow!("Configuration.DefaultConstantsForm has no CommonForm for {id}")
+            })?,
+        None => "",
+    };
+    push(leaf("DefaultConstantsForm", constants_form));
 
     // The enum also covers modes outside the supported root layouts.
     // The V79 projection to XML 2.20 already proved the legacy 0/0 pair
@@ -1583,6 +1666,43 @@ mod tests {
         }
         text.push_str("</MetaDataObject>");
         text
+    }
+
+    #[test]
+    fn window_theme_and_navigation_keep_their_independent_codes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty-xml-8.5.1");
+        let path = root.join("Configuration.xml");
+        let writer = DescriptorContext::new(&root, "2.21").unwrap();
+        let reader = ExportContext {
+            names: NameIndex::from_config_index(&writer.index),
+            version: "2.21".into(),
+            compat: compatibility(&writer),
+        };
+        let original = fs::read_to_string(&path).unwrap();
+        for (theme, code) in [("Light", "1"), ("Dark", "2")] {
+            let xml = original
+                .replace(">NavigationLeft<", ">NavigationTop<")
+                .replace(
+                    "<ClientApplicationTheme>Auto",
+                    &format!("<ClientApplicationTheme>{theme}"),
+                );
+            let bytes =
+                compile_descriptor("Configuration", &path, xml.as_bytes(), &writer).unwrap();
+            let tree = parse_row(&bytes).unwrap();
+            let tuple = super::read_row(&tree).unwrap().tuple;
+            assert_eq!(tuple[63].as_atom(), Some(code));
+            assert_eq!(tuple[66].as_atom(), Some("1"));
+            let exported = export_descriptor("Configuration", &bytes, &reader).unwrap();
+            assert!(exported.contains(&format!(">{theme}</ClientApplicationTheme>")));
+            assert!(
+                exported.contains(">NavigationTop</MainClientApplicationWindowInterfaceVariant>")
+            );
+            let (_, mut prepared) = super::PreparedConfiguration::prepare(&tree).unwrap();
+            prepared.0.tuple[63] = Brace::num(9);
+            let error = prepared.render(&reader).unwrap_err();
+            assert!(format!("{error:#}").contains("Configuration.ClientApplicationTheme"));
+        }
     }
 
     /// A configuration goes XML -> row -> XML and comes back byte for byte,
@@ -1734,6 +1854,69 @@ mod tests {
             export_descriptor("Configuration", &row, &context).unwrap(),
             xml
         );
+        // The base configuration in the native samples also stores Auto.
+        let auto = xml.replace(">ManagedApplication<", ">Auto<");
+        let compiled =
+            compile_descriptor("Configuration", &path, auto.as_bytes(), &descriptor_context)
+                .unwrap();
+        let parsed = parse_row(&compiled).unwrap();
+        let tuple = super::read_row(&parsed).unwrap().tuple;
+        assert_eq!(tuple[21].as_atom(), Some("2"));
+        assert_eq!(
+            export_descriptor("Configuration", &compiled, &context).unwrap(),
+            auto
+        );
+        for (mode, code) in [
+            ("Workplace", "1"),
+            ("FullscreenWorkplace", "2"),
+            ("Kiosk", "3"),
+            ("EmbeddedWorkplace", "4"),
+        ] {
+            let input = xml.replace(">Normal<", &format!(">{mode}<"));
+            let bytes = compile_descriptor(
+                "Configuration",
+                &path,
+                input.as_bytes(),
+                &descriptor_context,
+            )
+            .unwrap();
+            let parsed = parse_row(&bytes).unwrap();
+            assert_eq!(
+                super::read_row(&parsed).unwrap().tuple[45].as_atom(),
+                Some(code)
+            );
+            assert_eq!(
+                export_descriptor("Configuration", &bytes, &context).unwrap(),
+                input
+            );
+        }
+        for (name, code, service) in [("Version8_2_13", "2", 2), ("Version8_2_16", "0", 80214)] {
+            let input = xml.replace(
+                "<CompatibilityMode>Version8_3_27",
+                &format!("<CompatibilityMode>{name}"),
+            );
+            let bytes = compile_descriptor(
+                "Configuration",
+                &path,
+                input.as_bytes(),
+                &descriptor_context,
+            )
+            .unwrap();
+            let tree = parse_row(&bytes).unwrap();
+            assert_eq!(
+                super::read_row(&tree).unwrap().tuple[26].as_atom(),
+                Some(code)
+            );
+            assert_eq!(
+                configuration_service_facts(&tree).unwrap().compatibility,
+                service
+            );
+            assert!(super::fold_split_compatibility(&tree).is_none());
+            assert_eq!(
+                export_descriptor("Configuration", &bytes, &context).unwrap(),
+                input
+            );
+        }
         // The row a native import stages: the compatibility in field 26 is the
         // configuration's own (8.3.24), the extension compatibility in field 43
         // is the platform's edition.
@@ -2064,6 +2247,178 @@ mod tests {
                 assert!(render(&row).is_err());
             }
         }
+    }
+
+    #[test]
+    fn block_storage_uses_the_writer_root_even_in_lower_compatibility() {
+        for (dir, dialect, tag, writer_mode) in [
+            ("empty-xml-8.3.27", "2.20", "68", "80327"),
+            ("empty-xml-8.5.1", "2.21", "76", "80501"),
+        ] {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/file-infobase")
+                .join(dir);
+            let path = root.join("Configuration.xml");
+            let writer = DescriptorContext::new(&root, dialect).unwrap();
+            let original = fs::read_to_string(&path).unwrap();
+            let xml = original.replace(
+                "<CompatibilityMode>Version8_",
+                "<BinaryDataBlockStorageUseMode>Use</BinaryDataBlockStorageUseMode><CompatibilityMode>Version8_",
+            );
+            let current = format!(
+                "<CompatibilityMode>{}",
+                super::version_text(writer_mode.parse().unwrap())
+            );
+            let xml = xml.replace(&current, "<CompatibilityMode>Version8_3_8");
+            let bytes =
+                compile_descriptor("Configuration", &path, xml.as_bytes(), &writer).unwrap();
+            let tree = parse_row(&bytes).unwrap();
+            let fields = super::read_row(&tree).unwrap().tuple;
+            assert_eq!(fields[0].as_atom(), Some(tag));
+            assert_eq!(fields[26].as_atom(), Some("80308"));
+            assert_eq!(fields[43].as_atom(), Some(writer_mode));
+            assert_eq!(fields[60].as_atom(), Some("0"));
+        }
+    }
+
+    #[test]
+    fn mobile_url_payload_keeps_platform_flags_and_checks_count() {
+        let raw =
+            r##"{1,{"#",75978d46-0060-4051-9c7e-ee13dd829d2b,{0,"https://example.org",0,1,0}}}"##;
+        let row = parse_row(raw.as_bytes()).unwrap();
+        let urls = super::mobile_urls(&row).unwrap();
+        let value = urls.child("Value").unwrap();
+        assert_eq!(value.child_text("useIOS"), Some("true"));
+        assert_eq!(value.child_text("useAndroid"), Some("false"));
+        assert_eq!(value.child_text("useWindows"), Some("false"));
+        let mut props = super::el("Properties");
+        props.children.push(urls);
+        assert_eq!(super::super::mobile_urls(&props).unwrap(), row);
+        for bad in [raw.replacen("{1,", "{2,", 1), raw.replace(",1,0}", ",3,0}")] {
+            assert!(super::mobile_urls(&parse_row(bad.as_bytes()).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn root_references_keep_distinct_native_slots() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty-xml-8.5.1");
+        let path = root.join("Configuration.xml");
+        let mut writer = DescriptorContext::new(&root, "2.21").unwrap();
+        let mut reader = ExportContext {
+            names: NameIndex::from_config_index(&writer.index),
+            version: "2.21".into(),
+            compat: compatibility(&writer),
+        };
+        let mut xml = fs::read_to_string(&path).unwrap();
+        let role = "20000000-0000-4000-8000-000000000052";
+        writer
+            .index
+            .external_objects
+            .insert("Role.Restricted".into(), role.into());
+        reader.names.set_name(role, "Role.Restricted");
+        xml = xml.replace("<StandaloneConfigurationRestrictionRoles/>",
+            "<StandaloneConfigurationRestrictionRoles><xr:Item>Role.Restricted</xr:Item></StandaloneConfigurationRestrictionRoles>")
+            .replace("<DefaultReportAppearanceTemplate/>",
+                "<DefaultReportAppearanceTemplate>CommonTemplate.Print</DefaultReportAppearanceTemplate>");
+        let mut expected = Vec::new();
+        for (slot, tag, kind) in [
+            (22usize, "CommonSettingsStorage", "SettingsStorage"),
+            (23, "ReportsUserSettingsStorage", "SettingsStorage"),
+            (24, "ReportsVariantsStorage", "SettingsStorage"),
+            (25, "FormDataSettingsStorage", "SettingsStorage"),
+            (30, "DefaultReportForm", "CommonForm"),
+            (31, "DefaultReportVariantForm", "CommonForm"),
+            (32, "DefaultReportSettingsForm", "CommonForm"),
+            (37, "DefaultSearchForm", "CommonForm"),
+            (34, "DynamicListsUserSettingsStorage", "SettingsStorage"),
+            (55, "URLExternalDataStorage", "SettingsStorage"),
+            (35, "DefaultDynamicListSettingsForm", "CommonForm"),
+            (46, "DefaultDataHistoryChangeHistoryForm", "CommonForm"),
+            (47, "DefaultDataHistoryVersionDataForm", "CommonForm"),
+            (48, "DefaultDataHistoryVersionDifferencesForm", "CommonForm"),
+            (
+                50,
+                "DefaultCollaborationSystemUsersChoiceForm",
+                "CommonForm",
+            ),
+            (69, "AuxiliaryReportForm", "CommonForm"),
+            (70, "AuxiliaryReportVariantForm", "CommonForm"),
+            (71, "AuxiliaryReportSettingsForm", "CommonForm"),
+            (72, "AuxiliaryDynamicListSettingsForm", "CommonForm"),
+            (73, "AuxiliaryDataHistoryChangeHistoryForm", "CommonForm"),
+            (74, "AuxiliaryDataHistoryVersionDataForm", "CommonForm"),
+            (
+                75,
+                "AuxiliaryDataHistoryVersionDifferencesForm",
+                "CommonForm",
+            ),
+            (
+                76,
+                "AuxiliaryCollaborationSystemUsersChoiceForm",
+                "CommonForm",
+            ),
+        ] {
+            let id = format!("20000000-0000-4000-8000-{slot:012}");
+            let name = format!("{kind}.Target{slot}");
+            writer
+                .index
+                .external_objects
+                .insert(name.clone(), id.clone());
+            reader.names.set_name(&id, &name);
+            let element = format!("<{tag}>{name}</{tag}>");
+            xml = xml.replace(&format!("<{tag}/>"), &element);
+            expected.push((slot, id, element));
+        }
+        let bytes = compile_descriptor("Configuration", &path, xml.as_bytes(), &writer).unwrap();
+        let tree = parse_row(&bytes).unwrap();
+        let tuple = super::read_row(&tree).unwrap().tuple;
+        let output = export_descriptor("Configuration", &bytes, &reader).unwrap();
+        assert_eq!(
+            tuple[52].at(&[2, 2, 1]).and_then(Brace::as_atom),
+            Some(role)
+        );
+        assert_eq!(tuple[56].as_str(), Some("CommonTemplate.Print"));
+        assert!(output.contains(">Role.Restricted</xr:Item>"));
+        assert!(output.contains(">CommonTemplate.Print</DefaultReportAppearanceTemplate>"));
+        for (slot, id, element) in expected {
+            assert_eq!(tuple[slot].as_atom(), Some(id.as_str()));
+            assert!(output.contains(&element), "{element}");
+        }
+    }
+
+    #[test]
+    fn directory_reference_is_the_default_constants_form() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty-xml-8.5.1");
+        let path = root.join("Configuration.xml");
+        let mut writer = DescriptorContext::new(&root, "2.21").unwrap();
+        let id = "20000000-0000-4000-8000-000000000001";
+        let name = "CommonForm.Options";
+        writer.index.external_objects.insert(name.into(), id.into());
+        let xml = fs::read_to_string(&path).unwrap().replace(
+            "<DefaultConstantsForm/>",
+            &format!("<DefaultConstantsForm>{name}</DefaultConstantsForm>"),
+        );
+        let bytes = compile_descriptor("Configuration", &path, xml.as_bytes(), &writer).unwrap();
+        let tree = parse_row(&bytes).unwrap();
+        let (_, prepared) = super::PreparedConfiguration::prepare(&tree).unwrap();
+        assert_eq!(prepared.0.default_constants_form.as_deref(), Some(id));
+        let mut reader = ExportContext {
+            names: NameIndex::from_config_index(&writer.index),
+            version: "2.21".into(),
+            compat: compatibility(&writer),
+        };
+        reader.names.set_name(id, "Language.Options");
+        let error = prepared.render(&reader).unwrap_err();
+        assert!(error.to_string().contains("DefaultConstantsForm"));
+        reader.names.set_name(id, name);
+        assert!(
+            prepared
+                .render(&reader)
+                .unwrap()
+                .contains("<DefaultConstantsForm>CommonForm.Options</DefaultConstantsForm>")
+        );
     }
 
     #[test]

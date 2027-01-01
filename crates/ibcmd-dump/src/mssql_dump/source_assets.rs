@@ -12,9 +12,9 @@ use super::{
     TemplateSourceReference, anyhow, bail, build_metadata_text_rows,
     build_role_rights_object_reference_index, decode_base64_mime, dedup_form_item_assets,
     elapsed_ms, escape_xml_element_text, escape_xml_text, ext_picture_file_name,
-    extract_base64_payload, extract_form_body_xml_from_body_detailed_timed,
-    extract_form_item_assets, extract_form_item_assets_from_text, extract_style_body_with_model,
-    form_help_asset_paths, form_owner_reference_name, format_business_process_flowchart_xml,
+    extract_base64_payload, extract_form_body_xml_for_dialect, extract_form_item_assets,
+    extract_form_item_assets_from_text, extract_style_body_with_model, form_help_asset_paths,
+    form_owner_reference_name, format_business_process_flowchart_xml,
     format_client_application_interface_xml, format_command_interface_xml,
     format_exchange_plan_content_xml_with_extension, format_home_page_work_area_xml,
     format_role_rights_xml_for_version, fs, inflate_raw_deflate, is_configuration_module_group,
@@ -2963,24 +2963,14 @@ fn write_source_asset_inner(
                     asset.primary_path.display()
                 )
             })?;
-            let extraction = extract_form_body_xml_from_body_detailed_timed(
+            let mut item_assets_8_5_1 = Vec::new();
+            let extraction = extract_form_body_xml_for_dialect(
                 body,
                 &form_context,
                 adoption.as_ref(),
                 Some(timings),
-            )
-            .with_context(|| {
-                format!(
-                    "failed to extract form xml from source asset {}",
-                    asset.primary_path.display()
-                )
-            })?;
-            match extraction {
-                DetailedFormBodyExtraction::Emitted {
-                    xml,
-                    diagnostics: extraction_diagnostics,
-                } => {
-                    let (xml, item_assets_8_5_1) = match &facts_8_5_1 {
+                |xml| -> Result<String> {
+                    let (xml, assets) = match &facts_8_5_1 {
                         _ if !export_8_5 => (xml, Vec::new()),
                         Some(facts) => super::form::apply_form_facts_8_5_1_for_export(
                             xml,
@@ -3024,6 +3014,21 @@ fn write_source_asset_inner(
                             Vec::new(),
                         ),
                     };
+                    item_assets_8_5_1 = assets;
+                    Ok(xml)
+                },
+            )?
+            .with_context(|| {
+                format!(
+                    "failed to extract form xml from source asset {}",
+                    asset.primary_path.display()
+                )
+            })?;
+            match extraction {
+                DetailedFormBodyExtraction::Emitted {
+                    xml,
+                    diagnostics: extraction_diagnostics,
+                } => {
                     if let (Some(adoption), Some(extension)) = (&adoption, &extension)
                         && adoption.base_form.is_none()
                         && let Err(error) = super::extension::form::check_call_types(&xml, adoption)
@@ -4033,8 +4038,12 @@ mod mxl_source_asset_tests {
                     (Infobase, V2_22, "80307", false),
                     (Standalone, V2_20, "80307", false),
                     (Infobase, V2_20, "80316", false),
-                    (Infobase, V2_20, "0", false),
-                    (Standalone, V2_20, "0", false),
+                    // Base descriptor sentinels 0 and 2 denote the two
+                    // measured compatibility modes before 8.3.7.
+                    (Infobase, V2_20, "0", scale == 100),
+                    (Standalone, V2_20, "0", mask == 63),
+                    (Infobase, V2_20, "2", scale == 100),
+                    (Standalone, V2_20, "2", mask == 63),
                 ] {
                     let root = configuration_properties_row(68, 61, &[(26, stored)]);
                     let xml = extract_moxel_source_asset_xml(

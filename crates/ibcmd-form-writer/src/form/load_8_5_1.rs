@@ -31,6 +31,7 @@ use ibcmd_form_body::FormLayout;
 use ibcmd_form_body::layout_8_5_1::{
     Node, is_height_only_auto_font_tuple, parse_raw_node as parse_raw, short_tuple_end as tuple_end,
 };
+use ibcmd_form_schema::FormFieldSchema as Field;
 use ibcmd_format_schema::ProfileId;
 use ibcmd_format_schema::form::{self as form_schema, is_canonical_uuid as is_uuid};
 use ibcmd_format_schema::form_commands;
@@ -612,6 +613,35 @@ fn project_form(
     };
     let mut edits = XmlEdits::new_lenient(xml)?;
     let root = edits.root()?;
+    let mut documents = std::collections::BTreeSet::new();
+    for index in 0..edits.elements.len() {
+        let el = &edits.elements[index];
+        if el.tag != Field::REPRESENTABLE {
+            continue;
+        }
+        if !facts.xml_2_22
+            || layout == FormLayout::V8_3
+            || el.self_closing
+            || item_attribute(&edits, index, "id")?.is_none()
+        {
+            bail!("RepresentableDocumentField requires XML 2.22, 8.5 storage and an item id");
+        }
+        if !el
+            .parent
+            .is_some_and(|p| edits.elements[p].tag == Field::CHILD_ITEMS)
+        {
+            bail!("unsupported RepresentableDocumentField parent");
+        }
+        for &child in &el.children {
+            let name = &edits.elements[child].tag;
+            if Field::document_only_property(name) {
+                bail!("unmeasured RepresentableDocumentField.{name}");
+            }
+        }
+        edits.rename_in_output(index, Field::DOCUMENT_CODEC)?;
+        edits.elements[index].tag = Field::DOCUMENT_CODEC.to_owned();
+        documents.insert(index);
+    }
     if profile == ProfileId::V8_5_4 {
         validate_2_22_properties(&edits)?;
     }
@@ -696,6 +726,9 @@ fn project_form(
             if let Some(colour) = colour {
                 store_fact_slot(rule.source, colour, None, Some(&mut item), None)?;
             }
+        }
+        if documents.contains(&element) {
+            item.tag = Field::REPRESENTABLE.to_owned();
         }
         facts.items.insert(id, item);
     }
@@ -844,6 +877,15 @@ fn store_fact_slot(
 
 pub(crate) fn extra_period_scalar(name: &str, value: Option<&str>) -> bool {
     sweep::period_companion(name, value)
+        || FACT_RULES.iter().any(|rule| {
+            rule.is_period_companion()
+                && rule.element == name
+                && value.is_none_or(|xml| {
+                    rule.values_for(ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG)
+                        .iter()
+                        .any(|entry| entry.xml == Some(xml))
+                })
+        })
         || slots::property(ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG, name).is_some_and(
             |spec| {
                 !spec.wire_mappings.is_empty()
@@ -933,6 +975,26 @@ fn apply_declarative_load_rules(
             continue;
         }
         let encoded = match rule.object {
+            FactObject::EmptyItemReference => match take_subtree(edits, element, rule.element)? {
+                Some(index)
+                    if layout != FormLayout::V8_3
+                        && edits.elements[index].self_closing
+                        && item_attribute(edits, index, "type")?.as_deref()
+                            == Some("xs:string")
+                        && item_attribute(edits, index, "nil")?.is_none() =>
+                {
+                    Some("-1".to_owned())
+                }
+                Some(_) => bail!("unsupported {tag}.{} reference", rule.element),
+                None => None,
+            },
+            FactObject::StringKey => match take(edits, element, rule.element)? {
+                Some(_) if layout == FormLayout::V8_3 => {
+                    bail!("Table.{} requires 8.5 storage", rule.element)
+                }
+                Some(value) => Some(quote_1c(&quick_xml::escape::unescape(&value)?)),
+                None => None,
+            },
             FactObject::Localized => match take_subtree(edits, element, rule.element)? {
                 Some(sub) => Some(localized_member(edits, sub).context(rule.element)?),
                 None => None,
@@ -2166,7 +2228,16 @@ impl UpConversion<'_> {
                 bail!("form item {id} (kind {kind}) carries no property bag at member {slot}");
             };
             let bag_revision = bag.first().and_then(leaf).unwrap_or_default().to_owned();
-            let (bag_v8_5_1, bag_defaults) = up_bag(&revision, &kind, &bag_revision, bag.len())
+            let document = facts.is_some_and(|f| f.tag == Field::REPRESENTABLE);
+            let (bag_v8_5_1, bag_defaults) = if document {
+                if !self.facts.xml_2_22 || revision != Field::RECORD || kind != Field::DOCUMENT_KIND
+                    || bag_revision != Field::DOCUMENT_BAG || bag.len() != Field::DOCUMENT_BAG_LEN {
+                    bail!("unexpected RepresentableDocumentField property bag");
+                }
+                Some(("0", &[] as &[&str]))
+            } else {
+                up_bag(&revision, &kind, &bag_revision, bag.len())
+            }
                 .ok_or_else(|| {
                     anyhow!(
                         "form item {id} (revision {revision}, kind {kind}) carries a property bag {{{bag_revision},...}} of {} members 8.5 does not name",
@@ -2203,6 +2274,9 @@ impl UpConversion<'_> {
                     .find(|index| **index >= bag_defaults.len())
             {
                 bail!("form item {id} names bag member {index}, which its 8.5 bag does not append");
+            }
+            if document {
+                members[Field::KIND + prefix] = Node::Leaf(Field::REPRESENTABLE_KIND.to_owned());
             }
         } else if let Some(facts) = facts
             && (!facts.bag_tail.is_empty() || !facts.bag.is_empty())

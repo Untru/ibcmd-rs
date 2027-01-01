@@ -160,7 +160,7 @@ impl SourceAssetRoute {
 }
 
 macro_rules! route {
-    ($family:literal, $role:ident, $suffix:literal, $path:literal, $codec:ident) => {
+    ($family:expr, $role:ident, $suffix:literal, $path:literal, $codec:ident) => {
         SourceAssetRoute {
             owner_family: $family,
             role: SourceAssetRole::$role,
@@ -212,6 +212,13 @@ const ROUTES: &[SourceAssetRoute] = &[
     route!("WebService", Module, ".0", "Ext/Module.bsl", Module),
     route!("Bot", Module, ".1", "Ext/Module.bsl", Module),
     route!("IntegrationService", Module, ".0", "Ext/Module.bsl", Module),
+    route!(
+        ibcmd_schema::external_data_source_children::TABLE_KIND,
+        ObjectModule,
+        ".2",
+        "Ext/ObjectModule.bsl",
+        Module
+    ),
     // External data source children carry their modules in their own rows;
     // the suffixes differ per kind and were measured on the CF corpus. The
     // family names come from the schema crate, as for the WebSocket client.
@@ -545,6 +552,27 @@ const ROUTES: &[SourceAssetRoute] = &[
     route!("CommonPicture", Picture, ".0", "Ext/Picture.xml", Picture),
     // Match the measured Help suffix used by the export reader below.
     route!("CommonCommand", Help, ".1", "Ext/Help.xml", Help),
+    route!(
+        ibcmd_schema::external_data_source_children::TABLE_KIND,
+        Help,
+        ".0",
+        "Ext/Help.xml",
+        Help
+    ),
+    route!(
+        ibcmd_schema::external_data_source_children::CUBE_KIND,
+        Help,
+        ".0",
+        "Ext/Help.xml",
+        Help
+    ),
+    route!(
+        ibcmd_schema::external_data_source_children::DIMENSION_TABLE_KIND,
+        Help,
+        ".0",
+        "Ext/Help.xml",
+        Help
+    ),
     // The remaining help slots, read off `ConfigDumpInfo.xml`, which names
     // every versioned storage record: Документооборот КОРП 3.0.21.3 writes
     // `Catalog.ДокументыПредприятия.Help` for `<uuid>.1`,
@@ -887,33 +915,13 @@ impl SourceAssetRegistry {
         Some(source_owner_directory(metadata_xml, owner_family).join(route.relative_path))
     }
 
-    /// The row an object's `Ext/Help.xml` is stored in. Measured over every
-    /// object with a help of both corpora (2 845 ERP УХ + 312 БСП, one suffix
-    /// per class with no exception): `.0` for the registers of accumulation,
-    /// information and calculation, document journals, exchange plans and
-    /// subsystems; `.1` for catalogs, documents, data processors, reports,
-    /// charts of calculation types, common commands and forms; `.3` for the
-    /// configuration itself (under its module group); `.5` for the rest --
-    /// accounting registers, business processes, tasks and the two charts.
+    /// Use the same measured Help route for writing and reading. Preserve
+    /// the existing .5 fallback for families outside the route table.
     pub fn help_suffix(self, owner_family: &str) -> Option<&'static str> {
-        Some(match owner_family {
-            "AccumulationRegister"
-            | "InformationRegister"
-            | "CalculationRegister"
-            | "DocumentJournal"
-            | "ExchangePlan"
-            | "Subsystem" => ".0",
-            "Form"
-            | "CommonForm"
-            | "Catalog"
-            | "Document"
-            | "DataProcessor"
-            | "Report"
-            | "ChartOfCalculationTypes"
-            | "CommonCommand" => ".1",
-            "Configuration" => ".3",
-            _ => ".5",
-        })
+        Some(
+            self.route(owner_family, SourceAssetRole::Help)
+                .map_or(".5", |route| route.suffix()),
+        )
     }
 
     pub const fn help_relative_path(self) -> &'static str {
@@ -1811,6 +1819,37 @@ mod tests {
             provenance,
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn nested_external_source_help_uses_the_registered_zero_suffix() {
+        use ibcmd_schema::external_data_source_children::{
+            CUBE_KIND, DIMENSION_TABLE_KIND, TABLE_KIND,
+        };
+        for kind in [CUBE_KIND, TABLE_KIND, DIMENSION_TABLE_KIND] {
+            assert_eq!(SourceAssetRegistry.help_suffix(kind), Some(".0"));
+            let route = SourceAssetRegistry.route_by_suffix(kind, "0").unwrap();
+            assert_eq!(route.codec(), SourceAssetCodec::Help);
+            assert_eq!(route.relative_path(), "Ext/Help.xml");
+            assert!(SourceAssetRegistry.route_by_suffix(kind, "5").is_none());
+        }
+    }
+
+    #[test]
+    fn table_object_module_keeps_the_nested_owner_directory() {
+        use ibcmd_schema::external_data_source_children::TABLE_KIND;
+        let descriptor = Path::new("ExternalDataSources/Source/Tables/Entries.xml");
+        let route = SourceAssetRegistry
+            .module_routes(TABLE_KIND)
+            .find(|route| route.role() == SourceAssetRole::ObjectModule)
+            .unwrap();
+        assert_eq!(route.suffix(), ".2");
+        assert_eq!(
+            SourceAssetRegistry
+                .source_path_by_suffix(descriptor, TABLE_KIND, "2")
+                .unwrap(),
+            Path::new("ExternalDataSources/Source/Tables/Entries/Ext/ObjectModule.bsl"),
+        );
     }
 
     #[test]

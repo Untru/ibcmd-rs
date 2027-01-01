@@ -1837,7 +1837,11 @@ impl FormGroupAssociatedTableElementSchema {
 
     pub fn item_id<'a>(self, options: &'a [&'a str]) -> Option<&'a str> {
         let value = options.get(self.option_slot)?.trim();
-        (value != "0" && value.parse::<u64>().is_ok()).then_some(value)
+        match value {
+            "-1" => Some(""),
+            "0" => None,
+            _ => value.parse::<u64>().ok().map(|_| value),
+        }
     }
 }
 
@@ -3099,6 +3103,12 @@ pub struct FormControlBorderSchema {
 }
 
 impl FormControlBorderSchema {
+    pub fn follows_colors(tag: &str) -> bool {
+        matches!(
+            tag,
+            "LabelDecoration" | "PeriodField" | "ViewStatusAddition"
+        )
+    }
     pub const STYLE_ELEMENT: &'static str = "v8ui:style";
 
     pub fn supports_item(item_tag: &str) -> bool {
@@ -3111,6 +3121,7 @@ impl FormControlBorderSchema {
                 Some(FormFieldSchema::OPTIONS_BASE_SLOT + top_level_offset)
             }
             "CalendarField" if top_level_offset == 0 => Some(FormFieldSchema::OPTIONS_BASE_SLOT),
+            "ViewStatusAddition" if top_level_offset == 0 => Some(13),
             "LabelDecoration" | "PictureDecoration" | "ExtendedTooltip"
                 if top_level_offset == 0 =>
             {
@@ -3137,6 +3148,9 @@ impl FormControlBorderSchema {
             options.len(),
             options.first().map(|field| field.trim()),
         ) {
+            ("5", 24, "ViewStatusAddition", 0, Some("1"), 16, Some("1")) => {
+                (10, FormControlBorderStyle::WithoutBorder)
+            }
             ("37", 59, "LabelField", 0, Some("1"), 20, Some("11"))
             | ("37", 60, "LabelField", 1, Some("1"), 20, Some("11")) => {
                 (14, FormControlBorderStyle::WithoutBorder)
@@ -3499,6 +3513,25 @@ pub struct FormChildItemDisplayImportanceSchema {
 }
 
 impl FormChildItemDisplayImportanceSchema {
+    pub const ATTRIBUTE: &'static str = "DisplayImportance";
+    pub const TOOLTIP: &'static str = "ExtendedTooltip";
+
+    pub fn tooltip(fields: &[&str]) -> Option<Self> {
+        Self::from_raw_layout(fields.first()?.trim(), fields.len(), Self::TOOLTIP, 0)
+    }
+
+    pub fn service_open(
+        tab: &str,
+        tag: &str,
+        name: &str,
+        id: &str,
+        importance: &str,
+        empty: bool,
+    ) -> String {
+        let end = if empty { "/>" } else { ">" };
+        format!("{tab}<{tag} name=\"{name}\" id=\"{id}\"{importance}{end}\r\n")
+    }
+
     pub fn from_raw_layout(
         wrapper: &str,
         field_count: usize,
@@ -3510,7 +3543,7 @@ impl FormChildItemDisplayImportanceSchema {
                 "22",
                 field_count,
                 "CommandBar" | "Popup" | "ColumnGroup" | "Pages" | "Page" | "UsualGroup"
-                | "ButtonGroup" | "AutoCommandBar",
+                | "ButtonGroup" | "AutoCommandBar" | "ContextMenu",
                 0,
             ) if field_count >= 29 => field_count.checked_sub(1)?,
             ("12", 36, "LabelDecoration" | "PictureDecoration", 0) => 34,
@@ -3535,28 +3568,13 @@ impl FormChildItemDisplayImportanceSchema {
                 0,
             ) => 23,
             ("31", 52, "Button", 0) | ("31", 53, "Button", 1) => field_count.checked_sub(4)?,
-            (
-                "37",
-                59,
-                "LabelField"
-                | "InputField"
-                | "CheckBoxField"
-                | "PictureField"
-                | "RadioButtonField"
-                | "SpreadSheetDocumentField"
-                | "TextDocumentField"
-                | "CalendarField"
-                | "GraphicalSchemaField"
-                | "HTMLDocumentField"
-                | "FormattedDocumentField"
-                | "PlannerField"
-                | "ProgressBarField"
-                | "TrackBarField"
-                | "ChartField",
-                0,
-            )
-            | ("37", 60, "LabelField" | "InputField" | "CheckBoxField" | "PictureField", 1) => {
-                field_count.checked_sub(4)?
+            // The optional rights tuple shifts the header. Additions and the
+            // nested table follow it and never move the importance member.
+            ("37", count, tag, offset @ 0..=1)
+                if (59..=61).contains(&(count.saturating_sub(offset)))
+                    && FormFieldSchema::has_common_header(tag) =>
+            {
+                55 + offset
             }
             ("55", field_count, "Table", 0) if field_count >= 99 && (field_count - 99) % 2 == 0 => {
                 field_count.checked_sub(3)?
@@ -3564,6 +3582,10 @@ impl FormChildItemDisplayImportanceSchema {
             _ => return None,
         };
         Some(Self { slot })
+    }
+
+    pub fn has_stored_importance(self, fields: &[&str]) -> bool {
+        fields.get(self.slot).is_some_and(|raw| raw.trim() != "0")
     }
 
     pub fn display_importance(self, fields: &[&str]) -> Option<&'static str> {
@@ -4512,6 +4534,33 @@ pub fn form_calendar_navigation_code(value: Option<&str>) -> Option<&'static str
     }
 }
 
+/// Only the explicit empty string takes the self-closing typed spelling.
+pub fn typed_value_xml(tab: &str, tag: &str, ty: &str, escaped: &str) -> String {
+    if ty == "xs:string" && escaped.is_empty() {
+        format!("{tab}<{tag} xsi:type=\"xs:string\"/>\r\n")
+    } else {
+        format!("{tab}<{tag} xsi:type=\"{ty}\">{escaped}</{tag}>\r\n")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EmptyFormString {
+    AssociatedTable,
+    Bound,
+}
+
+impl EmptyFormString {
+    pub const EMPTY_ID: &'static str = "-1";
+    pub const ABSENT_ID: &'static str = "0";
+    pub fn property(owner: &str, tag: &str) -> Option<Self> {
+        match (owner, tag) {
+            ("Pages" | "UsualGroup", "AssociatedTableElementId") => Some(Self::AssociatedTable),
+            ("InputField", "MinValue" | "MaxValue") => Some(Self::Bound),
+            _ => None,
+        }
+    }
+}
+
 /// Formats one indented scalar XML element line (`\t*<Tag>value</Tag>\r\n`).
 /// Lives in `ibcmd-form-schema` so physical adapters emit schema-owned tags
 /// without inline XML literals.
@@ -4594,7 +4643,10 @@ impl FormPeriodFieldSchema {
     pub fn supports_xml_property(name: &str) -> bool {
         matches!(
             name,
-            "Title"
+            "Shortcut"
+                | "Table"
+                | "UserVisible"
+                | "Title"
                 | "ToolTip"
                 | "WarningOnEdit"
                 | "WarningOnEditRepresentation"
@@ -4673,6 +4725,8 @@ impl FormPeriodFieldSchema {
         matches!(
             name,
             "ContextMenu"
+                | "Table"
+                | "UserVisible"
                 | "ExtendedTooltip"
                 | "Font"
                 | "TitleFont"
@@ -4690,6 +4744,7 @@ impl FormPeriodFieldSchema {
     pub fn xml_scalar_is_measured(name: &str, value: &str) -> bool {
         let trimmed = value.trim();
         match name {
+            "Shortcut" => !trimmed.is_empty() && trimmed == value,
             "FooterDataPath" => {
                 !trimmed.contains('.') && Self::xml_scalar_is_measured("DataPath", value)
             }
@@ -4758,18 +4813,31 @@ impl FormPeriodFieldSchema {
 
     pub fn record_header_is_measured(fields: &[&str]) -> bool {
         let offset = usize::from(fields.get(5).is_some_and(|value| value.starts_with('{')));
-        offset == 0
+        let prefix = offset == 0
+            || fields.get(4) == Some(&"1")
+                && matches!(
+                    fields[5].split_whitespace().collect::<String>().as_str(),
+                    r#"{0,{0,{"B",0},0}}"# | r#"{0,{0,{"B",1},0}}"#
+                );
+        prefix
             && Self::has_item_namespace(fields)
             && Self::identity_tuple(fields)
                 .is_some_and(|(id, _)| id.trim().parse::<i64>().is_ok_and(|id| id > 0))
             && fields
-                .get(6)
+                .get(6 + offset)
                 .and_then(|name| name.strip_prefix('"')?.strip_suffix('"'))
                 .is_some_and(|name| !name.is_empty())
-            && matches!(
-                (fields.first().copied(), fields.len().saturating_sub(offset)),
-                (Some("37"), 59) | (Some("48"), 74)
-            )
+            && match fields.first().copied() {
+                Some("37") => FormFieldSchema::header_without_table(fields).len() == 59 + offset,
+                Some("48") => {
+                    fields.len() == 74 + offset
+                        || (fields.len() == 75 + offset
+                            && fields[57 + offset] == "0"
+                            && fields[58 + offset] == "1"
+                            && fields[59 + offset].starts_with("{73,"))
+                }
+                _ => false,
+            }
     }
 
     pub fn options_slot_for_record(fields: &[&str]) -> Option<usize> {
@@ -4868,6 +4936,121 @@ impl FormFieldSchema {
                     | "TrackBarField"
                     | "ChartField"
             )
+    }
+
+    /// A single counted table follows the addition list. Gantt has a
+    /// dedicated schema that checks the count against the complete record.
+    pub fn header_without_table<'a>(fields: &'a [&'a str]) -> &'a [&'a str] {
+        if fields.first().copied() != Some("37") {
+            return fields;
+        }
+        let offset = usize::from(fields.get(5).is_some_and(|s| s.trim().starts_with('{')));
+        let count = FormSpecialFieldSchema::NESTED_ITEM_COUNT_SLOT + offset;
+        // With both services present 8.3.27 publishes only the view.
+        // The modern adapter selects the table before reading this header.
+        if fields.len() == count + 3
+            && fields[5 + offset].trim() == "20"
+            && fields[count - 1].trim() == "1"
+            && fields[count].trim().starts_with("{5,")
+            && fields[count + 1].trim() == "1"
+            && fields[count + 2].trim().starts_with("{55,")
+        {
+            return &fields[..=count + 1];
+        }
+        if fields.len() == count + 2
+            && fields[5 + offset].trim() != "12"
+            && fields[count - 1].trim() == "0"
+            && fields[count].trim() == "1"
+            && fields[count + 1].trim().starts_with("{55,")
+        {
+            &fields[..=count]
+        } else {
+            fields
+        }
+    }
+
+    // The 2.22 document bag shares the thirteen HTML members up to,
+    // but excluding, the 8.5 HTML border. Kind 21 has no 2.20 spelling.
+    pub const REPRESENTABLE: &'static str = "RepresentableDocumentField";
+    pub const REPRESENTABLE_KIND: &'static str = "21";
+    pub const DOCUMENT_CODEC: &'static str = "HTMLDocumentField";
+    pub const DOCUMENT_KIND: &'static str = "15";
+    pub const DOCUMENT_BAG_LEN: usize = 13;
+    pub const DOCUMENT_EVENTS: usize = 5;
+    pub const SERVICE_NAME: usize = 6;
+    pub const KIND: usize = 5;
+    pub const PDF_VIEW_COUNT: usize = 57;
+    pub const CALENDAR: &'static str = "CalendarField";
+    pub const RECORD: &'static str = "37";
+    pub const MODERN_RECORD: &'static str = "48";
+    pub const DOCUMENT_BAG: &'static str = "3";
+    pub const CHILD_ITEMS: &'static str = "ChildItems";
+
+    pub fn document_only_property(name: &str) -> bool {
+        matches!(name, "Border" | "Events")
+    }
+
+    pub fn pdf_view(tag: &str, child: &str) -> bool {
+        tag == "PDFDocumentField" && child == "ViewStatusAddition"
+    }
+
+    pub fn direct_services(tag: &str, header: &[&str], full_len: usize) -> &'static [&'static str] {
+        let offset = usize::from(
+            header
+                .get(Self::KIND)
+                .is_some_and(|s| s.trim().starts_with('{')),
+        );
+        if tag == "PDFDocumentField"
+            && (header.len() == full_len
+                || header
+                    .get(Self::PDF_VIEW_COUNT + offset)
+                    .is_some_and(|count| count.trim() == "1"))
+        {
+            &["ContextMenu", "ViewStatusAddition"]
+        } else if header.len() != full_len || tag == "GanttChartField" {
+            &["ContextMenu", "Table"]
+        } else {
+            &["ContextMenu"]
+        }
+    }
+
+    pub fn header_shortcut(tag: &str) -> bool {
+        Self::has_common_header(tag)
+            || matches!(
+                tag,
+                "CommandBar" | "Popup" | "ColumnGroup" | "Pages" | "ButtonGroup" | "AutoCommandBar"
+            )
+    }
+
+    pub fn shortcut_slot(wrapper: &str, tag: &str, offset: usize) -> Option<usize> {
+        match wrapper {
+            "37" if Self::has_common_header(tag) => Some(Self::SHORTCUT + offset),
+            "31" if tag == "Button" => Some(Self::BUTTON_SHORTCUT + offset),
+            // Page and UsualGroup order their XML through their own property
+            // lists. Neither should also emit the common header shortcut.
+            "22" if Self::header_shortcut(tag)
+                || matches!(tag, "ContextMenu" | "Page" | "UsualGroup") =>
+            {
+                Some(Self::GROUP_SHORTCUT)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn stored_shortcut(raw: &str) -> bool {
+        raw.trim() != "{0,0,0}" && raw.trim().starts_with("{0,")
+    }
+
+    pub const SHORTCUT: usize = 37;
+    pub const GROUP_SHORTCUT: usize = 18;
+    pub const BUTTON_SHORTCUT: usize = 23;
+
+    pub fn has_common_header(tag: &str) -> bool {
+        FormControlKind::from_xml_tag(tag).is_some_and(|kind| {
+            kind.is_standard_field()
+                || kind.is_special_field()
+                || kind == FormControlKind::GeographicalSchemaField
+        })
     }
 
     pub fn has_simple_header(tag: &str) -> bool {
@@ -5089,7 +5272,49 @@ impl FormFieldSchema {
         Self::overlay_options(fields, tag, &options).then_some(options)
     }
 
+    /// The oracle's option coordinates refer to the lowered record. Short
+    /// bags below share the measured prefix only, so callers must also check
+    /// the actual member bound. Additions have no separate 8.5 bag mapping.
+    pub fn measured_options(
+        wrapper: &str,
+        tag: &str,
+        fields: &[&str],
+        offset: usize,
+        options: &[&str],
+    ) -> bool {
+        let Some(kind) = fields.get(Self::KIND + offset).map(|raw| raw.trim()) else {
+            return false;
+        };
+        let Some(revision) = options.first().map(|raw| raw.trim()) else {
+            return false;
+        };
+        ibcmd_format_schema::form::up_bag_revision(wrapper, kind, revision, options.len()).is_some()
+            || matches!(
+                (wrapper, tag, revision, options.len()),
+                ("37", "InputField", "32", 62)
+                    | ("37", "SpreadSheetDocumentField", "12", 31)
+                    | ("37", "GanttChartField", "1", 11)
+                    | ("37", "GanttChartField", "2", 12)
+                    | ("22", "UsualGroup", "28", 28)
+                    | ("22", "Page", "17", 18)
+                    | ("22", "Pages", "3", 5)
+                    | ("12", "PictureDecoration", "3", 12)
+                    | (
+                        "5",
+                        "SearchStringAddition" | "SearchControlAddition",
+                        "1",
+                        11
+                    )
+                    | ("5", "ViewStatusAddition", "1", 16)
+            )
+    }
+
     pub const OPTIONS_BASE_SLOT: usize = 39;
+    pub const CALENDAR_DATES: [(&'static str, usize); 2] = [
+        ("BeginOfRepresentationPeriod", 8),
+        ("EndOfRepresentationPeriod", 9),
+    ];
+    pub const EMPTY_DATE: &'static str = "00010101000000";
     pub const CALENDAR_NAVIGATION_XML_TAG: &'static str = "CalendarNavigation";
     pub const ENABLE_START_DRAG_XML_TAG: &'static str = "EnableStartDrag";
     pub const OUTPUT_XML_TAG: &'static str = "Output";
@@ -5836,6 +6061,7 @@ pub struct FormButtonCommonSchema {
 }
 
 impl FormButtonCommonSchema {
+    pub const XML_TAG: &'static str = "Button";
     // The range writer updates only the coarse type and the fine location.
     // A long button can have a prefix before these five scalar slots.
     pub const COARSE_TYPE_SLOT: usize = FORM_SHORT_BUTTON_TYPE_SLOT;
@@ -6126,6 +6352,10 @@ pub struct FormSearchStringAdditionSchema {
 }
 
 impl FormSearchStringAdditionSchema {
+    pub const MENU_SLOT: usize = 15;
+    pub const TIP_SLOT: usize = 17;
+    pub const EMPTY_MODERN_TAIL: &'static str = "\"\"";
+    pub const SOURCE_SLOT: usize = 19;
     pub const OPTIONS_SLOT: usize = 13;
     const FIELD_COUNT: usize = 24;
     const TOOLTIP_REPRESENTATION_SLOT: usize = 11;
@@ -6506,21 +6736,11 @@ impl FormChildItemUserVisibleSchema {
             top_level_offset,
             conditional_marker,
         ) {
-            ("31", 53, "Button", 1, Some("1"))
-            | (
-                "37",
-                60,
-                "PictureField"
-                | "LabelField"
-                | "InputField"
-                | "CheckBoxField"
-                | "RadioButtonField"
-                | "TextDocumentField"
-                | "FormattedDocumentField"
-                | "SpreadSheetDocumentField",
-                1,
-                Some("1"),
-            ) => user_visible,
+            ("31", 53, "Button", 1, Some("1")) => user_visible,
+            ("37", 60, tag, 1, Some("1")) if FormFieldSchema::has_common_header(tag) => {
+                user_visible
+            }
+            ("37", 61, "PDFDocumentField" | "GanttChartField", 1, Some("1")) => user_visible,
             _ => None,
         }
     }
@@ -7275,6 +7495,20 @@ pub struct FormRootPropertyBagSchema {
 }
 
 impl FormRootPropertyBagSchema {
+    /// The isolated Form probe has 26 members before the trailer. Stored
+    /// roots move the trailer past property pairs, the optional command bar
+    /// and child pairs, then insert the declared optional blocks inside it.
+    pub fn measured_slot(index: usize, trailer: usize, blocks: usize) -> Option<usize> {
+        const PROBE_TRAILER: usize = 26;
+        const FIRST_AFTER_BLOCKS: usize = 3;
+        if index < Self::COUNT_SLOT {
+            return Some(index);
+        }
+        let relative = index.checked_sub(PROBE_TRAILER)?;
+        (relative >= FIRST_AFTER_BLOCKS).then_some(())?;
+        trailer.checked_add(blocks)?.checked_add(relative)
+    }
+
     pub const COUNT_SLOT: usize = 18;
     pub const FIRST_ENTRY_SLOT: usize = 19;
     /// Root revision 59 reads AutoFillCheck from the property bag.
@@ -8382,7 +8616,8 @@ impl FormSpecialFieldSchema {
             ) {
                 ("37", 59, 0, Some("9"), 16, Some("4"))
                 | ("37", 60, 1, Some("9"), 16, Some("4")) => FormSpecialFieldKind::ProgressBar,
-                ("37", 59, 0, Some("10"), 18, Some("2")) => FormSpecialFieldKind::TrackBar,
+                ("37", 59, 0, Some("10"), 18, Some("2"))
+                | ("37", 60, 1, Some("10"), 18, Some("2")) => FormSpecialFieldKind::TrackBar,
                 ("37", _, _, Some("11"), 11, Some("1")) => FormSpecialFieldKind::Chart,
                 ("37", _, _, Some("12"), 16, Some("3"))
                 | ("37", _, _, Some("12"), 12, Some("2")) => FormSpecialFieldKind::GanttChart,
@@ -11107,6 +11342,8 @@ pub enum FormTableRootPropertyBagKey {
 }
 
 impl FormTableRootPropertyBagKey {
+    pub const EMPTY_PARENT_KEY: &'static str = "10";
+
     pub const fn key(self) -> usize {
         match self {
             Self::RestoreCurrentRow => 9,
@@ -11133,6 +11370,23 @@ pub enum FormTablePropertyBagKey {
 }
 
 impl FormTablePropertyBagKey {
+    pub fn empty_key(tag: &str) -> Option<&'static str> {
+        match tag {
+            "RowFilter" => Some(Self::RowFilter.key()),
+            "TopLevelParent" => Some(FormTableRootPropertyBagKey::EMPTY_PARENT_KEY),
+            _ => None,
+        }
+    }
+
+    pub fn empty_xml(self, tab: &str) -> String {
+        match self {
+            Self::RowFilter => format!("{tab}\t<RowFilter/>\r\n"),
+            Self::TopLevelParent => format!("{tab}<TopLevelParent/>\r\n"),
+            _ => String::new(),
+        }
+    }
+
+    pub const EMPTY_STRING: &'static str = r#"{"S",""}"#;
     /// The no-period representation written by native_table_property_bag.
     /// The explicit Custom period carries a separate type and date pair.
     pub const EMPTY_PERIOD: &'static str = r##"{"#",2fdc88ec-7c9b-43cd-8b0d-7d4dbbd0d1b3}"##;
@@ -12661,6 +12915,31 @@ pub fn form_record_has_zero_marker(marker: &str) -> bool {
 #[cfg(test)]
 mod form_observer_shared_schema_tests {
     use super::*;
+    #[test]
+    fn pdf_selects_the_view_when_both_services_are_present_in_the_legacy_header() {
+        for prefix in [false, true] {
+            let mut fields = vec!["0"; FormFieldSchema::PDF_VIEW_COUNT];
+            fields[0] = "37";
+            fields[FormFieldSchema::KIND] = "20";
+            if prefix {
+                fields.insert(FormFieldSchema::KIND, "{0}");
+            }
+            for (tail, service) in [
+                (&["1", "{5,0}", "1", "{55,0}"][..], "ViewStatusAddition"),
+                (&["0", "1", "{55,0}"][..], "Table"),
+            ] {
+                let mut record = fields.clone();
+                record.extend_from_slice(tail);
+                let header = FormFieldSchema::header_without_table(&record);
+                assert_eq!(header.len() + 1, record.len());
+                assert_eq!(
+                    FormFieldSchema::direct_services("PDFDocumentField", header, record.len()),
+                    &["ContextMenu", service]
+                );
+            }
+        }
+    }
+
     #[test]
     fn query_properties_and_envelopes_preserve_exact_lexical_rules() {
         assert_eq!(

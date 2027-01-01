@@ -118,6 +118,7 @@ mod measured_slots {
     impl Stored<'_> {
         fn range(&self, tag: &str, name: &str, path: &[usize]) -> Result<Range<usize>> {
             let (&index, children) = path.split_first().context("empty slot path")?;
+            let header = FormFieldSchema::header_without_table(&self.raw);
             let slot = if tag == FormTableSchema::XML_TAG {
                 form_layout_table_raw_slot(
                     LayoutTarget::Template,
@@ -129,7 +130,7 @@ mod measured_slots {
                     },
                 )
             } else {
-                form_slots::overlay_slot(tag, &self.raw, name, index)
+                form_slots::overlay_slot(tag, header, name, index)
             }
             .context("no measured slot")?;
             let mut range = self.fields[slot].clone();
@@ -144,7 +145,7 @@ mod measured_slots {
                     && form_slots::needs_layout_check(tag)
                 {
                     anyhow::ensure!(
-                        FormFieldSchema::overlay_options(&self.raw, tag, &raw),
+                        FormFieldSchema::overlay_options(header, tag, &raw),
                         "unknown field options"
                     );
                 }
@@ -653,6 +654,7 @@ mod measured_slots {
             .iter()
             .map(|range| record[range.clone()].trim())
             .collect();
+        let header = FormFieldSchema::header_without_table(&fields);
         let mut replacements = Vec::with_capacity(edits.len());
         for (name, spec, value) in edits {
             let missing = || anyhow!("unmeasured {}.{name} layout", item.tag);
@@ -660,7 +662,7 @@ mod measured_slots {
                 .path()
                 .and_then(|p| p.split_first())
                 .ok_or_else(missing)?;
-            let slot = form_slots::record_slot(&item.tag, &fields, first).ok_or_else(missing)?;
+            let slot = form_slots::record_slot(&item.tag, header, first).ok_or_else(missing)?;
             let mut range = ranges[slot].clone();
             for &index in rest {
                 let children = scan_braced_fields(&record, range.start)?;
@@ -1203,6 +1205,7 @@ pub struct FormXmlChildItem {
     pub restore_current_row: Option<bool>,
     #[doc(hidden)]
     pub row_filter_nil: Option<bool>,
+    empty_table_value: Option<&'static str>,
     #[doc(hidden)]
     pub row_picture_data_path: Option<String>,
     resolved_row_picture: Option<String>,
@@ -3266,6 +3269,22 @@ fn native_context_menu(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    if menu.display_importance.is_some()
+        || menu.scalars.contains_key("Shortcut")
+        || menu.user_visible.is_some()
+    {
+        return format_native_child_item(
+            menu,
+            false,
+            data_paths,
+            command_ids,
+            items,
+            main_attribute_class,
+            source,
+            items_root,
+        )
+        .map(|(_, record)| record);
+    }
     if data_paths.anonymous_skeleton_services
         && menu.autofill.is_none()
         && menu.child_items.is_empty()
@@ -3426,64 +3445,44 @@ fn format_native_child_item(
         // A PDF document field keeps its one `<ViewStatusAddition>` in the
         // record's tail, as a table keeps its additions; no other field
         // carries one.
-        let additions = if item.tag == "PDFDocumentField" {
-            let mut records = Vec::new();
-            for child in &children {
-                if child.tag != "ViewStatusAddition" {
-                    return Err(anyhow!(
-                        "a <PDFDocumentField> holds a <{}>, which is not measured",
-                        child.tag
-                    ));
-                }
-                records.push(native_table_addition(
-                    child,
-                    1,
+        let table = match children.as_slice() {
+            [child] if child.tag == FormTableSchema::XML_TAG => Some(*child),
+            [] => None,
+            [child] if FormFieldSchema::pdf_view(&item.tag, &child.tag) => None,
+            _ => anyhow::bail!("unsupported nested services on <{}>", item.tag),
+        };
+        let additions = if let [child] = children.as_slice()
+            && table.is_none()
+        {
+            let view = native_table_addition(
+                child,
+                1,
+                data_paths,
+                command_ids,
+                items,
+                main_attribute_class,
+                source,
+                items_root,
+                None,
+            )?;
+            format!("1,{view}")
+        } else {
+            "0".to_string()
+        };
+        let nested_items = if let Some(table) = table {
+            format!(
+                "1,{}",
+                format_native_table_record(
+                    table,
                     data_paths,
                     command_ids,
                     items,
                     main_attribute_class,
                     source,
                     items_root,
-                    None,
-                )?);
-            }
-            if records.len() > 1 {
-                return Err(anyhow!(
-                    "PDFDocumentField with multiple ViewStatusAddition children is not measured"
-                ));
-            }
-            if let Some(first) = records.first() {
-                format!("1,{first}")
-            } else {
-                "0".to_string()
-            }
-        } else {
-            "0".to_string()
-        };
-        // A Gantt chart field nests the table it edits its rows in behind
-        // the shared layout, counted by member 58; no other field nests one.
-        let nested_items = if item.tag == "GanttChartField" {
-            match children.as_slice() {
-                [] => "0".to_string(),
-                [table] if table.tag == "Table" => format!(
-                    "1,{}",
-                    format_native_table_record(
-                        table,
-                        data_paths,
-                        command_ids,
-                        items,
-                        main_attribute_class,
-                        source,
-                        items_root,
-                        true,
-                    )?
-                ),
-                _ => {
-                    return Err(anyhow!(
-                        "a <GanttChartField> nests items other than one <Table>, which is not measured"
-                    ));
-                }
-            }
+                    true,
+                )?
+            )
         } else {
             "0".to_string()
         };
@@ -3574,6 +3573,14 @@ fn format_native_child_item(
             })?,
             None => "{0,0,0}".to_string(),
         };
+        if item.tag == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG
+            && item
+                .user_visible
+                .as_ref()
+                .is_some_and(|rights| !rights.values.is_empty())
+        {
+            anyhow::bail!("PeriodField.UserVisible role overrides are not measured");
+        }
         let user_visible = native_user_visible(item, source)?;
         let record = native::format_field_item(&native::NativeFieldItem {
             footer_horizontal_align: item
@@ -3967,7 +3974,7 @@ fn format_native_table_record(
     main_attribute_class: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
-    nested_in_gantt_chart: bool,
+    nested_in_field: bool,
 ) -> Result<String> {
     use ibcmd_form_native as native;
 
@@ -4073,7 +4080,7 @@ fn format_native_table_record(
         data_paths.anonymous_skeleton_services,
     )?;
     let implicit_services = if own_tooltip.is_none()
-        && !nested_in_gantt_chart
+        && !nested_in_field
         && item.id.parse::<u64>().is_ok_and(|id| id > 0)
         && item.data_path.is_some()
         && additions.iter().all(Option::is_none)
@@ -4094,7 +4101,7 @@ fn format_native_table_record(
     let extended_tooltip = own_tooltip
         .or_else(|| implicit_services.as_ref().map(|(tip, _)| tip.clone()))
         .or_else(|| {
-            (!nested_in_gantt_chart && item.id.parse::<u64>().is_ok_and(|id| id > 0))
+            (!nested_in_field && item.id.parse::<u64>().is_ok_and(|id| id > 0))
                 .then(|| native::format_implicit_extended_tooltip(&item.name))
         })
         .ok_or_else(|| missing_service("a table with no extended tooltip"))?;
@@ -4267,7 +4274,7 @@ fn format_native_table_record(
     .ok_or_else(|| anyhow!("<Table> names a spelling the tail writer cannot place"))?;
 
     let mut bag = native_table_property_bag(item, items, data_paths.attributes)?;
-    if nested_in_gantt_chart {
+    if nested_in_field {
         bag.retain(|(key, value)| !(*key == "19" && value == "{\"S\",\"\"}"));
     }
     let events = native_item_events(item, main_attribute_class)
@@ -5014,6 +5021,7 @@ fn native_implicit_table_services(table: &str, table_id: &str) -> Option<(String
             let name = format!("{table}{suffix}");
             let (menu, tip) = native::format_implicit_label_column_services(&name);
             native::format_implicit_table_addition(&native::NativeTableAddition {
+                user_visible: None,
                 id: "0",
                 kind: kind as u8,
                 name: &name,
@@ -5026,6 +5034,7 @@ fn native_implicit_table_services(table: &str, table_id: &str) -> Option<(String
                 context_menu: &menu,
                 extended_tooltip: &tip,
                 source_item: table_id,
+                source_kind: kind as u8,
                 children: "0",
                 group_horizontal_align: None,
                 display_importance: None,
@@ -5138,10 +5147,11 @@ fn native_table_addition(
             auto_max_width,
             item.max_width.as_deref().unwrap_or("0"),
         ),
-        1 => native::format_view_status_addition_payload(
+        1 => native::format_view_status_addition_payload_with_border(
             item.scalars.get("HorizontalLocation").map(String::as_str),
             auto_max_width,
             item.horizontal_stretch,
+            &native_item_control_border(item)?,
         )
         .ok_or_else(|| anyhow!("a view status addition names an unmeasured location"))?,
         _ => native::format_search_control_addition_payload(
@@ -5151,6 +5161,7 @@ fn native_table_addition(
     };
 
     let record = native::format_table_addition(&native::NativeTableAddition {
+        user_visible: native_user_visible(item, source)?.as_deref(),
         id: &item.id,
         kind,
         name: &item.name,
@@ -5182,6 +5193,12 @@ fn native_table_addition(
         context_menu: &context_menu,
         extended_tooltip: &extended_tooltip,
         source_item: &source_item,
+        source_kind: match item.item_type.as_deref() {
+            Some(value) => form_search_addition_type_code(value)
+                .and_then(|code| code.parse().ok())
+                .context("unmeasured AdditionSource.Type")?,
+            None => kind,
+        },
         children: &children,
         group_horizontal_align: item.scalars.get("GroupHorizontalAlign").map(String::as_str),
         display_importance: item.display_importance.as_deref(),
@@ -5276,6 +5293,17 @@ fn native_table_property_bag(
         || ["AutoRefresh", "UpdateOnDataChange"]
             .iter()
             .any(|name| item.scalars.contains_key(*name));
+    if item.empty_table_value.is_some()
+        && (!plain_attribute
+            || dynamic_list
+            || item.row_filter_nil.is_some()
+            || item.top_level_parent_nil.is_some())
+    {
+        anyhow::bail!(
+            "unsupported empty RowFilter or TopLevelParent on table {}",
+            item.name
+        );
+    }
     if item.row_filter_nil == Some(false) {
         anyhow::bail!("unsupported RowFilter on table {}", item.name);
     }
@@ -5425,7 +5453,18 @@ fn native_table_property_bag(
         if item.row_filter_nil == Some(true) {
             bag.push(("13", "{\"U\"}".to_string()));
         }
-        if item.allow_getting_current_row_url.is_some() {
+        if let Some(key) = item.empty_table_value {
+            if !bag.is_empty()
+                || item.allow_getting_current_row_url.is_some()
+                || item.row_picture_data_path.is_some()
+            {
+                anyhow::bail!(
+                    "unsupported mixed RowFilter or TopLevelParent on table {}",
+                    item.name
+                );
+            }
+            bag.push((key, TableBagKey::EMPTY_STRING.to_owned()));
+        } else if item.allow_getting_current_row_url.is_some() {
             if !plain_attribute || !bag.is_empty() || item.row_picture_data_path.is_some() {
                 return Err(anyhow!(
                     "unsupported Table.AllowGettingCurrentRowURL binding or mixed bag"
@@ -5498,6 +5537,7 @@ fn native_container_payload(
             })?;
             // Payload member 26 is the id of the item the element names.
             let associated = match item.associated_table_element_id.as_deref().map(str::trim) {
+                Some("") => "-1".to_owned(),
                 Some(name) => match items.get(name) {
                     Some(target) => target.id.clone(),
                     None => name
@@ -5558,6 +5598,7 @@ fn native_container_payload(
         }
         "Pages" => {
             let associated = match item.associated_table_element_id.as_deref().map(str::trim) {
+                Some("") => "-1".to_owned(),
                 Some(name) => items
                     .get(name)
                     .map(|target| target.id.clone())
@@ -6889,8 +6930,16 @@ fn native_field_payload(
                     FormFieldSchema::CALENDAR_NAVIGATION_XML_TAG
                 )
             })?;
+            let [begin, end] = FormFieldSchema::CALENDAR_DATES.map(|(name, _)| {
+                item.scalars.get(name).map_or_else(
+                    || Ok(FormFieldSchema::EMPTY_DATE.to_owned()),
+                    |value| parse_form_table_period_date_xml(name, value),
+                )
+            });
             Ok(format!(
-                "{{6,{width},{height},{hstretch},{vstretch},{selection},{current},{calendar_navigation},00010101000000,00010101000000,{font},{color},{start_drag},{drag},{events},{months_panel},{across},{down},{border},{auto_max_width},0,0,{auto_max_height},{max_height}}}",
+                "{{6,{width},{height},{hstretch},{vstretch},{selection},{current},{calendar_navigation},{begin},{end},{font},{color},{start_drag},{drag},{events},{months_panel},{across},{down},{border},{auto_max_width},0,0,{auto_max_height},{max_height}}}",
+                begin = begin?,
+                end = end?,
                 width = item.width.as_deref().unwrap_or("16"),
                 height = item.height.as_deref().unwrap_or("9"),
                 // Slot 5 is `<SelectionMode>` (Multiple=1, Interval=2), slot 7
@@ -8848,6 +8897,20 @@ fn format_native_form_body_with_bindings(
                     kind: 9,
                     name: &bar.name,
                     children: &bar_children,
+                    functional_options: bar
+                        .appearance
+                        .as_deref()
+                        .map(|item| native_user_visible(item, source))
+                        .transpose()?
+                        .flatten()
+                        .as_deref(),
+                    shortcut: bar
+                        .appearance
+                        .as_deref()
+                        .map(native_item_shortcut)
+                        .transpose()?
+                        .as_deref()
+                        .unwrap_or("{0,0,0}"),
                     payload: &payload,
                     display_importance: ibcmd_form_native::native_display_importance(
                         bar.display_importance.as_deref(),
@@ -9870,6 +9933,7 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
     validate_form_document_with(
         xml,
         writes_8_5_layout(xml),
+        true,
         Period::supports_xml_property,
         Period::xml_scalar_is_measured,
     )
@@ -9882,6 +9946,7 @@ pub fn validate_stored_form_xml_document(xml: &[u8]) -> Result<()> {
     validate_form_document_with(
         xml,
         false,
+        false,
         Period::supports_stored_xml_property,
         Period::stored_xml_scalar_is_measured,
     )
@@ -9890,12 +9955,24 @@ pub fn validate_stored_form_xml_document(xml: &[u8]) -> Result<()> {
 fn validate_form_document_with(
     xml: &[u8],
     modern: bool,
+    full_writer: bool,
     supports_period_property: fn(&str) -> bool,
     period_scalar_is_measured: fn(&str, &str) -> bool,
 ) -> Result<()> {
     use form::load_8_5_1::extra_period_scalar;
     use ibcmd_format_schema::form_v85_slots as sweep;
 
+    let validate_representable = || -> Result<()> {
+        anyhow::ensure!(
+            full_writer,
+            "Form overlay does not support RepresentableDocumentField"
+        );
+        anyhow::ensure!(
+            form::load_8_5_1::is_xml_2_22_form(xml),
+            "RepresentableDocumentField requires XML 2.22"
+        );
+        Ok(())
+    };
     let mut reader = quick_xml::NsReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut root_seen = false;
@@ -9908,6 +9985,9 @@ fn validate_form_document_with(
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if local == FormFieldSchema::REPRESENTABLE {
+                    validate_representable()?;
+                }
                 // Resolve after the event so declarations on this element and all
                 // ancestor rebindings participate in PeriodField admission.
                 if (local == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG
@@ -9946,6 +10026,14 @@ fn validate_form_document_with(
                     let mut attribute_count = 0;
                     for attribute in event.attributes() {
                         let attribute = attribute?;
+                        if full_writer && attribute.key.as_ref() == ibcmd_form_schema::FormChildItemDisplayImportanceSchema::ATTRIBUTE.as_bytes() {
+                            let value = attribute.unescape_value()?;
+                            if ibcmd_form_native::native_display_importance(Some(&value)).is_none()
+                            {
+                                anyhow::bail!("unmeasured PeriodField.DisplayImportance {value}");
+                            }
+                            continue;
+                        }
                         if !ibcmd_form_schema::FormPeriodFieldSchema::xml_attribute_is_measured(
                             attribute.key.as_ref(),
                             &attribute.unescape_value()?,
@@ -10015,6 +10103,9 @@ fn validate_form_document_with(
             }
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if local == FormFieldSchema::REPRESENTABLE {
+                    validate_representable()?;
+                }
                 // Resolve after the event so declarations on this element and all
                 // ancestor rebindings participate in PeriodField admission.
                 if (local == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG
@@ -11507,6 +11598,14 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
                             item.choice_list_present = true;
                             item.choice_list = Some(Vec::new());
                         }
+                        name if event.attributes().next().is_none()
+                            && item.row_filter_nil.is_none()
+                            && item.top_level_parent_nil.is_none()
+                            && item.empty_table_value.is_none()
+                            && TableBagKey::empty_key(name).is_some() =>
+                        {
+                            item.empty_table_value = TableBagKey::empty_key(name);
+                        }
                         "RowFilter" => {
                             item.row_filter_nil = Some(
                                 item.row_filter_nil.is_none()
@@ -11522,6 +11621,22 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
                             );
                         }
                         _ => item.collapsed_representation_title_present = true,
+                    }
+                }
+                if let Some(item) = current_child_items.last_mut()
+                    && path.last() == Some(&item.tag)
+                    && let Some(property) =
+                        ibcmd_form_schema::EmptyFormString::property(&item.tag, &local)
+                    && xml_attribute_value(&event, "type")?.as_deref() == Some("xs:string")
+                {
+                    match property {
+                        ibcmd_form_schema::EmptyFormString::AssociatedTable => {
+                            item.associated_table_element_id = Some(String::new());
+                        }
+                        ibcmd_form_schema::EmptyFormString::Bound => {
+                            item.scalars
+                                .insert(format!("{local}@type"), "xs:string".to_owned());
+                        }
                     }
                 }
                 if local.ends_with("Font")
@@ -16174,6 +16289,7 @@ fn parse_form_child_item_xml(
         choice_folders_and_items: None,
         restore_current_row: None,
         row_filter_nil: None,
+        empty_table_value: None,
         row_picture_data_path: None,
         resolved_row_picture: None,
         update_on_data_change: None,
