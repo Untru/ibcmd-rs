@@ -94,6 +94,9 @@ ibcmd-compiler-families = { path = "../ibcmd-compiler-families", features = ["te
 # The export platform's per-thread override, for the form tests.
 ibcmd-platform-spec = { path = "../ibcmd-platform-spec", features = ["test-fixtures"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # Atomic file replacement, UI language, export lock and process CPU time.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }

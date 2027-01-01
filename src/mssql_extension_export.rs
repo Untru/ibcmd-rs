@@ -17,7 +17,7 @@ use crate::mssql_dump::cas::{
     CasHash, CasStorageRow, MssqlStorageTable, fetch_cas_storage_image_layered,
     fetch_cas_storage_image_with_manifest,
 };
-use crate::mssql_dump::{ExportLock, StorageImageSourceExportReport};
+use crate::mssql_dump::{ExportLock, ExportLocks, StorageImageSourceExportReport};
 use crate::mssql_extension_stage::extension_namespace_prefix;
 use crate::mssql_extensions::{MssqlExtensionInfo, list_extensions};
 use crate::sql::{SqlExec, SqlOptions};
@@ -28,6 +28,8 @@ const MAX_STAGED_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 pub struct MssqlExtensionDumpReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub schema_version: u32,
     pub database: String,
     pub all_extensions: bool,
@@ -51,8 +53,9 @@ pub struct MssqlExtensionDumpEntry {
 }
 
 pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDumpReport> {
+    let locks = ExportLocks::default();
     let _lock = if args.overwrite {
-        ExportLock::existing(&args.output_dir)?
+        locks.existing(&args.output_dir)?
     } else {
         None
     };
@@ -172,11 +175,13 @@ pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDu
         &args.output_dir,
         args.overwrite,
         args.all_extensions,
+        &locks,
     )?;
     if !args.all_extensions {
         let _ = fs::remove_dir(&staging_root);
     }
     Ok(MssqlExtensionDumpReport {
+        warnings: locks.warnings(),
         schema_version: 1,
         database: args.database.clone(),
         all_extensions: args.all_extensions,
@@ -341,7 +346,7 @@ pub(crate) fn prepare_atomic_staging_root(output: &Path) -> Result<PathBuf> {
     Ok(staging)
 }
 
-fn lock_extension_directories(output: &Path) -> Result<Vec<ExportLock>> {
+fn lock_extension_directories(output: &Path, locks: &ExportLocks) -> Result<Vec<ExportLock>> {
     // The whole tree moves, including extensions absent from the new registry.
     let mut paths = Vec::new();
     for entry in fs::read_dir(output)? {
@@ -351,7 +356,7 @@ fn lock_extension_directories(output: &Path) -> Result<Vec<ExportLock>> {
         }
     }
     paths.sort_unstable();
-    paths.iter().map(|path| ExportLock::acquire(path)).collect()
+    paths.iter().map(|path| locks.acquire(path)).collect()
 }
 
 fn publish_atomic_tree(
@@ -359,6 +364,7 @@ fn publish_atomic_tree(
     output: &Path,
     overwrite: bool,
     all_extensions: bool,
+    locks: &ExportLocks,
 ) -> Result<()> {
     if !output.exists() {
         fs::rename(staging, output)?;
@@ -380,7 +386,7 @@ fn publish_atomic_tree(
         );
     }
     let _children = all_extensions
-        .then(|| lock_extension_directories(output))
+        .then(|| lock_extension_directories(output, locks))
         .transpose()
         .inspect_err(|_| {
             let _ = fs::remove_dir_all(staging);
@@ -649,7 +655,8 @@ mod tests {
         fs::write(child.join("keep.txt"), b"old").unwrap();
         let _lock = ExportLock::acquire(&child).unwrap();
 
-        let error = publish_atomic_tree(&staging, &output, true, true).unwrap_err();
+        let error = publish_atomic_tree(&staging, &output, true, true, &ExportLocks::default())
+            .unwrap_err();
         assert!(format!("{error:#}").contains("another export"), "{error:#}");
         assert_eq!(fs::read(child.join("keep.txt")).unwrap(), b"old");
         assert!(!staging.exists());
@@ -669,7 +676,7 @@ mod tests {
         fs::write(output.join("stale.txt"), b"stale").unwrap();
         fs::write(staging.join("fresh.txt"), b"fresh").unwrap();
 
-        publish_atomic_tree(&staging, &output, true, false).unwrap();
+        publish_atomic_tree(&staging, &output, true, false, &ExportLocks::default()).unwrap();
 
         assert!(!output.join("stale.txt").exists());
         assert_eq!(fs::read(output.join("fresh.txt")).unwrap(), b"fresh");

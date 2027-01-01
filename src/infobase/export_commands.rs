@@ -1,7 +1,7 @@
 //! Native export queries on the common SQL/filedb export pipeline.
 use crate::{
     cli::InfobaseConfigExportArgs,
-    mssql_dump::{DumpHooks, ExportLock, FileSink, dump_config_with},
+    mssql_dump::{DumpHooks, ExportLock, ExportLocks, FileSink, dump_config_with},
 };
 use anyhow::{Context, Result};
 use std::{
@@ -154,7 +154,7 @@ impl ObjectSink {
         Ok(sink)
     }
 
-    fn publish_selection(&self, lock: Option<ExportLock>) -> Result<()> {
+    fn publish_selection(&self, lock: Option<ExportLock>, locks: &ExportLocks) -> Result<()> {
         let _destination = match lock {
             Some(lock) => {
                 lock.check(&self.root)?;
@@ -167,7 +167,7 @@ impl ObjectSink {
                 }
                 validate_unlinked_path(&self.root)?;
                 std::fs::create_dir_all(&self.root)?;
-                ExportLock::acquire(&self.root)?
+                locks.acquire(&self.root)?
             }
         };
         self.publish()
@@ -259,6 +259,15 @@ impl FileSink for ObjectSink {
 }
 
 pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: bool) -> Result<()> {
+    objects_with_locks(args, names, recursive, &ExportLocks::default())
+}
+
+pub(crate) fn objects_with_locks(
+    args: &InfobaseConfigExportArgs,
+    names: &[String],
+    recursive: bool,
+    locks: &ExportLocks,
+) -> Result<()> {
     if names.is_empty() {
         anyhow::bail!("no metadata objects selected");
     }
@@ -274,10 +283,10 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         std::env::current_dir()?.join(&args.output_dir)
     };
     validate_unlinked_path(&root)?;
-    let lock = ExportLock::existing(&root)?;
+    let lock = locks.existing(&root)?;
     ibcmd_xml::source_tree::check_overwrite(&root)?;
     if let Some(extension) = args.extension.as_deref() {
-        return extension_objects(args, extension, &root, names, recursive, lock);
+        return extension_objects(args, extension, &root, names, recursive, lock, locks);
     }
     let mut request = args.connection();
     request.need = super::PlatformNeed::Export {
@@ -316,7 +325,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         )
     })?;
     report.ensure_selected_complete()?;
-    sink.publish_selection(lock)
+    sink.publish_selection(lock, locks)
 }
 
 struct PrivateStagingDir {
@@ -397,6 +406,7 @@ fn extension_objects(
     names: &[String],
     recursive: bool,
     lock: Option<ExportLock>,
+    locks: &ExportLocks,
 ) -> Result<()> {
     use crate::native_export_status::ConfigDumpInfoSnapshot;
 
@@ -462,7 +472,7 @@ fn extension_objects(
             .with_context(|| format!("missing staged extension output {relative}"))?;
         sink.accept(&root.join(relative), &bytes)?;
     }
-    sink.publish_selection(lock)
+    sink.publish_selection(lock, locks)
 }
 
 pub(crate) fn export_extension_incremental(
@@ -482,7 +492,7 @@ pub(crate) fn export_extension_incremental(
         std::env::current_dir()?.join(&args.output_dir)
     };
     validate_unlinked_path(&root)?;
-    let _acquired = if let Some(lock) = lock {
+    let acquired = if let Some(lock) = lock {
         lock.check(&root)?;
         None
     } else {
@@ -572,6 +582,9 @@ pub(crate) fn export_extension_incremental(
         sink.publish()?;
         (selected_files.len() + 1, Vec::new())
     };
+    if let Some(destination) = lock.or(acquired.as_ref()) {
+        report.warnings = destination.warnings();
+    }
     report.output_dir = root.clone();
     report.temp_dump_dir = root;
     report.exported_files = Some(written_files);

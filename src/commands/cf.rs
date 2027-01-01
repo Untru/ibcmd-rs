@@ -31,7 +31,7 @@ use ibcmd_core::{
     },
     version::XmlDialect,
 };
-use ibcmd_dump::{mssql_dump::ExportLock, overwrite::Overwrite};
+use ibcmd_dump::{mssql_dump::ExportLocks, overwrite::Overwrite};
 use ibcmd_v8::{
     format::Revision,
     reader::{ContainerIndex, EntryIndex, StreamingReader},
@@ -135,6 +135,8 @@ pub struct CfReport {
 
 #[derive(Debug, Serialize)]
 pub struct CfExportReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub schema_version: u32,
     pub command: &'static str,
     pub ok: bool,
@@ -1490,6 +1492,29 @@ impl Drop for ExportScratch {
 }
 
 fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
+    let locks = ExportLocks::deferred();
+    let mut result = export_with_locks(args, &locks);
+    let warnings = locks.warnings();
+    // Failure stderr must remain one parseable JSON document.
+    let report = match &mut result {
+        Ok(report) => {
+            for warning in &warnings {
+                eprintln!("[WARN] {warning}");
+            }
+            report
+        }
+        Err(error) => error.report.as_mut(),
+    };
+    if let CfCommandReport::Export(report) = report {
+        report.warnings = warnings;
+    }
+    result
+}
+
+fn export_with_locks(
+    args: CfExportArgs,
+    locks: &ExportLocks,
+) -> Result<CfCommandReport, CfCommandError> {
     let profile = profile_report_values(&args.profile, args.compression);
     let source_profile = StorageProfileId::parse(&args.profile).map_err(|source| {
         export_failure(
@@ -1500,7 +1525,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         )
     })?;
     let destination = if args.overwrite || args.update {
-        ExportLock::existing(&args.output_dir).map_err(|error| {
+        locks.existing(&args.output_dir).map_err(|error| {
             let code = if args.update
                 && error
                     .downcast_ref::<std::io::Error>()
@@ -1552,6 +1577,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             crate::update::already_current(&args.output_dir, &args.input, args.source_version)
     {
         return Ok(CfCommandReport::Export(CfExportReport {
+            warnings: Vec::new(),
             schema_version: REPORT_SCHEMA_VERSION,
             command: "export",
             ok: true,
@@ -1618,6 +1644,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 match result {
                     Ok((partial, summary)) => {
                         return Ok(CfCommandReport::Export(CfExportReport {
+                            warnings: Vec::new(),
                             schema_version: REPORT_SCHEMA_VERSION,
                             command: "export",
                             ok: true,
@@ -1714,7 +1741,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     let mut _new_update_lock = None;
     let mut lock_new_output = || -> anyhow::Result<()> {
         create_output()?;
-        _new_update_lock = Some(ExportLock::acquire(&args.output_dir)?);
+        _new_update_lock = Some(locks.acquire(&args.output_dir)?);
         Ok(())
     };
     if first_update && !defer_extension {
@@ -1726,7 +1753,9 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         create_output().map_err(export_error)?;
         let stage = match destination {
             Some(lock) => Overwrite::prepare_with_lock(&args.output_dir, lock),
-            None => Overwrite::prepare(&args.output_dir),
+            None => locks
+                .acquire(&args.output_dir)
+                .and_then(|lock| Overwrite::prepare_with_lock(&args.output_dir, lock)),
         };
         Some(stage.map_err(export_error)?)
     } else {
@@ -1866,6 +1895,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         }
         return Err(CfCommandError {
             report: Box::new(CfCommandReport::Export(CfExportReport {
+                warnings: Vec::new(),
                 schema_version: REPORT_SCHEMA_VERSION,
                 command: "export",
                 ok: false,
@@ -1921,6 +1951,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         ));
     }
     let mut report = CfExportReport {
+        warnings: Vec::new(),
         schema_version: REPORT_SCHEMA_VERSION,
         command: "export",
         ok: failed == 0,
@@ -1958,6 +1989,7 @@ fn export_failure(
 ) -> CfCommandError {
     CfCommandError {
         report: Box::new(CfCommandReport::Export(CfExportReport {
+            warnings: Vec::new(),
             schema_version: REPORT_SCHEMA_VERSION,
             command: "export",
             ok: false,

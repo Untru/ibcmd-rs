@@ -347,6 +347,8 @@ const WEB_SERVICE_PARAMETER_COLLECTION_UUID: &str = "b78a00b2-2260-4ef5-a70c-178
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MssqlDumpConfigReport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub database: String,
     pub output_dir: PathBuf,
     pub tables: Vec<MssqlDumpedTableReport>,
@@ -1076,6 +1078,8 @@ struct DirectStorageExportRecord {
 
 #[derive(Debug, Serialize)]
 struct MssqlDumpManifest {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     server: String,
     database: String,
     source_assets: SourceAssetCompletenessReport,
@@ -1090,6 +1094,7 @@ mod subprocess_manifest_tests {
     #[test]
     fn manifest_serializes_sanitized_subprocess_journal() {
         let manifest = MssqlDumpManifest {
+            warnings: Vec::new(),
             server: "localhost".to_owned(),
             database: "test".to_owned(),
             source_assets: SourceAssetCompletenessReport::default(),
@@ -1145,13 +1150,15 @@ struct MssqlDumpRowManifest {
 }
 
 #[doc(hidden)]
-pub use export_lock::ExportLock;
+pub use export_lock::{ExportLock, ExportLocks};
 
 mod export_lock {
-    //! One writer per destination, including the inventory recovery before selection.
+    //! Try to exclude other writers before inventory recovery and selection.
     //! The scratch lock belongs to a single stage and cannot serialize two scans.
 
+    use std::cell::Cell;
     use std::fs;
+    use std::io;
     use std::path::{Path, PathBuf};
 
     use anyhow::{Context, Result, ensure};
@@ -1165,11 +1172,47 @@ mod export_lock {
     /// permission on its parent is needed.
     pub struct ExportLock {
         pub(crate) root: PathBuf,
-        _handle: Handle,
+        handle: Option<Handle>,
     }
 
-    impl ExportLock {
-        pub fn acquire(output: &Path) -> Result<Self> {
+    pub(super) enum Outcome {
+        Taken(Handle),
+        Held,
+        Unsupported,
+    }
+
+    pub(super) const WARNING: &str =
+        "the directory cannot be locked here, do not run two exports into it at once";
+
+    /// One warning per command, even when it replaces multiple extension folders.
+    #[derive(Default)]
+    pub struct ExportLocks {
+        warned: Cell<bool>,
+        defer_stderr: bool,
+    }
+
+    impl ExportLocks {
+        /// CF failures already print their entire JSON report on stderr.
+        pub fn deferred() -> Self {
+            Self {
+                defer_stderr: true,
+                ..Self::default()
+            }
+        }
+
+        pub fn warnings(&self) -> Vec<String> {
+            warnings(self.warned.get())
+        }
+
+        pub fn acquire(&self, output: &Path) -> Result<ExportLock> {
+            self.acquire_with(output, lock_directory)
+        }
+
+        pub(super) fn acquire_with(
+            &self,
+            output: &Path,
+            attempt: impl FnOnce(&Path) -> io::Result<Outcome>,
+        ) -> Result<ExportLock> {
             let root = fs::canonicalize(output)?;
             ensure!(
                 root.is_dir(),
@@ -1181,24 +1224,52 @@ mod export_lock {
                     ),
                 )
             );
-            let handle = lock_directory(&root)
+            let handle = match attempt(&root)
                 .with_context(|| format!("cannot lock export directory {}", output.display()))?
-                .with_context(|| {
-                    format!("another export is already running in {}", output.display())
-                })?;
-            Ok(Self {
-                root,
-                _handle: handle,
-            })
+            {
+                Outcome::Taken(handle) => Some(handle),
+                Outcome::Held => {
+                    anyhow::bail!("another export is already running in {}", output.display())
+                }
+                Outcome::Unsupported => {
+                    if !self.warned.replace(true) && !self.defer_stderr {
+                        eprintln!("[WARN] {WARNING}");
+                    }
+                    None
+                }
+            };
+            Ok(ExportLock { root, handle })
         }
 
         /// Do not create an output just to probe the platform or validate a base.
-        pub fn existing(output: &Path) -> Result<Option<Self>> {
+        pub fn existing(&self, output: &Path) -> Result<Option<ExportLock>> {
             if output.try_exists()? {
-                Self::acquire(output).map(Some)
+                self.acquire(output).map(Some)
             } else {
                 Ok(None)
             }
+        }
+    }
+
+    fn warnings(unsupported: bool) -> Vec<String> {
+        if unsupported {
+            vec![WARNING.to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    impl ExportLock {
+        pub fn acquire(output: &Path) -> Result<Self> {
+            ExportLocks::default().acquire(output)
+        }
+
+        pub fn existing(output: &Path) -> Result<Option<Self>> {
+            ExportLocks::default().existing(output)
+        }
+
+        pub fn warnings(&self) -> Vec<String> {
+            warnings(self.handle.is_none())
         }
 
         pub fn check(&self, output: &Path) -> Result<()> {
@@ -1211,20 +1282,61 @@ mod export_lock {
         }
     }
 
+    // Only classify errors from the lock primitive. Opening or resolving the
+    // directory must succeed even when its filesystem cannot lock directories.
+    pub(super) fn classify(error: io::Error) -> io::Result<Outcome> {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Ok(Outcome::Held);
+        }
+        // On NFS an exclusive flock may require a writable descriptor, which
+        // we cannot open for a directory. ENOTSUP may alias EOPNOTSUPP.
+        #[cfg(unix)]
+        if let Some(code) = error.raw_os_error()
+            && [
+                libc::EBADF,
+                libc::ENOLCK,
+                libc::EOPNOTSUPP,
+                libc::ENOTSUP,
+                libc::ENOSYS,
+                libc::EINVAL,
+            ]
+            .contains(&code)
+        {
+            return Ok(Outcome::Unsupported);
+        }
+        #[cfg(windows)]
+        if let Some(code) = error.raw_os_error() {
+            use windows_sys::Win32::Foundation::{
+                ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION,
+                ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION,
+            };
+            match code as u32 {
+                ERROR_ALREADY_EXISTS | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION => {
+                    return Ok(Outcome::Held);
+                }
+                ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION | ERROR_CALL_NOT_IMPLEMENTED => {
+                    return Ok(Outcome::Unsupported);
+                }
+                _ => {}
+            }
+        }
+        Err(error)
+    }
+
     #[cfg(not(windows))]
-    fn lock_directory(root: &Path) -> std::io::Result<Option<Handle>> {
+    fn lock_directory(root: &Path) -> io::Result<Outcome> {
         let file = fs::File::open(root)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(error)) => Err(error),
+            Ok(()) => Ok(Outcome::Taken(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(Outcome::Held),
+            Err(fs::TryLockError::Error(error)) => classify(error),
         }
     }
 
     // LockFileEx cannot lock a directory. Atomically create a named kernel object
     // and hold its handle for the run. No thread ownership or wait is involved.
     #[cfg(windows)]
-    fn lock_directory(root: &Path) -> std::io::Result<Option<Handle>> {
+    fn lock_directory(root: &Path) -> io::Result<Outcome> {
         use sha2::{Digest, Sha256};
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -1238,11 +1350,15 @@ mod export_lock {
         // non-inheritable handle is transferred exactly once to OwnedHandle.
         let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if raw.is_null() {
-            return Err(std::io::Error::last_os_error());
+            return classify(io::Error::last_os_error());
         }
         let status = unsafe { GetLastError() };
         let handle = unsafe { Handle::from_raw_handle(raw) };
-        Ok((status != ERROR_ALREADY_EXISTS).then_some(handle))
+        if status == ERROR_ALREADY_EXISTS {
+            Ok(Outcome::Held)
+        } else {
+            Ok(Outcome::Taken(handle))
+        }
     }
 }
 
@@ -2270,9 +2386,11 @@ fn dump_config_inner(
     }
 
     // Collect-all records both inventories before evaluating the strict gates.
+    let warnings = destination.map(ExportLock::warnings).unwrap_or_default();
     let manifest_path = output_dir.join("manifest.json");
     if write_manifest {
         let manifest = MssqlDumpManifest {
+            warnings: warnings.clone(),
             server: args.server.clone(),
             database: args.database.clone(),
             source_assets: source_assets.clone(),
@@ -2319,6 +2437,7 @@ fn dump_config_inner(
     }
 
     Ok(MssqlDumpConfigReport {
+        warnings,
         database: args.database.clone(),
         output_dir: args.output_dir.clone(),
         total_rows: reports.iter().map(|table| table.rows).sum(),

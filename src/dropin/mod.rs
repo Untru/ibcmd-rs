@@ -753,6 +753,7 @@ enum OutputReport {
     None,
     Ordinary(PathBuf),
     Protected(protected_report::ProtectedReport),
+    WithWarnings(Box<Self>, Vec<String>),
 }
 
 impl OutputReport {
@@ -817,11 +818,26 @@ impl OutputReport {
         }
     }
 
+    // Unchanged exports, object selections and failures write their own
+    // summaries instead of the full export report.
+    fn with_warnings(self, warnings: Vec<String>) -> Self {
+        if warnings.is_empty() || matches!(self, Self::None) {
+            self
+        } else {
+            Self::WithWarnings(Box::new(self), warnings)
+        }
+    }
+
     fn write(&self, value: &impl Serialize) -> anyhow::Result<()> {
         match self {
             Self::None => Ok(()),
             Self::Ordinary(path) => write_json(path, value),
             Self::Protected(report) => report.write_json(value),
+            Self::WithWarnings(report, warnings) => {
+                let mut summary = serde_json::to_value(value)?;
+                summary["warnings"] = serde_json::to_value(warnings)?;
+                report.write(&summary)
+            }
         }
     }
 
@@ -906,6 +922,12 @@ fn run_export(mut request: ExportRequest) -> i32 {
         Ok(report) => report,
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
+    let protected = matches!(report, OutputReport::Protected(_));
+    let warnings = lock
+        .as_ref()
+        .map(|lock| lock.warnings())
+        .unwrap_or_default();
+    let report = report.with_warnings(warnings);
     if let Err(message) = read_requested_password(&mut request.common) {
         operation.start();
         return report.fail(operation, &message);
@@ -952,7 +974,7 @@ fn run_export(mut request: ExportRequest) -> i32 {
         );
         eprintln!("[ERROR] {message}");
         // An ordinary report could create the missing sync directory.
-        if matches!(report, OutputReport::Protected(_)) {
+        if protected {
             report.record_failure(operation, &message);
         } else {
             crate::error_report::record_error(Some(operation.command), &message);
@@ -1585,6 +1607,26 @@ mod tests {
         ] {
             assert_eq!(refusal_exit_code(&refusal), EXIT_UNSUPPORTED, "{refusal:?}");
         }
+    }
+
+    #[test]
+    fn short_export_reports_keep_one_directory_warning() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("export-report");
+        let path = root.join("report.json");
+        let report = OutputReport::Ordinary(path.clone()).with_warnings(vec!["unlocked".into()]);
+        for summary in [
+            serde_json::json!({"unchanged": true}),
+            serde_json::json!({"ok": true}),
+            serde_json::json!({"ok": false, "error": "failed"}),
+            serde_json::json!({"warnings": ["unlocked"]}),
+        ] {
+            report.write(&summary)?;
+            let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let mut expected = summary;
+            expected["warnings"] = serde_json::json!(["unlocked"]);
+            assert_eq!(actual, expected);
+        }
+        Ok(())
     }
 
     #[test]

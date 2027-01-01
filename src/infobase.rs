@@ -35,6 +35,8 @@ use crate::settings::{DatabaseTarget, PlatformHint, SettingSource, Settings};
 
 #[derive(Debug, Serialize)]
 pub struct InfobaseConfigExportReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub operation: &'static str,
     pub backend: &'static str,
     pub format: &'static str,
@@ -609,6 +611,7 @@ fn export_config_report_policy(
     };
 
     Ok(InfobaseConfigExportReport {
+        warnings: dump.warnings,
         operation: "infobase config export",
         backend: if config.file_infobase.is_some() {
             "file-infobase-direct"
@@ -691,7 +694,7 @@ pub(crate) fn export_extension_with_storage(
         prepare_output_dir(&output_dir, false)?;
     }
     // An existing directory is empty by now; the tree replaces it.
-    let (export, backend) = if let Some(target) = postgres {
+    let (export, backend, warnings) = if let Some(target) = postgres {
         let (report, observed) = crate::dropin::export_postgres_extension(
             &target,
             extension,
@@ -699,7 +702,7 @@ pub(crate) fn export_extension_with_storage(
             config.xml_version_given.then_some(source_version),
         )?;
         source_version = observed;
-        (report, "postgres-extension-direct")
+        (report, "postgres-extension-direct", Vec::new())
     } else if let Some(path) = config.file_infobase.as_deref() {
         let (report, observed) = crate::file_extension_export::export(
             path,
@@ -708,7 +711,7 @@ pub(crate) fn export_extension_with_storage(
             config.xml_version_given.then_some(source_version),
         )?;
         source_version = observed;
-        (report, "file-infobase-extension")
+        (report, "file-infobase-extension", Vec::new())
     } else {
         let dump_args = extension_dump_args(
             config,
@@ -734,10 +737,11 @@ pub(crate) fn export_extension_with_storage(
                 output_dir.display()
             );
         }
-        (entry.export, "mssql-extension-direct")
+        (entry.export, "mssql-extension-direct", dump.warnings)
     };
 
     let report = InfobaseConfigExportReport {
+        warnings,
         operation: "infobase config export",
         backend,
         format: format_name(config.format),
