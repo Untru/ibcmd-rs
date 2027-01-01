@@ -24,6 +24,17 @@ class HistoryTests(TestCase):
             self.assertEqual([(case.old, case.new) for _, case in cases],
                              [("Task.CovTask", "Task.CovAddressedTask"), ("Task.CovTask", None)])
 
+    def test_table_event_forms_only_extend_current_controls(self):
+        index = pm.inventory()
+        key = ("CommonForm", "UseStandardCommands")
+        current = pm.controls("8.5.1.1529", index)[key]
+        historical = pm.controls("8.5.1.1529", pm.historical_inventory(index))[key]
+        self.assertEqual(current.keys() - historical.keys(), {
+            "CommonForms/CovTableEventTemplate.xml",
+            "CommonForms/CovUnboundTableEvents.xml",
+        })
+        self.assertEqual(historical, {path: current[path] for path in historical})
+
     def test_missing_reference(self):
         index = pm.historical_inventory(pm.inventory())
         del index["BusinessProcess", "Task"]
