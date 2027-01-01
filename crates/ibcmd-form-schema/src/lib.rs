@@ -9577,9 +9577,9 @@ impl FormTableSchema {
     const REFRESH_REQUEST_REVERSE_OFFSET: usize = 16;
 
     pub fn from_raw_layout(wrapper: &str, item_tag: &str, fields: &[&str]) -> Option<Self> {
-        if wrapper != "55"
-            || item_tag != "Table"
-            || fields.first().map(|field| field.trim()) != Some("55")
+        if wrapper != Self::REVISION
+            || item_tag != Self::XML_TAG
+            || fields.first().map(|field| field.trim()) != Some(Self::REVISION)
             || fields.len() < Self::BASE_FIELD_COUNT
         {
             return None;
@@ -9637,64 +9637,68 @@ impl FormTableSchema {
         Some(Self)
     }
 
+    pub const REVISION: &str = "55";
     pub const CHANGE_ROW_ORDER: &str = "ChangeRowOrder";
     pub const SHOW_ROOT: &str = "ShowRoot";
     pub const ALLOW_ROOT_CHOICE: &str = "AllowRootChoice";
 
-    pub const fn representation_slot(self) -> usize {
-        3
+    pub fn is_revision_54(wrapper: &str, field_count: usize) -> bool {
+        wrapper == "54" && field_count >= Self::BASE_FIELD_COUNT - 1
     }
 
-    pub const fn title_slot(self) -> usize {
-        9
+    pub fn is_short_record(wrapper: &str, field_count: usize) -> bool {
+        matches!(wrapper, Self::REVISION | "73") && field_count < Self::BASE_FIELD_COUNT
     }
 
-    pub const fn height_in_table_rows_slot(self) -> usize {
-        21
-    }
-
-    pub const fn default_item_slot(self) -> usize {
-        FormTableSlot::DefaultItem.index()
-    }
-
-    pub const fn use_alternation_row_color_slot(self) -> usize {
-        FormTableSlot::UseAlternationRowColor.index()
-    }
-
-    pub fn representation(self, value: &str) -> Option<(usize, &'static str)> {
-        let code = match value {
-            "List" => "0",
-            "Tree" => "2",
+    /// Slots in the normalized record accepted by `from_raw_layout`.
+    /// Counted pairs have separate keys and are never addressed as scalars.
+    pub fn overlay_slot(self, fields: &[&str], property: FormTableXmlProperty) -> Option<usize> {
+        use FormTableXmlProperty as P;
+        Some(match property {
+            P::Representation if matches!(fields.get(3)?.trim(), "0" | "1" | "2") => 3,
+            P::CommandBarLocation => {
+                let current = fields.get(8)?.trim();
+                TABLE_COMMAND_BAR_LOCATIONS
+                    .iter()
+                    .any(|&(_, code)| code == current)
+                    .then_some(8)?
+            }
+            P::Title => 9,
+            P::ToolTip => self.tooltip_slot(),
+            P::DataPath => self.data_path_slot(),
+            P::HeightInTableRows => 21,
+            P::DefaultItem => FormTableSlot::DefaultItem.index(),
+            P::ChangeRowOrder => FormTableSlot::ChangeRowOrder.index(),
+            P::UseAlternationRowColor => FormTableSlot::UseAlternationRowColor.index(),
+            P::RowSelectionMode => FormTableSlot::RowSelectionMode.index(),
+            P::EnableStartDrag => FormTableSlot::EnableStartDrag.index(),
+            P::EnableDrag => FormTableSlot::EnableDrag.index(),
+            P::HorizontalScrollBar => self.horizontal_scroll_bar_slot(),
+            P::InitialTreeView => self.initial_tree_view_slot(fields)?,
+            P::InitialListView => self.initial_list_view_slot(fields)?,
+            P::SkipOnInput => fields
+                .len()
+                .checked_sub(Self::SKIP_ON_INPUT_REVERSE_OFFSET)?,
+            P::MultipleChoice => self.multiple_choice_slot(fields)?,
+            P::CurrentRowUse => self.current_row_use_slot(fields)?,
+            P::SearchOnInput => self.search_on_input_slot(fields)?,
+            P::FileDragMode => self.file_drag_mode_slot(fields)?,
             _ => return None,
-        };
-        Some((self.representation_slot(), code))
+        })
     }
 
-    pub fn command_bar_location_slot(self, fields: &[&str]) -> Option<usize> {
-        const SLOT: usize = 8;
-        let current = fields.get(SLOT)?.trim();
-        TABLE_COMMAND_BAR_LOCATIONS
-            .iter()
-            .any(|&(_, code)| code == current)
-            .then_some(SLOT)
-    }
-
-    pub const fn enable_start_drag_slot(self) -> usize {
-        FormTableSlot::EnableStartDrag.index()
-    }
-
-    pub const fn enable_drag_slot(self) -> usize {
-        FormTableSlot::EnableDrag.index()
-    }
-
-    pub const fn row_selection_mode_slot(self) -> usize {
-        FormTableSlot::RowSelectionMode.index()
-    }
-
-    pub fn row_selection_mode_code(self, value: Option<&str>) -> Option<&'static str> {
+    pub fn representation_code(self, value: &str) -> Option<&'static str> {
         match value {
-            None | Some("Cell") => Some("0"),
-            Some("Row") => Some("1"),
+            "List" => Some("0"),
+            "Tree" => Some("2"),
+            _ => None,
+        }
+    }
+
+    pub fn row_selection_mode_code(self, value: &str) -> Option<&'static str> {
+        match value {
+            "Cell" => Some("0"),
+            "Row" => Some("1"),
             _ => None,
         }
     }
@@ -9718,18 +9722,6 @@ impl FormTableSchema {
             }
             false
         })
-    }
-
-    pub fn skip_on_input_slot(self, fields: &[&str]) -> Option<usize> {
-        let slot = fields
-            .len()
-            .checked_sub(Self::SKIP_ON_INPUT_REVERSE_OFFSET)?;
-        FormTableSkipOnInput::from_raw(fields.get(slot)?)?;
-        Some(slot)
-    }
-
-    pub const fn change_row_order_slot(self) -> usize {
-        FormTableSlot::ChangeRowOrder.index()
     }
 
     // The short synthetic wrapper has its own vocabulary. These offsets

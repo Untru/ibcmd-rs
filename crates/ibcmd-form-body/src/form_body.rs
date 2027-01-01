@@ -23170,7 +23170,9 @@ fn form_item_record_canonical_revision(
         // refuses anything under 99 members, and the short revision carries one
         // fewer. Observed `54` lengths run 99..170, so the floor never excludes
         // a real record.
-        "54" if field_count >= 98 => Some(("55", 1)),
+        rev if FormTableSchema::is_revision_54(rev, field_count) => {
+            Some((FormTableSchema::REVISION, 1))
+        }
         // The field class's arity invariant, measured over all 122 058 of its
         // records: `field_count - wrapper` is 22 with the name at slot 6 and 23
         // with the conditional `UserVisible`-common tuple at slot 5 pushing it
@@ -23371,7 +23373,8 @@ fn form_button_record_is_full_length_30(fields: &[&str]) -> bool {
 /// Rewrite a short item-record revision into its canonical one, or `None` when
 /// the record already declares the canonical revision (the overwhelmingly
 /// common case, which stays allocation-free).
-pub(super) fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
+#[doc(hidden)]
+pub fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
     let wrapper = fields.first()?.trim();
     let (canonical, dropped_trailing) = if form_button_record_is_full_length_30(fields) {
         ("31", 0)

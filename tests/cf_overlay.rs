@@ -241,7 +241,7 @@ fn table_top_changes_only_the_command_bar_slot() {
 }
 
 #[test]
-fn explicit_table_defaults_and_omission_round_trip() {
+fn only_explicit_table_defaults_change_the_stored_values() {
     let (base, xml) = table_compiler_input();
     let explicit = xml.replace(
         "<CommandBarLocation>None</CommandBarLocation>",
@@ -253,10 +253,16 @@ fn explicit_table_defaults_and_omission_round_trip() {
         "<ChangeRowOrder>false</ChangeRowOrder><DataPath>",
         1,
     );
-    let (previous, _) = overlay_table(&base, &edited);
-    let expected = overlay_table(&base, &absent).1;
-    assert_eq!(overlay_table(&previous, &explicit).1, expected);
-    assert_eq!(overlay_table(&previous, &absent).1, expected);
+    let (previous, preserved) = overlay_table(&base, &edited);
+    assert_eq!(overlay_table(&previous, &absent).1, preserved);
+    let mut expected = String::from_utf8(preserved).unwrap();
+    let start = expected.find("{55,").unwrap();
+    let fields = ibcmd_form_body::record_text::scan_braced_fields(&expected, start).unwrap();
+    for slot in [8, 18] {
+        assert_eq!(&expected[fields[slot].clone()], "0");
+        expected.replace_range(fields[slot].clone(), "1");
+    }
+    assert_eq!(overlay_table(&previous, &explicit).1, expected.as_bytes());
 }
 
 #[test]

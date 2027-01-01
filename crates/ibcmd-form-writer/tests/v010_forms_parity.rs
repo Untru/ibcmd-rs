@@ -1624,10 +1624,17 @@ mod layout_85 {
             "<Representation>List</Representation><SkipOnInput>true</SkipOnInput>",
             "<CommandBarLocation>Top</CommandBarLocation><ChangeRowOrder>false</ChangeRowOrder>",
             "<RowSelectionMode>Cell</RowSelectionMode>",
-            "<EnableStartDrag>true</EnableStartDrag><EnableDrag>true</EnableDrag>"
+            "<EnableStartDrag>true</EnableStartDrag><EnableDrag>true</EnableDrag>",
+            "<DefaultItem>true</DefaultItem><ShowRoot>false</ShowRoot>",
+            "<AllowRootChoice>false</AllowRootChoice><RestoreCurrentRow>true</RestoreCurrentRow>",
+            "<FileDragMode>AsFile</FileDragMode><InitialTreeView>ExpandTopLevel</InitialTreeView>",
+            "<InitialListView>End</InitialListView><CurrentRowUse>Choice</CurrentRowUse>",
+            "<MultipleChoice>true</MultipleChoice><HorizontalScrollBar>UseAlways</HorizontalScrollBar>",
+            "<SearchOnInput>DontUse</SearchOnInput>"
         );
         let item = format!(
             r#"<Table name="Rows" id="1">{properties}<DataPath>Entries</DataPath>
+            <AutoRefreshPeriod>60</AutoRefreshPeriod>
             <ContextMenu name="Menu" id="2"/><AutoCommandBar name="Tools" id="3"/>
             <ExtendedTooltip name="Tip" id="4"/>{}</Table>"#,
             table_additions("Rows", 5)
@@ -1642,9 +1649,14 @@ mod layout_85 {
         let layout = parse_raw_node(&expected.layout)?;
         let table = record(&layout, r#""Rows""#).unwrap();
         assert_eq!(table[0].as_leaf(), Some("73"));
-        let fields = ibcmd_form_body::record_text::scan_braced_fields(&expected.layout, 0)?;
-        assert_eq!(&expected.layout[fields[16].clone()], "0");
-        expected.layout.replace_range(fields[16].clone(), "1");
+        // The 2.21 writer sets the legacy alternation flag when BWA is absent.
+        assert_eq!(codes(table, [16, 36]), ["1", "1"]);
+        let pairs = table[54].as_leaf().unwrap().parse::<usize>()?;
+        assert!(
+            table[55..55 + pairs * 2]
+                .chunks_exact(2)
+                .any(|pair| pair[0].as_leaf() == Some("11") && pair[1].to_text() == r#"{"B",0}"#)
+        );
 
         let overlay = |xml: &str| {
             pack_form_body_blob_from_form_xml_through(
@@ -1655,10 +1667,18 @@ mod layout_85 {
                 None,
             )
         };
-        let edit = format!(
-            r#"{}<ReadOnly>true</ReadOnly><ChildItems><Table name="Rows" id="1">{properties}</Table></ChildItems></Form>"#,
+        let unchanged = format!(
+            r#"{}<ChildItems><Table name="Rows" id="1">{properties}</Table></ChildItems></Form>"#,
             FORM_HEADER.replace("2.20", "2.21")
         );
+        assert_eq!(
+            ibcmd_module_blob::inflate_raw(&overlay(&unchanged)?.blob)?,
+            ibcmd_module_blob::inflate_raw(&stored.blob)?
+        );
+        let edit = unchanged.replace("<ChildItems>", "<ReadOnly>true</ReadOnly><ChildItems>");
+        let fields = ibcmd_form_body::record_text::scan_braced_fields(&expected.layout, 0)?;
+        assert_eq!(&expected.layout[fields[16].clone()], "0");
+        expected.layout.replace_range(fields[16].clone(), "1");
         assert_eq!(parse_form_body_blob(&overlay(&edit)?.blob)?, expected);
         for (name, old, new) in [
             ("Representation", "List", "Tree"),
@@ -1668,6 +1688,17 @@ mod layout_85 {
             ("RowSelectionMode", "Cell", "Row"),
             ("EnableStartDrag", "true", "false"),
             ("EnableDrag", "true", "false"),
+            ("DefaultItem", "true", "false"),
+            ("RestoreCurrentRow", "true", "false"),
+            ("FileDragMode", "AsFile", "AsFileRef"),
+            ("InitialTreeView", "ExpandTopLevel", "ExpandAllLevels"),
+            ("InitialListView", "End", "Beginning"),
+            ("CurrentRowUse", "Choice", "SelectionPresentation"),
+            ("MultipleChoice", "true", "false"),
+            ("HorizontalScrollBar", "UseAlways", "DontUse"),
+            ("SearchOnInput", "DontUse", "Use"),
+            ("ShowRoot", "false", "true"),
+            ("AllowRootChoice", "false", "true"),
         ] {
             let changed = edit.replace(&format!("<{name}>{old}"), &format!("<{name}>{new}"));
             let error = overlay(&changed).unwrap_err();
@@ -1678,7 +1709,16 @@ mod layout_85 {
         let omitted = source.replace("<RowSelectionMode>Cell</RowSelectionMode>", "");
         let other =
             pack_native_form_body_blob_for_patch(omitted.as_bytes(), None, None, None, None)?;
-        let legacy = edit.replace("2.21", "2.20");
+        let legacy = edit.replace("2.21", "2.20").replace(
+            "</Table>",
+            "<UseAlternationRowColor>true</UseAlternationRowColor></Table>",
+        );
+        assert_eq!(parse_form_body_blob(&overlay(&legacy)?.blob)?, expected);
+        let error = overlay(&legacy.replace("RowColor>true", "RowColor>false")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("UseAlternationRowColor"),
+            "{error:#}"
+        );
         pack_form_body_blob_from_form_xml_through(
             &other.blob,
             legacy.as_bytes(),

@@ -14517,28 +14517,11 @@ mod tests {
 
     #[test]
     fn packs_form_body_xml_existing_wrapper55_table_head_properties() -> anyhow::Result<()> {
-        let mut fields = vec!["0"; 99];
-        fields[..10].copy_from_slice(&[
-            "55",
-            "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}",
-            "0",
-            "1",
-            "0",
-            r#""Rows""#,
-            "0",
-            "0",
-            "0",
-            "{1,0}",
-        ]);
-        let make_base = |fields: &[&str]| {
-            super::deflate_raw(
-                format!(
-                    r#"{{4,{{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{{{}}}}},"Old module",{{0}}}}"#,
-                    fields.join(",")
-                )
-                .as_bytes(),
-            )
-        };
+        let mut fields = stored_table_fields();
+        fields[8] = "0";
+        fields[9] = "{1,0}";
+        fields[18] = "0";
+        let make_base = |fields: &[&str]| super::deflate_raw(stored_table_body(fields).as_bytes());
         let base = make_base(&fields)?;
         let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
@@ -14570,7 +14553,7 @@ mod tests {
         assert_eq!(&parsed.layout[table_fields[3].clone()], "0");
         assert_eq!(&parsed.layout[table_fields[8].clone()], "2");
         assert_eq!(&parsed.layout[table_fields[13].clone()], "0");
-        assert_eq!(&parsed.layout[table_fields[18].clone()], "1");
+        assert_eq!(&parsed.layout[table_fields[18].clone()], "0");
 
         let xml = std::str::from_utf8(xml)?;
         for (location, code, flag, initial, expected) in [
@@ -14593,35 +14576,6 @@ mod tests {
             assert_eq!(&parsed.layout[table[8].clone()], code);
             assert_eq!(&parsed.layout[table[18].clone()], expected);
         }
-        // Native export drops default-valued members. Re-importing those
-        // omissions must clear the previous non-default values together.
-        let omitted = xml
-            .replace("<Representation>List</Representation>", "")
-            .replace("<CommandBarLocation>Top</CommandBarLocation>", "");
-        let mut previous = fields.clone();
-        for slot in [16, 21, 36, 39, 65, 94] {
-            previous[slot] = "1";
-        }
-        previous[3] = "2";
-        previous[18] = "0";
-        let packed = super::pack_form_body_blob_from_form_xml(
-            &make_base(&previous)?,
-            omitted.as_bytes(),
-            None,
-        )?;
-        let parsed = super::parse_form_body_blob(&packed.blob)?;
-        let layout = super::scan_braced_fields(&parsed.layout, 0)?;
-        let table = super::scan_braced_fields(&parsed.layout, layout[3].start)?;
-        for slot in [3, 8, 18, 97] {
-            assert_eq!(&parsed.layout[table[slot].clone()], "1", "slot {slot}");
-        }
-        for slot in [16, 21, 36, 39, 65, 94] {
-            assert_eq!(&parsed.layout[table[slot].clone()], "0", "slot {slot}");
-        }
-        for slot in [30, 38, 70] {
-            assert_eq!(&parsed.layout[table[slot].clone()], "2", "slot {slot}");
-        }
-
         // The conditional visibility prefix shifts both members by one.
         fields[4] = "1";
         fields.insert(5, r#"{0,{0,{"B",0},0}}"#);
@@ -14865,8 +14819,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn table_omission_resets_list_flags_and_removes_optional_pairs() -> anyhow::Result<()> {
+    fn stored_table_body(fields: &[&str]) -> String {
+        format!(
+            r#"{{4,{{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{{{}}}}},"Old module",{{0}}}}"#,
+            fields.join(",")
+        )
+    }
+
+    fn stored_table_fields() -> Vec<&'static str> {
         let mut fields = vec!["0"; 99];
         fields[..6].copy_from_slice(&[
             "55",
@@ -14876,63 +14836,93 @@ mod tests {
             "0",
             r#""Rows""#,
         ]);
-        fields[54] = "8";
+        for slot in [8, 18, 97] {
+            fields[slot] = "1";
+        }
+        for slot in [30, 38, 69, 70] {
+            fields[slot] = "2";
+        }
+        fields
+    }
+
+    #[test]
+    fn xml_221_omitting_alternation_preserves_revision_55() -> anyhow::Result<()> {
+        let mut fields = stored_table_fields();
+        fields[36] = "1";
+        let plain = stored_table_body(&fields);
+        let base = super::deflate_raw(plain.as_bytes())?;
+        let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><ChildItems><Table name="Rows" id="1"/></ChildItems></Form>"#;
+        let packed = super::pack_form_body_blob_from_form_xml(&base, xml, None)?;
+        assert_eq!(super::inflate_raw(&packed.blob)?, plain.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_group_preserves_zero_pair_and_independent_list_flags() -> anyhow::Result<()> {
+        let mut fields = stored_table_fields();
+        fields[54] = "6";
         fields.splice(
             55..55,
             [
                 "5",
-                r#"{"B",1}"#,
+                r#"{"B",0}"#,
                 "6",
-                r#"{"N",30}"#,
+                r#"{"N",60}"#,
                 "9",
-                r#"{"B",1}"#,
-                "10",
-                r#"{"U"}"#,
+                r#"{"B",0}"#,
                 "11",
-                r#"{"B",0}"#,
-                "12",
                 r#"{"B",1}"#,
-                "13",
-                r#"{"U"}"#,
-                "20",
+                "12",
                 r#"{"B",0}"#,
+                "16",
+                r#"{"N",0}"#,
             ],
         );
-        let base = super::deflate_raw(
-            format!(
-                r#"{{4,{{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{{{}}}}},"Old module",{{0}}}}"#,
-                fields.join(",")
-            )
-            .as_bytes(),
-        )?;
-        let source = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Table name="Rows" id="1"><DefaultItem>true</DefaultItem><UseAlternationRowColor>true</UseAlternationRowColor></Table></ChildItems></Form>"#;
-        let result = super::pack_form_body_blob_from_form_xml(&base, source, None)?;
-        let body = super::parse_form_body_blob(&result.blob)?;
-        let layout = super::scan_braced_fields(&body.layout, 0)?;
-        let table = super::scan_braced_fields(&body.layout, layout[3].start)?;
-        for slot in [16, 36] {
-            assert_eq!(&body.layout[table[slot].clone()], "1");
-        }
-        assert_eq!(table.len(), 111);
+        let plain = stored_table_body(&fields);
+        let base = super::deflate_raw(plain.as_bytes())?;
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Table name="Rows" id="1"></Table></ChildItems></Form>"#;
+        let packed = super::pack_form_body_blob_from_form_xml(&base, xml.as_bytes(), None)?;
+        assert_eq!(super::inflate_raw(&packed.blob)?, plain.as_bytes());
+
+        let edit = xml.replace(
+            "</Table>",
+            "<DefaultItem>true</DefaultItem><UseAlternationRowColor>true</UseAlternationRowColor><RestoreCurrentRow>true</RestoreCurrentRow></Table>",
+        );
+        let changed = super::pack_form_body_blob_from_form_xml(&base, edit.as_bytes(), None)?;
+        fields[16] = "1";
+        fields[36] = "1";
+        fields[60] = r#"{"B",1}"#;
         assert_eq!(
-            &body.layout[table[54].start..table[66].end],
-            r#"6,5,{"B",0},6,{"N",60},9,{"B",0},11,{"B",1},12,{"B",0},20,{"B",1}"#
+            super::inflate_raw(&changed.blob)?,
+            stored_table_body(&fields).as_bytes()
         );
         Ok(())
     }
 
     #[test]
+    fn revision_54_compares_the_head_and_the_shorter_tail() -> anyhow::Result<()> {
+        let mut fields = stored_table_fields();
+        fields[0] = "54";
+        fields[3] = "2";
+        fields[8] = "2";
+        fields[18] = "0";
+        fields[69] = "1";
+        fields.pop();
+        let plain = stored_table_body(&fields);
+        let base = super::deflate_raw(plain.as_bytes())?;
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Table name="Rows" id="1"><Representation>Tree</Representation><CommandBarLocation>Top</CommandBarLocation><ChangeRowOrder>false</ChangeRowOrder><SkipOnInput>true</SkipOnInput></Table></ChildItems></Form>"#;
+        let packed = super::pack_form_body_blob_from_form_xml(&base, xml.as_bytes(), None)?;
+        assert_eq!(super::inflate_raw(&packed.blob)?, plain.as_bytes());
+        let edit = xml.replace("Top", "Bottom");
+        let error = super::pack_form_body_blob_from_form_xml(&base, edit.as_bytes(), None)
+            .expect_err("revision 54 is comparison-only");
+        assert!(format!("{error:#}").contains("CommandBarLocation"));
+        Ok(())
+    }
+
+    #[test]
     fn native_table_selection_and_drag_leave_unrelated_members_alone() -> anyhow::Result<()> {
-        let mut fields = vec!["0"; 99];
-        fields[..6].copy_from_slice(&[
-            "55",
-            "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}",
-            "0",
-            "1",
-            "0",
-            r#""Rows""#,
-        ]);
-        fields[69] = "2";
+        let mut fields = stored_table_fields();
         let source = |properties: &str| {
             format!(
                 r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Table name="Rows" id="1">{properties}</Table></ChildItems></Form>"#
@@ -14943,13 +14933,7 @@ mod tests {
                 fields[4] = "1";
                 fields.insert(5, r#"{0,{0,{"B",0},0}}"#);
             }
-            let base = super::deflate_raw(
-                format!(
-                    r#"{{4,{{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{{{}}}}},"Old module",{{0}}}}"#,
-                    fields.join(",")
-                )
-                .as_bytes(),
-            )?;
+            let base = super::deflate_raw(stored_table_body(&fields).as_bytes())?;
             let edit = source(concat!(
                 "<Representation>Tree</Representation><SkipOnInput>true</SkipOnInput>",
                 "<RowSelectionMode>Row</RowSelectionMode>",
@@ -14973,18 +14957,20 @@ mod tests {
                 Ok(())
             };
             check(&changed.blob, ["2", "1", "1", "1", "1"])?;
-            for properties in [
-                "",
-                "<RowSelectionMode>Cell</RowSelectionMode><SkipOnInput>false</SkipOnInput>",
-            ] {
-                let reset = super::pack_form_body_blob_from_form_xml(
-                    &changed.blob,
-                    source(properties).as_bytes(),
-                    None,
-                )?;
-                let skip = if properties.is_empty() { "2" } else { "0" };
-                check(&reset.blob, ["1", "0", "0", "0", skip])?;
-            }
+            let unchanged = super::pack_form_body_blob_from_form_xml(
+                &changed.blob,
+                source("").as_bytes(),
+                None,
+            )?;
+            assert_eq!(
+                super::inflate_raw(&unchanged.blob)?,
+                super::inflate_raw(&changed.blob)?
+            );
+            let partial =
+                source("<RowSelectionMode>Cell</RowSelectionMode><SkipOnInput>false</SkipOnInput>");
+            let packed =
+                super::pack_form_body_blob_from_form_xml(&changed.blob, partial.as_bytes(), None)?;
+            check(&packed.blob, ["2", "0", "1", "1", "0"])?;
             let unsupported = source("<Representation>HierarchicalList</Representation>");
             let error =
                 super::pack_form_body_blob_from_form_xml(&base, unsupported.as_bytes(), None)

@@ -1833,32 +1833,41 @@ mod tests {
     }
 
     #[test]
-    fn form_overlay_requires_one_picture_per_stored_slot() -> anyhow::Result<()> {
+    fn form_overlay_collapses_only_identical_picture_owners() -> anyhow::Result<()> {
         let root = crate::test_scratch::TestScratch::new("ibcmd-form-picture");
         let assets = root.join("Items");
         let dir = assets.join("Rows");
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("RowsPicture.png"), b"\x89PNG\r\n\x1a\n")?;
         let table = form_item_asset_test_table("55", 1, "Rows", "iVBORw0KGgo=");
-        let refused = |items: &[String]| -> anyhow::Result<()> {
-            let base = super::deflate_raw(form_item_asset_test_body(items).as_bytes())?;
-            let error = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
-                &base,
+        let overlay = |body: &str| {
+            super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+                &super::deflate_raw(body.as_bytes())?,
                 b"",
                 None,
                 None,
                 Some(&assets),
             )
-            .unwrap_err();
-            assert!(format!("{error:#}").contains("RowsPicture"), "{error:#}");
-            Ok(())
         };
-        refused(&[
+        let body = form_item_asset_test_body(&[
             table.clone(),
-            form_item_asset_test_table("55", 2, "Rows", "iVBORw0KGgo="),
-        ])?;
+            form_item_asset_test_table("55", 2, "Rows", "iVBO\r\nRw0KGgo="),
+        ]);
+        assert_eq!(super::inflate_raw(&overlay(&body)?.blob)?, body.as_bytes());
+        std::fs::write(dir.join("RowsPicture.png"), b"GIF89a")?;
+        let changed = String::from_utf8(super::inflate_raw(&overlay(&body)?.blob)?)?;
+        assert_eq!(changed.matches("{#base64:R0lGODlh}").count(), 2);
+
+        let conflict = form_item_asset_test_body(&[
+            table.clone(),
+            form_item_asset_test_table("55", 2, "Rows", "R0lGODlh"),
+        ]);
+        let error = overlay(&conflict).unwrap_err();
+        assert!(format!("{error:#}").contains("RowsPicture"), "{error:#}");
         std::fs::write(dir.join("RowsPicture.gif"), b"GIF89a")?;
-        refused(&[table])
+        let error = overlay(&form_item_asset_test_body(&[table])).unwrap_err();
+        assert!(format!("{error:#}").contains("RowsPicture"), "{error:#}");
+        Ok(())
     }
 
     #[test]
