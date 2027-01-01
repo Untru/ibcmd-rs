@@ -1001,18 +1001,11 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     }
     for (index, expected) in [
         (20, "{0,0}"),
-        (34, nil),
-        (35, nil),
         (42, "\"\""),
         (44, "1"),
-        (46, nil),
-        (47, nil),
-        (48, nil),
         (49, "1"),
-        (50, nil),
         (52, "{0,0}"),
         (54, "{0}"),
-        (55, nil),
         (56, "\"\""),
         (58, "1"),
     ] {
@@ -1025,9 +1018,6 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             expect(t, 61, "0")?;
             // 67 and 68 are read below (`v76_window_migration`).
             v76_window_migration(t)?;
-            for index in 69..77 {
-                expect(t, index, nil)?;
-            }
         }
     }
 
@@ -1416,8 +1406,8 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     push(property(cfg::F_REPORTS_USER_SETTINGS_STORAGE)?);
     push(property(cfg::F_REPORTS_VARIANTS_STORAGE)?);
     push(property(cfg::F_FORM_DATA_SETTINGS_STORAGE)?);
-    push(el("DynamicListsUserSettingsStorage"));
-    push(el("URLExternalDataStorage"));
+    push(property(cfg::F_DYNAMIC_LISTS_STORAGE)?);
+    push(property(cfg::F_URL_STORAGE)?);
     push(
         el("Content").children(
             content_refs
@@ -1428,35 +1418,32 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     push(property(cfg::F_DEFAULT_REPORT_FORM)?);
     push(property(cfg::F_DEFAULT_REPORT_VARIANT_FORM)?);
     push(property(cfg::F_DEFAULT_REPORT_SETTINGS_FORM)?);
-    for name in [
-        "DefaultReportAppearanceTemplate",
-        "DefaultDynamicListSettingsForm",
-    ] {
-        push(el(name));
-    }
+    push(el("DefaultReportAppearanceTemplate"));
+    push(property(cfg::F_DYNAMIC_LIST_FORM)?);
     // Field 37, written by `root.rs` (Управление задачами names
     // `CommonForm.ФормаПоиска` there).
     push(property(cfg::F_DEFAULT_SEARCH_FORM)?);
-    for name in [
-        "DefaultDataHistoryChangeHistoryForm",
-        "DefaultDataHistoryVersionDataForm",
-        "DefaultDataHistoryVersionDifferencesForm",
-        "DefaultCollaborationSystemUsersChoiceForm",
+    for id in [
+        cfg::F_HISTORY_FORM,
+        cfg::F_VERSION_FORM,
+        cfg::F_DIFFERENCES_FORM,
+        cfg::F_USERS_CHOICE_FORM,
     ] {
-        push(el(name));
+        push(property(id)?);
     }
-    if xml_2_21 {
-        for name in [
-            "AuxiliaryReportForm",
-            "AuxiliaryReportVariantForm",
-            "AuxiliaryReportSettingsForm",
-            "AuxiliaryDynamicListSettingsForm",
-            "AuxiliaryDataHistoryChangeHistoryForm",
-            "AuxiliaryDataHistoryVersionDataForm",
-            "AuxiliaryDataHistoryVersionDifferencesForm",
-            "AuxiliaryCollaborationSystemUsersChoiceForm",
-        ] {
-            push(el(name));
+    for id in cfg::AUXILIARY_FORMS {
+        if xml_2_21 {
+            if shape == ConfigurationShape::V76 {
+                push(property(id)?);
+            } else {
+                push(el(id.0));
+            }
+        } else if model
+            .get(id)
+            .and_then(IrValue::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            bail!("Configuration.{} cannot be projected to XML 2.20", id.0);
         }
     }
     push(el("RequiredMobileApplicationPermissions"));
@@ -2171,6 +2158,77 @@ mod tests {
             } else {
                 assert!(render(&row).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn root_references_keep_distinct_native_slots() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty-xml-8.5.1");
+        let path = root.join("Configuration.xml");
+        let mut writer = DescriptorContext::new(&root, "2.21").unwrap();
+        let mut reader = ExportContext {
+            names: NameIndex::from_config_index(&writer.index),
+            version: "2.21".into(),
+            compat: compatibility(&writer),
+        };
+        let mut xml = fs::read_to_string(&path).unwrap();
+        let mut expected = Vec::new();
+        for (slot, tag, kind) in [
+            (22usize, "CommonSettingsStorage", "SettingsStorage"),
+            (23, "ReportsUserSettingsStorage", "SettingsStorage"),
+            (24, "ReportsVariantsStorage", "SettingsStorage"),
+            (25, "FormDataSettingsStorage", "SettingsStorage"),
+            (30, "DefaultReportForm", "CommonForm"),
+            (31, "DefaultReportVariantForm", "CommonForm"),
+            (32, "DefaultReportSettingsForm", "CommonForm"),
+            (37, "DefaultSearchForm", "CommonForm"),
+            (34, "DynamicListsUserSettingsStorage", "SettingsStorage"),
+            (55, "URLExternalDataStorage", "SettingsStorage"),
+            (35, "DefaultDynamicListSettingsForm", "CommonForm"),
+            (46, "DefaultDataHistoryChangeHistoryForm", "CommonForm"),
+            (47, "DefaultDataHistoryVersionDataForm", "CommonForm"),
+            (48, "DefaultDataHistoryVersionDifferencesForm", "CommonForm"),
+            (
+                50,
+                "DefaultCollaborationSystemUsersChoiceForm",
+                "CommonForm",
+            ),
+            (69, "AuxiliaryReportForm", "CommonForm"),
+            (70, "AuxiliaryReportVariantForm", "CommonForm"),
+            (71, "AuxiliaryReportSettingsForm", "CommonForm"),
+            (72, "AuxiliaryDynamicListSettingsForm", "CommonForm"),
+            (73, "AuxiliaryDataHistoryChangeHistoryForm", "CommonForm"),
+            (74, "AuxiliaryDataHistoryVersionDataForm", "CommonForm"),
+            (
+                75,
+                "AuxiliaryDataHistoryVersionDifferencesForm",
+                "CommonForm",
+            ),
+            (
+                76,
+                "AuxiliaryCollaborationSystemUsersChoiceForm",
+                "CommonForm",
+            ),
+        ] {
+            let id = format!("20000000-0000-4000-8000-{slot:012}");
+            let name = format!("{kind}.Target{slot}");
+            writer
+                .index
+                .external_objects
+                .insert(name.clone(), id.clone());
+            reader.names.set_name(&id, &name);
+            let element = format!("<{tag}>{name}</{tag}>");
+            xml = xml.replace(&format!("<{tag}/>"), &element);
+            expected.push((slot, id, element));
+        }
+        let bytes = compile_descriptor("Configuration", &path, xml.as_bytes(), &writer).unwrap();
+        let tree = parse_row(&bytes).unwrap();
+        let tuple = super::read_row(&tree).unwrap().tuple;
+        let output = export_descriptor("Configuration", &bytes, &reader).unwrap();
+        for (slot, id, element) in expected {
+            assert_eq!(tuple[slot].as_atom(), Some(id.as_str()));
+            assert!(output.contains(&element), "{element}");
         }
     }
 

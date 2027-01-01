@@ -653,14 +653,7 @@ fn properties_tuple(
     // default block already have their own codecs (for example DefaultRoles).
     let defaults = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
     for name in [
-        "DynamicListsUserSettingsStorage",
-        "URLExternalDataStorage",
         "DefaultReportAppearanceTemplate",
-        "DefaultDynamicListSettingsForm",
-        "DefaultDataHistoryChangeHistoryForm",
-        "DefaultDataHistoryVersionDataForm",
-        "DefaultDataHistoryVersionDifferencesForm",
-        "DefaultCollaborationSystemUsersChoiceForm",
         "RequiredMobileApplicationPermissions",
         "StandaloneConfigurationRestrictionRoles",
         "MobileApplicationURLs",
@@ -706,10 +699,6 @@ fn properties_tuple(
         }
     } else {
         use cfg::WindowMigration as Pair;
-        use ibcmd_schema::configuration_v85_projection as v85;
-        for name in v85::AUXILIARY_FORM_NAMES {
-            require_default(p, name, &[], &context.version)?;
-        }
         for (name, expected) in [
             (
                 cfg::F_WINDOWS_OPEN_VARIANT.0,
@@ -1925,13 +1914,6 @@ mod tests {
         );
         for (name, value) in [
             ("UsePurposes", "<Value>MobilePlatformApplication</Value>"),
-            ("DynamicListsUserSettingsStorage", "SettingsStorage.A"),
-            ("URLExternalDataStorage", "SettingsStorage.A"),
-            ("DefaultDynamicListSettingsForm", "CommonForm.A"),
-            ("DefaultDataHistoryChangeHistoryForm", "CommonForm.A"),
-            ("DefaultDataHistoryVersionDataForm", "CommonForm.A"),
-            ("DefaultDataHistoryVersionDifferencesForm", "CommonForm.A"),
-            ("DefaultCollaborationSystemUsersChoiceForm", "CommonForm.A"),
             ("DefaultReportAppearanceTemplate", "CommonTemplate.A"),
             (
                 "StandaloneConfigurationRestrictionRoles",
