@@ -386,9 +386,15 @@ fn full_table_flags_do_not_patch_unrelated_keys_or_the_empty_picture_string() ->
     ]);
     assert!(patch(&short, &item).is_err());
     item.scalars.remove("RefreshRequest");
-    let short = patch(&short, &item)?;
-    assert!(short.ends_with(r#",4,9,{"B",1},11,{"B",1},12,{"B",0},19,{"S","Rows.Icon"}}"#));
-    assert_eq!(at(&short, &[43])?, "{0}");
+    let patched = patch(&short, &item)?;
+    assert!(patched.ends_with(r#",4,9,{"B",1},11,{"B",1},12,{"B",0},19,{"S","Rows.Icon"}}"#));
+    assert_eq!(at(&patched, &[43])?, "{0}");
+    short.push("{1}");
+    assert!(patch(&short, &item).is_err());
+    *short.last_mut().unwrap() = "{0}";
+    assert!(patch(&short, &item)?.ends_with(r#",19,{"S","Rows.Icon"},{0}}"#));
+    short.push("{0}");
+    assert!(patch(&short, &item).is_err());
     Ok(())
 }
 

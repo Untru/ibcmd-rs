@@ -9752,12 +9752,19 @@ impl FormTableTemplateProperty {
             return None;
         }
         let count = fields.get(count_slot)?.trim().parse::<usize>().ok()?;
-        let pairs = fields.get(count_slot + 1..)?;
-        if pairs.len() != count.checked_mul(2)? || fields.len() >= FormTableSchema::BASE_FIELD_COUNT
-        {
+        if fields.len() >= FormTableSchema::BASE_FIELD_COUNT {
             return None;
         }
-        Some(pairs)
+        // A short record can retain one empty record after the counted
+        // entries. It never contributes a key or value to the bag.
+        let (pairs, tail) = fields
+            .get(count_slot + 1..)?
+            .split_at_checked(count.checked_mul(2)?)?;
+        match tail {
+            [] => Some(pairs),
+            [marker] if marker.trim() == "{0}" => Some(pairs),
+            _ => None,
+        }
     }
 
     pub const fn xml_name(self) -> &'static str {
