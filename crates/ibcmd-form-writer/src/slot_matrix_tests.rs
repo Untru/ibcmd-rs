@@ -127,6 +127,35 @@ fn list_table_stores_defaults_around_its_settings_group() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn new_settings_tables_omit_the_empty_picture_string() -> Result<()> {
+    for property in [
+        "<ViewMode>All</ViewMode>",
+        "<SettingsNamedItemDetailedRepresentation>false</SettingsNamedItemDetailedRepresentation>",
+    ] {
+        let xml = format!(
+            r#"{FORM}{BAR}<ChildItems><Table name="Probe" id="1">{PATH}{property}{}
+            </Table></ChildItems>{ATTRS}</Form>"#,
+            table_services()
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        let current = parse_form_body_plain(&body)?;
+        let previous = parse_form_body_plain(&old)?;
+        let picture = r#",19,{"S",""},"#;
+        assert!(only_child(&previous.layout)?.contains(picture));
+        assert!(!only_child(&current.layout)?.contains(picture));
+        assert_eq!(export(&current)?, export(&previous)?);
+    }
+    Ok(())
+}
+
 fn element(name: &str, value: &str) -> String {
     if let Some(attrs) = value.strip_prefix('@') {
         format!("<{name} {attrs}/>")

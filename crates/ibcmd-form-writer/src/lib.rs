@@ -5125,8 +5125,8 @@ fn form_slots_for_table_bag(item: &FormXmlChildItem) -> impl Iterator<Item = Str
 /// Measured over all 10 738 tables of ERP УХ that split: every key that is not
 /// a constant carries one XML property, and each maps every spelling and its
 /// absence to exactly one stored value. A table bound to a dynamic list
-/// carries the whole set; one bound to anything else carries key 13 when it
-/// names a `<RowFilter>`, and key 19.
+/// carries the list settings. Ordinary tables may carry an empty picture
+/// path, omitted on new 2.20 tables with explicit settings presentation.
 fn native_table_property_bag(
     item: &FormXmlChildItem,
     items: &BTreeMap<String, NativeItemTarget>,
@@ -5324,8 +5324,14 @@ fn native_table_property_bag(
                 TableBagKey::AllowGettingCurrentRowUrl.key(),
                 flag("AllowGettingCurrentRowURL", true),
             ));
-        } else {
-            bag.push(("19", "{\"S\",\"\"}".to_string()));
+        } else if !new_table
+            || (scalar("ViewMode").is_none()
+                && scalar("SettingsNamedItemDetailedRepresentation").is_none())
+        {
+            bag.push((
+                TableBagKey::PicturePathString.key(),
+                r#"{"S",""}"#.to_owned(),
+            ));
         }
     }
     Ok(bag)
