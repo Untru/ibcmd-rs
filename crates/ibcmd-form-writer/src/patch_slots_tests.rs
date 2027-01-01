@@ -102,3 +102,56 @@ fn stored_addition_is_matched_without_appending_a_compact_copy() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unresolved_appearance_keeps_the_stored_reference_and_checks_the_rest() -> Result<()> {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let tag = "InputField";
+    let mut full = write_record(&xml_item(tag, "Width", "42")?)?;
+    let picture = format!(r#"{{4,1,{{0,{uuid}}},"",-1,-1,1,0,""}}"#);
+    let font = format!("{{7,2,0,{{0,{uuid}}},1,100}}");
+    let color = format!("{{3,3,{{0,{uuid}}}}}");
+    for slot in [29, 30] {
+        replace_braced_field(&mut full, slot, &picture)?;
+    }
+    for slot in [32, 36] {
+        replace_braced_field(&mut full, slot, &font)?;
+    }
+    for slot in [31, 33, 34, 35] {
+        replace_braced_field(&mut full, slot, &color)?;
+    }
+    let xml = |name: &str| {
+        if name.ends_with("Picture") {
+            format!(
+                r#"<{name} xmlns:xr="http://v8.1c.ru/8.3/xcf/readable"><xr:Ref>CommonPicture.Icon</xr:Ref><xr:LoadTransparent>true</xr:LoadTransparent></{name}>"#
+            )
+        } else if name.ends_with("Font") {
+            format!(r#"<{name} ref="style:Custom" kind="StyleItem"/>"#)
+        } else {
+            format!("<{name}>style:Custom</{name}>")
+        }
+    };
+    for name in [
+        "HeaderPicture",
+        "FooterPicture",
+        "TitleFont",
+        "FooterFont",
+        "TitleTextColor",
+        "TitleBackColor",
+        "FooterTextColor",
+        "FooterBackColor",
+    ] {
+        let property = xml(name);
+        assert_eq!(overlay_field(&full, tag, &property, true)?, full, "{name}");
+        let empty = write_record(&xml_item(tag, "Width", "42")?)?;
+        assert!(
+            overlay_field(&empty, tag, &property, true).is_err(),
+            "{name}"
+        );
+    }
+    let changed = xml("TitleFont").replace("/>", r#" bold="true"/>"#);
+    assert!(overlay_field(&full, tag, &changed, false).is_err());
+    let changed = xml("HeaderPicture").replace("true", "false");
+    assert!(overlay_field(&full, tag, &changed, false).is_err());
+    Ok(())
+}

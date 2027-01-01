@@ -289,6 +289,29 @@ pub fn absent_table_default(wrapper: &str, short: bool, name: &str, xml: &str) -
         })
 }
 
+/// A UUID-valued style or picture, as opposed to a standard numeric
+/// reference. The second result selects the extended appearance revision.
+pub fn appearance_reference<'a>(fields: &[&'a str]) -> Option<(&'a str, bool)> {
+    match fields {
+        ["3", "3", reference]
+        | ["7", "2", _, reference, ..]
+        | ["4", "1", reference, _, _, _, _, "0", _] => Some((*reference, false)),
+        ["4", "3", reference, "3"] | ["8", "2", _, reference, ..] => Some((*reference, true)),
+        _ => None,
+    }
+}
+
+pub fn configuration_uuid<'a>(fields: &[&'a str]) -> Option<&'a str> {
+    let ["0", id] = fields else { return None };
+    uuid::Uuid::parse_str(id)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .map(|_| *id)
+}
+
+pub const TITLE_FONT: &str = "TitleFont";
+pub const TITLE_TEXT_COLOR: &str = "TitleTextColor";
+
 /// The picture marker and reference occupy a single structured member.
 pub fn picture_path(spec: &Property) -> Option<&[usize]> {
     let [marker, reference] = spec.slot_access.as_slice() else {

@@ -56,7 +56,7 @@ mod patch_slots {
         })
     }
 
-    fn values(text: &str) -> Result<Vec<&str>> {
+    pub(super) fn values(text: &str) -> Result<Vec<&str>> {
         Ok(scan_braced_fields(text, 0)?
             .into_iter()
             .map(|range| text[range].trim())
@@ -177,6 +177,93 @@ mod measured_slots {
             }
             _ => encode(item, name, spec, source)?.context("no measured encoding"),
         }
+    }
+
+    /// Without a configuration index a symbolic name cannot prove a UUID
+    /// change. Retain the opaque reference only when every other member
+    /// matches, including font overrides and picture transparency. Never
+    /// substitute that UUID into an edit.
+    pub(super) fn retained_reference(
+        item: &FormXmlChildItem,
+        name: &str,
+        old: &str,
+    ) -> Result<bool> {
+        use ibcmd_form_native as native;
+        use ibcmd_format_schema::ProfileId;
+        if !old.trim_start().starts_with('{') {
+            return Ok(false);
+        }
+        let fields = patch_slots::values(old)?;
+        let Some((reference, extended)) = form_slots::appearance_reference(&fields) else {
+            return Ok(false);
+        };
+        let Some(uuid) = form_slots::configuration_uuid(&patch_slots::values(reference)?) else {
+            return Ok(false);
+        };
+        let profile = if extended {
+            ProfileId::V8_5_1
+        } else {
+            ProfileId::V8_3_27
+        };
+        let mut unresolved = false;
+        let retain = |key: &str| {
+            unresolved = !key.trim().is_empty();
+            unresolved.then(|| uuid.to_owned())
+        };
+        let expected = if let Some(picture) = item.pictures.get(name)
+            && picture.reference.as_deref().is_some_and(|reference| {
+                reference
+                    .strip_prefix(ibcmd_format_schema::pictures::COMMON_PICTURE_PREFIX)
+                    .is_some_and(|name| !name.trim().is_empty())
+            })
+            && ibcmd_1c_vocab::standard_picture_name(uuid).is_none()
+            && picture.abs.is_none()
+            && picture.unwritable.is_empty()
+        {
+            unresolved = true;
+            Some(native::format_native_item_picture(
+                Some(uuid),
+                parse_xml_bool_text(
+                    name,
+                    picture
+                        .load_transparent
+                        .as_deref()
+                        .context("missing picture transparency")?,
+                )?,
+                picture.transparent_x.as_deref(),
+                picture.transparent_y.as_deref(),
+            ))
+        } else {
+            match form_slots::kind(name) {
+                Kind::Color | Kind::FooterBackColor => native::format_native_color_for_profile(
+                    profile,
+                    item.scalars.get(name).map(String::as_str),
+                    retain,
+                ),
+                Kind::Font | Kind::TitleFont => {
+                    let attrs = item
+                        .fonts
+                        .get(name)
+                        .or_else(|| {
+                            if form_slots::kind(name) == Kind::TitleFont {
+                                item.title_font.as_ref()
+                            } else {
+                                item.font.as_ref()
+                            }
+                        })
+                        .context("missing font")?;
+                    native::format_native_font_for_profile(profile, attrs, retain)
+                }
+                _ => return Ok(false),
+            }
+        };
+        if unresolved {
+            anyhow::ensure!(
+                expected.is_some_and(|value| one_c_values_equal_ignoring_ws(old, &value)),
+                "changed {name} requires a configuration source"
+            );
+        }
+        Ok(unresolved)
     }
 
     fn binding(item: &FormXmlChildItem, name: &str, paths: &NativeDataPaths<'_>) -> Result<String> {
@@ -369,8 +456,14 @@ mod measured_slots {
                     return Ok(());
                 } else if item.pictures.contains_key(name) {
                     let path = form_slots::picture_path(spec).context("unknown picture layout")?;
+                    let range = self.range(tag, name, path)?;
+                    if paths.source.is_none()
+                        && retained_reference(item, name, &self.text[range.clone()])?
+                    {
+                        return Ok(());
+                    }
                     (
-                        self.range(tag, name, path)?,
+                        range,
                         native_extra_picture(item, name, paths.source, assets)?,
                     )
                 } else {
@@ -387,6 +480,15 @@ mod measured_slots {
                         }
                     }
                     let range = self.range(tag, name, path)?;
+                    if paths.source.is_none()
+                        && matches!(
+                            form_slots::kind(name),
+                            Kind::Color | Kind::FooterBackColor | Kind::Font | Kind::TitleFont
+                        )
+                        && retained_reference(item, name, &self.text[range.clone()])?
+                    {
+                        return Ok(());
+                    }
                     let localized = match form_slots::kind(name) {
                         Kind::Title => Some(&item.title),
                         Kind::ToolTip => Some(&item.tooltip),
@@ -20686,6 +20788,15 @@ fn form_existing_extended_group_title_text_color(
     source: Option<&dyn MetadataSource>,
     existing: &str,
 ) -> Result<String> {
+    if source.is_none()
+        && measured_slots::retained_reference(
+            item,
+            ibcmd_schema::form_slots::TITLE_TEXT_COLOR,
+            existing,
+        )?
+    {
+        return Ok(existing.to_owned());
+    }
     let formatted = form_new_extended_group_title_text_color(item, source)?;
     let existing = existing.trim();
     let fields = scan_braced_fields(existing, 0)?;
@@ -20718,6 +20829,11 @@ fn form_existing_extended_group_title_font(
     source: Option<&dyn MetadataSource>,
     existing: &str,
 ) -> Result<String> {
+    if source.is_none()
+        && measured_slots::retained_reference(item, ibcmd_schema::form_slots::TITLE_FONT, existing)?
+    {
+        return Ok(existing.to_owned());
+    }
     let formatted = form_new_extended_group_title_font(item, source)?;
     let existing = existing.trim();
     let existing_fields = scan_braced_fields(existing, 0)?;
