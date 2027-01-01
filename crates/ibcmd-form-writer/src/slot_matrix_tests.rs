@@ -802,6 +802,34 @@ fn modern_picture_alias_follows_the_stored_bag_and_target_dialect() -> Result<()
 }
 
 #[test]
+fn modern_dimensions_use_unsigned_numbers_beyond_the_probes() -> Result<()> {
+    for (build, dialect) in [(Build::V851, "2.21"), (Build::V854, "2.22")] {
+        for (tag, name) in [("Button", "PictureHeight"), ("Table", "MaxCardHeight")] {
+            let spec = build.property(tag, name).context("missing dimension")?;
+            assert!(spec.number_probe.is_some());
+            for value in ["3", "4294967295"] {
+                modern_round_trip(dialect, tag, name, value, spec)?;
+            }
+            let source = |value| modern_xml(tag, name, &element(name, value), dialect);
+            let body = compile_native_form_body_through(source("0").as_bytes(), None, None, None)?;
+            let actual = modern_export(&parse_form_body_plain(&body)?, dialect)?;
+            assert!(
+                !actual.contains(&format!("<{name}>")),
+                "{dialect} {tag}.{name}"
+            );
+            for invalid in ["-1", "1.5", "4294967296", ""] {
+                let xml = source(invalid);
+                let error = compile_native_form_body_through(xml.as_bytes(), None, None, None)
+                    .expect_err("invalid dimension");
+                let message = format!("{error:#}");
+                assert!(message.contains(tag) && message.contains(name), "{message}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn modern_sweeps_refuse_unknown_values_and_the_rejected_row_action() {
     for dialect in ["2.21", "2.22"] {
         for (tag, name, value) in [

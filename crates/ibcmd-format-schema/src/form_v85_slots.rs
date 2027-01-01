@@ -36,14 +36,11 @@ fn measured_scalars(tag: &str) -> &'static [(&'static str, FactSource)] {
 }
 
 const FIELD_APPEARANCE: (&str, FactSource) = ("AppearanceInCard", FactSource::Item("48", 6));
-pub fn card_dimension(name: &str, value: &str) -> Option<bool> {
-    matches!(name, "MaxCardHeight" | "PictureHeight").then_some(matches!(value, "0" | "1" | "2"))
-}
 
 pub const FIELD_REVISION: &str = "48";
 pub const INPUT_TAG: &str = "InputField";
 pub const INPUT_BAG: &str = "38";
-pub const OMITTED_DIMENSION: &str = "0";
+pub const OMITTED_DIMENSION: u32 = 0;
 pub const SERVER_BEHAVIOR: &str = "OnMainServerUnavalableBehavior";
 
 pub fn scalars(tag: &str) -> impl Iterator<Item = (&'static str, FactSource)> {

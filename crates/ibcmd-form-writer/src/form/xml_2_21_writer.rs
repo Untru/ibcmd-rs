@@ -32,7 +32,6 @@ pub(super) mod slots {
     use std::borrow::Cow;
 
     use anyhow::{Result, bail};
-    use ibcmd_format_schema::form_v85_slots as rules;
     use ibcmd_schema::form_slots::{Build, Property};
 
     pub(crate) fn property(tag: &str, name: &str) -> Option<&'static Property> {
@@ -52,12 +51,15 @@ pub(super) mod slots {
         bail!("{tag}.{name} has unknown 8.5 code {code}")
     }
 
-    pub(crate) fn number(name: &str, value: &str) -> Result<bool> {
-        match rules::card_dimension(name, value) {
-            None => Ok(false),
-            Some(true) => Ok(true),
-            Some(false) => bail!("{name} has unmeasured value {value}"),
+    // A numeric probe identifies the XML type. Only enum probes supply codes.
+    pub(crate) fn number(tag: &str, name: &str, value: &str) -> Result<Option<u32>> {
+        if property(tag, name).is_some_and(|spec| spec.number_probe.is_some()) {
+            let Ok(number) = value.trim_ascii().parse::<u32>() else {
+                bail!("Form <{tag}> <{name}> requires an unsigned 32-bit integer");
+            };
+            return Ok(Some(number));
         }
+        Ok(None)
     }
 
     // Merge insertion anchors without reordering any existing siblings. The
@@ -502,15 +504,14 @@ fn apply_rules(
         let code = node
             .as_leaf()
             .ok_or_else(|| anyhow!("{tag}.{name} is not scalar"))?;
-        let value = if slots::number(name, code)? {
-            (code != rules::OMITTED_DIMENSION).then_some(code)
-        } else {
-            slots::scalar_xml(&tag, name, code)?
-        };
         for child in edits.direct_children(element, name) {
             edits.remove(child);
         }
-        if let Some(value) = value {
+        if let Some(number) = slots::number(&tag, name, code)? {
+            if number != rules::OMITTED_DIMENSION {
+                add_simple(edits, element, name, &number.to_string())?;
+            }
+        } else if let Some(value) = slots::scalar_xml(&tag, name, code)? {
             add_simple(edits, element, name, value)?;
         }
     }

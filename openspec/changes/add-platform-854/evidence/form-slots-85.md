@@ -58,7 +58,11 @@ Six earlier entries have no corresponding pair in these sweeps. They are Button.
 UsualGroup.Representation and Table.HorizontalLines, VerticalLines, UseAlternationRowColor and
 RowSelectionMode. The older measured codecs retain their scope. CheckBoxType Auto and InputField
 AutoChoiceIncomplete auto, ChoiceFoldersAndItems Auto and QuickChoice auto are observed omissions.
-The new PictureHeight and MaxCardHeight rules admit the control 0 and the measured numbers 1 and 2.
+Both modern tables have 187 numeric entries across 28 property names. None has enum
+mappings. Only Button.PictureHeight and Table.MaxCardHeight are numeric additions in
+the modern scalar rules. Their probes 1 and 2 establish numeric storage. Use the
+unsigned 32-bit dimension codec in both directions and omit the control value 0.
+The range endpoints are codec checks, outside the two native probes.
 
 The matrix checks 3,369 existing 2.20 cases and 4,611 and 4,619 isolated modern cases plus joint
 and rejection cases. It compares storage and ordered XML siblings, ignoring service identities and

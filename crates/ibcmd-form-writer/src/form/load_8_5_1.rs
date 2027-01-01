@@ -878,8 +878,8 @@ fn apply_declarative_load_rules(
             let Some(value) = take(edits, element, property)? else {
                 continue;
             };
-            let code = if slots::number(property, &value)? {
-                value
+            let code = if let Some(number) = slots::number(tag, property, &value)? {
+                number.to_string()
             } else {
                 slots::property(tag, property)
                     .and_then(|spec| spec.code(&value))
