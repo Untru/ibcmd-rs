@@ -1,11 +1,11 @@
-use ibcmd_form_schema::measured_order;
+use ibcmd_form_schema::{FormTableChild, measured_order};
 
 mod measurement_checks {
     //! Requirements travel with the decoded control tree until the target
     //! dialect has finished adding, replacing and removing properties.
     use super::{
         BTreeMap, FormAutoCommandBar, FormChildItem, FormChildItemDisplayImportanceSchema,
-        FormFieldSchema, FormSchemaWriteError, measured_slots::Value,
+        FormFieldSchema, FormSchemaWriteError, FormTableSchema, measured_slots::Value,
     };
     use quick_xml::{Reader, events::Event};
     use std::collections::VecDeque;
@@ -63,7 +63,7 @@ mod measurement_checks {
                     _ => {}
                 }
             }
-            let gantt_table = id == "0" && tag == "Table";
+            let gantt_table = id == FormTableSchema::ZERO_ID && tag == FormTableSchema::XML_TAG;
             if !gantt_table && missing.is_empty() {
                 return Ok(());
             }
@@ -160,7 +160,9 @@ mod measurement_checks {
                         } else if let Some(id) = element.try_get_attribute("id").map_err(invalid)? {
                             let id = std::str::from_utf8(&id.value)
                                 .map_err(|_| FormSchemaWriteError::InvalidControlXml)?;
-                            if id == "0" && tag == b"Table" {
+                            if id == FormTableSchema::ZERO_ID
+                                && tag == FormTableSchema::XML_TAG.as_bytes()
+                            {
                                 control = self.gantt_tables.pop_front();
                             } else if let Some(expected) = self.by_id.get(id)
                                 && (expected.tag.as_bytes() == tag
@@ -940,7 +942,7 @@ fn renumber_form_zero_item_ids(
 
     impl<'a> Numbering<'a> {
         fn visit(&mut self, id: &'a mut String, table: bool) {
-            if id == "0" && !table {
+            if id.as_str() == FormTableSchema::ZERO_ID && !table {
                 self.pending.push(id);
             } else if let Ok(value) = id.parse::<u64>() {
                 self.highest = self.highest.max(value);
@@ -948,22 +950,21 @@ fn renumber_form_zero_item_ids(
         }
 
         fn item(&mut self, item: &'a mut FormChildItem) {
-            self.visit(&mut item.id, item.tag == "Table");
+            let table = item.tag == FormTableSchema::XML_TAG;
+            self.visit(&mut item.id, table);
             // Match the writer's service order without reordering the tree.
             // Only tables and their additions can have zero-id children.
-            if (item.tag == "Table" || item.tag.ends_with("Addition"))
-                && item.child_items.iter().any(|child| child.id == "0")
+            if (table || FormTableChild::of(item.tag) == FormTableChild::Addition)
+                && item
+                    .child_items
+                    .iter()
+                    .any(|child| child.id == FormTableSchema::ZERO_ID)
             {
                 let mut children: Vec<_> = item.child_items.iter_mut().collect();
-                children.sort_by_key(|child| match child.tag {
-                    "ContextMenu" => 0,
-                    "AutoCommandBar" => 1,
-                    tag if is_form_table_service_child_item(tag) => 2,
-                    _ => 3,
-                });
+                children.sort_by_key(|child| FormTableChild::of(child.tag));
                 let mut children = children.into_iter().peekable();
-                while let Some(child) =
-                    children.next_if(|child| matches!(child.tag, "ContextMenu" | "AutoCommandBar"))
+                while let Some(child) = children
+                    .next_if(|child| FormTableChild::of(child.tag) < FormTableChild::Addition)
                 {
                     self.item(child);
                 }
@@ -18502,17 +18503,6 @@ pub(super) fn append_form_child_items_by_tag(
         }
         child_items.push(item);
     }
-}
-
-pub(super) fn is_form_table_service_child_item(tag: &str) -> bool {
-    matches!(
-        tag,
-        "ContextMenu"
-            | "AutoCommandBar"
-            | "SearchStringAddition"
-            | "ViewStatusAddition"
-            | "SearchControlAddition"
-    )
 }
 
 #[allow(
@@ -37871,18 +37861,11 @@ pub(super) fn format_form_child_item_xml(
         let mut addition_children = Vec::new();
         let mut regular_children = Vec::new();
         for child in &item.child_items {
-            match child.tag {
-                "ContextMenu" => context_menu_children.push(child.clone()),
-                "AutoCommandBar" => auto_command_bar_children.push(child.clone()),
-                "SearchStringAddition" | "ViewStatusAddition" | "SearchControlAddition" => {
-                    addition_children.push(child.clone())
-                }
-                _ if is_form_table_service_child_item(child.tag) => {
-                    addition_children.push(child.clone())
-                }
-                _ => {
-                    regular_children.push(child.clone());
-                }
+            match FormTableChild::of(child.tag) {
+                FormTableChild::ContextMenu => context_menu_children.push(child.clone()),
+                FormTableChild::AutoCommandBar => auto_command_bar_children.push(child.clone()),
+                FormTableChild::Addition => addition_children.push(child.clone()),
+                FormTableChild::Regular => regular_children.push(child.clone()),
             }
         }
         for child in &context_menu_children {
