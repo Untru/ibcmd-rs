@@ -5173,6 +5173,34 @@ fn form_slots_for_table_bag(item: &FormXmlChildItem) -> impl Iterator<Item = Str
     })
 }
 
+fn directly_bound_record_set(item: &FormXmlChildItem, attributes: &[FormXmlAttribute]) -> bool {
+    use ibcmd_schema::{
+        GeneratedMetadataOwnerFamily as Family, GeneratedMetadataOwnerRole as Role,
+    };
+
+    let Some(path) = item.data_path.as_deref() else {
+        return false;
+    };
+    let mut matches = attributes.iter().filter(|attr| attr.name == path.trim());
+    let Some(attr) = matches.next() else {
+        return false;
+    };
+    let [ty] = attr.types.as_slice() else {
+        return false;
+    };
+    matches.next().is_none()
+        && attr.type_sets.is_empty()
+        && ibcmd_schema::parse_generated_metadata_owner(ty).is_some_and(|owner| {
+            owner.role() == Role::RecordSet
+                && matches!(
+                    owner.family(),
+                    Family::InformationRegister
+                        | Family::AccountingRegister
+                        | Family::AccumulationRegister
+                )
+        })
+}
+
 /// The keyed property bag of a `{55,…}` table record.
 ///
 /// Measured over all 10 738 tables of ERP УХ that split: every key that is not
@@ -5383,7 +5411,10 @@ fn native_table_property_bag(
                 || scalar("SettingsNamedItemDetailedRepresentation").is_some();
             let omit_picture = match table_defaults {
                 Some(true) => {
-                    settings && item.data_path.as_deref().is_some_and(|p| p.contains('.'))
+                    (settings && item.data_path.as_deref().is_some_and(|p| p.contains('.')))
+                        || (item.row_filter_nil == Some(true)
+                            && bag.len() == 1
+                            && directly_bound_record_set(item, attributes))
                 }
                 Some(false) => {
                     settings
@@ -28998,6 +29029,42 @@ mod tests {
         ]);
 
         assert!(form_item_asset_test_owners(&text).is_empty());
+    }
+
+    #[test]
+    fn active_register_table_retains_only_its_row_filter() -> anyhow::Result<()> {
+        for (ty, picture) in [
+            ("cfg:InformationRegisterRecordSet.Probe", false),
+            ("cfg:AccumulationRegisterRecordSet.Probe", false),
+            ("cfg:AccountingRegisterRecordSet.Probe", false),
+            ("v8:ValueTable", true),
+        ] {
+            let xml = format!(
+                r#"{FORM_XML_HEAD}<ChildItems><Table name="View" id="1">
+                <DataPath>Rows</DataPath><RowFilter xsi:nil="true"/>
+                <Events><Event name="Selection">Choose</Event></Events>
+                </Table></ChildItems><Attributes><Attribute name="Rows" id="2">
+                <Type><v8:Type>{ty}</v8:Type></Type></Attribute></Attributes></Form>"#
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let item = &props.child_items[0];
+            let target = super::NativeItemTarget {
+                tag: item.tag.clone(),
+                id: item.id.clone(),
+                fresh_table_defaults: Some(!item.events.is_empty()),
+                dynamic_list: false,
+                main_table_kind: None,
+                data_path: item.data_path.clone(),
+            };
+            let items = std::collections::BTreeMap::from([(item.name.clone(), target)]);
+            let bag = super::native_table_property_bag(item, &items, &props.attributes)?;
+            assert!(bag.contains(&("13", r#"{"U"}"#.to_owned())));
+            assert_eq!(bag.iter().any(|(key, _)| *key == "19"), picture);
+            let patch =
+                super::native_table_property_bag(item, &Default::default(), &props.attributes)?;
+            assert!(patch.iter().any(|(key, _)| *key == "19"));
+        }
+        Ok(())
     }
 
     #[test]
