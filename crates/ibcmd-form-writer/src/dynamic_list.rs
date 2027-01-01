@@ -1218,6 +1218,15 @@ pub(crate) mod automatic {
     }
 
     pub(crate) fn table_fields(xml: &str, kind: &str, name: &str) -> Option<BTreeSet<String>> {
+        table_fields_for_search(xml, kind, name, false)
+    }
+
+    pub(super) fn table_fields_for_search(
+        xml: &str,
+        kind: &str,
+        name: &str,
+        plain_settings: bool,
+    ) -> Option<BTreeSet<String>> {
         let table = object(xml, kind)?;
         let props = children(&table, "Properties")?;
         if scalar(&props, "Name")? != name {
@@ -1245,18 +1254,28 @@ pub(crate) mod automatic {
                     "Ref",
                 ]
             }
-            DOCUMENT if scalar(&props, "NumberLength")?.parse::<u32>().ok()? > 0 => &[
-                "Date",
-                DELETION_MARK,
-                "Number",
-                "PointInTime",
-                "Posted",
-                "Ref",
-            ],
-            schema::REGISTER if scalar(&props, "WriteMode")? == schema::INDEPENDENT => {
+            DOCUMENT => match scalar(&props, "NumberLength")?.parse::<u32>().ok()? {
+                0 if plain_settings => &["Date", DELETION_MARK, "PointInTime", "Posted", "Ref"],
+                0 => return None,
+                _ => &[
+                    "Date",
+                    DELETION_MARK,
+                    "Number",
+                    "PointInTime",
+                    "Posted",
+                    "Ref",
+                ],
+            },
+            schema::REGISTER => {
                 let period = scalar(&props, "InformationRegisterPeriodicity")?;
                 declared.periodical = Some(schema::register_period(&period)?);
-                &["Period"]
+                match scalar(&props, "WriteMode")?.as_str() {
+                    schema::INDEPENDENT => &["Period"],
+                    schema::RECORDER_SUBORDINATE if plain_settings && period == schema::SECOND => {
+                        &["Active", "LineNumber", "Period", "Recorder"]
+                    }
+                    _ => return None,
+                }
             }
             _ => return None,
         };
@@ -1432,7 +1451,9 @@ pub(crate) mod available {
     use ibcmd_form_schema::automatic_list as schema;
     use ibcmd_metadata_source::MetadataSource;
 
-    use super::automatic::{children, extend_common_fields, identifier, object, table_fields};
+    use super::automatic::{
+        children, extend_common_fields, identifier, object, table_fields_for_search,
+    };
     use super::{
         CATALOG, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, FieldMap, ListPath, XmlChildren,
         direct_children, element, inner_of, pseudo_id, scalar, settings_inner,
@@ -1730,7 +1751,7 @@ pub(crate) mod available {
                 return None;
             }
             let (kind, name) = table.split_once('.')?;
-            let mut fields = table_fields(xml, kind, name)?;
+            let mut fields = table_fields_for_search(xml, kind, name, decl.calculated.is_empty())?;
             extend_common_fields(source, &table, &mut fields)?;
             (fields, Some(false))
         };

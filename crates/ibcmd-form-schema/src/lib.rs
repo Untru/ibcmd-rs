@@ -12862,6 +12862,8 @@ pub mod automatic_list {
     pub const REGISTER: &str = "InformationRegister";
     pub const RUSSIAN_SCRIPT: &str = "Russian";
     pub const INDEPENDENT: &str = "Independent";
+    pub const RECORDER_SUBORDINATE: &str = "RecorderSubordinate";
+    pub const SECOND: &str = "Second";
     pub const SLICE_LAST: &str = "SliceLast";
     pub const STAR: &str = "*";
     pub const SECTION: &str = "TabularSection";

@@ -374,3 +374,32 @@ fn a_query_only_union_binds_by_the_first_result_names() {
     assert!(fields(&text.replace(" КАК Код", "")).is_none());
     assert!(fields(&format!("{text}; {text}")).is_none());
 }
+
+#[test]
+fn automatic_search_accounts_for_number_length_and_recorder_fields() {
+    use super::automatic::table_fields_for_search;
+
+    let doc = "<MetaDataObject><Document><Properties><Name>Doc</Name>\
+               <NumberLength>0</NumberLength></Properties><ChildObjects/></Document></MetaDataObject>";
+    let search = |xml: &str| table_fields_for_search(xml, DOCUMENT, "Doc", true);
+    assert_eq!(
+        search(doc).unwrap(),
+        BTreeSet::from(["Date", "DeletionMark", "PointInTime", "Posted", "Ref"].map(String::from))
+    );
+    assert!(search(&doc.replace(">0<", ">?<")).is_none());
+
+    let xml = "<MetaDataObject><InformationRegister><Properties><Name>Rates</Name>\
+               <WriteMode>RecorderSubordinate</WriteMode>\
+               <InformationRegisterPeriodicity>Second</InformationRegisterPeriodicity>\
+               </Properties><ChildObjects><Resource><Properties><Name>Price</Name></Properties>\
+               </Resource></ChildObjects></InformationRegister></MetaDataObject>";
+    let search = |xml: &str| table_fields_for_search(xml, "InformationRegister", "Rates", true);
+    let fields = search(xml).unwrap();
+    let paths =
+        ["Rows.Price", "Rows.Recorder"].map(|s| (false, parse_list_path(s, "Rows", &[]).unwrap()));
+    let map = FieldMap::from_query_fields(fields, &paths).unwrap();
+    assert_eq!(map.required_id(&paths[0].1).as_deref(), Some("4"));
+    assert_eq!(map.required_id(&paths[1].1).as_deref(), Some("8"));
+    assert!(search(&xml.replace("Second", "RecorderPosition")).is_none());
+    assert!(search(&xml.replace("RecorderSubordinate", "Unknown")).is_none());
+}
