@@ -809,6 +809,22 @@ fn unmeasured_create_apply_refuses_before_creation_and_reset_clears_a_classic_st
     assert!(read(&db, ConfigHead::Main).pending);
 }
 
+fn create_classic_854(db: &Path, tree: &Path) {
+    ok(&Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "infobase",
+            "create",
+            "--platform=8.5.4",
+            "--locale=en_US",
+            "--no-prompt",
+        ])
+        .arg(db_path(db))
+        .arg(format!("--import={}", tree.display()))
+        .args(["--apply", "--force"])
+        .output()
+        .unwrap());
+}
+
 #[test]
 fn classic_80501_create_and_module_edit_apply_with_the_same_version() {
     use ibcmd_metadata_model::metadata_model::root::export::stored_shape_and_v79;
@@ -822,19 +838,7 @@ fn classic_80501_create_and_module_edit_apply_with_the_same_version() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
-    ok(&Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
-        .args([
-            "infobase",
-            "create",
-            "--platform=8.5.4",
-            "--locale=en_US",
-            "--no-prompt",
-        ])
-        .arg(db_path(&db))
-        .arg(format!("--import={}", tree.display()))
-        .args(["--apply", "--force"])
-        .output()
-        .unwrap());
+    create_classic_854(&db, &tree);
     let applied = tiny(&db);
     let owner = parse_root_plain(&applied["root"])
         .unwrap()
@@ -866,6 +870,81 @@ fn classic_80501_create_and_module_edit_apply_with_the_same_version() {
     assert_eq!(updated[&owner], applied[&owner]);
     assert_eq!(updated["version"], applied["version"]);
     assert_ne!(updated["versions"], applied["versions"]);
+}
+
+#[test]
+fn selected_older_owner_names_the_file_and_both_dialects_before_staging() {
+    let dir = common::temp_dir("storage-854-selected-dialect");
+    let db = dir.join("ib");
+    let tree = fixtures().join("tiny-xml");
+    create_classic_854(&db, &tree);
+    let before = common::files(&db);
+    let result = command(&db, &["import", "files", "--platform=8.5.4"])
+        .arg("--base-dir")
+        .arg(&tree)
+        .arg("CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    for expected in ["ФайловаяБазаПроверка.xml", "2.21", "2.22", "--platform"] {
+        assert!(error.contains(expected), "{error}");
+    }
+    assert!(before == common::files(&db));
+}
+
+#[test]
+fn earlier_configuration_version_edits_patch_the_v79_descriptor() {
+    use ibcmd_metadata_model::metadata_model::root::export::stored_shape_and_v79;
+    use ibcmd_restructure::{brace::parse_row_strict, configuration_service::parse_root_plain};
+
+    for (platform, dialect) in [("8.3.27", "2.20"), ("8.5.1", "2.21")] {
+        let dir = common::temp_dir("storage-854-root-edit");
+        let db = dir.join("ib");
+        let (_source, tree) = export_empty(platform, "en");
+        create_classic_854(&db, &tree);
+        let before = tiny(&db);
+        let owner = parse_root_plain(&before["root"])
+            .unwrap()
+            .configuration_uuid;
+        let v79 = |rows: &Values| {
+            let descriptor = parse_row_strict(&rows[&owner]).unwrap();
+            stored_shape_and_v79(&descriptor).unwrap().1
+        };
+        assert!(v79(&before));
+        let root = tree.join("Configuration.xml");
+        let xml = fs::read_to_string(&root).unwrap();
+        assert!(xml.contains("<Version/>"));
+        fs::write(
+            root,
+            xml.replace("<Version/>", "<Version>1.2.3.4</Version>"),
+        )
+        .unwrap();
+        let report = dir.canonicalize().unwrap().join("patch.json");
+        ok(&command(&db, &["import", "--platform=8.5.4"])
+            .arg("--report")
+            .arg(&report)
+            .arg(&tree)
+            .output()
+            .unwrap());
+        let import: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        assert_eq!(import["stage_mode"], "patch");
+        assert_eq!(import["source_version"], dialect);
+        ok(&command(&db, &["apply", "--force", "--platform=8.5.4"])
+            .output()
+            .unwrap());
+        let after = tiny(&db);
+        assert!(v79(&after));
+        assert_ne!(after[&owner], before[&owner]);
+        assert_eq!(after["version"], before["version"]);
+        let out = dir.join("export");
+        ok(&command(&db, &["export", "--platform=8.5.4"])
+            .arg(&out)
+            .output()
+            .unwrap());
+        let exported = fs::read_to_string(out.join("Configuration.xml")).unwrap();
+        assert!(exported.contains("<Version>1.2.3.4</Version>"));
+    }
 }
 
 #[test]

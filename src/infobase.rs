@@ -237,6 +237,18 @@ impl ConnectionConfig {
         })
     }
 
+    /// A source dialect override cannot downgrade the 8.5.4 descriptor.
+    pub(crate) fn import_writer_version(
+        &self,
+        selected: InfobaseConfigSourceVersion,
+    ) -> Result<InfobaseConfigSourceVersion> {
+        if self.file_infobase.is_some() && self.targets_file_854()? {
+            Ok(InfobaseConfigSourceVersion::V2_22)
+        } else {
+            Ok(selected)
+        }
+    }
+
     /// A JSON profile may select an older XML dialect for a newer database.
     /// The storage restrictions still apply to that physical release.
     pub(crate) fn targets_file_854(&self) -> Result<bool> {
@@ -1448,7 +1460,9 @@ fn settle_held_extension_platform(
     Ok(())
 }
 
-fn check_import_tree(
+// A newer file writer says nothing about the source's spelling. Whole-tree
+// import resolves that separately before compiling or comparing the base.
+fn settle_import_tree(
     config: &ConnectionConfig,
     platform: PlatformSpec,
     source_root: &Path,
@@ -1462,7 +1476,9 @@ fn check_import_tree(
     {
         return Ok(());
     }
-    crate::settings::commands::check_tree(platform, source_root, &config.db_name)
+    crate::settings::commands::check_tree(platform, source_root, &config.db_name)?;
+    crate::platform::note_export_platform(platform);
+    Ok(())
 }
 
 /// The XML version the command line and `--settings` left open, from the
@@ -1550,15 +1566,21 @@ fn settle_platform(
             crate::platform::clear_export_platform();
             if let Some(platform) = request.platform {
                 let source_root = absolute_path(source_dir)?;
-                check_import_tree(config, platform, &source_root)?;
-                crate::platform::note_export_platform(platform);
-                return Ok(());
+                return settle_import_tree(config, platform, &source_root);
             }
             if config.xml_version_given {
                 if let Some(build) = config.legacy_adapter.version_axes().platform_build() {
-                    crate::platform::note_export_platform(crate::platform::parse(
-                        &build.to_string(),
-                    )?);
+                    let platform = crate::platform::parse(&build.to_string())?;
+                    if config.file_infobase.is_some()
+                        && platform.xml_version() == InfobaseConfigSourceVersion::V2_22
+                    {
+                        if config.legacy_source_version()? != platform.xml_version() {
+                            return Ok(());
+                        }
+                        let source_root = absolute_path(source_dir)?;
+                        return settle_import_tree(config, platform, &source_root);
+                    }
+                    crate::platform::note_export_platform(platform);
                 }
                 return Ok(());
             }
@@ -1575,9 +1597,14 @@ fn settle_platform(
             // Configuration.xml to say it: each file is read in the format
             // it declares, as before the settings existed.
             if resolved.source != SettingSource::Default {
-                check_import_tree(config, resolved.value, &source_root)?;
-                if !matches!(resolved.source, SettingSource::SourceTree { .. }) {
-                    crate::platform::note_export_platform(resolved.value);
+                if matches!(resolved.source, SettingSource::SourceTree { .. }) {
+                    crate::settings::commands::check_tree(
+                        resolved.value,
+                        &source_root,
+                        &config.db_name,
+                    )?;
+                } else {
+                    settle_import_tree(config, resolved.value, &source_root)?;
                 }
                 config.legacy_adapter = adapter_for(resolved.value.xml_version())?;
                 config.xml_version_given = true;
@@ -2719,6 +2746,22 @@ mod tests {
                 assert!(resolve_connection_with(request, &load).is_err());
             }
         }
+        let settings = scratch.join("settings.json");
+        fs::write(
+            &settings,
+            r#"{"platform-version":"8.5.4.2072","source-version":"2.21"}"#,
+        )
+        .unwrap();
+        request.settings = Some(&settings);
+        write_tree("2.21");
+        let config = resolve_connection_with(request, &load).unwrap();
+        let selected = config.legacy_source_version().unwrap();
+        assert_eq!(selected, InfobaseConfigSourceVersion::V2_21);
+        assert_eq!(
+            config.import_writer_version(selected).unwrap(),
+            InfobaseConfigSourceVersion::V2_22
+        );
+        request.settings = None;
         request.platform = Some(crate::platform::parse("8.5.1").unwrap());
         write_tree("2.22");
         assert!(resolve_connection_with(request, &load).is_err());

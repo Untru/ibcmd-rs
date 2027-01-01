@@ -18,6 +18,9 @@ use ibcmd_filedb::{
 use ibcmd_restructure::configuration_service::{
     CompatibilityMode, ConfigurationVersion, inflate_complete_row_bounded, parse_version_plain,
 };
+use ibcmd_schema::dcs_picture_values::{
+    EmptyPictureSpelling, empty_readable_value, empty_stored_value,
+};
 
 use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImportVerify};
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_path};
@@ -179,6 +182,75 @@ pub(crate) fn require_classic_xml(root: &Path) -> Result<u32> {
     Ok(facts.compatibility)
 }
 
+/// XML 2.21 alone does not distinguish the two measured DCS writers. Read
+/// only canonical empty settings values, never named pictures or XML text.
+/// The compiler and both verification exports must share one spelling.
+fn source_picture_spelling(root: &Path) -> Result<Option<EmptyPictureSpelling>> {
+    use ibcmd_schema::dcs_picture_values::VALUE_TAG;
+    use quick_xml::{NsReader, events::Event, name::ResolveResult};
+
+    const SCHEMA: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/schema";
+    const CORE: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/core";
+    let stored = empty_stored_value();
+    let mut spelling = None;
+    for path in crate::source_listing::walk(root).files {
+        if !path.ends_with("Ext/Template.xml") {
+            continue;
+        }
+        crate::cancel::check()?;
+        let file = fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let mut reader = NsReader::from_reader(std::io::BufReader::new(file));
+        let mut buffer = Vec::new();
+        let mut depth = 0usize;
+        loop {
+            buffer.clear();
+            let (namespace, event) = reader
+                .read_resolved_event_into(&mut buffer)
+                .with_context(|| format!("read {}", path.display()))?;
+            match event {
+                Event::Start(tag) => {
+                    if depth == 0
+                        && (tag.local_name().as_ref() != b"DataCompositionSchema"
+                            || !matches!(namespace, ResolveResult::Bound(ns) if ns.as_ref() == SCHEMA))
+                    {
+                        break;
+                    }
+                    depth += 1;
+                }
+                Event::End(_) => {
+                    depth = depth.checked_sub(1).context("unmatched template end tag")?;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Event::Empty(_) if depth == 0 => break,
+                Event::Empty(tag)
+                    if tag.name().as_ref() == VALUE_TAG.as_bytes()
+                        && matches!(namespace, ResolveResult::Bound(ns) if ns.as_ref() == CORE) =>
+                {
+                    let value = format!("<{}/>\r\n", std::str::from_utf8(&tag)?);
+                    let found = if value == stored {
+                        EmptyPictureSpelling::Stored
+                    } else if value == empty_readable_value(depth + 1) {
+                        EmptyPictureSpelling::Readable
+                    } else {
+                        continue;
+                    };
+                    ensure!(
+                        spelling.is_none_or(|previous| previous == found),
+                        "{}: conflicting XML 2.21 empty DCS picture spellings",
+                        path.display()
+                    );
+                    spelling = Some(found);
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+    Ok(spelling)
+}
+
 pub(crate) fn import(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
@@ -191,17 +263,37 @@ pub(crate) fn import(
         .file_infobase
         .as_deref()
         .ok_or_else(|| anyhow!("no file infobase"))?;
-    let (source_root, writer_version) = import_source(config, args)?;
-    // A new 8.5.4 descriptor uses V79 even for an earlier XML tree. The
-    // overlay and the verification export must read that tree's dialect.
+    let (source_root, selected_version) = import_source(config, args)?;
+    // A JSON profile can explicitly select older XML for an 8.5.4 base.
+    // New descriptors still use V79. Only the overlay and verification
+    // export use the source dialect.
+    let writer_version = config.import_writer_version(selected_version)?;
     let source_version = if writer_version == InfobaseConfigSourceVersion::V2_22 {
-        crate::settings::source_tree_platform(&source_root)?
+        let declared = crate::settings::source_tree_platform(&source_root)?
             .context("Configuration.xml declares no source version")?
             .value
-            .xml_version()
+            .xml_version();
+        ensure!(
+            selected_version == writer_version || selected_version == declared,
+            "Configuration.xml is XML {}, but the selected source dialect is {}",
+            declared.as_str(),
+            selected_version.as_str()
+        );
+        declared
     } else {
-        writer_version
+        selected_version
     };
+    if source_version != writer_version {
+        // Unprofiled exports use readable empty pictures and no 8.5.4 button
+        // default. The 8.5.1 release profile retains the stored spelling.
+        crate::platform::clear_export_platform();
+        if source_version == InfobaseConfigSourceVersion::V2_21
+            && source_picture_spelling(&source_root)? == Some(EmptyPictureSpelling::Stored)
+        {
+            let release = crate::platform::for_xml_version(source_version)?;
+            crate::platform::note_export_platform(release);
+        }
+    }
     // The lock is taken before the tree is compiled and held until the stage
     // is written: an open infobase is refused at once, and nothing changes
     // CONFIG between the read the stage is built on and the write.
@@ -307,7 +399,7 @@ pub(crate) fn import(
     Ok(report)
 }
 
-/// The source tree and the XML dialect selected for new descriptors.
+/// The source tree and the selected XML dialect.
 pub(crate) fn import_source(
     config: &ConnectionConfig,
     args: &InfobaseConfigImportArgs,
@@ -1032,6 +1124,43 @@ fn tree_configuration_facts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_pictures_distinguish_the_two_xml_221_spellings() {
+        let scratch = crate::test_scratch::TestScratch::new("file-source-pictures");
+        let root = scratch.join("CommonTemplates/Example/Ext");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("Template.xml");
+        let write = |values: &str| {
+            fs::write(
+                &path,
+                format!(
+                    r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"
+                    xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core"
+                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                    xmlns:v8ui="http://v8.1c.ru/8.1/data/ui">
+{values}</DataCompositionSchema>"#
+                ),
+            )
+            .unwrap();
+        };
+        let stored = empty_stored_value();
+        let readable = empty_readable_value(2);
+        write(r#"<dcscor:value xsi:type="v8ui:Picture" ref="v8ui:Information"/>"#);
+        assert_eq!(source_picture_spelling(&scratch).unwrap(), None);
+        write(&stored);
+        assert_eq!(
+            source_picture_spelling(&scratch).unwrap(),
+            Some(EmptyPictureSpelling::Stored)
+        );
+        write(&readable);
+        assert_eq!(
+            source_picture_spelling(&scratch).unwrap(),
+            Some(EmptyPictureSpelling::Readable)
+        );
+        write(&(stored + &readable));
+        assert!(source_picture_spelling(&scratch).is_err());
+    }
 
     #[test]
     fn classic_854_warns_when_apply_will_refuse_a_mode_change() {
