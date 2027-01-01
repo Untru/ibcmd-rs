@@ -15978,23 +15978,29 @@ fn writes_role_rights_to_source_layout() {
     let configuration_uuid = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
     let web_service_uuid = "99999999-9999-4999-9999-999999999999";
     let operation_uuid = "88888888-8888-4888-8888-888888888888";
-    // The root declares the role that owns the rights. The other descriptors
-    // below supply only the reference names used inside the rights body.
     use ibcmd_metadata_model::metadata_model::{
         DescriptorContext, compile_descriptor, index::ObjectEntry,
     };
     let mut context = DescriptorContext::standalone("2.20");
     let role_path = Path::new("Roles/Editor.xml");
-    context.index.objects.insert(
-        "Role.Editor".into(),
-        ObjectEntry {
-            kind: "Role".into(),
-            name: "Editor".into(),
-            uuid: role_uuid.into(),
-            full_name: "Role.Editor".into(),
-            path: role_path.into(),
-        },
-    );
+    for (kind, name, uuid) in [
+        ("Role", "Editor", role_uuid),
+        ("Catalog", "Products", catalog_uuid),
+        ("InformationRegister", "Prices", register_uuid),
+        ("WebService", "RemoteApi", web_service_uuid),
+    ] {
+        let full_name = format!("{kind}.{name}");
+        context.index.objects.insert(
+            full_name.clone(),
+            ObjectEntry {
+                kind: kind.into(),
+                name: name.into(),
+                uuid: uuid.into(),
+                full_name,
+                path: PathBuf::from(format!("{kind}s/{name}.xml")),
+            },
+        );
+    }
     let role_xml = format!(
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
         <Role uuid="{role_uuid}"><Properties><Name>Editor</Name><Synonym/><Comment/>
@@ -16007,7 +16013,9 @@ fn writes_role_rights_to_source_layout() {
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
         <Configuration uuid="{configuration_uuid}"><Properties><Name>DemoApp</Name>
         <CompatibilityMode>Version8_3_27</CompatibilityMode></Properties>
-        <ChildObjects><Role>Editor</Role></ChildObjects></Configuration></MetaDataObject>"#
+        <ChildObjects><Role>Editor</Role><WebService>RemoteApi</WebService>
+        <Catalog>Products</Catalog><InformationRegister>Prices</InformationRegister>
+        </ChildObjects></Configuration></MetaDataObject>"#
     );
     let configuration = compile_descriptor(
         "Configuration",
@@ -16029,12 +16037,25 @@ fn writes_role_rights_to_source_layout() {
             )
             .as_bytes(),
         );
+    use ibcmd_format_schema::web_service::{
+        WEB_OPERATIONS_COLLECTION_ID, WEB_PARAMETERS_COLLECTION_ID,
+    };
+    let header = |id: &str, name: &str| {
+        format!(
+            r#"{{3,{{1,0,{id}}},"{name}",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+        )
+    };
+    let service = header(web_service_uuid, "RemoteApi");
+    let operation = header(operation_uuid, "Ping");
     let web_service_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{4,\"http://example.com/svc\",\r\n{{3,\r\n{{1,0,{web_service_uuid}}},\"RemoteApi\",{{1,\"en\",\"Remote api\"}},\"\"}},{{0,0}},\"RemoteApi.1cws\",{{0}},0,20}},1,\r\n{{11111111-1111-4111-8111-111111111111,1,\r\n{{\r\n{{1,\r\n{{3,\r\n{{1,0,{operation_uuid}}},\"Ping\",{{1,\"en\",\"Ping\"}},\"\"}},{{0,\"http://www.w3.org/2001/XMLSchema\",\"boolean\"}},0,0,\"Ping\",1}},1,\r\n{{22222222-2222-4222-8222-222222222222,0}}\r\n}}\r\n}}\r\n}}\r\n}}"
-            )
-            .as_bytes(),
-        );
+        format!(
+            r#"{{1,{{4,"http://example.com/svc",{service},{{0,0}},"RemoteApi.1cws",{{0}},0,20}},1,
+            {{{WEB_OPERATIONS_COLLECTION_ID},1,
+            {{{{1,{operation},{{0,"http://www.w3.org/2001/XMLSchema","boolean"}},0,0,"Ping",1}},1,
+            {{{WEB_PARAMETERS_COLLECTION_ID},0}}}}}}}}"#
+        )
+        .as_bytes(),
+    );
     let rights_text = r##"{10,{4,
 {{1,@catalog_uuid@,0,0},{0,1c87578f-9e09-4ec0-a991-5629c87b1588,1,33200740-82b0-4de7-8556-d3fb25ca4328,0,aa6448f2-be0f-42ea-ba26-1af7f52b5b65,0}},
 {{1,@configuration_uuid@,0,0},{0,3c00c6ee-844e-4620-85e4-671e72f114d9,0,d8682bbb-7800-4aa0-8590-d3cb11fe2a29,0}},

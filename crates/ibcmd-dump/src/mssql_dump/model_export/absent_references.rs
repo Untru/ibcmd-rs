@@ -208,6 +208,50 @@ fn saved_form_uses_the_unchanged_current_owner() -> Result<()> {
 }
 
 #[test]
+fn stored_catalog_removed_from_the_roster_exports_as_a_uuid() -> Result<()> {
+    for (version, profile) in DIALECTS {
+        let rows = vec![
+            configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?,
+            subsystem(profile, &[CATALOG])?,
+            catalog_row(profile, &object(Kind::Catalog, profile, CATALOG, "Items")?)?,
+        ];
+        let out = TestScratch::new("removed-catalog");
+        dump_full_rows(&out, rows, version)?;
+        let xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
+        assert!(xml.contains(&raw_member(CATALOG)), "{xml}");
+        assert!(!out.join("Catalogs/Items.xml").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn uncertain_ownership_keeps_legacy_catalog_names_and_types() -> Result<()> {
+    let (version, profile) = DIALECTS[0];
+    let rows = [
+        configuration(version, &[("DataProcessor", "Missing", OTHER)])?,
+        catalog_row(profile, &object(Kind::Catalog, profile, CATALOG, "Items")?)?,
+    ];
+    let (audit, inputs) = audit_for_model(&rows, true);
+    let plan = ModelPlan::from_inputs(&rows, &audit.rows, version, false, inputs);
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    assert!(orphans.uncertainty_for(CATALOG).is_some());
+    let sources = eds_export::SourceRows::new(&audit.rows, None).with_orphans(&orphans);
+    let objects = build_metadata_object_reference_indexes_with_children(
+        &sources,
+        &child_references_by_row(&audit.rows),
+        &plan.inputs,
+        None,
+    );
+    assert_eq!(objects.references[CATALOG], "Catalog.Items");
+    let types = build_source_type_indexes(&sources, |_| {});
+    assert_eq!(
+        types.references,
+        build_metadata_type_index_from_texts(&audit.rows)
+    );
+    Ok(())
+}
+
+#[test]
 fn unreadable_owner_or_list_keeps_unresolved_descriptors_live() -> Result<()> {
     use ibcmd_format_schema::data_processor::FORMS_COLLECTION_CLASS;
     let version = InfobaseConfigSourceVersion::V2_20;
@@ -2849,34 +2893,70 @@ fn sql_descriptors(descriptors: &Snapshot) -> (Vec<crate::sql::SqlRow>, Vec<crat
     (headers, metadata)
 }
 
+fn export_with_saved_descriptors(
+    out: &Path,
+    version: InfobaseConfigSourceVersion,
+    current: &Snapshot,
+    saved: &Snapshot,
+) -> Result<MssqlDumpConfigReport> {
+    let mut args = stream_args(out, version)?;
+    args.database = "Example".into();
+    args.include_config_save = true;
+    let mut replies = Vec::new();
+    for table in [current, saved] {
+        let (headers, metadata) = sql_descriptors(table);
+        replies.extend([headers, metadata.clone(), metadata]);
+    }
+    let (sql, _) = fetch::activation_capture_tests::capture(replies);
+    dump_config_with_sql(&args, Some(sql))
+}
+
+fn other_subsystem(profile: ProfileId, name: &str) -> Result<ConfigRow> {
+    let mut object = IrObject::new(Kind::Subsystem, ATTRIBUTE);
+    object.set(F_NAME, IrValue::Str(name.into()));
+    let tree = encode_subsystem_row(&object, profile, &MapResolver::default())?;
+    Ok(descriptor_row(ATTRIBUTE.into(), &tree))
+}
+
+#[test]
+fn saved_reference_to_a_removed_current_descriptor_uses_its_uuid() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    let out = TestScratch::new("saved-reference");
+    let (version, profile) = DIALECTS[0];
+    let current = snapshot(&[
+        configuration(
+            version,
+            &[
+                ("Subsystem", "Root", SUBSYSTEM),
+                ("Subsystem", "Old", ATTRIBUTE),
+            ],
+        )?,
+        subsystem(profile, &[])?,
+        other_subsystem(profile, "Old")?,
+    ])?;
+    let saved = snapshot(&[
+        configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?,
+        subsystem(profile, &[ATTRIBUTE])?,
+    ])?;
+    export_with_saved_descriptors(&out, version, &current, &saved)?;
+    let xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
+    assert!(xml.contains(&raw_member(ATTRIBUTE)), "{xml}");
+    Ok(())
+}
+
 #[test]
 fn saved_stream_writes_a_renamed_child_below_its_current_parent() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     let out = TestScratch::new("saved-child");
     let (version, profile) = DIALECTS[0];
-    let mut args = stream_args(&out, version)?;
-    args.database = "Example".into();
-    args.include_config_save = true;
     let root = configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?;
-    let child = |name: &str| -> Result<ConfigRow> {
-        let mut object = IrObject::new(Kind::Subsystem, ATTRIBUTE);
-        object.set(F_NAME, IrValue::Str(name.into()));
-        let tree = encode_subsystem_row(&object, profile, &MapResolver::default())?;
-        Ok(descriptor_row(ATTRIBUTE.into(), &tree))
-    };
     let current = snapshot(&[
         root.clone(),
         subsystem_with_children(profile, &[], vec![ATTRIBUTE.into()])?,
-        child("Old")?,
+        other_subsystem(profile, "Old")?,
     ])?;
-    let saved = snapshot(&[root, child("New")?])?;
-    let mut replies = Vec::new();
-    for table in [&current, &saved] {
-        let (headers, metadata) = sql_descriptors(table);
-        replies.extend([headers, metadata.clone(), metadata]);
-    }
-    let (sql, _) = fetch::activation_capture_tests::capture(replies);
-    let report = dump_config_with_sql(&args, Some(sql))?;
+    let saved = snapshot(&[root, other_subsystem(profile, "New")?])?;
+    let report = export_with_saved_descriptors(&out, version, &current, &saved)?;
     assert_eq!(report.tables[1].rows, saved.len());
     assert_eq!(report.tables[1].metadata_xml_rows, saved.len());
     assert!(out.join("Subsystems/Root/Subsystems/New.xml").is_file());

@@ -688,6 +688,7 @@ impl ModelPlan {
 /// The legacy indexes the row-built index borrows names from, for the kinds
 /// without `object_names`.
 pub(super) struct LegacyNames<'a> {
+    pub(super) orphans: &'a OrphanDescriptors,
     pub(super) object_refs: &'a BTreeMap<String, String>,
     pub(super) type_index: &'a BTreeMap<String, String>,
     pub(super) form_refs: &'a BTreeMap<String, FormSourceReference>,
@@ -1324,6 +1325,9 @@ impl ModelExport {
         // and generated types of those kinds from the legacy object
         // references and type index.
         drop(inputs);
+        // A row outside the plan forces names_from_rows_alone to return false.
+        // Keep the template accounting exception out of the reference index.
+        let detached = |id: &str| legacy.is_some_and(|names| names.orphans.contains_row(id));
         if let Some(legacy) = legacy {
             report.used_legacy_indexes = true;
             for (uuid, form_ref) in legacy.form_refs {
@@ -1334,14 +1338,17 @@ impl ModelExport {
                 }
             }
             for (uuid, template_ref) in legacy.template_refs {
-                if let Some(name) = template_source_reference_name(template_ref)
+                if !detached(uuid)
+                    && let Some(name) = template_source_reference_name(template_ref)
                     && index.insert_name(uuid, &name)
                 {
                     report.legacy_owned_names += 1;
                 }
             }
             for (uuid, name) in legacy.object_refs {
-                if root_kind(name) == "Configuration" {
+                if detached(uuid)
+                    || root_kind(name) == ibcmd_schema::metadata_kind::CONFIGURATION_KIND
+                {
                     continue;
                 }
                 if index.insert_name(uuid, name) {
@@ -1470,8 +1477,16 @@ impl ModelExport {
             index.note_object(id);
         }
         if extension_context.is_none()
-            && let Some(inventory) = plan.full_inventory.take()
+            && let Some(mut inventory) = plan.full_inventory.take()
         {
+            // The physical row is real, but no longer a reference target.
+            if let Some(names) = legacy {
+                for id in &names.orphans.unclaimed {
+                    if detached(id) {
+                        inventory.remove(&id.to_ascii_lowercase());
+                    }
+                }
+            }
             // Only a verified inventory distinguishes an empty list
             // from a body that was present but skipped or unreadable.
             for (uuid, kind) in &plan.kinds {
@@ -1486,10 +1501,14 @@ impl ModelExport {
             index.set_absent_targets(inventory, pass);
         } else {
             for id in raw_by_name.keys().filter(|id| !id.contains('.')) {
-                index.note_object(id);
+                if extension_context.is_none() && detached(id) {
+                    index.note_detached_object(id);
+                } else {
+                    index.note_object(id);
+                }
             }
             for row in texts {
-                if plan.kind_of(&row.file_name).is_none() {
+                if !detached(&row.file_name) && plan.kind_of(&row.file_name).is_none() {
                     note_unplanned_children(&mut index, row);
                 }
             }
@@ -2210,6 +2229,7 @@ pub fn audit_name_index(
     let predefined_rows =
         fetch_config_rows(&sql, "", "Config", &plan.predefined_body_file_names())?;
     let legacy = LegacyNames {
+        orphans: &OrphanDescriptors::default(),
         object_refs: &object_refs,
         type_index: &type_index,
         form_refs: &form_refs,

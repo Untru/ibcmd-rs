@@ -1895,6 +1895,7 @@ pub fn read_base_descriptor_sources(
             super::fetch::fetch_config_rows(sql, database, "Config", &predefined_names)?
         };
         let legacy = super::model_export::LegacyNames {
+            orphans: &super::OrphanDescriptors::default(),
             object_refs: &objects.references,
             type_index: &types.references,
             form_refs: &forms,

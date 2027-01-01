@@ -76,6 +76,8 @@ pub struct NameIndex {
     base_known_ids: HashSet<String>,
     /// Declarations without a resolved name, including hidden inline fields.
     unnamed_objects: HashSet<String>,
+    /// Stored descriptors excluded by a verified ownership traversal.
+    detached_objects: HashSet<String>,
     /// Command identities supplied by the decoded owner schema.
     command_ids: HashSet<String>,
     /// Present only for a full main-configuration export.
@@ -232,6 +234,12 @@ impl NameIndex {
         }
     }
 
+    /// A merged ConfigSave roster can disprove membership of a specific
+    /// stored descriptor without proving anything about other missing IDs.
+    pub fn note_detached_object(&mut self, uuid: &str) {
+        self.detached_objects.insert(uuid.to_ascii_lowercase());
+    }
+
     /// A declared or stored object, or a child read from its owner. Unlike
     /// absence, this does not require a complete pass over all descriptors.
     pub fn known_object(&self, uuid: &str) -> bool {
@@ -266,13 +274,17 @@ impl NameIndex {
         self.absent_targets.is_some()
     }
 
-    /// Only a complete inventory can prove a non-nil identity absent.
-    /// Returns None outside full exports so existing readers keep their policy.
+    /// Outside a full inventory only explicitly detached descriptors
+    /// have evidence of absence. A live identity always takes precedence.
     pub fn absent_object(&self, uuid: &str) -> Option<bool> {
-        let targets = self.absent_targets.as_ref()?;
         let id = uuid.to_ascii_lowercase();
+        let proven = match &self.absent_targets {
+            Some(targets) => matches!(targets.pass, NamePass::Complete(_)),
+            None if self.detached_objects.contains(&id) => true,
+            None => return None,
+        };
         Some(
-            matches!(targets.pass, NamePass::Complete(_))
+            proven
                 && super::types::is_uuid(&id)
                 && !is_nil(&id)
                 && !self.contains_object(&id)
@@ -281,7 +293,8 @@ impl NameIndex {
     }
 
     pub fn absent_type(&self, type_id: &str) -> bool {
-        self.absent_object(type_id) == Some(true)
+        // A detached descriptor only proves absence of its object identity.
+        self.absent_targets.is_some() && self.absent_object(type_id) == Some(true)
     }
 
     pub(crate) fn absent_value(&self, owner: &str) -> bool {

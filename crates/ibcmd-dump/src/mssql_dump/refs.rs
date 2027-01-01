@@ -1204,7 +1204,7 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
     let rows = sources.texts;
     let mut index = MetadataObjectReferenceIndexes::default();
     let subsystem_refs = build_subsystem_refs_for_rows(sources);
-    let recalculation_refs = build_calculation_recalculation_reference_index(rows);
+    let recalculation_refs = build_calculation_recalculation_reference_index(sources);
     // EDS children are named by their whole chain, not by `kind.name`.
     // An incomplete graph cannot drive the XML writer. Still retain the
     // owners recoverable from a partial inventory in that case.
@@ -1213,6 +1213,11 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
     // in row order: the index (and which uuids it saw twice) comes out
     // exactly as the sequential walk made it.
     let per_row = |(row, children): (&MetadataTextRow, &Option<RowChildReferences>)| {
+        // Skip the whole contribution, including inline children, before
+        // merging UUIDs that a live owner may also declare.
+        if !sources.may_own(row) {
+            return ReferenceOps::default();
+        }
         let owner = match eds {
             Some(eds) => eds.descriptor_name(&row.file_name),
             None => partial
@@ -1356,13 +1361,13 @@ impl CalculationRecalculationReference {
 }
 
 pub(super) fn build_calculation_recalculation_reference_index(
-    rows: &[MetadataTextRow],
+    sources: &SourceRows<'_>,
 ) -> BTreeMap<String, CalculationRecalculationReference> {
-    let headers_by_uuid = metadata_headers_by_uuid(rows);
+    let headers_by_uuid = metadata_headers_by_uuid(sources);
     let mut refs = BTreeMap::new();
     let mut owner_uuids = BTreeMap::<String, String>::new();
     let mut ambiguous = BTreeSet::new();
-    for row in rows {
+    for row in sources.texts.iter().filter(|row| sources.may_own(row)) {
         let (Some("CalculationRegister"), Some(owner)) = (row.kind.as_deref(), row.header.as_ref())
         else {
             continue;
@@ -1481,8 +1486,11 @@ fn insert_recalculation_dimension_refs(
     }
 }
 
-fn metadata_headers_by_uuid(rows: &[MetadataTextRow]) -> BTreeMap<String, MetadataHeader> {
-    rows.iter()
+fn metadata_headers_by_uuid(sources: &SourceRows<'_>) -> BTreeMap<String, MetadataHeader> {
+    sources
+        .texts
+        .iter()
+        .filter(|row| sources.may_own(row))
         .filter_map(|row| {
             row.header
                 .as_ref()

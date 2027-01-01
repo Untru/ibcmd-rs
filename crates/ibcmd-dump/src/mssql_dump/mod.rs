@@ -3284,12 +3284,18 @@ impl DumpRowContext<'_> {
         let kind = kind
             .or_else(|| row.and_then(|row| row.kind.as_deref()))
             .unwrap_or("unknown");
+        // Preserve the diagnostic label without publishing it as a reference.
+        let detached_name = row
+            .filter(|_| self.orphans.contains_row(owner))
+            .and_then(|row| row.kind.as_ref().zip(row.header.as_ref()))
+            .map(|(kind, header)| format!("{kind}.{}", header.name));
         let name = self
             .asset_names
             .name(owner)
             .filter(|name| *name != kind)
             .or_else(|| self.object_refs.get(owner).map(String::as_str))
             .or_else(|| body.map(|owner| owner.canonical_name.as_str()))
+            .or(detached_name.as_deref())
             .or_else(|| {
                 row.and_then(|row| row.header.as_ref())
                     .map(|h| h.name.as_str())
@@ -4182,7 +4188,7 @@ fn dump_table_rows_with_options_mode(
                             },
                             || {
                                 if extract_metadata_xml || needs_source_layout_refs {
-                                    build_metadata_type_indexes_from_texts(metadata_texts)
+                                    build_source_type_indexes(&sources, |_| {})
                                 } else {
                                     MetadataTypeIndexes::default()
                                 }
@@ -4667,6 +4673,7 @@ fn dump_table_rows_with_options_mode(
                 .cloned()
                 .collect();
             let legacy = model_export::LegacyNames {
+                orphans: &orphans,
                 object_refs: &object_refs,
                 type_index: &type_index,
                 form_refs: &form_refs,
@@ -5953,7 +5960,7 @@ fn dump_table_rows_streamed(
     let mut metadata_type_indexes = if (extract_metadata_xml || needs_source_layout_refs)
         && (source_reference_needs.type_index || build_selected_local_refs)
     {
-        build_metadata_type_indexes_from_texts(&index_metadata_texts)
+        build_source_type_indexes(&sources, |_| {})
     } else {
         MetadataTypeIndexes::default()
     };
@@ -6649,6 +6656,7 @@ fn dump_table_rows_streamed(
         // The legacy indexes fill in only while some kind's rows cannot
         // name themselves yet.
         let legacy = model_export::LegacyNames {
+            orphans: &orphans,
             object_refs: &object_refs,
             type_index: &type_index,
             form_refs: &form_refs,
@@ -11275,7 +11283,7 @@ fn module_body_paths_from_texts_with_forms(
         let route = ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
             .route("Recalculation", ibcmd_compiler_families::compiler::families::assets::SourceAssetRole::RecordSetModule)
             .expect("recalculation module route is registered");
-        for (uuid, reference) in build_calculation_recalculation_reference_index(metadata_texts) {
+        for (uuid, reference) in build_calculation_recalculation_reference_index(sources) {
             let body_id = format!("{uuid}{}", route.suffix());
             if file_names.contains(body_id.as_str()) {
                 paths.insert(
@@ -12001,10 +12009,18 @@ fn build_extension_type_indexes(rows: &[MetadataTextRow]) -> MetadataTypeIndexes
 
 fn build_metadata_type_indexes_with_warnings(
     rows: &[MetadataTextRow],
+    warn: impl FnMut(String),
+) -> MetadataTypeIndexes {
+    build_source_type_indexes(&eds_export::SourceRows::new(rows, None), warn)
+}
+
+fn build_source_type_indexes(
+    sources: &eds_export::SourceRows<'_>,
     mut warn: impl FnMut(String),
 ) -> MetadataTypeIndexes {
+    let rows = sources.texts;
     let mut indexes = MetadataTypeIndexes::default();
-    let recalculation_refs = build_calculation_recalculation_reference_index(rows);
+    let recalculation_refs = build_calculation_recalculation_reference_index(sources);
     for (type_id, qname) in DCS_BUILTIN_REFERENCE_TYPE_SETS {
         indexes.dcs.insert(
             (*type_id).to_string(),
@@ -12016,6 +12032,9 @@ fn build_metadata_type_indexes_with_warnings(
     // Each row's generated types read in parallel, merged in row order (which
     // type id a collision keeps depends on it).
     let per_row = |row: &MetadataTextRow| {
+        if !sources.may_own(row) {
+            return (None, None);
+        }
         let mut warning = None;
         let entries = recalculation_refs
             .get(&row.file_name)
