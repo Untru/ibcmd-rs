@@ -10,6 +10,7 @@
 //! crate.
 
 mod historical;
+pub mod measured_order;
 pub use historical::HistoricalForm;
 mod control_kind;
 pub use control_kind::FormControlKind;
@@ -2346,7 +2347,7 @@ impl FormFieldHeaderPictureSchema {
         top_level_offset: usize,
         value: &[&str],
     ) -> Option<Self> {
-        let field_count_ok = if item_tag == "PDFDocumentField" {
+        let field_count_ok = if matches!(item_tag, "PDFDocumentField" | "GanttChartField") {
             field_count == 59 + top_level_offset || field_count == 60 + top_level_offset
         } else {
             field_count == 59 + top_level_offset
@@ -2354,15 +2355,7 @@ impl FormFieldHeaderPictureSchema {
         if wrapper != "37"
             || !field_count_ok
             || top_level_offset > 1
-            || !matches!(
-                item_tag,
-                "LabelField"
-                    | "InputField"
-                    | "PeriodField"
-                    | "CheckBoxField"
-                    | "PictureField"
-                    | "PDFDocumentField"
-            )
+            || !Self::has_picture_slots(item_tag)
         {
             return None;
         }
@@ -2441,7 +2434,7 @@ impl FormFieldHeaderPictureSchema {
         top_level_offset: usize,
         value: &[&str],
     ) -> Option<Self> {
-        let field_count_ok = if item_tag == "PDFDocumentField" {
+        let field_count_ok = if matches!(item_tag, "PDFDocumentField" | "GanttChartField") {
             field_count == 59 + top_level_offset || field_count == 60 + top_level_offset
         } else {
             field_count == 59 + top_level_offset
@@ -2449,15 +2442,7 @@ impl FormFieldHeaderPictureSchema {
         if wrapper != "37"
             || !field_count_ok
             || top_level_offset > 1
-            || !matches!(
-                item_tag,
-                "LabelField"
-                    | "InputField"
-                    | "PeriodField"
-                    | "CheckBoxField"
-                    | "PictureField"
-                    | "PDFDocumentField"
-            )
+            || !Self::has_picture_slots(item_tag)
         {
             return None;
         }
@@ -2466,6 +2451,20 @@ impl FormFieldHeaderPictureSchema {
             picture_slot: 30 + top_level_offset,
             value,
         })
+    }
+
+    fn has_picture_slots(tag: &str) -> bool {
+        FormFieldSchema::supports_item_tag(tag)
+            || matches!(
+                tag,
+                "ChartField"
+                    | "DendrogramField"
+                    | "GanttChartField"
+                    | "PDFDocumentField"
+                    | "PlannerField"
+                    | "ProgressBarField"
+                    | "TrackBarField"
+            )
     }
 
     pub const FIELD_HEADER_BASE_SLOT: usize = 29;
@@ -4079,6 +4078,25 @@ pub struct FormColumnGroupSchema;
 impl FormColumnGroupSchema {
     pub const OPTIONS_SLOT: usize = 20;
     pub const FIXING_IN_TABLE_OPTION_SLOT: usize = 11;
+    pub const COLUMN_TAG: &str = "Column";
+    pub const HEADER_PATH: &str = "HeaderDataPath";
+    const HEADER_PATH_OPTION_SLOT: usize = 7;
+
+    /// The generated childless group has exactly one bound attribute
+    /// chain here. The other 69 groups with that layout carry {0}.
+    pub fn header_binding<'a>(tag: &str, fields: &[&str], options: &[&'a str]) -> Option<&'a str> {
+        if fields.len() != 30 || fields.get(21)?.trim() != "0" {
+            return None;
+        }
+        Self::from_raw_layout(
+            fields.first()?.trim(),
+            fields.len(),
+            tag,
+            Some(fields.get(5)?.trim()),
+            options,
+        )?;
+        options.get(Self::HEADER_PATH_OPTION_SLOT).copied()
+    }
 
     pub fn from_raw_layout(
         wrapper: &str,
@@ -4545,6 +4563,7 @@ impl FormPeriodFieldSchema {
                 | "MinWidth"
                 | "OnMainServerUnavalableBehavior"
                 | "DataPath"
+                | "FooterDataPath"
                 | "Width"
                 | "Height"
                 | "HorizontalStretch"
@@ -4605,6 +4624,9 @@ impl FormPeriodFieldSchema {
     pub fn xml_scalar_is_measured(name: &str, value: &str) -> bool {
         let trimmed = value.trim();
         match name {
+            "FooterDataPath" => {
+                !trimmed.contains('.') && Self::xml_scalar_is_measured("DataPath", value)
+            }
             "DataPath" => {
                 trimmed == value
                     && !trimmed.is_empty()
@@ -4655,7 +4677,7 @@ impl FormPeriodFieldSchema {
                     | "ShowBottom"
                     | "ShowRight"
             ),
-            "SkipOnInput" => matches!(trimmed, "Auto" | "true" | "false"),
+            "SkipOnInput" => matches!(trimmed, "Auto" | "auto" | "true" | "false"),
             _ => false,
         }
     }
@@ -4831,10 +4853,7 @@ impl FormFieldSchema {
 
     /// Known XML declarations without a measured storage mapping for this field kind.
     pub fn has_unmapped_xml_property(field: &str, property: &str) -> bool {
-        matches!(
-            (field, property),
-            ("InputField", "MultipleValuesPicture") | ("ColumnGroup", "HeaderDataPath")
-        )
+        matches!((field, property), ("InputField", "MultipleValuesPicture"))
     }
 
     /// Validates a scalar property value for the ten measured field properties
@@ -4848,6 +4867,10 @@ impl FormFieldSchema {
     ) -> Option<bool> {
         let value = value.trim();
         match (field, property) {
+            ("ColumnGroup", FormColumnGroupSchema::HEADER_PATH)
+            | ("PeriodField", "FooterDataPath") => Some(
+                FormPeriodFieldSchema::xml_scalar_is_measured("FooterDataPath", value),
+            ),
             ("CalendarField", "CalendarNavigation" | "EnableStartDrag")
             | ("InputField", "AllowMultipleValuesDuplicates")
             | ("ProgressBarField", "VerticalStretch")
@@ -9670,17 +9693,28 @@ pub enum FormTableTemplateProperty {
 }
 
 impl FormTableTemplateProperty {
-    pub fn slot(self, fields: &[&str]) -> Option<usize> {
-        const COUNT: usize = 49;
+    const COUNT: usize = 49;
+
+    pub fn matches_layout(fields: &[&str]) -> bool {
+        Self::pairs(fields).is_some()
+    }
+
+    fn pairs<'a>(fields: &'a [&'a str]) -> Option<&'a [&'a str]> {
+        let count_slot = Self::COUNT;
         if fields.first()?.trim() != "55" || !fields.get(5)?.trim().starts_with('"') {
             return None;
         }
-        let count = fields.get(COUNT)?.trim().parse::<usize>().ok()?;
-        let pairs = fields.get(COUNT + 1..)?;
+        let count = fields.get(count_slot)?.trim().parse::<usize>().ok()?;
+        let pairs = fields.get(count_slot + 1..)?;
         if pairs.len() != count.checked_mul(2)? || fields.len() >= FormTableSchema::BASE_FIELD_COUNT
         {
             return None;
         }
+        Some(pairs)
+    }
+
+    pub fn slot(self, fields: &[&str]) -> Option<usize> {
+        let pairs = Self::pairs(fields)?;
         let key = match self {
             Self::UseAlternationRowColor => "9",
             Self::DefaultItem => "11",
@@ -9692,11 +9726,19 @@ impl FormTableTemplateProperty {
             .enumerate()
             .filter(|(_, pair)| pair[0].trim() == key);
         let (index, _) = found.next()?;
-        found.next().is_none().then_some(COUNT + 2 + index * 2)
+        found
+            .next()
+            .is_none()
+            .then_some(Self::COUNT + 2 + index * 2)
     }
 }
 
 impl FormTableSchema {
+    /// Legacy tables must still be identified by name before refusing a patch.
+    pub fn is_previous_revision(wrapper: &str) -> bool {
+        wrapper == "54"
+    }
+
     /// Standard command for clearing stored marks on a table.
     pub const CLEAR_MARKS_COMMAND: &str = "ClearTableMarksAppearance";
 
@@ -9852,6 +9894,33 @@ impl FormTableSchema {
         form_table_counted_property_bag_bounds(fields)
     }
 
+    /// Counted entries cannot consume the fixed suffix. Extra pairs there
+    /// belong to columns, independently of the property count.
+    pub fn patch_bag_bounds(self, fields: &[&str]) -> Option<(usize, usize)> {
+        let (start, end) = self.counted_property_bag_bounds(fields)?;
+        let reserve = Self::BASE_FIELD_COUNT.checked_sub(start)?;
+        if fields.len().checked_sub(end)? < reserve {
+            return None;
+        }
+        let mut previous = None;
+        for pair in fields[start..end].chunks_exact(2) {
+            let raw = pair[0].trim();
+            let key = raw.parse::<usize>().ok()?;
+            if key.to_string() != raw || previous.is_some_and(|p| key <= p) {
+                return None;
+            }
+            previous = Some(key);
+        }
+        Some((start, end))
+    }
+
+    pub fn is_single_property_record(self, fields: &[&str]) -> bool {
+        fields.len() == Self::BASE_FIELD_COUNT + 2
+            && self
+                .patch_bag_bounds(fields)
+                .is_some_and(|(start, end)| end - start == 2)
+    }
+
     /// The sweep inserts an explicit boolean even for false. Only extend a
     /// well-formed, ordered bag with enough room for the full record suffix.
     pub fn missing_property_insertion_slot(
@@ -9859,24 +9928,18 @@ impl FormTableSchema {
         fields: &[&str],
         missing: FormTablePropertyBagKey,
     ) -> Option<usize> {
-        let (start, end) = self.counted_property_bag_bounds(fields)?;
-        let reserve = Self::BASE_FIELD_COUNT.checked_sub(start)?;
-        if fields.len().checked_sub(end)? < reserve {
-            return None;
-        }
+        let (start, end) = self.patch_bag_bounds(fields)?;
         let wanted = missing.key().parse::<usize>().ok()?;
-        let mut previous = None;
         let mut insertion = end;
         for index in (start..end).step_by(2) {
-            let raw = fields[index].trim();
-            let key = raw.parse::<usize>().ok()?;
-            if key == wanted || key.to_string() != raw || previous.is_some_and(|p| key <= p) {
+            let key = fields[index].trim().parse::<usize>().ok()?;
+            if key == wanted {
                 return None;
             }
-            if key > wanted && insertion == end {
+            if key > wanted {
                 insertion = index;
+                break;
             }
-            previous = Some(key);
         }
         Some(insertion)
     }

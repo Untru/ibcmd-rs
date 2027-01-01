@@ -1,3 +1,59 @@
+mod measured_order {
+    use super::FormSchemaWriteError;
+    use quick_xml::{Reader, events::Event};
+
+    pub(super) use ibcmd_form_schema::measured_order::rank;
+
+    /// Byte boundaries of direct children in the generated element. A nested
+    /// control can have exactly the same property names as its parent.
+    pub(super) fn siblings(
+        xml: &str,
+        indent: usize,
+    ) -> Result<Vec<(String, usize)>, FormSchemaWriteError> {
+        let mut reader = Reader::from_str(xml);
+        let mut depth = 0usize;
+        let line_start = |offset: usize, tabs: usize| {
+            let start = offset
+                .checked_sub(tabs)
+                .ok_or(FormSchemaWriteError::InvalidControlXml)?;
+            xml.get(start..offset)
+                .filter(|s| s.bytes().all(|b| b == b'\t'))
+                .map(|_| start)
+                .ok_or(FormSchemaWriteError::InvalidControlXml)
+        };
+        let mut children = Vec::new();
+        loop {
+            let offset = reader.buffer_position() as usize;
+            let event = reader
+                .read_event()
+                .map_err(|_| FormSchemaWriteError::InvalidControlXml)?;
+            match &event {
+                Event::Start(e) | Event::Empty(e) => {
+                    if depth == 1 {
+                        let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                        children.push((name, line_start(offset, indent)?));
+                    }
+                    if matches!(event, Event::Start(_)) {
+                        depth += 1;
+                    }
+                }
+                Event::End(_) => {
+                    depth = depth
+                        .checked_sub(1)
+                        .ok_or(FormSchemaWriteError::InvalidControlXml)?;
+                    if depth == 0 {
+                        children
+                            .push((String::new(), line_start(offset, indent.saturating_sub(1))?));
+                        return Ok(children);
+                    }
+                }
+                Event::Eof => return Err(FormSchemaWriteError::InvalidControlXml),
+                _ => {}
+            }
+        }
+    }
+}
+
 mod measured_slots {
     //! Additional properties of the measured record revisions. The enclosing
     //! reader normalizes conditional prefixes and recognizes the control first.
@@ -22,12 +78,12 @@ mod measured_slots {
         if matches!(form_slots::kind(name), Kind::Color | Kind::FooterBackColor) {
             return parse_form_control_color(value, object_refs).map(Value::Scalar);
         }
-        if matches!(form_slots::kind(name), Kind::TitleFont | Kind::Font) {
+        if matches!(form_slots::kind(name), Kind::Font | Kind::TitleFont) {
             return parse_form_font_tuple_xml_tag(value, object_refs, name).map(Value::Font);
         }
         if matches!(
             form_slots::kind(name),
-            Kind::Title | Kind::ToolTip | Kind::HeaderFormat
+            Kind::Title | Kind::ToolTip | Kind::HeaderFormat | Kind::Localized
         ) {
             let strings = parse_form_localized_strings_complete(value)?;
             return (!strings.is_empty()).then_some(Value::Localized(strings));
@@ -50,7 +106,7 @@ mod measured_slots {
     ) -> Properties {
         let mut properties = Vec::new();
         let mut payload = None;
-        for &(name, spec) in form_slots::supplements(tag) {
+        for &(name, spec) in form_slots::reader_bindings(tag) {
             if !root_bar && form_slots::uses_nested_bar_codec(tag, name) {
                 continue;
             }
@@ -88,18 +144,53 @@ mod measured_slots {
                 properties.push((name, decoded));
             }
         }
+        properties.sort_by_key(|(name, _)| measured_order::rank(tag, name));
         properties
     }
 
-    pub(super) fn emit(xml: &mut String, properties: &Properties, indent: usize, footer: bool) {
+    pub(super) fn insert(
+        xml: &mut String,
+        tag: &str,
+        properties: &Properties,
+        indent: usize,
+    ) -> Result<(), FormSchemaWriteError> {
+        if properties.is_empty() {
+            return Ok(());
+        }
+        let siblings = measured_order::siblings(xml, indent)?;
+        let mut edits = Vec::new();
+        for entry @ (name, _) in properties {
+            // A typed property may have been emitted by the original layout
+            // codec. Do not duplicate it or move its existing siblings.
+            if siblings.iter().any(|(child, _)| child == *name) {
+                continue;
+            }
+            let rank =
+                measured_order::rank(tag, name).ok_or(FormSchemaWriteError::InvalidControlXml)?;
+            let (_, offset) = siblings
+                .iter()
+                .find(|(child, _)| {
+                    child.is_empty()
+                        || measured_order::rank(tag, child).is_some_and(|next| next > rank)
+                })
+                .ok_or(FormSchemaWriteError::InvalidControlXml)?;
+            let mut fragment = String::new();
+            emit(&mut fragment, std::slice::from_ref(entry), indent);
+            edits.push((*offset, fragment));
+        }
+        edits.sort_by_key(|(offset, _)| *offset);
+        for (offset, fragment) in edits.into_iter().rev() {
+            xml.insert_str(offset, &fragment);
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit(xml: &mut String, properties: &[(&str, Value)], indent: usize) {
         if properties.is_empty() {
             return;
         }
         let tab = "\t".repeat(indent);
         for (name, value) in properties {
-            if (form_slots::kind(name) == Kind::FooterBackColor) != footer {
-                continue;
-            }
             match value {
                 Value::Scalar(value) => {
                     xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
@@ -2674,6 +2765,7 @@ pub(super) type CanonicalFormChoiceParameterCluster = FormChoiceParameterCluster
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum FormSchemaWriteError {
+    InvalidControlXml,
     UnresolvedReferenceMember {
         item_id: String,
     },
@@ -15191,7 +15283,22 @@ fn parse_form_child_item_with_metadata_owners(
         {
             Vec::new()
         } else {
-            measured_slots::read(tag, fields, object_refs, false)
+            let mut values = measured_slots::read(tag, fields, object_refs, false);
+            if column_group_options.is_some()
+                && let Some(options) = fields
+                    .get(FormColumnGroupSchema::OPTIONS_SLOT)
+                    .and_then(|raw| split_1c_braced_fields(raw.trim(), 0))
+                && let Some(binding) = FormColumnGroupSchema::header_binding(tag, fields, &options)
+                && let Some(id) = parse_form_single_segment_chain_id(binding)
+                && let Some(name) = attribute_names_by_id.get(&id)
+            {
+                values.push((
+                    FormColumnGroupSchema::HEADER_PATH,
+                    measured_slots::Value::Scalar(name.clone()),
+                ));
+                values.sort_by_key(|(name, _)| measured_order::rank(tag, name));
+            }
+            values
         },
         tag,
         id: id.to_string(),
@@ -15727,6 +15834,18 @@ fn parse_form_child_item_with_metadata_owners(
                             .is_some())
                     .then_some(true)
                 })
+        } else if let Some(schema) = table_schema
+            && !table_bound_to_value_table
+            && schema.is_single_property_record(fields)
+        {
+            // A single typed key 20 also occurs without the list settings.
+            // Never infer a default for this sparse record or project it from
+            // one of the unrelated, populated value-tree bags.
+            parse_form_table_counted_bag_bool(
+                schema,
+                fields,
+                TableBagKey::AllowGettingCurrentRowUrl.key(),
+            )
         } else {
             None
         },
@@ -25445,28 +25564,9 @@ pub(super) fn parse_form_child_item_data_path(
             }
             FormChildItemDataPathResolution::Unknown
         };
-    let field_layout_tag = matches!(
-        tag,
-        "InputField"
-            | "LabelField"
-            | "CheckBoxField"
-            | "PictureField"
-            | "RadioButtonField"
-            | "TextDocumentField"
-            | "FormattedDocumentField"
-            | "CalendarField"
-            | "GraphicalSchemaField"
-            | "SpreadSheetDocumentField"
-            | "HTMLDocumentField"
-            | "ProgressBarField"
-            | "TrackBarField"
-            | "ChartField"
-            | "GanttChartField"
-    );
-    let field_layout_tag = field_layout_tag
-        || ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag)
-        || ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(tag)
-        || ibcmd_form_schema::FormSpecialFieldSchema::is_dendrogram_tag(tag);
+    let field_layout_tag = ibcmd_form_schema::FormControlKind::from_xml_tag(tag)
+        .is_some_and(|kind| kind.is_standard_field() || kind.is_special_field())
+        || ibcmd_form_schema::FormGeographicalSchemaFieldSchema::is_item_tag(tag);
     let input_field_offset = field_layout_tag
         .then(|| {
             form_input_field_layout_is_extended(fields)
@@ -25962,7 +26062,17 @@ fn resolve_form_attribute_declared_column_path(
         attribute_id: attribute_id.to_string(),
         column_id,
     };
-    let column = owner_scoped_bindings.declared_columns.get(&key)?.as_ref()?;
+    let columns = if owner_scoped_bindings
+        .value_list_attribute_ids
+        .contains(attribute_id)
+    {
+        // Built-in value-list members (including column zero) are indexed
+        // with platform columns, separately from declared table columns.
+        &owner_scoped_bindings.attribute_columns
+    } else {
+        &owner_scoped_bindings.declared_columns
+    };
+    let column = columns.get(&key)?.as_ref()?;
     let attribute = attribute_names_by_id.get(attribute_id)?;
     Some(format!("{attribute}.{column}"))
 }
@@ -32930,6 +33040,22 @@ fn format_form_body_open_xml_with_dcs_profiles(
     // `MobileDeviceCommandBarContent` (1), `CommandBarLocation` (14),
     // `VerticalScroll` (20) and `Customizable` (2), with no counter-example.
     append_form_document_properties_xml(&mut xml, properties);
+    // The isolated XML 2.20 folder variant places Scale before folder usage.
+    // Keep the existing position after the report settings on other forms.
+    let emit_scale = |xml: &mut String| {
+        if let Some(value) = &properties.scale {
+            ibcmd_form_schema::FormScalarXmlProperty::Scale.emit(
+                xml,
+                "\t",
+                &escape_xml_text(value),
+            );
+        }
+    };
+    let scale_before_usage =
+        properties.use_for_folders_and_items.is_some() && !properties.use_for_folders_and_items_nil;
+    if scale_before_usage {
+        emit_scale(&mut xml);
+    }
     // `ShowTitle` precedes `UseForFoldersAndItems` in the native tree (1
     // co-occurrence, no counter-example).
     if properties.use_for_folders_and_items_nil {
@@ -33021,14 +33147,8 @@ fn format_form_body_open_xml_with_dcs_profiles(
             escape_xml_text(value)
         ));
     }
-    // `Scale` closes the scalar run, ahead of `AutoCommandBar` (the 2.21
-    // element order in form/xml_2_21_order.rs).
-    if let Some(value) = &properties.scale {
-        ibcmd_form_schema::FormScalarXmlProperty::Scale.emit(
-            &mut xml,
-            "\t",
-            &escape_xml_text(value),
-        );
+    if !scale_before_usage {
+        emit_scale(&mut xml);
     }
     if let Some(command_bar) = auto_command_bar {
         let display_importance = command_bar
@@ -33046,7 +33166,7 @@ fn format_form_body_open_xml_with_dcs_profiles(
                 escape_xml_text(&command_bar.name),
                 escape_xml_text(&command_bar.id)
             ));
-            measured_slots::emit(&mut xml, &command_bar.measured, 2, false);
+            measured_slots::emit(&mut xml, &command_bar.measured, 2);
             if let Some(horizontal_align) = command_bar.horizontal_align {
                 xml.push_str(&format!(
                     "\t\t<HorizontalAlign>{}</HorizontalAlign>\r\n",
@@ -35014,7 +35134,6 @@ pub(super) fn format_form_child_item_xml(
             escape_xml_text(footer_text_color)
         ));
     }
-    measured_slots::emit(&mut xml, &item.measured, indent + 1, true);
     if let Some(footer_font) = &item.footer_font_xml {
         xml.push_str(&format!("{tab}\t{footer_font}\r\n"));
     }
@@ -35978,6 +36097,7 @@ pub(super) fn format_form_child_item_xml(
                 &item.title,
                 indent + 1,
             ));
+            xml.push_str(&format_form_title_text_color_xml(item, indent + 1));
             // `TitleFont` sits behind `Title` and ahead of `ToolTip` on every
             // one of the 10 button groups of two real configurations that
             // carry it; it used to be written ahead of the title.
@@ -37048,7 +37168,6 @@ pub(super) fn format_form_child_item_xml(
             ));
         }
     }
-    measured_slots::emit(&mut xml, &item.measured, indent + 1, false);
     if !direct_context_menu_xml.is_empty() {
         xml.push_str(&direct_context_menu_xml);
     }
@@ -37310,6 +37429,7 @@ pub(super) fn format_form_child_item_xml(
         xml.push_str(&format_form_child_items_xml(&item.child_items, indent + 1)?);
     }
     xml.push_str(&format!("{tab}</{}>\r\n", item.tag));
+    measured_slots::insert(&mut xml, item.tag, &item.measured, indent + 1)?;
     Ok(xml)
 }
 
@@ -38573,7 +38693,7 @@ pub(super) fn format_form_context_menu_xml(
             escape_xml_text(&item.name),
             escape_xml_text(&item.id)
         );
-        measured_slots::emit(&mut xml, &item.measured, indent + 1, false);
+        measured_slots::emit(&mut xml, &item.measured, indent + 1);
         if item.autofill == Some(false) {
             xml.push_str(&format!("{tab}\t<Autofill>false</Autofill>\r\n"));
         }

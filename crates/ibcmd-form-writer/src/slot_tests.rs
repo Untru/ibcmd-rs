@@ -1,4 +1,4 @@
-//! Exercise actual code paths as well as the static table inventory.
+//! Managed-form writer, storage and XML reader regressions.
 use super::*;
 use ibcmd_schema::form_slots;
 
@@ -118,7 +118,7 @@ fn export_record(record: &str) -> Result<String> {
     format_form_child_items_xml(&[decoded], 0).map_err(|error| anyhow!("{error:?}"))
 }
 
-fn at<'a>(mut record: &'a str, path: &[usize]) -> Result<&'a str> {
+pub(super) fn at<'a>(mut record: &'a str, path: &[usize]) -> Result<&'a str> {
     for &slot in path {
         let fields = scan_braced_fields(record, 0)?;
         let range = fields
@@ -314,13 +314,13 @@ fn full_table_flags_do_not_patch_unrelated_keys_or_the_empty_picture_string() ->
     ] {
         item.scalars.insert(name.into(), value.into());
     }
-    let patch = |fields: &[&str]| -> Result<String> {
+    let patch = |fields: &[&str], item: &FormXmlChildItem| -> Result<String> {
         let mut record = format!("{{{}}}", fields.join(","));
         let mut edits = Vec::new();
         let full = patch_table_measured_properties(
             &record,
             &scan_braced_fields(&record, 0)?,
-            &item,
+            item,
             &mut edits,
         )?;
         assert_eq!(edits.len(), if full { 11 } else { 4 });
@@ -348,7 +348,7 @@ fn full_table_flags_do_not_patch_unrelated_keys_or_the_empty_picture_string() ->
         "19",
         r#"{"S",""}"#,
     ]);
-    let full = patch(&fields)?;
+    let full = patch(&fields, &item)?;
     for (slot, value) in [
         (3, "2"),
         (8, "2"),
@@ -384,7 +384,9 @@ fn full_table_flags_do_not_patch_unrelated_keys_or_the_empty_picture_string() ->
         "19",
         r#"{"S",""}"#,
     ]);
-    let short = patch(&short)?;
+    assert!(patch(&short, &item).is_err());
+    item.scalars.remove("RefreshRequest");
+    let short = patch(&short, &item)?;
     assert!(short.ends_with(r#",4,9,{"B",1},11,{"B",1},12,{"B",0},19,{"S","Rows.Icon"}}"#));
     assert_eq!(at(&short, &[43])?, "{0}");
     Ok(())
@@ -428,6 +430,11 @@ fn service_properties_on_both_sides_of_children_remain_on_the_bar() -> Result<()
     </Form>"#,
     )?;
     let bar = form.auto_command_bar.as_ref().unwrap();
+    let error = pack_form_template(String::new(), Some(&form), None, None, None).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot patch AutoCommandBar."),
+        "{error}"
+    );
     assert_eq!(bar.child_items.len(), 1);
     assert_eq!(bar.child_items[0].name, "Action");
     assert!(form.child_items.is_empty());
@@ -472,17 +479,57 @@ fn localized_nested_bar_properties_are_written_once() -> Result<()> {
 }
 
 #[test]
-fn an_unisolated_path_or_unchanged_picture_cannot_supply_a_new_binding() {
-    for (tag, property) in [
-        ("ColumnGroup", "HeaderDataPath"),
-        ("PeriodField", "FooterDataPath"),
-        ("InputField", "MultipleValuesPicture"),
-    ] {
-        assert!(form_slots::property(tag, property).is_none());
-        let error = xml_item(tag, property, "Unresolved").unwrap_err();
-        assert!(
-            error.to_string().contains(property),
-            "{tag}.{property}: {error}"
+fn unchanged_multiple_values_picture_cannot_supply_a_new_binding() {
+    let tag = "InputField";
+    let property = "MultipleValuesPicture";
+    assert!(form_slots::property(tag, property).is_none());
+    let error = xml_item(tag, property, "Unresolved").unwrap_err();
+    assert!(error.to_string().contains(property), "{error}");
+}
+
+#[test]
+fn reject_unknown_stored_tables_before_editing() -> Result<()> {
+    let item = xml_item("Table", "EnableStartDrag", "true")?;
+    for wrapper in ["54", "73", "55"] {
+        let mut fields = vec!["0"; 99];
+        fields[0] = wrapper;
+        fields[5] = r#""Rows""#;
+        fields[26] = "1";
+        fields[54] = if wrapper == "55" { "invalid" } else { "0" };
+        let text = format!("{{{}}}", fields.join(","));
+        let ranges = scan_braced_fields(&text, 0)?;
+        assert_eq!(
+            form_layout_child_item_tag(wrapper, &text, &ranges),
+            Some("Table")
         );
+        assert_eq!(
+            form_layout_child_item_name_range(&text, wrapper, &ranges),
+            Some(ranges[5].clone())
+        );
+        let mut edits = Vec::new();
+        assert!(
+            patch_table_measured_properties(&text, &ranges, &item, &mut edits).is_err(),
+            "wrapper {wrapper}"
+        );
+        assert!(edits.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn refused_overlays_report_the_unapplied_property() -> Result<()> {
+    for (tag, name, value) in [
+        ("InputField", "MinWidth", "2"),
+        ("ColumnGroup", "HeaderDataPath", "Rows"),
+        ("PeriodField", "FooterDataPath", "Rows"),
+        ("ChartField", "FooterBackColor", "web:AliceBlue"),
+        ("AutoCommandBar", "Width", "10"),
+        ("Button", "PlacementArea", "autoCmds"),
+        ("Table", "OnMainServerUnavalableBehavior", "MakeDisable"),
+    ] {
+        let item = xml_item(tag, name, value)?;
+        let error = measured_slots::check_patch(&item, false).unwrap_err();
+        assert!(error.to_string().contains(name), "{error}");
+    }
+    Ok(())
 }

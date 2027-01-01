@@ -18,9 +18,51 @@ fn service_group_count_moves_suffix_only() {
     fields[24] = "0";
     let properties = measured_slots::read("ContextMenu", &fields, &refs, false);
     let mut xml = String::new();
-    measured_slots::emit(&mut xml, &properties, 1, false);
+    measured_slots::emit(&mut xml, &properties, 1);
     assert!(xml.contains("<Width>42</Width>"));
     assert!(xml.contains("<Visible>false</Visible>"));
     fields[21] = "2";
     assert!(measured_slots::read("ContextMenu", &fields, &refs, false).is_empty());
+}
+
+#[test]
+fn button_order_uses_direct_siblings_and_retains_typed_values() {
+    use measured_slots::Value;
+    let mut xml = String::from(
+        "<Button>\r\n\t<Type>UsualButton</Type>\r\n\t<CommandName>0</CommandName>\r\n\t<ExtendedTooltip><MinWidth>4</MinWidth></ExtendedTooltip>\r\n</Button>\r\n",
+    );
+    let properties = vec![
+        ("MinWidth", Value::Scalar("2".into())),
+        ("PlacementArea", Value::Scalar("autoCmds".into())),
+    ];
+    measured_slots::insert(&mut xml, "Button", &properties, 1).unwrap();
+    measured_slots::insert(&mut xml, "Button", &properties, 1).unwrap();
+    assert_eq!(
+        xml,
+        "<Button>\r\n\t<Type>UsualButton</Type>\r\n\t<MinWidth>2</MinWidth>\r\n\t<PlacementArea>autoCmds</PlacementArea>\r\n\t<CommandName>0</CommandName>\r\n\t<ExtendedTooltip><MinWidth>4</MinWidth></ExtendedTooltip>\r\n</Button>\r\n"
+    );
+    let mut invalid = String::from("<Button><CommandName>0</CommandName></Button>");
+    assert_eq!(
+        measured_slots::insert(&mut invalid, "Button", &properties, 1),
+        Err(FormSchemaWriteError::InvalidControlXml)
+    );
+}
+
+#[test]
+fn column_zero_requires_a_value_list_owner() {
+    let names = BTreeMap::from([("1".to_string(), "Choices".to_string())]);
+    let mut bindings = FormOwnerScopedBindingIndexes::default();
+    bindings.attribute_columns.insert(
+        FormAttributeColumnKey {
+            attribute_id: "1".into(),
+            column_id: "0".into(),
+        },
+        Some("Value".into()),
+    );
+    let resolve = |index: &FormOwnerScopedBindingIndexes| {
+        resolve_form_attribute_declared_column_path("{1,{0}}", "1", &names, index)
+    };
+    assert_eq!(resolve(&bindings), None);
+    bindings.value_list_attribute_ids.insert("1".into());
+    assert_eq!(resolve(&bindings).as_deref(), Some("Choices.Value"));
 }

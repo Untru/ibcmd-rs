@@ -4711,6 +4711,7 @@ pub struct NativeColumnGroupPayload<'a> {
     pub header_horizontal_align: Option<&'a str>,
     pub picture: &'a str,
     pub title_back_color: &'a str,
+    pub header_data_path: &'a str,
     pub fixing_in_table: Option<&'a str>,
 }
 
@@ -4723,6 +4724,7 @@ impl NativeColumnGroupPayload<'_> {
             header_horizontal_align: None,
             picture: "{4,0,{0},\"\",-1,-1,1,0,\"\"}",
             title_back_color: "{3,4,{0}}",
+            header_data_path: "{0}",
             fixing_in_table: None,
         }
     }
@@ -4741,11 +4743,12 @@ pub fn format_column_group_payload(payload: &NativeColumnGroupPayload<'_>) -> Op
         "0",
     )?;
     Some(format!(
-        "{{2,{group},{show_title},{show_in_header},{header_align},{picture},{title_back_color},{{0}},{{\"Pattern\"}},\"\",{{1,0}},{fixing}}}",
+        "{{2,{group},{show_title},{show_in_header},{header_align},{picture},{title_back_color},{header_data_path},{{\"Pattern\"}},\"\",{{1,0}},{fixing}}}",
         show_title = u8::from(payload.show_title),
         show_in_header = u8::from(payload.show_in_header),
         picture = payload.picture,
         title_back_color = payload.title_back_color,
+        header_data_path = payload.header_data_path,
     ))
 }
 

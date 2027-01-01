@@ -100,6 +100,7 @@ pub enum Kind {
     Title,
     ToolTip,
     HeaderFormat,
+    Localized,
     Font,
     TitleFont,
     Color,
@@ -113,7 +114,8 @@ pub fn kind(name: &str) -> Kind {
         "Title" => Kind::Title,
         "ToolTip" => Kind::ToolTip,
         "HeaderFormat" => Kind::HeaderFormat,
-        "Font" => Kind::Font,
+        "FooterText" | "WarningOnEdit" => Kind::Localized,
+        "Font" | "FooterFont" => Kind::Font,
         "TitleFont" => Kind::TitleFont,
         "Width" | "Height" | "MinWidth" | "MaxWidth" | "MaxHeight" | "ImageScale"
         | "HeightInTableRows" => Kind::Number,
@@ -139,14 +141,27 @@ pub fn property(tag: &str, name: &str) -> Option<&'static Property> {
 /// codecs retain their typed values and layout-specific omission rules.
 /// Only these properties may overlay a template or extend its XML output.
 pub fn supplements(tag: &str) -> &'static [(&'static str, &'static Property)] {
+    bindings(tag, false)
+}
+
+/// The writer already fills the common field header, even for fields whose
+/// options have their own codec. Those header slots also participate in
+/// readback, independently of the options codec's historical admission list.
+pub fn reader_bindings(tag: &str) -> &'static [(&'static str, &'static Property)] {
+    bindings(tag, true)
+}
+
+fn bindings(tag: &str, reader: bool) -> &'static [(&'static str, &'static Property)] {
     type Bindings = BTreeMap<&'static str, Vec<(&'static str, &'static Property)>>;
-    static TABLE: OnceLock<Bindings> = OnceLock::new();
-    TABLE
+    static WRITER: OnceLock<Bindings> = OnceLock::new();
+    static READER: OnceLock<Bindings> = OnceLock::new();
+    let cache = if reader { &READER } else { &WRITER };
+    cache
         .get_or_init(|| {
             let mut table = Bindings::new();
             for (control, properties) in &oracle().controls {
                 for (name, spec) in properties {
-                    if supplemental(control, name) {
+                    if supplemental(control, name) || (reader && shared_property(control, name)) {
                         table.entry(control).or_default().push((name, spec));
                     }
                 }
@@ -155,6 +170,92 @@ pub fn supplements(tag: &str) -> &'static [(&'static str, &'static Property)] {
         })
         .get(tag)
         .map_or(&[], Vec::as_slice)
+}
+
+/// Explicitly refuse native-only bindings on the stored-template route.
+pub fn requires_native_writer(tag: &str, name: &str, top_level: bool) -> bool {
+    match (tag, name) {
+        ("PeriodField", "FooterDataPath")
+        | ("ColumnGroup", "HeaderDataPath")
+        | ("ButtonGroup", "TitleTextColor")
+        | ("Popup", "GroupHorizontalAlign" | "GroupVerticalAlign")
+        | (
+            "InputField",
+            "MultipleValueDataPath"
+            | "MultipleValuePictureDataPath"
+            | "MultipleValuePresentDataPath",
+        ) => true,
+        (
+            "InputField",
+            "AutoShowClearButtonMode"
+            | "AutoShowOpenButtonMode"
+            | "AutoCorrectionOnTextInput"
+            | "SpellCheckingOnTextInput"
+            | "AutoCapitalizationOnTextInput"
+            | "SpecialTextInputMode"
+            | "OnScreenKeyboardReturnKeyText"
+            | "AutofillHint",
+        ) => true,
+        ("Table", "RefreshRequest" | "AllowGettingCurrentRowURL") => !top_level,
+        _ => false,
+    }
+}
+
+fn shared_property(tag: &str, name: &str) -> bool {
+    if tag == "Popup" {
+        return matches!(name, "GroupHorizontalAlign" | "GroupVerticalAlign");
+    }
+    if !tag.ends_with("Field") {
+        return false;
+    }
+    match name {
+        "EditMode"
+        | "HeaderHorizontalAlign"
+        | "ShowInHeader"
+        | "ShowInFooter"
+        | "AutoCellHeight"
+        | "CellHyperlink"
+        | "FixingInTable"
+        | "HorizontalAlign"
+        | "TitleHeight"
+        | "ReadOnly"
+        | "Enabled"
+        | "Visible"
+        | "DefaultItem"
+        | "VerticalAlign"
+        | "GroupHorizontalAlign"
+        | "GroupVerticalAlign"
+        | "ToolTipRepresentation" => true,
+        "SkipOnInput"
+        | "FooterHorizontalAlign"
+        | "FooterText"
+        | "FooterTextColor"
+        | "FooterFont"
+        | "TitleBackColor"
+        | "WarningOnEdit"
+        | "WarningOnEditRepresentation" => {
+            matches!(
+                tag,
+                "ChartField"
+                    | "DendrogramField"
+                    | "GanttChartField"
+                    | "ProgressBarField"
+                    | "TrackBarField"
+            )
+        }
+        "TitleTextColor" => tag == "DendrogramField",
+        "TitleFont" => matches!(
+            tag,
+            "DendrogramField"
+                | "GanttChartField"
+                | "GeographicalSchemaField"
+                | "PDFDocumentField"
+                | "PlannerField"
+        ),
+        "Font" => matches!(tag, "CalendarField" | "CheckBoxField"),
+        "EnableDrag" => tag == "PlannerField",
+        _ => false,
+    }
 }
 
 fn supplemental(tag: &str, name: &str) -> bool {
@@ -257,6 +358,7 @@ pub fn record_slot(tag: &str, fields: &[&str], index: usize) -> Option<usize> {
         ("12", "LabelDecoration" | "PictureDecoration") if matches!(len, 36 | 37) => len - 36,
         ("55", "Table") if len >= 99 && index < 54 => 0,
         ("55", "Table") if index >= 62 => len.checked_sub(99)?,
+        ("22", "Popup") if index > 21 => after_children(21, 30)?,
         ("22", "ContextMenu" | "AutoCommandBar") => after_children(21, 29)?,
         ("22", "ColumnGroup" | "ButtonGroup" | "Popup") if index == 20 => {
             usize::from(fields.get(5)?.trim().starts_with('{'))

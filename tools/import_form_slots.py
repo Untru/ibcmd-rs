@@ -10,6 +10,7 @@ a structured property, but its example is never part of the schema.
 """
 
 import csv
+import hashlib
 import json
 import re
 import sys
@@ -49,6 +50,8 @@ def property_spec(rows):
     for row in rows:
         if row["level"] == "pair":
             base = json.loads(row["stored_base"])
+            if re.fullmatch(r"-?\d+", row["xml_value"]):
+                spec["number_probe"] = row["xml_value"]
             if (re.fullmatch(r"-?\d+", row["xml_value"])
                     and len(base) == 1 and re.fullmatch(r"-?\d+", base[0])
                     and row["logical_paths"] in json.loads(row["slot_path"])):
@@ -96,7 +99,18 @@ def generate(source):
         spec = json.dumps(property_spec(rows), separators=(",", ":"), sort_keys=True)
         controls[control].append(f'  "{tag}":{spec}')
     blocks = [f' "{tag}":{{\n' + ",\n".join(props) + "\n }" for tag, props in controls.items()]
-    return '{"build":"' + BUILD + '","controls":{\n' + ",\n".join(blocks) + "\n}}\n"
+    metadata = {
+        "schemaVersion": 1,
+        "source": {
+            "product": "1C:Enterprise",
+            "release": BUILD,
+            "derivation": "Isolated synthetic XML 2.20 form contrasts against native storage and export",
+            "inputSha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        },
+        "build": BUILD,
+    }
+    header = json.dumps(metadata, separators=(",", ":"))
+    return header[:-1] + ',"controls":{\n' + ",\n".join(blocks) + "\n}}\n"
 
 
 if __name__ == "__main__":
