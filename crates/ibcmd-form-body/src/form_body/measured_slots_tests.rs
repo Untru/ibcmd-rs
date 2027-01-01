@@ -94,7 +94,7 @@ fn verify(
     properties: &measured_slots::Properties,
 ) -> Result<(), FormSchemaWriteError> {
     let mut checks = measurement_checks::Checks::default();
-    checks.add("1", tag, properties)?;
+    checks.add("1", "Probe", tag, properties)?;
     checks.verify(xml)
 }
 
@@ -189,7 +189,7 @@ fn root_scalars_follow_counted_pairs_and_optional_blocks() {
     let properties = measured_slots::root(&fields);
     let check = |xml| {
         let mut checks = measurement_checks::Checks::default();
-        checks.add("", "Form", &properties)?;
+        checks.add("", "", "Form", &properties)?;
         checks.verify(xml)
     };
     check("<Form><ReadOnly>true</ReadOnly><Scale>130</Scale></Form>").unwrap();
@@ -223,7 +223,17 @@ fn an_unknown_bag_is_not_interpreted_as_an_option() {
         0,
         &measured_slots::Options::new(),
     );
-    assert!(checks.contains(&("PropertyBag.Revision", measured_slots::Value::Required)));
+    assert_eq!(
+        verify("<ColumnGroup id=\"1\"/>", "ColumnGroup", &checks),
+        Err(FormSchemaWriteError::UnknownControlBag {
+            tag: "ColumnGroup",
+            id: "1".into(),
+            name: "Probe".into(),
+            property: "PropertyBag.Revision",
+            revision: "99".into(),
+            members: 12,
+        })
+    );
     assert!(!checks.iter().any(|(name, _)| *name == "Group"));
 }
 
@@ -241,8 +251,14 @@ fn a_tooltip_must_write_its_own_importance() {
     let mut checks = measurement_checks::Checks::default();
     checks.collect(None, &[item]).unwrap();
     let xml = r#"<Form><ChildItems><Button id="1" DisplayImportance="High"><ExtendedTooltip id="2"/></Button></ChildItems></Form>"#;
-    assert!(
-        matches!(checks.verify(xml), Err(FormSchemaWriteError::UnwrittenControlProperty { tag, property: "DisplayImportance" }) if tag == "ExtendedTooltip")
+    assert_eq!(
+        checks.verify(xml),
+        Err(FormSchemaWriteError::UnwrittenControlProperty {
+            tag: "ExtendedTooltip".into(),
+            name: "Tip".into(),
+            id: "2".into(),
+            property: "DisplayImportance",
+        })
     );
 }
 
@@ -432,4 +448,21 @@ fn two_gantt_tables_keep_separate_requirements_in_document_order() {
             ..
         })
     ));
+}
+
+#[test]
+fn duplicate_nonzero_control_id_names_both_items_and_the_property() {
+    let mut checks = measurement_checks::Checks::default();
+    let properties = [("Width", measured_slots::Value::Required)];
+    checks.add("7", "First", "Table", &properties).unwrap();
+    assert_eq!(
+        checks.add("7", "Second", "LabelField", &properties),
+        Err(FormSchemaWriteError::DuplicateControlId {
+            tag: "LabelField",
+            id: "7".into(),
+            name: "Second".into(),
+            previous_name: "First".into(),
+            property: "Width",
+        })
+    );
 }

@@ -11,6 +11,8 @@ mod measurement_checks {
     use std::collections::VecDeque;
 
     struct Control {
+        id: String,
+        name: String,
         tag: &'static str,
         missing: Vec<&'static str>,
     }
@@ -20,6 +22,8 @@ mod measurement_checks {
             if let Some(property) = self.missing.first() {
                 return Err(FormSchemaWriteError::UnwrittenControlProperty {
                     tag: self.tag.to_owned(),
+                    id: self.id,
+                    name: self.name,
                     property,
                 });
             }
@@ -38,22 +42,55 @@ mod measurement_checks {
         pub(super) fn add(
             &mut self,
             id: &str,
+            name: &str,
             tag: &'static str,
             properties: &[(&'static str, Value)],
         ) -> Result<(), FormSchemaWriteError> {
-            let missing: Vec<_> = properties
-                .iter()
-                .filter_map(|(name, value)| (*value == Value::Required).then_some(*name))
-                .collect();
-            if id == "0" && tag == "Table" {
-                self.gantt_tables.push_back(Control { tag, missing });
-            } else if !missing.is_empty()
-                && self
-                    .by_id
-                    .insert(id.to_owned(), Control { tag, missing })
-                    .is_some()
-            {
-                return Err(FormSchemaWriteError::InvalidControlXml);
+            let mut missing = Vec::new();
+            for (property, value) in properties {
+                match value {
+                    Value::Required => missing.push(*property),
+                    Value::UnknownBag { revision, members } => {
+                        return Err(FormSchemaWriteError::UnknownControlBag {
+                            tag,
+                            id: id.to_owned(),
+                            name: name.to_owned(),
+                            property,
+                            revision: revision.clone(),
+                            members: *members,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let gantt_table = id == "0" && tag == "Table";
+            if !gantt_table && missing.is_empty() {
+                return Ok(());
+            }
+            let control = Control {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                tag,
+                missing,
+            };
+            if gantt_table {
+                self.gantt_tables.push_back(control);
+            } else {
+                use std::collections::btree_map::Entry;
+                match self.by_id.entry(id.to_owned()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(control);
+                    }
+                    Entry::Occupied(entry) => {
+                        return Err(FormSchemaWriteError::DuplicateControlId {
+                            tag,
+                            id: control.id,
+                            name: control.name,
+                            previous_name: entry.get().name.clone(),
+                            property: control.missing[0],
+                        });
+                    }
+                }
             }
             Ok(())
         }
@@ -64,16 +101,17 @@ mod measurement_checks {
             children: &[FormChildItem],
         ) -> Result<(), FormSchemaWriteError> {
             if let Some(bar) = bar {
-                self.add(&bar.id, "AutoCommandBar", &bar.measured)?;
+                self.add(&bar.id, &bar.name, "AutoCommandBar", &bar.measured)?;
                 self.collect(None, &bar.child_items)?;
             }
             for item in children {
-                self.add(&item.id, item.tag, &item.measured)?;
+                self.add(&item.id, &item.name, item.tag, &item.measured)?;
                 if let Some(tip) = &item.extended_tooltip
                     && tip.stored_importance
                 {
                     self.add(
                         &tip.id,
+                        &tip.name,
                         FormChildItemDisplayImportanceSchema::TOOLTIP,
                         &[(
                             FormChildItemDisplayImportanceSchema::ATTRIBUTE,
@@ -179,6 +217,7 @@ mod measured_slots {
         // A typed codec owns this property. Its direct XML child or
         // attribute must be present before the control can be published.
         Required,
+        UnknownBag { revision: String, members: usize },
         Scalar(String),
         Font(String),
         Localized(Vec<(String, String)>),
@@ -345,7 +384,18 @@ mod measured_slots {
                         slot - first,
                         options,
                     ) {
-                        properties.push(("PropertyBag.Revision", Value::Required));
+                        properties.push((
+                            "PropertyBag.Revision",
+                            Value::UnknownBag {
+                                revision: options
+                                    .first()
+                                    .copied()
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_owned(),
+                                members: options.len(),
+                            },
+                        ));
                         return;
                     }
                     checked_options = true;
@@ -367,7 +417,7 @@ mod measured_slots {
     ) -> Result<(), FormSchemaWriteError> {
         if properties
             .iter()
-            .all(|(_, value)| *value == Value::Required)
+            .all(|(_, value)| matches!(value, Value::Required | Value::UnknownBag { .. }))
         {
             return Ok(());
         }
@@ -375,7 +425,7 @@ mod measured_slots {
             measured_order::siblings(xml, indent).ok_or(FormSchemaWriteError::InvalidControlXml)?;
         let mut edits = Vec::new();
         for entry @ (name, value) in properties {
-            if *value == Value::Required {
+            if matches!(value, Value::Required | Value::UnknownBag { .. }) {
                 continue;
             }
             // A typed property may have been emitted by the original layout
@@ -410,7 +460,7 @@ mod measured_slots {
         let tab = "\t".repeat(indent);
         for (name, value) in properties {
             match value {
-                Value::Required => continue,
+                Value::Required | Value::UnknownBag { .. } => continue,
                 Value::Scalar(value) => {
                     xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
                         indent,
@@ -1608,7 +1658,7 @@ fn extract_form_body_xml_from_body_detailed_single(
     }
     let started = Instant::now();
     if let Err(error) = renumber_form_zero_item_ids(auto_command_bar.as_mut(), &mut child_items)
-        .and_then(|()| checks.add("", "Form", &measured_slots::root(&form_fields)))
+        .and_then(|()| checks.add("", "", "Form", &measured_slots::root(&form_fields)))
         .and_then(|()| checks.collect(auto_command_bar.as_ref(), &child_items))
     {
         return Some(DetailedFormBodyExtraction::Rejected { diagnostics, error });
@@ -3073,6 +3123,23 @@ pub(super) type CanonicalFormChoiceParameterCluster = FormChoiceParameterCluster
 pub enum FormSchemaWriteError {
     UnwrittenControlProperty {
         tag: String,
+        id: String,
+        name: String,
+        property: &'static str,
+    },
+    UnknownControlBag {
+        tag: &'static str,
+        id: String,
+        name: String,
+        property: &'static str,
+        revision: String,
+        members: usize,
+    },
+    DuplicateControlId {
+        tag: &'static str,
+        id: String,
+        name: String,
+        previous_name: String,
         property: &'static str,
     },
     InvalidControlXml,
@@ -34946,6 +35013,8 @@ pub(super) fn format_form_child_item_xml(
                 item.item_type
                     .ok_or_else(|| FormSchemaWriteError::UnwrittenControlProperty {
                         tag: item.tag.to_owned(),
+                        id: item.id.clone(),
+                        name: item.name.clone(),
                         property: "AdditionSource.Type",
                     })?;
             xml.push_str(&format!("{tab}\t<AdditionSource>\r\n"));
