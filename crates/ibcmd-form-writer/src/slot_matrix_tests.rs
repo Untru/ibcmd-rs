@@ -1449,3 +1449,22 @@ fn zero_width_border_is_an_explicit_style() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn collapsed_group_distinguishes_absent_and_empty_item() -> Result<()> {
+    let property = r#"<CollapsedRepresentationItem xsi:type="xs:string"/>"#;
+    for dialect in ["2.21", "2.22"] {
+        let source = modern_xml(
+            "UsualGroup",
+            "CollapsedRepresentationItem",
+            property,
+            dialect,
+        );
+        let xml = round_trip_control(&source, dialect)?;
+        assert!(xml.contains(property), "{xml}");
+        let absent = round_trip_control(&source.replace(property, ""), dialect)?;
+        assert!(!absent.contains("CollapsedRepresentationItem"));
+        assert!(round_trip_control(&source.replace("xs:string", "xs:int"), dialect).is_err());
+    }
+    Ok(())
+}

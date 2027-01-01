@@ -375,6 +375,8 @@ pub enum FactSource {
 /// What an appended member holds when it is not a scalar code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactObject {
+    /// The typed empty string has a distinct negative item id.
+    EmptyItemReference,
     /// One quoted string. The empty key is omitted.
     StringKey,
     /// A colour tuple; the unset `{3,4,{0}}` writes nothing.
@@ -396,6 +398,12 @@ pub struct FactObjectRule {
 
 /// Every object-valued 8.5.1 fact rule (total function over the 8.5.1 corpus).
 pub const FACT_OBJECT_RULES: &[FactObjectRule] = &[
+    FactObjectRule {
+        tags: &["UsualGroup"],
+        source: FactSource::Bag("38", 11),
+        element: "CollapsedRepresentationItem",
+        object: FactObject::EmptyItemReference,
+    },
     FactObjectRule {
         tags: &["Table"],
         source: FactSource::Item("73", 4),
@@ -1196,7 +1204,7 @@ mod tests {
     #[test]
     fn v85_fact_rules_are_well_formed() {
         assert!(is_canonical_uuid(COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID));
-        assert_eq!(FACT_OBJECT_RULES.len(), 11);
+        assert_eq!(FACT_OBJECT_RULES.len(), 12);
         assert_eq!(FACT_RULES.len(), 61);
         let mut projections = std::collections::BTreeSet::new();
         for rule in FACT_RULES {

@@ -101,6 +101,11 @@ fn fact_object_xml(
 ) -> Result<Option<String>> {
     let text = node.to_text();
     Ok(match object {
+        FactObject::EmptyItemReference => match text.as_str() {
+            "0" => None,
+            "-1" => Some(format!("<{element} xsi:type=\"xs:string\"/>\r\n")),
+            _ => bail!("unsupported {element} reference"),
+        },
         FactObject::StringKey => {
             let key = crate::parse_1c_quoted_string(&text)
                 .with_context(|| format!("invalid {element}"))?;

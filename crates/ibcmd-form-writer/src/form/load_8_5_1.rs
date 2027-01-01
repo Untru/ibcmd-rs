@@ -942,6 +942,19 @@ fn apply_declarative_load_rules(
             continue;
         }
         let encoded = match rule.object {
+            FactObject::EmptyItemReference => match take_subtree(edits, element, rule.element)? {
+                Some(index)
+                    if layout != FormLayout::V8_3
+                        && edits.elements[index].self_closing
+                        && item_attribute(edits, index, "type")?.as_deref()
+                            == Some("xs:string")
+                        && item_attribute(edits, index, "nil")?.is_none() =>
+                {
+                    Some("-1".to_owned())
+                }
+                Some(_) => bail!("unsupported {tag}.{} reference", rule.element),
+                None => None,
+            },
             FactObject::StringKey => match take(edits, element, rule.element)? {
                 Some(_) if layout == FormLayout::V8_3 => {
                     bail!("Table.{} requires 8.5 storage", rule.element)

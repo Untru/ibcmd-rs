@@ -184,6 +184,7 @@ pub fn modern(
             ("BackPictureEffect", "Hyperlink"),
             ("CardRepresentationType", "Hyperlink"),
             ("BackPicture", "ExtendedTooltip"),
+            ("CollapsedRepresentationItem", "ExtendedTooltip"),
         ],
         _ => &[],
     };
