@@ -7693,10 +7693,9 @@ pub fn native_rights(
 /// template mode. A document with no cells but columns, a height, merges and
 /// named areas (1 of 1, `Catalogs/Номенклатура` `КарточкаНоменклатуры`) fills
 /// the column count at member 19, the height at 20, the merges at 29 and the
-/// named areas at 32, ends its language record in 1 and stores 1 and a nil
-/// uuid where the skeleton has member 40's 0. The language record's third
-/// member is what a load from XML writes, 1. Anything else refuses.
-fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<String> {
+/// named areas at 32. A fresh import keeps zero language flags and no
+/// layout identifier for the measured empty and named-area profiles.
+fn native_embedded_spreadsheet(form_text: &str, attribute: &str, fresh: bool) -> Result<String> {
     use ibcmd_form_schema::EmbeddedSpreadsheetLanguage;
     use ibcmd_form_schema::embedded_spreadsheet::{LANGUAGE_SETTINGS, NIL_UUID, VALUE_TYPE_UUID};
 
@@ -7836,9 +7835,21 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     }
     let filled = columns > 0 || height > 0 || !merges.is_empty() || !names.is_empty();
     let english = matches!(language, Some(EmbeddedSpreadsheetLanguage::English { .. }));
-    let language = language
-        .unwrap_or(EmbeddedSpreadsheetLanguage::PlatformDefault)
-        .stored_record(filled);
+    let language = language.unwrap_or(EmbeddedSpreadsheetLanguage::PlatformDefault);
+    let fresh_flags = fresh
+        && (!filled
+            || (!names.is_empty()
+                && !merges.is_empty()
+                && matches!(
+                    language,
+                    EmbeddedSpreadsheetLanguage::Empty
+                        | EmbeddedSpreadsheetLanguage::PlatformDefault
+                )));
+    let language = if fresh_flags {
+        language.fresh_record()
+    } else {
+        language.stored_record(filled)
+    };
     let format =
         ibcmd_form_schema::embedded_spreadsheet::text_format(None, width, false, protection);
     let merges = if merges.is_empty() {
@@ -7851,7 +7862,7 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     } else {
         format!("{{{},{}}}", names.len(), names.join(","))
     };
-    let member_40 = if filled && !english {
+    let member_40 = if filled && !english && !fresh_flags {
         format!("1,{NIL_UUID}")
     } else {
         "0".into()
@@ -9200,7 +9211,11 @@ fn format_native_form_body_with_bindings(
         {
             let text = form_text
                 .ok_or_else(|| anyhow!("an embedded spreadsheet needs the Form.xml text"))?;
-            Some(native_embedded_spreadsheet(text, &attribute.name)?)
+            Some(native_embedded_spreadsheet(
+                text,
+                &attribute.name,
+                fresh_layout,
+            )?)
         } else if attribute.settings.is_some() && native_embedded_flowchart(attribute) {
             let text = form_text
                 .ok_or_else(|| anyhow!("an embedded graphical scheme needs the Form.xml text"))?;

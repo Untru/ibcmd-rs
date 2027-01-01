@@ -12621,6 +12621,17 @@ pub enum EmbeddedSpreadsheetLanguage {
 }
 
 impl EmbeddedSpreadsheetLanguage {
+    /// A fresh cell-free import has no stored language or layout flags.
+    pub fn fresh_record(self) -> String {
+        match self {
+            Self::Russian => r#"{"ru","ru",0,1,"ru","Русский","Русский",0}"#.into(),
+            Self::PlatformDefault => {
+                r##"{"#","",0,1,"#","Язык по умолчанию","Язык по умолчанию",0}"##.into()
+            }
+            other => other.stored_record(false),
+        }
+    }
+
     /// Encode the language member of a stored cell-free MOXCEL document.
     pub fn stored_record(self, has_layout: bool) -> String {
         let layout_flag = u8::from(has_layout);
