@@ -63,10 +63,11 @@ PictureColor. After normalizing the root version, removing the 31 alias
 lines from 2.21 and the single step line from 2.22, all 27 pairs were
 byte-identical.
 
-An explicit PictureColor already in the legacy projection survives either
-upgrade. This is a preservation check on synthetic input. The measurements
-do not establish a separate 8.3 storage slot for it. No new storage mapping
-or change to native 8.5 body handling follows from these counts.
+An explicit PictureColor already in the legacy projection survives the 2.21
+upgrade. The 2.22 upgrade drops it: 8.5.4.2145 discards the property on load
+and never emits it. This is a check on synthetic input. The measurements do
+not establish a separate 8.3 storage slot for it. No new storage mapping or
+change to native 8.5 body handling follows from these counts.
 
 The Gantt setting belongs to a form attribute. In XML 2.22 the final child
 of Settings with type `d4p1:GanttChart` is `d4p1:intervalEditStep`, directly
