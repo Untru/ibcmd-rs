@@ -1994,6 +1994,8 @@ pub(crate) fn compile_xml_2_21_form_body_with_defaults(
 ) -> Result<String> {
     let xml = std::str::from_utf8(form_xml).context("2.21 Form.xml is not valid UTF-8")?;
     let (xml20, facts) = down_convert_xml_2_21_form_as(xml, source, items_root, layout)?;
+    // The projected root says 2.20 even when Gantt settings use 2.22.
+    defaults.projected_from_xml_2_22 = is_xml_2_22_form(form_xml);
     defaults.native_8_5_layout = layout == FormLayout::V8_5_1;
     let body = crate::compile_native_form_body_8_3_inner(
         xml20.as_bytes(),

@@ -3424,6 +3424,7 @@ pub(crate) struct RootPatchDefaults {
     one_slot_commands: bool,
     anonymous_skeleton_services: bool,
     native_8_5_layout: bool,
+    projected_from_xml_2_22: bool,
     empty_group_list: bool,
     empty_custom_settings_folder: bool,
     empty_report_references: BTreeSet<&'static str>,
@@ -6653,6 +6654,7 @@ fn native_embedded_chart(
     form_text: &str,
     attribute: &str,
     gantt: bool,
+    projected_from_xml_2_22: bool,
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
     let missing =
@@ -6669,7 +6671,10 @@ fn native_embedded_chart(
     if close <= open {
         return Err(missing());
     }
-    crate::form_chart::encode_form_chart(&block[open..close], gantt, |name| {
+    let xml_2_22 = gantt
+        && (projected_from_xml_2_22
+            || crate::form::load_8_5_1::is_xml_2_22_form(form_text.as_bytes()));
+    crate::form_chart::encode_form_chart(&block[open..close], gantt, xml_2_22, |name| {
         source?.resolve_style_item_uuid(name).ok()
     })
 }
@@ -7501,6 +7506,7 @@ fn format_native_form_body_with_bindings(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
+    let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
     let one_slot_commands = defaults.one_slot_commands;
     let root_bag = native_root_property_bag(
         properties,
@@ -7648,7 +7654,13 @@ fn format_native_form_body_with_bindings(
         {
             let text =
                 form_text.ok_or_else(|| anyhow!("an embedded chart needs the Form.xml text"))?;
-            Some(native_embedded_chart(text, &attribute.name, gantt, source)?)
+            Some(native_embedded_chart(
+                text,
+                &attribute.name,
+                gantt,
+                projected_from_xml_2_22,
+                source,
+            )?)
         } else if attribute.settings.is_some() && native_embedded_planner(attribute) {
             let text =
                 form_text.ok_or_else(|| anyhow!("an embedded planner needs the Form.xml text"))?;
