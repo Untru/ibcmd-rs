@@ -1295,3 +1295,26 @@ fn conditional_visibility_preserves_controls_and_services() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn modern_field_tail_values_round_trip_outside_input_fields() -> Result<()> {
+    for dialect in ["2.21", "2.22"] {
+        for (tag, name, value) in [
+            ("PeriodField", "AutoWidthInTable", "ByDataAndTitle"),
+            ("PeriodField", "CellMark", "IconCircle"),
+            ("CalendarField", "CellMark", "ShapeUnderTextOval"),
+            ("RadioButtonField", "Orientation", "Horizontal"),
+            ("SpreadSheetDocumentField", "PointerType", "Regular"),
+        ] {
+            let property = element(name, value);
+            let source = modern_xml(tag, name, &property, dialect);
+            let xml = round_trip_control(&source, dialect)?;
+            assert_eq!(
+                xml.matches(property.as_str()).count(),
+                1,
+                "{dialect} {tag}: {xml}"
+            );
+        }
+    }
+    Ok(())
+}

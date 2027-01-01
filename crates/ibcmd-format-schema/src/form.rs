@@ -1222,6 +1222,11 @@ pub static ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_2_21_VALUES: ValueMap = ValueMap:
 
 pub static RADIO_ORIENTATION_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
+        brace: "0",
+        xml: Some("Horizontal"),
+        edt: None,
+    },
+    EnumEntry {
         brace: "1",
         xml: None,
         edt: None,

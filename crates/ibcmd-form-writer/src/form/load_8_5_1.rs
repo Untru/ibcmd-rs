@@ -844,6 +844,15 @@ fn store_fact_slot(
 
 pub(crate) fn extra_period_scalar(name: &str, value: Option<&str>) -> bool {
     sweep::period_companion(name, value)
+        || FACT_RULES.iter().any(|rule| {
+            matches!(rule.element, "AutoWidthInTable" | "CellMark")
+                && rule.element == name
+                && value.is_none_or(|xml| {
+                    rule.values_for(ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG)
+                        .iter()
+                        .any(|entry| entry.xml == Some(xml))
+                })
+        })
         || slots::property(ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG, name).is_some_and(
             |spec| {
                 !spec.wire_mappings.is_empty()

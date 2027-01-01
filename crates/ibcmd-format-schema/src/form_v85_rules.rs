@@ -492,6 +492,19 @@ impl FactRule {
 // Non-default values measured against the paired 8.5.1 form records in
 // corpus-form-observed-scalars and corpus-form-bound-scalars. Unknown
 // wire codes and unknown spellings must fail in both directions.
+static POINTER_TYPE: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Regular"),
+        edt: None,
+    },
+]);
+
 static CELL_MARK: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
@@ -628,6 +641,14 @@ pub const CELL_HYPERLINK_REPRESENTATION: FactRule = FactRule {
 
 /// Complete declarative table of scalar/pair 8.5.1 <-> XML 2.21 fact rules.
 pub const FACT_RULES: &[FactRule] = &[
+    FactRule {
+        tags: &["SpreadSheetDocumentField"],
+        source: FactSource::BagMember("15", 27),
+        element: "PointerType",
+        replaces: &[],
+        values: &POINTER_TYPE,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
     // Form root: appended trailer members.
     FactRule {
         tags: &["Form"],
@@ -702,7 +723,7 @@ pub const FACT_RULES: &[FactRule] = &[
         load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
-        tags: &["InputField", "LabelField"],
+        tags: FORM_FIELD_TAGS,
         source: FactSource::Item("48", 1),
         element: "CellMark",
         replaces: &[],
@@ -1120,7 +1141,7 @@ mod tests {
     fn v85_fact_rules_are_well_formed() {
         assert!(is_canonical_uuid(COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID));
         assert_eq!(FACT_OBJECT_RULES.len(), 9);
-        assert_eq!(FACT_RULES.len(), 59);
+        assert_eq!(FACT_RULES.len(), 60);
         let mut projections = std::collections::BTreeSet::new();
         for rule in FACT_RULES {
             for tag in rule.tags {
