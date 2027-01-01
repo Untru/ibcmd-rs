@@ -1026,6 +1026,12 @@ pub fn decode_tuple_members_for_profile(
                         crate::db_object_codec::deferred::Source::Tuple(schema.profile)
                             .retain(&items[index])
                     }
+                    (
+                        BraceSlot::RecordField,
+                        ValueKind::Enum(_) | ValueKind::DesignTimeRef { .. },
+                    ) if schema.kind == ObjectKind::Configuration => {
+                        decode_record_field(&items[index], spec, resolver).context(label)?
+                    }
                     (BraceSlot::RecordField, _) => {
                         decode_record_field(&items[index], spec, resolver)?
                     }

@@ -648,7 +648,6 @@ fn properties_tuple(
         "RequiredMobileApplicationPermissions",
         "StandaloneConfigurationRestrictionRoles",
         "MobileApplicationURLs",
-        "MainClientApplicationWindowMode",
         "DatabaseTablespacesUseMode",
         "DefaultConstantsForm",
     ] {
@@ -697,11 +696,6 @@ fn properties_tuple(
             require_default(p, name, &[], &context.version)?;
         }
         for (name, expected) in [
-            (
-                "MainClientApplicationWindowInterfaceVariant",
-                &[v85::INTERFACE_VARIANT][..],
-            ),
-            ("ClientApplicationTheme", &[v85::THEME][..]),
             (
                 cfg::F_WINDOWS_OPEN_VARIANT.0,
                 &[Pair::TABS.window, Pair::DIALOGS.window][..],
@@ -1895,6 +1889,17 @@ mod tests {
         compile_root("DefaultRunMode", "ManagedApplication").unwrap();
         compile_root("DefaultRunMode", "Auto").unwrap();
         assert!(compile_root("DefaultRunMode", "Unknown").is_err());
+        for (name, value) in [
+            ("ClientApplicationTheme", "Light"),
+            ("ClientApplicationTheme", "Dark"),
+            (
+                "MainClientApplicationWindowInterfaceVariant",
+                "NavigationTop",
+            ),
+        ] {
+            compile_root(name, value).unwrap();
+            assert!(compile_root(name, "Unknown").is_err());
+        }
         assert!(compile_root("DefaultInterface", "Interface.Unknown").is_err());
         assert!(
             compile_root(
@@ -1926,14 +1931,8 @@ mod tests {
                 "MobileApplicationURLs",
                 "<Value><baseUrl>https://example.org</baseUrl></Value>",
             ),
-            ("ClientApplicationTheme", "Light"),
-            ("MainClientApplicationWindowMode", "Workplace"),
             ("CompatibilityMode", "DontUse"),
             ("DatabaseTablespacesUseMode", "Use"),
-            (
-                "MainClientApplicationWindowInterfaceVariant",
-                "NavigationTop",
-            ),
         ] {
             let error = compile_root(name, value).unwrap_err();
             let message = format!("{error:#}");

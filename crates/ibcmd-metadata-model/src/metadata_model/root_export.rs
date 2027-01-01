@@ -993,7 +993,6 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         (35, nil),
         (42, "\"\""),
         (44, "1"),
-        (45, "0"),
         (46, nil),
         (47, nil),
         (48, nil),
@@ -1011,9 +1010,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         ConfigurationShape::V67 => {}
         ConfigurationShape::V68 => {}
         ConfigurationShape::V76 => {
-            for (index, expected) in [(61, "0"), (63, "0"), (66, "0")] {
-                expect(t, index, expected)?;
-            }
+            expect(t, 61, "0")?;
             // 67 and 68 are read below (`v76_window_migration`).
             v76_window_migration(t)?;
             for index in 69..77 {
@@ -1464,13 +1461,24 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         cfg::WindowMigration::DIALOGS
     };
     if xml_2_21 {
-        push(leaf(
-            "MainClientApplicationWindowInterfaceVariant",
-            "NavigationLeft",
-        ));
-        push(leaf("ClientApplicationTheme", "Auto"));
+        if shape == ConfigurationShape::V76 {
+            push(property(cfg::F_WINDOW_INTERFACE)?);
+            push(property(cfg::F_THEME)?);
+        } else {
+            use ibcmd_schema::configuration_v85_projection as v85;
+            push(leaf(cfg::F_WINDOW_INTERFACE.0, v85::INTERFACE_VARIANT));
+            push(leaf(cfg::F_THEME.0, v85::THEME));
+        }
+    } else if shape == ConfigurationShape::V76 {
+        for id in [cfg::F_WINDOW_INTERFACE, cfg::F_THEME] {
+            if model.get(id).and_then(IrValue::as_str)
+                != schema.field(id).and_then(|field| field.xml.default_xml)
+            {
+                bail!("Configuration.{} cannot be projected to XML 2.20", id.0);
+            }
+        }
     }
-    push(leaf("MainClientApplicationWindowMode", "Normal"));
+    push(property(cfg::F_WINDOW_MODE)?);
     if xml_2_21 {
         push(leaf(cfg::F_WINDOWS_OPEN_VARIANT.0, pair.window));
     }
@@ -1583,6 +1591,43 @@ mod tests {
         }
         text.push_str("</MetaDataObject>");
         text
+    }
+
+    #[test]
+    fn window_theme_and_navigation_keep_their_independent_codes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty-xml-8.5.1");
+        let path = root.join("Configuration.xml");
+        let writer = DescriptorContext::new(&root, "2.21").unwrap();
+        let reader = ExportContext {
+            names: NameIndex::from_config_index(&writer.index),
+            version: "2.21".into(),
+            compat: compatibility(&writer),
+        };
+        let original = fs::read_to_string(&path).unwrap();
+        for (theme, code) in [("Light", "1"), ("Dark", "2")] {
+            let xml = original
+                .replace(">NavigationLeft<", ">NavigationTop<")
+                .replace(
+                    "<ClientApplicationTheme>Auto",
+                    &format!("<ClientApplicationTheme>{theme}"),
+                );
+            let bytes =
+                compile_descriptor("Configuration", &path, xml.as_bytes(), &writer).unwrap();
+            let tree = parse_row(&bytes).unwrap();
+            let tuple = super::read_row(&tree).unwrap().tuple;
+            assert_eq!(tuple[63].as_atom(), Some(code));
+            assert_eq!(tuple[66].as_atom(), Some("1"));
+            let exported = export_descriptor("Configuration", &bytes, &reader).unwrap();
+            assert!(exported.contains(&format!(">{theme}</ClientApplicationTheme>")));
+            assert!(
+                exported.contains(">NavigationTop</MainClientApplicationWindowInterfaceVariant>")
+            );
+            let (_, mut prepared) = super::PreparedConfiguration::prepare(&tree).unwrap();
+            prepared.0.tuple[63] = Brace::num(9);
+            let error = prepared.render(&reader).unwrap_err();
+            assert!(format!("{error:#}").contains("Configuration.ClientApplicationTheme"));
+        }
     }
 
     /// A configuration goes XML -> row -> XML and comes back byte for byte,
@@ -1746,6 +1791,30 @@ mod tests {
             export_descriptor("Configuration", &compiled, &context).unwrap(),
             auto
         );
+        for (mode, code) in [
+            ("Workplace", "1"),
+            ("FullscreenWorkplace", "2"),
+            ("Kiosk", "3"),
+            ("EmbeddedWorkplace", "4"),
+        ] {
+            let input = xml.replace(">Normal<", &format!(">{mode}<"));
+            let bytes = compile_descriptor(
+                "Configuration",
+                &path,
+                input.as_bytes(),
+                &descriptor_context,
+            )
+            .unwrap();
+            let parsed = parse_row(&bytes).unwrap();
+            assert_eq!(
+                super::read_row(&parsed).unwrap().tuple[45].as_atom(),
+                Some(code)
+            );
+            assert_eq!(
+                export_descriptor("Configuration", &bytes, &context).unwrap(),
+                input
+            );
+        }
         // The row a native import stages: the compatibility in field 26 is the
         // configuration's own (8.3.24), the extension compatibility in field 43
         // is the platform's edition.

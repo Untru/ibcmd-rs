@@ -16,6 +16,9 @@ pub const F_EXTENSION_PURPOSE: FieldId = FieldId("ConfigurationExtensionPurpose"
 pub const F_KEEP_MAPPING: FieldId = FieldId("KeepMappingToExtendedConfigurationObjectsByIDs");
 pub const F_NAME_PREFIX: FieldId = FieldId("NamePrefix");
 pub const F_CONFIG_EXT_COMPAT_MODE: FieldId = FieldId("ConfigurationExtensionCompatibilityMode");
+pub const F_WINDOW_MODE: FieldId = FieldId("MainClientApplicationWindowMode");
+pub const F_WINDOW_INTERFACE: FieldId = FieldId("MainClientApplicationWindowInterfaceVariant");
+pub const F_THEME: FieldId = FieldId("ClientApplicationTheme");
 pub const F_DEFAULT_RUN_MODE: FieldId = FieldId("DefaultRunMode");
 pub const F_USE_PURPOSES: FieldId = FieldId("UsePurposes");
 pub use crate::basic_form::{USE_PURPOSE_VALUES, USE_PURPOSES_GUID};
@@ -403,6 +406,31 @@ pub static SCRIPT_VARIANT_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
+const fn designer_option(brace: &'static str, xml: &'static str) -> EnumEntry {
+    EnumEntry {
+        brace,
+        xml: Some(xml),
+        edt: None,
+    }
+}
+
+static WINDOW_MODES: ValueMap = ValueMap::new(&[
+    designer_option("0", "Normal"),
+    designer_option("1", "Workplace"),
+    designer_option("2", "FullscreenWorkplace"),
+    designer_option("3", "Kiosk"),
+    designer_option("4", "EmbeddedWorkplace"),
+]);
+static WINDOW_INTERFACES: ValueMap = ValueMap::new(&[
+    designer_option("0", "NavigationLeft"),
+    designer_option("1", "NavigationTop"),
+]);
+static THEMES: ValueMap = ValueMap::new(&[
+    designer_option("0", "Auto"),
+    designer_option("1", "Light"),
+    designer_option("2", "Dark"),
+]);
+
 const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
 /// Complete 61-slot accounting for `Configuration` rev `68` (`8.3.27`).
@@ -452,7 +480,7 @@ const SLOTS_V68: &[SlotAccounting] = &[
     SlotAccounting::DeferredUnmodeled,                           // 42
     SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),             // 43
     SlotAccounting::Field(F_EXTENSION_PURPOSE),                  // 44
-    SlotAccounting::IgnoredWithDefault("0"),                     // 45
+    SlotAccounting::Field(F_WINDOW_MODE),                        // 45
     SlotAccounting::IgnoredWithDefault(NIL),                     // 46
     SlotAccounting::IgnoredWithDefault(NIL),                     // 47
     SlotAccounting::IgnoredWithDefault(NIL),                     // 48
@@ -486,8 +514,8 @@ const SLOTS_V76: &[SlotAccounting] = &{
         .0
         .copy_from_slice(SLOTS_V68);
     slots[61] = SlotAccounting::IgnoredWithDefault("0");
-    slots[63] = SlotAccounting::IgnoredWithDefault("0");
-    slots[66] = SlotAccounting::IgnoredWithDefault("0");
+    slots[63] = SlotAccounting::Field(F_THEME);
+    slots[66] = SlotAccounting::Field(F_WINDOW_INTERFACE);
     let mut index = 69;
     while index < slots.len() {
         slots[index] = SlotAccounting::IgnoredWithDefault(NIL);
@@ -593,7 +621,8 @@ pub fn historical_prefix_tail(tag: &str, arity: usize) -> Option<Vec<HistoricalP
             }
             (_, SlotAccounting::Field(id))
                 if *id == F_BINARY_DATA_STORAGE_MODE
-                    || *id == F_BINARY_DATA_BLOCK_STORAGE_USE_MODE =>
+                    || *id == F_BINARY_DATA_BLOCK_STORAGE_USE_MODE
+                    || *id == F_WINDOW_MODE =>
             {
                 HistoricalPrefixTailValue::FieldDefault(*id)
             }
@@ -723,9 +752,9 @@ const fn reference(
     }
 }
 
-// Measured Designer references. No EDT binding or extension property ID
+// Measured Designer fields. No EDT binding or extension property ID
 // is inferred from the storage slot.
-const fn designer_reference(id: FieldId, value_kind: ValueKind) -> FieldSpec {
+const fn designer_field(id: FieldId, value_kind: ValueKind) -> FieldSpec {
     FieldSpec {
         id,
         property_id: None,
@@ -742,6 +771,18 @@ const fn designer_reference(id: FieldId, value_kind: ValueKind) -> FieldSpec {
         edt: None,
         si: None,
     }
+}
+
+const fn designer_enum(
+    id: FieldId,
+    values: &'static ValueMap,
+    default: &'static str,
+    profile: ProfileId,
+) -> FieldSpec {
+    let mut field = designer_field(id, ValueKind::Enum(values));
+    field.min_profile = profile;
+    field.xml.default_xml = Some(default);
+    field
 }
 
 const FIELDS_V8_3_27: &[FieldSpec] = &[
@@ -1027,7 +1068,7 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         }),
         si: None,
     },
-    designer_reference(
+    designer_field(
         F_ADDITIONAL_DICTIONARIES,
         ValueKind::DesignTimeRefList {
             expected_kind: Some("CommonTemplate"),
@@ -1103,7 +1144,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         "defaultSearchForm",
         "CommonForm",
     ),
-    designer_reference(
+    designer_enum(F_WINDOW_MODE, &WINDOW_MODES, "Normal", ProfileId::V8_3_27),
+    designer_field(
         F_DEFAULT_INTERFACE,
         ValueKind::DesignTimeRef {
             expected_kind: Some("Interface"),
@@ -1393,6 +1435,21 @@ pub const BASE: BaseObjectSchema = BaseObjectSchema {
 };
 
 const DELTA_V8_5_1_FIELDS: &[DeltaField] = &[
+    DeltaField {
+        spec: designer_enum(
+            F_WINDOW_INTERFACE,
+            &WINDOW_INTERFACES,
+            "NavigationLeft",
+            ProfileId::V8_5_1,
+        ),
+        xml_anchor: OrderAnchor::Before(F_WINDOW_MODE.0),
+        edt_anchor: None,
+    },
+    DeltaField {
+        spec: designer_enum(F_THEME, &THEMES, "Auto", ProfileId::V8_5_1),
+        xml_anchor: OrderAnchor::Before(F_WINDOW_MODE.0),
+        edt_anchor: None,
+    },
     DeltaField {
         spec: FieldSpec {
             id: F_CAPTION,
