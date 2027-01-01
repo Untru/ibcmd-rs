@@ -286,7 +286,7 @@ pub(super) fn canonical_reference_names(
     }
     add_configuration_root_command_interface_references(
         &mut canonical_refs,
-        inventory.metadata_texts,
+        inventory.configuration_module_groups,
         inventory.object_refs,
     );
     if let Some(eds) = inventory.eds_export {
@@ -973,16 +973,13 @@ pub(super) fn configuration_top_level_reference(
 /// both paths derive the identical route-based role name.
 fn add_configuration_root_command_interface_references(
     canonical_refs: &mut BTreeMap<String, String>,
-    metadata_texts: &[MetadataTextRow],
+    configuration_groups: &BTreeSet<String>,
     object_refs: &BTreeMap<String, String>,
 ) {
     let Some(configuration_reference) = configuration_top_level_reference(object_refs) else {
         return;
     };
-    for row in metadata_texts {
-        let Some(identity) = parse_configuration_header_uuid(&row.text) else {
-            continue;
-        };
+    for identity in configuration_groups {
         for suffix in ["9", "a"] {
             let Some(role) =
                 ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
@@ -1141,14 +1138,6 @@ fn build_config_dump_children(
         // parts by `<identity>.<n>`, and the bare identity never appears as a
         // `<Metadata>` id (0 occurrences across УТ, БСП demo, ERP УХ and both
         // ERP УХ mini-configurations).
-        //
-        // That identity was previously recognized only through
-        // `configuration_module_groups`, which infers it from *file names* --
-        // an owner id carrying module-like suffixes but no bare record. ERP
-        // УХ's `Web_Service` and `MDM_Management` ship no configuration module
-        // records at all, so that set comes out empty, the identity header is
-        // taken for an unnameable child, and ConfigDumpInfo.xml is skipped
-        // whole. Reading it from the record that states it holds either way.
         let configuration_identity = parse_configuration_header_uuid(&row.text);
         let dimension_builtin_fields = (row.kind.as_deref()
             == Some(ibcmd_schema::external_data_source_children::DIMENSION_TABLE_KIND))

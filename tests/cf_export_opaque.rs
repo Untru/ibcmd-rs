@@ -608,6 +608,50 @@ const GROUP: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000101";
 const INTERFACE: &str = r#"{7,1,1,{0},{0,{0,{"B",1},0}},0,0,0,0,0}"#;
 
 #[test]
+fn paired_leftovers_cannot_claim_the_root_interface_or_module() {
+    let stale = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    for (suffix, companion, live, leftover, file) in [
+        (
+            "9",
+            "5",
+            INTERFACE,
+            INTERFACE,
+            "MainSectionCommandInterface.xml",
+        ),
+        (
+            "0",
+            "1",
+            "\u{feff}// live\r\n",
+            "\u{feff}// stale\r\n",
+            "OrdinaryApplicationModule.bsl",
+        ),
+    ] {
+        let temp = TempDirectory::new();
+        let id = format!("{GROUP}.{suffix}");
+        let other = format!("{stale}.{suffix}");
+        let extra = format!("{stale}.{companion}");
+        let mut entries = canonical_configuration_entries("Demo");
+        entries.push(packed(&id, live));
+        entries.push(packed(&other, leftover));
+        entries.push(packed(&extra, "unused"));
+        entries.push(packed(
+            "versions",
+            &format!(
+                r#"{{1,3,"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION},"{id}",{FIRST_VERSION},"{other}",{NEXT_VERSION},"{extra}",{NEXT_VERSION}}}"#
+            ),
+        ));
+        check_storage_warning(&temp.0, entries, &other, "unknown_storage_row");
+        for tree in ["cf", "streamed"] {
+            let ext = temp.0.join(tree).join("Ext");
+            let text = fs::read_to_string(ext.join(file)).unwrap();
+            assert!(suffix != "0" || text.contains("// live"), "{text}");
+            assert!(!ext.join("Help.xml").exists());
+            assert!(!ext.join("ExternalConnectionModule.bsl").exists());
+        }
+    }
+}
+
+#[test]
 fn uncounted_rows_cannot_claim_the_root_interfaces() {
     for (group, suffix, file) in [
         (GROUP, "9", "MainSectionCommandInterface"),

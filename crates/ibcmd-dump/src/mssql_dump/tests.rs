@@ -887,6 +887,7 @@ fn source_asset_discovery_fails_closed_for_aggregate_decoder_miss() {
     let misses = source_asset_discovery_misses(
         &eds_export::SourceRows::new(&[metadata], None),
         &file_names,
+        &BTreeSet::new(),
         &rows_by_file_name,
         &BTreeMap::new(),
         &BTreeMap::new(),

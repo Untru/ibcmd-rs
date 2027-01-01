@@ -115,6 +115,16 @@ pub(super) fn configuration_module_groups(
     file_names: &BTreeSet<String>,
     metadata: &[MetadataTextRow],
 ) -> BTreeSet<String> {
+    // Even a sparse root (including an extension with a single module)
+    // states its header. Only selections without a root need suffix evidence.
+    if let Some(root) = metadata
+        .iter()
+        .find(|row| super::is_configuration_metadata_row(row))
+    {
+        return super::parse_configuration_header_uuid(&root.text)
+            .into_iter()
+            .collect();
+    }
     let mut suffixes_by_id = BTreeMap::<&str, BTreeSet<&str>>::new();
     for file_name in file_names {
         let Ok(row_id) = ConfigRowId::parse(file_name) else {
@@ -132,14 +142,13 @@ pub(super) fn configuration_module_groups(
                 && is_configuration_module_group(metadata_id, suffixes)
         })
         .map(|(metadata_id, _)| metadata_id.to_string())
-        // Sparse configurations and extensions can store just one body
-        // under the embedded header, without any application modules.
-        .chain(
-            metadata
-                .iter()
-                .filter_map(|row| super::parse_configuration_header_uuid(&row.text)),
-        )
         .collect()
+}
+
+fn configuration_standalone_route() -> &'static SourceAssetRoute {
+    ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+        .route("Configuration", SourceAssetRole::StandaloneContent)
+        .expect("configuration standalone route is registered")
 }
 
 pub(super) fn file_names_have_standalone_content_asset<'a>(
@@ -151,23 +160,13 @@ pub(super) fn file_names_have_standalone_content_asset<'a>(
 pub(super) fn standalone_content_asset_file_names<'a>(
     file_names: impl IntoIterator<Item = &'a str>,
 ) -> BTreeSet<String> {
-    let mut suffixes_by_id = BTreeMap::<&str, BTreeSet<&str>>::new();
-    for file_name in file_names {
-        let Ok(row_id) = ConfigRowId::parse(file_name) else {
-            continue;
-        };
-        suffixes_by_id
-            .entry(row_id.owner())
-            .or_default()
-            .insert(row_id.suffix_component());
-    }
-
-    suffixes_by_id
+    // This prefetch runs before reading the configuration. A sparse root
+    // may have only standalone content. The header decides ownership later.
+    let suffix = configuration_standalone_route().suffix();
+    file_names
         .into_iter()
-        .filter(|(metadata_id, suffixes)| {
-            suffixes.contains("f") && is_configuration_module_group(metadata_id, suffixes)
-        })
-        .map(|(metadata_id, _)| format!("{metadata_id}.f"))
+        .filter(|name| name.ends_with(suffix) && ConfigRowId::parse(name).is_ok())
+        .map(str::to_owned)
         .collect()
 }
 
@@ -175,8 +174,9 @@ pub(super) fn standalone_content_reference_uuids_from_config_rows(
     rows: &[ConfigRow],
 ) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
+    let suffix = configuration_standalone_route().suffix();
     for row in rows {
-        if !row.file_name.ends_with(".f") {
+        if !row.file_name.ends_with(suffix) {
             continue;
         }
         let Ok(bytes) = row.binary_bytes() else {
@@ -1062,14 +1062,25 @@ pub(super) fn source_asset_paths_with_indexes(
     let metadata_texts = sources.texts;
     let eds_dirs = sources.owner_dirs();
 
-    let has_configuration =
-        super::config_dump_info::configuration_top_level_reference(object_refs).is_some();
+    let has_configuration = super::config_dump_info::configuration_top_level_reference(object_refs)
+        .is_some()
+        || metadata_texts
+            .iter()
+            .any(super::is_configuration_metadata_row);
     let mut paths = BTreeMap::new();
     for (metadata_id, suffixes) in suffixes_by_id {
         if file_names.contains(metadata_id) {
             continue;
         }
-        let is_configuration_group = is_configuration_module_group(metadata_id, &suffixes);
+        let is_configuration_group = configuration_groups.contains(metadata_id);
+        // The fixed alias can also hold the supplier list. Preserve its
+        // selected asset routes without admitting it as a module group.
+        if has_configuration
+            && !is_configuration_group
+            && !super::config_dump_info::is_configuration_alias(metadata_id, object_refs)
+        {
+            continue;
+        }
         for route in ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
             .configuration_routes()
         {
@@ -1094,14 +1105,9 @@ pub(super) fn source_asset_paths_with_indexes(
                 );
             }
         }
-        let standalone_id = format!("{metadata_id}.f");
+        let route = configuration_standalone_route();
+        let standalone_id = format!("{metadata_id}{}", route.suffix());
         if is_configuration_group && file_names.contains(standalone_id.as_str()) {
-            let route = ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
-                .route(
-                    "Configuration",
-                    ibcmd_compiler_families::compiler::families::assets::SourceAssetRole::StandaloneContent,
-                )
-                .expect("configuration standalone route is registered");
             paths.insert(
                 standalone_id,
                 SourceAsset {
@@ -1119,14 +1125,6 @@ pub(super) fn source_asset_paths_with_indexes(
                 .expect("configuration command-interface route is registered");
             let suffix = route.suffix().trim_start_matches('.');
             if !is_configuration_group && !suffixes.contains(suffix) {
-                continue;
-            }
-            // A selection can lack the root. When present, use the same
-            // owners as dynamic discovery even if an unrelated body decodes.
-            if has_configuration
-                && !configuration_groups.contains(metadata_id)
-                && !super::config_dump_info::is_configuration_alias(metadata_id, object_refs)
-            {
                 continue;
             }
             let interface_id = format!("{metadata_id}.{suffix}");
@@ -1240,6 +1238,7 @@ pub(super) const HELP_DISCOVERY_MISS: &str = "help_decoder_failed";
 pub(super) fn source_asset_discovery_misses(
     sources: &SourceRows<'_>,
     file_names: &BTreeSet<&str>,
+    configuration_groups: &BTreeSet<String>,
     rows_by_file_name: &BTreeMap<&str, &ConfigRow>,
     command_refs: &BTreeMap<String, String>,
     metadata_refs: &BTreeMap<String, MetadataCommandReference>,
@@ -1297,23 +1296,17 @@ pub(super) fn source_asset_discovery_misses(
     for row_misses in row_misses {
         misses.extend(row_misses);
     }
-    let mut suffixes_by_id = BTreeMap::<&str, BTreeSet<&str>>::new();
-    for file_name in file_names {
-        let Ok(row_id) = ConfigRowId::parse(file_name) else {
-            continue;
-        };
-        suffixes_by_id
-            .entry(row_id.owner())
-            .or_default()
-            .insert(row_id.suffix_component());
-    }
-    for (owner_id, suffixes) in suffixes_by_id {
-        if !is_configuration_module_group(owner_id, &suffixes) {
-            continue;
-        }
+    for owner_id in configuration_groups {
         for suffix in ["9", "a"] {
             let body_id = format!("{owner_id}.{suffix}");
             if !file_names.contains(body_id.as_str()) {
+                continue;
+            }
+            // The streamed reader has only the header until conversion.
+            if rows_by_file_name
+                .get(body_id.as_str())
+                .is_some_and(|row| row.binary_is_empty())
+            {
                 continue;
             }
             let parsed = rows_by_file_name

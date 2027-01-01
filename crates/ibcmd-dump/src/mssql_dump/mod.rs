@@ -4052,6 +4052,8 @@ fn dump_table_rows_with_options_mode(
     if let Some(eds) = &eds_export {
         eds.take_rendering_from(&mut descriptor_inputs);
     }
+    let configuration_module_groups =
+        configuration_module_groups(&file_names_owned, metadata_texts);
     let active_extension = extension::active();
     let model_plan = extract_metadata_xml.then(|| {
         model_export::ModelPlan::from_rows(
@@ -4083,7 +4085,12 @@ fn dump_table_rows_with_options_mode(
                 rayon::join(
                     || {
                         if extract_module_text {
-                            module_body_paths_from_texts_with_forms(&rows, &sources, None)
+                            module_body_paths_from_texts_with_forms(
+                                &rows,
+                                &sources,
+                                &configuration_module_groups,
+                                None,
+                            )
                         } else {
                             BTreeMap::new()
                         }
@@ -4372,8 +4379,6 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeMap::new()
     };
-    let configuration_module_groups =
-        configuration_module_groups(&file_names_owned, metadata_texts);
     let mut source_assets = source_asset_paths_with_indexes(
         &rows,
         &sources,
@@ -4425,6 +4430,7 @@ fn dump_table_rows_with_options_mode(
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
         &sources,
         &file_names_owned.iter().map(String::as_str).collect(),
+        &configuration_module_groups,
         &rows_by_file_name,
         &command_refs,
         &metadata_refs,
@@ -5805,6 +5811,8 @@ fn dump_table_rows_streamed(
     let mut eds_export = (extract_metadata_xml && !inventory_only)
         .then(|| eds_export::build(&index_metadata_texts, source_version.as_str(), inputs))
         .flatten();
+    let configuration_module_groups =
+        configuration_module_groups(&file_names, &index_metadata_texts);
     let orphans = OrphanDescriptors::from_plan(
         model_plan
             .as_ref()
@@ -5899,6 +5907,7 @@ fn dump_table_rows_streamed(
         module_body_paths_from_texts_with_forms(
             &write_index_rows,
             &sources,
+            &configuration_module_groups,
             form_refs_complete.then_some(&form_refs),
         )
     } else {
@@ -6119,8 +6128,6 @@ fn dump_table_rows_streamed(
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
     let detail_started = PartClock::start();
-    let configuration_module_groups =
-        configuration_module_groups(&file_names, &index_metadata_texts);
     let mut source_assets = source_asset_paths_with_indexes(
         &write_index_rows,
         &sources,
@@ -6200,6 +6207,7 @@ fn dump_table_rows_streamed(
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
         selected_sources.as_ref().unwrap_or(&sources),
         &file_names.iter().map(String::as_str).collect(),
+        &configuration_module_groups,
         &write_rows_by_file_name,
         &command_refs,
         &metadata_refs,
@@ -11098,7 +11106,9 @@ fn push_flowchart_connection_end_xml(
 fn module_body_paths(rows: &[ConfigRow]) -> BTreeMap<String, PathBuf> {
     let metadata_texts = build_metadata_text_rows(rows);
     let sources = eds_export::SourceRows::new(&metadata_texts, None);
-    module_body_paths_from_texts_with_forms(rows, &sources, None)
+    let names = rows.iter().map(|row| row.file_name.clone()).collect();
+    let groups = configuration_module_groups(&names, &metadata_texts);
+    module_body_paths_from_texts_with_forms(rows, &sources, &groups, None)
 }
 
 /// [`module_body_paths`], reading `form_refs` when the caller
@@ -11106,6 +11116,7 @@ fn module_body_paths(rows: &[ConfigRow]) -> BTreeMap<String, PathBuf> {
 fn module_body_paths_from_texts_with_forms(
     rows: &[ConfigRow],
     sources: &eds_export::SourceRows<'_>,
+    configuration_groups: &BTreeSet<String>,
     form_refs: Option<&BTreeMap<String, FormSourceReference>>,
 ) -> BTreeMap<String, PathBuf> {
     let metadata_texts = sources.texts;
@@ -11113,17 +11124,9 @@ fn module_body_paths_from_texts_with_forms(
         .iter()
         .map(|row| row.file_name.as_str())
         .collect::<BTreeSet<_>>();
-    let mut paths = configuration_module_body_paths(&file_names);
-    // An extension keeps only the root modules it extends, never the full set
-    // the file-name heuristic above recognises; its configuration row names
-    // the header they hang off (ИТК: `<header>.6` alone).
-    for row in metadata_texts {
-        if let Some(header_uuid) = parse_configuration_header_uuid(&row.text) {
-            paths.extend(configuration_module_body_paths_of(
-                &header_uuid,
-                &file_names,
-            ));
-        }
+    let mut paths = BTreeMap::new();
+    for group in configuration_groups {
+        paths.extend(configuration_module_body_paths_of(group, &file_names));
     }
 
     // Read in parallel, added in row order.
@@ -11163,34 +11166,6 @@ fn module_body_paths_from_texts_with_forms(
                 );
             }
         }
-    }
-
-    paths
-}
-
-fn configuration_module_body_paths(file_names: &BTreeSet<&str>) -> BTreeMap<String, PathBuf> {
-    let mut suffixes_by_id = BTreeMap::<&str, BTreeSet<&str>>::new();
-    for file_name in file_names {
-        let Some((metadata_id, suffix)) = file_name.rsplit_once('.') else {
-            continue;
-        };
-        if metadata_id.is_empty() {
-            continue;
-        }
-        suffixes_by_id
-            .entry(metadata_id)
-            .or_default()
-            .insert(suffix);
-    }
-
-    let mut paths = BTreeMap::new();
-    for (metadata_id, suffixes) in suffixes_by_id {
-        if file_names.contains(metadata_id)
-            || !is_configuration_module_group(metadata_id, &suffixes)
-        {
-            continue;
-        }
-        paths.extend(configuration_module_body_paths_of(metadata_id, file_names));
     }
 
     paths
@@ -11247,7 +11222,7 @@ fn is_configuration_module_group(owner: &str, suffixes: &BTreeSet<&str>) -> bool
                 .configuration_routes()
                 .any(|route| suffixes.contains(route.suffix().trim_start_matches('.')));
     }
-    // The configuration's own `Ext` bodies hang off the one id that has no
+    // For a rootless selection only, look for a group that has no
     // row of its own, and a configuration need not have every module: the
     // DMIL, ISL and mon configurations have no external connection module
     // (their splash and main section pictures went unwritten while all four
