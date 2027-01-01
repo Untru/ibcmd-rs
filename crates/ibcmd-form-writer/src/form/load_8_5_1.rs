@@ -628,13 +628,13 @@ fn project_form(
         }
         if !el
             .parent
-            .is_some_and(|p| edits.elements[p].tag == "ChildItems")
+            .is_some_and(|p| edits.elements[p].tag == Field::CHILD_ITEMS)
         {
             bail!("unsupported RepresentableDocumentField parent");
         }
         for &child in &el.children {
             let name = &edits.elements[child].tag;
-            if matches!(name.as_str(), "Border" | "Events") {
+            if Field::document_only_property(name) {
                 bail!("unmeasured RepresentableDocumentField.{name}");
             }
         }
@@ -878,7 +878,7 @@ fn store_fact_slot(
 pub(crate) fn extra_period_scalar(name: &str, value: Option<&str>) -> bool {
     sweep::period_companion(name, value)
         || FACT_RULES.iter().any(|rule| {
-            matches!(rule.element, "AutoWidthInTable" | "CellMark")
+            rule.is_period_companion()
                 && rule.element == name
                 && value.is_none_or(|xml| {
                     rule.values_for(ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG)
@@ -2230,8 +2230,8 @@ impl UpConversion<'_> {
             let bag_revision = bag.first().and_then(leaf).unwrap_or_default().to_owned();
             let document = facts.is_some_and(|f| f.tag == Field::REPRESENTABLE);
             let (bag_v8_5_1, bag_defaults) = if document {
-                if !self.facts.xml_2_22 || revision != "37" || kind != Field::DOCUMENT_KIND
-                    || bag_revision != "3" || bag.len() != Field::DOCUMENT_BAG_LEN {
+                if !self.facts.xml_2_22 || revision != Field::RECORD || kind != Field::DOCUMENT_KIND
+                    || bag_revision != Field::DOCUMENT_BAG || bag.len() != Field::DOCUMENT_BAG_LEN {
                     bail!("unexpected RepresentableDocumentField property bag");
                 }
                 Some(("0", &[] as &[&str]))

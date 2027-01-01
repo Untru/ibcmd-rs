@@ -207,6 +207,7 @@ pub(super) fn validate(
                 );
             }
         } else if kind.is_standard_field() {
+            let view = FormFieldSchema::header_without_table(view);
             let options = fields(
                 view.get(schema.options_slot().context("field options are absent")?)
                     .context("field has no options")?,
@@ -217,7 +218,7 @@ pub(super) fn validate(
             ensure!(
                 FormFieldSchema::from_raw_layout(
                     wrapper,
-                    FormFieldSchema::header_without_table(view).len(),
+                    view.len(),
                     tag,
                     schema.offset(),
                     view.get(schema.discriminator_slot()).copied(),

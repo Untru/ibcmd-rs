@@ -3069,6 +3069,12 @@ pub struct FormControlBorderSchema {
 }
 
 impl FormControlBorderSchema {
+    pub fn follows_colors(tag: &str) -> bool {
+        matches!(
+            tag,
+            "LabelDecoration" | "PeriodField" | "ViewStatusAddition"
+        )
+    }
     pub const STYLE_ELEMENT: &'static str = "v8ui:style";
 
     pub fn supports_item(item_tag: &str) -> bool {
@@ -3473,6 +3479,25 @@ pub struct FormChildItemDisplayImportanceSchema {
 }
 
 impl FormChildItemDisplayImportanceSchema {
+    pub const ATTRIBUTE: &'static str = "DisplayImportance";
+
+    pub fn written(xml: &str) -> bool {
+        xml.split_once('>')
+            .is_some_and(|(open, _)| open.contains(" DisplayImportance=\""))
+    }
+
+    pub fn service_open(
+        tab: &str,
+        tag: &str,
+        name: &str,
+        id: &str,
+        importance: &str,
+        empty: bool,
+    ) -> String {
+        let end = if empty { "/>" } else { ">" };
+        format!("{tab}<{tag} name=\"{name}\" id=\"{id}\"{importance}{end}\r\n")
+    }
+
     pub fn from_raw_layout(
         wrapper: &str,
         field_count: usize,
@@ -4475,6 +4500,33 @@ pub fn form_calendar_navigation_code(value: Option<&str>) -> Option<&'static str
     }
 }
 
+/// Only the explicit empty string takes the self-closing typed spelling.
+pub fn typed_value_xml(tab: &str, tag: &str, ty: &str, escaped: &str) -> String {
+    if ty == "xs:string" && escaped.is_empty() {
+        format!("{tab}<{tag} xsi:type=\"xs:string\"/>\r\n")
+    } else {
+        format!("{tab}<{tag} xsi:type=\"{ty}\">{escaped}</{tag}>\r\n")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EmptyFormString {
+    AssociatedTable,
+    Bound,
+}
+
+impl EmptyFormString {
+    pub const EMPTY_ID: &'static str = "-1";
+    pub const ABSENT_ID: &'static str = "0";
+    pub fn property(owner: &str, tag: &str) -> Option<Self> {
+        match (owner, tag) {
+            ("Pages" | "UsualGroup", "AssociatedTableElementId") => Some(Self::AssociatedTable),
+            ("InputField", "MinValue" | "MaxValue") => Some(Self::Bound),
+            _ => None,
+        }
+    }
+}
+
 /// Formats one indented scalar XML element line (`\t*<Tag>value</Tag>\r\n`).
 /// Lives in `ibcmd-form-schema` so physical adapters emit schema-owned tags
 /// without inline XML literals.
@@ -4894,6 +4946,53 @@ impl FormFieldSchema {
     pub const SERVICE_NAME: usize = 6;
     pub const KIND: usize = 5;
     pub const PDF_VIEW_COUNT: usize = 57;
+    pub const CALENDAR: &'static str = "CalendarField";
+    pub const RECORD: &'static str = "37";
+    pub const MODERN_RECORD: &'static str = "48";
+    pub const DOCUMENT_BAG: &'static str = "3";
+    pub const CHILD_ITEMS: &'static str = "ChildItems";
+
+    pub fn document_only_property(name: &str) -> bool {
+        matches!(name, "Border" | "Events")
+    }
+
+    pub fn pdf_view(tag: &str, child: &str) -> bool {
+        tag == "PDFDocumentField" && child == "ViewStatusAddition"
+    }
+
+    pub fn direct_services(tag: &str, header: &[&str], full_len: usize) -> &'static [&'static str] {
+        if tag == "PDFDocumentField" && header.last().is_some_and(|v| v.trim() != "1") {
+            &["ContextMenu", "ViewStatusAddition"]
+        } else if header.len() != full_len || tag == "GanttChartField" {
+            &["ContextMenu", "Table"]
+        } else {
+            &["ContextMenu"]
+        }
+    }
+
+    pub fn header_shortcut(tag: &str) -> bool {
+        Self::has_common_header(tag)
+            || matches!(
+                tag,
+                "CommandBar" | "Popup" | "ColumnGroup" | "Pages" | "ButtonGroup" | "AutoCommandBar"
+            )
+    }
+
+    pub fn shortcut_slot(wrapper: &str, tag: &str, offset: usize) -> Option<usize> {
+        match wrapper {
+            "37" if Self::has_common_header(tag) => Some(Self::SHORTCUT + offset),
+            "31" if tag == "Button" => Some(Self::BUTTON_SHORTCUT + offset),
+            "22" if Self::header_shortcut(tag) || tag == "ContextMenu" => {
+                Some(Self::GROUP_SHORTCUT)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn stored_shortcut(raw: &str) -> bool {
+        raw.trim() != "{0,0,0}" && raw.trim().starts_with("{0,")
+    }
+
     pub const SHORTCUT: usize = 37;
     pub const GROUP_SHORTCUT: usize = 18;
     pub const BUTTON_SHORTCUT: usize = 23;
@@ -5877,6 +5976,7 @@ pub struct FormButtonCommonSchema {
 }
 
 impl FormButtonCommonSchema {
+    pub const XML_TAG: &'static str = "Button";
     // The range writer updates only the coarse type and the fine location.
     // A long button can have a prefix before these five scalar slots.
     pub const COARSE_TYPE_SLOT: usize = FORM_SHORT_BUTTON_TYPE_SLOT;
@@ -6169,6 +6269,7 @@ pub struct FormSearchStringAdditionSchema {
 impl FormSearchStringAdditionSchema {
     pub const MENU_SLOT: usize = 15;
     pub const TIP_SLOT: usize = 17;
+    pub const EMPTY_MODERN_TAIL: &'static str = "\"\"";
     pub const SOURCE_SLOT: usize = 19;
     pub const OPTIONS_SLOT: usize = 13;
     const FIELD_COUNT: usize = 24;
@@ -11168,6 +11269,22 @@ pub enum FormTablePropertyBagKey {
 }
 
 impl FormTablePropertyBagKey {
+    pub fn empty_key(tag: &str) -> Option<&'static str> {
+        match tag {
+            "RowFilter" => Some(Self::RowFilter.key()),
+            "TopLevelParent" => Some(FormTableRootPropertyBagKey::EMPTY_PARENT_KEY),
+            _ => None,
+        }
+    }
+
+    pub fn empty_xml(self, tab: &str) -> String {
+        match self {
+            Self::RowFilter => format!("{tab}\t<RowFilter/>\r\n"),
+            Self::TopLevelParent => format!("{tab}<TopLevelParent/>\r\n"),
+            _ => String::new(),
+        }
+    }
+
     pub const EMPTY_STRING: &'static str = r#"{"S",""}"#;
     /// The no-period representation written by native_table_property_bag.
     /// The explicit Custom period carries a separate type and date pair.

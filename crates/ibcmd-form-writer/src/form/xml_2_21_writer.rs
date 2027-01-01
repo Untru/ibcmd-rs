@@ -102,17 +102,20 @@ fn fact_object_xml(
     let text = node.to_text();
     Ok(match object {
         FactObject::EmptyItemReference => match text.as_str() {
-            "0" => None,
-            "-1" => Some(format!("<{element} xsi:type=\"xs:string\"/>\r\n")),
+            ibcmd_form_schema::EmptyFormString::ABSENT_ID => None,
+            ibcmd_form_schema::EmptyFormString::EMPTY_ID => Some(
+                ibcmd_form_schema::typed_value_xml("", element, "xs:string", ""),
+            ),
             _ => bail!("unsupported {element} reference"),
         },
         FactObject::StringKey => {
             let key = crate::parse_1c_quoted_string(&text)
                 .with_context(|| format!("invalid {element}"))?;
             (!key.is_empty()).then(|| {
-                format!(
-                    "<{element}>{}</{element}>\r\n",
-                    ibcmd_1c_text::escape_xml_element_text(&key)
+                ibcmd_form_schema::format_form_scalar_xml_line(
+                    0,
+                    element,
+                    &ibcmd_1c_text::escape_xml_element_text(&key),
                 )
             })
         }
@@ -864,7 +867,9 @@ pub fn apply_form_facts_for_dialect(
     for (element, id) in items {
         if let Some(item) = facts.items.get(&id) {
             use ibcmd_form_schema::FormFieldSchema as Field;
-            if item.revision == "48" && item.kind.as_deref() == Some(Field::REPRESENTABLE_KIND) {
+            if item.revision == Field::MODERN_RECORD
+                && item.kind.as_deref() == Some(Field::REPRESENTABLE_KIND)
+            {
                 if writes_picture_color || edits.elements[element].tag != Field::DOCUMENT_CODEC {
                     bail!("RepresentableDocumentField requires XML 2.22 and a document field");
                 }
@@ -882,7 +887,7 @@ pub fn apply_form_facts_for_dialect(
                 writes_picture_color,
             )
             .map_err(|error| refusal(&edits, element, error))?;
-            if edits.elements[element].tag == "HTMLDocumentField"
+            if edits.elements[element].tag == Field::DOCUMENT_CODEC
                 && let Some(border) = item.bag_tail.first()
                 && border.to_text() != ibcmd_format_schema::form::DEFAULT_BORDER_8_3_BRACE
             {
@@ -904,7 +909,8 @@ pub fn apply_form_facts_for_dialect(
                     ibcmd_form_native::format_native_control_border(Some(style.xml_value()), width)
                         .context("unsupported HTMLDocumentField.Border")?;
                 let text = border.to_text();
-                if text != encoded && text != "{3,0,{0},0,0,0,48312c09-257f-4b29-b280-284dd89efc1e}"
+                if text != encoded
+                    && text != ibcmd_format_schema::form::ZERO_WIDTH_BORDER_WITH_APPEARANCE
                 {
                     bail!("unsupported HTMLDocumentField.Border appearance");
                 }

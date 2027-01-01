@@ -165,19 +165,9 @@ mod measured_slots {
         {
             properties.push(("DisplayImportance", Value::Required));
         }
-        let shortcut = match wrapper {
-            "37" if FormFieldSchema::has_common_header(tag) => {
-                Some(FormFieldSchema::SHORTCUT + offset)
-            }
-            "31" if tag == "Button" => Some(FormFieldSchema::BUTTON_SHORTCUT + offset),
-            "22" if matches!(tag, "ContextMenu" | "AutoCommandBar" | "Popup") => {
-                Some(FormFieldSchema::GROUP_SHORTCUT)
-            }
-            _ => None,
-        };
-        if let Some(raw) = shortcut.and_then(|slot| fields.get(slot))
-            && raw.trim() != "{0,0,0}"
-            && raw.trim().starts_with("{0,")
+        if FormFieldSchema::shortcut_slot(wrapper, tag, offset)
+            .and_then(|slot| fields.get(slot))
+            .is_some_and(|raw| FormFieldSchema::stored_shortcut(raw))
         {
             properties.push(("Shortcut", Value::Required));
         }
@@ -218,9 +208,8 @@ mod measured_slots {
             if *value != Value::Required {
                 continue;
             }
-            let written = if *name == "DisplayImportance" {
-                xml.split_once('>')
-                    .is_some_and(|(open, _)| open.contains(" DisplayImportance=\""))
+            let written = if *name == FormChildItemDisplayImportanceSchema::ATTRIBUTE {
+                FormChildItemDisplayImportanceSchema::written(xml)
             } else {
                 if siblings.is_none() {
                     siblings = Some(measured_order::siblings(xml, indent)?);
@@ -14986,13 +14975,7 @@ fn parse_form_child_item_with_metadata_owners(
         append_form_child_items_by_tag(
             &mut child_items,
             service_fields,
-            if tag == "PDFDocumentField" && fields.last().is_some_and(|v| v.trim() != "1") {
-                &["ContextMenu", "ViewStatusAddition"]
-            } else if fields.len() != service_fields.len() || tag == "GanttChartField" {
-                &["ContextMenu", "Table"]
-            } else {
-                &["ContextMenu"]
-            },
+            FormFieldSchema::direct_services(tag, fields, service_fields.len()),
             main_data_path,
             child_parent_data_path,
             Some(tag),
@@ -15359,7 +15342,7 @@ fn parse_form_child_item_with_metadata_owners(
             Vec::new()
         } else {
             let mut values = measured_slots::read(tag, fields, object_refs, false);
-            if tag == "CalendarField"
+            if tag == FormFieldSchema::CALENDAR
                 && let Some((_, options)) = &field_schema_and_options
             {
                 for (name, slot) in FormFieldSchema::CALENDAR_DATES {
@@ -16077,15 +16060,6 @@ fn parse_form_child_item_with_metadata_owners(
             .then(|| parse_form_table_header_height(fields))
             .flatten(),
         item_shortcut: match tag {
-            tag if FormFieldSchema::has_common_header(tag) => fields
-                .get(FormFieldSchema::SHORTCUT + input_field_top_level_offset)
-                .and_then(|field| parse_common_command_shortcut_value(field)),
-            "Button" if wrapper == "31" => fields
-                .get(FormFieldSchema::BUTTON_SHORTCUT + button_top_level_offset)
-                .and_then(|field| parse_common_command_shortcut_value(field)),
-            _ if wrapper == "22" && tag != "UsualGroup" => fields
-                .get(FormFieldSchema::GROUP_SHORTCUT)
-                .and_then(|field| parse_common_command_shortcut_value(field)),
             // A `Table` spells the same tuple in slot 51 of its own head.
             // Census of all 4 543 traced `Table` items of UT 11.5.27.75: the
             // slot decodes to a shortcut on exactly the 3 the platform writes
@@ -16124,7 +16098,9 @@ fn parse_form_child_item_with_metadata_owners(
             "LabelDecoration" | "PictureDecoration" => fields
                 .get(16)
                 .and_then(|field| parse_common_command_shortcut_value(field)),
-            _ => None,
+            _ => FormFieldSchema::shortcut_slot(wrapper, tag, display_importance_top_level_offset)
+                .and_then(|slot| fields.get(slot))
+                .and_then(|field| parse_common_command_shortcut_value(field)),
         },
         choice_list_height: (tag == "InputField")
             .then(|| {
@@ -23838,9 +23814,10 @@ pub(super) fn parse_form_special_field_layout<'a>(
             options.extend(REVISION_3_TAIL.iter().skip(skip).copied());
         }
     }
+    let fields = FormFieldSchema::header_without_table(fields);
     let schema = FormSpecialFieldSchema::from_raw_layout(
         wrapper,
-        FormFieldSchema::header_without_table(fields).len(),
+        fields.len(),
         fields.get(5 + top_level_offset).map(|field| field.trim()),
         top_level_offset,
         &options,
@@ -33372,7 +33349,7 @@ fn format_form_body_open_xml_with_dcs_profiles(
             || command_bar
                 .measured
                 .iter()
-                .any(|(name, _)| *name != "DisplayImportance")
+                .any(|(name, _)| *name != FormChildItemDisplayImportanceSchema::ATTRIBUTE)
             || command_bar.horizontal_align.is_some()
             || command_bar.autofill == Some(false)
             || !command_bar.child_items.is_empty()
@@ -33391,9 +33368,10 @@ fn format_form_body_open_xml_with_dcs_profiles(
             }
             measured_slots::emit(&mut xml, &command_bar.measured, 2);
             if let Some(shortcut) = &command_bar.shortcut {
-                xml.push_str(&format!(
-                    "\t\t<Shortcut>{}</Shortcut>\r\n",
-                    escape_xml_text(shortcut)
+                xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+                    2,
+                    "Shortcut",
+                    &escape_xml_text(shortcut),
                 ));
             }
             if let Some(horizontal_align) = command_bar.horizontal_align {
@@ -33408,10 +33386,13 @@ fn format_form_body_open_xml_with_dcs_profiles(
             xml.push_str(&format_form_child_items_xml(&command_bar.child_items, 2)?);
             xml.push_str("\t</AutoCommandBar>\r\n");
         } else {
-            xml.push_str(&format!(
-                "\t<AutoCommandBar name=\"{}\" id=\"{}\"{display_importance}/>\r\n",
-                escape_xml_text(&command_bar.name),
-                escape_xml_text(&command_bar.id)
+            xml.push_str(&FormChildItemDisplayImportanceSchema::service_open(
+                "\t",
+                "AutoCommandBar",
+                &escape_xml_text(&command_bar.name),
+                &escape_xml_text(&command_bar.id),
+                &display_importance,
+                true,
             ));
         }
         measured_slots::verify(&xml[start..], "AutoCommandBar", &command_bar.measured, 2)?;
@@ -34448,7 +34429,7 @@ fn format_form_table_property_xml(
             })
             .unwrap_or_default(),
         FormTableXmlProperty::TopLevelParent => match item.top_level_parent_nil {
-            Some(false) => format!("{tab}<TopLevelParent/>\r\n"),
+            Some(false) => TableBagKey::TopLevelParent.empty_xml(&tab),
             Some(true) => format!("{tab}<TopLevelParent xsi:nil=\"true\"/>\r\n"),
             _ => String::new(),
         },
@@ -34613,7 +34594,7 @@ pub(super) fn format_form_child_item_xml(
         && item
             .measured
             .iter()
-            .all(|(name, _)| *name == "DisplayImportance")
+            .all(|(name, _)| *name == FormChildItemDisplayImportanceSchema::ATTRIBUTE)
     {
         let xml = empty_form_service_item_xml(item, &tab, &display_importance);
         measured_slots::verify(&xml, item.tag, &item.measured, indent + 1)?;
@@ -35032,8 +35013,8 @@ pub(super) fn format_form_child_item_xml(
         && item.row_filter_nil == Some(true)
         && (item.table_settings_view_mode.is_some()
             || item.settings_named_item_detailed_representation.is_some());
-    if item.tag == "Table" && item.row_filter_nil == Some(false) {
-        xml.push_str(&format!("{tab}\t<RowFilter/>\r\n"));
+    if item.tag == FormTableSchema::XML_TAG && item.row_filter_nil == Some(false) {
+        xml.push_str(&TableBagKey::RowFilter.empty_xml(&tab));
     }
     if item.tag == "Table" && item.row_filter_nil == Some(true) && !settings_table_row_filter {
         xml.push_str(&format!("{tab}\t<RowFilter xsi:nil=\"true\"/>\r\n"));
@@ -35201,16 +35182,13 @@ pub(super) fn format_form_child_item_xml(
     // precedes `GroupHorizontalAlign`, `HeaderPicture`, the geometry block,
     // `ChoiceList`, `CheckBoxType`, `ValuesPicture`, `ContextMenu` and
     // `ExtendedTooltip`, with no counter-example in the native tree.
-    if (FormFieldSchema::has_common_header(item.tag)
-        || matches!(
-            item.tag,
-            "CommandBar" | "Popup" | "ColumnGroup" | "Pages" | "ButtonGroup" | "AutoCommandBar"
-        ))
+    if FormFieldSchema::header_shortcut(item.tag)
         && let Some(shortcut) = &item.item_shortcut
     {
-        xml.push_str(&format!(
-            "{tab}\t<Shortcut>{}</Shortcut>\r\n",
-            escape_xml_text(shortcut)
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            "Shortcut",
+            &escape_xml_text(shortcut),
         ));
     }
     // The field family writes its alignment run as `HorizontalAlign`,
@@ -35570,9 +35548,10 @@ pub(super) fn format_form_child_item_xml(
     if matches!(item.tag, "LabelDecoration" | "PictureDecoration")
         && let Some(shortcut) = &item.item_shortcut
     {
-        xml.push_str(&format!(
-            "{tab}\t<Shortcut>{}</Shortcut>\r\n",
-            escape_xml_text(shortcut)
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            "Shortcut",
+            &escape_xml_text(shortcut),
         ));
     }
     if item.tag == "Button" {
@@ -35665,12 +35644,13 @@ pub(super) fn format_form_child_item_xml(
             escape_xml_text(data_path)
         ));
     }
-    if item.tag == "Button"
+    if item.tag == FormButtonCommonSchema::XML_TAG
         && let Some(shortcut) = &item.item_shortcut
     {
-        xml.push_str(&format!(
-            "{tab}\t<Shortcut>{}</Shortcut>\r\n",
-            escape_xml_text(shortcut)
+        xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+            indent + 1,
+            "Shortcut",
+            &escape_xml_text(shortcut),
         ));
     }
     // A button's colour triple trails its `DataPath`: over all eight native
@@ -37312,10 +37292,7 @@ pub(super) fn format_form_child_item_xml(
     // `BackColor` before it 12 times and `BorderColor` 4 times (and `BackColor`
     // before `BorderColor` once), never the reverse, and nothing but
     // `ContextMenu`, `ExtendedTooltip` and `Events` follows it.
-    if matches!(
-        item.tag,
-        "LabelDecoration" | "PeriodField" | "ViewStatusAddition"
-    ) {
+    if FormControlBorderSchema::follows_colors(item.tag) {
         xml.push_str(&format_form_control_border_xml(item, indent + 1));
     }
     // `AutoShowOpenButtonMode` stands immediately ahead of
@@ -37557,11 +37534,11 @@ pub(super) fn format_form_child_item_xml(
     if FormFieldSchema::has_common_header(item.tag) {
         for child in direct_regular_children
             .iter()
-            .filter(|child| child.tag == "Table")
+            .filter(|child| child.tag == FormTableSchema::XML_TAG)
         {
             xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
-        direct_regular_children.retain(|child| child.tag != "Table");
+        direct_regular_children.retain(|child| child.tag != FormTableSchema::XML_TAG);
     }
     if item.tag != "Table" && !item.events.is_empty() {
         xml.push_str(&format!("{tab}\t<Events>\r\n"));
@@ -38913,22 +38890,22 @@ pub(super) fn should_emit_explicit_table_skip_on_input(item: &FormChildItem) -> 
 }
 
 fn push_typed_value(xml: &mut String, tab: &str, tag: &str, ty: &str, text: &str) {
-    if ty == "xs:string" && text.is_empty() {
-        xml.push_str(&format!("{tab}\t<{tag} xsi:type=\"xs:string\"/>\r\n"));
-    } else {
-        xml.push_str(&format!(
-            "{tab}\t<{tag} xsi:type=\"{ty}\">{}</{tag}>\r\n",
-            escape_xml_text(text)
-        ));
-    }
+    xml.push_str(&ibcmd_form_schema::typed_value_xml(
+        &format!("{tab}\t"),
+        tag,
+        ty,
+        &escape_xml_text(text),
+    ));
 }
 
 fn empty_form_service_item_xml(item: &FormChildItem, tab: &str, importance: &str) -> String {
-    format!(
-        "{tab}<{} name=\"{}\" id=\"{}\"{importance}/>\r\n",
+    FormChildItemDisplayImportanceSchema::service_open(
+        tab,
         item.tag,
-        escape_xml_text(&item.name),
-        escape_xml_text(&item.id)
+        &escape_xml_text(&item.name),
+        &escape_xml_text(&item.id),
+        importance,
+        true,
     )
 }
 
@@ -38946,14 +38923,17 @@ pub(super) fn format_form_context_menu_xml(
         || item
             .measured
             .iter()
-            .any(|(name, _)| *name != "DisplayImportance")
+            .any(|(name, _)| *name != FormChildItemDisplayImportanceSchema::ATTRIBUTE)
         || item.autofill == Some(false)
         || !item.child_items.is_empty()
     {
-        let mut xml = format!(
-            "{tab}<ContextMenu name=\"{}\" id=\"{}\"{importance}>\r\n",
-            escape_xml_text(&item.name),
-            escape_xml_text(&item.id)
+        let mut xml = FormChildItemDisplayImportanceSchema::service_open(
+            &tab,
+            item.tag,
+            &escape_xml_text(&item.name),
+            &escape_xml_text(&item.id),
+            &importance,
+            false,
         );
         if let Some(rights) = &item.user_visible {
             xml.push_str(&format_form_rights_setting_xml(
@@ -38964,9 +38944,10 @@ pub(super) fn format_form_context_menu_xml(
         }
         measured_slots::emit(&mut xml, &item.measured, indent + 1);
         if let Some(shortcut) = &item.item_shortcut {
-            xml.push_str(&format!(
-                "{tab}\t<Shortcut>{}</Shortcut>\r\n",
-                escape_xml_text(shortcut)
+            xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
+                indent + 1,
+                "Shortcut",
+                &escape_xml_text(shortcut),
             ));
         }
         if item.autofill == Some(false) {

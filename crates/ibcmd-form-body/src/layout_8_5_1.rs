@@ -767,7 +767,7 @@ fn default_pdf_view(view: &Node, owner: &str, facts: &FormFactsV8_5_1) -> Option
     let [tail] = facts.items.get(id)?.tail.as_slice() else {
         return None;
     };
-    if tail.leaf()? != "\"\"" {
+    if tail.leaf()? != Addition::EMPTY_MODERN_TAIL {
         return None;
     }
     let fields = view.list()?;
@@ -862,7 +862,7 @@ fn convert_items_checked(
     // The optional common prefix is a tuple ahead of the kind code and shifts
     // every later member, the bag with them.
     let has_prefix = matches!(members.get(5), Some(Node::List(_)));
-    if item_facts.revision == "48" {
+    if item_facts.revision == ibcmd_form_schema::FormFieldSchema::MODERN_RECORD {
         use ibcmd_form_schema::FormFieldSchema as Field;
         let offset = usize::from(has_prefix);
         let count = Field::PDF_VIEW_COUNT + offset;
@@ -922,7 +922,9 @@ fn convert_items_checked(
         item_facts.bag_tail = bag.split_off(bag_kept);
         item_facts.bag_revision = Some(bag_lead);
         bag[0] = Node::Leaf(bag_v8_3.to_owned());
-        if v8_3 == "37" && kind == ibcmd_form_schema::FormFieldSchema::REPRESENTABLE_KIND {
+        if v8_3 == ibcmd_form_schema::FormFieldSchema::RECORD
+            && kind == ibcmd_form_schema::FormFieldSchema::REPRESENTABLE_KIND
+        {
             use ibcmd_form_schema::FormFieldSchema as Field;
             if bag
                 .get(Field::DOCUMENT_EVENTS)

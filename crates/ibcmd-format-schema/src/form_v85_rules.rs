@@ -509,6 +509,10 @@ pub struct FactRule {
 }
 
 impl FactRule {
+    pub fn is_period_companion(&self) -> bool {
+        matches!(self.element, "AutoWidthInTable" | "CellMark")
+    }
+
     /// Original paired-corpus entries. The isolated sweeps extend this domain.
     pub fn values_for(&self, tag: &str) -> &'static [EnumEntry] {
         // Additional classes are bound by the versioned form slot oracle.

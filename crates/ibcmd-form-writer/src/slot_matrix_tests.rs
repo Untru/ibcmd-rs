@@ -1485,6 +1485,8 @@ fn representable_document_has_its_own_kind_and_no_html_border() -> Result<()> {
     assert!(xml.contains("<Width>52</Width>"));
     assert!(!xml.contains("HTMLDocumentField"));
     assert!(round_trip_control(&source.replace("2.22", "2.21"), "2.21").is_err());
-    assert!(round_trip_control(&source.replace(MENU, &format!("<Border/>{MENU}")), "2.22").is_err());
+    assert!(
+        round_trip_control(&source.replace(MENU, &format!("<Border/>{MENU}")), "2.22").is_err()
+    );
     Ok(())
 }

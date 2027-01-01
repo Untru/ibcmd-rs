@@ -3418,9 +3418,9 @@ fn format_native_child_item(
         // record's tail, as a table keeps its additions; no other field
         // carries one.
         let table = match children.as_slice() {
-            [child] if child.tag == "Table" => Some(*child),
+            [child] if child.tag == FormTableSchema::XML_TAG => Some(*child),
             [] => None,
-            [child] if item.tag == "PDFDocumentField" && child.tag == "ViewStatusAddition" => None,
+            [child] if FormFieldSchema::pdf_view(&item.tag, &child.tag) => None,
             _ => anyhow::bail!("unsupported nested services on <{}>", item.tag),
         };
         let additions = if let [child] = children.as_slice()
@@ -9624,7 +9624,7 @@ fn validate_form_document_with(
                     let mut attribute_count = 0;
                     for attribute in event.attributes() {
                         let attribute = attribute?;
-                        if full_writer && attribute.key.as_ref() == b"DisplayImportance" {
+                        if full_writer && attribute.key.as_ref() == ibcmd_form_schema::FormChildItemDisplayImportanceSchema::ATTRIBUTE.as_bytes() {
                             let value = attribute.unescape_value()?;
                             if ibcmd_form_native::native_display_importance(Some(&value)).is_none()
                             {
@@ -11198,17 +11198,13 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
                             item.choice_list_present = true;
                             item.choice_list = Some(Vec::new());
                         }
-                        "TopLevelParent" | "RowFilter"
-                            if event.attributes().next().is_none()
-                                && item.row_filter_nil.is_none()
-                                && item.top_level_parent_nil.is_none()
-                                && item.empty_table_value.is_none() =>
+                        name if event.attributes().next().is_none()
+                            && item.row_filter_nil.is_none()
+                            && item.top_level_parent_nil.is_none()
+                            && item.empty_table_value.is_none()
+                            && TableBagKey::empty_key(name).is_some() =>
                         {
-                            item.empty_table_value = Some(if local == "RowFilter" {
-                                TableBagKey::RowFilter.key()
-                            } else {
-                                ibcmd_form_schema::FormTableRootPropertyBagKey::EMPTY_PARENT_KEY
-                            });
+                            item.empty_table_value = TableBagKey::empty_key(name);
                         }
                         "RowFilter" => {
                             item.row_filter_nil = Some(
@@ -11227,22 +11223,20 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
                         _ => item.collapsed_representation_title_present = true,
                     }
                 }
-                if matches!(
-                    local.as_str(),
-                    "AssociatedTableElementId" | "MinValue" | "MaxValue"
-                ) && let Some(item) = current_child_items.last_mut()
+                if let Some(item) = current_child_items.last_mut()
                     && path.last() == Some(&item.tag)
+                    && let Some(property) =
+                        ibcmd_form_schema::EmptyFormString::property(&item.tag, &local)
                     && xml_attribute_value(&event, "type")?.as_deref() == Some("xs:string")
                 {
-                    match (item.tag.as_str(), local.as_str()) {
-                        ("Pages" | "UsualGroup", "AssociatedTableElementId") => {
+                    match property {
+                        ibcmd_form_schema::EmptyFormString::AssociatedTable => {
                             item.associated_table_element_id = Some(String::new());
                         }
-                        ("InputField", "MinValue" | "MaxValue") => {
+                        ibcmd_form_schema::EmptyFormString::Bound => {
                             item.scalars
                                 .insert(format!("{local}@type"), "xs:string".to_owned());
                         }
-                        _ => {}
                     }
                 }
                 if local.ends_with("Font")
