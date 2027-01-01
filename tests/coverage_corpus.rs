@@ -709,6 +709,11 @@ fn check_pinned_form_trees(sets: &[(&str, &str, &str)]) {
 }
 
 #[test]
+fn unbound_table_change_is_named_while_row_event_keeps_its_id() {
+    check_pinned_form_trees(&[("8.5.1.1529", "2.21", "corpus-unbound-table-events")]);
+}
+
+#[test]
 fn legacy_table42_service_items_match_complete_native_trees() {
     check_pinned_form_trees(&[
         ("8.3.27.2214", "2.20", "corpus-legacy-dynamic-table42"),
@@ -4805,4 +4810,51 @@ fn orphan_characteristics_accept_equivalent_text_and_keep_filter_value_outside_i
             assert_eq!(exported.files, expected, "{platform}: {label}");
         }
     }
+}
+
+// #1619: native 8.5.4.2072 reading an 8.3.27 database, not a resaved 8.5 form.
+#[test]
+fn legacy_forms_match_native_854() {
+    let set = coverage_paths::root().join("coverage/8.3.27.2214/corpus-managed-forms");
+    let temp = TempDirectory::new();
+    let cf = temp.0.join("legacy.cf");
+    fs::write(
+        &cf,
+        decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+    )
+    .unwrap();
+    let actual = coverage_compare::cf_export_with_selector(
+        &cf,
+        &temp.0.join("export"),
+        ["--platform", "8.5.4"],
+        None,
+    )
+    .unwrap();
+    assert!(actual.refusal.is_none(), "{:?}", actual.refusal);
+    let table = &actual.files["CommonForms/CovValueTableChildDataPath/Ext/Form.xml"];
+    let xml = std::str::from_utf8(table).unwrap();
+    for property in [
+        "version=\"2.22\"",
+        "<WindowOpeningMode>DontBlock</WindowOpeningMode>",
+        "<Group>Vertical</Group>",
+        "<RowSelectionMode>Cell</RowSelectionMode>",
+        "<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>",
+    ] {
+        assert!(xml.contains(property), "missing {property}");
+    }
+    let mut digest = Sha256::new();
+    let mut count = 0;
+    for (path, body) in &actual.files {
+        if path.ends_with("/Form.xml") {
+            digest.update(path.as_bytes());
+            digest.update([0]);
+            digest.update(Sha256::digest(body));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 23);
+    assert_eq!(
+        format!("{:x}", digest.finalize()),
+        "7a53bff24a965e356426150048101cea4e7e10be837fbba017a8e3f617b85ed5"
+    );
 }
