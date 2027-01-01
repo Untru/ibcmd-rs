@@ -1731,7 +1731,9 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     };
 
     let mut export = export;
-    let missing_root = if is_external {
+    // A file export can publish the known extension fields with an entry
+    // error and no index. An update still requires a supported root.
+    let missing_root = if is_external || (!args.update && export.has_diagnostic_configuration()) {
         None
     } else {
         export.missing_configuration_reason().map(str::to_owned)

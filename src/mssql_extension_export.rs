@@ -477,15 +477,21 @@ mod tests {
         let error = check_extension_export(&report).unwrap_err();
         assert!(error.to_string().contains("Configuration.xml"));
 
-        let root = StorageExportEntryReport::supported_packed(
+        let mut root = StorageExportEntryReport::supported_packed(
             "root",
             "root",
             1,
             10,
             vec!["Configuration.xml".into()],
         );
-        report.storage = StorageExportReport::from_parts(None, 2, 2, vec![root, opaque]);
+        report.storage = StorageExportReport::from_parts(None, 2, 2, vec![root.clone(), opaque]);
         assert!(!check_extension_export(&report).unwrap());
+
+        // SQL apply consumes this tree. A diagnostic root suitable for
+        // inspecting a file export cannot replace a supported descriptor.
+        root.disposition = ibcmd_cf::export::StorageExportDisposition::Failed;
+        report.storage = StorageExportReport::from_parts(None, 1, 1, vec![root]);
+        assert!(check_extension_export(&report).is_err());
     }
 
     #[test]
