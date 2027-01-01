@@ -593,6 +593,9 @@ fn require_default(
 }
 
 fn resolve(text: &str, kind: &str, context: &DescriptorContext) -> Result<String> {
+    if ibcmd_ir::typed_value::explicit_unbound_uuid(text, &ContextResolver(context)) {
+        return Ok(text.to_ascii_lowercase());
+    }
     if !text.starts_with(&format!("{kind}.")) {
         bail!("{text} is not a {kind}");
     }
@@ -699,7 +702,6 @@ fn properties_tuple(
     // default block already have their own codecs (for example DefaultRoles).
     let defaults = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
     for name in [
-        "AdditionalFullTextSearchDictionaries",
         "DynamicListsUserSettingsStorage",
         "URLExternalDataStorage",
         "DefaultReportAppearanceTemplate",
@@ -712,7 +714,6 @@ fn properties_tuple(
         "StandaloneConfigurationRestrictionRoles",
         "MobileApplicationURLs",
         "MainClientApplicationWindowMode",
-        "DefaultInterface",
         "DatabaseTablespacesUseMode",
         "DefaultConstantsForm",
     ] {
@@ -1926,13 +1927,17 @@ mod tests {
             compile(&object, &context)
         };
         compile_root("DefaultRunMode", "ManagedApplication").unwrap();
+        assert!(compile_root("DefaultInterface", "Interface.Unknown").is_err());
+        assert!(
+            compile_root(
+                "AdditionalFullTextSearchDictionaries",
+                "<Item>Constant.A</Item>"
+            )
+            .is_err()
+        );
         for (name, value) in [
             ("DefaultRunMode", "Auto"),
             ("UsePurposes", "<Value>MobilePlatformApplication</Value>"),
-            (
-                "AdditionalFullTextSearchDictionaries",
-                "<Item>Constant.A</Item>",
-            ),
             ("DynamicListsUserSettingsStorage", "SettingsStorage.A"),
             ("URLExternalDataStorage", "SettingsStorage.A"),
             ("DefaultDynamicListSettingsForm", "CommonForm.A"),
@@ -1956,7 +1961,6 @@ mod tests {
             ),
             ("ClientApplicationTheme", "Light"),
             ("MainClientApplicationWindowMode", "Workplace"),
-            ("DefaultInterface", "Interface.A"),
             ("CompatibilityMode", "DontUse"),
             ("DatabaseTablespacesUseMode", "Use"),
             (

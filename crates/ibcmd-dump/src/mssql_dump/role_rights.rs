@@ -112,7 +112,23 @@ pub fn parse_role_rights_blob(
     object_refs: &BTreeMap<String, String>,
     field_refs: &BTreeMap<String, String>,
 ) -> Option<RoleRights> {
-    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |_| false)
+    // Asset discovery only needs the record shape. Publication also
+    // checks the inventory before dropping any unresolved grant.
+    parse_role_rights_for_export(
+        bytes,
+        object_refs,
+        field_refs,
+        &mut AssetReferences::new(None),
+    )
+}
+
+pub(super) fn parse_role_rights_for_export(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    field_refs: &BTreeMap<String, String>,
+    references: &mut AssetReferences<'_>,
+) -> Option<RoleRights> {
+    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, references, |_| false)
 }
 
 pub(super) fn ambiguous_adopted_field(
@@ -144,6 +160,7 @@ fn parse_role_rights_blob_with_owners(
     bytes: &[u8],
     object_refs: &BTreeMap<String, String>,
     field_refs: &BTreeMap<String, String>,
+    references: &mut AssetReferences<'_>,
     source_adopts_owner: impl Fn(&str) -> bool,
 ) -> Option<RoleRights> {
     let inflated = ibcmd_compiler::compiler::bodies::rights::decode_role_rights_for_export(
@@ -199,22 +216,28 @@ fn parse_role_rights_blob_with_owners(
         let adopted = object_ref
             .last()
             .is_some_and(|field| field.trim() == ADOPTED_OBJECT_MARKER);
-        let resolved = object_refs.get(object_uuid).or_else(|| {
-            if !adopted {
-                return None;
-            }
-            extension
-                .as_ref()?
-                .base_indexes()?
-                .object_refs
-                .get(object_uuid)
-        });
-        if configuration_only
-            && !resolved.is_some_and(|name| is_configuration_root_rights_object(name))
-        {
+        let resolved = references
+            .names
+            .and_then(|names| names.command_name(object_uuid))
+            .or_else(|| object_refs.get(object_uuid).map(String::as_str))
+            .or_else(|| {
+                if !adopted {
+                    return None;
+                }
+                extension
+                    .as_ref()?
+                    .base_indexes()?
+                    .object_refs
+                    .get(object_uuid)
+                    .map(String::as_str)
+            });
+        if configuration_only && !resolved.is_some_and(is_configuration_root_rights_object) {
             return None;
         }
         let Some(base_name) = resolved else {
+            if !references.omit(object_uuid) {
+                return None;
+            }
             // A reference to metadata that no longer exists. The platform
             // drops the whole `<object>` rather than printing the bare uuid:
             // measured on ERP УХ 3.2.12.6 (2026-08-25), 578 such uuids occur
@@ -345,9 +368,13 @@ pub fn role_rights_xml_from_blob_with_source(
     field_refs: &BTreeMap<String, String>,
     source: &dyn ibcmd_metadata_blob::role_rights_writer::RoleRightsSource,
 ) -> Option<String> {
-    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |owner| {
-        source.is_adopted_object(owner).unwrap_or(false)
-    })
+    parse_role_rights_blob_with_owners(
+        bytes,
+        object_refs,
+        field_refs,
+        &mut AssetReferences::new(None),
+        |owner| source.is_adopted_object(owner).unwrap_or(false),
+    )
     .map(|rights| format_role_rights_xml(&rights))
 }
 

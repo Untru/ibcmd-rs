@@ -171,6 +171,7 @@ pub(super) fn parse_command_interface_blob(
         command_refs,
         metadata_refs,
         &BTreeMap::new(),
+        None,
     )
 }
 
@@ -179,6 +180,7 @@ pub(super) fn parse_command_interface_blob_with_subsystem_refs(
     command_refs: &BTreeMap<String, String>,
     metadata_refs: &BTreeMap<String, MetadataCommandReference>,
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
+    names: Option<&super::NameIndex>,
 ) -> Option<CommandInterface> {
     let inflated = ibcmd_compiler_families::compiler::families::native::inflate(bytes).ok()?;
     let text = String::from_utf8(inflated).ok()?;
@@ -191,7 +193,13 @@ pub(super) fn parse_command_interface_blob_with_subsystem_refs(
         return None;
     }
 
-    parse_command_interface_sectioned_fields(&fields, command_refs, metadata_refs, subsystem_refs)
+    parse_command_interface_sectioned_fields(
+        &fields,
+        command_refs,
+        metadata_refs,
+        subsystem_refs,
+        names,
+    )
 }
 
 pub(super) fn parse_command_interface_sectioned_fields(
@@ -199,6 +207,7 @@ pub(super) fn parse_command_interface_sectioned_fields(
     command_refs: &BTreeMap<String, String>,
     metadata_refs: &BTreeMap<String, MetadataCommandReference>,
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
+    names: Option<&super::NameIndex>,
 ) -> Option<CommandInterface> {
     let mut index = 1usize;
 
@@ -210,7 +219,7 @@ pub(super) fn parse_command_interface_sectioned_fields(
             fields.get(index)?,
             command_refs,
             metadata_refs,
-            true,
+            names,
         )?;
         index += 1;
         let field = fields.get(index)?;
@@ -265,7 +274,7 @@ pub(super) fn parse_command_interface_sectioned_fields(
             fields.get(index)?,
             command_refs,
             metadata_refs,
-            true,
+            names,
         )?;
         index += 1;
         let command_group = command_interface_group_name(fields.get(index)?.trim(), metadata_refs);
@@ -288,7 +297,7 @@ pub(super) fn parse_command_interface_sectioned_fields(
             fields.get(index)?,
             command_refs,
             metadata_refs,
-            true,
+            names,
         )?;
         index += 1;
         commands_order.push(CommandInterfaceOrderEntry {
@@ -388,21 +397,38 @@ pub(super) fn parse_command_interface_command_name_field(
     field: &str,
     command_refs: &BTreeMap<String, String>,
     metadata_refs: &BTreeMap<String, MetadataCommandReference>,
-    allow_bare_zero: bool,
+    names: Option<&super::NameIndex>,
 ) -> Option<String> {
+    use ibcmd_format_schema::commands::COMMAND_INTERFACE_UUID_CODE;
     let command_ref = split_1c_braced_fields_bounded(field, 0, 2)?;
     let code = command_ref.first()?.trim();
     if !code.chars().all(|ch| ch.is_ascii_digit()) {
         return None;
     }
     match command_ref.as_slice() {
-        [_] if allow_bare_zero && code == "0" => Some(code.to_string()),
-        [_, uuid] if is_uuid_text(uuid.trim()) => Some(command_interface_command_name(
-            code,
-            uuid.trim(),
-            command_refs,
-            metadata_refs,
-        )),
+        [_] if code == COMMAND_INTERFACE_UUID_CODE => Some(code.to_string()),
+        [_, uuid] if is_uuid_text(uuid.trim()) => {
+            let uuid = uuid.trim();
+            // The zero code can name a command or its standard-command owner.
+            // Keep the existing raw spelling for other, unmeasured codes.
+            if code == COMMAND_INTERFACE_UUID_CODE && !information_register_uuid_is_zero(uuid) {
+                if let Some(name) = names.and_then(|index| index.command_name(uuid)) {
+                    return Some(name.to_owned());
+                }
+                if !command_refs.contains_key(uuid)
+                    && !metadata_refs.contains_key(uuid)
+                    && names.is_some_and(|index| index.known_object(uuid))
+                {
+                    return None;
+                }
+            }
+            Some(command_interface_command_name(
+                code,
+                uuid,
+                command_refs,
+                metadata_refs,
+            ))
+        }
         _ => None,
     }
 }
@@ -1158,6 +1184,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            None,
         )
         .expect("exact legacy visibility-only tail");
 
@@ -1187,6 +1214,7 @@ mod tests {
                     &BTreeMap::new(),
                     &BTreeMap::new(),
                     &BTreeMap::new(),
+                    None,
                 )
                 .is_none(),
                 "accepted non-exact legacy tail {tail:?}"

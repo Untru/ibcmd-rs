@@ -89,6 +89,7 @@ use ibcmd_platform_spec::adapters::mssql_legacy::{
 };
 
 use ibcmd_dump_readers::additional_indexes;
+use ibcmd_metadata_model::metadata_model::export::NameIndex;
 #[doc(hidden)]
 pub mod args;
 pub mod cas;
@@ -3132,6 +3133,8 @@ struct DumpRowContext<'a> {
     fail_on_model_fallback: bool,
     /// `--model-export`: descriptors of the modelled kinds go through it.
     model_export: Option<&'a model_export::ModelExport>,
+    /// Asset readers also see positive identities on routes without a full model.
+    asset_names: &'a NameIndex,
     /// ExternalDataSource root/child rows, which carry their own owner chain.
     eds_export: Option<&'a eds_export::EdsExport<'a>>,
     output_dir: &'a Path,
@@ -3925,14 +3928,6 @@ fn dump_table_rows_with_options_mode(
         model.validate_reference_publication(&file_names_owned)?;
         validate_selected_fields(model, &field_rows, &file_names_owned)?;
     }
-    prepare_dump_output(
-        output_dir,
-        table,
-        replace_output,
-        write_binary_rows,
-        inflate,
-        extract_module_text,
-    )?;
     // A row's own write error stays that row's: this path can go on past a
     // failed row, so its files are written on the row's thread.
     // Standalone CFE deliberately omits ConfigDumpInfo.xml, but a full
@@ -3949,7 +3944,21 @@ fn dump_table_rows_with_options_mode(
         output
     };
     let mode = configuration_compatibility_mode_from_texts(metadata_texts, source_version);
+    let asset_files = reference_asset_files(
+        &file_names_owned,
+        &source_assets,
+        &body_owners,
+        &configuration_module_groups,
+    );
+    let asset_names = model_export::asset_names(
+        model_export.as_ref(),
+        &file_names_owned,
+        metadata_texts,
+        eds_export.as_ref(),
+        &asset_files,
+    );
     let context = DumpRowContext {
+        asset_names: &asset_names,
         output: &output,
         fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
         model_export: model_export.as_ref(),
@@ -4003,6 +4012,24 @@ fn dump_table_rows_with_options_mode(
         template_font_scale: template_font_scale(source, metadata_texts, source_version),
         form_compatibility: form_compatibility_from_texts(metadata_texts, source_version),
     };
+    for row in &rows {
+        if asset_files.contains(&row.file_name) {
+            let bytes = match row.binary_bytes() {
+                Ok(bytes) => bytes,
+                Err(_) if continue_on_row_error => continue,
+                Err(error) => return Err(error).context(row.file_name.clone()),
+            };
+            context.validate_asset_references(&row.file_name, &bytes, continue_on_row_error)?;
+        }
+    }
+    prepare_dump_output(
+        output_dir,
+        table,
+        replace_output,
+        write_binary_rows,
+        inflate,
+        extract_module_text,
+    )?;
     let dumped_rows = parallel::install(|| {
         rows.par_iter()
             .map(|row| dump_table_row(&context, row))
@@ -5819,14 +5846,6 @@ fn dump_table_rows_streamed(
         model.validate_reference_publication(reference_rows)?;
         validate_selected_fields(model, &field_rows, reference_rows)?;
     }
-    prepare_dump_output(
-        output_dir,
-        table,
-        replace_output,
-        write_binary_rows,
-        inflate,
-        extract_module_text,
-    )?;
     let use_range_filter = selected_file_names.is_empty()
         && selection
             .as_ref()
@@ -5848,7 +5867,21 @@ fn dump_table_rows_streamed(
         output
     };
     let mode = configuration_compatibility_mode_from_texts(&index_metadata_texts, source_version);
+    let asset_files = reference_asset_files(
+        &convert_file_names,
+        &source_assets,
+        &body_owners,
+        &configuration_module_groups,
+    );
+    let asset_names = model_export::asset_names(
+        model.as_ref(),
+        &file_names,
+        &index_metadata_texts,
+        eds_export.as_ref(),
+        &asset_files,
+    );
     let context = DumpRowContext {
+        asset_names: &asset_names,
         output: &output,
         fail_on_model_fallback: model_writer_enabled && model_export::fail_on_fallback(),
         model_export: model.as_ref().filter(|_| model_writer_enabled),
@@ -5917,8 +5950,9 @@ fn dump_table_rows_streamed(
     // Each batch is read while the one before it is being converted: the
     // read waits on SQL Server, the conversion keeps the worker pool busy, and
     // the journal of requests stays on this thread.
-    let mut fetch_batch = |chunk: &Vec<String>,
-                           timings: &mut MssqlDumpTimingReport|
+    let mut read_batch = |chunk: &[String],
+                          use_range_filter: bool,
+                          timings: &mut MssqlDumpTimingReport|
      -> Result<Vec<BinaryConfigRow>> {
         crate::cancel::check()?;
         let selected = chunk.iter().cloned().collect::<BTreeSet<_>>();
@@ -5951,6 +5985,50 @@ fn dump_table_rows_streamed(
             }
         }
         Ok(rows)
+    };
+    // Read just the reference-bearing assets before overwrite. Keep their
+    // compressed bytes so a second database read cannot change the decision.
+    let mut checked = BTreeMap::new();
+    for batch in build_dump_file_name_batches(&headers, &asset_files) {
+        for row in read_batch(&batch, false, &mut timings)? {
+            context.validate_asset_references(&row.file_name, &row.binary, false)?;
+            let name = row.file_name.clone();
+            if checked.insert(name.clone(), row).is_some() {
+                bail!("duplicate source asset row {name}");
+            }
+        }
+    }
+    for name in &asset_files {
+        if !checked.contains_key(name) {
+            bail!("missing source asset row {name}");
+        }
+    }
+    prepare_dump_output(
+        output_dir,
+        table,
+        replace_output,
+        write_binary_rows,
+        inflate,
+        extract_module_text,
+    )?;
+    let mut fetch_batch = |chunk: &[String], timings: &mut MssqlDumpTimingReport| {
+        if !chunk.iter().any(|name| checked.contains_key(name)) {
+            return read_batch(chunk, use_range_filter, timings);
+        }
+        let mut ready = Vec::new();
+        let mut pending = Vec::new();
+        for name in chunk {
+            if let Some(row) = checked.remove(name) {
+                ready.push(row);
+            } else {
+                pending.push(name.clone());
+            }
+        }
+        if !pending.is_empty() {
+            ready.extend(read_batch(&pending, use_range_filter, timings)?);
+            ready.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+        }
+        Ok(ready)
     };
     std::thread::scope(|scope| -> Result<()> {
         let mut next = match file_name_batches.first() {
@@ -6315,6 +6393,9 @@ fn build_dump_file_name_batches(
     headers: &[ConfigRowHeader],
     file_names: &BTreeSet<String>,
 ) -> Vec<Vec<String>> {
+    if file_names.is_empty() {
+        return Vec::new();
+    }
     let mut file_sizes = BTreeMap::<&str, u64>::new();
     for header in headers {
         file_sizes
@@ -7593,12 +7674,53 @@ struct FlowchartBase {
     tab_order: String,
 }
 
+/// Per-asset tally for the two lists that omit unresolved entries even
+/// when a partial inventory cannot prove their absence.
+struct AssetReferences<'a> {
+    names: Option<&'a NameIndex>,
+    omitted: usize,
+}
+
+impl<'a> AssetReferences<'a> {
+    fn new(names: Option<&'a NameIndex>) -> Self {
+        Self { names, omitted: 0 }
+    }
+
+    fn omit(&mut self, id: &str) -> bool {
+        if self.names.is_some_and(|names| names.known_object(id)) {
+            return false;
+        }
+        self.omitted += 1;
+        true
+    }
+
+    fn warning(&self, path: &Path) -> Option<String> {
+        if self.omitted == 0 {
+            return None;
+        }
+        let diagnostic = self.names?.name_pass_diagnostic();
+        (!diagnostic.is_empty()).then(|| {
+            let noun = if self.omitted == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            format!(
+                "warning: {}: omitted {} unresolved {noun}{diagnostic}",
+                path.display(),
+                self.omitted
+            )
+        })
+    }
+}
+
 fn parse_exchange_plan_content_blob(
     bytes: &[u8],
     object_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
     _metadata_order: &BTreeMap<String, usize>,
     base: Option<&extension::ResolvedIndexes>,
+    references: &mut AssetReferences<'_>,
 ) -> Result<Vec<ExchangePlanContentItem>> {
     let inflated = inflate_raw_deflate(bytes).context("failed to inflate ExchangePlanContent")?;
     let text = String::from_utf8(inflated).context("ExchangePlanContent is not valid UTF-8")?;
@@ -7650,6 +7772,9 @@ fn parse_exchange_plan_content_blob(
             .or_else(|| base.and_then(|index| index.type_index.get(&object_id)))
             .cloned()
         else {
+            if !references.omit(&object_id) {
+                bail!("ExchangePlanContent item {item_index}: no name for uuid {object_id}");
+            }
             index += 2;
             continue;
         };
@@ -14702,9 +14827,25 @@ pub fn extract_style_body_xml(
     configuration_root_child_order: &BTreeMap<String, usize>,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<String> {
+    extract_style_body_with_model(
+        bytes,
+        object_refs,
+        configuration_root_child_order,
+        source_version,
+        None,
+    )
+}
+
+fn extract_style_body_with_model(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    configuration_root_child_order: &BTreeMap<String, usize>,
+    source_version: InfobaseConfigSourceVersion,
+    model: Option<&model_export::ModelExport>,
+) -> Result<String> {
     let inflated = inflate_raw_deflate(bytes)?;
     let text = String::from_utf8(inflated)?;
-    let mut items = parse_style_body_items(text.trim_start_matches('\u{feff}'), object_refs)
+    let mut items = parse_style_body_items(text.trim_start_matches('\u{feff}'), object_refs, model)
         .context("failed to parse style body")?;
     items.sort_by(|left, right| {
         let configuration_order = |item: &StyleBodyItem| {
@@ -14731,7 +14872,9 @@ pub fn extract_style_body_xml(
 fn parse_style_body_items(
     text: &str,
     object_refs: &BTreeMap<String, String>,
+    model: Option<&model_export::ModelExport>,
 ) -> Option<Vec<StyleBodyItem>> {
+    use ibcmd_schema::metadata_storage_facts::StyleBodyLayout;
     let fields = split_1c_braced_fields(text, 0)?;
     let layout_8_5_1 = match fields.first()?.trim() {
         STYLE_BODY_TAG => false,
@@ -14749,23 +14892,35 @@ fn parse_style_body_items(
         return None;
     }
     let mut items = Vec::new();
+    let color = |value: &str| {
+        let text = parse_style_body_color_value(value, object_refs, layout_8_5_1, model)?;
+        Some(StyleBodyLayout::color_xml(&escape_xml_text(&text)))
+    };
     for field in fields.iter().skip(2).take(declared_count) {
         let entry = split_1c_braced_fields(field, 0)?;
         let (name, standard_order, uuid) = style_body_item_name(entry.first()?, object_refs)?;
         let value = entry.get(2)?;
         let value_xml = match entry.get(1)?.trim() {
-            "0" => format!(
-                "<Color>{}</Color>",
-                escape_xml_text(&parse_style_body_color_value(
-                    value,
-                    object_refs,
-                    layout_8_5_1
-                )?)
-            ),
-            "1" => parse_style_body_font_xml(value, object_refs, layout_8_5_1)?,
-            "2" => parse_style_body_border_xml(value, object_refs)?,
+            StyleBodyLayout::VALUE_COLOR => color(value)?,
+            // Only colours were measured with a deleted default style.
+            // Font and border references retain their normal name resolution.
+            StyleBodyLayout::VALUE_FONT => {
+                parse_style_body_font_xml(value, object_refs, layout_8_5_1)?
+            }
+            StyleBodyLayout::VALUE_BORDER => parse_style_body_border_xml(value, object_refs)?,
             _ => return None,
         };
+        // The stored count was checked above. Omit only after decoding
+        // the complete entry, so a bad value cannot hide behind a lost key.
+        if let Some(id) = uuid.as_deref()
+            && !object_refs.contains_key(id)
+        {
+            match model.and_then(|model| model.names().absent_object(id)) {
+                Some(true) => continue,
+                Some(false) => return None,
+                None => {}
+            }
+        }
         items.push(StyleBodyItem {
             name,
             standard_order,
@@ -14773,9 +14928,6 @@ fn parse_style_body_items(
             value_xml,
             trailing: false,
         });
-    }
-    if items.len() != declared_count {
-        return None;
     }
     // `{0}` is a brand record with no colour (`Styles/Основной` of a
     // configuration stored by 8.5), which writes nothing.
@@ -14795,14 +14947,7 @@ fn parse_style_body_items(
             name: "FirstBrand".to_string(),
             standard_order: None,
             uuid: None,
-            value_xml: format!(
-                "<Color>{}</Color>",
-                escape_xml_text(&parse_style_body_color_value(
-                    entry.get(1)?,
-                    object_refs,
-                    true
-                )?)
-            ),
+            value_xml: color(entry.get(1)?)?,
             trailing: true,
         });
     }
@@ -14856,7 +15001,9 @@ fn parse_style_body_color_value(
     value: &str,
     object_refs: &BTreeMap<String, String>,
     layout_8_5_1: bool,
+    model: Option<&model_export::ModelExport>,
 ) -> Option<String> {
+    use ibcmd_schema::metadata_storage_facts::StyleBodyLayout;
     let fields = split_1c_braced_fields(value, 0)?;
     if layout_8_5_1 {
         // `{4,<variant>,{<code>},0}`, or with the variant repeated in the
@@ -14875,7 +15022,27 @@ fn parse_style_body_color_value(
     match variant {
         0 => parse_moxel_direct_color(&code.to_string()),
         2 => spellings::web(code),
-        3 => style_body_ref_name(fields.get(2)?, object_refs, style_item::color_by_code),
+        3 => {
+            if let [tag, id] = code_fields.as_slice()
+                && tag.trim() == StyleBodyLayout::ZERO
+                && let Some(model) = model
+            {
+                let uuid = parse_non_zero_uuid(id)?.to_ascii_lowercase();
+                // Losing the default style also detaches a live custom colour.
+                // A different kind or an unreadable declaration still fails.
+                let detached = match object_refs.get(&uuid) {
+                    Some(name) if name.starts_with(StyleBodyLayout::ITEM_PREFIX) => {
+                        model.absent_default_style()
+                    }
+                    Some(_) => return None,
+                    None => model.names().absent_object(&uuid) == Some(true),
+                };
+                if detached {
+                    return Some(format!("{}{uuid}", StyleBodyLayout::COLOR_UUID_PREFIX));
+                }
+            }
+            style_body_ref_name(fields.get(2)?, object_refs, style_item::color_by_code)
+        }
         _ => None,
     }
 }

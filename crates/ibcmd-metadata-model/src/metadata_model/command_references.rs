@@ -112,7 +112,7 @@ pub fn check_target(
     target: &str,
     expected: &'static str,
 ) -> Option<Diagnostic> {
-    problem(index, target, expected).map(|code| Diagnostic {
+    problem(index, field, target, expected).map(|code| Diagnostic {
         row,
         owner: owner.to_owned(),
         field,
@@ -122,7 +122,12 @@ pub fn check_target(
     })
 }
 
-fn problem(index: &NameIndex, target: &str, expected: &str) -> Option<ReferenceCode> {
+fn problem(
+    index: &NameIndex,
+    field: FieldId,
+    target: &str,
+    expected: &str,
+) -> Option<ReferenceCode> {
     let uuid = target.to_ascii_lowercase();
     let actual = if COMMON_COMMAND_GROUPS.iter().any(|(id, _)| *id == uuid) {
         command_group::KIND
@@ -139,6 +144,13 @@ fn problem(index: &NameIndex, target: &str, expected: &str) -> Option<ReferenceC
         kind
     } else if index.type_name(&uuid).is_some() {
         return Some(ReferenceCode::WrongKind);
+    } else if (matches!(
+        expected,
+        command_group::KIND | ibcmd_format_schema::common_module::KIND
+    ) || field == F_PICTURE)
+        && index.absent_object(&uuid) == Some(true)
+    {
+        return None;
     } else {
         return Some(ReferenceCode::MissingTarget);
     };
