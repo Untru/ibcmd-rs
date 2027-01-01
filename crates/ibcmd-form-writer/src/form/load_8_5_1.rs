@@ -571,6 +571,14 @@ fn form_error(items_root: Option<&Path>, error: anyhow::Error) -> anyhow::Error 
         .and_then(Path::file_name)
         .and_then(|name| name.to_str());
     match name {
+        // The import path distinguishes a missing service from a stored
+        // root that would lose state by downcasting the original error.
+        Some(name)
+            if error.is::<crate::MissingFormService>()
+                || error.is::<crate::StoredFormRootAdmissionError>() =>
+        {
+            error.context(format!("8.5 Form.xml {name}"))
+        }
         Some(name) => anyhow!("8.5 Form.xml {name}: {error:#}"),
         None => error,
     }
@@ -2834,6 +2842,51 @@ mod tests {
         ] {
             assert!(message.contains(part), "{message}");
         }
+    }
+
+    #[test]
+    fn named_forms_keep_the_missing_service_refusal_for_compact_fallback() {
+        let items = Path::new("Item/Ext/Form/Items");
+        for dialect in ["2.21", "2.22"] {
+            let xml =
+                format!(r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}"/>"#);
+            let xml = xml.as_bytes();
+            let error = crate::compile_native_form_body_through(xml, None, None, Some(items))
+                .expect_err("the native writer requires an auto command bar");
+            assert!(
+                crate::permits_compact_form_fallback(xml, &error),
+                "{error:#}"
+            );
+            let message = format!("{error:#}");
+            assert!(message.contains("Form.xml Item"), "{message}");
+            assert!(message.contains("no auto command bar"), "{message}");
+        }
+    }
+
+    #[test]
+    fn named_forms_keep_stored_root_refusals_out_of_the_compact_writer() {
+        use ibcmd_form_schema::FormRootItemReferenceSchema;
+
+        let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><AutoCommandBar name="Bar" id="-1"/></Form>"#;
+        let defaults = crate::RootPatchDefaults {
+            stored_keys: vec![FormRootItemReferenceSchema::GROUP_LIST_KEY.to_owned()],
+            ..Default::default()
+        };
+        let error = compile_form_8_5_with_defaults(
+            xml,
+            None,
+            None,
+            Some(Path::new("Item/Ext/Form/Items")),
+            FormLayout::V8_5_1,
+            defaults,
+        )
+        .expect_err("a plain form cannot preserve a dynamic list's stored group");
+        assert!(
+            error.is::<crate::StoredFormRootAdmissionError>(),
+            "{error:#}"
+        );
+        assert!(!crate::permits_compact_form_fallback(xml, &error));
+        assert!(format!("{error:#}").contains("Form.xml Item"));
     }
 
     #[test]

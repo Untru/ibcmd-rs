@@ -225,7 +225,7 @@ fn validate_period_field_records(record: &str) -> Result<()> {
                 .iter()
                 .map(|range| bag[range.clone()].trim())
                 .collect::<Vec<_>>();
-            if !FormPeriodFieldSchema::options_are_measured(&options) {
+            if !FormPeriodFieldSchema::record_options_are_measured(&fields, &options) {
                 return Err(anyhow!(
                     "PeriodField has an unmeasured property bag; no form is published"
                 ));

@@ -686,6 +686,27 @@ fn both_modern_sweeps_round_trip_storage_and_ordered_xml() {
 }
 
 #[test]
+fn modern_period_field_refuses_unmeasured_stored_min_width() -> Result<()> {
+    for dialect in ["2.21", "2.22"] {
+        let source = modern_xml(
+            "PeriodField",
+            "MinWidth",
+            "<MinWidth>17</MinWidth>",
+            dialect,
+        );
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let error = parse_form_body_plain(&body).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("PeriodField has an unmeasured property bag"),
+            "{dialect}: {error:#}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn modern_field_companions_and_duplicate_behavior_are_exact() -> Result<()> {
     let behavior = "OnMainServerUnavalableBehavior";
     let server = element(behavior, "MakeDisable");
