@@ -208,7 +208,7 @@ pub(super) fn combined_plan(
             config_versions_blob(rows).unwrap().as_deref(),
             &files,
             VersionsBlobOrigin::CfStorageImage,
-            false,
+            InventoryRequirement::AllowExtraRows,
         )
         .unwrap(),
         "combined CF must prove its inventory"
