@@ -78,6 +78,13 @@ literal input number. Zero omits the XML property. The codec uses the same
 `u32` type as the other dimensions. The probes establish the encoding,
 not the platform's upper bound.
 
+For stored edits, only an explicit `PeriodField.MinWidth` requests this
+cell. An explicit zero clears the value. Omission or numeric equality leaves
+the cell untouched. The patcher requires a unique stored field with a header
+and options recognized by `FormPeriodFieldSchema`. It refuses a missing,
+ambiguous or unknown target by property name. This comparison establishes
+no reset rule for omitted sizes or coordinates for other kinds of fields.
+
 ## Limits
 
 A single-property comparison cannot establish interactions between edits,

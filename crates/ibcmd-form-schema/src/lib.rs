@@ -4583,7 +4583,6 @@ impl FormPeriodFieldSchema {
                 | "FooterBackColor"
                 | "FooterFont"
                 | "FixingInTable"
-                | "MinWidth"
                 | "OnMainServerUnavalableBehavior"
                 | "FooterDataPath"
         ) || Self::supports_stored_xml_property(name)
@@ -4595,6 +4594,7 @@ impl FormPeriodFieldSchema {
             name,
             "DataPath"
                 | "Width"
+                | FormFieldSchema::MIN_WIDTH_XML_TAG
                 | "Height"
                 | "HorizontalStretch"
                 | "VerticalStretch"

@@ -1926,6 +1926,116 @@ impl LayoutTarget {
     }
 }
 
+// The parser keeps nested items in the flat list too. Direct children of
+// the root command bar belong to its separate list.
+fn period_width_requests(properties: &FormXmlBodyProperties) -> Vec<(&FormXmlChildItem, &str)> {
+    use ibcmd_form_schema::FormPeriodFieldSchema as Period;
+
+    let bar_items = properties
+        .auto_command_bar
+        .iter()
+        .flat_map(|bar| &bar.child_items);
+    properties
+        .child_items
+        .iter()
+        .chain(bar_items)
+        .filter(|item| Period::is_item_tag(&item.tag))
+        .filter_map(|item| {
+            let value = item.scalars.get(FormFieldSchema::MIN_WIDTH_XML_TAG)?;
+            Some((item, value.as_str()))
+        })
+        .collect()
+}
+
+// Resolve both keys used by the structural patcher. If the id and name
+// select different records, neither is safe to edit.
+fn period_width_cells<'a>(
+    text: &'a str,
+    requests: &[(&FormXmlChildItem, &str)],
+) -> Result<Vec<(&'a str, Range<usize>)>> {
+    use ibcmd_form_schema::FormPeriodFieldSchema as Period;
+
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cells = vec![None; requests.len()];
+    let mut stack = vec![0];
+    while let Some(start) = stack.pop() {
+        let fields = scan_braced_fields(text, start)?;
+        stack.extend(fields.iter().filter_map(|range| {
+            let rest = text[range.clone()].strip_prefix('{')?;
+            (!rest.starts_with('#')).then_some(range.start)
+        }));
+        let raw = fields
+            .iter()
+            .map(|r| text[r.clone()].trim())
+            .collect::<Vec<_>>();
+        let Some(slot) = Period::options_slot_for_record(&raw) else {
+            continue;
+        };
+        anyhow::ensure!(
+            Period::record_header_is_measured(&raw),
+            "unknown field header"
+        );
+        let (_, id) = ibcmd_form_body::form_body::stored_control_identity(&raw)
+            .context("missing field identity")?;
+        let name = form_layout_child_item_name(LayoutTarget::Stored, text, raw[0], &fields)
+            .context("missing field name")?;
+        let mut matches = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, (item, _))| item.id == id || item.name == name);
+        let Some((index, (item, _))) = matches.next() else {
+            continue;
+        };
+        anyhow::ensure!(
+            matches.next().is_none() && cells[index].is_none(),
+            "ambiguous stored field {}",
+            item.name
+        );
+        let bag = fields.get(slot).context("missing field options")?;
+        anyhow::ensure!(
+            scan_1c_braced_value_range(text, bag.start) == Some(bag.clone()),
+            "invalid field options"
+        );
+        let ranges = scan_braced_fields(text, bag.start)?;
+        let options = ranges
+            .iter()
+            .map(|r| text[r.clone()].trim())
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            Period::options_are_measured(&options),
+            "unknown field options"
+        );
+        cells[index] = Some((id, ranges[Period::MIN_WIDTH].clone()));
+    }
+    cells
+        .into_iter()
+        .zip(requests)
+        .map(|(cell, (item, _))| {
+            cell.with_context(|| format!("missing stored field {}", item.name))
+        })
+        .collect()
+}
+
+fn patch_period_min_width(
+    layout: &mut String,
+    requests: &[(&FormXmlChildItem, &str)],
+    cells: Vec<Range<usize>>,
+) -> Result<()> {
+    let mut edits = Vec::new();
+    for (range, (_, value)) in cells.into_iter().zip(requests) {
+        if layout[range.clone()].parse::<u32>()? != value.parse::<u32>()? {
+            edits.push((range, *value));
+        }
+    }
+    edits.sort_unstable_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, value) in edits {
+        layout.replace_range(range, value);
+    }
+    Ok(())
+}
+
 fn pack_form_template(
     target: LayoutTarget,
     mut plain: String,
@@ -1938,9 +2048,22 @@ fn pack_form_template(
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
         // returned a refusal. Raw older layouts keep their measured path.
-        let container = FormBodyContainer::parse(&plain)?;
-        let layout = plain[container.layout_range].trim();
-        if let Some(defaults) = RootPatchDefaults::read_layout(layout, target)? {
+        let widths = if target == LayoutTarget::Stored {
+            period_width_requests(properties)
+        } else {
+            Vec::new()
+        };
+        let container = match FormBodyContainer::parse(&plain) {
+            Err(error) if !widths.is_empty() => {
+                return Err(error.context("cannot patch PeriodField.MinWidth"));
+            }
+            result => result?,
+        };
+        let original = plain[container.layout_range.clone()].trim();
+        // Resolve before insertion or removal can hide a missing or duplicate field.
+        let width_cells =
+            period_width_cells(original, &widths).context("cannot patch PeriodField.MinWidth")?;
+        if let Some(defaults) = RootPatchDefaults::read_layout(original, target)? {
             let declared = form_main_attribute_class(properties);
             let class = effective_form_attribute_class(properties, &declared);
             if !class.is_empty() || properties.attributes_present {
@@ -1990,8 +2113,7 @@ fn pack_form_template(
             || properties.child_items_present
             || !properties.child_items.is_empty()
         {
-            let container = FormBodyContainer::parse(&plain)?;
-            let mut layout = plain[container.layout_range.clone()].trim().to_string();
+            let mut layout = original.to_string();
             patch_form_layout_properties(&mut layout, properties)
                 .context("failed to patch Form layout properties")?;
             if let Some(auto_command_bar) = &properties.auto_command_bar {
@@ -2029,6 +2151,22 @@ fn pack_form_template(
                     source,
                     form_item_assets_root,
                 )?;
+            } else if !widths.is_empty() {
+                // Structural edits can move byte ranges. Follow the same stored ids.
+                let cells = if layout == original {
+                    width_cells
+                } else {
+                    let updated = period_width_cells(&layout, &widths)
+                        .context("cannot patch PeriodField.MinWidth")?;
+                    anyhow::ensure!(
+                        width_cells.iter().zip(&updated).all(|(a, b)| a.0 == b.0),
+                        "PeriodField.MinWidth target changed"
+                    );
+                    updated
+                };
+                let ranges = cells.into_iter().map(|(_, range)| range).collect();
+                patch_period_min_width(&mut layout, &widths, ranges)
+                    .context("cannot patch PeriodField.MinWidth")?;
             }
             plain.replace_range(container.layout_range, &layout);
         }
@@ -10020,6 +10158,10 @@ enum FormReadMode {
 impl FormReadMode {
     fn scalar_is_valid(self, tag: &str, name: &str, text: &str) -> Option<bool> {
         if self == Self::Stored {
+            use ibcmd_form_schema::FormPeriodFieldSchema as Period;
+            if Period::is_item_tag(tag) && name == FormFieldSchema::MIN_WIDTH_XML_TAG {
+                return Some(Period::stored_xml_scalar_is_measured(name, text));
+            }
             FormFieldSchema::validate_patch_scalar_property_value(tag, name, text)
         } else {
             FormFieldSchema::validate_measured_scalar_property_value(tag, name, text)
@@ -10185,6 +10327,14 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
                         anyhow::bail!("{local} requires a nonempty {attr} attribute");
                     }
                 }
+            }
+            if mode == FormReadMode::Stored
+                && local == FormFieldSchema::MIN_WIDTH_XML_TAG
+                && let Some(owner) = owner
+                && ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(&owner.tag)
+                && owner.scalars.contains_key(local)
+            {
+                anyhow::bail!("duplicate PeriodField.MinWidth");
             }
             if let Some(owner) = owner
                 && mode != FormReadMode::Stored

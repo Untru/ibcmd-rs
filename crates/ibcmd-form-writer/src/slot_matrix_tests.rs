@@ -450,6 +450,106 @@ fn check_probe(tag: &str, name: &str, value: &str, spec: &form_slots::Property) 
     Ok(())
 }
 
+fn period_record() -> Result<String> {
+    let xml = form("PeriodField", "MinWidth", "");
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+    let parsed = parse_form_body_plain(&body)?;
+    Ok(only_child(&parsed.layout)?.to_owned())
+}
+
+// The native comparison fixes the coordinates independently of the writer.
+fn period_with_width(record: &str, width: &str) -> Result<String> {
+    let options = scan_braced_fields(record, 0)?[39].start;
+    let cell = scan_braced_fields(record, options)?[11].clone();
+    let mut result = record.to_owned();
+    result.replace_range(cell, width);
+    Ok(result)
+}
+
+fn period_body(records: &[&str]) -> Result<Vec<u8>> {
+    let kind = native_child_kind_uuid("PeriodField").unwrap();
+    let mut layout = format!("{{59,{}", records.len());
+    for record in records {
+        layout.push_str(&format!(",{kind},{record}"));
+    }
+    layout.push('}');
+    deflate_raw(format!(r#"{{4,{layout},"module",{{0}}}}"#).as_bytes())
+}
+
+fn patch_period(base: &[u8], property: &str) -> Result<Vec<u8>> {
+    let xml = format!(
+        r#"{FORM}<ChildItems><PeriodField name="Probe" id="1">{property}</PeriodField></ChildItems></Form>"#
+    );
+    let packed = pack_form_body_blob_from_form_xml_through(base, xml.as_bytes(), None, None, None)?;
+    Ok(packed.blob)
+}
+
+#[test]
+fn stored_period_min_width_changes_only_the_measured_cell() -> Result<()> {
+    let record = period_record()?;
+    for (before, after) in [("1", "17"), ("0", "300"), ("17", "0")] {
+        let base = period_body(&[&period_with_width(&record, before)?])?;
+        let expected = period_body(&[&period_with_width(&record, after)?])?;
+        assert_eq!(patch_period(&base, &element("MinWidth", after))?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_period_min_width_equal_or_omitted_preserves_bytes() -> Result<()> {
+    let record = period_with_width(&period_record()?, "17")?;
+    let base = period_body(&[&record])?;
+    assert_eq!(patch_period(&base, "<MinWidth>17</MinWidth>")?, base);
+    assert_eq!(patch_period(&base, "")?, base);
+    let duplicate = period_body(&[&record, &record])?;
+    assert_eq!(patch_period(&duplicate, "")?, duplicate);
+    Ok(())
+}
+
+#[test]
+fn stored_period_min_width_requires_a_unique_measured_record() -> Result<()> {
+    let record = period_record()?;
+    let mut unknown_header = record.clone();
+    unknown_header.replace_range(scan_braced_fields(&record, 0)?[0].clone(), "999");
+    let mut unknown = record.clone();
+    let options = scan_braced_fields(&record, 0)?[39].start;
+    unknown.replace_range(scan_braced_fields(&record, options)?[0].clone(), "999");
+    for base in [
+        period_body(&[&unknown_header])?,
+        period_body(&[&unknown])?,
+        period_body(&[])?,
+        period_body(&[&record, &record])?,
+    ] {
+        let error = patch_period(&base, "<MinWidth>17</MinWidth>").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("PeriodField.MinWidth"),
+            "{error:#}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_period_min_width_rejects_invalid_or_duplicate_values() -> Result<()> {
+    let base = period_body(&[&period_record()?])?;
+    for property in [
+        "<MinWidth/>",
+        "<MinWidth>-1</MinWidth>",
+        "<MinWidth>4294967296</MinWidth>",
+        "<MinWidth>1</MinWidth><MinWidth>17</MinWidth>",
+    ] {
+        let error = patch_period(&base, property).unwrap_err();
+        assert!(format!("{error:#}").contains("MinWidth"), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rows_accepts_explicit_period_min_width() -> Result<()> {
+    let xml = form("PeriodField", "MinWidth", "<MinWidth>300</MinWidth>");
+    validate_stored_form_xml_document(xml.as_bytes())
+}
+
 #[test]
 fn period_field_min_width_round_trips_as_u32() -> Result<()> {
     let tag = "PeriodField";
