@@ -81,6 +81,7 @@ fn removed_enum_selects_object_type_and_value_mentions_in_retained_bodies() -> R
                 primary_path: "Ext/Form.xml".into(),
                 kind: SourceAssetKind::Form {
                     owner_reference: None,
+                    header_revision: None,
                 },
             },
         ),
