@@ -48,18 +48,6 @@ fn validate_column_names<'a>(kind: &str, names: impl Iterator<Item = &'a str>) -
     Ok(())
 }
 
-#[test]
-fn projected_columns_have_one_namespace_per_virtual_relation() {
-    let duplicate = ["Cube.Dimension.Amount", "Cube.Resource.amount"];
-    assert!(validate_column_names(schema::CUBE_KIND, duplicate.into_iter()).is_err());
-    for name in ["Field.member_unique_name", "Field.PARENT_UNIQUE_NAME"] {
-        assert!(
-            validate_column_names(schema::DIMENSION_TABLE_KIND, std::iter::once(name)).is_err()
-        );
-        assert!(validate_column_names(schema::TABLE_KIND, std::iter::once(name)).is_ok());
-    }
-}
-
 fn identity(raw: &str) -> Result<String> {
     let id = uuid::Uuid::parse_str(raw)?;
     ensure!(!id.is_nil(), "nil EDS child identity");
@@ -98,8 +86,8 @@ fn named_member(context: &DescriptorContext, full: &str, kind: &str, name: &str)
     identity(&entry.uuid)
 }
 
-/// A form slot cannot name an arbitrary object or an inline field. Choice
-/// forms may also refer to a common form; default owner-form slots name Form.
+/// Inline ChoiceForm already accepts CommonForm. For default slots this
+/// target was measured only in the 2.20 layout.
 fn form_reference(context: &DescriptorContext, text: &str, allow_common: bool) -> Result<Brace> {
     if text.is_empty() {
         return Ok(Brace::nil_uuid());
@@ -109,12 +97,24 @@ fn form_reference(context: &DescriptorContext, text: &str, allow_common: bool) -
         .objects
         .get(text)
         .ok_or_else(|| anyhow!("missing EDS form {text}"))?;
-    ensure!(
-        object.kind == schema::FORM_KIND
-            || (allow_common && object.kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND),
-        "EDS form slot names a non-form object: {text}"
-    );
+    if object.kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND {
+        ensure!(
+            allow_common,
+            "unmeasured EDS default CommonForm in Designer {}: {text}",
+            context.version
+        );
+    } else {
+        ensure!(
+            object.kind == schema::FORM_KIND,
+            "EDS form slot names a non-form object: {text}"
+        );
+    }
     Ok(Brace::uuid(&identity(&object.uuid)?))
+}
+
+fn default_form_reference(context: &DescriptorContext, text: &str) -> Result<Brace> {
+    let measured = context.version == ibcmd_platform::XmlFormat::V2_20.as_str();
+    form_reference(context, text, measured)
 }
 
 fn field_id(context: &DescriptorContext, full: &str, text: &str) -> Result<String> {
@@ -471,7 +471,7 @@ fn finish_descriptor(
         "DefaultListForm",
         "DefaultChoiceForm",
     ] {
-        form_reference(obj.cx, obj.text(name), false)?;
+        default_form_reference(obj.cx, obj.text(name))?;
     }
     let mut ir = super::decode_metadata_element(obj.xml.element, object_kind, obj.cx)?;
     let mut data_type_normalized = false;
@@ -733,6 +733,56 @@ fn verify_roundtrip(original: &[u8], rendered: &[u8], data_type_normalized: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata_model::index::ObjectEntry;
+
+    #[test]
+    fn projected_columns_have_one_namespace_per_virtual_relation() {
+        let duplicate = ["Cube.Dimension.Amount", "Cube.Resource.amount"];
+        assert!(validate_column_names(schema::CUBE_KIND, duplicate.into_iter()).is_err());
+        for name in ["Field.member_unique_name", "Field.PARENT_UNIQUE_NAME"] {
+            assert!(
+                validate_column_names(schema::DIMENSION_TABLE_KIND, std::iter::once(name)).is_err()
+            );
+            assert!(validate_column_names(schema::TABLE_KIND, std::iter::once(name)).is_ok());
+        }
+    }
+
+    #[test]
+    fn default_form_reference_checks_the_indexed_kind_and_dialect() -> Result<()> {
+        let id = uuid::Uuid::from_u128(1).to_string();
+        for version in ["2.20", "2.21", "2.22"] {
+            let mut cx = DescriptorContext::standalone(version);
+            for (kind, accepted) in [
+                (
+                    ibcmd_schema::configuration_root::COMMON_FORM_KIND,
+                    version == "2.20",
+                ),
+                (schema::FORM_KIND, true),
+                (ibcmd_schema::metadata_kind::CATALOG_KIND, false),
+            ] {
+                let full_name = format!("{kind}.Example");
+                cx.index.objects.insert(
+                    full_name.clone(),
+                    ObjectEntry {
+                        kind: kind.into(),
+                        name: "Example".into(),
+                        uuid: id.clone(),
+                        full_name: full_name.clone(),
+                        path: Default::default(),
+                    },
+                );
+                if accepted {
+                    assert_eq!(default_form_reference(&cx, &full_name)?, Brace::uuid(&id));
+                } else {
+                    assert!(default_form_reference(&cx, &full_name).is_err());
+                }
+                if kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND {
+                    assert_eq!(form_reference(&cx, &full_name, true)?, Brace::uuid(&id));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn table_command_can_share_a_field_name_but_not_its_identity() -> Result<()> {

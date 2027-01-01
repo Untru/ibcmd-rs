@@ -522,11 +522,12 @@ fn owner_folder(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<S
 
 /// The owner determines the wrapper around the shared BasicForm record.
 fn owned_form(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
-    use ibcmd_format_schema::metadata_kind::form_wrapper_for_owner_folder;
+    use ibcmd_format_schema::metadata_kind::form_wrapper_for_dialect;
 
     let folder = owner_folder(object, context)?;
-    let wrapper = form_wrapper_for_owner_folder(&folder)
-        .with_context(|| format!("no form wrapper for owner folder {folder}"))?;
+    let version = &context.version;
+    let wrapper = form_wrapper_for_dialect(&folder, version)
+        .with_context(|| format!("no form wrapper for owner folder {folder} in {version}"))?;
     let extra: &[&str] = if wrapper == FormWrapper::WithPresentation {
         &["ExtendedPresentation"]
     } else {
@@ -627,6 +628,11 @@ mod tests {
         );
         for (kind, path, properties) in [
             ("Form", "Catalogs/Owner/Forms/Example.xml", form),
+            (
+                "Form",
+                "ExternalDataSources/Source/Tables/Items/Forms/Example.xml",
+                form,
+            ),
             ("CommonForm", "CommonForms/Example.xml", common.as_str()),
             (
                 "Template",
@@ -642,6 +648,17 @@ mod tests {
                  {properties}</Properties></{kind}></MetaDataObject>"
             );
             let row = compile_descriptor(kind, Path::new(path), xml.as_bytes(), &context)?;
+            if path.starts_with("ExternalDataSources/") {
+                let stored = ibcmd_restructure::brace::parse_row(&row)?;
+                assert_eq!(stored.at(&[1, 0]).and_then(Brace::as_atom), Some("13"));
+                for version in ["2.21", "2.22"] {
+                    let other = DescriptorContext::standalone(version);
+                    let input = xml.replace("2.20", version);
+                    let error = compile_descriptor(kind, Path::new(path), input.as_bytes(), &other)
+                        .unwrap_err();
+                    assert!(format!("{error:#}").contains("no form wrapper"));
+                }
+            }
             // CFE compilation uses the already parsed document.
             let doc = MetadataXml::parse(xml.as_bytes())?;
             let object = ObjectXml {

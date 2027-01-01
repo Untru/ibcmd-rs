@@ -532,6 +532,16 @@ pub(super) fn try_stage_new_objects(
                 })
             });
         }
+        // This path compiles every selected descriptor without a base, including
+        // existing objects selected together with a new one.
+        if !prepared.metadata_blob.is_empty() {
+            super::check_active_document_targets(
+                sql,
+                &args.database,
+                std::slice::from_ref(&candidate.xml_path),
+                original,
+            )?;
+        }
         collect_form_warnings(
             &args.source_root,
             &prepared.body_rows,

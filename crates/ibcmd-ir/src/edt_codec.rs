@@ -183,7 +183,10 @@ fn db_binding(object: &IrObject, schema: &ResolvedSchema) -> String {
 }
 
 fn check_enum_color(color: &crate::ColorIr) -> Result<()> {
-    if !matches!(color, crate::ColorIr::Auto | crate::ColorIr::Palette(_)) {
+    if !matches!(
+        color,
+        crate::ColorIr::Auto | crate::ColorIr::AutoMinusOne | crate::ColorIr::Palette(_)
+    ) {
         bail!("EnumValue.Color requires Auto or a palette color");
     }
     Ok(())
