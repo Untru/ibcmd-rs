@@ -22624,7 +22624,9 @@ fn form_layout_direct_child_items_span(
     let (count_index, first_uuid_index) =
         if let Some(pair) = ibcmd_form_schema::group_child_pairs(wrapper, &raw) {
             pair
-        } else if matches!(wrapper, "22" | "73") {
+        } else if ibcmd_form_schema::FormTableTemplate73::recognize(&raw)
+            == Some(ibcmd_form_schema::FormTableTemplate73::Children)
+        {
             (10, 11)
         } else {
             return None;
@@ -22925,6 +22927,10 @@ fn retain_form_layout_direct_child_items(
         return Ok(());
     }
     let Some(span) = form_layout_direct_child_items_span(text, &fields) else {
+        anyhow::ensure!(
+            children.is_empty() || text[fields[0].clone()].trim() != "22",
+            "invalid group child span"
+        );
         return Ok(());
     };
 

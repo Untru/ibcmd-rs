@@ -760,3 +760,29 @@ fn overlay_changes_both_selection_codes_of_a_nested_spreadsheet() -> Result<()> 
     assert_eq!(at(&edited, &[39, 30])?, "4");
     Ok(())
 }
+
+#[test]
+fn compact_group_fifth_child_is_not_an_options_tuple() -> Result<()> {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let children = (2..=6)
+        .map(|id| format!(r#",{uuid},{{48,{{{id},{uuid}}},0,0,0,2,"F{id}",1,0,{{1,0}}}}"#))
+        .collect::<String>();
+    let group = format!(r#"{{22,{{1,{uuid}}},0,0,0,5,"Control",{{1,0}},0,1,5{children}}}"#);
+    let xml = |ids: Range<u32>| {
+        let items = ids
+            .map(|id| format!(r#"<InputField name="F{id}" id="{id}"/>"#))
+            .collect::<String>();
+        format!("<ChildItems>{items}</ChildItems>")
+    };
+    let patch = |items: &str| overlay_field(&group, "UsualGroup", items, false);
+    assert_eq!(patch(&xml(2..7))?, group);
+    let renamed = patch(&xml(2..7).replace("F6", "Last"))?;
+    assert_eq!(renamed, group.replace("F6", "Last"));
+    let more = patch(&xml(2..8))?;
+    assert_eq!(at(&more, &[10])?, "6");
+    assert_eq!(at(&more, &[22, 6])?, r#""F7""#);
+    let less = patch(&xml(2..6))?;
+    assert_eq!(at(&less, &[10])?, "4");
+    assert!(!less.contains("F6"));
+    Ok(())
+}

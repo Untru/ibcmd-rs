@@ -9807,9 +9807,29 @@ pub fn group_child_pairs(wrapper: &str, fields: &[&str]) -> Option<(usize, usize
     }
     let offset = usize::from(fields.get(5)?.trim().starts_with('{'));
     let kind = fields.get(5 + offset)?.trim();
-    let payload = fields.get(20 + offset)?.trim();
-    (matches!(kind, "2" | "3" | "4" | "5" | "9") && payload.starts_with('{'))
-        .then_some((21 + offset, 22 + offset))
+    // In a compact header the grouping code occupies the native tooltip
+    // position. Member 20 can then be the fifth child, never an option bag.
+    let count = if offset == 0 && matches!(fields.get(8)?.trim(), "0" | "1" | "2" | "3" | "4") {
+        10
+    } else {
+        if !matches!(kind, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "8" | "9")
+            || !fields.get(8 + offset)?.trim().starts_with('{')
+            || !fields.get(20 + offset)?.trim().starts_with('{')
+        {
+            return None;
+        }
+        FormControlFramingSchema::GROUP_CHILD_COUNT_SLOT + offset
+    };
+    let pairs = fields.get(count)?.trim().parse::<usize>().ok()?;
+    let start = count + 1;
+    let end = start.checked_add(pairs.checked_mul(2)?)?;
+    fields
+        .get(start..end)?
+        .chunks_exact(2)
+        .all(|pair| {
+            uuid::Uuid::parse_str(pair[0].trim()).is_ok() && pair[1].trim().starts_with('{')
+        })
+        .then_some((count, start))
 }
 
 /// The overlay's wrapper 73 stores either child pairs, a direct binding,
