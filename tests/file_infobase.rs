@@ -919,34 +919,57 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         export(&cfdb, &cf_tree);
         assert_same_tree(&active, &cf_tree, &["ConfigDumpInfo.xml"]);
 
-        // Unknown explicit category must never silently enter native caches.
-        let command_path = source.join("CommonCommands/InitialCommandNamed.xml");
-        let bad_xml = fs::read_to_string(&command_path).unwrap().replace(
-            "CommandGroup.InitialGroupNamed",
-            "0:00000000-0000-0000-0000-000000a90103",
-        );
-        fs::write(command_path, bad_xml).unwrap();
+        let command_file = "CommonCommands/InitialCommandNamed.xml";
+        let command_path = source.join(command_file);
+        let named = fs::read_to_string(&command_path).unwrap();
+        let set_group = |value: &str| {
+            let xml = named.replace("CommandGroup.InitialGroupNamed", value);
+            assert_ne!(xml, named);
+            fs::write(&command_path, xml).unwrap();
+        };
         let bad = dir.join("bad");
         create(&bad);
         let backup = ibcmd_filedb::backup_file(&bad);
         let before = fs::read(bad.join("1Cv8.1CD")).unwrap();
         let prior = fs::read(&backup).ok();
-        let rejected = import(&bad, &source);
-        assert!(!rejected.status.success());
-        let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+        let reject_group = |reference: &str| {
+            set_group(reference);
+            let rejected = import(&bad, &source);
+            assert!(!rejected.status.success());
+            assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), before);
+            assert_eq!(fs::read(&backup).ok(), prior);
+            String::from_utf8_lossy(&rejected.stderr).into_owned()
+        };
+
+        // A live picture cannot be treated as a deleted command group.
+        let picture_id = uuid::Uuid::from_u128(initial_commands::PICTURE_ID);
+        let diagnostic = reject_group(&format!("0:{picture_id}"));
         assert!(
-            diagnostic.contains(concat!(
-                "owner 00000000-0000-0000-0000-000000901201 BasicCommand.Group: ",
-                "MissingTarget 00000000-0000-0000-0000-000000a90103 (expected CommandGroup)"
+            diagnostic.contains(&format!(
+                "owner 00000000-0000-0000-0000-000000901201 BasicCommand.Group: \
+                 WrongKind {picture_id} (expected CommandGroup)"
             )),
             "{diagnostic}"
         );
-        assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), before);
-        assert_eq!(fs::read(&backup).ok(), prior);
 
-        // Verified import now rejects this command before ConfigSave is written.
-        // Stage the malformed source only in this disposable database to exercise
-        // the independent apply guard against already stored input.
+        // The staged full export writes an absent Group as a bare UUID.
+        // Verification must report both spellings when given a prefixed one.
+        let missing = "00000000-0000-0000-0000-000000a90103";
+        let prefixed = format!("0:{missing}");
+        let diagnostic = reject_group(&prefixed);
+        let path = format!("{command_file}: MetaDataObject/CommonCommand/Properties/Group:");
+        assert!(
+            diagnostic.lines().any(|line| {
+                line.contains(&path)
+                    && line.split_once(&prefixed).is_some_and(|(_, staged)| {
+                        staged.contains(missing) && !staged.contains(&prefixed)
+                    })
+            }),
+            "{diagnostic}"
+        );
+
+        // Bypass verification in this disposable database to exercise the
+        // independent apply guard against an already stored unknown group.
         ok(&run_without_platform(&[
             "--telemetry".into(),
             "infobase".into(),
@@ -967,6 +990,21 @@ fn own_file_first_commands_xml_cf_on_both_profiles() {
         );
         assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), before);
         assert_eq!(fs::read(backup).ok(), prior);
+
+        // Native XML with the bare UUID survives verified import and export.
+        set_group(missing);
+        let absent = dir.join("absent-group");
+        create(&absent);
+        ok(&import(&absent, &source));
+        let exported = dir.join("absent-group-tree");
+        export(&absent, &exported);
+        let live = fs::read_to_string(stage.join(command_file)).unwrap();
+        let expected = live.replace("CommandGroup.InitialGroupNamed", missing);
+        assert_ne!(expected, live);
+        assert_eq!(
+            fs::read_to_string(exported.join(command_file)).unwrap(),
+            expected
+        );
     }
 }
 #[path = "common/owner_members.rs"]
