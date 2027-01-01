@@ -1070,6 +1070,16 @@ fn check_catalog_storage_tail(profile: ProfileId) -> anyhow::Result<()> {
             assert!(matches!(reference, Some(IrValue::Pending(_))));
         }
         resolve_indexed_fields(&mut decoded, &resolver)?;
+        let mdo = ibcmd_ir::edt_codec::encode_edt_mdo_with_resolver(&decoded, profile, &resolver)?;
+        if mode == 0 {
+            assert!(!mdo.contains("<binaryDataStorageLocationUse>"));
+        } else {
+            assert!(
+                mdo.contains(
+                    "<binaryDataStorageLocationUse>DontUse</binaryDataStorageLocationUse>"
+                )
+            );
+        }
         let error = encode_attribute_item(
             &decoded.children[index],
             profile,

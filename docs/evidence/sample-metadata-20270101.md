@@ -77,7 +77,9 @@ Native XML omits both properties for the zero/nil tail. Mode 1 emits
 `BinaryDataStorageLocationUseField` as the full name of a Catalog or
 InformationRegister respectively. For both classes, source `Use` with
 an empty reference became zero/nil and both tags disappeared. The native
-spelling is the round-trip control.
+spelling is the round-trip control. When writing EDT directly from a
+stored row, the shared storage-mode binding omits mode 0 and writes
+`binaryDataStorageLocationUse` for `DontUse`.
 
 The other 649 tails were all zero/nil with neither property in native XML.
 These were Document (76), ExchangePlan, BusinessProcess, ChartOfAccounts,
@@ -98,9 +100,15 @@ refuse this combination until a native example establishes its meaning.
 - Both ActiveDocument templates have code 2. CommonTemplate stores
   `{4,header,2}` and the owned Template stores `{2,2,header}`. Neither
   UUID has a suffixed entry in the CF. Neither source nor native XML has
-  a companion tree. Only the 2.20 declaration can be staged without a body.
-  A target with an existing `<uuid>.0` row is refused. A companion still
-  requires a body codec.
+  a companion tree.
+- A full SQL patch with an active delta leaves an unchanged template
+  and its `<uuid>.0` row alone. This also applies to 2.21, with or
+  without a stored body, when the comparison skips the template.
+- To stage an added or changed ActiveDocument, the declaration must
+  be 2.20, with no companion files and no existing target `<uuid>.0`
+  row. A leftover row blocks even a new descriptor. A companion still
+  requires a body codec. The same restrictions apply when SQL prepares
+  every template because the delta is off.
 - The six owned forms each under Table, Cube and DimensionTable use the
   bare envelope `{1,{13,header,type,help,purposes},0}`.
 - The default form UUID and native property agreed for eight Table slots

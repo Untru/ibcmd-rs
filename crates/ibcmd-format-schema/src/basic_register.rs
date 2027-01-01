@@ -72,7 +72,7 @@ pub const BINARY_DATA_STORAGE_LOCATION_USE_FIELD: FieldSpec = FieldSpec {
     },
     edt: Some(EdtBinding {
         tag: "binaryDataStorageLocationUse",
-        implicit_default: None,
+        implicit_default: Some(""),
         list_mode: EdtListMode::None,
     }),
     si: None,

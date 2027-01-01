@@ -4302,11 +4302,6 @@ fn stage_source_objects_patch(
         source_stage_sql(args)?
     };
     install_always_used_constants_source(&sql, &args.database, Some(&args.source_root));
-    // A bulk import can skip a matching XML or compile it without a base
-    // during an incremental addition. Neither proves the body row absent.
-    if !args.per_row && !offline {
-        check_active_document_targets(&sql, &args.database, &metadata_xmls, Some(&source))?;
-    }
     if !offline
         && exact_stage_guard.is_none()
         && let Some(report) = incremental_object_add::try_stage_new_objects(
@@ -4342,15 +4337,17 @@ fn stage_source_objects_patch(
         && !plan.changed.is_empty()
         && !args.source_root.join("Configuration.xml").try_exists()?;
     let can_build = overriding && !verify_sparse_patch;
-    let leave_to_the_build =
-        |xml: &PathBuf| plan.is_added(&source_relative_path(&args.source_root, xml));
-    let metadata_xmls = metadata_xmls
-        .into_iter()
-        .filter(|xml| !leave_to_the_build(xml))
-        .collect::<Vec<_>>();
+    let metadata_xmls = metadata_patch_candidates(
+        &sql,
+        &args.database,
+        &args.source_root,
+        &source,
+        &plan,
+        metadata_xmls,
+    )?;
     let common_module_xmls = common_module_xmls
         .into_iter()
-        .filter(|xml| !leave_to_the_build(xml))
+        .filter(|xml| !plan.is_added(&source_relative_path(&args.source_root, xml)))
         .collect::<Vec<_>>();
     // A bulk stage reads the base rows it patches in one pass (in slices on
     // several connections; one bcp query with --sqlcmd) instead of one query
@@ -6223,6 +6220,23 @@ fn prepare_raw_deflated_body_row(
         SourcePayload::RawDeflated { bytes: &bytes },
     )?;
     Ok(vec![compiled_entry_body(entry, body_path, label)?])
+}
+
+// New descriptors bypass the patch loop and are compiled without target rows.
+// Existing templates get their body check only if the delta selects them.
+fn metadata_patch_candidates(
+    sql: &SqlExec,
+    database: &str,
+    root: &Path,
+    source: &MetadataSourceContext,
+    plan: &override_stage::Plan,
+    descriptors: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    let (added, candidates): (Vec<_>, Vec<_>) = descriptors
+        .into_iter()
+        .partition(|xml| plan.is_added(&source_relative_path(root, xml)));
+    check_active_document_targets(sql, database, &added, Some(source))?;
+    Ok(candidates)
 }
 
 fn check_active_document_targets(
@@ -15772,6 +15786,110 @@ mod tests {
         );
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+    }
+
+    #[test]
+    fn active_document_patch_preserves_unselected_rows_and_checks_writes() {
+        let root = std::env::temp_dir().join(format!("ibcmd-rs-active-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let relative = "CommonTemplates/Sample.xml";
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let id = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
+        let body = format!("{id}.0");
+        let database = "missing-database";
+        for (version, stored) in [
+            ("2.20", true),
+            ("2.20", false),
+            ("2.21", true),
+            ("2.21", false),
+        ] {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><CommonTemplate uuid="{id}"><Properties>
+                <Name>Sample</Name><TemplateType>ActiveDocument</TemplateType>
+                </Properties></CommonTemplate></MetaDataObject>"#
+            );
+            fs::write(&path, &xml).unwrap();
+            let source = MetadataSourceContext::new(root.clone());
+            let mut rows = std::collections::HashMap::new();
+            if stored {
+                rows.insert(body.clone(), vec![1, 2, 3]);
+            }
+            super::offline_compile::with_test_rows(&root, rows, |sql| {
+                let candidates = |plan: &super::override_stage::Plan| {
+                    super::metadata_patch_candidates(
+                        sql,
+                        database,
+                        &root,
+                        &source,
+                        plan,
+                        vec![path.clone()],
+                    )
+                };
+                let mut plan = super::override_stage::Plan::default();
+                let paths = candidates(&plan).unwrap();
+                assert_eq!(paths.as_slice(), std::slice::from_ref(&path));
+                let prepares = |difference: &str| {
+                    use super::stage_guard::{Difference, FileDifference, TargetComparison};
+                    let comparison = TargetComparison {
+                        differences: vec![FileDifference {
+                            path: difference.into(),
+                            difference: Difference::Changed { leaves: vec![] },
+                        }],
+                        compared: 3,
+                        identical: 2,
+                        seconds: 0.0,
+                    };
+                    let mut overrides = super::override_stage::Plan::default();
+                    overrides.changed.push((id.into(), relative.into()));
+                    let super::delta_stage::Outcome::Active(delta) =
+                        super::delta_stage::plan_for_comparison(
+                            &root,
+                            &[&paths[0], &root.join("CommonModules/Edit.xml")],
+                            &mut overrides,
+                            &Default::default(),
+                            comparison,
+                        )
+                        .unwrap()
+                    else {
+                        panic!("both files have an owner");
+                    };
+                    assert_eq!(overrides.changed.is_empty(), difference != relative);
+                    delta.prepares(&root, &paths[0])
+                };
+                assert!(!prepares("CommonModules/Edit/Ext/Module.bsl"));
+                assert_eq!(
+                    super::read_config_blob(sql, database, &body).unwrap(),
+                    stored.then(|| vec![1, 2, 3])
+                );
+
+                assert!(prepares(relative));
+                let patch = super::prepare_template_body_row(
+                    sql,
+                    database,
+                    &paths[0],
+                    xml.as_bytes(),
+                    &test_simple_metadata_properties("CommonTemplate", id, "Sample"),
+                    Some(&source),
+                    &super::mssql_compile_axes_from_metadata_xml(xml.as_bytes()).unwrap(),
+                );
+                // A new descriptor bypasses the patch loop, even with a stale body.
+                plan.added.push(relative.to_owned());
+                let addition = candidates(&plan);
+                if version == "2.20" && !stored {
+                    assert!(patch.unwrap().is_empty());
+                    assert!(addition.unwrap().is_empty());
+                } else {
+                    for error in [patch.unwrap_err(), addition.unwrap_err()] {
+                        let message = error.to_string();
+                        assert!(message.contains("ActiveDocument"), "{message}");
+                        if version == "2.20" {
+                            assert!(message.contains(&body));
+                        }
+                    }
+                }
+            });
+        }
     }
 
     #[test]
