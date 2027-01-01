@@ -9021,11 +9021,18 @@ fn patch_form_item_picture_assets_with_source(
     assets_root: &Path,
     source: Option<&dyn MetadataSource>,
 ) -> Result<()> {
-    if !assets_root.is_dir() {
-        return Ok(());
-    }
+    use ibcmd_form_body::form_body::{form_item_picture_owner_at, is_form_item_picture_content};
 
-    let mut replacements = Vec::<(Range<usize>, String)>::new();
+    let items = match fs::read_dir(assets_root) {
+        Ok(items) => items,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("cannot list Form item pictures"),
+    };
+
+    // The exporter names each picture Items/<control>/<property>.<format>.
+    // Match the stem so a replacement may change format. Require one stored
+    // owner per supplied picture before applying any of the replacements.
+    let mut owners = BTreeMap::<PathBuf, Option<Range<usize>>>::new();
     let mut offset = 0usize;
     let prefix = "{#base64:";
     while let Some(relative_start) = plain[offset..].find(prefix) {
@@ -9035,62 +9042,73 @@ fn patch_form_item_picture_assets_with_source(
             break;
         };
         let payload_end = payload_start + relative_end;
-        if let Some(current_content) = decode_base64_mime(&plain[payload_start..payload_end])
-            && is_form_item_picture_asset_content(&current_content)
-            && let Some((item_name, property_name)) =
-                ibcmd_form_body::form_body::form_item_picture_owner_at(plain, marker_start)
+        if decode_base64_mime(&plain[payload_start..payload_end])
+            .is_some_and(|bytes| is_form_item_picture_content(&bytes))
+            && let Some((item, property)) = form_item_picture_owner_at(plain, marker_start)
         {
-            let file_name = form_item_asset_file_name(property_name, &current_content);
-            if let Some(path) = resolve_form_item_asset_path(assets_root, &item_name, &file_name) {
-                let content = match source {
-                    Some(source) => source.read_source(&path),
-                    None => fs::read(&path).map(SourceBytes::Owned),
-                }
-                .with_context(|| format!("failed to read Form item asset {}", path.display()))?;
-                if is_form_item_picture_asset_content(&content)
-                    && content[..] != current_content[..]
-                {
-                    replacements.push((payload_start..payload_end, encode_base64(&content)));
-                }
-            }
+            let key = PathBuf::from(sanitize_source_path_segment(&item)).join(property);
+            owners
+                .entry(key)
+                .and_modify(|range| *range = None)
+                .or_insert(Some(payload_start..payload_end));
         }
         offset = payload_end + 1;
     }
 
+    let mut replacements = Vec::new();
+    for item in items {
+        let item = item?;
+        if !item.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(item.path())? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let stem = path.file_stem().context("missing Form item asset name")?;
+            let key = PathBuf::from(item.file_name()).join(stem);
+            let content = match source {
+                Some(source) => source.read_source(&path),
+                None => fs::read(&path).map(SourceBytes::Owned),
+            }
+            .with_context(|| format!("failed to read Form item asset {}", path.display()))?;
+            let Some(range) = owners.remove(&key) else {
+                anyhow::ensure!(
+                    !is_form_item_picture_content(&content),
+                    "no unique stored owner for Form item picture {}",
+                    key.display()
+                );
+                continue;
+            };
+            let range = range.with_context(|| {
+                format!(
+                    "ambiguous stored owner for Form item picture {}",
+                    key.display()
+                )
+            })?;
+            let current = decode_base64_mime(&plain[range.clone()])
+                .context("invalid stored Form item picture")?;
+            if content[..] != current[..] {
+                // The reader recognizes picture archives. Only exact
+                // preservation is established for them on this path.
+                anyhow::ensure!(
+                    is_form_item_picture_asset_content(&content)
+                        && is_form_item_picture_asset_content(&current),
+                    "unsupported Form item picture replacement {}",
+                    key.display()
+                );
+                replacements.push((range, encode_base64(&content)));
+            }
+        }
+    }
+
+    replacements.sort_by_key(|(range, _)| range.start);
     for (range, payload) in replacements.into_iter().rev() {
         plain.replace_range(range, &payload);
     }
     Ok(())
-}
-
-fn resolve_form_item_asset_path(
-    assets_root: &Path,
-    item_name: &str,
-    file_name: &str,
-) -> Option<PathBuf> {
-    let item_dir = assets_root.join(sanitize_source_path_segment(item_name));
-    let exact = item_dir.join(file_name);
-    if exact.is_file() {
-        return Some(exact);
-    }
-    let stem = file_name
-        .split_once('.')
-        .map(|(stem, _)| stem)
-        .unwrap_or(file_name);
-    let entries = fs::read_dir(&item_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(candidate_stem) = path.file_stem().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        if candidate_stem == stem {
-            return Some(path);
-        }
-    }
-    None
 }
 
 fn is_form_item_picture_asset_content(bytes: &[u8]) -> bool {
@@ -9101,28 +9119,6 @@ fn is_form_item_picture_asset_content(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"\xff\xd8\xff")
         || bytes.starts_with(b"BM")
         || is_svg_content(bytes)
-}
-
-fn form_item_asset_file_name(property_name: &str, content: &[u8]) -> String {
-    format!("{property_name}.{}", form_item_asset_extension(content))
-}
-
-fn form_item_asset_extension(content: &[u8]) -> &'static str {
-    if content.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "png"
-    } else if content.starts_with(b"GIF87a") || content.starts_with(b"GIF89a") {
-        "gif"
-    } else if content.starts_with(b"\xff\xd8\xff") {
-        "jpg"
-    } else if content.starts_with(b"BM") {
-        "bmp"
-    } else if content.starts_with(b"\x00\x00\x01\x00") {
-        "ico"
-    } else if is_svg_content(content) {
-        "svg"
-    } else {
-        "bin"
-    }
 }
 
 #[doc(hidden)]

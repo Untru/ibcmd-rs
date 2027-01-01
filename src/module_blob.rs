@@ -1803,6 +1803,65 @@ mod tests {
     }
 
     #[test]
+    fn form_overlay_refuses_a_picture_without_a_stored_owner() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("ibcmd-form-picture");
+        let assets = root.join("Items");
+        let png = b"\x89PNG\r\n\x1a\nnew";
+        for name in ["Known", "Other"] {
+            std::fs::create_dir_all(assets.join(name))?;
+            std::fs::write(assets.join(name).join("RowsPicture.png"), png)?;
+        }
+        let body = form_item_asset_test_body(&[
+            form_item_asset_test_table("55", 1, "Known", "iVBORw0KGgo="),
+            form_item_asset_test_table("73", 2, "Other", "iVBORw0KGgo="),
+        ]);
+        let base = super::deflate_raw(body.as_bytes())?;
+        let error = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            b"",
+            None,
+            None,
+            Some(&assets),
+        )
+        .unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(
+            reason.contains("Other") && reason.contains("RowsPicture"),
+            "{reason}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn form_overlay_requires_one_picture_per_stored_slot() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("ibcmd-form-picture");
+        let assets = root.join("Items");
+        let dir = assets.join("Rows");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("RowsPicture.png"), b"\x89PNG\r\n\x1a\n")?;
+        let table = form_item_asset_test_table("55", 1, "Rows", "iVBORw0KGgo=");
+        let refused = |items: &[String]| -> anyhow::Result<()> {
+            let base = super::deflate_raw(form_item_asset_test_body(items).as_bytes())?;
+            let error = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+                &base,
+                b"",
+                None,
+                None,
+                Some(&assets),
+            )
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("RowsPicture"), "{error:#}");
+            Ok(())
+        };
+        refused(&[
+            table.clone(),
+            form_item_asset_test_table("55", 2, "Rows", "iVBORw0KGgo="),
+        ])?;
+        std::fs::write(dir.join("RowsPicture.gif"), b"GIF89a")?;
+        refused(&[table])
+    }
+
+    #[test]
     fn packs_form_body_item_picture_assets_from_source_layout() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!(
             "ibcmd-rs-form-item-assets-{}",

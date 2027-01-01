@@ -4527,7 +4527,8 @@ pub fn extract_form_item_assets_from_text(text: &str) -> Vec<FormItemAsset> {
     dedup_form_item_assets(assets)
 }
 
-pub(super) fn is_form_item_picture_content(bytes: &[u8]) -> bool {
+#[doc(hidden)]
+pub fn is_form_item_picture_content(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(b"GIF87a")
         || bytes.starts_with(b"GIF89a")
