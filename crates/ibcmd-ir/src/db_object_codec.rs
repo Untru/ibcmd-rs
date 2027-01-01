@@ -2351,18 +2351,30 @@ pub fn encode_form_descriptor_row(object: &IrObject, profile: ProfileId) -> Resu
 }
 
 // ---------------------------------------------------------------------------
-// BasicTemplate Descriptor-Only Codec (`{1, {2, <TemplateType>, <header>}, 0}`)
+// BasicTemplate descriptor revisions 2 and 3
 // ---------------------------------------------------------------------------
 
 pub fn decode_template_descriptor_row(row: &Brace, profile: ProfileId) -> Result<IrObject> {
+    use ibcmd_format_schema::basic_template;
+
     let inner = descriptor_payload(row)?;
-    let schema = ResolvedSchema::resolve_cached(ObjectKind::Template, profile);
-    decode_tuple_with_revision(
-        inner,
-        schema,
-        &schema.revision,
-        &crate::ir::MapResolver::default(),
-    )
+    let items = as_list(inner, "Template descriptor")?;
+    let revision_tag = items
+        .first()
+        .ok_or_else(|| anyhow!("missing Template revision"))?;
+    let tag = as_atom(revision_tag, "Template revision")?;
+    let revision = basic_template::record_revision(tag)
+        .ok_or_else(|| anyhow!("unsupported Template record revision `{tag}`"))?;
+    let stored_profile = if revision == &basic_template::REV_3_SPEC {
+        profile.max(ProfileId::V8_5_4)
+    } else {
+        profile
+    };
+    let schema = ResolvedSchema::resolve_cached(ObjectKind::Template, stored_profile);
+    let mut object =
+        decode_tuple_with_revision(inner, schema, revision, &crate::ir::MapResolver::default())?;
+    crate::brace_codec::project_extension_actions(&mut object, profile);
+    Ok(object)
 }
 
 pub fn encode_template_descriptor_row(object: &IrObject, profile: ProfileId) -> Result<Brace> {

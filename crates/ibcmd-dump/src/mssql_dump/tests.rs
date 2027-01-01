@@ -20762,6 +20762,8 @@ fn template_index_matches_ir_for_owned_and_common_descriptors() {
         let code = entry.brace;
         for (payload, profile, common) in [
             (format!("{{2,{code},{legacy}}}"), ProfileId::V8_3_27, false),
+            (format!("{{2,{code},{header}}}"), ProfileId::V8_5_4, false),
+            (format!("{{3,{code},{v4},1}}"), ProfileId::V8_5_4, false),
             (format!("{{4,{header},{code}}}"), ProfileId::V8_3_27, true),
             (format!("{{5,{v4},{code},1}}"), ProfileId::V8_5_4, true),
         ] {
@@ -20798,6 +20800,9 @@ fn template_index_rejects_wrong_identity_layout_and_common_template_flag() {
     for (id, payload) in [
         (other, format!("{{2,4,{header}}}")),
         (uuid, format!("{{2,\"4\",{header}}}")),
+        (uuid, format!("{{3,4,{header}}}")),
+        (uuid, format!("{{3,4,{header},4}}")),
+        (uuid, format!("{{3,4,{header},1,0}}")),
         (uuid, format!("{{4,4,{header}}}")),
         (uuid, format!("{{4,{header},4,1}}")),
         (uuid, format!("{{5,{header},4,4}}")),

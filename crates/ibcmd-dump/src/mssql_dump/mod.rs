@@ -12316,15 +12316,16 @@ fn template_fields(fields: &[&str], uuid: &str) -> Option<TemplateDeclaration> {
     use ibcmd_format_schema::{basic_template, common_template};
 
     let tag = fields.first()?.trim();
-    let common = tag != basic_template::BASE.revision.revision_tag;
-    let revision = if common {
-        common_template::record_revision(tag)?
+    let (common, revision) = if let Some(owned) = basic_template::record_revision(tag) {
+        (false, owned)
     } else {
-        &basic_template::BASE.revision
+        (true, common_template::record_revision(tag)?)
     };
-    // The owned index also sees rows with a trailing zero inside the
+    // The revision 2 index also sees rows with a trailing zero inside the
     // payload. The full IR decoder validates the enclosing record on export.
-    if fields.len() < revision.arity || (common && fields.len() != revision.arity) {
+    if fields.len() < revision.arity
+        || (revision != &basic_template::BASE.revision && fields.len() != revision.arity)
+    {
         return None;
     }
     let header_index = metadata_header_field_index(fields, uuid)?;
