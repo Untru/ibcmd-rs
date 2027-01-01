@@ -2540,6 +2540,60 @@ fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result
     Ok(())
 }
 
+#[test]
+fn overwrite_names_the_saved_row_that_changed_after_preflight() -> Result<()> {
+    use crate::sql::{SqlRow, SqlValue};
+
+    let _engine = ibcmd_cancel::engine();
+    let out = TestScratch::new("saved-row-overwrite");
+    let previous = out.join("Configuration.xml");
+    std::fs::write(&previous, b"previous")?;
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let mut args = stream_args(&out, version)?;
+    args.database = "Example".into();
+    args.overwrite = true;
+    args.include_config_save = true;
+
+    // Each table reads headers, metadata for preflight, then the actual batch.
+    let root = configuration(version, &[])?.binary_bytes()?.into_owned();
+    let row = |bytes: &[u8], header: bool| {
+        let mut values = vec![
+            SqlValue::Text(ROOT.into()),
+            SqlValue::Int(0),
+            SqlValue::Int(bytes.len() as i64),
+        ];
+        if !header {
+            values.push(SqlValue::Binary(bytes.to_vec()));
+        }
+        vec![SqlRow {
+            result_set: 0,
+            values,
+        }]
+    };
+    let (sql, _) = fetch::activation_capture_tests::capture(vec![
+        row(&root, true),
+        row(&root, false),
+        row(&root, false),
+        row(&root, true),
+        row(&root, false),
+        row(&ibcmd_module_blob::deflate_raw(b"{")?, false),
+    ]);
+    let error = dump_config_with_sql(&args, Some(sql)).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&format!("ConfigSave row {ROOT}")),
+        "{message}"
+    );
+    assert!(
+        message.contains("Configuration.xml not written"),
+        "{message}"
+    );
+    assert!(message.contains("previous export was kept"), "{message}");
+    assert!(message.contains("empty directory"), "{message}");
+    assert_eq!(std::fs::read(previous)?, b"previous");
+    Ok(())
+}
+
 fn assert_saved_stream_refuses(
     descriptors: &Snapshot,
     version: InfobaseConfigSourceVersion,

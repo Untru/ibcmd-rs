@@ -6393,7 +6393,9 @@ fn dump_table_rows_streamed(
                     rows.par_iter()
                         .map(|row| {
                             let result = dump_table_binary_row(context, row);
-                            if replace_output {
+                            if replace_output
+                                || inventory_plan.role() == MssqlConfigurationTableRole::Saved
+                            {
                                 result.with_context(|| {
                                     format!("failed to export {table} row {}", row.file_name)
                                 })
