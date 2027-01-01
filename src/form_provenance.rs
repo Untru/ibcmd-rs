@@ -214,6 +214,7 @@ pub fn run_form_provenance_corpus(
             &context.information_register_field_refs,
             &context.information_register_master_dimensions,
             owner,
+            context.form_header_revisions.get(form_id).copied(),
             &sink,
         )
         .is_none()
