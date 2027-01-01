@@ -3700,6 +3700,7 @@ mod tests {
                     "",
                     &BTreeSet::new(),
                     plan,
+                    None,
                     &dir,
                     true,
                     false,

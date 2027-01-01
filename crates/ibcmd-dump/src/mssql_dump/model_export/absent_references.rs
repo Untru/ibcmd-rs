@@ -149,6 +149,64 @@ fn subsystem(profile: ProfileId, members: &[&str]) -> Result<ConfigRow> {
     subsystem_with_children(profile, members, Vec::new())
 }
 
+fn processor_with_form(id: &str, name: &str, form: &str) -> Result<ConfigRow> {
+    use ibcmd_format_schema::data_processor::FORMS_COLLECTION_CLASS;
+    let text = format!(
+        r#"{{1,{{17,{{1,{{1,0,{id}}},"{name}",{{0}},"",0,0}}}},1,{{{FORMS_COLLECTION_CLASS},1,{form}}}}}"#
+    );
+    Ok(descriptor_row(id.into(), &parse_row(text.as_bytes())?))
+}
+
+fn managed_form(id: &str, name: &str) -> Result<ConfigRow> {
+    use ibcmd_format_schema::basic_form::USE_PURPOSE_CLASS;
+    let header = format!(r#"{{1,{{0,0,{id}}},"{name}",{{0}},"",0,0}}"#);
+    let purposes = format!(r##"{{1,{{"#",{USE_PURPOSE_CLASS},2}}}}"##);
+    let text = format!("{{1,{{0,{{12,{header},0,1,{purposes}}}}},0}}");
+    Ok(descriptor_row(id.into(), &parse_row(text.as_bytes())?))
+}
+
+#[test]
+fn saved_form_uses_the_unchanged_current_owner() -> Result<()> {
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let saved = vec![
+        configuration(version, &[("DataProcessor", "Work", OTHER)])?,
+        managed_form(LIVE, "Edit")?,
+    ];
+    let current = vec![
+        configuration(
+            version,
+            &[("DataProcessor", "Work", OTHER), ("Role", "Old", GONE)],
+        )?,
+        processor_with_form(OTHER, "Work", LIVE)?,
+        managed_form(LIVE, "Old")?,
+    ];
+    let rows = saved_index_rows(current, saved);
+    let (audit, inputs) = audit_for_model(&rows, true);
+    let plan = ModelPlan::from_inputs(&rows, &audit.rows, version, false, inputs);
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    assert!(!orphans.contains_row(LIVE));
+    let body = format!("{LIVE}.0");
+    assert!(!orphans.contains_row(&body));
+    assert_eq!(plan.kind_of(LIVE), Some("Form"));
+    assert_eq!(plan.kind_of(GONE), None);
+    let forms = build_complete_form_source_reference_index(&audit.rows);
+    assert_eq!(
+        forms[LIVE].relative_path,
+        Path::new("DataProcessors/Work/Forms/Edit.xml")
+    );
+    let files = BTreeSet::from([body.as_str()]);
+    let assets = form_body_asset_paths(&forms, &files, &declared_form_types(&audit.rows));
+    assert_eq!(
+        assets[&body].primary_path,
+        Path::new("DataProcessors/Work/Forms/Edit/Ext/Form.xml")
+    );
+    assert_eq!(
+        form_module_body_paths(&forms, &files)[&body],
+        Path::new("DataProcessors/Work/Forms/Edit/Ext/Form/Module.bsl")
+    );
+    Ok(())
+}
+
 fn subsystem_with_children(
     profile: ProfileId,
     members: &[&str],
@@ -2676,11 +2734,7 @@ fn overwrite_names_the_saved_row_that_changed_after_preflight() -> Result<()> {
     Ok(())
 }
 
-fn assert_saved_stream_refuses(
-    descriptors: &Snapshot,
-    version: InfobaseConfigSourceVersion,
-    out: &Path,
-) {
+fn sql_descriptors(descriptors: &Snapshot) -> (Vec<crate::sql::SqlRow>, Vec<crate::sql::SqlRow>) {
     use crate::sql::{SqlRow, SqlValue};
     let mut headers = Vec::new();
     let mut metadata = Vec::new();
@@ -2700,6 +2754,49 @@ fn assert_saved_stream_refuses(
             values,
         });
     }
+    (headers, metadata)
+}
+
+#[test]
+fn saved_stream_writes_a_renamed_child_below_its_current_parent() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    let out = TestScratch::new("saved-child");
+    let (version, profile) = DIALECTS[0];
+    let mut args = stream_args(&out, version)?;
+    args.database = "Example".into();
+    args.include_config_save = true;
+    let root = configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?;
+    let child = |name: &str| -> Result<ConfigRow> {
+        let mut object = IrObject::new(Kind::Subsystem, ATTRIBUTE);
+        object.set(F_NAME, IrValue::Str(name.into()));
+        let tree = encode_subsystem_row(&object, profile, &MapResolver::default())?;
+        Ok(descriptor_row(ATTRIBUTE.into(), &tree))
+    };
+    let current = snapshot(&[
+        root.clone(),
+        subsystem_with_children(profile, &[], vec![ATTRIBUTE.into()])?,
+        child("Old")?,
+    ])?;
+    let saved = snapshot(&[root, child("New")?])?;
+    let mut replies = Vec::new();
+    for table in [&current, &saved] {
+        let (headers, metadata) = sql_descriptors(table);
+        replies.extend([headers, metadata.clone(), metadata]);
+    }
+    let (sql, _) = fetch::activation_capture_tests::capture(replies);
+    let report = dump_config_with_sql(&args, Some(sql))?;
+    assert_eq!(report.tables[1].rows, saved.len());
+    assert_eq!(report.tables[1].metadata_xml_rows, saved.len());
+    assert!(out.join("Subsystems/Root/Subsystems/New.xml").is_file());
+    Ok(())
+}
+
+fn assert_saved_stream_refuses(
+    descriptors: &Snapshot,
+    version: InfobaseConfigSourceVersion,
+    out: &Path,
+) {
+    let (headers, metadata) = sql_descriptors(descriptors);
     // Every subsequent predefined-body query on ConfigSave returns no rows.
     let (sql, calls) =
         fetch::activation_capture_tests::capture(vec![headers, metadata, vec![], vec![], vec![]]);
@@ -2716,6 +2813,7 @@ fn assert_saved_stream_refuses(
         "Example",
         &BTreeSet::new(),
         plan,
+        None,
         out,
         false,
         false,

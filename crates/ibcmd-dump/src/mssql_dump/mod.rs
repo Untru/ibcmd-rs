@@ -2082,11 +2082,14 @@ fn dump_config_inner(
             error
         }
     };
+    // An object selection remains a selection even if it yields no rows.
+    let has_selection = !selected_file_names.is_empty() || !args.objects.is_empty();
+    let mut current_descriptors =
+        (args.include_config_save && args.extract_metadata_xml && !has_selection).then(Vec::new);
     for role in table_roles {
         let inventory_plan = MssqlExportInventoryPlan::new(
             role,
-            // An object selection remains a selection even if it yields no rows.
-            !selected_file_names.is_empty() || !args.objects.is_empty(),
+            has_selection,
             args.extract_metadata_xml,
             args.extract_module_text,
             write_binary_rows,
@@ -2098,6 +2101,7 @@ fn dump_config_inner(
             &args.database,
             &selected_file_names,
             inventory_plan,
+            current_descriptors.as_mut(),
             &output_dir,
             to_disk && args.overwrite && role == MssqlConfigurationTableRole::Current,
             write_binary_rows,
@@ -2417,6 +2421,7 @@ pub fn export_staged_state(
             "",
             &BTreeSet::new(),
             plan,
+            None,
             output_root,
             false,
             false,
@@ -5166,6 +5171,7 @@ fn dump_table_rows_streamed(
     database: &str,
     selected_file_names: &BTreeSet<String>,
     inventory_plan: MssqlExportInventoryPlan,
+    mut current_descriptors: Option<&mut Vec<ConfigRow>>,
     output_dir: &Path,
     replace_output: bool,
     write_binary_rows: bool,
@@ -5789,6 +5795,16 @@ fn dump_table_rows_streamed(
         write_index_rows =
             merge_config_rows_by_file_name(write_index_rows, supplemental_owner_rows.clone());
     }
+    // Keep the header batches, writer and audit scoped to the requested table.
+    // Only the lookup indexes can borrow descriptors from the other table.
+    let complete_ownership =
+        inventory_scope == RootMetadataInventoryScope::Full || current_descriptors.is_some();
+    if let Some(current) =
+        current_descriptors.take_if(|_| inventory_plan.role() == MssqlConfigurationTableRole::Saved)
+        && !headers.is_empty()
+    {
+        metadata_rows = saved_index_rows(std::mem::take(current), metadata_rows);
+    }
     let metadata_texts_started = Instant::now();
     let index_metadata_texts = if !(extract_metadata_xml
         || extract_module_text
@@ -5808,6 +5824,9 @@ fn dump_table_rows_streamed(
     } else {
         Cow::Borrowed(selected_metadata_texts.as_slice())
     };
+    if let Some(current) = current_descriptors {
+        *current = selected_metadata_rows;
+    }
     validate_index_header_revisions(&index_metadata_texts)?;
     timings.prepare_metadata_texts_ms += elapsed_ms(metadata_texts_started);
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
@@ -5865,9 +5884,7 @@ fn dump_table_rows_streamed(
     let configuration_module_groups =
         configuration_module_groups(&file_names, &index_metadata_texts);
     let orphans = OrphanDescriptors::from_plan(
-        model_plan
-            .as_ref()
-            .filter(|_| selected_file_names.is_empty()),
+        model_plan.as_ref().filter(|_| complete_ownership),
         &index_metadata_texts,
         eds_export.as_ref(),
     );
@@ -6344,7 +6361,9 @@ fn dump_table_rows_streamed(
     orphans.retain_live(&mut source_assets);
     orphans.retain_live(&mut source_asset_diagnostics);
     orphans.retain_live(&mut source_asset_discovery_misses);
-    if !selected_file_names.is_empty() {
+    if !selected_file_names.is_empty()
+        || inventory_plan.role() == MssqlConfigurationTableRole::Saved
+    {
         // Broad indexes supply references, not extra selected candidates.
         source_assets.retain(|name, _| file_names.contains(name));
         source_asset_diagnostics.retain(|name, _| file_names.contains(name));
@@ -7977,6 +7996,13 @@ fn streamed_metadata_value_owner_file_names(
     } else {
         selected_file_names.clone()
     }
+}
+
+/// ConfigSave contains changes. A saved descriptor supersedes the current
+/// one, but an unchanged owner (including the root) still supplies its list.
+fn saved_index_rows(mut current: Vec<ConfigRow>, saved: Vec<ConfigRow>) -> Vec<ConfigRow> {
+    current.retain(|row| is_uuid_text(&row.file_name));
+    merge_config_rows_by_file_name(current, saved)
 }
 
 fn merge_config_rows_by_file_name(
