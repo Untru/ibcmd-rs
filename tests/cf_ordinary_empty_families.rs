@@ -2,7 +2,7 @@
 //! No foreign CF, stored row, UUID or XML fixture is embedded here.
 
 use flate2::{Compression, write::DeflateEncoder};
-use ibcmd_cf::archive::decode_packed_archive;
+use ibcmd_cf::archive::{PackedCfArchive, decode_packed_archive};
 use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
 use ibcmd_rs::{
     cli::InfobaseConfigSourceVersion,
@@ -160,21 +160,25 @@ fn packed(text: &str) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-fn export(
-    rows: Vec<(String, String)>,
-    profile: InfobaseConfigSourceVersion,
-) -> (Scratch, serde_json::Value) {
+fn packed_archive(rows: Vec<(String, String)>) -> PackedCfArchive {
     let elements = rows
         .into_iter()
         .map(|(name, text)| Format15Element::named(&name, Some(packed(&text))))
         .collect();
     let bytes = write_format15_to_vec(&Format15Document::new(7, elements)).unwrap();
-    let archive = decode_packed_archive(
+    decode_packed_archive(
         Cursor::new(bytes),
         ResourceLimits::default(),
         StorageProfileId::parse("storage:ordinary-empty-cleanroom").unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn export(
+    rows: Vec<(String, String)>,
+    profile: InfobaseConfigSourceVersion,
+) -> (Scratch, serde_json::Value) {
+    let archive = packed_archive(rows);
     let scratch = Scratch::new();
     let report = export_packed_cf_archive_to_source(archive, &scratch.0, true, profile).unwrap();
     (scratch, serde_json::to_value(report).unwrap())
@@ -547,7 +551,32 @@ fn malformed_or_duplicate_versions_never_fabricate_an_index() {
         ] {
             let mut rows = indexed_rows();
             rows.push(("versions".into(), version_text));
-            let (scratch, report) = export(rows, profile);
+            let scratch = Scratch::new();
+            let previous = scratch.0.join("previous.xml");
+            fs::write(&previous, b"<previous/>").unwrap();
+            let archive = packed_archive(rows.clone());
+            let error = export_packed_cf_archive_to_source(archive, &scratch.0, true, profile)
+                .expect_err("a complete archive must pass inventory validation");
+            assert!(format!("{error:#}").contains("versions"), "{error:#}");
+            assert_eq!(fs::read(previous).unwrap(), b"<previous/>");
+
+            // Detached rows still report the failed service entry and can
+            // export independent descriptors without proving absence.
+            let scratch = Scratch::new();
+            let entries = rows
+                .into_iter()
+                .map(|(name, text)| (name, packed(&text)))
+                .collect();
+            let report = export_packed_entries_to_source(
+                "storage:ordinary-empty-cleanroom",
+                entries,
+                &scratch.0,
+                false,
+                profile,
+                None,
+            )
+            .unwrap();
+            let report = serde_json::to_value(report).unwrap();
             assert!(!scratch.0.join("ConfigDumpInfo.xml").exists(), "{report}");
             assert!(
                 report["storage"]["failed"].as_u64().unwrap() > 0,

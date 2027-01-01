@@ -2,7 +2,9 @@
 //! Compiled rows still define the inventory. No ConfigSave input is read.
 //! A second export checks the actual payloads before the snapshot-bound write.
 use super::*;
+use crate::mssql::delta_stage::{default_handler_slots, same_body, slot_warning};
 use crate::mssql::stage_guard::{Difference, FileDifference};
+use std::sync::Arc;
 
 fn select(paths: &BTreeMap<&str, &str>, differences: &[FileDifference]) -> Option<Vec<String>> {
     differences
@@ -16,11 +18,12 @@ fn select(paths: &BTreeMap<&str, &str>, differences: &[FileDifference]) -> Optio
         .collect()
 }
 
-pub(super) fn retain(
+pub(in crate::mssql) fn retain(
     stage: &mut EmptyStage,
-    args: &MssqlStageSourceObjectsArgs,
-    sql: &SqlExec,
-    proof: std::sync::Arc<crate::mssql::stage_guard::Bindings>,
+    version: Option<crate::cli::InfobaseConfigSourceVersion>,
+    proof: Arc<crate::mssql::stage_guard::Bindings>,
+    warnings: &mut Vec<String>,
+    load: impl FnOnce() -> Result<BTreeMap<String, Arc<Vec<u8>>>>,
 ) -> Result<Option<Vec<String>>> {
     use ibcmd_restructure::configuration_service::inflate_complete_row;
     if !stage.preparation_failures.is_empty()
@@ -47,7 +50,19 @@ pub(super) fn retain(
     {
         return Ok(None);
     }
-    let active = crate::mssql_dump::active_config_bodies(sql, &args.database)?;
+    let active = load()?;
+    // An export can hide a non-default binding even on a byte match.
+    // Retain the other rows and advance just these bodies and their generations.
+    let mut layouts = BTreeMap::new();
+    for row in stage.rows().filter(|r| r.source.ends_with("/Ext/Form.xml")) {
+        if let Some(stored) = active.get(&row.file_name)
+            && !same_body(stored, &row.blob)
+            && (!default_handler_slots(stored) || !default_handler_slots(&row.blob))
+        {
+            layouts.insert(row.source.as_str(), row.file_name.as_str());
+            warnings.extend(slot_warning(&row.source, stored, Some(&row.blob)));
+        }
+    }
     if !names.iter().eq(active.keys()) {
         return Ok(None);
     }
@@ -62,12 +77,31 @@ pub(super) fn retain(
             return Ok(None);
         }
     }
-    let differences = crate::mssql::stage_guard::live_tree_differences(
-        args,
+    let mut failed = Vec::new();
+    for failure in stage.failures() {
+        let name = failure
+            .file_name
+            .as_ref()
+            .context("missing form body name")?;
+        if !default_handler_slots(&active[name]) {
+            let path = format!("{}/Ext/Form.xml", failure.source.trim_end_matches(".xml"));
+            let Some(message) = slot_warning(&path, &active[name], None) else {
+                return Ok(None);
+            };
+            failed.push((path, message));
+        }
+    }
+    let mut differences = crate::mssql::stage_guard::live_tree_differences(
+        &stage.context.root,
+        version,
         &stage.tree_files,
         &active,
         proof.clone(),
     )?;
+    differences.retain(|d| {
+        !matches!(d.difference, Difference::Changed { .. })
+            || !layouts.contains_key(d.path.as_str())
+    });
     let paths = stage
         .objects
         .iter()
@@ -79,9 +113,16 @@ pub(super) fn retain(
         })
         .map(|o| (o.relative.as_str(), o.uuid.as_str()))
         .collect();
-    let Some(changes) = select(&paths, &differences) else {
+    let Some(mut changes) = select(&paths, &differences) else {
         return Ok(None);
     };
+    changes.extend(layouts.into_values().map(str::to_owned));
+    for (path, message) in failed {
+        if !proof.matches_form(&path, &fs::read(stage.context.root.join(&path))?) {
+            return Ok(None);
+        }
+        warnings.push(message);
+    }
     // The existing-target writer has a distinct 2.20 layout.
     for o in &mut stage.objects {
         if changes.contains(&o.uuid) {
@@ -99,10 +140,13 @@ pub(super) fn retain(
                 .context("missing changed descriptor")?;
             row.blob = deflate_raw(&plain)?;
             row.plain = None;
+            if same_body(&active[&o.uuid], &row.blob) {
+                changes.retain(|id| id != &o.uuid);
+            }
         }
     }
     // A no-op keeps even the header generation. An edit gives the
-    // changed descriptors and the platform service entries fresh UUIDs.
+    // changed rows and the platform service entries fresh UUIDs.
     let updated = active_versions(versions, &names, &changes)?;
     for o in &mut stage.objects {
         for failure in o.failures.drain(..) {

@@ -206,10 +206,16 @@ pub(crate) fn plan_stage(
         stored_names,
     } = target;
 
+    let mut warnings = Vec::new();
     let entries = if base_free {
-        crate::mssql::base_free_cf::base_free_entries(source_root, source_version)?
+        crate::mssql::base_free_cf::file_import_entries(
+            source_root,
+            source_version,
+            &published,
+            &mut warnings,
+        )?
     } else {
-        load_onto_target(source_root, published, source_version, args)?
+        load_onto_target(source_root, published, source_version, args, &mut warnings)?
     };
     for service in ["root", "version", "versions"] {
         if !entries.contains_key(service) {
@@ -234,7 +240,7 @@ pub(crate) fn plan_stage(
                     bytes,
                 })
                 .collect::<Vec<_>>();
-            Some(crate::mssql::verify_staged_state(
+            let mut verified = crate::mssql::verify_staged_state(
                 &crate::mssql::GuardRequest {
                     kind: if base_free {
                         crate::mssql::StageKind::BaseFree
@@ -256,8 +262,13 @@ pub(crate) fn plan_stage(
                 },
                 crate::mssql_dump::StateBase::Nothing,
                 &staged,
-            )?)
+            )?;
+            crate::mssql::merge_form_warnings(&mut verified.warnings, warnings);
+            Some(verified)
         } else {
+            for warning in warnings {
+                eprintln!("[WARN] {warning}");
+            }
             None
         };
 
@@ -516,6 +527,7 @@ fn load_onto_target(
     published: BTreeMap<String, Vec<u8>>,
     source_version: InfobaseConfigSourceVersion,
     args: &InfobaseConfigImportArgs,
+    warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let scratch = scratch_dir(args)?;
     let result = (|| {
@@ -523,8 +535,11 @@ fn load_onto_target(
         let output = scratch.join("staged.cf");
         crate::mssql_dump::config_save::write_rows_cf(published, &base, false)
             .context("не удалось собрать .cf из CONFIG файловой базы")?;
-        match crate::load::load_file_edit(source_root, &base, &output, source_version) {
-            Ok(_) => read_cf_entries(&output),
+        match crate::load::load_file_edit(source_root, &base, &output, source_version, None) {
+            Ok(report) => {
+                warnings.extend(report.warnings);
+                read_cf_entries(&output)
+            }
             // The tree is the target's configuration: the stage is its rows.
             Err(crate::load::LoadError::NoChanges) => read_cf_entries(&base),
             Err(error) => Err(anyhow!("{error}"))
