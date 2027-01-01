@@ -291,6 +291,7 @@ fn sync_failure_has_no_success_period_before_error_suffix() {
     let (root, db) = lab("sync-failure-punctuation");
     let target = root.join("out");
     fs::create_dir(&target).unwrap();
+    fs::write(target.join("ConfigDumpInfo.xml"), b"invalid").unwrap();
     let output = run(&db, &[], &["--sync".into(), target.into_os_string()]);
     assert_eq!(output.status.code(), Some(FAILED));
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -840,6 +841,215 @@ fn object_root_and_ancestor_links_are_rejected_before_any_target_file_changes() 
         let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
         assert_eq!(value["ok"], false);
     }
+}
+
+#[test]
+fn sync_with_equal_versions_skips_conversion_and_preserves_local_edits() {
+    let (root, db) = lab("sync-edited-descriptor");
+    assert_unchanged_sync(&root, &db, None);
+}
+
+#[test]
+fn sync_skips_an_uncounted_versions_tail_when_the_inventory_matches() {
+    use ibcmd_rs::metadata_model::brace::Brace;
+
+    const LANGUAGE: &str = "9a236262-c0b7-41e5-a4f6-48c9778f198e";
+    let (root, db) = lab("sync-tail");
+    mutate_descriptor(&db, "versions", |versions| {
+        let fields = versions.as_list_mut().unwrap();
+        let pairs = &mut fields[2..];
+        let language = pairs
+            .chunks_exact(2)
+            .position(|pair| pair[0].as_str() == Some(LANGUAGE))
+            .unwrap();
+        pairs[2 * language..].rotate_left(2);
+        let counted = pairs.len() / 2 - 1;
+        fields[1] = Brace::num(counted as i64);
+    });
+    assert_unchanged_sync(&root, &db, Some((LANGUAGE, "Languages/English.xml")));
+}
+
+#[test]
+fn sync_skips_the_vendor_file_when_the_inventory_matches() {
+    use crate::export_base_sync::properties::{VENDOR, vendor_rows};
+
+    const CONFIG: &str = "afb733a6-eae8-418b-b73c-fb9eb581e093";
+    let (root, db) = lab("sync-vendor");
+    let supplier = fs::read(crate::common::fixture("choice_list_dates").join("input.cf")).unwrap();
+    let mut source = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let mut rows = source.config_rows("CONFIG").unwrap();
+    drop(source);
+    let config = rows.iter().find(|row| row.file_name == CONFIG).unwrap();
+    for (name, bytes) in vendor_rows(CONFIG, &config.binary, &supplier).unwrap() {
+        let mut row = rows[0].clone();
+        row.file_name = name;
+        row.binary = bytes;
+        row.data_size = row.binary.len() as u64;
+        rows.push(row);
+    }
+    replace_config_with_fresh_versions(&db, rows);
+    assert_unchanged_sync(
+        &root,
+        &db,
+        Some((VENDOR, "Ext/ParentConfigurations/Supplier.cf")),
+    );
+}
+
+fn assert_unchanged_sync(root: &Path, db: &Path, unlisted_file: Option<(&str, &str)>) {
+    let out = root.join("tree");
+    ok(&run(db, &[], &[out.clone().into_os_string()]));
+    assert!(!out.join("manifest.json").exists());
+    let info = out.join("ConfigDumpInfo.xml");
+    let stamp = fs::metadata(&info).unwrap().modified().unwrap();
+    fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    if let Some((id, file)) = unlisted_file {
+        assert!(!fs::read_to_string(&info).unwrap().contains(id));
+        assert!(out.join(file).is_file());
+        fs::write(out.join(file), b"local edit").unwrap();
+    }
+    let before = tree(&out);
+    let report = root.join("sync.json");
+    ok(&run(
+        db,
+        &[],
+        &[
+            "--sync".into(),
+            opt("report", &report),
+            out.clone().into_os_string(),
+        ],
+    ));
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(value["unchanged"], true);
+    assert_eq!(value["incremental"]["mode"], "incremental");
+    assert_eq!(value["incremental"]["reads"]["conversion_rows"], 0);
+    assert_eq!(value["incremental"]["written_files"], 0);
+    assert_eq!(tree(&out), before);
+    assert_eq!(fs::metadata(info).unwrap().modified().unwrap(), stamp);
+}
+
+#[test]
+fn sync_refuses_a_foreign_directory_without_an_inventory() {
+    let (root, db) = lab("sync-foreign");
+    let out = root.join("tree");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("Configuration.xml"), b"unrelated tree").unwrap();
+    let before = tree(&out);
+    let output = run(&db, &[], &["--sync".into(), out.clone().into_os_string()]);
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ConfigDumpInfo.xml"));
+    assert_eq!(tree(&out), before);
+    // A file with the right name but no valid withdrawn inventory cannot authorize recovery.
+    fs::write(
+        out.join(".ibcmd-sync-pending.json"),
+        br#"{"inventory":"invalid","variants":{}}"#,
+    )
+    .unwrap();
+    let before = tree(&out);
+    let output = run(&db, &[], &["--sync".into(), out.clone().into_os_string()]);
+    assert_eq!(output.status.code(), Some(FAILED));
+    assert_eq!(tree(&out), before);
+}
+
+#[test]
+fn sync_accepts_an_empty_existing_directory() {
+    let (root, db) = lab("sync-empty-directory");
+    let out = root.join("tree");
+    fs::create_dir(&out).unwrap();
+    ok(&run(
+        &db,
+        &[],
+        &["--sync".into(), out.clone().into_os_string()],
+    ));
+    assert_eq!(tree(&out), tree(&fixture().join("tiny-xml")));
+}
+
+// Re-publish the fixture's real inventory, then stop before removing the
+// backup. The next native invocation has no version changes to process.
+fn stop_after_inventory_rename(out: &Path) {
+    use ibcmd_dump::mssql_dump::incremental::{CONFIG_DUMP_INFO, SyncPublication};
+
+    let info = out.join(CONFIG_DUMP_INFO);
+    let inventory = fs::read(&info).unwrap();
+    let old = br#"<ConfigDumpInfo format="Hierarchical" version="2.20"><ConfigVersions/></ConfigDumpInfo>"#;
+    assert_ne!(inventory, old);
+    fs::write(&info, old).unwrap();
+    let mut publication = SyncPublication::prepare(out, true, &Default::default()).unwrap();
+    let staged = out.join("staged.xml");
+    let descriptor = out.join("Configuration.xml");
+    fs::copy(&descriptor, &staged).unwrap();
+    publication.replace(&staged, &descriptor).unwrap();
+    fs::write(&staged, inventory).unwrap();
+    publication.replace(&staged, &info).unwrap();
+    drop(publication);
+    assert!(out.join(".ibcmd-sync-pending.json").is_file());
+}
+
+#[test]
+fn unchanged_sync_finishes_an_interrupted_inventory_publication() {
+    let (root, db) = lab("sync-after-inventory");
+    let out = root.join("tree");
+    ok(&run(&db, &[], &[out.clone().into_os_string()]));
+    let expected = tree(&out);
+    stop_after_inventory_rename(&out);
+    ok(&run(
+        &db,
+        &[],
+        &["--sync".into(), out.clone().into_os_string()],
+    ));
+    assert_eq!(tree(&out), expected);
+}
+
+#[test]
+fn sync_retries_a_withdrawn_inventory_and_keeps_foreign_files() {
+    use ibcmd_dump::mssql_dump::incremental::SyncPublication;
+
+    let (root, db) = lab("sync-full");
+    let out = root.join("tree");
+    ok(&run(&db, &[], &[out.clone().into_os_string()]));
+    let expected = tree(&out);
+    let mut interrupted = SyncPublication::prepare(&out, true, &Default::default()).unwrap();
+    let staged = root.join("partial.xml");
+    fs::write(&staged, b"partial export").unwrap();
+    interrupted
+        .replace(&staged, &out.join("Configuration.xml"))
+        .unwrap();
+    drop(interrupted);
+    let partial = tree(&out);
+    let patch = run(
+        &db,
+        &[],
+        &[
+            opt("base", &out.join("ConfigDumpInfo.xml")),
+            out.clone().into_os_string(),
+        ],
+    );
+    assert_eq!(patch.status.code(), Some(FAILED));
+    let message = String::from_utf8_lossy(&patch.stderr);
+    assert!(message.contains("--sync without --base"), "{message}");
+    assert_eq!(tree(&out), partial);
+    let notes = "Catalogs/Local/notes.md";
+    fs::create_dir_all(out.join("Catalogs/Local")).unwrap();
+    fs::write(out.join(notes), b"mine").unwrap();
+    let report = root.join("sync.json");
+    let output = run(
+        &db,
+        &[],
+        &[
+            "--sync".into(),
+            opt("report", &report),
+            out.clone().into_os_string(),
+        ],
+    );
+    ok(&output);
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(value["incremental"]["mode"], "full");
+    let reason = value["incremental"]["reason"].as_str().unwrap();
+    assert!(reason.contains("ConfigDumpInfo.xml"));
+    assert!(reason.contains("interrupted"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(reason));
+    let mut after = tree(&out);
+    assert_eq!(after.remove(notes).unwrap(), b"mine");
+    assert_eq!(after, expected);
 }
 
 #[test]
@@ -2195,6 +2405,13 @@ fn install_synthetic_object(
     if let Some(body) = body {
         replace(format!("{uuid}.0"), body);
     }
+    replace_config_with_fresh_versions(db, rows);
+}
+
+fn replace_config_with_fresh_versions(db: &Path, mut rows: Vec<ibcmd_filedb::ConfigRow>) {
+    use ibcmd_rs::metadata_model::root;
+    use std::io::Write;
+
     let versions = root::versions_row(
         &rows
             .iter()
@@ -2891,7 +3108,17 @@ fn extension_export_info_status_objects_and_base_sync_match_native_8327_hashes()
         &["--extension", ext, "--sync"],
         &[sync_dir.as_os_str().to_owned()],
     ));
-    assert_eq!(fs::read(descriptor).unwrap(), fs::read(original).unwrap());
+    assert_eq!(fs::read(&descriptor).unwrap(), fs::read(original).unwrap());
+    stop_after_inventory_rename(&sync_dir);
+    // A local edit alone does not change the extension inventory.
+    fs::write(&descriptor, b"local edit").unwrap();
+    ok(&run_ext(
+        &applied_db,
+        &["--extension", ext, "--sync"],
+        &[sync_dir.as_os_str().to_owned()],
+    ));
+    assert!(!sync_dir.join(".ibcmd-sync-pending.json").exists());
+    assert_eq!(fs::read(&descriptor).unwrap(), b"local edit");
     let sync_update = run_ext(
         &mixed_db,
         &["--extension", ext, "--sync"],

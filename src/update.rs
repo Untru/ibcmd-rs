@@ -1,16 +1,16 @@
 //! Incremental export (`cf export <file> <tree> --update`): a tree exported
 //! with `--index` from an earlier version of a configuration or extension is
-//! brought up to the new file by rewriting only the entries whose
-//! `configVersion` moved.
+//! brought up to the new file. For a complete extension export every
+//! staged file is compared, including dependents whose own versions did not move.
 //!
-//! Only module, form, template and other body entries (`<uuid>.<n>`) are
-//! rewritten in place. A changed metadata row (`<uuid>`) may rename what other
+//! Only changes to module, form, template and other body entries (`<uuid>.<n>`)
+//! qualify for this path. A changed metadata row (`<uuid>`) may rename what other
 //! objects' XML names, an added or removed entry changes the configuration's
 //! child lists, and an external object keeps no versions at all: each of
 //! those takes a full export. The rewritten entries come out of an export of
-//! the new file's metadata rows and the changed bodies only -- the metadata
-//! rows carry every name the bodies' XML resolves -- so the tree ends exactly
-//! as a full export of the new file writes it (`tests/cf_update.rs`).
+//! the new file's metadata rows and changed bodies. Retained predefined
+//! lists supply names to the converters. A changed list or a descriptor
+//! reference the subset cannot resolve requires the full archive.
 //!
 //! The tree is someone's working copy, so an update changes it only when
 //! nothing can be lost: it needs the tree's index (without one the tree's
@@ -49,7 +49,7 @@ pub struct UpdateSummary {
     pub changed_entries: Vec<String>,
     /// Files written again.
     pub rewritten: Vec<String>,
-    /// Files of the changed entries the new file no longer produces.
+    /// Indexed files the new export no longer produces.
     pub removed: Vec<String>,
 }
 
@@ -236,8 +236,7 @@ pub fn plan(
     Ok(changed)
 }
 
-/// Brings `tree` up to `input` (its `entries`, of `profile`) by rewriting the
-/// `changed` body entries; `scratch` receives the partial export.
+/// Export a CF subset or a complete CFE to `scratch` before updating `tree`.
 pub fn update_incrementally(
     input: &Path,
     tree: &Path,
@@ -259,7 +258,9 @@ pub fn update_incrementally(
         changed_entries: changed.iter().cloned().collect(),
         ..UpdateSummary::default()
     };
-    if changed.is_empty() {
+    let is_extension = entries.iter().any(|(name, _)| name == "configinfo")
+        && !entries.iter().any(|(name, _)| name == "root");
+    if changed.is_empty() && !is_extension {
         // Another file with the same versions (resaved): only the index
         // moves on to it.
         index::update_tree_index(tree, input, &index, &new_versions, &[], &[])?;
@@ -268,34 +269,102 @@ pub fn update_incrementally(
     // A CFE manifest binds every packed row. Retain the full extension while
     // decoding into scratch so its graph and digests can be validated; only
     // the changed outputs below are copied to the indexed source tree.
-    let is_extension = entries.iter().any(|(name, _)| name == "configinfo")
-        && !entries.iter().any(|(name, _)| name == "root");
-    let subset = if is_extension {
-        entries
+    let report = if is_extension {
+        crate::extension::export_entries_to_source(
+            profile,
+            entries,
+            scratch,
+            false,
+            source_version,
+        )?
     } else {
-        entries
-            .into_iter()
-            .filter(|(name, _)| !name.contains('.') || changed.contains(name))
-            .collect::<Vec<_>>()
+        crate::mssql_dump::export_cf_update_to_source(
+            profile,
+            entries,
+            changed,
+            scratch,
+            source_version,
+        )?
     };
-    let report = crate::extension::export_entries_to_source(
-        profile,
-        subset,
-        scratch,
-        false,
-        source_version,
-    )?;
     // Both subsets retain the root. A refused descriptor can be opaque,
     // so checking only failed rows would let the update advance its index.
     if let Some(reason) = report.missing_configuration_reason() {
         anyhow::bail!("{reason}; the tree is unchanged");
     }
-    // Nothing is written until every changed entry is exported: a failed
-    // one would leave its old files removed and the index moved on. (The
-    // partial export's own `versions` fails, lacking most entries; the
-    // update rewrites ConfigDumpInfo.xml itself.)
-    let failed = report
-        .storage
+    let mut outputs = BTreeMap::new();
+    let removed = if compare_complete_tree(&report.storage, changed, is_extension)? {
+        // A predefined list can change a descriptor or form without moving
+        // its version. Compare the complete image before marking the tree.
+        let diff = load::diff_trees(tree, scratch)?;
+        let mut keys = load::keys_by_output(&report);
+        for path in diff.changed.into_iter().chain(diff.added) {
+            // Companion files need a digest even without an individual key.
+            let key = keys.remove(&path).unwrap_or_default();
+            outputs.insert(path, key);
+        }
+        let indexed = index.paths().map(String::as_str).collect::<BTreeSet<_>>();
+        diff.removed
+            .into_iter()
+            .filter(|path| indexed.contains(path.as_str()))
+            .collect::<Vec<_>>()
+    } else {
+        for entry in &report.storage.entries {
+            if changed.contains(&entry.logical_key) {
+                for path in &entry.outputs {
+                    outputs.insert(path.replace('\\', "/"), entry.logical_key.clone());
+                }
+            }
+        }
+        index
+            .keys()
+            .into_iter()
+            .filter(|(path, key)| changed.contains(key) && !outputs.contains_key(path))
+            .map(|(path, _)| path)
+            .collect()
+    };
+
+    index::begin_update(tree)?;
+    let mut rewritten = Vec::new();
+    for (path, key) in outputs {
+        let target = tree.join(&path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(scratch.join(&path), &target)
+            .with_context(|| format!("failed to write {}", target.display()))?;
+        rewritten.push((path, key));
+    }
+    for path in &removed {
+        remove_if_present(&tree.join(path))?;
+    }
+    // A tree whose export skipped entries has no ConfigDumpInfo.xml; the
+    // index keeps the versions either way.
+    let dump_info = tree.join("ConfigDumpInfo.xml");
+    if !is_extension && dump_info.exists() {
+        rewrite_config_versions(&dump_info, changed, &old_versions, &new_versions)?;
+        rewritten.push(("ConfigDumpInfo.xml".to_owned(), String::new()));
+    }
+    index::update_tree_index(tree, input, &index, &new_versions, &rewritten, &removed)?;
+    index::finish_update(tree)?;
+    summary.rewritten = rewritten.into_iter().map(|(path, _)| path).collect();
+    summary.rewritten.sort();
+    summary.rewritten.dedup();
+    summary.removed = removed;
+    if !summary.rewritten.is_empty() || !summary.removed.is_empty() {
+        summary.mode = "incremental";
+    }
+    Ok((Some(report), summary))
+}
+
+/// Only a failed changed entry blocks an incremental update. If a retained
+/// CFE entry failed, its absent files are not evidence of deletion. Apply
+/// just the changed entries and their indexed removals as for a CF subset.
+fn compare_complete_tree(
+    storage: &ibcmd_cf::export::StorageExportReport,
+    changed: &BTreeSet<String>,
+    is_extension: bool,
+) -> Result<bool> {
+    let failed = storage
         .entries
         .iter()
         .filter(|entry| {
@@ -321,49 +390,7 @@ pub fn update_incrementally(
             failed.join("; ")
         );
     }
-
-    index::begin_update(tree)?;
-    let mut rewritten = Vec::new();
-    for entry in &report.storage.entries {
-        if !changed.contains(&entry.logical_key) {
-            continue;
-        }
-        for output in &entry.outputs {
-            let output = output.replace('\\', "/");
-            let target = tree.join(&output);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(scratch.join(&output), &target)
-                .with_context(|| format!("failed to write {}", target.display()))?;
-            rewritten.push((output, entry.logical_key.clone()));
-        }
-    }
-    let written = rewritten
-        .iter()
-        .map(|(path, _)| path.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut removed = Vec::new();
-    for (path, key) in index.keys() {
-        if changed.contains(&key) && !written.contains(path.as_str()) {
-            remove_if_present(&tree.join(&path))?;
-            removed.push(path);
-        }
-    }
-    // A tree whose export skipped entries has no ConfigDumpInfo.xml; the
-    // index keeps the versions either way.
-    let dump_info = tree.join("ConfigDumpInfo.xml");
-    if !changed.is_empty() && dump_info.exists() {
-        rewrite_config_versions(&dump_info, changed, &old_versions, &new_versions)?;
-        rewritten.push(("ConfigDumpInfo.xml".to_owned(), String::new()));
-    }
-    index::update_tree_index(tree, input, &index, &new_versions, &rewritten, &removed)?;
-    index::finish_update(tree)?;
-    summary.rewritten = rewritten.into_iter().map(|(path, _)| path).collect();
-    summary.rewritten.sort();
-    summary.rewritten.dedup();
-    summary.removed = removed;
-    Ok((Some(report), summary))
+    Ok(is_extension && storage.failed == 0)
 }
 
 /// The versions the tree was exported at: the index's, or, for an index
@@ -472,4 +499,31 @@ fn incremental_update_refuses_an_opaque_extension_root_before_marking_the_tree()
     assert_eq!(fs::read(index::index_path(&tree))?, before);
     assert_eq!(fs::read(tree.join("Configuration.xml"))?, xml);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_cf::export::{StorageExportEntryReport, StorageExportReport};
+
+    #[test]
+    fn extension_failure_only_blocks_a_changed_entry() -> Result<()> {
+        let failed = StorageExportEntryReport::failed_packed("a.0", "a.0", 1, 10, "refused");
+        let supported = StorageExportEntryReport::supported_packed(
+            "b.0",
+            "b.0",
+            1,
+            10,
+            vec!["CommonModules/B/Ext/Module.bsl".to_owned()],
+        );
+        let changed = BTreeSet::from(["b.0".to_owned()]);
+        let complete = StorageExportReport::from_parts(None, 1, 1, vec![supported.clone()]);
+        assert!(compare_complete_tree(&complete, &changed, true)?);
+        let partial = StorageExportReport::from_parts(None, 2, 2, vec![failed, supported]);
+        assert!(!compare_complete_tree(&partial, &changed, true)?);
+        let error =
+            compare_complete_tree(&partial, &BTreeSet::from(["a.0".to_owned()]), true).unwrap_err();
+        assert!(error.to_string().contains("a.0 (refused)"));
+        Ok(())
+    }
 }

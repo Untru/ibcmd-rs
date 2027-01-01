@@ -369,17 +369,16 @@ fn write_config_dump_info_entries(
         // of a row a native import staged, at most a few, which may be a whole
         // object -- is left out with its children. Its files are written all
         // the same.
-        if !entry.counted {
-            children_by_owner.remove(&entry.id);
-            continue;
-        }
+        //
         // A configuration under vendor support stores each parent
         // configuration's full `.cf` as a row named by the configuration root
         // and the parent's uuid. The platform writes it out as
         // `Ext/ParentConfigurations/<name>.cf` and lists it nowhere in
         // `ConfigDumpInfo.xml` (8.5.1.1150 BSP 3.2.1.356: the versions blob
         // names `66193438-….81401d17-…`, the native file does not).
-        if is_parent_configuration_body_id(&entry.id, &canonical_refs) {
+        let vendor = is_parent_configuration_body_id(&entry.id, &canonical_refs);
+        if vendor || !entry.counted {
+            children_by_owner.remove(&entry.id);
             continue;
         }
         let name = match config_dump_top_name(
@@ -485,22 +484,33 @@ pub fn stored_config_versions(entries: &[(String, Vec<u8>)]) -> Option<BTreeMap<
     )
 }
 
-/// Row id -> the `configVersion` ConfigDumpInfo.xml gives it, for every entry
-/// of a `Config` table's `versions` row (the ones beyond its stated count
-/// included: they are rows of the configuration all the same, see
-/// [`VersionsBlobOrigin`]). Nil versions of rows not stored are left out, as
-/// [`write_config_dump_info`] leaves them out.
+/// The same partition as write_config_dump_info_entries. Unlisted rows
+/// still belong to the conversion batches, including whole tail objects.
+#[derive(Default)]
+pub(super) struct CurrentVersions {
+    pub(super) listed: BTreeMap<String, String>,
+    pub(super) tail: BTreeMap<String, String>,
+    pub(super) vendors: BTreeMap<String, String>,
+}
+
 pub(super) fn current_config_versions(
     blob: &[u8],
-    origin: VersionsBlobOrigin,
     file_names: &BTreeSet<String>,
-) -> Result<BTreeMap<String, String>> {
-    Ok(
-        without_unstored_nil_versions(parse_versions_blob(blob, origin)?, file_names)
-            .into_iter()
-            .map(|entry| (entry.id, entry.version))
-            .collect(),
-    )
+    canonical_refs: &BTreeMap<String, String>,
+) -> Result<CurrentVersions> {
+    let mut current = CurrentVersions::default();
+    let entries = parse_versions_blob(blob, VersionsBlobOrigin::MssqlConfigTable)?;
+    for entry in without_unstored_nil_versions(entries, file_names) {
+        let group = if is_parent_configuration_body_id(&entry.id, canonical_refs) {
+            &mut current.vendors
+        } else if !entry.counted {
+            &mut current.tail
+        } else {
+            &mut current.listed
+        };
+        group.insert(entry.id, entry.version);
+    }
+    Ok(current)
 }
 
 fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<ConfigVersionEntry>> {
@@ -673,21 +683,21 @@ fn without_unstored_nil_versions(
     inventory_entries(versions, file_names).0
 }
 
-/// Return the object entries and whether any unstored object was omitted.
+/// Return the object entries and the first unstored object omitted.
 /// A stored deletion marker belongs to the service rows, like the optional
 /// marker in `manifest_names`. A real stamp still requires a physical row.
 fn inventory_entries(
     mut versions: Vec<ConfigVersionEntry>,
     file_names: &BTreeSet<String>,
-) -> (Vec<ConfigVersionEntry>, bool) {
+) -> (Vec<ConfigVersionEntry>, Option<String>) {
     let nil = config_version(Uuid::nil());
-    let mut omitted = false;
+    let mut omitted = None;
     versions.retain(|entry| {
         if entry.id == OPTIONAL_SERVICE_NAME {
             return entry.version != nil && !file_names.contains(&entry.id);
         }
         if entry.version == nil && !file_names.contains(&entry.id) {
-            omitted = true;
+            omitted.get_or_insert_with(|| entry.id.clone());
             return false;
         }
         true
@@ -782,7 +792,20 @@ pub fn validate_ordinary_inventory(blob: &[u8], names: &BTreeSet<String>) -> Res
 /// The result says whether the inventory also proves absence.
 #[doc(hidden)]
 pub fn validate_cf_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<bool> {
-    check_reference_inventory(Some(blob), names, VersionsBlobOrigin::CfStorageImage, true)
+    check_reference_inventory(
+        Some(blob),
+        names,
+        VersionsBlobOrigin::CfStorageImage,
+        InventoryRequirement::Exact,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InventoryRequirement {
+    AllowExtraRows,
+    Exact,
+    // Even an unstored nil-stamped object can change which files sync removes.
+    Incremental,
 }
 
 /// A missing row with a real stamp invalidates the snapshot. An unstored
@@ -791,8 +814,9 @@ pub(super) fn check_reference_inventory(
     versions_blob: Option<&[u8]>,
     names: &BTreeSet<String>,
     origin: VersionsBlobOrigin,
-    require_exact: bool,
+    requirement: InventoryRequirement,
 ) -> Result<bool> {
+    let require_exact = requirement != InventoryRequirement::AllowExtraRows;
     let Some(blob) = versions_blob else {
         if require_exact || names.contains(STAGE_INVENTORY_ROW) {
             bail!("full Config export has no versions row");
@@ -803,7 +827,14 @@ pub(super) fn check_reference_inventory(
     let (_, versions) = complete_main_versions(blob)?;
     let (versions, omitted) = inventory_entries(versions, names);
     let exact = compare_versions_inventory(&versions, names, origin, require_exact)?;
-    Ok(exact && !omitted)
+    if requirement == InventoryRequirement::Incremental
+        && let Some(id) = &omitted
+    {
+        bail!(
+            "incremental export requires a verified Config inventory: missing nil-stamped row {id}"
+        );
+    }
+    Ok(exact && omitted.is_none())
 }
 
 fn validate_versions_inventory(
@@ -1560,8 +1591,23 @@ mod tests {
         assert!(validate_cf_inventory(&marker, &names).unwrap());
         let body = stamped_versions_row(&["deleted", "object.0"], &nil);
         assert!(!validate_cf_inventory(&body, &names).unwrap());
+        let incremental = |names: &BTreeSet<String>| {
+            check_reference_inventory(
+                Some(&body),
+                names,
+                VersionsBlobOrigin::MssqlConfigTable,
+                InventoryRequirement::Incremental,
+            )
+        };
+        assert!(
+            incremental(&names)
+                .unwrap_err()
+                .to_string()
+                .contains("object.0")
+        );
         names.insert("object.0".into());
         assert!(validate_cf_inventory(&body, &names).unwrap());
+        assert!(incremental(&names).unwrap());
     }
 
     #[test]
@@ -1579,8 +1625,13 @@ mod tests {
                 required,
             )
         };
-        assert!(!check(false).unwrap());
-        assert!(check(true).unwrap_err().to_string().contains("extra.0"));
+        assert!(!check(InventoryRequirement::AllowExtraRows).unwrap());
+        assert!(
+            check(InventoryRequirement::Exact)
+                .unwrap_err()
+                .to_string()
+                .contains("extra.0")
+        );
     }
 
     #[test]
@@ -1660,6 +1711,19 @@ mod tests {
                 .map(|entry| entry.id.as_str())
                 .collect::<Vec<_>>(),
             ["kept"]
+        );
+        let current = current_config_versions(&row, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        assert_eq!(
+            current
+                .listed
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
+        assert_eq!(
+            current.tail.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["kept.0", "other"]
         );
         // Native CF archives exported by 8.3.27.2214 and 8.5.1.1529 can carry
         // the same uncounted tail (e.g. 48 for 49 in corpus-managed-forms and

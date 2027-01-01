@@ -1865,13 +1865,14 @@ fn dump_config_inner(
     // `--base`/`--sync` (#362), read before anything is written: the base may
     // be the folder's own ConfigDumpInfo.xml.
     let incremental =
-        incremental::IncrementalExport::load(args.base.as_deref(), args.sync)?.map(|plan| {
-            if hooks.native_versions {
-                plan.use_native_versions()
-            } else {
-                plan
-            }
-        });
+        incremental::IncrementalExport::load(args.base.as_deref(), args.sync, &args.output_dir)?
+            .map(|plan| {
+                if hooks.native_versions {
+                    plan.use_native_versions()
+                } else {
+                    plan
+                }
+            });
     if incremental.is_some() {
         if !to_disk {
             bail!("--base and --sync update an output folder; an export into memory has none");
@@ -1943,11 +1944,6 @@ fn dump_config_inner(
         )?);
     }
 
-    // An object selection remains a selection even if it yields no rows.
-    let scope = match scope {
-        DescriptorScope::Export if !args.objects.is_empty() => DescriptorScope::Validate(None),
-        other => other,
-    };
     let mut reports = Vec::new();
     let mut manifest_tables = Vec::new();
     let mut total_timings = MssqlDumpTimingReport::default();
@@ -1956,7 +1952,8 @@ fn dump_config_inner(
     for role in table_roles {
         let inventory_plan = MssqlExportInventoryPlan::new(
             role,
-            !selected_file_names.is_empty(),
+            // An object selection remains a selection even if it yields no rows.
+            !selected_file_names.is_empty() || !args.objects.is_empty(),
             args.extract_metadata_xml,
             args.extract_module_text,
             write_binary_rows,
@@ -2033,6 +2030,24 @@ fn dump_config_inner(
         source_assets.merge(&report.source_assets);
     }
 
+    // Keep diagnostics even on a strict refusal.
+    let checks = if args.collect_all_source_asset_diagnostics {
+        let root_metadata_inventory = reports
+            .iter()
+            .find(|report| report.table == MssqlConfigurationTableRole::Current.sql_name())
+            .map(|report| &report.metadata_root_inventory);
+        ensure_collect_all_strict_gates(
+            root_metadata_inventory,
+            args.require_complete_root_metadata,
+            &source_assets,
+            args.require_complete_source_assets,
+        )
+    } else {
+        source_assets
+            .ensure_complete(args.require_complete_source_assets)
+            .context("strict full source asset check failed")
+    };
+
     if write_manifest {
         let manifest = MssqlDumpManifest {
             server: args.server.clone(),
@@ -2049,22 +2064,7 @@ fn dump_config_inner(
             )
         })?;
     }
-    if args.collect_all_source_asset_diagnostics {
-        let root_metadata_inventory = reports
-            .iter()
-            .find(|report| report.table == MssqlConfigurationTableRole::Current.sql_name())
-            .map(|report| &report.metadata_root_inventory);
-        ensure_collect_all_strict_gates(
-            root_metadata_inventory,
-            args.require_complete_root_metadata,
-            &source_assets,
-            args.require_complete_source_assets,
-        )?;
-    } else {
-        source_assets
-            .ensure_complete(args.require_complete_source_assets)
-            .context("strict full source asset check failed")?;
-    }
+    checks?;
 
     Ok(MssqlDumpConfigReport {
         database: args.database.clone(),
@@ -2752,6 +2752,9 @@ enum SourceOrigin<'a> {
     Infobase,
     FullCf,
     VerifiedCf(&'a VerifiedOrdinaryCf),
+    /// All descriptors and changed bodies of a main CF. Retained list
+    /// candidates are index inputs only, outside the render inventory.
+    CfUpdate(&'a [ConfigRow]),
     /// Detached CF entries or a standalone CFE.
     Standalone,
     External(&'a ForeignReferences),
@@ -2793,8 +2796,7 @@ pub struct ForeignReferences {
     pub external_help_owner: Option<String>,
 }
 
-/// Detached entries can be a CF update's descriptors and changed bodies or
-/// an adapted external object. Neither supplies a configuration inventory.
+/// Detached entries and adapted external objects supply no configuration inventory.
 /// Use [`export_packed_cf_archive_to_source`] for a whole archive.
 pub fn export_packed_entries_to_source(
     source_profile: &str,
@@ -2814,6 +2816,73 @@ pub fn export_packed_entries_to_source(
     )
 }
 
+/// A partial CF render needs the original archive before it can publish.
+/// This signal is only returned before writing the first file.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct FullCfExportRequired(&'static str);
+
+impl std::fmt::Display for FullCfExportRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FullCfExportRequired {}
+
+/// Render a main CF update into scratch. Never treat the reduced set as
+/// evidence of absence. The caller retains the archive for a full retry.
+#[doc(hidden)]
+pub fn export_cf_update_to_source(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    changed: &BTreeSet<String>,
+    scratch: &Path,
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<StorageImageSourceExportReport> {
+    use ibcmd_metadata_model::metadata_model::{
+        export::names::predefined_suffix, index::ROOT_COLLECTIONS,
+    };
+
+    // A suffix alone does not establish ownership. Keep candidates packed
+    // until the same owner indexes as a full export select the actual lists.
+    let suffixes = ROOT_COLLECTIONS
+        .iter()
+        .filter_map(|(_, kind)| predefined_suffix(kind))
+        .collect::<BTreeSet<_>>();
+    let mut subset = Vec::new();
+    let mut retained = Vec::new();
+    for (name, payload) in entries {
+        if !name.contains('.') || changed.contains(&name) {
+            subset.push((name, payload));
+        } else if name
+            .split_once('.')
+            .is_some_and(|(_, suffix)| suffixes.contains(suffix))
+        {
+            retained.push(packed_config_row(name, payload)?);
+        }
+    }
+    export_packed_rows(
+        source_profile,
+        subset,
+        scratch,
+        false,
+        source_version,
+        SourceOrigin::CfUpdate(&retained),
+    )
+}
+
+fn packed_config_row(name: String, payload: Vec<u8>) -> Result<ConfigRow> {
+    let data_size = i64::try_from(payload.len())
+        .with_context(|| format!("CF record `{name}` is too large for the row boundary"))?;
+    Ok(config_row_from_binary(BinaryConfigRow {
+        file_name: name,
+        part_no: 0,
+        data_size,
+        binary: payload,
+    }))
+}
+
 fn export_packed_rows(
     source_profile: &str,
     entries: Vec<(String, Vec<u8>)>,
@@ -2827,14 +2896,7 @@ fn export_packed_rows(
     let mut records = Vec::with_capacity(physical_entries);
     for (name, payload) in entries {
         let packed_bytes = payload.len();
-        let data_size = i64::try_from(packed_bytes)
-            .with_context(|| format!("CF record `{name}` is too large for the row boundary"))?;
-        rows.push(config_row_from_binary(BinaryConfigRow {
-            file_name: name.clone(),
-            part_no: 0,
-            data_size,
-            binary: payload,
-        }));
+        rows.push(packed_config_row(name.clone(), payload)?);
         records.push(DirectStorageExportRecord {
             logical_name: name.clone(),
             logical_key: name,
@@ -3373,7 +3435,7 @@ fn dump_table_rows_with_options_mode(
             versions_blob.as_deref(),
             &file_names_owned,
             VersionsBlobOrigin::CfStorageImage,
-            false,
+            InventoryRequirement::AllowExtraRows,
         )
     };
     let inventory_verified = match source {
@@ -3805,10 +3867,24 @@ fn dump_table_rows_with_options_mode(
             storage_record_uuids_from_file_names(file_names_owned.iter().map(String::as_str));
         refs
     };
-    let needs_predefined_item_refs =
-        predefined_data_needs_item_references(&file_names_owned, &body_owners);
+    let (list_inputs, needs_predefined_item_refs) = match source {
+        SourceOrigin::CfUpdate(retained) => {
+            if !predefined_data_body_file_names(&body_owners).is_disjoint(&file_names_owned) {
+                return Err(FullCfExportRequired("a predefined item list changed").into());
+            }
+            let candidates = retained.iter().map(|row| row.file_name.clone()).collect();
+            (
+                retained,
+                predefined_data_needs_item_references(&candidates, &body_owners),
+            )
+        }
+        _ => (
+            rows.as_slice(),
+            predefined_data_needs_item_references(&file_names_owned, &body_owners),
+        ),
+    };
     let predefined_item_refs = if needs_predefined_item_refs {
-        build_predefined_item_reference_index(&rows, &body_owners, &type_index, &object_refs)?
+        build_predefined_item_reference_index(list_inputs, &body_owners, &type_index, &object_refs)?
     } else {
         BTreeMap::new()
     };
@@ -3833,7 +3909,7 @@ fn dump_table_rows_with_options_mode(
         .map(|(uuid, owner)| (uuid.clone(), owner.clone()))
         .collect::<BTreeMap<_, _>>();
     let metadata_value_predefined_item_refs = build_predefined_item_reference_index(
-        &rows,
+        list_inputs,
         &metadata_value_body_owners,
         &type_index,
         &object_refs,
@@ -3842,7 +3918,7 @@ fn dump_table_rows_with_options_mode(
         build_configuration_root_child_order_from_texts(metadata_texts);
     let mut form_object_refs = object_refs.clone();
     form_object_refs.extend(build_form_predefined_item_reference_index(
-        &rows,
+        list_inputs,
         &body_owners,
         &type_index,
         &object_refs,
@@ -3916,7 +3992,13 @@ fn dump_table_rows_with_options_mode(
         );
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
-            let predefined_rows: Vec<ConfigRow> = rows
+            if matches!(source, SourceOrigin::CfUpdate(_))
+                && !predefined_names.is_disjoint(&file_names_owned)
+            {
+                // A changed list can alter references in unchanged descriptors.
+                return Err(FullCfExportRequired("a predefined item list changed").into());
+            }
+            let predefined_rows: Vec<ConfigRow> = list_inputs
                 .iter()
                 .filter(|row| predefined_names.contains(&row.file_name))
                 .cloned()
@@ -3939,7 +4021,9 @@ fn dump_table_rows_with_options_mode(
                 active_extension.as_deref(),
             ) {
                 Ok(built) => Some(built),
-                Err(_) if continue_on_row_error => None,
+                Err(_) if continue_on_row_error && !matches!(source, SourceOrigin::CfUpdate(_)) => {
+                    None
+                }
                 Err(error) => return Err(error),
             }
         } else {
@@ -3949,7 +4033,15 @@ fn dump_table_rows_with_options_mode(
         None
     };
     if let Some(model) = &model_export {
-        model.validate_reference_publication(&file_names_owned)?;
+        if matches!(source, SourceOrigin::CfUpdate(_)) {
+            model.validate_references_with(&file_names_owned, |error| {
+                error.context(FullCfExportRequired(
+                    "descriptor references require the complete CF inventory",
+                ))
+            })?;
+        } else {
+            model.validate_reference_publication(&file_names_owned)?;
+        }
         validate_selected_fields(model, &field_rows, &file_names_owned)?;
     }
     // A row's own write error stays that row's: this path can go on past a
@@ -4422,17 +4514,24 @@ fn dump_table_rows_streamed(
     if let Some(language) = default_language {
         // Empty storage still owns native full-export validation. A reference
         // containing removed rows must refuse before publishing defaults.
-        let selection = incremental
-            .map(|plan| {
-                plan.select_for_export(
-                    &BTreeMap::new(),
-                    Some(&incremental::ConfigurationNames::default()),
-                    source_version,
-                )
-            })
-            .transpose()?;
-        if incremental.is_some_and(|plan| plan.is_native()) {
-            incremental::prepare_output_dir(output_dir)?;
+        let mut selection = incremental::RowSelection::default();
+        let mut publication = None;
+        if let Some(plan) = incremental {
+            selection = plan.select_for_export(
+                &BTreeMap::new(),
+                Some(&incremental::ConfigurationNames::default()),
+                source_version,
+            )?;
+            plan.check_previous(output_dir, &mut selection)?;
+            if plan.native_sync() && selection.full_reason.is_none() {
+                let mut report = native_inventory_table_report(timings);
+                report.incremental = Some(plan.summary(0, Vec::new(), &selection));
+                return Ok(report);
+            }
+            if plan.is_native() {
+                incremental::prepare_output_dir(output_dir)?;
+            }
+            publication = Some(plan.prepare_publication(output_dir, &selection)?);
         }
         prepare_dump_output(
             output_dir,
@@ -4446,25 +4545,22 @@ fn dump_table_rows_streamed(
             Some(sink) => OutputWriter::from_env_to_sink(sink),
             None => OutputWriter::from_env().with_existing_folder(output_dir),
         };
-        let output = if incremental.is_some() {
-            output.recording_written()
+        let mut output = if let Some(plan) = incremental {
+            output.stage(output_dir, plan.native_sync())?
         } else {
             output
         };
-        empty_configuration::write(&output, output_dir, source_version, language)?;
-        let (written, written_paths) = output.finish_with_written()?;
+        let inventory = empty_configuration::write(&output, output_dir, source_version, language)?;
+        output.drain()?;
+        output.write(output_dir.join(incremental::CONFIG_DUMP_INFO), inventory)?;
+        let removed = publication
+            .map(|publication| output.publish(publication))
+            .transpose()?
+            .unwrap_or_default();
+        let written = output.finish()?;
         timings.add_output_write(&written);
-        let incremental = incremental
-            .map(|plan| {
-                plan.finish(
-                    output_dir,
-                    &written_paths,
-                    selection
-                        .as_ref()
-                        .expect("incremental selection prepared above"),
-                )
-            })
-            .transpose()?;
+        let incremental =
+            incremental.map(|plan| plan.summary(written.files as usize, removed, &selection));
         let mut source_assets = SourceAssetCompletenessReport::default();
         source_assets.finish_inventory(source_asset_scope, true, 0);
         let metadata_root_inventory = RootMetadataInventoryReport {
@@ -4523,7 +4619,7 @@ fn dump_table_rows_streamed(
                 Some(&versions.binary),
                 &names,
                 VersionsBlobOrigin::MssqlConfigTable,
-                false,
+                InventoryRequirement::AllowExtraRows,
             )?;
         }
     }
@@ -4561,13 +4657,30 @@ fn dump_table_rows_streamed(
     // The dotless metadata read includes the effective versions row, after
     // generation and stage overlays. Check it before any narrower index read
     // and before an overwrite can clear the previous export.
-    let inventory_verified = check_full_inventory
-        && check_reference_inventory(
-            config_versions_blob(&metadata_rows)?.as_deref(),
+    let mut early_versions_blob = None;
+    let inventory_verified = if check_full_inventory {
+        let blob = config_versions_blob(&metadata_rows)?;
+        let requirement = if incremental.is_some() {
+            InventoryRequirement::Incremental
+        } else if generate_config_dump_info {
+            InventoryRequirement::Exact
+        } else {
+            InventoryRequirement::AllowExtraRows
+        };
+        let verified = check_reference_inventory(
+            blob.as_deref(),
             &file_names,
             VersionsBlobOrigin::MssqlConfigTable,
-            generate_config_dump_info,
+            requirement,
         )?;
+        // Selection and ConfigDumpInfo must use the same checked generation.
+        if verified && incremental.is_some() {
+            early_versions_blob = blob.map(Cow::into_owned);
+        }
+        verified
+    } else {
+        false
+    };
     let inventory_reuse = sink.as_deref().and_then(FileSink::inventory_reuse);
     let inventory_input_hashes = inventory_reuse.map(|_| {
         let start = PartClock::start();
@@ -4982,15 +5095,14 @@ fn dump_table_rows_streamed(
     let plan_started = Instant::now();
     let plan_cpu = process_cpu_ms();
     let build_plan = !inventory_only && extract_metadata_xml && broad_metadata_indexes;
-    // Only Current has the applied or merged rows. A separate ConfigSave
-    // can omit unchanged bodies. Selections and sync also stay strict.
+    // Sync selects rows only after indexing the effective Current table.
+    // A check or point read can also have that whole view. Selected headers
+    // and a separate ConfigSave cannot rule out omitted rows.
     let source = if build_plan
         && inventory_scope == RootMetadataInventoryScope::Full
         && inventory_verified
         && selected_file_names.is_empty()
         && !selected_object_export
-        && matches!(scope, DescriptorScope::Export)
-        && incremental.is_none()
     {
         SourceOrigin::FullInfobase
     } else {
@@ -5821,25 +5933,14 @@ fn dump_table_rows_streamed(
     }
 
     // `--base`/`--sync` (#362): the rows of the entries the base lists with
-    // their version and name are not converted. The `versions` row is read
-    // first to tell them; the batches below then leave it out.
-    let mut early_versions_blob = None;
-    let selection = match incremental {
+    // their version and name are not converted. The batches below leave
+    // out the versions row already checked against the effective headers.
+    let mut selection = match incremental {
         Some(plan) => {
             let started = PartClock::start();
-            let blob = fetch_binary_rows(
-                sql,
-                database,
-                table,
-                &BTreeSet::from(["versions".to_owned()]),
-                false,
-            )?
-            .into_iter()
-            .find(|row| row.file_name == "versions" && row.part_no == 0)
-            .map(|row| row.binary)
-            .ok_or_else(|| anyhow!("full Config export has no versions row"))?;
-            let current =
-                current_config_versions(&blob, VersionsBlobOrigin::MssqlConfigTable, &file_names)?;
+            let blob = early_versions_blob
+                .as_deref()
+                .context("incremental export requires a verified Config inventory")?;
             let no_emitted_paths = BTreeMap::new();
             let inventory = ConfigDumpInfoInventory {
                 file_names: &file_names,
@@ -5856,15 +5957,29 @@ fn dump_table_rows_streamed(
             };
             // The names ConfigDumpInfo.xml will give the rows and their
             // parts; unreadable, every row is converted.
-            let names = canonical_reference_names(&inventory).ok().and_then(|rows| {
-                let version_ids = current.keys().map(String::as_str).collect();
-                let parts = child_reference_names(&inventory, &rows, &version_ids)
+            let canonical = canonical_reference_names(&inventory).ok();
+            let current = current_config_versions(
+                blob,
+                &file_names,
+                canonical.as_ref().unwrap_or(&BTreeMap::new()),
+            )?;
+            let names = canonical.and_then(|rows| {
+                let version_ids = current
+                    .listed
+                    .keys()
+                    .chain(current.tail.keys())
+                    .chain(current.vendors.keys())
+                    .map(String::as_str)
+                    .collect();
+                let mut parts = child_reference_names(&inventory, &rows, &version_ids)
                     .ok()
                     .flatten()?;
+                parts.retain(|(owner, _), _| current.listed.contains_key(owner));
                 let rows = if plan.is_native() {
                     config_dump_info::current_versioned_names(
                         &inventory,
-                        plan.base_row_ids().filter(|id| current.contains_key(*id)),
+                        plan.base_row_ids()
+                            .filter(|id| current.listed.contains_key(*id)),
                         &rows,
                     )
                     .ok()?
@@ -5873,22 +5988,64 @@ fn dump_table_rows_streamed(
                 };
                 Some(incremental::ConfigurationNames { rows, parts })
             });
-            let mut selection = plan.select_for_export(&current, names.as_ref(), source_version)?;
+            let mut selection =
+                plan.select_for_export(&current.listed, names.as_ref(), source_version)?;
+            plan.check_previous(output_dir, &mut selection)?;
             // Older exports could record the root version without writing its XML.
             if plan.sync
                 && let Some(id) = model
                     .as_ref()
                     .and_then(model_export::ModelExport::configuration_id)
                 && !output_dir.join(CONFIGURATION_XML).is_file()
-                && selection.unchanged.remove(id)
             {
-                selection.changed.insert(id.to_owned());
+                selection.include(id);
+            }
+            // Native sync compares only what the platform inventory lists.
+            // Neither vendor bodies nor an uncounted tail can trigger a run.
+            if plan.native_sync() && selection.full_reason.is_none() && selection.changed.is_empty()
+            {
+                let mut report = native_inventory_table_report(timings);
+                report.incremental = Some(plan.summary(0, Vec::new(), &selection));
+                return Ok(report);
+            }
+            // Once a sync needs conversion, a tail may contain an entire
+            // object with no previous name, version or parts.
+            if plan.sync && !current.tail.is_empty() && selection.full_reason.is_none() {
+                selection.require_full("uncounted rows have no previous versions".to_owned());
+            }
+            if let Some(names) = &names {
+                plan.refresh_references(
+                    &mut selection,
+                    incremental::ReferenceInputs {
+                        output_dir,
+                        render: &|row| {
+                            let bytes = write_rows_by_file_name
+                                .get(row.file_name.as_str())
+                                .context("missing stored descriptor")?
+                                .binary_bytes()?;
+                            let rendered = model
+                                .as_ref()
+                                .and_then(|model| model.export_row(row, &bytes))
+                                .context("no comparable descriptor projection")??;
+                            Ok(source_xml_file_bytes(rendered.xml, source_version))
+                        },
+                        names,
+                        descriptors: &metadata_texts_by_file_name,
+                        predefined: if form_predefined_rows.is_empty() {
+                            &rows
+                        } else {
+                            &form_predefined_rows
+                        },
+                        assets: &source_assets,
+                        headers: &headers,
+                    },
+                    |ids| fetch_binary_rows(sql, database, table, ids, false),
+                )?;
             }
             // Native refusal must precede even creating the output directory.
             if plan.is_native() {
                 incremental::prepare_output_dir(output_dir)?;
             }
-            early_versions_blob = Some(blob);
             detail_ms(&mut timings, "incremental_selection", started);
             Some(selection)
         }
@@ -5896,27 +6053,39 @@ fn dump_table_rows_streamed(
     };
     // A skipped row is left out of the batches, which then read their rows
     // by name: a range of names would read the skipped rows between them.
-    let convert_file_names = match &selection {
+    use ibcmd_restructure::service_cache::configuration_rows;
+    let mut convert_file_names = match &selection {
         Some(selection) => file_names
             .iter()
-            .filter(|name| name.as_str() != "versions" && !selection.unchanged.contains(*name))
+            .filter(|name| {
+                name.as_str() != configuration_rows::VERSIONS
+                    && !selection.unchanged.contains(*name)
+            })
             .cloned()
             .collect::<BTreeSet<_>>(),
         None => file_names.clone(),
     };
+    // With no listed changes, only unlisted payloads need conversion.
+    // Raw row output still needs the service records.
+    if !inflate
+        && selection.as_ref().is_some_and(|s| {
+            s.full_reason.is_none() && s.changed.is_empty() && s.removed.is_empty()
+        })
+    {
+        convert_file_names.remove(configuration_rows::ROOT);
+        convert_file_names.remove(configuration_rows::VERSION);
+    }
     if model_writer_enabled && let Some(model) = &mut model {
-        // A retained descriptor can point to a removed field in another
-        // catalog. Validate that reference without rewriting the descriptor.
-        let check_retained = selection
-            .as_ref()
-            .is_some_and(|rows| rows.check_retained_references);
-        let reference_rows = if check_retained {
-            &file_names
+        if inventory_scope == RootMetadataInventoryScope::Scoped && extension::active().is_none() {
+            model.validate_references_with(&convert_file_names, |error| {
+                error.context(
+                    "this selection cannot prove a target is absent. Run a full export of the configuration",
+                )
+            })?;
         } else {
-            &convert_file_names
-        };
-        model.validate_reference_publication(reference_rows)?;
-        validate_selected_fields(model, &field_rows, reference_rows)?;
+            model.validate_reference_publication(&convert_file_names)?;
+        }
+        validate_selected_fields(model, &field_rows, &convert_file_names)?;
         model
             .prepare_configuration(
                 &convert_file_names,
@@ -5925,10 +6094,11 @@ fn dump_table_rows_streamed(
             )
             .context(CONFIGURATION_NOT_WRITTEN)?;
     }
-    let use_range_filter = selected_file_names.is_empty()
-        && selection
-            .as_ref()
-            .is_none_or(|selection| selection.unchanged.is_empty());
+    let publication = incremental
+        .zip(selection.as_ref())
+        .map(|(plan, selection)| plan.prepare_publication(output_dir, selection))
+        .transpose()?;
+    let use_range_filter = selected_file_names.is_empty() && incremental.is_none();
     // This path indexes no foreign references: every type it sees belongs to
     // the configuration being written.
     let foreign_type_ids = BTreeSet::new();
@@ -5940,8 +6110,8 @@ fn dump_table_rows_streamed(
         Some(sink) => OutputWriter::from_env_to_sink(sink),
         None => OutputWriter::from_env().with_existing_folder(output_dir),
     };
-    let output = if incremental.is_some() {
-        output.recording_written()
+    let mut output = if let Some(plan) = incremental {
+        output.stage(output_dir, plan.native_sync())?
     } else {
         output
     };
@@ -6048,6 +6218,9 @@ fn dump_table_rows_streamed(
         cpu_add(timings, "fetch_rows", fetch_cpu);
         timings.fetch_rows_bcp_ms += elapsed;
         timings.fetch_row_batches += 1;
+        if let Some(selection) = &mut selection {
+            selection.reads.conversion_rows += rows.len();
+        }
         timings.fetch_row_batch_max_rows = timings.fetch_row_batch_max_rows.max(rows.len() as u64);
         let batch_binary_bytes = rows.iter().map(|row| row.binary.len() as u64).sum::<u64>();
         timings.fetch_row_batch_max_binary_bytes = timings
@@ -6296,6 +6469,8 @@ fn dump_table_rows_streamed(
             + metadata_discovery_misses.len(),
     );
 
+    drop(context);
+    output.drain()?;
     if generate_config_dump_info {
         let started = Instant::now();
         let mut emitted_source_asset_paths = BTreeMap::<String, PathBuf>::new();
@@ -6370,17 +6545,15 @@ fn dump_table_rows_streamed(
     } else {
         RootMetadataInventoryReport::default()
     };
-    // Every queued file lands before the table is reported; a failed write
-    // fails the export here.
-    drop(context);
-    let (written, written_paths) = output.finish_with_written()?;
+    let removed_files = publication
+        .map(|publication| output.publish(publication))
+        .transpose()?
+        .unwrap_or_default();
+    let written = output.finish()?;
     timings.add_output_write(&written);
-    let incremental = match (incremental, &selection) {
-        (Some(plan), Some(selection)) => {
-            Some(plan.finish(output_dir, &written_paths, selection)?)
-        }
-        _ => None,
-    };
+    let incremental = incremental
+        .zip(selection.as_ref())
+        .map(|(plan, selection)| plan.summary(written.files as usize, removed_files, selection));
     Ok(DumpedTable {
         rows: manifests,
         failed_rows: Vec::new(),

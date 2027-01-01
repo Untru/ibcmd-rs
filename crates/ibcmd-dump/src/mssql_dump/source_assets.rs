@@ -1512,28 +1512,9 @@ pub(super) fn insert_parent_configuration_assets(
         {
             continue;
         }
-        let text = text.trim_start_matches('\u{feff}');
-        let Some(fields) = split_1c_braced_fields(text, 0) else {
+        let Some((uuid, name)) = parent_configuration_entry(text) else {
             continue;
         };
-        if fields.first().map(|field| field.trim()) != Some("6")
-            || fields.get(2).map(|field| field.trim()) != Some("1")
-        {
-            continue;
-        }
-        let (Some(uuid), Some(name)) = (
-            fields
-                .get(3)
-                .and_then(|field| parse_uuid_field(field.trim())),
-            fields
-                .get(8)
-                .and_then(|field| parse_1c_quoted_string(field.trim())),
-        ) else {
-            continue;
-        };
-        if name.is_empty() || name.contains(['/', '\\']) {
-            continue;
-        }
         let suffix = format!(".{uuid}");
         let bodies = file_names
             .iter()
@@ -1550,6 +1531,23 @@ pub(super) fn insert_parent_configuration_assets(
             },
         );
     }
+}
+
+/// The single-parent layout supported by both export and sync cleanup.
+pub(super) fn parent_configuration_entry(text: &str) -> Option<(String, String)> {
+    let text = text.trim_start_matches('\u{feff}');
+    let fields = split_1c_braced_fields(text, 0)?;
+    if fields.first().map(|field| field.trim()) != Some("6")
+        || fields.get(2).map(|field| field.trim()) != Some("1")
+    {
+        return None;
+    }
+    let uuid = parse_uuid_field(fields.get(3)?.trim())?;
+    let name = parse_1c_quoted_string(fields.get(8)?.trim())?;
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return None;
+    }
+    Some((uuid, name))
 }
 
 /// The rows that hold a configuration's `Ext/ParentConfigurations.bin`.

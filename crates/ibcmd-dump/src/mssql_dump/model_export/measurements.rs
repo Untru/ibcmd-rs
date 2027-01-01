@@ -50,6 +50,7 @@ impl Trace {
                 PreparedDescriptor::Xml(_) => ("Xml", 0),
                 PreparedDescriptor::Tree(..) => ("Tree", 0),
                 PreparedDescriptor::Invalid(_) => ("Invalid", 0),
+                PreparedDescriptor::Malformed(_) => ("Malformed", 0),
                 PreparedDescriptor::Unresolved(_) => ("Unresolved", 0),
             };
             assert!(self.prepared.insert(id.clone(), state).is_none());
