@@ -4661,6 +4661,28 @@ const CATALOG_STORAGE_DEFAULTS: [(&str, &str); 3] = [
     ),
 ];
 
+// The parser keeps the closed items in a flat list, except for the
+// immediate children of the form's automatic command bar.
+fn has_child_action(properties: &FormXmlBodyProperties) -> bool {
+    properties
+        .child_items
+        .iter()
+        .chain(
+            properties
+                .auto_command_bar
+                .iter()
+                .flat_map(|bar| bar.child_items.iter()),
+        )
+        .any(|item| {
+            !item.events.is_empty()
+                || (ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&item.tag)
+                    && item
+                        .command_name
+                        .as_deref()
+                        .is_some_and(|path| !path.is_empty()))
+        })
+}
+
 fn native_root_property_bag(
     properties: &FormXmlBodyProperties,
     report_attributes: &[FormXmlAttribute],
@@ -4699,7 +4721,13 @@ fn native_root_property_bag(
     const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
     let write_defaults = defaults.fresh_ordinary
         && !main_attribute_class.is_empty()
-        && (!properties.events.is_empty() || !properties.command_set_excluded_commands.is_empty());
+        && (!properties.events.is_empty()
+            || !properties.command_set_excluded_commands.is_empty()
+            || (matches!(
+                main_attribute_class,
+                CATALOG_OBJECT | ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE
+            ) && properties.group_list.is_none()
+                && has_child_action(properties)));
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
     defaults.validate_native_destination(properties, main_attribute_class)?;
     match main_attribute_class {
@@ -30760,6 +30788,41 @@ mod tests {
             let fresh = super::RootPatchDefaults::for_new_form(xml.as_bytes());
             assert_eq!(bag(fresh)?, [("1", super::EMPTY_GROUP_LIST.to_owned())]);
             assert!(bag(super::RootPatchDefaults::default())?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn child_actions_activate_fresh_list_and_catalog_roots() -> anyhow::Result<()> {
+        for (control, active) in [
+            ("<Button name='Run' id='1'/>", false),
+            (
+                "<Button name='Run' id='1'><CommandName>Form.Command.Run</CommandName></Button>",
+                true,
+            ),
+            (
+                "<InputField name='Text' id='1'><Events><Event name='OnChange'>Change</Event></Events></InputField>",
+                true,
+            ),
+        ] {
+            let xml = format!("{FORM_XML_HEAD}<ChildItems>{control}</ChildItems></Form>");
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let bag = |class, defaults| {
+                super::native_root_property_bag(&props, &[], &Default::default(), class, defaults)
+            };
+            let fresh = || super::RootPatchDefaults::for_new_form(xml.as_bytes());
+            let list = bag("cfg:DynamicList", fresh())?;
+            let catalog = bag("cfg:CatalogObject", fresh())?;
+            if active {
+                assert_eq!(list, [("1", super::EMPTY_GROUP_LIST.to_owned())]);
+                assert_eq!(
+                    catalog,
+                    super::CATALOG_STORAGE_DEFAULTS.map(|(key, value)| (key, value.to_owned()))
+                );
+            } else {
+                assert!(list.is_empty() && catalog.is_empty());
+            }
+            assert!(bag("cfg:CatalogObject", Default::default())?.is_empty());
         }
         Ok(())
     }
