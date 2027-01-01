@@ -11831,6 +11831,38 @@ fn extracts_form_column_group_show_in_header_from_layout_code() {
 }
 
 #[test]
+fn column_group_header_binding_precedes_the_child_pairs() {
+    let record = concat!(
+        r#"{22,{1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,2,"Columns",{1,0},{1,0},"#,
+        r#"0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,"#,
+        r#"{2,2,1,1,3,{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{1,{7}},{"Pattern"},"",{1,0},0},"#,
+        "1,11111111-1111-4111-8111-111111111111,",
+        r#"{22,{2,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,2,"Child",{1,0},{1,0},"#,
+        r#"0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,"#,
+        r#"{2,2,1,1,3,{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{0},{"Pattern"},"",{1,0},0},0},"#,
+        "1,0,0,0,3,3,0}",
+    );
+    let item = parse_form_child_item_with_attrs(
+        record,
+        None,
+        None,
+        &BTreeMap::from([("7".into(), "Heading".into())]),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(item.child_items.len(), 1);
+    let xml = format_form_child_items_xml(&[item], 1);
+    let header = "<HeaderDataPath>Heading</HeaderDataPath>";
+    assert_eq!(xml.matches(header).count(), 1, "{xml}");
+    assert!(xml.find(header).unwrap() < xml.find("<ChildItems>").unwrap());
+}
+
+#[test]
 fn extracts_form_column_group_show_in_header_from_wrapper_two_layout_code() {
     let field = r#"{22,{140,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,2,"Доставка",{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,2,60,{-31},700,0,0,0,1,100},{0,0,0},1,{2,2,1,1,3,{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{0},{"Pattern"},"",{1,0},0},0}"#;
 

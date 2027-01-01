@@ -4082,15 +4082,21 @@ impl FormColumnGroupSchema {
     pub const HEADER_PATH: &str = "HeaderDataPath";
     const HEADER_PATH_OPTION_SLOT: usize = 7;
 
-    /// The generated childless group has exactly one bound attribute
-    /// chain here. The other 69 groups with that layout carry {0}.
+    /// The binding is inside the options preceding the counted children.
+    /// The optional tooltip adds one member after those pairs.
     pub fn header_binding<'a>(tag: &str, fields: &[&str], options: &[&'a str]) -> Option<&'a str> {
-        if fields.len() != 30 || fields.get(21)?.trim() != "0" {
+        let children = fields
+            .get(21)?
+            .trim()
+            .parse::<usize>()
+            .ok()?
+            .checked_mul(2)?;
+        let base = fields.len().checked_sub(children)?;
+        if !matches!(base, 29 | 30) {
             return None;
         }
-        Self::from_raw_layout(
+        Self::from_options(
             fields.first()?.trim(),
-            fields.len(),
             tag,
             Some(fields.get(5)?.trim()),
             options,
@@ -4105,9 +4111,19 @@ impl FormColumnGroupSchema {
         direct_discriminator: Option<&str>,
         options: &[&str],
     ) -> Option<Self> {
+        if field_count < 30 || !(field_count - 30).is_multiple_of(2) {
+            return None;
+        }
+        Self::from_options(wrapper, item_tag, direct_discriminator, options)
+    }
+
+    fn from_options(
+        wrapper: &str,
+        item_tag: &str,
+        direct_discriminator: Option<&str>,
+        options: &[&str],
+    ) -> Option<Self> {
         (wrapper == "22"
-            && field_count >= 30
-            && (field_count - 30).is_multiple_of(2)
             && item_tag == "ColumnGroup"
             && direct_discriminator == Some("2")
             && options.len() == 12
