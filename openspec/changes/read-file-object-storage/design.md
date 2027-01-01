@@ -1,6 +1,14 @@
 # File configuration objects
 
-Use the existing storage selector. Resolve both generation references on one
+With the complete METADATA tables, an absent CONFIG.version or a mode
+from 80503 selects objects. Keep the independent feature guard for an
+older number carrying the object feature. Native 8.5.4.2145 switched
+80503 to 80504 and back without rewriting CONFIG.version (#1649,
+modes-854.md). The applied mode comes from db:head/config/version.
+The prepared mode comes from main:head/config/version. Neither depends
+on CONFIGSAVE.version, which can retain the first import's mode.
+
+Resolve both generation references on one
 locked descriptor. Compare the config subtree IDs because an applied commit
 can also contain database-only trees. Do not traverse database schema links,
 which can legitimately dangle on an empty database. Parent links describe

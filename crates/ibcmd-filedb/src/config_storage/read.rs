@@ -11,14 +11,14 @@ use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
 use super::{
-    BLOBS, BLOCKS, ConfigStorage, Fields, GENERATIONS, OBJECT_MODE, Oid, REFS, SERVICE_LIMIT, Tree,
-    by_oid, number, oid, tree,
+    BLOBS, BLOCKS, ConfigStorage, Fields, GENERATIONS, Oid, REFS, SERVICE_LIMIT, Tree, by_oid,
+    number, oid, tree,
 };
 use crate::error::corrupt;
 use crate::general::{self, images::Images};
 use crate::object::Object;
 use crate::pager::Pager;
-use crate::{Cell, Error, FileDb, Result, Table};
+use crate::{Cell, Error, FileDb, Result, Table, WriteSession};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigHead {
@@ -31,6 +31,8 @@ pub struct ObjectConfiguration {
     /// The full config tree identity, independent of the commit.
     pub generation: String,
     pub pending: bool,
+    /// Only a full projection verifies whether db:head is uninitialized.
+    pub(crate) database_empty: bool,
     /// Physical CONFIGSAVE count only for a stage hidden by an empty store.
     pub classic_staged_rows: usize,
     /// Native XML stamps when no explicit versions tree exists.
@@ -85,15 +87,53 @@ impl FileDb {
         head: ConfigHead,
         payload: Payload,
     ) -> Result<Option<ObjectConfiguration>> {
-        match self.configuration_storage()? {
-            ConfigStorage::Classic => Ok(None),
-            ConfigStorage::FutureObjects(mode) => Err(Error::Refused(format!(
-                "Режим совместимости {mode} новее 8.5.4. Используйте штатный ibcmd."
-            ))),
-            ConfigStorage::Objects => read(&mut self.pager, &self.tables, head, payload)
-                .map(Some)
-                .map_err(|e| Error::Refused(format!("8.5.4: {e}. Используйте штатный ibcmd."))),
+        let storage = self.configuration_storage()?;
+        project(storage, &mut self.pager, &self.tables, head, payload)
+    }
+}
+
+impl WriteSession {
+    /// Resolve both heads and project one through the locked descriptor.
+    pub fn object_configuration(&self, head: ConfigHead) -> Result<Option<ObjectConfiguration>> {
+        let mut pager = self.pager(&self.file)?;
+        let (storage, selector) = super::storage(&mut pager, &self.tables, &self.locale)?;
+        let config = project(storage, &mut pager, &self.tables, head, Payload::All)?;
+        if let Some(main) = &config {
+            // CONFIG.version records entry into object storage. Both 80503
+            // and 80504 remain valid across a later switch in either direction.
+            let reason = match selector {
+                Some(mode) if !mode.uses_objects() => {
+                    "CONFIG.version задаёт прежний режим хранения"
+                }
+                Some(_) if main.database_empty => "в CONFIG есть version, но db:head пуст",
+                None if !main.database_empty => {
+                    "у db:head есть конфигурация, но в CONFIG нет version"
+                }
+                _ => return Ok(config),
+            };
+            return Err(Error::Refused(format!(
+                "Хранилище 8.5.4: {reason}. Используйте штатный ibcmd."
+            )));
         }
+        Ok(config)
+    }
+}
+
+fn project(
+    storage: ConfigStorage,
+    pager: &mut Pager<'_>,
+    tables: &BTreeMap<String, Table>,
+    head: ConfigHead,
+    payload: Payload,
+) -> Result<Option<ObjectConfiguration>> {
+    match storage {
+        ConfigStorage::Classic => Ok(None),
+        ConfigStorage::FutureObjects(mode) => Err(Error::Refused(format!(
+            "Режим совместимости {mode} новее 8.5.4. Используйте штатный ibcmd."
+        ))),
+        ConfigStorage::Objects => read(pager, tables, head, payload)
+            .map(Some)
+            .map_err(|e| Error::Refused(format!("8.5.4: {e}. Используйте штатный ibcmd."))),
     }
 }
 
@@ -128,6 +168,17 @@ pub(super) fn decode(
         return Err(corrupt("incorrect TYPE or PACKED"));
     }
     let len = number(row, "UNPACKED")?;
+    decode_framed(pager, data, id, kind, len, out)
+}
+
+pub(crate) fn decode_framed(
+    pager: &mut Pager<'_>,
+    data: &[u8],
+    id: &Oid,
+    kind: &str,
+    len: usize,
+    out: &mut impl Write,
+) -> Result<()> {
     let header = format!("{kind} {len}\0");
     let size = len
         .checked_add(header.len())
@@ -376,9 +427,17 @@ fn read(
     };
     // Check both live configurations. Only one supplies rows. Shared file
     // blobs need no second decompression on this locked descriptor.
-    let config = store.configuration(selected, main != db, payload)?;
+    let mut config = store.configuration(selected, main != db, selected == db, payload)?;
     if selected != other && payload != Payload::Pending {
-        store.configuration(other, true, Payload::Inventory)?;
+        let peer = store.configuration(other, true, other == db, Payload::Inventory)?;
+        if payload == Payload::All {
+            config.database_empty = match head {
+                ConfigHead::Main => peer.names.is_empty(),
+                ConfigHead::Database => config.names.is_empty(),
+            };
+        }
+    } else if payload == Payload::All {
+        config.database_empty = config.names.is_empty();
     }
     Ok(config)
 }
@@ -388,6 +447,7 @@ impl Store<'_, '_, '_> {
         &mut self,
         id: Oid,
         pending: bool,
+        database: bool,
         payload: Payload,
     ) -> Result<ObjectConfiguration> {
         let body = self.body("config", &id, "tree")?;
@@ -403,6 +463,7 @@ impl Store<'_, '_, '_> {
             generation: hex(&id),
             pending,
             classic_staged_rows: 0,
+            database_empty: false,
             blob_versions: None,
             rows: BTreeMap::new(),
             names: BTreeSet::new(),
@@ -421,8 +482,16 @@ impl Store<'_, '_, '_> {
         let root = parse_root_plain(&info).map_err(|e| corrupt(format!("config/info: {e:#}")))?;
         let service =
             parse_version_plain(&version).map_err(|e| corrupt(format!("config/version: {e:#}")))?;
-        if service.compatibility > OBJECT_MODE {
-            return Err(corrupt("config/version: unsupported future compatibility"));
+        let mode = service
+            .file_mode(false)
+            .map_err(|e| corrupt(format!("config/version: {e}")))?;
+        // A newer mode can be prepared for a later platform, never applied
+        // here. CONFIG.version can still carry the earlier object mode.
+        if database && (!mode.uses_objects() || mode.is_future()) {
+            return Err(corrupt(format!(
+                "db:head/config/version: unsupported applied mode {}",
+                mode.packed()
+            )));
         }
 
         if root.configuration_uuid == NIL_UUID {
@@ -509,28 +578,13 @@ impl Store<'_, '_, '_> {
         }
         if let Some(&(_, version_tree)) = entries.get(b"versions".as_slice()) {
             let files = self.body("config/versions", &version_tree, "tree")?;
-            let mut ids = BTreeMap::new();
-            for (name, (directory, value)) in tree(&files)? {
-                let name =
-                    std::str::from_utf8(name).map_err(|_| corrupt("invalid version name"))?;
-                let (uuid, padding) = value.split_first_chunk::<16>().expect("20 byte OID");
-                if directory || padding != [0; 4] {
-                    return Err(corrupt(format!("config/versions/{name}: invalid version")));
-                }
-                // Converted stores retain version leaves for removed files.
-                // Native XML lists only live objects and externals.
-                if !versions.contains_key(name) {
-                    if !valid_file_name(name) || !config.names.insert(name.to_ascii_lowercase()) {
-                        return Err(corrupt(format!("config/versions/{name}: invalid version")));
-                    }
-                    continue;
-                }
-                ids.insert(name.to_owned(), Uuid::from_bytes_le(*uuid));
+            // Retired leaves remain in storage, outside the live inventory.
+            let ids = version_leaves(&files)?;
+            for (name, version) in &mut versions {
+                *version = *ids
+                    .get(name.as_str())
+                    .ok_or_else(|| corrupt(format!("config/versions/{name}: missing version")))?;
             }
-            if let Some(name) = versions.keys().find(|name| !ids.contains_key(*name)) {
-                return Err(corrupt(format!("config/versions/{name}: missing version")));
-            }
-            versions = ids;
         }
         // Preserve the authoritative spelling in the returned inventory.
         config.names = versions.keys().cloned().collect();
@@ -552,6 +606,24 @@ impl Store<'_, '_, '_> {
         }
         Ok(config)
     }
+}
+
+pub(crate) fn version_leaves(files: &[u8]) -> Result<BTreeMap<&str, Uuid>> {
+    let mut ids = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    for (name, (directory, value)) in tree(files)? {
+        let name = std::str::from_utf8(name).map_err(|_| corrupt("invalid version name"))?;
+        let (uuid, padding) = value.split_first_chunk::<16>().expect("20 byte OID");
+        if directory
+            || padding != [0; 4]
+            || !valid_file_name(name)
+            || !names.insert(name.to_ascii_lowercase())
+        {
+            return Err(corrupt(format!("config/versions/{name}: invalid version")));
+        }
+        ids.insert(name, Uuid::from_bytes_le(*uuid));
+    }
+    Ok(ids)
 }
 
 fn valid_file_name(name: &str) -> bool {

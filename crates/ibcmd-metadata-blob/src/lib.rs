@@ -6986,7 +6986,7 @@ fn patch_configuration_source_metadata(
         .context("configuration properties is not a tuple")?;
     let marker = fields.first().and_then(Brace::as_atom);
     // Keep the existing sparse-only allowance for revision 63.
-    let known = [cfg::V67, cfg::BASE.revision, cfg::V76]
+    let known = [cfg::V67, cfg::BASE.revision, cfg::V76, cfg::V79]
         .iter()
         .any(|revision| marker == Some(revision.revision_tag));
     if !known && marker != Some("63") {
@@ -8227,12 +8227,12 @@ mod tests {
             let text = row.replace("TAG", tag).replace("old", version);
             Ok(serialize_row(&parse_row_strict(text.as_bytes())?))
         };
-        for tag in ["63", "67", "68", "76"] {
+        for tag in ["63", "67", "68", "76", "79"] {
             let base = deflate_raw(&stored(tag, "old")?)?;
             let packed = super::patch_metadata_header_blob(&base, xml)?;
             assert_eq!(inflate_raw(&packed.blob)?, stored(tag, "new")?);
         }
-        let unknown = deflate_raw(&stored("79", "old")?)?;
+        let unknown = deflate_raw(&stored("999", "old")?)?;
         let result = super::patch_metadata_header_blob(&unknown, xml);
         let error = result.unwrap_err().to_string();
         assert!(error.contains("no evidenced Version slot"));

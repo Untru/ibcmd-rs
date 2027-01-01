@@ -1537,14 +1537,16 @@ fn file_storage_checked_at_prepare_publish_and_pending() {
         );
         assert!(common::files(&db) == before);
     }
-    let warning = common::stage_tiny_854(&db);
-    let prepared = server.ok("objects/import/prepare", select);
-    assert_eq!(prepared["preflight"]["warning"], warning);
-    let published = server.ok(
-        "objects/import",
-        json!({"infobase":"demo","sourceDir":tree,"plan":prepared["plan"],"confirm":true}),
+    common::stage_tiny_854(&db);
+    let before = common::files(&db);
+    let pending = server.ok("config/pending", json!({"infobase":"demo"}));
+    assert_eq!(pending["pending"], true);
+    let error = server.call("objects/import/prepare", select)["error"].clone();
+    assert!(
+        error["message"].as_str().unwrap().contains("штатный ibcmd"),
+        "{error}"
     );
-    assert_eq!(published["report"]["warning"], warning);
+    assert!(common::files(&db) == before);
     server.ok("shutdown", json!({}));
     assert_eq!(server.finish(true), 0);
 }

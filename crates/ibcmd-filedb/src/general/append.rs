@@ -1,5 +1,6 @@
-//! Prepare sparse edits against the locked source. In particular, all
-//! unique-key checks finish before the session creates a work file.
+//! Prepare sparse edits against a stable table image. Ordinary append
+//! mutations check unique keys before creating a work file. Streaming
+//! writes plan each batch against the previous batch on the private copy.
 
 use super::{blob, canonical_cell, decode, encode, index, index_width, key, layout, refused};
 use crate::{

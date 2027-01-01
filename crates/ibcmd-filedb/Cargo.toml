@@ -8,9 +8,11 @@ publish = false
 [dependencies]
 flate2 = "1.1"
 ibcmd-1c-text = { path = "../ibcmd-1c-text" }
+ibcmd-core = { path = "../ibcmd-core" }
 ibcmd-restructure = { path = "../ibcmd-restructure" }
 sha1 = "0.10"
 sha2 = "0.10"
+tempfile = "3"
 uuid = "1.19"
 
 [target.'cfg(unix)'.dependencies]
