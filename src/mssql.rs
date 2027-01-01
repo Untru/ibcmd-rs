@@ -2650,18 +2650,23 @@ pub(crate) fn compile_dcs_template_body(
     }
 }
 
-// 2.20 can store an ActiveDocument declaration without a body row. Any
-// companion file still needs a codec, including files with unknown names.
+// The 8.5 samples establish declaration-only storage for base-free compilation.
+// Patching an existing target still uses the measured 2.20 rule. Any companion
+// file needs a codec, including files with unknown names.
 fn is_bodyless_active_document(
     xml_path: &Path,
     xml: &[u8],
     template_type: &str,
     source: Option<&MetadataSourceContext>,
+    without_base: bool,
 ) -> Result<bool> {
-    if template_type != "ActiveDocument"
-        || source_xml_version_from_bytes(xml)?.as_deref() != Some("2.20")
-    {
+    if template_type != "ActiveDocument" {
         return Ok(false);
+    }
+    match source_xml_version_from_bytes(xml)?.as_deref() {
+        Some("2.20") => {}
+        Some("2.21" | "2.22") if without_base => {}
+        _ => return Ok(false),
     }
     if let Some(tree) = source.and_then(MetadataSourceContext::original_source) {
         let relative = xml_path.strip_prefix(tree.canonical_root())?;
@@ -2691,7 +2696,7 @@ fn template_bootstrap_rows(
     let Some(template_type) = parse_template_type_from_xml(xml)? else {
         return Ok(Vec::new());
     };
-    if is_bodyless_active_document(xml_path, xml, &template_type, Some(source_context))? {
+    if is_bodyless_active_document(xml_path, xml, &template_type, Some(source_context), true)? {
         return Ok(Vec::new());
     }
     let mut rows = Vec::new();
@@ -6271,7 +6276,7 @@ fn check_active_document_targets(
             continue;
         }
         let properties = parse_simple_metadata_xml_properties(&xml)?;
-        if !is_bodyless_active_document(path, &xml, "ActiveDocument", source)? {
+        if !is_bodyless_active_document(path, &xml, "ActiveDocument", source, false)? {
             bail!(
                 "unsupported Template body: ActiveDocument {} requires a 2.20 declaration without companion files",
                 properties.uuid
@@ -6306,7 +6311,7 @@ fn prepare_template_body_row(
         return Ok(Vec::new());
     };
     ensure_template_axes(axes)?;
-    if is_bodyless_active_document(xml_path, xml, &template_type, source)? {
+    if is_bodyless_active_document(xml_path, xml, &template_type, source, base_free(sql))? {
         if !base_free(sql) {
             ensure_active_document_target_empty(sql, database, &properties.uuid)?;
         }
@@ -15994,6 +15999,8 @@ mod tests {
             ("2.20", false),
             ("2.21", true),
             ("2.21", false),
+            ("2.22", true),
+            ("2.22", false),
         ] {
             let xml = format!(
                 r#"<MetaDataObject version="{version}"><CommonTemplate uuid="{id}"><Properties>
@@ -16084,6 +16091,62 @@ mod tests {
     }
 
     #[test]
+    fn active_document_bootstrap_skips_only_absent_bodies_on_85() {
+        let root = std::env::temp_dir().join(format!("ibcmd-rs-active-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let sql = crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW);
+        let id = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
+        for (kind, folder) in [
+            ("CommonTemplate", "CommonTemplates"),
+            ("Template", "Catalogs/Items/Templates"),
+        ] {
+            for version in ["2.21", "2.22"] {
+                let tree = root.join(version);
+                let source = MetadataSourceContext::new(tree.clone());
+                let path = tree.join(folder).join("Sample.xml");
+                let xml = format!(
+                    r#"<MetaDataObject version="{version}"><{kind} uuid="{id}"><Properties>
+                    <Name>Sample</Name><TemplateType>ActiveDocument</TemplateType>
+                    </Properties></{kind}></MetaDataObject>"#
+                );
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, &xml).unwrap();
+                let properties = test_simple_metadata_properties(kind, id, "Sample");
+                let axes = super::mssql_compile_axes_from_metadata_xml(xml.as_bytes()).unwrap();
+                let stage = || {
+                    super::prepare_template_body_row(
+                        &sql,
+                        "missing-database",
+                        &path,
+                        xml.as_bytes(),
+                        &properties,
+                        Some(&source),
+                        &axes,
+                    )
+                };
+                let inspect = || {
+                    super::template_bootstrap_rows(
+                        &tree,
+                        &source,
+                        &path,
+                        xml.as_bytes(),
+                        &properties,
+                        &format!("{kind}.Sample"),
+                    )
+                    .unwrap()
+                };
+                assert!(stage().unwrap().is_empty());
+                assert!(inspect().is_empty());
+                let ext = path.with_extension("").join("Ext");
+                fs::create_dir_all(&ext).unwrap();
+                fs::write(ext.join("Template.bin"), b"opaque").unwrap();
+                assert!(stage().is_err());
+                assert_eq!(inspect()[0].generation, "requires_base_blob");
+            }
+        }
+    }
+
+    #[test]
     fn active_document_only_stages_the_declaration_when_no_body_exists() {
         let root = std::env::temp_dir().join(format!("ibcmd-rs-active-{}", uuid::Uuid::new_v4()));
         let _scratch = crate::test_scratch::TestScratch::adopt(&root);
@@ -16160,6 +16223,7 @@ mod tests {
                     xml.as_bytes(),
                     "ActiveDocument",
                     Some(&source),
+                    true,
                 )
                 .unwrap()
             };
@@ -16167,9 +16231,10 @@ mod tests {
             assert!(
                 !super::is_bodyless_active_document(
                     &path,
-                    xml.replace("2.20", "2.21").as_bytes(),
+                    xml.replace("2.20", "2.23").as_bytes(),
                     "ActiveDocument",
                     None,
+                    true,
                 )
                 .unwrap()
             );
