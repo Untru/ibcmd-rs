@@ -5144,9 +5144,14 @@ fn dump_table_rows_streamed(
 
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let source_reference_needs = selected_configuration_index_needs
+    let mut source_reference_needs = selected_configuration_index_needs
         .or(selected_metadata_index_needs)
         .unwrap_or_else(SourceReferenceIndexNeeds::full);
+    // The extension root resolves ChildObjects through the object reference
+    // index even when the stream contains only UUID-named descriptors.
+    if extract_metadata_xml && extension::active().is_some() {
+        source_reference_needs.object_refs = true;
+    }
     let build_selected_local_refs = extract_metadata_xml && !selected_file_names.is_empty();
     let command_refs = if extract_metadata_xml
         && (source_reference_needs.command_refs || build_selected_local_refs)

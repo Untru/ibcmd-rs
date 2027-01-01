@@ -3265,6 +3265,11 @@ fn streamed_extension_preserves_inherited_members_and_refuses_a_missing_style() 
         assert!(
             xml.contains("<ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>")
         );
+        assert!(
+            xml.contains("<CommonAttribute>Shared</CommonAttribute>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<Subsystem>Root</Subsystem>"), "{xml}");
         let xml = std::fs::read_to_string(args.output_dir.join("Subsystems/Root.xml"))?;
         assert!(xml.contains(&raw_member(GONE)), "{xml}");
         let xml = std::fs::read_to_string(args.output_dir.join("CommonAttributes/Shared.xml"))?;
