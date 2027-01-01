@@ -33,6 +33,7 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
     }
     // Admit the report before opening the database. A failed preflight must
     // not itself write a failure report into the rejected destination.
+    let locks = crate::mssql_dump::ExportLocks::default();
     let mut report = super::OutputReport::None;
     let result = (|| -> Result<()> {
         // stdout has no output path, but status still reads the previous dump.
@@ -52,17 +53,25 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
         crate::mssql_dump::model_export::set_quiet_summaries(true);
         let mut args = export_args(&request.export);
         if kind == ExportQueryKind::Objects {
+            let export = |args: &crate::cli::InfobaseConfigExportArgs| {
+                export_commands::objects_with_locks(
+                    args,
+                    &request.objects,
+                    request.recursive,
+                    &locks,
+                )
+            };
             if request.export.archive {
                 let dest = super::xml_archive::validate_archive_destination(
                     request.out.as_deref().expect("parser requires --out"),
                 )?;
                 let staging = super::xml_archive::PrivateTempDir::new("export-objects-archive")?;
                 args.output_dir = staging.path().to_path_buf();
-                export_commands::objects(&args, &request.objects, request.recursive)?;
+                export(&args)?;
                 super::xml_archive::pack_directory_to_zip(staging.path(), &dest)?;
                 return Ok(());
             }
-            return export_commands::objects(&args, &request.objects, request.recursive);
+            return export(&args);
         }
         let current = export_commands::info(&args)?;
         let bytes = if kind == ExportQueryKind::Info {
@@ -113,6 +122,7 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
         }
         Ok(())
     })();
+    let report = report.with_warnings(locks.warnings());
     match result {
         Ok(()) => {
             if let Err(error) = report.write(&serde_json::json!({"operation":command,"ok":true})) {

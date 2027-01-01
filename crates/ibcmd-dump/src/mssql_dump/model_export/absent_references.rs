@@ -2540,6 +2540,39 @@ fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn strict_collect_all_checks_the_parent_before_reading_rows() -> Result<()> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _engine = ibcmd_cancel::engine();
+    let scratch = TestScratch::new("diagnostic-parent");
+    let out = scratch.join("tree");
+    fs::create_dir(&out)?;
+    fs::write(out.join("manifest.json"), b"old")?;
+    let mut args = stream_args(&out, DIALECTS[0].0)?;
+    args.overwrite = true;
+    args.collect_all_source_asset_diagnostics = true;
+    args.require_complete_root_metadata = true;
+    args.rows_dir = Some(scratch.join("missing-rows"));
+    let permissions = fs::metadata(&*scratch)?.permissions();
+    fs::set_permissions(&*scratch, fs::Permissions::from_mode(0o555))?;
+    // Privileged test runners may still create directories here.
+    let result = fs::create_dir(scratch.join("probe"))
+        .is_err()
+        .then(|| dump_config_with(&args, DumpHooks::default()));
+    fs::set_permissions(&*scratch, permissions)?;
+    if let Some(result) = result {
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("cannot create"), "{message}");
+        assert!(message.contains(".ibcmd-diagnostics-"), "{message}");
+        assert_eq!(fs::read(out.join("manifest.json"))?, b"old");
+        assert_eq!(fs::read_dir(&out)?.count(), 1);
+    }
+    Ok(())
+}
+
 #[test]
 fn strict_overwrite_keeps_both_inventories_outside_the_previous_tree() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
@@ -3262,6 +3295,16 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
         let mut sync = stream_args(&out.join("sync"), version)?;
         sync.sync = true;
         sync.extract_module_text = true;
+        // Library callers can supply a selection that the CLI rejects.
+        sync.file_names.push(SUBSYSTEM.into());
+        let error = dump_config_with(&sync, stream_hooks(rows.clone())).unwrap_err();
+        assert!(
+            error.to_string().contains("whole configuration"),
+            "{error:#}"
+        );
+        assert!(!sync.output_dir.try_exists()?);
+
+        sync.file_names.clear();
         dump_config_with(&sync, stream_hooks(rows.clone()))?;
         let path = "Subsystems/Root.xml";
         assert_eq!(std::fs::read_to_string(sync.output_dir.join(path))?, xml);
@@ -3274,7 +3317,12 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
         let missing = format!("{OTHER}.1c");
         let partial = with_nil_tail(&rows, &missing)?;
         let error = dump_config_with(&sync, stream_hooks(partial)).expect_err("incomplete sync");
-        assert!(format!("{error:#}").contains(&missing), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains(&missing), "{message}");
+        assert!(
+            message.contains("full export into an empty directory"),
+            "{message}"
+        );
         assert_eq!(std::fs::read(&index)?, before);
         assert_eq!(std::fs::read_to_string(sync.output_dir.join(path))?, xml);
 

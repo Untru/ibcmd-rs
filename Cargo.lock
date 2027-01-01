@@ -846,6 +846,7 @@ dependencies = [
  "ibcmd-sql",
  "ibcmd-v8",
  "ibcmd-xml",
+ "libc",
  "quick-xml 0.38.4",
  "rayon",
  "serde",

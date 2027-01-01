@@ -54,8 +54,8 @@ use crate::metadata_model::export::names::{own_header, owned_groups, root_member
 use crate::metadata_model::index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS};
 use crate::module_blob::inflate_raw;
 use crate::mssql_dump::{
-    ConfigTable, DumpHooks, FileSink, MssqlDumpConfigReport, dump_config_with,
-    stored_config_versions, with_database_table, with_rows_dir_table,
+    ConfigTable, DumpHooks, FileSink, MssqlDumpConfigReport, stored_config_versions,
+    with_database_table, with_rows_dir_table,
 };
 use crate::platform::PlatformSpec;
 use crate::sql::SqlExec;
@@ -798,12 +798,21 @@ pub(crate) fn stored_rows_selected(
 /// [`stored_rows_selected`]. The export takes the selector as a hook, since
 /// this module names the export and the export cannot name it back.
 pub fn dump_config(args: &MssqlDumpConfigArgs) -> Result<MssqlDumpConfigReport> {
-    dump_config_with(
+    dump_config_locked(args, None)
+}
+
+#[doc(hidden)]
+pub fn dump_config_locked(
+    args: &MssqlDumpConfigArgs,
+    lock: Option<&ibcmd_dump::mssql_dump::ExportLock>,
+) -> Result<MssqlDumpConfigReport> {
+    crate::mssql_dump::dump_config_with_lock(
         args,
         DumpHooks {
             select_objects: Some(stored_rows_selected),
             ..Default::default()
         },
+        lock,
     )
 }
 
@@ -2069,7 +2078,7 @@ mod tests {
         let mut args = export_args(&config.source, config.platform, Vec::new());
         args.output_dir = full.clone();
         exclusive(|| {
-            dump_config_with(
+            crate::mssql_dump::dump_config_with(
                 &args,
                 DumpHooks {
                     rows_snapshot: config.rows_snapshot.clone(),
