@@ -1313,12 +1313,10 @@ fn pack_form_template(
             .context("failed to patch Form layout events")?;
             patch_form_layout_child_items(
                 &mut layout,
-                &properties.child_items,
-                &properties.attributes,
-                &properties.commands,
+                properties,
+                &plain,
                 &form_command_uuids,
                 source,
-                properties.child_items_present,
             )
             .context("failed to patch Form layout child items")?;
             replace_changed_form_member(&mut plain, container.layout_range, &layout);
@@ -18174,21 +18172,23 @@ fn form_layout_event_name_is_kept(name: &str, keep_identifiers: &[Vec<&str>]) ->
 
 fn patch_form_layout_child_items(
     layout: &mut String,
-    items: &[FormXmlChildItem],
-    attributes: &[FormXmlAttribute],
-    commands: &[FormXmlCommand],
+    properties: &FormXmlBodyProperties,
+    plain: &str,
     command_uuids: &BTreeMap<String, String>,
     source: Option<&dyn MetadataSource>,
-    retain_missing: bool,
 ) -> Result<()> {
-    if retain_missing {
+    let items = &properties.child_items;
+    let commands = &properties.commands;
+    let attributes = &properties.attributes;
+    if properties.child_items_present {
         retain_form_layout_top_level_child_items(layout, items)?;
     }
     let table_ids_by_name = form_layout_table_ids_by_name(layout)?;
     let table_column_ids_by_name = form_layout_table_column_ids_by_name(layout)?;
     let attribute_ids_by_name = form_attribute_ids_by_name(attributes);
     let item_ids_by_name = form_xml_child_item_ids_by_name(items);
-    patch_form_layout_tables(layout, items, &item_ids_by_name, &attribute_ids_by_name)?;
+    let bindings = stored_table::Bindings::new(plain, properties, source, &attribute_ids_by_name);
+    patch_form_layout_tables(layout, items, &item_ids_by_name, &bindings)?;
     for item in items {
         if item.depth != 0 {
             continue;
@@ -18225,7 +18225,7 @@ fn patch_form_layout_tables(
     layout: &mut String,
     items: &[FormXmlChildItem],
     item_ids_by_name: &BTreeMap<String, String>,
-    attributes: &BTreeMap<String, String>,
+    bindings: &stored_table::Bindings<'_>,
 ) -> Result<()> {
     // The parser includes nested controls in this flat list as well as in
     // their parents. Visit each stored table once.
@@ -18238,7 +18238,7 @@ fn patch_form_layout_tables(
             let head_requested = item.table_command_bar_location.is_some()
                 || item.scalars.contains_key(FormTableSchema::CHANGE_ROW_ORDER);
             let found =
-                patch_form_layout_table(layout, item, group_id.map(String::as_str), attributes)
+                patch_form_layout_table(layout, item, group_id.map(String::as_str), bindings)
                     .with_context(|| format!("failed to patch Table {}", item.name))?;
             if !found
                 && let Some(value) = item.table_representation.as_deref()
@@ -18284,7 +18284,7 @@ fn patch_form_layout_table(
     text: &mut String,
     item: &FormXmlChildItem,
     group_id: Option<&str>,
-    attributes: &BTreeMap<String, String>,
+    bindings: &stored_table::Bindings<'_>,
 ) -> Result<bool> {
     let fields = scan_braced_fields(text, 0)?;
     if form_layout_child_item_matches(text, &fields, item) {
@@ -18322,7 +18322,7 @@ fn patch_form_layout_table(
                 replace_changed_form_member(text, range, &format!(r#"{{"N",{group_id}}}"#));
             }
         } else {
-            let edits = stored_table::edits(item, wrapper, text, &fields, attributes, group_id)?;
+            let edits = stored_table::edits(item, wrapper, text, &fields, bindings, group_id)?;
             for (range, value) in edits.into_iter().rev() {
                 text.replace_range(range, &value);
             }
@@ -18335,7 +18335,7 @@ fn patch_form_layout_table(
             continue;
         }
         let mut nested = text[range.clone()].to_string();
-        if patch_form_layout_table(&mut nested, item, group_id, attributes)? {
+        if patch_form_layout_table(&mut nested, item, group_id, bindings)? {
             text.replace_range(range, &nested);
             return Ok(true);
         }
@@ -20625,7 +20625,8 @@ fn patch_form_layout_child_item_entry(
         {
             replacements.push((row_filter_range.clone(), r#"{"U"}"#.to_string()));
         }
-        if let Some(row_picture_data_path) = &item.row_picture_data_path
+        if !full_table
+            && let Some(row_picture_data_path) = &item.row_picture_data_path
             && let Some(row_picture_range) = form_layout_table_property_bag_value_range(
                 text,
                 fields,

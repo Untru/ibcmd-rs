@@ -23491,7 +23491,8 @@ pub(super) fn parse_form_special_field_layout<'a>(
     Some((schema, options))
 }
 
-pub(super) fn parse_form_child_item_name(wrapper: &str, fields: &[&str]) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_form_child_item_name(wrapper: &str, fields: &[&str]) -> Option<String> {
     if wrapper == "22" {
         let index = 6 + form_conditional_group_schema(wrapper, fields)
             .map(|_| 1)
@@ -29435,6 +29436,68 @@ fn resolve_form_table_row_picture_member(
     })
 }
 
+/// Stored bindings available to a form overlay without a configuration index.
+#[doc(hidden)]
+pub struct OverlayTableBindings {
+    indexes: FormChildItemIndexes,
+    owners: BTreeMap<String, FormAttributeMetadataOwner>,
+}
+
+impl OverlayTableBindings {
+    pub fn from_body(body: &ParsedFormBodyBlob) -> Self {
+        let attributes = extract_form_body_attributes_with_dcs_type_index(
+            &body.trailing,
+            &BTreeMap::new(),
+            &DcsTypeIndex::new(),
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            false,
+            false,
+        );
+        let fields = split_1c_braced_fields(&body.layout, 0).unwrap_or_default();
+        Self {
+            indexes: collect_form_child_item_indexes(&fields, &attributes),
+            owners: form_attribute_metadata_owners_by_id(&attributes),
+        }
+    }
+
+    pub fn data_path(&self, fields: &[&str]) -> Option<String> {
+        let binding = fields.get(FormTableSchema.data_path_slot())?;
+        if let Some(id) = parse_exact_form_attribute_binding_id(binding) {
+            return self.owners.get(&id).map(|owner| owner.name.clone());
+        }
+        resolve_form_bound_chain_member_path(
+            binding,
+            &self.owners,
+            &self.indexes.owner_scoped_bindings,
+            &BTreeMap::new(),
+            false,
+        )
+    }
+
+    pub fn user_settings_group(&self, fields: &[&str]) -> Option<&str> {
+        self.indexes
+            .user_settings_group_by_table_id
+            .get(form_child_item_id(fields)?)
+            .map(String::as_str)
+    }
+
+    pub fn row_picture_path(&self, fields: &[&str], table: &str) -> Option<String> {
+        parse_form_table_row_picture_data_path(
+            FormTableSchema,
+            fields,
+            Some(table),
+            &self.indexes.table_name_by_id,
+            &self.indexes.table_column_names_by_id,
+            &self.owners,
+            &self.indexes.owner_scoped_bindings,
+            &BTreeMap::new(),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn parse_form_table_row_picture_data_path(
     schema: FormTableSchema,
@@ -29867,7 +29930,8 @@ pub(super) fn form_child_item_binding_fields<'a>(tag: &str, fields: &'a [&'a str
     }
 }
 
-pub(super) fn parse_form_attribute_binding_id(field: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_form_attribute_binding_id(field: &str) -> Option<String> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
     if fields.first().map(|field| field.trim()) != Some("1") {
         return None;

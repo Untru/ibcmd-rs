@@ -14899,6 +14899,145 @@ mod tests {
         Ok(())
     }
 
+    fn bound_table_body(fields: &[&str]) -> String {
+        format!(
+            r#"{{4,{{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{{{}}}}},"Old module",{{4,1,{{9,{{7}},0,"Rows"}}}}}}"#,
+            fields.join(",")
+        )
+    }
+
+    fn overlay_table(fields: &[&str], properties: &str) -> anyhow::Result<Vec<u8>> {
+        let base = super::deflate_raw(bound_table_body(fields).as_bytes())?;
+        let xml = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><ChildItems><Table name="Rows" id="1">{properties}</Table></ChildItems></Form>"#
+        );
+        let packed = super::pack_form_body_blob_from_form_xml(&base, xml.as_bytes(), None)?;
+        super::inflate_raw(&packed.blob)
+    }
+
+    fn refused_table_edit(fields: &[&str], property: &str, value: &str) {
+        let xml = format!("<{property}>{value}</{property}>");
+        let error = overlay_table(fields, &xml).expect_err("unsupported table change");
+        assert!(format!("{error:#}").contains(property), "{error:#}");
+    }
+
+    #[test]
+    fn full_table_row_picture_uses_string_before_tuple() -> anyhow::Result<()> {
+        let mut fields = stored_table_fields();
+        fields[11] = "{1,{7}}";
+        fields[43] = "{1,{10000000}}";
+        fields[54] = "1";
+        fields.splice(55..55, ["19", r#"{"S",""}"#]);
+        let path = "RowPictureDataPath";
+        let xml = format!("<{path}>Rows.DefaultPicture</{path}>");
+        assert_eq!(
+            overlay_table(&fields, &xml)?,
+            bound_table_body(&fields).as_bytes()
+        );
+        refused_table_edit(&fields, path, "Rows.Other");
+        refused_table_edit(&fields, path, "Other.DefaultPicture");
+        fields[43] = "{1,{0,cccccccc-cccc-4ccc-8ccc-cccccccccccc}}";
+        assert_eq!(
+            overlay_table(&fields, &xml)?,
+            bound_table_body(&fields).as_bytes()
+        );
+        fields[43] = "{0}";
+        refused_table_edit(&fields, path, "Rows.DefaultPicture");
+        fields[56] = r#"{"S","Rows.DefaultPicture"}"#;
+        assert_eq!(
+            overlay_table(&fields, &xml)?,
+            bound_table_body(&fields).as_bytes()
+        );
+        let changed = overlay_table(&fields, &xml.replace("DefaultPicture", "Other"))?;
+        fields[56] = r#"{"S","Rows.Other"}"#;
+        assert_eq!(changed, bound_table_body(&fields).as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_table_accepts_only_exported_root_defaults() -> anyhow::Result<()> {
+        let fields = stored_table_fields();
+        for (name, default) in [
+            ("ShowRoot", true),
+            ("AllowRootChoice", false),
+            ("RestoreCurrentRow", false),
+        ] {
+            let xml = format!("<{name}>{default}</{name}>");
+            assert_eq!(
+                overlay_table(&fields, &xml)?,
+                bound_table_body(&fields).as_bytes()
+            );
+            refused_table_edit(&fields, name, &(!default).to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revision_54_compares_explicit_properties_and_handlers() -> anyhow::Result<()> {
+        let mut fields = stored_table_fields();
+        fields[0] = "54";
+        fields.pop();
+        fields[9] = r#"{1,1,{"en","Old"}}"#;
+        fields[10] = fields[9];
+        fields[11] = "{1,{7}}";
+        fields[21] = "6";
+        fields[54] = "4";
+        fields[55] = r#"{1,fe115cc8-9e33-4684-a166-bd5136fe7a9f,"RowsChange"}"#;
+        fields.splice(
+            55..55,
+            [
+                "5",
+                r#"{"B",0}"#,
+                "6",
+                r#"{"N",60}"#,
+                "16",
+                r#"{"N",42}"#,
+                "19",
+                r#"{"S","Rows.Icon"}"#,
+            ],
+        );
+        let events = r#"<Event name="OnChange">RowsChange</Event>"#;
+        let old = "<v8:item><v8:lang>en</v8:lang><v8:content>Old</v8:content></v8:item>";
+        let xml = format!(
+            "<Title>{old}</Title><ToolTip>{old}</ToolTip><DataPath>Rows</DataPath><HeightInTableRows>6</HeightInTableRows><AutoRefresh>false</AutoRefresh><AutoRefreshPeriod>60</AutoRefreshPeriod><UserSettingsGroup>42:02023637-7868-4a5f-8576-835a76e0c9ba</UserSettingsGroup><RowPictureDataPath>Rows.Icon</RowPictureDataPath><Events>{events}</Events>"
+        );
+        assert_eq!(
+            overlay_table(&fields, &xml)?,
+            bound_table_body(&fields).as_bytes()
+        );
+        let title = "<v8:item><v8:lang>en</v8:lang><v8:content>New</v8:content></v8:item>";
+        for (name, value) in [
+            ("Title", title),
+            ("ToolTip", title),
+            ("DataPath", "Other"),
+            ("HeightInTableRows", "7"),
+            ("AutoRefresh", "true"),
+            ("AutoRefreshPeriod", "30"),
+            (
+                "Period",
+                "<v8:variant>Custom</v8:variant><v8:startDate>2026-01-01T00:00:00</v8:startDate><v8:endDate>2026-01-31T23:59:59</v8:endDate>",
+            ),
+            ("SearchOnInput", "Use"),
+            ("InitialListView", "Beginning"),
+            ("InitialTreeView", "ExpandAllLevels"),
+            ("ChoiceFoldersAndItems", "FoldersAndItems"),
+            ("UpdateOnDataChange", "DontUpdate"),
+            (
+                "UserSettingsGroup",
+                "43:02023637-7868-4a5f-8576-835a76e0c9ba",
+            ),
+            ("AllowGettingCurrentRowURL", "false"),
+            ("RowPictureDataPath", "Rows.Other"),
+            ("Events", r#"<Event name="OnChange">Other</Event>"#),
+        ] {
+            refused_table_edit(&fields, name, value);
+        }
+        fields[5] = r#""Previous""#;
+        let error = overlay_table(&fields, "").expect_err("revision 54 rename");
+        assert!(format!("{error:#}").contains("Table name"), "{error:#}");
+        Ok(())
+    }
+
     #[test]
     fn revision_54_compares_the_head_and_the_shorter_tail() -> anyhow::Result<()> {
         let mut fields = stored_table_fields();
