@@ -151,6 +151,8 @@ pub(super) fn selected_configuration_source_asset_index_needs_with_metadata(
     file_names: &BTreeSet<String>,
     metadata_texts: &[MetadataTextRow],
 ) -> Option<SourceReferenceIndexNeeds> {
+    use ibcmd_format_schema::basic_template::{DATA_COMPOSITION_SCHEMA, SPREADSHEET_DOCUMENT};
+
     let mut needs = selected_configuration_source_asset_index_needs(file_names)?;
     let metadata_by_id = metadata_texts
         .iter()
@@ -176,11 +178,11 @@ pub(super) fn selected_configuration_source_asset_index_needs_with_metadata(
         };
         matches!(
             row.header.as_ref().and(declaration.template_type),
-            Some(ibcmd_format_schema::basic_template::DATA_COMPOSITION_SCHEMA) | None
+            Some(DATA_COMPOSITION_SCHEMA | SPREADSHEET_DOCUMENT) | None
         )
     }) {
         needs.object_refs = true;
-        // The configuration root determines standard DCS parameter spelling.
+        // The root determines DCS parameter spelling and spreadsheet font scale.
         needs.field_refs = true;
     }
     if metadata_texts.iter().any(|row| {

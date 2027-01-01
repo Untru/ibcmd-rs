@@ -830,6 +830,8 @@ fn ordinary_registry_fixture(format: u32, fault: Fault) -> Fixture {
 
 #[test]
 fn postgres_bundle_and_named_stage_require_complete_registry_preimage() {
+    // The stage renders the active extension to diff it: one process-wide export.
+    let _export = crate::test_scratch::extension_export_lock();
     for (format, platform, expected) in [
         (80327, "8.3.27.2214", "external/test_extension/expected"),
         (80501, "8.5.1.1529", "external/v85_extension/test_extension"),

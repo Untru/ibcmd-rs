@@ -663,6 +663,7 @@ fn explicit_design_time_pair(text: &str) -> Option<(&str, &str)> {
 /// A stored pair that could not be projected into a Designer name.
 #[derive(Debug, Clone)]
 pub struct UnresolvedDesignTimeRef {
+    pub diagnostic: String,
     pub type_id: String,
     pub value_id: String,
     pub owner: Option<String>,
@@ -697,7 +698,8 @@ impl std::fmt::Display for UnresolvedDesignTimeRef {
                 "design-time value {value_id} does not belong to {owner} (type {type_id})"
             ),
             None => write!(f, "unknown design-time type {type_id} for value {value_id}"),
-        }
+        }?;
+        f.write_str(&self.diagnostic)
     }
 }
 
@@ -721,7 +723,7 @@ pub fn decode_design_time_ref(
         if value == NIL_UUID {
             return Ok(format!("{owner}.EmptyRef"));
         }
-        let local = resolver.name_of(&value);
+        let local = resolver.design_time_value_name(&owner, &value);
         if let Some(full) = local
             && full.starts_with(&format!("{owner}.EnumValue."))
         {
@@ -733,16 +735,28 @@ pub fn decode_design_time_ref(
         if let Some(base_enum) = resolver.resolve_base_enum_value(&type_id, &owner, &value)? {
             return Ok(base_enum);
         }
-        if local.is_some() || !resolver.allow_raw_unresolved_db_refs() {
+        // A complete owner list proves the miss even if another owner uses this ID.
+        let absent = type_id != NIL_UUID
+            && is_uuid(&type_id)
+            && is_uuid(&value)
+            && resolver.absent_value(&owner, &value);
+        if !absent && (local.is_some() || !resolver.allow_raw_unresolved_db_refs()) {
             bail!(UnresolvedDesignTimeRef {
+                diagnostic: resolver.value_diagnostic(&owner),
                 type_id,
                 value_id: value,
                 owner: Some(owner),
                 path: None
             });
         }
-    } else if !resolver.allow_raw_unresolved_db_refs() {
+    } else if !resolver.allow_raw_unresolved_db_refs()
+        && (type_id == NIL_UUID
+            || !is_uuid(&type_id)
+            || !is_uuid(&value)
+            || !resolver.absent_type(&type_id))
+    {
         bail!(UnresolvedDesignTimeRef {
+            diagnostic: resolver.name_pass_diagnostic(),
             type_id,
             value_id: value,
             owner: None,
@@ -989,17 +1003,8 @@ fn bind_design_time_ref(text: &str, resolver: &dyn RefResolver) -> Result<TypedV
     if resolver.defer_command_names() {
         return Ok(TypedValueIr::DesignTimeRef(text.to_owned()));
     }
+    // An explicit pair carries both stored IDs even when the value is named elsewhere.
     let (type_id, value_id) = encode_design_time_ref(text, resolver)?;
-    if value_id != NIL_UUID
-        && explicit_design_time_pair(text).is_some()
-        && let Some((ty, target)) = resolver.local_reference_names(&type_id, &value_id)
-        && (ty.starts_with("EnumRef.") || target.starts_with("Enum."))
-    {
-        let owner = design_time_owner(ty).unwrap_or_else(|| ty.to_owned());
-        if !target.starts_with(&format!("{owner}.EnumValue.")) {
-            bail!("design-time value {value_id} does not belong to {owner} (type {type_id})");
-        }
-    }
     Ok(TypedValueIr::StoredDesignTimeRef { type_id, value_id })
 }
 
@@ -2438,6 +2443,27 @@ pub(crate) fn write_localized_xml(
 // CommonAttribute.Content (Brace <-> Designer XML <-> EDT .mdo)
 // ---------------------------------------------------------------------------
 
+/// The platform omits an item only for an absent metadata target.
+/// Its conditional separation is an ordinary, strict database reference.
+pub(crate) fn common_attribute_target(
+    uuid: &str,
+    resolver: &dyn RefResolver,
+) -> Result<Option<String>> {
+    if uuid == NIL_UUID {
+        return Ok(Some(String::new()));
+    }
+    if let Some(name) = resolver.name_of(uuid) {
+        return Ok(Some(name.to_owned()));
+    }
+    if is_uuid(uuid) && resolver.absent_object(uuid) == Some(true) {
+        return Ok(None);
+    }
+    if resolver.allow_raw_unresolved_db_refs() {
+        return Ok(Some(uuid.to_owned()));
+    }
+    bail!("no name for uuid {uuid}{}", resolver.name_pass_diagnostic())
+}
+
 pub fn decode_common_attribute_content_brace(
     node: &Brace,
     resolver: &dyn RefResolver,
@@ -2460,8 +2486,8 @@ pub fn decode_common_attribute_content_brace(
     }
     let mut out = Vec::with_capacity(count);
     for (idx, pair) in entries.chunks_exact(layout::CONTENT_ITEM_WIDTH).enumerate() {
-        let meta_uuid = as_atom(&pair[0], label)?.to_ascii_lowercase();
-        let metadata = resolve_name_or_raw(&meta_uuid, resolver)?;
+        let meta_uuid = as_atom(&pair[0], label)?.trim().to_ascii_lowercase();
+        let metadata = common_attribute_target(&meta_uuid, resolver)?;
         let usage = as_list(&pair[1], label)?;
         if usage.len() != layout::CONTENT_USE_FIELDS
             || as_i64(&usage[0], label)? != layout::CONTENT_USE_VERSION
@@ -2473,9 +2499,14 @@ pub fn decode_common_attribute_content_brace(
             &CONTENT_USE_VALUES,
         )?
         .ok_or_else(|| anyhow!("{label}: content item {idx} missing use mode"))?;
-        let cond_uuid = as_atom(item(usage, layout::CONTENT_CONDITION_SLOT, label)?, label)?
-            .to_ascii_lowercase();
-        let conditional_separation = resolve_name_or_raw(&cond_uuid, resolver)?;
+        let cond_uuid = as_atom(item(usage, layout::CONTENT_CONDITION_SLOT, label)?, label)?;
+        let Some(metadata) = metadata else {
+            if !is_uuid(cond_uuid) {
+                bail!("{label}: invalid conditional separation uuid");
+            }
+            continue;
+        };
+        let conditional_separation = resolve_name_or_raw(cond_uuid, resolver)?;
         out.push(CommonAttributeContentItemIr {
             metadata,
             use_mode,

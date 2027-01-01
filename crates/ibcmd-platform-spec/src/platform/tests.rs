@@ -155,6 +155,11 @@ fn native_profiles_and_live_activation_come_from_the_same_declarations() {
         Some(MssqlNativePlatformProfile::Platform8_5_1_1529)
     );
     assert!(!initial.live_activation());
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let spec = parse(build).unwrap();
+        assert_eq!(spec.native_profile(), None);
+        assert!(!spec.live_activation());
+    }
     // A release stands for several builds: never enough to activate.
     assert!(!parse("8.3.27").unwrap().live_activation());
     assert_eq!(parse("8.3.27").unwrap().native_profile(), None);

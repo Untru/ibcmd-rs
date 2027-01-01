@@ -91,9 +91,9 @@ impl Collation {
     /// Braced names in both observed collations use `{` `0A B7` and
     /// `}` `0A B9` on both measured builds.
     fn push_primary(self, c: char, key: &mut Vec<u8>) -> bool {
-        let measured_brace =
-            matches!(self, Collation::English | Collation::Russian) && matches!(c, '{' | '}');
-        if !verified_char(c) && !measured_brace {
+        let measured_punctuation =
+            matches!(self, Collation::English | Collation::Russian) && matches!(c, '{' | '}' | ':');
+        if !verified_char(c) && !measured_punctuation {
             return false;
         }
         let code = c as u32;
@@ -116,6 +116,8 @@ impl Collation {
                 '_' => key.extend_from_slice(&[0x06, 0x0C]),
                 '.' => key.push(0x09),
                 '/' => key.extend_from_slice(&[0x0B, 0x67]),
+                // 8.5.4 main:head and db:head, both en_US and ru_RU (#1649).
+                ':' => key.extend_from_slice(&[0x08, 0x5B]),
                 '{' => key.extend_from_slice(&[0x0A, 0xB7]),
                 '}' => key.extend_from_slice(&[0x0A, 0xB9]),
                 _ => return false,
@@ -166,6 +168,16 @@ pub fn legacy_config_key(collation: Collation, file_name: &str) -> Result<Vec<u8
 /// terminator. Both CONFIG and ordinary composite indexes concatenate this
 /// segment; the continuation count is not a fixed-width suffix.
 pub(crate) fn collation_name_key(collation: Collation, file_name: &str) -> Result<Vec<u8>> {
+    // The colon weight was measured for ordinary REF keys only.
+    if file_name.contains(':') {
+        return Err(Error::Refused(
+            "unverified CONFIG filename character ':'".into(),
+        ));
+    }
+    text_key(collation, file_name)
+}
+
+fn text_key(collation: Collation, file_name: &str) -> Result<Vec<u8>> {
     let count = file_name.encode_utf16().count();
     if count == 0 || count > MAX_KEY_NAME {
         return Err(Error::Refused(format!(
@@ -197,7 +209,7 @@ pub(crate) fn collation_text_key(collation: Collation, text: &str) -> Result<Vec
     if text.is_empty() {
         return Ok(vec![0x01, 0x00]);
     }
-    collation_name_key(collation, text)
+    text_key(collation, text)
 }
 
 /// Every `(record, key)` of the index in key order.
@@ -257,7 +269,10 @@ pub(crate) fn read_index_checked(
         let flags = u16::from_le_bytes([p[0], p[1]]);
         let count = u16::from_le_bytes([p[2], p[3]]) as usize;
         if flags & FLAG_LEAF != 0 {
-            read_leaf(p, key_len, count, &mut out, check)?;
+            read_leaf(p, key_len, count, check, |rec, key| {
+                out.push((rec, key.to_vec()));
+                Ok(())
+            })?;
         } else {
             let entry = key_len + 8;
             if BRANCH_HEADER + count * entry > page_size {
@@ -282,25 +297,100 @@ fn descriptor_at(object: &[u8], page_size: usize, index: usize) -> Result<(u32, 
     if object.len() < 2 * page_size || !object.len().is_multiple_of(page_size) {
         return Err(corrupt("Индекс: объект короче заголовка"));
     }
+    let pages = object.len() / page_size;
+    let desc = descriptor_page(&object[..page_size], pages, index)?;
+    let (root, len) = tree_root(&object[desc * page_size..][..page_size], pages, desc)?;
+    Ok((desc as u32, root, len))
+}
+
+fn descriptor_page(header: &[u8], pages: usize, index: usize) -> Result<usize> {
     let slot = index
         .checked_add(1)
         .and_then(|n| n.checked_mul(4))
-        .filter(|slot| slot + 4 <= page_size)
+        .filter(|slot| *slot <= header.len() - 4)
         .ok_or_else(|| corrupt("index descriptor slot exceeds header page"))?;
-    let desc_page = u32::from_le_bytes(object[slot..slot + 4].try_into().unwrap()) as usize;
-    if desc_page == 0 || desc_page >= object.len() / page_size {
+    let desc = u32::from_le_bytes(header[slot..slot + 4].try_into().unwrap()) as usize;
+    if desc == 0 || desc >= pages {
         return Err(corrupt("Индекс: нет страницы описания"));
     }
-    let at = desc_page * page_size;
-    let root = u32::from_le_bytes(object[at..at + 4].try_into().unwrap());
-    if root == 0 || root as usize == desc_page || root as usize >= object.len() / page_size {
+    Ok(desc)
+}
+
+fn tree_root(descriptor: &[u8], pages: usize, desc: usize) -> Result<(u32, usize)> {
+    let root = u32::from_le_bytes(descriptor[..4].try_into().unwrap());
+    if root == 0 || root as usize == desc || root as usize >= pages {
         return Err(corrupt("index root does not name a tree page"));
     }
-    let key_len = u16::from_le_bytes([object[at + 4], object[at + 5]]) as usize;
-    if key_len == 0 || key_len > (page_size - LEAF_HEADER) / 2 - ENTRY_BYTES as usize {
+    let key_len = u16::from_le_bytes([descriptor[4], descriptor[5]]) as usize;
+    if key_len == 0 || key_len > (descriptor.len() - LEAF_HEADER) / 2 - ENTRY_BYTES as usize {
         return Err(corrupt(format!("Индекс: длина ключа {key_len}")));
     }
-    Ok((desc_page as u32, root, key_len))
+    Ok((root, key_len))
+}
+
+/// Descend by each child's inclusive upper bound. Only the search path and
+/// one leaf are needed, even for a multi-gigabyte configuration.
+pub(crate) fn lookup(
+    pager: &mut crate::pager::Pager<'_>,
+    index_page: u32,
+    index: usize,
+    width: usize,
+    prefix: &[u8],
+) -> Result<Option<u32>> {
+    let object = crate::object::Object::open(pager, index_page)?;
+    let size = pager.page_size();
+    let pages = object.pages.len();
+    if !object.len.is_multiple_of(size as u64) || prefix.len() > width {
+        return Err(corrupt("invalid index extent or lookup key"));
+    }
+    let mut page = vec![0; size];
+    object.read_at(pager, 0, &mut page)?;
+    let desc = descriptor_page(&page, pages, index)?;
+    object.read_at(pager, (desc * size) as u64, &mut page)?;
+    let (mut current, key_len) = tree_root(&page, pages, desc)?;
+    if key_len != width {
+        return Err(corrupt("index key width differs from the table definition"));
+    }
+    for depth in 0..=16 {
+        pager.check_read()?;
+        object.read_at(pager, u64::from(current) * size as u64, &mut page)?;
+        let flags = u16::from_le_bytes([page[0], page[1]]);
+        let count = u16::from_le_bytes([page[2], page[3]]) as usize;
+        if (flags & FLAG_ROOT != 0) != (depth == 0) || flags & !(FLAG_ROOT | FLAG_LEAF) != 0 {
+            return Err(corrupt("invalid index page flags"));
+        }
+        if flags & FLAG_LEAF != 0 {
+            let mut found = None;
+            read_leaf(
+                &page,
+                width,
+                count,
+                &mut |len| pager.materialize_object(len as u64),
+                |number, key| {
+                    if prefix.is_empty() {
+                        found = Some(number);
+                    } else if key.starts_with(prefix) && found.replace(number).is_some() {
+                        return Err(corrupt("ambiguous indexed record"));
+                    }
+                    Ok(())
+                },
+            )?;
+            return Ok(found);
+        }
+        let stride = width + 8;
+        if count == 0 || BRANCH_HEADER + count * stride > size {
+            return Err(corrupt("invalid index branch size"));
+        }
+        let entries = &page[BRANCH_HEADER..BRANCH_HEADER + count * stride];
+        let Some(entry) = entries.chunks_exact(stride).find(|e| &e[..width] >= prefix) else {
+            return Ok(None);
+        };
+        current = u32::from_be_bytes(entry[width + 4..].try_into().unwrap());
+        if current == 0 || current as usize == desc {
+            return Err(corrupt("invalid index branch child"));
+        }
+    }
+    Err(corrupt("index cycle or excessive depth"))
 }
 
 pub(crate) struct Tree {
@@ -373,8 +463,8 @@ fn read_leaf(
     p: &[u8],
     key_len: usize,
     count: usize,
-    out: &mut Vec<(u32, Vec<u8>)>,
     check: &mut dyn FnMut(usize) -> Result<()>,
+    mut visit: impl FnMut(u32, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let u16_at = |at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
     let rec_mask = u32::from_le_bytes(p[14..18].try_into().unwrap()) as u64;
@@ -418,7 +508,7 @@ fn read_leaf(
         key.extend_from_slice(&prev[..left]);
         key.extend_from_slice(&p[end..end + stored]);
         key.resize(key_len, 0);
-        out.push((rec, key.clone()));
+        visit(rec, &key)?;
         prev = key;
     }
     Ok(())

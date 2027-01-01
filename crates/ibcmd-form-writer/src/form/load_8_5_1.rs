@@ -55,13 +55,102 @@ const DEFAULT_BORDER: &str = form_schema::DEFAULT_BORDER_8_3_BRACE;
 
 /// Whether a `Form.xml` is written in dialect 2.21 (platform 8.5).
 pub fn is_xml_2_21_form(xml: &[u8]) -> bool {
-    let head = &xml[..xml.len().min(8192)];
-    let text = String::from_utf8_lossy(head);
-    let Some(at) = text.find("<Form") else {
-        return false;
+    form_root_declares_version(xml, "2.21")
+}
+
+/// Whether a `Form.xml` is written in dialect 2.22 (platform 8.5.4).
+pub fn is_xml_2_22_form(xml: &[u8]) -> bool {
+    form_root_declares_version(xml, "2.22")
+}
+
+/// Whether the `<Form>` root of `xml` declares the Designer XML `version`.
+fn form_root_declares_version(xml: &[u8], version: &str) -> bool {
+    form_root_version(xml).is_some_and(|(value, _)| value == version)
+}
+
+fn form_root(xml: &[u8]) -> Option<quick_xml::events::BytesStart<'_>> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(root) | Event::Empty(root) => {
+                if root.local_name().as_ref() != b"Form" {
+                    return None;
+                }
+                return Some(root);
+            }
+            Event::Decl(_) | Event::PI(_) | Event::Comment(_) | Event::DocType(_) => {}
+            Event::Text(text) if text.as_ref().iter().all(u8::is_ascii_whitespace) => {}
+            _ => return None,
+        }
+    }
+}
+
+/// The slice reader borrows the actual attribute value from the input.
+/// Keep its span so the 2.21 pass changes only that value, in either quote style.
+fn form_root_version(xml: &[u8]) -> Option<(String, std::ops::Range<usize>)> {
+    version_attribute(xml, &form_root(xml)?).ok().flatten()
+}
+
+fn version_attribute(
+    xml: &[u8],
+    root: &quick_xml::events::BytesStart<'_>,
+) -> Result<Option<(String, std::ops::Range<usize>)>> {
+    for attr in root.attributes() {
+        let attr = attr?;
+        if attr.key.as_ref() == b"version" {
+            let value = attr.unescape_value()?.into_owned();
+            return Ok(Some((value, borrowed_span(xml, attr.value.as_ref())?)));
+        }
+    }
+    Ok(None)
+}
+
+fn borrowed_span(xml: &[u8], token: &[u8]) -> Result<std::ops::Range<usize>> {
+    let start = token
+        .as_ptr()
+        .addr()
+        .checked_sub(xml.as_ptr().addr())
+        .context("missing Form root span")?;
+    let end = start
+        .checked_add(token.len())
+        .context("invalid Form root span")?;
+    anyhow::ensure!(xml.get(start..end) == Some(token), "invalid Form root span");
+    Ok(start..end)
+}
+
+/// Supply the owning descriptor's dialect before dispatching to any writer.
+/// Insert at the borrowed root name so BOM, comments and handler spans survive.
+pub fn form_with_descriptor_version<'a>(
+    xml: &'a [u8],
+    descriptor: Option<&str>,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    use std::borrow::Cow;
+    let Some(root) = form_root(xml) else {
+        // Empty module-only input and standalone Events fragments have no form root.
+        return Ok(Cow::Borrowed(xml));
     };
-    let end = text[at..].find('>').map_or(text.len(), |end| at + end);
-    text[at..end].contains("version=\"2.21\"")
+    // Explicit versions belong to the individual writer paths. Reading
+    // inherited declarations does not select a new platform profile.
+    if version_attribute(xml, &root)?.is_some() {
+        return Ok(Cow::Borrowed(xml));
+    }
+    let Some(version) = descriptor else {
+        return Ok(Cow::Borrowed(xml));
+    };
+    if !ibcmd_form_schema::supports_form_xml_version(version) {
+        bail!("unsupported Form XML dialect {version:?}");
+    }
+    let end = borrowed_span(xml, root.name().as_ref())?.end;
+    let mut out = xml[..end].to_vec();
+    out.extend_from_slice(format!(r#" version="{version}""#).as_bytes());
+    out.extend_from_slice(&xml[end..]);
+    Ok(Cow::Owned(out))
+}
+
+pub(crate) fn has_supported_form_version(xml: &[u8]) -> bool {
+    form_root_version(xml)
+        .is_some_and(|(version, _)| ibcmd_form_schema::supports_form_xml_version(&version))
 }
 
 /// What a 2.21 `Form.xml` says that only the members 8.5 appends hold.
@@ -403,18 +492,10 @@ fn down_convert_xml_2_21_form_as(
     // The reading is 8.3.27's: its root says 2.20, so nothing takes it for a
     // 2.21 form again.
     let mut xml20 = super::xml_2_21_writer::finish_xml_2_21_edits(edits)?;
-    let at = xml20
-        .find("<Form")
-        .ok_or_else(|| anyhow!("2.21 form XML has no <Form> root"))?;
-    let end = xml20[at..].find('>').map_or(xml20.len(), |end| at + end);
-    let version = xml20[at..end]
-        .find("version=\"2.21\"")
-        .map(|offset| at + offset)
-        .ok_or_else(|| anyhow!("the 2.21 <Form> root does not declare version 2.21"))?;
-    xml20.replace_range(
-        version..version + "version=\"2.21\"".len(),
-        "version=\"2.20\"",
-    );
+    let (_, version) = form_root_version(xml20.as_bytes())
+        .filter(|(value, _)| value == "2.21")
+        .context("the 2.21 <Form> root does not declare version 2.21")?;
+    xml20.replace_range(version, "2.20");
     Ok((xml20, facts))
 }
 
@@ -1931,6 +2012,38 @@ pub(crate) fn compile_xml_2_21_form_body_with_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_version_fills_only_a_missing_unqualified_version() {
+        let source =
+            "\u{feff}<!-- <Form version='2.20'/> --><Form xmlns:x='urn:other' x:version='2.21'/>";
+        let versioned = form_with_descriptor_version(source.as_bytes(), Some("2.22")).unwrap();
+        assert!(is_xml_2_22_form(&versioned));
+        assert!(versioned.starts_with(b"\xef\xbb\xbf"));
+        assert_eq!(
+            form_with_descriptor_version(&versioned, Some("2.20")).unwrap(),
+            versioned
+        );
+        assert!(form_with_descriptor_version(source.as_bytes(), Some("2.19")).is_err());
+    }
+
+    #[test]
+    fn dialect_comes_from_the_real_form_root() {
+        let prologue = format!("<!-- <Form version='2.22'> {} -->", "x".repeat(9000));
+        let source = format!(
+            r#"{prologue}<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version = '2.21'><Attributes/></Form>"#
+        );
+        assert!(is_xml_2_21_form(source.as_bytes()));
+        assert!(!is_xml_2_22_form(source.as_bytes()));
+        let (converted, _) = down_convert_xml_2_21_form(&source, None, None).unwrap();
+        assert!(converted.starts_with(&prologue));
+        assert!(converted.contains("version = '2.20'"));
+        let modern = format!("{}<Form version='2.22'/>", " ".repeat(9000));
+        assert!(is_xml_2_22_form(modern.as_bytes()));
+        assert!(!is_xml_2_21_form(
+            b"<!-- <Form version='2.21'> --><Form version='2.20'/>"
+        ));
+    }
 
     #[test]
     fn conversion_preserves_inline_table_and_data_path() {

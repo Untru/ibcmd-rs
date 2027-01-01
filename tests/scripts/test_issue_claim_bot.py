@@ -253,6 +253,13 @@ class Commands(unittest.TestCase):
         self.assertEqual(bot.run(f.e,f),"success")
         self.assertEqual(f.state.status,"In review")
 
+    def test_review_accepts_links_from_before_the_repository_moved(self):
+        f=Fake(event("/review https://github.com/Untru/ibcmd-rs/pull/123"), initial(assignees=("outsider",),status="In progress"))
+        f.pr=pull(body="Refs https://github.com/Untru/ibcmd-rs/issues/10")
+        self.assertEqual(bot.REPOSITORY,"1c-neurofish/ibcmd-rs")
+        self.assertEqual(bot.run(f.e,f),"success")
+        self.assertEqual(f.state.status,"In review")
+
     def test_pr_closed_during_tracking_never_acknowledges_review_success(self):
         f=Fake(event("/review #123"),initial(assignees=("outsider",),status="In progress"))
         def close_pr(api,field):api.pr=pull(state="closed")

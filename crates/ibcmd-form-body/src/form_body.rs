@@ -49,7 +49,7 @@ use ibcmd_1c_vocab::{
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::dcs::{DcsConditionalAppearance, DcsFilter, DcsOrder};
 use ibcmd_form_schema::{
-    FORM_DECORATION_HEADER_XML_ORDER, FORM_EXTENDED_TOOLTIP_XML_ORDER,
+    AfterSlot, FORM_DECORATION_HEADER_XML_ORDER, FORM_EXTENDED_TOOLTIP_XML_ORDER,
     FORM_FIELD_HEADER_PICTURE_XML_ORDER, FORM_INPUT_FIELD_BUTTON_XML_ORDER,
     FORM_INPUT_FIELD_TAIL_XML_ORDER, FORM_LABEL_DECORATION_ALIGNMENT_TAIL_XML_ORDER,
     FORM_LABEL_DECORATION_GEOMETRY_XML_ORDER, FORM_LABEL_DECORATION_VISUAL_TAIL_XML_ORDER,
@@ -62,17 +62,17 @@ use ibcmd_form_schema::{
     FormChildItemAlignment, FormChildItemDisplayImportanceSchema,
     FormChildItemEventCollectionSchema, FormChildItemShowTitleSchema,
     FormChildItemUserVisibleSchema, FormChildItemVisibleSchema, FormColumnGroupSchema,
-    FormCommandBarSchema, FormCommandCurrentRowUse, FormCommandInterfaceContainerOwner,
-    FormCommandInterfaceContainerSchema, FormCommandInterfaceItemSchema,
-    FormCommandInterfaceVisibilitySchema, FormCommandSchema, FormConditionalGroupSchema,
-    FormConditionalTableSchema, FormContainerReadOnlySchema, FormControlBorder,
-    FormControlBorderSchema, FormControlBorderStyle, FormDecorationHeaderSchema,
+    FormCommandActionCallType, FormCommandBarSchema, FormCommandCurrentRowUse,
+    FormCommandInterfaceContainerOwner, FormCommandInterfaceContainerSchema,
+    FormCommandInterfaceItemSchema, FormCommandInterfaceVisibilitySchema, FormCommandSchema,
+    FormConditionalGroupSchema, FormConditionalTableSchema, FormContainerReadOnlySchema,
+    FormControlBorder, FormControlBorderSchema, FormControlBorderStyle, FormDecorationHeaderSchema,
     FormDecorationHeaderXmlProperty, FormExtendedTooltipSchema, FormExtendedTooltipXmlProperty,
     FormFieldGroupHorizontalAlign, FormFieldHeaderPictureSchema, FormFieldHeaderPictureXmlProperty,
     FormFieldSchema, FormFieldTitleLocationSchema, FormFieldTopLevelSlot as FieldSlot,
     FormFieldVerticalAlign, FormFixingInTable, FormGroupAssociatedTableElementSchema,
-    FormInputFieldExtendedOptionSlot as InputFieldSlot, FormInputFieldTailXmlProperty,
-    FormInputFieldXmlProperty, FormLabelDecorationAlignment,
+    FormHandlerSlots, FormInputFieldExtendedOptionSlot as InputFieldSlot,
+    FormInputFieldTailXmlProperty, FormInputFieldXmlProperty, FormLabelDecorationAlignment,
     FormLabelDecorationAlignmentTailXmlProperty, FormLabelDecorationGeometry,
     FormLabelDecorationGeometryXmlProperty, FormLabelDecorationSchema,
     FormLabelDecorationVisualTail, FormLabelDecorationVisualTailXmlProperty,
@@ -122,7 +122,7 @@ use ibcmd_schema::{
     bundled_writer_rules, form_choice_parameter_cluster_order,
     form_text_document_context_menu_owner_fields, parse_form_choice_list,
     parse_form_choice_parameter_links_with_optional_mirror as parse_schema_form_choice_parameter_links_with_optional_mirror,
-    parse_form_choice_parameters,
+    parse_form_choice_parameters_with_platform_values,
     parse_form_text_document_context_menu as parse_schema_form_text_document_context_menu,
     parse_generated_metadata_owner, parse_metadata_data_path,
 };
@@ -992,6 +992,13 @@ fn extract_form_body_xml_from_body_detailed_single(
             &mut diagnostics,
         );
     }
+    for attribute in &attributes {
+        if let Some(FormDesignTimeSettings::UnsupportedChart { diagnostic, .. }) =
+            &attribute.design_time_settings
+        {
+            diagnostics.push(diagnostic.as_ref().clone());
+        }
+    }
     diagnostics.sort_by(|left, right| {
         (
             left.form_item_id.as_str(),
@@ -1118,7 +1125,7 @@ fn extract_form_body_xml_from_body_detailed_single(
 /// keeps the identifier (ИТК x3: `OnHover` 21 bindings and
 /// `OnSelectedRowsSetChange` 3, every one by uuid in the 8.3.27.2214 dumps
 /// and by name in the 8.5.1.1529 ones; fixture `form_events`).
-const V85_ONLY_EVENTS: [(&str, &str); 2] = [
+pub const V85_ONLY_EVENTS: [(&str, &str); 2] = [
     ("OnHover", "c676f87f-6c33-4dba-aad8-0526726d1bcf"),
     (
         "OnSelectedRowsSetChange",
@@ -1484,8 +1491,8 @@ pub(super) fn collect_opaque_choice_parameters_diagnostics(
                 cluster.parameters()
             {
                 diagnostics.push(FormSourceAssetDiagnostic {
-                    code: "source_asset.form.choice_parameters.opaque_omitted",
-                    classification: "opaque_property_omitted",
+                    code: "source_asset.form.choice_parameters.opaque_rejected",
+                    classification: "opaque_property_rejected",
                     parse_error_class: None,
                     property: "ChoiceParameters",
                     property_profile: "input_field_extended_options",
@@ -1620,9 +1627,9 @@ pub(super) use ibcmd_format_schema::form_commands::{
 pub struct FormBodyEvent {
     pub name: String,
     pub handler: String,
-    /// The call type of the handler on an adopted form (`Before`, `After` or
-    /// `Override`), `None` where the writer spells no `callType`
-    /// (`form_extension::FormAdoption::mark`).
+    /// The binding's own trailer code. A bare handler pair has none.
+    pub stored_code: Option<u8>,
+    /// Only adopted forms spell the stored type in XML.
     pub call_type: Option<&'static str>,
 }
 
@@ -1647,6 +1654,15 @@ pub enum FormSpreadsheetDocumentSettings {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
+pub enum FormDesignTimeSettings {
+    Xml(String),
+    UnsupportedChart {
+        reason: &'static str,
+        diagnostic: Box<FormSourceAssetDiagnostic>,
+    },
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FormAttribute {
     pub id: String,
     pub name: String,
@@ -1666,7 +1682,7 @@ pub struct FormAttribute {
     pub functional_options: Vec<String>,
     pub settings: Option<FormDynamicListSettings>,
     pub spreadsheet_document_settings: Option<FormSpreadsheetDocumentSettings>,
-    pub design_time_settings: Option<String>,
+    pub design_time_settings: Option<FormDesignTimeSettings>,
     pub type_description_settings: Option<Vec<ConstantValueType>>,
     /// The field-map ids of a dynamic list whose field name is outside the
     /// list's resolvable-field universe. The platform marks a path onto one of
@@ -1954,16 +1970,14 @@ pub struct FormCommand {
     pub(super) picture_transparent_pixel: Option<(i64, i64)>,
     pub(super) shortcut: Option<String>,
     pub(super) use_rights: Option<FormRightsSetting>,
-    pub(super) action: String,
-    pub(super) extra_actions: Vec<String>,
-    pub(super) stored_action_call_type: Option<&'static str>,
+    pub(super) slots: FormHandlerSlots<String>,
+    /// Extra bindings in unmeasured layouts remain untyped.
+    pub(super) trailing_actions: Vec<String>,
     pub(super) representation: Option<&'static str>,
     pub(super) functional_options: Vec<String>,
     pub(super) modifies_saved_data: Option<bool>,
     pub(super) current_row_use: Option<FormCommandCurrentRowProperties>,
-    /// The call type of the handler on an adopted form, `None` where the
-    /// writer spells no `callType` (`form_extension::FormAdoption::mark`).
-    pub(super) call_type: Option<&'static str>,
+    pub(super) spells_call_types: bool,
 }
 
 impl FormCommand {
@@ -1979,15 +1993,27 @@ impl FormCommand {
             picture_transparent_pixel: None,
             shortcut: None,
             use_rights: None,
-            action: String::new(),
-            extra_actions: Vec::new(),
-            stored_action_call_type: None,
+            slots: FormHandlerSlots::default(),
+            trailing_actions: Vec::new(),
             representation: None,
             functional_options: Vec::new(),
             modifies_saved_data: None,
             current_row_use: None,
-            call_type: None,
+            spells_call_types: false,
         }
+    }
+
+    fn action_elements(&self) -> Vec<(Option<&'static str>, &str)> {
+        self.slots
+            .exported_actions(self.spells_call_types)
+            .into_iter()
+            .map(|(mode, handler)| (mode.map(FormCommandActionCallType::xml_name), handler))
+            .chain(
+                self.trailing_actions
+                    .iter()
+                    .map(|handler| (None, handler.as_str())),
+            )
+            .collect()
     }
 }
 
@@ -2470,21 +2496,6 @@ pub(super) enum CanonicalFormChoiceParameters {
     },
 }
 
-impl CanonicalFormChoiceParameters {
-    pub(super) fn should_emit(&self) -> bool {
-        matches!(self, Self::Typed { parameters, .. } if !parameters.is_empty())
-    }
-
-    /// MSSQL source-parity extraction keeps undecoded same-profile payloads non-emitting.
-    /// Direct validation and formatting remain fail-closed through `items()`.
-    pub(super) fn is_non_emitting(&self) -> bool {
-        match self {
-            Self::Absent | Self::Empty { .. } | Self::OpaqueSameProfile { .. } => true,
-            Self::Typed { parameters, .. } => parameters.is_empty(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(super) struct OpaqueFormChoiceParameterClusterValue {
     pub(super) raw: String,
@@ -2521,6 +2532,10 @@ pub enum FormSchemaWriteError {
     WriterRule(WriterRuleLookupError),
     CanonicalDcs(CanonicalDcsSettingsAdapterError),
     DcsSettingsChildren(DcsSettingsChildrenError),
+    UnsupportedChartSettings {
+        attribute: String,
+        reason: &'static str,
+    },
     UnsupportedSpreadsheetDocumentSettings {
         attribute: String,
         diagnostic: ibcmd_moxel::MxlDiagnostic,
@@ -2548,6 +2563,10 @@ pub enum FormSchemaWriteError {
     /// re-wrapped on a guess.
     UnexpectedAvailableTypesBlockShape,
     ChoiceParametersEmit(FormChoiceParametersEmitError),
+    ChoiceParameterCollection {
+        names: Vec<String>,
+        error: FormChoiceParametersEmitError,
+    },
     OpaqueDcsOrder {
         reason: &'static str,
     },
@@ -2658,15 +2677,7 @@ fn validate_form_choice_list_writer_rules(
                     });
                 }
             }
-            match cluster.parameters() {
-                CanonicalFormChoiceParameters::Empty { .. }
-                | CanonicalFormChoiceParameters::Typed { .. } => {
-                    verified_form_choice_parameters_policy().map(|_| ())?
-                }
-                // Opaque values remain intentionally non-emitting and diagnostic-only.
-                CanonicalFormChoiceParameters::Absent
-                | CanonicalFormChoiceParameters::OpaqueSameProfile { .. } => {}
-            }
+            validate_canonical_form_choice_parameters(cluster.parameters())?;
         }
         for child in &item.child_items {
             visit(child)?;
@@ -2753,7 +2764,7 @@ fn preflight_form_writer_paths_with_dcs_profiles(
     target_profile: &ProfileId,
 ) -> Result<(), FormSchemaWriteError> {
     for attribute in attributes {
-        validate_form_spreadsheet_document_settings(attribute)?;
+        validate_form_embedded_settings(attribute)?;
     }
     validate_form_writer_policy_availability_trees(child_items, auto_command_bar_child_items)?;
     preflight_form_choice_parameter_writer_paths(child_items)?;
@@ -2860,14 +2871,13 @@ pub(super) fn validate_canonical_form_choice_list(
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn validate_canonical_form_choice_parameters(
     value: &CanonicalFormChoiceParameters,
 ) -> Result<(), FormSchemaWriteError> {
     match value {
         CanonicalFormChoiceParameters::Absent => Ok(()),
-        CanonicalFormChoiceParameters::OpaqueSameProfile { slot, .. } => {
-            Err(FormSchemaWriteError::OpaqueChoiceParameters { slot: *slot })
+        CanonicalFormChoiceParameters::OpaqueSameProfile { slot, raw } => {
+            Err(rejected_choice_parameters(*slot, raw))
         }
         CanonicalFormChoiceParameters::Empty { .. }
         | CanonicalFormChoiceParameters::Typed { .. } => {
@@ -4269,7 +4279,7 @@ fn form_root_event_extension_owns(identifier: &str, write_extension: Option<&str
     ibcmd_format_schema::form_events::form_root_event_extension_owns(identifier, write_extension)
 }
 
-pub(super) fn extract_form_body_events(
+pub fn extract_form_body_events(
     fields: &[&str],
     write_extension: Option<&str>,
 ) -> Vec<FormBodyEvent> {
@@ -4279,11 +4289,12 @@ pub(super) fn extract_form_body_events(
     events
 }
 
+/// Include the code so the same handler can occupy both slots.
 pub(super) fn collect_form_body_events(
     fields: &[&str],
     write_extension: Option<&str>,
     events: &mut Vec<FormBodyEvent>,
-    seen: &mut BTreeSet<(String, String)>,
+    seen: &mut BTreeSet<(String, String, Option<u8>)>,
 ) {
     for field in fields {
         let field = field.trim();
@@ -4293,7 +4304,7 @@ pub(super) fn collect_form_body_events(
         let Some(nested) = split_1c_braced_fields(field, 0) else {
             continue;
         };
-        if is_form_child_item_fields(&nested) {
+        if normalized_form_child_item_tag(&nested).is_some() {
             continue;
         }
         // The whole event block, when the field is one: every handler of every
@@ -4305,13 +4316,14 @@ pub(super) fn collect_form_body_events(
                 else {
                     continue;
                 };
-                if !is_probable_form_event_handler(&binding.handler) {
+                if binding.handler.is_empty() || !is_probable_form_event_handler(&binding.handler) {
                     continue;
                 }
-                if seen.insert((name.clone(), binding.handler.clone())) {
+                if seen.insert((name.clone(), binding.handler.clone(), Some(binding.code))) {
                     events.push(FormBodyEvent {
                         name,
                         handler: binding.handler,
+                        stored_code: Some(binding.code),
                         call_type: None,
                     });
                 }
@@ -4319,7 +4331,7 @@ pub(super) fn collect_form_body_events(
             continue;
         }
         for event in parse_form_body_event_fields(&nested, write_extension) {
-            if seen.insert((event.name.clone(), event.handler.clone())) {
+            if seen.insert((event.name.clone(), event.handler.clone(), None)) {
                 events.push(event);
             }
         }
@@ -4327,12 +4339,10 @@ pub(super) fn collect_form_body_events(
     }
 }
 
-pub(super) fn is_form_child_item_fields(fields: &[&str]) -> bool {
+pub(super) fn normalized_form_child_item_tag(fields: &[&str]) -> Option<&'static str> {
     let revision_fields = normalize_form_item_record_revision(fields);
     let raw_fields = revision_fields.as_deref().unwrap_or(fields);
-    let Some(wrapper) = raw_fields.first().map(|value| value.trim()) else {
-        return false;
-    };
+    let wrapper = raw_fields.first()?.trim();
     // Same normalization the item reader applies, from the same source of
     // truth: a record whose conditional-`UserVisible` prefix shifts the
     // discriminator is still an item record, and answering otherwise here lets
@@ -4347,7 +4357,7 @@ pub(super) fn is_form_child_item_fields(fields: &[&str]) -> bool {
                 .collect::<Vec<_>>()
         });
     let fields = normalized_fields.as_deref().unwrap_or(raw_fields);
-    form_child_item_tag(wrapper, fields).is_some()
+    form_child_item_tag(wrapper, fields)
 }
 
 pub(super) fn parse_form_body_event_fields(
@@ -4377,6 +4387,7 @@ pub(super) fn parse_form_body_event_pair(
     Some(FormBodyEvent {
         name: event,
         handler: handler.to_string(),
+        stored_code: None,
         call_type: None,
     })
 }
@@ -4387,7 +4398,7 @@ pub(super) fn parse_form_event_identifier(field: &str) -> Option<String> {
         .map(|(value, _)| value)
         .unwrap_or_else(|| field.to_string());
     let identifier = identifier.trim();
-    form_event_name_from_identifier(identifier)
+    ibcmd_format_schema::form_events::form_general_event_name_from_identifier(identifier)
         .map(ToOwned::to_owned)
         .or_else(|| is_uuid_text(identifier).then(|| identifier.to_string()))
 }
@@ -5012,7 +5023,9 @@ impl<'a> RawFormAttributeView<'a> {
 pub fn form_attribute_raw_view(field: &str) -> Option<RawFormAttributeView<'_>> {
     let (fields, id, name) = form_attribute_record_head(field)?;
     let pattern = fields.get(5).copied();
-    let settings_bag = fields.get(14).copied();
+    let settings_bag = fields
+        .get(ibcmd_form_schema::InitialFormAttribute::settings_slot(0))
+        .copied();
     Some(RawFormAttributeView {
         fields,
         id,
@@ -5115,6 +5128,18 @@ fn parse_form_attribute_with_dcs_type_index(
         .get(15 + column_count)
         .map(|field| parse_form_reference_list(field, object_refs))
         .unwrap_or_default();
+    let chart = matches!(
+        value_types.as_slice(),
+        [ConstantValueType::Reference { reference }]
+            if reference == FORM_CHART_TYPE_REFERENCE || reference == FORM_GANTT_CHART_TYPE_REFERENCE
+    );
+    // A chart's design follows the declared columns, including any that
+    // the column decoder could not resolve. Never read a column as a bag.
+    let settings_bag = if chart && column_count != 0 {
+        ibcmd_form_schema::InitialFormAttribute::from_raw(&fields).map(|record| record.settings)
+    } else {
+        settings_bag
+    };
     let settings = settings_bag.and_then(|field| {
         parse_form_dynamic_list_settings_with_dcs_type_index(field, object_refs, dcs_type_index)
     });
@@ -5128,6 +5153,44 @@ fn parse_form_attribute_with_dcs_type_index(
             .or_else(|| parse_form_flowchart_settings_xml(field, &value_types, object_refs, 3))
             .or_else(|| parse_form_planner_settings_xml(field, &value_types, object_refs, 3))
     });
+    let design_time_settings = match design_time_settings {
+        Some(xml) => Some(FormDesignTimeSettings::Xml(xml)),
+        None if chart
+            && settings_bag.is_none_or(|field| {
+                form_chart_compact(field) != ibcmd_form_schema::EMPTY_CHART_SETTINGS
+            }) =>
+        {
+            let (raw, class, reason) = match settings_bag {
+                Some(bag) => (
+                    bag,
+                    "unsupported_chart_settings",
+                    "cannot decode the non-empty chart settings record",
+                ),
+                None => (
+                    field,
+                    "missing_chart_settings_bag",
+                    "cannot locate chart settings after declared columns",
+                ),
+            };
+            let diagnostic = FormSourceAssetDiagnostic {
+                code: "source_asset.form.chart_settings.opaque_rejected",
+                classification: "opaque_property_rejected",
+                parse_error_class: Some(class),
+                property: "Settings",
+                property_profile: "chart_attribute",
+                property_slot: ibcmd_form_schema::InitialFormAttribute::settings_slot(column_count),
+                form_item_id: name.clone(),
+                form_item_tag: "Attribute",
+                raw_length: raw.len(),
+                raw_sha256: format!("{:x}", Sha256::digest(raw.as_bytes())),
+            };
+            Some(FormDesignTimeSettings::UnsupportedChart {
+                reason,
+                diagnostic: Box::new(diagnostic),
+            })
+        }
+        None => None,
+    };
     let mut use_always = parse_form_attribute_direct_use_always(
         &name,
         id,
@@ -5168,7 +5231,7 @@ fn parse_form_attribute_with_dcs_type_index(
         }
     }
     use_always.sort();
-    let type_description_settings = fields.get(14).and_then(|field| {
+    let type_description_settings = settings_bag.and_then(|field| {
         parse_form_type_description_settings(field, type_index, extension_export)
     });
     // The same resolvable-field universe `<UseAlways>` is measured against,
@@ -9953,9 +10016,15 @@ pub fn parse_form_spreadsheet_document_settings(
     extract_moxel_document_inner_xml(&document_xml).map(FormSpreadsheetDocumentSettings::Xml)
 }
 
-fn validate_form_spreadsheet_document_settings(
-    attribute: &FormAttribute,
-) -> Result<(), FormSchemaWriteError> {
+fn validate_form_embedded_settings(attribute: &FormAttribute) -> Result<(), FormSchemaWriteError> {
+    if let Some(FormDesignTimeSettings::UnsupportedChart { reason, .. }) =
+        &attribute.design_time_settings
+    {
+        return Err(FormSchemaWriteError::UnsupportedChartSettings {
+            attribute: attribute.name.clone(),
+            reason,
+        });
+    }
     if let Some(FormSpreadsheetDocumentSettings::Unsupported { diagnostic }) =
         &attribute.spreadsheet_document_settings
     {
@@ -11183,31 +11252,55 @@ fn parse_form_command_members(
         .trim()
         .parse::<u8>()
         .ok();
-    let measured_layout =
-        fields.first()?.trim().parse::<u8>() == Ok(9) && action_bytes == action_token.len();
-    let stored_action_call_type = match (primary_code, action.is_empty(), count) {
-        (Some(crate::form_extension::CHANGE_AND_VALIDATE), false, 0) => Some(crate::CALL_TYPES[3]),
-        (Some(2), false, 0) if measured_layout => Some(crate::CALL_TYPES[2]),
-        (Some(0), true, 1) if measured_layout => {
-            // The schema has verified that the sole later binding ends with
-            // code 1. Its handler must consume the entire quoted token.
-            let token = fields.get(start)?.trim();
+    let mut measured_layout = fields.first()?.trim().parse::<u8>() == Ok(9)
+        && action_bytes == action_token.len()
+        && count <= 1
+        && matches!(primary_code, Some(0 | 2 | 3))
+        && (!action.is_empty() || primary_code == Some(0));
+    let mut later = (0..count)
+        .filter_map(|index| {
+            let token = fields.get(start + index * 2)?.trim();
             let (handler, bytes) = parse_1c_quoted_string_with_len(token)?;
-            (!handler.is_empty() && bytes == token.len()).then_some(crate::CALL_TYPES[1])
-        }
-        _ => None,
-    };
-    let mut extra_actions = (0..count)
-        .filter_map(|index| fields.get(start + index * 2))
-        .filter_map(|field| parse_1c_quoted_string_with_len(field.trim()))
-        .map(|(handler, _)| handler)
-        .filter(|handler| !handler.is_empty())
+            measured_layout &= bytes == token.len();
+            Some(handler)
+        })
         .collect::<Vec<_>>();
-    // The platform publishes the first extra binding when the primary slot is empty.
-    let action = if action.is_empty() && !extra_actions.is_empty() {
-        extra_actions.remove(0)
+    measured_layout &= later.len() == count;
+    let primary_call_type = match primary_code {
+        Some(3) if measured_layout || (count == 0 && !action.is_empty()) => {
+            FormCommandActionCallType::ChangeAndValidate
+        }
+        Some(2) if measured_layout => FormCommandActionCallType::Override,
+        _ => FormCommandActionCallType::Before,
+    };
+    // Revision 11 templates and longer records retain the previous fallback.
+    let (slots, trailing_actions) = if measured_layout {
+        let after = match later.pop() {
+            None => AfterSlot::Absent,
+            // The `"",0` pair of a cleared `After` slot.
+            Some(handler) if handler.is_empty() => AfterSlot::Cleared,
+            Some(handler) => AfterSlot::Handler(handler),
+        };
+        (
+            FormHandlerSlots::from_record(
+                (!action.is_empty()).then_some((primary_call_type, action)),
+                after,
+            ),
+            Vec::new(),
+        )
     } else {
-        action
+        later.retain(|handler| !handler.is_empty());
+        let primary = if action.is_empty() && !later.is_empty() {
+            later.remove(0)
+        } else {
+            action
+        };
+        (
+            FormHandlerSlots::without_after(
+                (!primary.is_empty()).then_some((primary_call_type, primary)),
+            ),
+            later,
+        )
     };
     if id.is_empty() || name.is_empty() {
         return None;
@@ -11267,10 +11360,9 @@ fn parse_form_command_members(
             .get(FormCommandSchema::USE_RIGHTS_SLOT)
             .and_then(|field| parse_form_rights_setting(field, object_refs))
             .flatten(),
-        action,
-        extra_actions,
-        stored_action_call_type,
-        call_type: None,
+        slots,
+        trailing_actions,
+        spells_call_types: false,
         representation: parse_form_command_representation(fields.get(9).copied()),
         functional_options: fields
             .get(12)
@@ -19965,16 +20057,19 @@ pub(super) fn parse_form_input_field_choice_parameters(
     type_index_collisions: &BTreeSet<String>,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FormChoiceParameters> {
-    let parameters = parse_form_choice_parameters(field, |type_id, value_id| {
-        parse_form_choice_parameter_design_time_reference(
-            type_id,
-            value_id,
-            type_index,
-            type_index_collisions,
-            object_refs,
-        )
-    })?;
-    Some(parameters)
+    parse_form_choice_parameters_with_platform_values(
+        field,
+        |type_id, value_id| {
+            parse_form_choice_parameter_design_time_reference(
+                type_id,
+                value_id,
+                type_index,
+                type_index_collisions,
+                object_refs,
+            )
+        },
+        form_choice_list_design_time_platform_value,
+    )
 }
 
 /// The name a choice-parameter design-time reference carries, or -- when the
@@ -22615,10 +22710,10 @@ fn form_table_event_collection_is_valid(field: &str) -> bool {
     else {
         return false;
     };
-    count
-        .checked_mul(5)
-        .and_then(|event_fields| event_fields.checked_add(3))
-        == Some(fields.len())
+    if count == 0 {
+        return fields.len() == 3;
+    }
+    ibcmd_form_schema::FormEventCollectionSchema::stored(&fields, crate::CALL_TYPES.len()).is_some()
 }
 
 fn form_table_child_owner_section_starts_at(fields: &[&str], index: usize) -> bool {
@@ -22660,15 +22755,7 @@ fn extend_joint_form_excluded_commands(
 }
 
 fn map_form_table_excluded_commands(schema: FormTableSchema, uuids: &[&str]) -> Vec<&'static str> {
-    let mut commands = map_known_form_excluded_commands(uuids, |uuid| {
-        form_table_excluded_command_name(schema, uuid)
-    });
-    for &(group_uuids, group_names) in
-        ibcmd_format_schema::form_commands::FORM_TABLE_SETTINGS_JOINT_EXCLUDED_GROUPS
-    {
-        extend_joint_form_excluded_commands(&mut commands, uuids, group_uuids, group_names);
-    }
-    commands
+    map_known_form_excluded_commands(uuids, |uuid| form_table_excluded_command_name(schema, uuid))
 }
 
 /// The commands a dynamic list has only while its row set is changeable.
@@ -22906,7 +22993,7 @@ fn form_conditional_table_schema(
 /// positional reading of the record has to be taken with it removed. This is
 /// the single place that decides whether a record carries one: the reader that
 /// builds the item (`parse_form_child_item_fields`) and the recognizer that
-/// merely asks whether a nested record *is* an item (`is_form_child_item_fields`)
+/// merely asks whether a nested record *is* an item (`normalized_form_child_item_tag`)
 /// must not be able to disagree about it.
 ///
 /// They did disagree: the recognizer read the discriminator at its unshifted
@@ -23623,7 +23710,9 @@ fn parse_form_extended_tooltip_option_events(fields: &[&str]) -> Option<Vec<Form
         return Some(Vec::new());
     }
     let events = parse_form_child_item_event_record(fields, true);
-    (events.len() == count).then_some(events)
+    (events.len() == count
+        || (!events.is_empty() && events.iter().all(|e| e.stored_code.is_some())))
+    .then_some(events)
 }
 
 /// The leading member of a braced value, as its split would trim it, and the
@@ -23760,7 +23849,8 @@ pub(super) fn parse_form_child_item_extended_tooltip(
                 .collect::<Vec<_>>()
         });
         let nested = normalized.as_deref().unwrap_or(&raw_nested);
-        if nested.get(5).map(|value| value.trim()) == Some("1") {
+        let discriminator = nested.get(5).map(|value| value.trim());
+        if discriminator == Some("1") {
             return None;
         }
         let identity = split_1c_braced_fields(nested.get(1)?.trim(), 0)?;
@@ -23802,10 +23892,10 @@ pub(super) fn parse_form_child_item_extended_tooltip(
         else {
             return Some(tooltip);
         };
-        let Some(schema) = FormExtendedTooltipSchema::from_raw_layout(
+        let Some(schema) = FormExtendedTooltipSchema::from_stored_layout(
             nested.first()?.trim(),
             nested.len(),
-            nested.get(5).map(|field| field.trim()),
+            discriminator,
             &options,
             &title,
             &event_fields,
@@ -24466,7 +24556,7 @@ fn parse_form_schema_backed_event_record(
     else {
         return Vec::new();
     };
-    if fields.len() < 1 + count * 2 + 2 {
+    if count > fields.len().saturating_sub(3) / 2 {
         return Vec::new();
     }
 
@@ -24482,9 +24572,11 @@ fn parse_form_schema_backed_event_record(
     for event_index in 0..count {
         let event_id = fields[1 + event_index * 2].trim();
         let handler_field = fields[2 + event_index * 2].trim();
-        let Some(name) = schema.event_name(event_id) else {
-            return Vec::new();
-        };
+        // Keep an unrecognized UUID in both primary and later bindings.
+        // The metadata trailer must still match the original identifier.
+        let name = schema
+            .event_name(event_id)
+            .or_else(|| ibcmd_format_schema::form::is_canonical_uuid(event_id).then_some(event_id));
         let Some((handler, consumed)) = parse_1c_quoted_string_with_len(handler_field) else {
             return Vec::new();
         };
@@ -24510,7 +24602,7 @@ fn parse_form_schema_backed_event_record(
             return Vec::new();
         }
 
-        // Each event's metadata group opens `<identifier>,0,<handler count>`.
+        // Each metadata group opens `<identifier>,<code>,<handler count>`.
         // A count above one is followed by that many minus one
         // `<handler>,1` pairs: one event of one item can be bound more than
         // once, and the platform writes an `<Event>` element for every
@@ -24528,10 +24620,15 @@ fn parse_form_schema_backed_event_record(
         // for the empty one only the extra. The single-binding groups of every
         // other item in the corpus are `<id>,0,1` with nothing after them,
         // which is this same shape at count one.
+        let Some(mode) = fields
+            .get(metadata_start + 1)
+            .and_then(|code| code.trim().parse().ok())
+        else {
+            return Vec::new();
+        };
         if !fields
             .get(metadata_start)
             .is_some_and(|field| field.trim().eq_ignore_ascii_case(event_id))
-            || fields.get(metadata_start + 1).map(|field| field.trim()) != Some("0")
         {
             return Vec::new();
         }
@@ -24542,11 +24639,37 @@ fn parse_form_schema_backed_event_record(
         else {
             return Vec::new();
         };
+        if !valid_primary_mode(mode, !handler.is_empty()) {
+            return Vec::new();
+        }
+        if !handler.is_empty() {
+            let Some(name) = name else {
+                return Vec::new();
+            };
+            events.push(FormBodyEvent {
+                name: name.to_string(),
+                handler: handler.to_string(),
+                stored_code: Some(mode),
+                call_type: None,
+            });
+        }
         metadata_start += 3;
-        let mut extra_handlers = Vec::with_capacity(binding_count - 1);
+        let later_start = events.len();
         for _ in 1..binding_count {
             let (Some(handler_field), Some(flag)) =
                 (fields.get(metadata_start), fields.get(metadata_start + 1))
+            else {
+                return Vec::new();
+            };
+            if ibcmd_form_schema::FormEventCollectionSchema::empty_later_handler(
+                handler_field,
+                flag,
+            ) {
+                metadata_start += 2;
+                continue;
+            }
+            let Some(code) =
+                crate::form_extension::later_event_code(mode, flag, events.len() > later_start)
             else {
                 return Vec::new();
             };
@@ -24556,28 +24679,21 @@ fn parse_form_schema_backed_event_record(
             };
             let extra = extra.trim();
             if consumed != handler_field.len()
-                || flag.trim() != "1"
                 || extra.is_empty()
                 || !is_probable_form_event_handler(extra)
             {
                 return Vec::new();
             }
-            extra_handlers.push(extra.to_string());
+            let Some(name) = name else {
+                return Vec::new();
+            };
+            events.push(FormBodyEvent {
+                name: name.to_string(),
+                handler: extra.to_string(),
+                stored_code: Some(code),
+                call_type: None,
+            });
             metadata_start += 2;
-        }
-        if !handler.is_empty() {
-            events.push(FormBodyEvent {
-                name: name.to_string(),
-                handler: handler.to_string(),
-                call_type: None,
-            });
-        }
-        for extra in extra_handlers {
-            events.push(FormBodyEvent {
-                name: name.to_string(),
-                handler: extra,
-                call_type: None,
-            });
         }
     }
     if metadata_start != fields.len() {
@@ -24586,7 +24702,7 @@ fn parse_form_schema_backed_event_record(
     events
 }
 
-pub(super) fn parse_form_child_item_event_fields(
+pub fn parse_form_child_item_event_fields(
     fields: &[&str],
     names_events: bool,
 ) -> Vec<FormBodyEvent> {
@@ -24605,10 +24721,9 @@ pub(super) fn parse_form_child_item_event_fields(
         let Some(nested) = split_1c_braced_fields(field, 0) else {
             continue;
         };
-        let head = parse_form_child_item_event_record(&nested, names_events);
         append_unique_form_body_events(
             &mut events,
-            interleave_form_child_item_event_bindings(&nested, names_events, head),
+            parse_form_child_item_event_record(&nested, names_events),
         );
     }
     for window in fields.windows(2) {
@@ -24629,9 +24744,13 @@ pub(super) fn parse_form_child_item_event_record(
     else {
         return Vec::new();
     };
-    if count == 0 || fields.len() < 1 + count * 2 {
+    if count == 0 || count > fields.len().saturating_sub(1) / 2 {
         return Vec::new();
     }
+    if let Some(events) = parse_child_event_bindings(fields, names_events, count) {
+        return events;
+    }
+    // A partial record supplies only the head pairs, without call types.
     let mut events = Vec::new();
     for item_index in 0..count {
         let event_index = 1 + item_index * 2;
@@ -24649,67 +24768,17 @@ pub(super) fn parse_form_child_item_event_record(
     events
 }
 
-/// The bindings an event collection carries *beyond* the first one of each
-/// event, read from the metadata trailer that follows the head pair list.
-///
-/// One event of one item can be bound more than once, and the platform writes
-/// an `<Event>` element for every binding. The head pair list carries the
-/// first binding of each event -- which is all
-/// [`parse_form_child_item_event_record`] reads -- and the trailer carries the
-/// rest: `<identifier>,<primary mode>,<binding count>` followed by that
-/// count minus one `<handler>,1` pairs. Code 3 carries an explicit
-/// ChangeAndValidate handler and at most one After handler.
-///
-/// Evidence, ERP УХ 3.3.3.3
-/// `Catalogs/НастройкиРаспределенияЗатратМСФО/Forms/ФормаЭлемента`, whose
-/// items carry 26 such extra bindings and whose dynamic-list table
-/// `КомпоновщикБазыРаспределенияНастройкиОтбор` states the whole shape at
-/// once: three head pairs -- `Выбор`, an *empty* `OnStartEdit` handler and
-/// `ПриИзменении` -- and three trailer groups, each
-/// `<id>,0,2,"Расш1_…После",1`. The platform writes five elements: the two
-/// non-empty head handlers each followed by their own extra, and for the empty
-/// head only the extra. Every single-binding collection of the corpus spells
-/// the same trailer at count one, `<id>,0,1`, with nothing after it.
-fn interleave_form_child_item_event_bindings(
-    fields: &[&str],
-    names_events: bool,
-    head: Vec<FormBodyEvent>,
-) -> Vec<FormBodyEvent> {
-    let Some(extra) = parse_form_child_item_event_extra_bindings(fields, names_events) else {
-        return head;
-    };
-    if extra.iter().all(Vec::is_empty) {
-        return head;
-    }
-    // `head` holds one entry per *bound* event, in the order of the pair list,
-    // while `extra` is indexed by that list: an entry whose head handler is
-    // empty contributes nothing to `head` but can still carry extras.
-    let mut head = head.into_iter().peekable();
-    let mut events = Vec::new();
-    for (event_index, extras) in extra.into_iter().enumerate() {
-        if let Some(bound) = head.peek()
-            && fields
-                .get(2 + event_index * 2)
-                .and_then(|field| parse_1c_quoted_string_with_len(field.trim()))
-                .is_some_and(|(handler, _)| handler.trim() == bound.handler)
-            && let Some(bound) = head.next()
-        {
-            events.push(bound);
-        }
-        events.extend(extras);
-    }
-    events.extend(head);
-    events
+fn valid_primary_mode(mode: u8, bound: bool) -> bool {
+    mode == 0 || (bound && usize::from(mode) < crate::CALL_TYPES.len())
 }
 
-fn parse_form_child_item_event_extra_bindings(
+/// Walk the trailer in lockstep with the head pairs. An empty head
+/// still consumes its own metadata and may have an After binding.
+fn parse_child_event_bindings(
     fields: &[&str],
     names_events: bool,
-) -> Option<Vec<Vec<FormBodyEvent>>> {
-    let count = fields
-        .first()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|count| *count > 0)?;
+    count: usize,
+) -> Option<Vec<FormBodyEvent>> {
     let trailer_start = 1 + count * 2;
     if fields.len() < trailer_start + 2
         || fields[trailer_start].trim() != "1"
@@ -24725,7 +24794,6 @@ fn parse_form_child_item_event_extra_bindings(
         if !fields
             .get(index)
             .is_some_and(|field| field.trim().eq_ignore_ascii_case(event_id))
-            || !matches!(primary_mode, 0 | crate::form_extension::CHANGE_AND_VALIDATE)
         {
             return None;
         }
@@ -24733,48 +24801,60 @@ fn parse_form_child_item_event_extra_bindings(
             .get(index + 2)
             .and_then(|field| field.trim().parse::<usize>().ok())
             .filter(|bindings| *bindings >= 1)?;
-        if primary_mode == crate::form_extension::CHANGE_AND_VALIDATE
-            && (binding_count > 2
-                || parse_form_child_item_event_pair(
-                    event_id,
-                    fields[2 + event_index * 2],
-                    names_events,
-                )
-                .is_none())
-        {
+        let head =
+            parse_form_child_item_event_pair(event_id, fields[2 + event_index * 2], names_events);
+        if !valid_primary_mode(primary_mode, head.is_some()) {
             return None;
         }
+        if let Some(mut event) = head {
+            event.stored_code = Some(primary_mode);
+            events.push(event);
+        }
         index += 3;
-        let mut bound = Vec::with_capacity(binding_count - 1);
+        let later_start = events.len();
         for _ in 1..binding_count {
             let (Some(handler_field), Some(flag)) = (fields.get(index), fields.get(index + 1))
             else {
                 return None;
             };
-            if flag.trim() != "1" {
-                return None;
-            }
-            bound.push(parse_form_child_item_event_pair(
-                fields[1 + event_index * 2],
+            if ibcmd_form_schema::FormEventCollectionSchema::empty_later_handler(
                 handler_field,
-                names_events,
-            )?);
+                flag,
+            ) {
+                index += 2;
+                continue;
+            }
+            let code = crate::form_extension::later_event_code(
+                primary_mode,
+                flag,
+                events.len() > later_start,
+            )?;
+            let mut event =
+                parse_form_child_item_event_pair(event_id, handler_field, names_events)?;
+            event.stored_code = Some(code);
+            events.push(event);
             index += 2;
         }
-        events.push(bound);
     }
     (index == fields.len()).then_some(events)
 }
 
+/// The same block can be visible through more than one reader. Only
+/// deduplicate across sources, never within a single ordered block.
 pub(super) fn append_unique_form_body_events(
     target: &mut Vec<FormBodyEvent>,
     extra: Vec<FormBodyEvent>,
 ) {
+    let prior = target.len();
     for event in extra {
-        if target
-            .iter()
-            .any(|existing| existing.name == event.name && existing.handler == event.handler)
-        {
+        if let Some(existing) = target[..prior].iter_mut().find(|existing| {
+            existing.name == event.name
+                && existing.handler == event.handler
+                && (existing.stored_code == event.stored_code
+                    || existing.stored_code.is_none()
+                    || event.stored_code.is_none())
+        }) {
+            existing.stored_code = existing.stored_code.or(event.stored_code);
             continue;
         }
         target.push(event);
@@ -24800,10 +24880,9 @@ pub(super) fn collect_form_nested_child_item_event_records(
         let Some(nested) = split_1c_braced_fields(field, 0) else {
             continue;
         };
-        let head = parse_form_child_item_event_record(&nested, NAMES_EVENTS);
         append_unique_form_body_events(
             events,
-            interleave_form_child_item_event_bindings(&nested, NAMES_EVENTS, head),
+            parse_form_child_item_event_record(&nested, NAMES_EVENTS),
         );
         collect_form_nested_child_item_event_records(&nested, events);
     }
@@ -24823,6 +24902,7 @@ pub(super) fn parse_form_child_item_event_pair(
     Some(FormBodyEvent {
         name: event,
         handler: handler.to_string(),
+        stored_code: None,
         call_type: None,
     })
 }
@@ -32757,7 +32837,7 @@ fn format_form_body_open_xml_with_dcs_profiles(
             if command_bar.autofill == Some(false) {
                 xml.push_str("\t\t<Autofill>false</Autofill>\r\n");
             }
-            xml.push_str(&format_form_child_items_xml(&command_bar.child_items, 2));
+            xml.push_str(&format_form_child_items_xml(&command_bar.child_items, 2)?);
             xml.push_str("\t</AutoCommandBar>\r\n");
         } else {
             xml.push_str(&format!(
@@ -32779,7 +32859,7 @@ fn format_form_body_open_xml_with_dcs_profiles(
         }
         xml.push_str("\t</Events>\r\n");
     }
-    xml.push_str(&format_form_child_items_xml(child_items, 1));
+    xml.push_str(&format_form_child_items_xml(child_items, 1)?);
     xml.push_str(&format_form_attributes_section_xml_with_dcs_profiles(
         attributes,
         attributes_section,
@@ -32845,18 +32925,11 @@ fn format_form_body_open_xml_with_dcs_profiles(
                 }
                 xml.push_str("\t\t\t</Picture>\r\n");
             }
-            if !command.action.is_empty() {
+            for (call_type, handler) in command.action_elements() {
                 ibcmd_form_schema::append_form_command_action_xml(
                     &mut xml,
-                    &format_form_call_type_attribute(command.call_type),
-                    &escape_xml_text(&command.action),
-                );
-            }
-            for action in &command.extra_actions {
-                ibcmd_form_schema::append_form_command_action_xml(
-                    &mut xml,
-                    "",
-                    &escape_xml_text(action),
+                    &format_form_call_type_attribute(call_type),
+                    &escape_xml_text(handler),
                 );
             }
             if !command.functional_options.is_empty() {
@@ -32917,17 +32990,20 @@ fn format_form_body_open_xml_with_dcs_profiles(
     Ok(xml)
 }
 
-pub fn format_form_child_items_xml(items: &[FormChildItem], indent: usize) -> String {
+pub fn format_form_child_items_xml(
+    items: &[FormChildItem],
+    indent: usize,
+) -> Result<String, FormSchemaWriteError> {
     if items.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let tab = "\t".repeat(indent);
     let mut xml = format!("{tab}<ChildItems>\r\n");
     for item in items {
-        xml.push_str(&format_form_child_item_xml(item, indent + 1, false));
+        xml.push_str(&format_form_child_item_xml(item, indent + 1, false)?);
     }
     xml.push_str(&format!("{tab}</ChildItems>\r\n"));
-    xml
+    Ok(xml)
 }
 
 fn format_form_input_field_button_options_xml(item: &FormChildItem, indent: usize) -> String {
@@ -33945,7 +34021,7 @@ pub(super) fn format_form_child_item_xml(
     item: &FormChildItem,
     indent: usize,
     table_addition_child: bool,
-) -> String {
+) -> Result<String, FormSchemaWriteError> {
     if item.tag == "ContextMenu" {
         return format_form_context_menu_xml(item, indent);
     }
@@ -33955,11 +34031,11 @@ pub(super) fn format_form_child_item_xml(
         .map(|value| format!(" DisplayImportance=\"{}\"", escape_xml_text(value)))
         .unwrap_or_default();
     if item.tag == "AutoCommandBar" && item.auto_command_bar_empty_element {
-        return format!(
-            "{tab}<AutoCommandBar name=\"{}\" id=\"{}\"{display_importance}/>\r\n",
-            escape_xml_text(&item.name),
-            escape_xml_text(&item.id)
-        );
+        return Ok(empty_form_service_item_xml(
+            item,
+            &tab,
+            Some(&display_importance),
+        ));
     }
     let early_title_for_field = matches!(
         item.tag,
@@ -34011,7 +34087,7 @@ pub(super) fn format_form_child_item_xml(
                     child,
                     indent + 1,
                     false,
-                ));
+                )?);
             } else {
                 direct_regular_children.push(child.clone());
             }
@@ -35640,10 +35716,10 @@ pub(super) fn format_form_child_item_xml(
     // `ChoiceParameterLinks` before `ChoiceList` (1) and `ChoiceListButton` (3) —
     // with no counter-example.
     if let Some(cluster) = &item.choice_parameter_cluster {
-        xml.push_str(
-            &format_form_choice_parameter_cluster_xml(cluster, indent + 1)
-                .expect("ChoiceParameters must pass the Form writer tree typed preflight"),
-        );
+        xml.push_str(&format_form_choice_parameter_cluster_xml(
+            cluster,
+            indent + 1,
+        )?);
     }
     if !item.choice_list.is_empty() {
         let choice_list_xml = format_form_choice_list_xml(&item.choice_list, indent + 1)
@@ -36937,7 +37013,7 @@ pub(super) fn format_form_child_item_xml(
     // there, and none of the 20 writes a `<ChildItems>` element at all.
     if item.tag == "GanttChartField" {
         for child in &direct_regular_children {
-            xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+            xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
     }
     if item.tag != "Table" && !item.events.is_empty() {
@@ -37001,10 +37077,10 @@ pub(super) fn format_form_child_item_xml(
             }
         }
         for child in &context_menu_children {
-            xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+            xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
         for child in &auto_command_bar_children {
-            xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+            xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
         if let Some(extended_tooltip) = &item.extended_tooltip {
             xml.push_str(&format_form_extended_tooltip_xml(
@@ -37013,7 +37089,7 @@ pub(super) fn format_form_child_item_xml(
             ));
         }
         for child in &addition_children {
-            xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+            xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
         if !item.events.is_empty() {
             xml.push_str(&format!("{tab}\t<Events>\r\n"));
@@ -37027,10 +37103,10 @@ pub(super) fn format_form_child_item_xml(
             }
             xml.push_str(&format!("{tab}\t</Events>\r\n"));
         }
-        xml.push_str(&format_form_child_items_xml(&regular_children, indent + 1));
+        xml.push_str(&format_form_child_items_xml(&regular_children, indent + 1)?);
     } else if item.tag.ends_with("Addition") && !is_form_field_direct_service_parent(item.tag) {
         for child in &item.child_items {
-            xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+            xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
     } else if is_form_field_direct_service_parent(item.tag) {
         if !table_addition_child {
@@ -37041,7 +37117,7 @@ pub(super) fn format_form_child_item_xml(
             // `<ChildItems>` element at all.
             if item.tag == "PDFDocumentField" {
                 for child in &direct_regular_children {
-                    xml.push_str(&format_form_child_item_xml(child, indent + 1, false));
+                    xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
                 }
             } else if item.tag == "GanttChartField" {
                 // Already written above, ahead of `<Events>`.
@@ -37049,14 +37125,14 @@ pub(super) fn format_form_child_item_xml(
                 xml.push_str(&format_form_child_items_xml(
                     &direct_regular_children,
                     indent + 1,
-                ));
+                )?);
             }
         }
     } else if !table_addition_child {
-        xml.push_str(&format_form_child_items_xml(&item.child_items, indent + 1));
+        xml.push_str(&format_form_child_items_xml(&item.child_items, indent + 1)?);
     }
     xml.push_str(&format!("{tab}</{}>\r\n", item.tag));
-    xml
+    Ok(xml)
 }
 
 fn format_form_page_properties_xml(item: &FormChildItem, indent: usize) -> String {
@@ -38210,13 +38286,10 @@ pub(super) fn format_form_choice_parameter_cluster_xml(
                 }
             },
             FormChoiceParameterClusterMember::Parameters => {
-                if !cluster.parameters().is_non_emitting() {
-                    debug_assert!(cluster.parameters().should_emit());
-                    xml.push_str(&format_form_choice_parameters_xml(
-                        cluster.parameters(),
-                        indent,
-                    )?);
-                }
+                xml.push_str(&format_form_choice_parameters_xml(
+                    cluster.parameters(),
+                    indent,
+                )?);
             }
             // `AvailableTypes` is last inside the cluster, matching the platform:
             // on the two native items that carry both, `<ChoiceParameters>`
@@ -38236,6 +38309,16 @@ pub(super) fn format_form_choice_parameter_cluster_xml(
     Ok(xml)
 }
 
+fn rejected_choice_parameters(slot: usize, raw: &str) -> FormSchemaWriteError {
+    if raw.len() > ibcmd_schema::MAX_FORM_CHOICE_PARAMETERS_RAW_BYTES {
+        return FormSchemaWriteError::ChoiceParameterCollection {
+            names: ibcmd_schema::form_choice_parameter_names_for_diagnostic(raw),
+            error: FormChoiceParametersEmitError::LimitExceeded("raw collection"),
+        };
+    }
+    FormSchemaWriteError::OpaqueChoiceParameters { slot }
+}
+
 pub(super) fn format_form_choice_parameters_xml(
     parameters: &CanonicalFormChoiceParameters,
     indent: usize,
@@ -38245,10 +38328,19 @@ pub(super) fn format_form_choice_parameters_xml(
             Ok(String::new())
         }
         CanonicalFormChoiceParameters::Typed { parameters, .. } => {
-            emit_form_choice_parameters(parameters, indent).map_err(Into::into)
+            emit_form_choice_parameters(parameters, indent).map_err(|error| {
+                FormSchemaWriteError::ChoiceParameterCollection {
+                    names: parameters
+                        .items()
+                        .iter()
+                        .map(|item| item.name().to_owned())
+                        .collect(),
+                    error,
+                }
+            })
         }
-        CanonicalFormChoiceParameters::OpaqueSameProfile { slot, .. } => {
-            Err(FormSchemaWriteError::OpaqueChoiceParameters { slot: *slot })
+        CanonicalFormChoiceParameters::OpaqueSameProfile { slot, raw } => {
+            Err(rejected_choice_parameters(*slot, raw))
         }
     }
 }
@@ -38273,7 +38365,29 @@ pub(super) fn should_emit_explicit_table_skip_on_input(item: &FormChildItem) -> 
                 && (item.row_picture_data_path.is_some() || item.rows_picture_ref.is_some())))
 }
 
-pub(super) fn format_form_context_menu_xml(item: &FormChildItem, indent: usize) -> String {
+fn empty_form_service_item_xml(
+    item: &FormChildItem,
+    tab: &str,
+    command_bar_importance: Option<&str>,
+) -> String {
+    if let Some(display_importance) = command_bar_importance {
+        return format!(
+            "{tab}<AutoCommandBar name=\"{}\" id=\"{}\"{display_importance}/>\r\n",
+            escape_xml_text(&item.name),
+            escape_xml_text(&item.id)
+        );
+    }
+    format!(
+        "{tab}<ContextMenu name=\"{}\" id=\"{}\"/>\r\n",
+        escape_xml_text(&item.name),
+        escape_xml_text(&item.id)
+    )
+}
+
+pub(super) fn format_form_context_menu_xml(
+    item: &FormChildItem,
+    indent: usize,
+) -> Result<String, FormSchemaWriteError> {
     let tab = "\t".repeat(indent);
     if item.autofill == Some(false) || !item.child_items.is_empty() {
         let mut xml = format!(
@@ -38284,15 +38398,11 @@ pub(super) fn format_form_context_menu_xml(item: &FormChildItem, indent: usize) 
         if item.autofill == Some(false) {
             xml.push_str(&format!("{tab}\t<Autofill>false</Autofill>\r\n"));
         }
-        xml.push_str(&format_form_child_items_xml(&item.child_items, indent + 1));
+        xml.push_str(&format_form_child_items_xml(&item.child_items, indent + 1)?);
         xml.push_str(&format!("{tab}</ContextMenu>\r\n"));
-        xml
+        Ok(xml)
     } else {
-        format!(
-            "{tab}<ContextMenu name=\"{}\" id=\"{}\"/>\r\n",
-            escape_xml_text(&item.name),
-            escape_xml_text(&item.id)
-        )
+        Ok(empty_form_service_item_xml(item, &tab, None))
     }
 }
 
@@ -38365,7 +38475,7 @@ fn format_form_attributes_items_xml_with_dcs_profiles(
 ) -> Result<String, FormSchemaWriteError> {
     let mut xml = String::new();
     for attribute in attributes {
-        validate_form_spreadsheet_document_settings(attribute)?;
+        validate_form_embedded_settings(attribute)?;
         xml.push_str(&format!(
             "\t\t<Attribute name=\"{}\" id=\"{}\">\r\n",
             escape_xml_text(&attribute.name),
@@ -38602,7 +38712,9 @@ fn format_form_attributes_items_xml_with_dcs_profiles(
                 "\t\t\t\t",
             ));
             xml.push_str("\t\t\t</Settings>\r\n");
-        } else if let Some(design_time_settings) = &attribute.design_time_settings {
+        } else if let Some(FormDesignTimeSettings::Xml(design_time_settings)) =
+            &attribute.design_time_settings
+        {
             xml.push_str(design_time_settings);
         } else if let Some(type_description_settings) = &attribute.type_description_settings {
             if type_description_settings.is_empty() {
@@ -40091,8 +40203,8 @@ const FORM_FLOWCHART_UNSTORED_USE_OUTPUT: &str = "Auto";
 
 /// The `<Settings>` block a form attribute of chart type carries.
 ///
-/// A chart-typed form attribute stores its whole design in the same slot 14
-/// every other attribute keeps its settings in, as
+/// A chart attribute stores its design after its declared columns, at
+/// slot 14 plus the column count, as
 /// `{0,1,"Chart",{"#",<chart type uuid>,{11},{74,…}}}`.  Nothing read that
 /// slot for a chart, so the block went unwritten on every chart attribute of
 /// the configuration.
@@ -40238,25 +40350,39 @@ fn parse_form_gantt_chart_settings_xml(
 }
 
 /// The `<Settings xsi:type="d4p1:Chart">` block this exporter writes for a
-/// chart-typed attribute whose member 14 is `field`, at the indent it sits at
+/// chart-typed attribute whose settings bag is `field`, at the indent it sits at
 /// inside `<Attribute>`. The form writer (`compiler::bodies::form_chart`) runs
 /// every chart it builds back through this and refuses one that does not
-/// export to the XML it was built from. No object list is consulted: a style
-/// colour the configuration declares is never written by that writer, and a
-/// dangling one reads back as the `<kind>:<uuid>` it was written from.
+/// export to the XML it was built from.
 pub fn render_form_chart_settings_value(field: &str) -> Option<String> {
+    render_form_chart_settings_value_with_refs(field, &BTreeMap::new())
+}
+
+/// Render with the style items resolved by the form writer.
+pub fn render_form_chart_settings_value_with_refs(
+    field: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> Option<String> {
     let value_types = [ConstantValueType::Reference {
         reference: FORM_CHART_TYPE_REFERENCE.to_string(),
     }];
-    parse_form_chart_settings_xml(field, &value_types, &BTreeMap::new(), 3)
+    parse_form_chart_settings_xml(field, &value_types, object_refs, 3)
 }
 
 /// The Gantt chart's counterpart to `render_form_chart_settings_value`.
 pub fn render_form_gantt_chart_settings_value(field: &str) -> Option<String> {
+    render_form_gantt_chart_settings_value_with_refs(field, &BTreeMap::new())
+}
+
+/// Render with the style items resolved by the form writer.
+pub fn render_form_gantt_chart_settings_value_with_refs(
+    field: &str,
+    object_refs: &BTreeMap<String, String>,
+) -> Option<String> {
     let value_types = [ConstantValueType::Reference {
         reference: FORM_GANTT_CHART_TYPE_REFERENCE.to_string(),
     }];
-    parse_form_gantt_chart_settings_xml(field, &value_types, &BTreeMap::new(), 3)
+    parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, 3)
 }
 
 /// The `{0,{3,0,1,0,<value>,<contentCacheItem>,<autoText>,0}}` record the
@@ -40442,67 +40568,32 @@ fn form_gantt_time_measure(code: &str) -> Option<&'static str> {
 ///
 /// The level record is `{8,<measure>,<interval>,<show>,<line>,<scaleColor>,
 /// <dayFormatRule>,<format>,<labels>,<backColor>,<textColor>,
-/// <showPereodicalLabels>}`. Only `measure` varies over the 20 levels the 19
-/// records carry; every other member holds the same value on all 20 and is
-/// validated as that literal, so a level that differs is refused rather than
-/// published at a guess.
+/// <showPereodicalLabels>}`. Both chart layouts can carry localized formats
+/// and distinguish MonthDay from MonthDayWeekDay.
 fn form_gantt_chart_time_scale_xml(
     field: &str,
     object_refs: &BTreeMap<String, String>,
     indent: usize,
 ) -> Option<String> {
+    use ibcmd_form_schema::FormGanttLevel;
+
     let tab = "\t".repeat(indent);
     let inner = "\t".repeat(indent + 1);
-    let leaf = "\t".repeat(indent + 2);
     let fields = split_1c_braced_fields(field.trim(), 0)?;
-    let level_count: usize = fields.get(2)?.trim().parse().ok()?;
-    if fields.len() != 7 + level_count
-        || level_count == 0
-        || fields.first()?.trim() != "3"
-        || fields.get(1)?.trim() != "0"
-        || fields.get(3 + level_count)?.trim() != "0"
-        || fields.get(6 + level_count)?.trim() != "0"
-    {
-        return None;
-    }
+    let scale = ibcmd_form_schema::FormGanttTimeScale::read(&fields)?;
     let mut xml =
         format!("{tab}<d4p1:timeScale>\r\n{inner}<d4p1:placement>Top</d4p1:placement>\r\n");
-    for offset in 0..level_count {
-        let level = split_1c_braced_fields(fields.get(3 + offset)?.trim(), 0)?;
-        if level.len() != 12
-            || level.first()?.trim() != "8"
-            || level.get(2)?.trim() != "1"
-            || form_chart_compact(level.get(5)?) != "{3,0,{12632256}}"
-            || level.get(6)?.trim() != "3"
-            || form_chart_compact(level.get(7)?) != "{1,0}"
-            || form_chart_compact(level.get(8)?) != "{0,{1,0,0}}"
-            || form_chart_compact(level.get(9)?) != "{3,4,{0}}"
-            || form_chart_compact(level.get(10)?) != "{3,4,{0}}"
-            || level.get(11)?.trim() != "1"
-        {
-            return None;
-        }
-        let measure = form_gantt_time_measure(level.get(1)?)?;
-        xml.push_str(&format!(
-            "{inner}<d4p1:level>\r\n\
-{leaf}<d4p1:measure>{measure}</d4p1:measure>\r\n\
-{leaf}<d4p1:interval>1</d4p1:interval>\r\n\
-{leaf}<d4p1:show>true</d4p1:show>\r\n"
-        ));
-        xml.push_str(&form_chart_line_xml("line", level.get(4)?, indent + 2)?);
-        xml.push_str(&format!(
-            "{leaf}<d4p1:scaleColor>#C0C0C0</d4p1:scaleColor>\r\n\
-{leaf}<d4p1:dayFormatRule>MonthDayWeekDay</d4p1:dayFormatRule>\r\n\
-{leaf}<d4p1:format/>\r\n\
-{leaf}<d4p1:labels>\r\n{leaf}\t<d4p1:ticks>0</d4p1:ticks>\r\n{leaf}</d4p1:labels>\r\n\
-{leaf}<d4p1:backColor>auto</d4p1:backColor>\r\n\
-{leaf}<d4p1:textColor>auto</d4p1:textColor>\r\n\
-{leaf}<d4p1:showPereodicalLabels>true</d4p1:showPereodicalLabels>\r\n\
-{inner}</d4p1:level>\r\n"
-        ));
+    for raw in scale.levels {
+        let level = split_1c_braced_fields(raw.trim(), 0)?;
+        let level = FormGanttLevel::read(&level, form_chart_compact)?;
+        let measure = form_gantt_time_measure(level.measure)?;
+        let values = parse_form_localized_strings_complete(level.format)?;
+        let format = format_form_localized_section("d4p1:format", &values, indent + 2);
+        let line = form_chart_line_xml("line", level.line, indent + 2)?;
+        level.emit(&mut xml, &inner, measure, &line, &format);
     }
-    let back_color = form_chart_color(fields.get(4 + level_count)?, object_refs)?;
-    let text_color = form_chart_color(fields.get(5 + level_count)?, object_refs)?;
+    let back_color = form_chart_color(scale.back_color, object_refs)?;
+    let text_color = form_chart_color(scale.text_color, object_refs)?;
     xml.push_str(&format!(
         "{inner}<d4p1:transparent>false</d4p1:transparent>\r\n\
 {inner}<d4p1:backColor>{back_color}</d4p1:backColor>\r\n\

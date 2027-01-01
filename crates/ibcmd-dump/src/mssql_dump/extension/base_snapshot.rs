@@ -214,6 +214,7 @@ impl BaseCensus {
 pub fn file_active_extension_base_provider(
     db: &mut ibcmd_filedb::FileDb,
 ) -> Result<BaseIndexProvider> {
+    db.require_main_config()?;
     file_active_base_from_headers(db.config_headers("CONFIG")?, |names| {
         Ok(db.config_rows_named("CONFIG", names)?)
     })
@@ -224,6 +225,7 @@ pub fn file_active_extension_base_provider(
 pub fn file_active_extension_base_provider_for_write(
     db: &mut ibcmd_filedb::WriteSession,
 ) -> Result<BaseIndexProvider> {
+    db.require_main_config()?;
     file_active_base_from_headers(db.config_headers("CONFIG")?, |names| {
         Ok(db.config_rows_named("CONFIG", names)?)
     })

@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-REPOSITORY = "Untru/ibcmd-rs"
+REPOSITORY = "1c-neurofish/ibcmd-rs"
 PROJECT_OWNER = "Untru"
 PROJECT_NUMBER = 9
 AGENT_PREFIX = "Claim bot: "
@@ -71,7 +71,7 @@ def command(body):
     value = body.strip()
     if value in ("/claim", "/unclaim"):
         return value[1:], None
-    match = re.fullmatch(r"/review[ \t]+(?:#([1-9][0-9]*)|https://github\.com/(?i:Untru/ibcmd-rs)/pull/([1-9][0-9]*))", value)
+    match = re.fullmatch(r"/review[ \t]+(?:#([1-9][0-9]*)|https://github\.com/(?i:(?:1c-neurofish|Untru)/ibcmd-rs)/pull/([1-9][0-9]*))", value)
     if match and len(value) <= 200:
         return "review", int(match[1] or match[2])
     raise Refusal("Команды: `/claim`, `/unclaim`, `/review #номер_PR`. Одна команда на комментарий.")
@@ -115,7 +115,7 @@ def with_record(agent, req, owner, status, pr):
 
 def validate_pr(pr, req, number):
     reference = re.search(r"(?<![\w/#])#" + str(req.issue) + r"(?![0-9])", pr.get("body") or "")
-    reference = reference or re.search(r"https://github\.com/(?i:Untru/ibcmd-rs)/issues/" + str(req.issue) + r"(?![0-9])", pr.get("body") or "")
+    reference = reference or re.search(r"https://github\.com/(?i:(?:1c-neurofish|Untru)/ibcmd-rs)/issues/" + str(req.issue) + r"(?![0-9])", pr.get("body") or "")
     if (pr.get("number") != number or pr.get("html_url") != f"https://github.com/{REPOSITORY}/pull/{number}"
             or pr.get("state") != "open" or pr.get("draft") is not False
             or pr.get("user", {}).get("login", "").casefold() != req.actor.casefold()
@@ -135,7 +135,7 @@ class GitHub:
         __typename ...on ProjectV2Field{id name dataType}
         ...on ProjectV2SingleSelectField{id name options{id name}}
       }}}}
-      repository(owner:"Untru",name:"ibcmd-rs"){issue(number:$issue){id number url state locked
+      repository(owner:"1c-neurofish",name:"ibcmd-rs"){issue(number:$issue){id number url state locked
         assignees(first:20){pageInfo{hasNextPage} nodes{login}}
         projectItems(first:100,includeArchived:true){pageInfo{hasNextPage} nodes{id isArchived project{id}
           status:fieldValueByName(name:"Status"){__typename ...on ProjectV2ItemFieldSingleSelectValue{name optionId}}

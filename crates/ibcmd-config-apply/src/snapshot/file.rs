@@ -12,6 +12,7 @@ use super::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp};
 /// a semantic snapshot fingerprint alone does not bind application tables.
 #[derive(Clone, Debug)]
 pub struct FileSnapshot {
+    pub storage: ibcmd_filedb::ConfigStorage,
     pub configuration: ConfigurationSnapshot,
     source_identity: String,
     configuration_fingerprint: [u8; 32],
@@ -55,6 +56,7 @@ impl FileSnapshot {
     fn with_configuration(&self, configuration: ConfigurationSnapshot) -> Result<Self> {
         let configuration_fingerprint = configuration.fingerprint()?;
         Ok(Self {
+            storage: self.storage,
             configuration,
             configuration_fingerprint,
             source_identity: self.source_identity.clone(),
@@ -202,6 +204,7 @@ pub fn read_for_cf_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
 /// ordinary stage may be discarded). The whole descriptor and all physical
 /// row groups remain bound exactly as in `read`.
 pub(crate) fn read_physical(session: &mut WriteSession) -> Result<FileSnapshot> {
+    let storage = session.require_main_config()?;
     let source_identity = session.snapshot()?;
     session.validate_table_layouts(&["DBSCHEMA", "SCHEMASTORAGE"])?;
     let active = session
@@ -251,6 +254,7 @@ pub(crate) fn read_physical(session: &mut WriteSession) -> Result<FileSnapshot> 
     };
     let configuration_fingerprint = configuration.fingerprint()?;
     let result = FileSnapshot {
+        storage,
         configuration,
         source_identity,
         configuration_fingerprint,
