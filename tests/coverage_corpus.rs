@@ -4803,3 +4803,81 @@ fn orphan_characteristics_accept_equivalent_text_and_keep_filter_value_outside_i
         }
     }
 }
+
+#[test]
+fn portable_metadata_shortcuts_import_on_file() {
+    let source = coverage_paths::root().join("coverage/8.5.1.1529/combined/native");
+    let relative = "Catalogs/CovCatalogPictureTemplate.xml";
+    let original = fs::read_to_string(source.join(relative)).unwrap();
+    let tiny =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny-source");
+    for (key, expected) in [
+        ("Ctrl+Alt+F", "Ctrl+Alt+F"),
+        ("Cmd+Option+F", "Ctrl+Alt+F"),
+        ("Cmd+Shift+S", "Ctrl+Shift+S"),
+        ("Cmd+P", "Ctrl+P"),
+        ("Cmd+Alt+P", ""),
+    ] {
+        let temp = TempDirectory::new();
+        let input = temp.0.join("input");
+        for item in walkdir::WalkDir::new(&tiny) {
+            let item = item.unwrap();
+            let path = input.join(item.path().strip_prefix(&tiny).unwrap());
+            if item.file_type().is_dir() {
+                fs::create_dir_all(path).unwrap();
+            } else {
+                fs::copy(item.path(), path).unwrap();
+            }
+        }
+        let conf = input.join("Configuration.xml");
+        fs::write(
+            &conf,
+            fs::read_to_string(&conf).unwrap().replace(
+                "</ChildObjects>",
+                "<Catalog>CovCatalogPictureTemplate</Catalog></ChildObjects>",
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(input.join("Catalogs")).unwrap();
+        fs::write(
+            input.join(relative),
+            original.replace("<Shortcut/>", &format!("<Shortcut>{key}</Shortcut>")),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args([
+                "infobase",
+                "create",
+                "--platform=8.5.1.1529",
+                "--locale=en_US",
+            ])
+            .arg(format!("--db-path={}", temp.0.join("db").display()))
+            .arg(format!("--import={}", input.display()))
+            .arg("--apply")
+            .output()
+            .unwrap();
+        if expected.is_empty() {
+            assert!(!output.status.success());
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                diagnostic.contains("invalid command shortcut") && diagnostic.contains(key),
+                "{diagnostic}"
+            );
+            continue;
+        }
+        assert!(output.status.success(), "{key}: {output:?}");
+        let export = temp.0.join("export");
+        let readback = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["infobase", "config", "export", "--platform=8.5.1.1529"])
+            .arg(format!("--db-path={}", temp.0.join("db").display()))
+            .arg(&export)
+            .output()
+            .unwrap();
+        assert!(readback.status.success(), "{readback:?}");
+        let xml = fs::read_to_string(export.join(relative)).unwrap();
+        assert!(
+            xml.contains(&format!("<Shortcut>{expected}</Shortcut>")),
+            "{key}"
+        );
+    }
+}

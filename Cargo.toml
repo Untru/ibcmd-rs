@@ -63,6 +63,7 @@ mssql-live-tests = ["ibcmd-sql/mssql-live-tests", "ibcmd-dump/mssql-live-tests"]
 research-corpus-tests = ["ibcmd-dump/research-corpus-tests"]
 
 [dependencies]
+memchr = "2.8"
 rmcp = { version = "=3.6.0", default-features = false, features = ["server", "transport-io"] }
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
@@ -138,9 +139,6 @@ ibcmd-platform-spec = { path = "crates/ibcmd-platform-spec", features = ["test-f
 # The exporter's probes, for the root's tests of the stored objects, the
 # infobase export and the form writer.
 ibcmd-dump = { path = "crates/ibcmd-dump", features = ["test-fixtures"] }
-# Substring search in tests/platform_oracle_boundary.rs; already in the
-# runtime graph (tiberius, futures-util).
-memchr = "2.8"
 rmcp = { version = "=3.6.0", default-features = false, features = ["client", "transport-child-process"] }
 
 [target.'cfg(unix)'.dependencies]
