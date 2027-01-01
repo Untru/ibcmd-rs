@@ -1,0 +1,607 @@
+//! Compare explicit table properties in the same revision 55 layout used by
+//! export. Revision 54 is comparison-only. Revision 73 keeps its appended tail.
+
+use super::*;
+use ibcmd_form_body::form_body::{OverlayTableBindings, parse_form_child_item_event_fields};
+use ibcmd_form_schema::{FormTableRootPropertyBagKey as RootKey, FormTableXmlProperty as P};
+
+pub(super) struct Bindings<'a> {
+    plain: &'a str,
+    properties: &'a FormXmlBodyProperties,
+    source: Option<&'a dyn MetadataSource>,
+    attributes: &'a BTreeMap<String, String>,
+    names_by_id: BTreeMap<&'a str, &'a str>,
+    stored: std::cell::OnceCell<OverlayTableBindings>,
+    uncertain: BTreeSet<String>,
+}
+
+impl<'a> Bindings<'a> {
+    pub(super) fn new(
+        plain: &'a str,
+        properties: &'a FormXmlBodyProperties,
+        source: Option<&'a dyn MetadataSource>,
+        attributes: &'a BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            plain,
+            properties,
+            source,
+            attributes,
+            names_by_id: properties
+                .attributes
+                .iter()
+                .map(|attribute| (attribute.id.as_str(), attribute.name.as_str()))
+                .collect(),
+            stored: std::cell::OnceCell::new(),
+            uncertain: BTreeSet::new(),
+        }
+    }
+
+    fn stored(&self) -> Result<&OverlayTableBindings> {
+        if let Some(stored) = self.stored.get() {
+            return Ok(stored);
+        }
+        let body = parse_form_body_plain(self.plain)?;
+        Ok(self
+            .stored
+            .get_or_init(|| OverlayTableBindings::from_body(&body, &self.names_by_id)))
+    }
+
+    pub(super) fn warn(&mut self, item: &FormXmlChildItem, property: &str) {
+        self.uncertain
+            .insert(format!("{} {:?}.{}", item.tag, item.name, property));
+    }
+
+    pub(super) fn summary(self) -> Option<String> {
+        (!self.uncertain.is_empty()).then(|| {
+            let properties = self.uncertain.into_iter().collect::<Vec<_>>().join(", ");
+            format!("warning: Form overlay could not verify {properties}")
+        })
+    }
+
+    fn data_path(&self, values: &[&str]) -> Result<Option<String>> {
+        let binding = values[FormTableSchema.data_path_slot()];
+        if let Some(id) = ibcmd_form_body::form_body::parse_exact_form_attribute_binding_id(binding)
+            && let Some(&name) = self.names_by_id.get(id.as_str())
+        {
+            return Ok(Some(name.to_owned()));
+        }
+        Ok(self.stored()?.data_path(values))
+    }
+
+    fn matches_data_path(&self, values: &[&str], name: &str) -> Result<Option<bool>> {
+        let old = values[FormTableSchema.data_path_slot()];
+        if one_c_values_equal_ignoring_ws(old, "{0}") {
+            // No recorded binding to compare against an implicit main attribute.
+            return Ok(None);
+        }
+        if let Some(id) = ibcmd_form_body::form_body::parse_exact_form_attribute_binding_id(old)
+            && name.parse::<i64>().is_ok()
+        {
+            return Ok(Some(id == name));
+        }
+        let known = self.data_path(values)?;
+        if known.as_deref() == Some(name) {
+            return Ok(Some(true));
+        }
+        // A physical path or a fully resolved metadata path is comparable in
+        // storage order even when the reverse index cannot name the UUID.
+        let form = native_data_path_form(self.properties, &BTreeMap::new());
+        let objects = self.source.map(SourceConfigurationObjects);
+        let encoded = ibcmd_form_native::resolve_form_data_path(
+            &form,
+            objects
+                .as_ref()
+                .map(|source| source as &dyn ConfigurationObjects),
+            name,
+        );
+        if let Some(value) = encoded {
+            return Ok(Some(one_c_values_equal_ignoring_ws(old, &value)));
+        }
+        if let Some((root, _)) = name.split_once('.')
+            && let Some(id) = self.attributes.get(root)
+            && let Some(old_id) = OverlayTableBindings::attribute_root(old)
+            && old_id != id
+        {
+            return Ok(Some(false));
+        }
+        Ok(known.and_then(|path| {
+            (path.trim_start_matches('~') != name.trim_start_matches('~')).then_some(false)
+        }))
+    }
+
+    fn compare_row_picture(
+        &mut self,
+        item: &FormXmlChildItem,
+        values: &[&str],
+        path: &str,
+    ) -> Result<()> {
+        let tuple = values[FormTableSchema.row_picture_data_path_slot()];
+        anyhow::ensure!(
+            !one_c_values_equal_ignoring_ws(tuple, "{0}"),
+            "unsupported change to Table RowPictureDataPath"
+        );
+        let old = match self.data_path(values)? {
+            Some(table) => self.stored()?.row_picture_path(values, &table),
+            None => None,
+        };
+        if let Some(old) = old {
+            if old == path {
+                return Ok(());
+            }
+            // An absent configuration index can change the leading list marker.
+            anyhow::ensure!(
+                old.strip_prefix('~').unwrap_or(&old) == path.strip_prefix('~').unwrap_or(path),
+                "unsupported change to Table RowPictureDataPath"
+            );
+        }
+        self.warn(item, "RowPictureDataPath");
+        Ok(())
+    }
+}
+
+pub(super) struct Layout<'a> {
+    pub(super) values: Vec<&'a str>,
+    pub(super) prefix: Option<FormConditionalTableSchema>,
+    tail: Vec<&'a str>,
+}
+
+pub(super) fn layout<'a>(text: &'a str, fields: &[Range<usize>]) -> Option<Layout<'a>> {
+    let mut raw = fields
+        .iter()
+        .map(|r| text[r.clone()].trim())
+        .collect::<Vec<_>>();
+    let wrapper = *raw.first()?;
+    let mut tail = Vec::new();
+    if let Some((revision, appended)) = ibcmd_form_body::layout_8_5_1::item_revision(wrapper) {
+        tail = raw.split_off(raw.len().checked_sub(appended)?);
+        *raw.first_mut()? = revision;
+    } else if FormTableSchema::is_revision_54(wrapper, fields.len()) {
+        raw = ibcmd_form_body::form_body::normalize_form_item_record_revision(&raw)?;
+    }
+    let (values, prefix) = normalize_table_fields(raw)?;
+    Some(Layout {
+        values,
+        prefix,
+        tail,
+    })
+}
+
+pub(super) fn edits(
+    item: &FormXmlChildItem,
+    wrapper: &str,
+    text: &str,
+    fields: &[Range<usize>],
+    bindings: &mut Bindings<'_>,
+    group_id: Option<&str>,
+) -> Result<Vec<(Range<usize>, String)>> {
+    let schema = FormTableSchema;
+    let Layout {
+        values,
+        prefix,
+        tail,
+    } = layout(text, fields).with_context(|| {
+        format!(
+            "unsupported Table layout (revision {wrapper}) for {:?}",
+            item.scalars.keys()
+        )
+    })?;
+    let (start, end) = schema
+        .counted_property_bag_bounds(&values)
+        .context("invalid Table property count")?;
+    anyhow::ensure!(
+        schema.bag_fits_before_tail(&values, end),
+        "Table property list overlaps the fixed tail"
+    );
+    let range = |slot| {
+        let raw = prefix.map_or(slot, |p| p.raw_slot_for_normalized(slot));
+        fields[raw].clone()
+    };
+    let compare = FormTableSchema::is_revision_54(wrapper, fields.len());
+    let mut edits = Vec::new();
+    let mut put = |property: P, slot: usize, value: &str| -> Result<()> {
+        let old = values[slot];
+        if old != value && !one_c_values_equal_ignoring_ws(old, value) {
+            let target =
+                if !tail.is_empty() && matches!(property, P::DataPath | P::HeightInTableRows) {
+                    let raw = form_layout_table_raw_slot(text, fields, |schema, normalized| {
+                        schema.overlay_slot(normalized, property)
+                    })
+                    .with_context(|| format!("unsupported Table {property:?} layout"))?;
+                    fields[raw].clone()
+                } else {
+                    anyhow::ensure!(
+                        wrapper == FormTableSchema::REVISION
+                            || (!tail.is_empty() && property == P::RowPictureDataPath),
+                        "unsupported change to Table {property:?} on revision {wrapper}"
+                    );
+                    range(slot)
+                };
+            edits.push((target, value.to_owned()));
+        }
+        Ok(())
+    };
+    let slot = |property| {
+        schema
+            .overlay_slot(&values, property)
+            .with_context(|| format!("unsupported Table {property:?} layout"))
+    };
+    let mut scalar = |property, value: &str| put(property, slot(property)?, value);
+
+    if let Some(value) = &item.table_command_bar_location {
+        let code = encode_form_table_command_bar_location(value)
+            .context("unsupported Table CommandBarLocation")?;
+        scalar(P::CommandBarLocation, code)?;
+    }
+    if let Some(value) = &item.table_representation {
+        let code = schema
+            .representation_code(value)
+            .ok_or_else(|| anyhow!("unsupported Table Representation {value}"))?;
+        scalar(P::Representation, code)?;
+    }
+    if let Some(mode) = item.row_selection_mode.as_deref() {
+        if item.row_selection_2_21 && !tail.is_empty() {
+            anyhow::ensure!(
+                schema.v85_row_selection_matches(wrapper, &tail, mode),
+                "unsupported change to 8.5 Table RowSelectionMode"
+            );
+        } else {
+            let code = schema
+                .row_selection_mode_code(mode)
+                .context("unsupported Table RowSelectionMode")?;
+            scalar(P::RowSelectionMode, code)?;
+        }
+    }
+    let order = native_scalar_tristate(item, FormTableSchema::CHANGE_ROW_ORDER)?;
+    for (property, value) in [
+        (P::ChangeRowOrder, order),
+        (P::DefaultItem, item.default_item),
+        (P::UseAlternationRowColor, item.use_alternation_row_color),
+        (P::EnableStartDrag, item.enable_start_drag),
+        (P::EnableDrag, item.enable_drag),
+        (P::SkipOnInput, item.skip_on_input),
+        (P::MultipleChoice, item.table_multiple_choice),
+    ] {
+        if let Some(value) = value {
+            scalar(property, flag(value))?;
+        }
+    }
+    if let Some(value) = item.table_horizontal_scroll_bar {
+        scalar(P::HorizontalScrollBar, value.raw_code())?;
+    }
+    if let Some(value) = item.table_current_row_use {
+        scalar(P::CurrentRowUse, value.raw_code())?;
+    }
+    if let Some(value) = item.table_search_on_input {
+        scalar(P::SearchOnInput, value.raw_code())?;
+    }
+    if let Some(value) = item.table_initial_list_view {
+        scalar(P::InitialListView, value.raw_code())?;
+    }
+    if let Some(value) = &item.initial_tree_view {
+        let code = form_table_initial_tree_view_code(value)
+            .context("unsupported Table InitialTreeView")?;
+        scalar(P::InitialTreeView, code)?;
+    }
+    if let Some(mode) = &item.file_drag_mode {
+        let code = schema
+            .file_drag_mode_raw_code(mode)
+            .ok_or_else(|| anyhow!("unsupported Table FileDragMode {mode}"))?;
+        scalar(P::FileDragMode, code)?;
+    }
+    if let Some(height) = &item.height_in_table_rows {
+        scalar(P::HeightInTableRows, height)?;
+    }
+    if wrapper == FormTableSchema::REVISION || compare {
+        for (property, strings) in [(P::Title, &item.title), (P::ToolTip, &item.tooltip)] {
+            let old = values[slot(property)?];
+            if !strings.is_empty()
+                && (compare || old.starts_with('{'))
+                && parse_1c_localized_strings(old).ok().as_ref() != Some(strings)
+            {
+                scalar(property, &format_form_title_value(strings))?;
+            }
+        }
+    }
+
+    // Slot 43 names a member relative to the binding after the overlay.
+    // Revision 54 can follow an attribute rename without changing its id.
+    let mut effective = values.clone();
+    let index = schema.data_path_slot();
+    let replacement = item.data_path.as_deref().and_then(|name| {
+        form_attribute_data_path_replacement(values[index], name, bindings.attributes)
+    });
+    if let Some(name) = &item.data_path {
+        if !compare && let Some(value) = &replacement {
+            scalar(P::DataPath, value)?;
+            effective[index] = value;
+        } else {
+            match bindings.matches_data_path(&values, name)? {
+                Some(true) => {}
+                Some(false) => {
+                    anyhow::bail!("unsupported change to Table DataPath on revision {wrapper}")
+                }
+                None => bindings.warn(item, "DataPath"),
+            }
+        }
+    }
+
+    // Short records use unrelated aliases for these three keys. A sparse
+    // list may export root options for which there is no stored pair.
+    let mut keys = BTreeMap::new();
+    for slot in (start..end).step_by(2) {
+        let key = values[slot];
+        let number = key.parse::<usize>().context("invalid Table property key")?;
+        anyhow::ensure!(
+            number.to_string() == key && keys.insert(number, slot + 1).is_none(),
+            "invalid or duplicate Table property key {key}"
+        );
+    }
+    let show = native_scalar_tristate(item, FormTableSchema::SHOW_ROOT)?;
+    let allow = native_scalar_tristate(item, FormTableSchema::ALLOW_ROOT_CHOICE)?;
+    for (key, property, value) in [
+        (
+            RootKey::RestoreCurrentRow,
+            P::RestoreCurrentRow,
+            item.restore_current_row,
+        ),
+        (RootKey::ShowRoot, P::ShowRoot, show),
+        (RootKey::AllowRootChoice, P::AllowRootChoice, allow),
+    ] {
+        let Some(value) = value else { continue };
+        if let Some(&slot) = keys.get(&key.key()) {
+            anyhow::ensure!(
+                is_form_property_bag_bool_value(values[slot]),
+                "invalid Table {property:?}"
+            );
+            put(property, slot, &format!(r#"{{"B",{}}}"#, flag(value)))?;
+        } else if let Some(default) = bindings.stored()?.root_default(&effective, key) {
+            anyhow::ensure!(
+                value == default,
+                "unsupported Table {property:?} without a stored pair"
+            );
+        } else {
+            bindings.warn(item, &format!("{property:?}"));
+        }
+    }
+    if let Some(path) = &item.row_picture_data_path {
+        let pair = schema.counted_property_bag_value_slot(&values, TableBagKey::RowPictureDataPath);
+        if let Some(slot) = pair
+            && !one_c_values_equal_ignoring_ws(values[slot], r#"{"S",""}"#)
+        {
+            anyhow::ensure!(
+                is_form_property_bag_string_value(values[slot]),
+                "invalid Table RowPictureDataPath"
+            );
+            put(
+                P::RowPictureDataPath,
+                slot,
+                &format!(r#"{{"S",{}}}"#, format_1c_string(path)),
+            )?;
+        } else {
+            bindings.compare_row_picture(item, &effective, path)?;
+        }
+    }
+    compare_bag(item, &effective, bindings, compare)?;
+    if let Some(group) = &item.user_settings_group {
+        // An unresolved item may be spelled physically as id:class. A
+        // renamed group with the same id still points at the same record.
+        let id = group_id.or_else(|| {
+            let (id, class) = group.split_once(':')?;
+            (class.eq_ignore_ascii_case(ibcmd_format_schema::form::FORM_ITEM_CLASS_UUID)
+                && id.parse::<u32>().is_ok())
+            .then_some(id)
+        });
+        if let Some(id) = id
+            && let Some(slot) =
+                schema.counted_property_bag_value_slot(&values, TableBagKey::UserSettingsGroup)
+            && is_form_property_bag_number_value(values[slot])
+        {
+            let value = format!(r#"{{"N",{id}}}"#);
+            if !one_c_values_equal_ignoring_ws(values[slot], &value) {
+                anyhow::ensure!(
+                    !compare,
+                    "unsupported change to Table UserSettingsGroup on revision 54"
+                );
+                edits.push((range(slot), value));
+            }
+        } else {
+            bindings.warn(item, "UserSettingsGroup");
+        }
+    }
+    if compare {
+        compare_revision_54(item, &values)?;
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    Ok(edits)
+}
+
+fn compare_bag(
+    item: &FormXmlChildItem,
+    values: &[&str],
+    bindings: &mut Bindings<'_>,
+    read_only: bool,
+) -> Result<()> {
+    use ibcmd_form_schema::FormTablePropertyBagKey as K;
+    const DEFAULT_REFRESH_PERIOD: &str = "60";
+    let mut check = |key, expected: String, default: bool| -> Result<()> {
+        let stored = FormTableSchema
+            .counted_property_bag_value_slot(values, key)
+            .map(|slot| values[slot]);
+        if stored.is_some() && !read_only {
+            // A present pair is handled by the ordinary bag editor.
+            return Ok(());
+        }
+        let name = match key {
+            K::AllowGettingCurrentRowUrl => "AllowGettingCurrentRowURL".to_owned(),
+            _ => format!("{key:?}"),
+        };
+        if let Some(old) = stored {
+            anyhow::ensure!(
+                one_c_values_equal_ignoring_ws(old, &expected),
+                "unsupported change to Table {name} on revision 54"
+            );
+        } else {
+            let record = bindings.stored()?;
+            if record.has_list_defaults(values)
+                && (key != K::Period || OverlayTableBindings::has_period_default(values))
+            {
+                anyhow::ensure!(
+                    default,
+                    "unsupported change to Table {name} without a stored pair"
+                );
+            } else {
+                bindings.warn(item, &name);
+            }
+        }
+        Ok(())
+    };
+    if let Some(value) = item.auto_refresh {
+        let expected = format!(r#"{{"B",{}}}"#, flag(value));
+        check(K::AutoRefresh, expected, !value)?;
+    }
+    if let Some(value) = &item.auto_refresh_period {
+        let expected = format!(r#"{{"N",{value}}}"#);
+        check(
+            K::AutoRefreshPeriod,
+            expected,
+            value == DEFAULT_REFRESH_PERIOD,
+        )?;
+    }
+    if let Some(choice) = item.choice_folders_and_items {
+        check(
+            K::ChoiceFoldersAndItems,
+            RootFolderUsage::Value(choice).storage(),
+            choice == FormXmlUseForFoldersAndItems::Items,
+        )?;
+    }
+    if let Some(value) = item.update_on_data_change {
+        check(
+            K::UpdateOnDataChange,
+            format!(
+                r##"{{"#",{FORM_UPDATE_ON_DATA_CHANGE_UUID},{}}}"##,
+                form_update_on_data_change_code(value)
+            ),
+            value == FormXmlUpdateOnDataChange::Auto,
+        )?;
+    }
+    if let Some(value) = item.allow_getting_current_row_url {
+        let expected = format!(r#"{{"B",{}}}"#, flag(value));
+        check(K::AllowGettingCurrentRowUrl, expected, value)
+            .context("Table AllowGettingCurrentRowURL")?;
+    }
+    if let Some(period) = &item.period {
+        if let Some(value) = format_form_table_period_value(period) {
+            let default = period.start_date.as_deref() == Some("00010101000000")
+                && period.end_date == period.start_date;
+            check(K::Period, value, default)?;
+        } else {
+            bindings.warn(item, "Period");
+        }
+    }
+    Ok(())
+}
+
+fn compare_revision_54(item: &FormXmlChildItem, values: &[&str]) -> Result<()> {
+    anyhow::ensure!(
+        item.row_filter_nil != Some(false),
+        "unsupported Table RowFilter"
+    );
+    anyhow::ensure!(
+        item.top_level_parent_nil != Some(false),
+        "unsupported Table TopLevelParent"
+    );
+    let name =
+        ibcmd_form_body::form_body::parse_form_child_item_name(FormTableSchema::REVISION, values);
+    anyhow::ensure!(
+        name.as_ref() == Some(&item.name),
+        "unsupported change to Table name on revision 54"
+    );
+    if !item.events.is_empty() {
+        let events = parse_form_child_item_event_fields(values, true);
+        let raw = parse_form_child_item_event_fields(values, false);
+        let mut occurrences = BTreeMap::new();
+        for event in &item.events {
+            let index = occurrences.entry(&event.name).or_insert(0);
+            anyhow::ensure!(
+                [&events, &raw].into_iter().any(|list| list
+                    .iter()
+                    .filter(|old| old.name == event.name)
+                    .nth(*index)
+                    .is_some_and(|old| old.handler == event.handler)),
+                "unsupported change to Table Events ({}) on revision 54",
+                event.name
+            );
+            *index += 1;
+        }
+    }
+    Ok(())
+}
+
+fn flag(value: bool) -> &'static str {
+    if value { "1" } else { "0" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_bindings_and_defaults_share_one_form_warning() -> Result<()> {
+        let mut fields = ["0"; 99];
+        fields[0] = "54";
+        fields[1] = "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+        fields[3] = "1";
+        fields[5] = r#""First""#;
+        fields[8] = "1";
+        fields[11] = "{2,{7},{0,cccccccc-cccc-4ccc-8ccc-cccccccccccc}}";
+        fields[18] = "1";
+        fields[43] = "{1,{0,dddddddd-dddd-4ddd-8ddd-dddddddddddd}}";
+        fields[97] = "1";
+        for slot in [30, 38, 69, 70] {
+            fields[slot] = "2";
+        }
+        let first = fields[..98].join(",");
+        fields[0] = "55";
+        fields[1] = "{2,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+        fields[5] = r#""Second""#;
+        fields[11] = "{0}";
+        let second = fields.join(",");
+        let kind = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let mut layout = format!("{{59,2,{kind},{{{first}}},{kind},{{{second}}}}}");
+        let original = layout.clone();
+        let plain = format!(r#"{{4,{layout},"",{{4,1,{{9,{{7}},0,"Root"}}}}}}"#);
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+            <ChildItems>
+                <Table name="First" id="1">
+                    <DataPath>Root.Lines</DataPath>
+                    <RowPictureDataPath>Root.Lines.Icon</RowPictureDataPath>
+                    <AutoRefresh>true</AutoRefresh>
+                </Table>
+                <Table name="Second" id="2">
+                    <DataPath>Объект</DataPath>
+                    <ShowRoot>false</ShowRoot>
+                </Table>
+            </ChildItems>
+        </Form>"#;
+        let properties = adopted_form::parse_template_form(xml.as_bytes())?;
+        let warning = patch_form_layout_child_items(
+            &mut layout,
+            &properties,
+            &plain,
+            &BTreeMap::new(),
+            None,
+        )?
+        .expect("one summary");
+        assert_eq!(layout, original);
+        assert_eq!(
+            warning,
+            concat!(
+                r#"warning: Form overlay could not verify Table "First".AutoRefresh, "#,
+                r#"Table "First".DataPath, Table "First".RowPictureDataPath, "#,
+                r#"Table "Second".DataPath, Table "Second".ShowRoot"#,
+            )
+        );
+        Ok(())
+    }
+}

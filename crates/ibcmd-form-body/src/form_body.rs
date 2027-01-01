@@ -4527,7 +4527,8 @@ pub fn extract_form_item_assets_from_text(text: &str) -> Vec<FormItemAsset> {
     dedup_form_item_assets(assets)
 }
 
-pub(super) fn is_form_item_picture_content(bytes: &[u8]) -> bool {
+#[doc(hidden)]
+pub fn is_form_item_picture_content(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(b"GIF87a")
         || bytes.starts_with(b"GIF89a")
@@ -12098,7 +12099,8 @@ fn form_attribute_is_exact_settings_composer(attribute: &FormAttribute) -> bool 
     )
 }
 
-fn parse_exact_form_attribute_binding_id(field: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_exact_form_attribute_binding_id(field: &str) -> Option<String> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
     if fields.len() != 2 || fields.first().map(|field| field.trim()) != Some("1") {
         return None;
@@ -23169,7 +23171,9 @@ fn form_item_record_canonical_revision(
         // refuses anything under 99 members, and the short revision carries one
         // fewer. Observed `54` lengths run 99..170, so the floor never excludes
         // a real record.
-        "54" if field_count >= 98 => Some(("55", 1)),
+        rev if FormTableSchema::is_revision_54(rev, field_count) => {
+            Some((FormTableSchema::REVISION, 1))
+        }
         // The field class's arity invariant, measured over all 122 058 of its
         // records: `field_count - wrapper` is 22 with the name at slot 6 and 23
         // with the conditional `UserVisible`-common tuple at slot 5 pushing it
@@ -23370,7 +23374,8 @@ fn form_button_record_is_full_length_30(fields: &[&str]) -> bool {
 /// Rewrite a short item-record revision into its canonical one, or `None` when
 /// the record already declares the canonical revision (the overwhelmingly
 /// common case, which stays allocation-free).
-pub(super) fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
+#[doc(hidden)]
+pub fn normalize_form_item_record_revision<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
     let wrapper = fields.first()?.trim();
     let (canonical, dropped_trailing) = if form_button_record_is_full_length_30(fields) {
         ("31", 0)
@@ -23487,7 +23492,8 @@ pub(super) fn parse_form_special_field_layout<'a>(
     Some((schema, options))
 }
 
-pub(super) fn parse_form_child_item_name(wrapper: &str, fields: &[&str]) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_form_child_item_name(wrapper: &str, fields: &[&str]) -> Option<String> {
     if wrapper == "22" {
         let index = 6 + form_conditional_group_schema(wrapper, fields)
             .map(|_| 1)
@@ -29429,6 +29435,107 @@ fn resolve_form_table_row_picture_member(
             &owner_scoped_bindings.undeclared_root_standard_attributes,
         )
     })
+}
+
+/// Stored bindings available to a form overlay without a configuration index.
+#[doc(hidden)]
+pub struct OverlayTableBindings {
+    indexes: FormChildItemIndexes,
+    owners: BTreeMap<String, FormAttributeMetadataOwner>,
+}
+
+impl OverlayTableBindings {
+    pub fn from_body(body: &ParsedFormBodyBlob, names_by_id: &BTreeMap<&str, &str>) -> Self {
+        let mut attributes = extract_form_body_attributes_with_dcs_type_index(
+            &body.trailing,
+            &BTreeMap::new(),
+            &DcsTypeIndex::new(),
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            false,
+            false,
+        );
+        for attribute in &mut attributes {
+            if let Some(&name) = names_by_id.get(attribute.id.as_str()) {
+                attribute.name = name.to_owned();
+            }
+        }
+        // An empty item list keeps declared columns and built-in members
+        // without inferring section or column names from the controls.
+        Self {
+            indexes: collect_form_child_item_indexes(&[], &attributes),
+            owners: form_attribute_metadata_owners_by_id(&attributes),
+        }
+    }
+
+    pub fn has_list_defaults(&self, fields: &[&str]) -> bool {
+        fields
+            .get(FormTableSchema.data_path_slot())
+            .and_then(|binding| parse_exact_form_attribute_binding_id(binding))
+            .is_some_and(|id| {
+                self.indexes
+                    .owner_scoped_bindings
+                    .list_ids_with_defaults
+                    .contains(&id)
+            })
+    }
+
+    pub fn root_default(&self, fields: &[&str], key: TableRootBagKey) -> Option<bool> {
+        if !self.has_list_defaults(fields) {
+            return None;
+        }
+        let mut item = FormChildItem::default();
+        apply_dynamic_list_defaults(&mut item, fields);
+        match key {
+            TableRootBagKey::RestoreCurrentRow => item.restore_current_row,
+            TableRootBagKey::ShowRoot => item.show_root,
+            TableRootBagKey::AllowRootChoice => item.allow_root_choice,
+            TableRootBagKey::TopLevelParent => item.top_level_parent_nil,
+        }
+    }
+
+    pub fn has_period_default(fields: &[&str]) -> bool {
+        let mut item = FormChildItem::default();
+        apply_dynamic_list_defaults(&mut item, fields);
+        item.period.is_some()
+    }
+
+    pub fn attribute_root(binding: &str) -> Option<&str> {
+        let segments = parse_form_bound_chain_segments(binding)?;
+        let &[id] = segments.first()?.as_slice() else {
+            return None;
+        };
+        Some(id.trim())
+    }
+
+    pub fn data_path(&self, fields: &[&str]) -> Option<String> {
+        let binding = fields.get(FormTableSchema.data_path_slot())?;
+        if let Some(id) = parse_exact_form_attribute_binding_id(binding) {
+            return self.owners.get(&id).map(|owner| owner.name.clone());
+        }
+        resolve_form_bound_chain_member_path(
+            binding,
+            &self.owners,
+            &self.indexes.owner_scoped_bindings,
+            &BTreeMap::new(),
+            false,
+        )
+    }
+
+    pub fn row_picture_path(&self, fields: &[&str], table: &str) -> Option<String> {
+        parse_form_table_row_picture_data_path(
+            FormTableSchema,
+            fields,
+            Some(table),
+            &self.indexes.table_name_by_id,
+            &self.indexes.table_column_names_by_id,
+            &self.owners,
+            &self.indexes.owner_scoped_bindings,
+            &BTreeMap::new(),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

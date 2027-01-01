@@ -1404,6 +1404,27 @@ try {
     $dcsFormAttributesCompilerInput = Get-Base64EvidenceBytes $dcsFormAttributesManifest.form.native_xml $dcsFormAttributesRoot
     [IO.File]::WriteAllBytes($dcsFormAttributesCandidateFormPath, $dcsFormAttributesCompilerInput)
     $overlayBinding = "$($dcsFormAttributesManifest.form.body_key)=$dcsFormAttributesCandidateFormPath"
+    # Overlay the stored platform form with its own native XML. Variant B
+    # attests a different input and a compact spelling of two members.
+    $unchangedCf = Join-Path $temporaryRoot 'dcs-form-attributes-unchanged.cf'
+    $unchanged = & $BinaryPath cf overlay $dcsFormAttributesCfPath $unchangedCf --source-version 2.20 --form-xml $overlayBinding 2> $stderrPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "DCS Form Attributes unchanged overlay failed: $((Get-Content -LiteralPath $stderrPath -Raw))"
+    }
+    Assert-Equal ((($unchanged -join [Environment]::NewLine) | ConvertFrom-Json).ok) $true 'DCS unchanged overlay status'
+    $stored = $dcsFormAttributesManifest.form.body_row
+    $verified = & $BinaryPath cf verify $unchangedCf --compression raw-deflate `
+        --element $dcsFormAttributesManifest.form.body_key `
+        --expect-sha256 "$($dcsFormAttributesManifest.form.body_key)=$($stored.unpacked_sha256)" 2> $stderrPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "DCS unchanged body verification failed: $((Get-Content -LiteralPath $stderrPath -Raw))"
+    }
+    $report = ($verified -join [Environment]::NewLine) | ConvertFrom-Json
+    Assert-Equal $report.ok $true 'DCS unchanged body'
+    Assert-Equal $report.elements.Count 1 'DCS unchanged element count'
+    Assert-Equal $report.elements[0].unpacked_bytes ([long]$stored.unpacked_size) 'DCS unchanged unpacked size'
+
+    # Independently check that the compiler can still add the wrapper.
     $overlayResult = & $BinaryPath cf overlay $dcsConditionalCfPath $dcsFormAttributesCandidateCfPath `
         --source-version 2.20 `
         --form-xml $overlayBinding 2> $stderrPath
@@ -1412,14 +1433,6 @@ try {
     }
     $overlayReport = ($overlayResult -join [Environment]::NewLine) | ConvertFrom-Json
     Assert-Equal $overlayReport.ok $true 'DCS Form Attributes compiler overlay status'
-    Assert-Equal (Get-Item -LiteralPath $dcsFormAttributesCandidateCfPath).Length ([long]$dcsFormAttributesManifest.compiler_acceptance.candidate_cf_size) 'DCS Form Attributes compiler candidate size'
-    $verifyDcsFormAttributesCandidate = & $BinaryPath cf verify $dcsFormAttributesCandidateCfPath --compression raw-deflate `
-        --element $dcsFormAttributesManifest.form.body_key `
-        --expect-sha256 "$($dcsFormAttributesManifest.form.body_key)=$($dcsFormAttributesManifest.compiler_acceptance.body_unpacked_sha256)" 2> $stderrPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "DCS Form Attributes compiler candidate verification failed: $((Get-Content -LiteralPath $stderrPath -Raw))"
-    }
-    Assert-Equal ((($verifyDcsFormAttributesCandidate -join [Environment]::NewLine) | ConvertFrom-Json).ok) $true 'DCS Form Attributes compiler candidate raw body'
     $candidateExport = & $BinaryPath cf export --source-version 2.20 $dcsFormAttributesCandidateCfPath $dcsFormAttributesCandidateOutputRoot 2> $stderrPath
     if ($LASTEXITCODE -ne 0) {
         throw "DCS Form Attributes compiler candidate export failed: $((Get-Content -LiteralPath $stderrPath -Raw))"
@@ -1427,7 +1440,7 @@ try {
     Assert-Equal ((($candidateExport -join [Environment]::NewLine) | ConvertFrom-Json).ok) $true 'DCS Form Attributes compiler candidate export status'
     $candidateFormPath = Join-Path $dcsFormAttributesCandidateOutputRoot 'Catalogs\FilterProbe\Forms\ListForm\Ext\Form.xml'
     $candidateWrapper = Get-Utf8XmlFragmentBytes $candidateFormPath '<ConditionalAppearance>' '</ConditionalAppearance>'
-    Assert-Equal (Get-Sha256Hex $candidateWrapper) $dcsFormAttributesManifest.compiler_acceptance.platform_native_wrapper_sha256 'DCS Form Attributes compiler candidate wrapper SHA-256'
+    Assert-Equal (Get-Sha256Hex $candidateWrapper) $dcsFormAttributesManifest.form.wrapper.sha256 'DCS Form Attributes compiler candidate wrapper SHA-256'
 } finally {
     if (Test-Path -LiteralPath $temporaryRoot) {
         Remove-Item -LiteralPath $temporaryRoot -Recurse -Force

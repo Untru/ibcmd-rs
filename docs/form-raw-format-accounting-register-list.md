@@ -153,7 +153,10 @@ Selected table mapping:
 | wrapper `55` | `<Table>` |
 | identity `{1,02023637-...}` | `id="1"` |
 | name `"Список"` | `name="Список"` |
-| table slots / defaults | `Representation`, `CommandBarLocation`, `DefaultItem`, `InitialTreeView`, drag settings |
+| normalized head slot 3 | `Representation` (0 List, 1 omitted, 2 Tree) |
+| normalized head slot 8 | `CommandBarLocation` (0 None, 1 Auto/omitted, 2 Top, 3 Bottom) |
+| normalized head slot 18 | `ChangeRowOrder` (0 false, 1 true/omitted) |
+| other table slots / defaults | `DefaultItem`, `InitialTreeView`, drag settings |
 | property-bag key `5` | `<AutoRefresh>false</AutoRefresh>` |
 | property-bag key `6` | `<AutoRefreshPeriod>60</AutoRefreshPeriod>` |
 | property-bag key `7` | `<Period>...</Period>` |

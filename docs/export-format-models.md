@@ -3578,8 +3578,10 @@ all ten modeled slots.
 
 The shared schema now owns the following exact mappings:
 
+- slot 8 stores `CommandBarLocation` (0 None, 1 Auto/omitted, 2 Top, 3 Bottom)
+  independently of row ordering. See the [table head measurements](../openspec/changes/complete-native-source-load-parity/evidence/table-head-20260921.md).
 - slot 12 `1` -> `Autofill=true` for 30 tables;
-- slot 18 `0` -> `ChangeRowOrder=false` for 188 tables;
+- slot 18 `0` -> `ChangeRowOrder=false` for 188 tables, `1` -> true (omitted).
 - slot 22 `1` -> `ChoiceMode=true` for 94 tables;
 - slot 24 `0` -> `SelectionMode=SingleRow` for 90 tables;
 - slot 25 `1` -> `RowSelectionMode=Row` for 88 tables;
