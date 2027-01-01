@@ -57,6 +57,8 @@ pub const BLACK_COLOR: &str = "{3,0,{0}}";
 pub const AUTO_EDIT: &str = "AutoEditMode";
 pub const AUTO: &str = "Auto";
 pub const ENTER_ON_INPUT: &str = "EnterOnInput";
+pub const BUTTON_IMPORTANCE: FactSource = FactSource::Item("34", 5);
+pub const TABLE_COMPLEX_SETTINGS_MEMBER: usize = 58;
 pub const BUTTON_SERVER: FactSource = FactSource::ItemMember("34", 51);
 
 /// XML defaults which the paired-corpus loader expresses through absence.

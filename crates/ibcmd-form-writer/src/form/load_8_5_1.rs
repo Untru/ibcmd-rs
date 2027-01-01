@@ -518,7 +518,8 @@ pub(crate) fn validate_2_22_properties(edits: &XmlEdits<'_>) -> Result<()> {
                 || (tag == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG
                     && ibcmd_form_schema::FormPeriodFieldSchema::supports_xml_property(name));
             if !admitted {
-                bail!("unsupported 2.22 <{tag}> property <{name}>");
+                let control = item_attribute(edits, index, "name")?.unwrap_or_default();
+                bail!("unsupported 2.22 <{tag}> property <{name}> in Form.xml {control}");
             }
             if rules::is_property_container(name) {
                 pending.push(child);
@@ -557,6 +558,22 @@ fn down_convert_xml_2_21_form_as(
     layout: FormLayout,
 ) -> Result<(String, FormLoadFactsV8_5_1)> {
     project_form(xml, source, PictureAssets::Write(items_root), layout)
+        .map_err(|error| form_error(items_root, error))
+}
+
+// A standalone Form.xml has no descriptor name. A tree import supplies
+// the owning folder through the optional sidecar directory.
+fn form_error(items_root: Option<&Path>, error: anyhow::Error) -> anyhow::Error {
+    let suffix = Path::new(form_schema::FORM_ITEMS_SUFFIX);
+    let name = items_root
+        .filter(|path| path.ends_with(suffix))
+        .and_then(|path| path.ancestors().nth(suffix.components().count()))
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    match name {
+        Some(name) => anyhow!("8.5 Form.xml {name}: {error:#}"),
+        None => error,
+    }
 }
 
 pub(crate) fn project_inherited_form(
@@ -579,7 +596,8 @@ fn project_form(
         .with_context(|| format!("unsupported 8.5 Form XML dialect {version:?}"))?;
     validate_strict_scalar_elements(xml)?;
     // Check source facets before the projection can remove an unsupported one.
-    crate::validate_form_xml_document(xml.as_bytes())?;
+    crate::validate_form_xml_document(xml.as_bytes())
+        .map_err(|error| anyhow!("8.5 Form.xml {error:#}"))?;
     let mut facts = FormLoadFactsV8_5_1 {
         xml_2_22: profile == ProfileId::V8_5_4,
         ..Default::default()
@@ -592,7 +610,8 @@ fn project_form(
     if let PictureAssets::Write(items_root) = assets {
         facts.report_state = report_state_of(&edits, root, source, items_root)?;
     }
-    load_root(&mut edits, root, &mut facts, layout, profile)?;
+    load_root(&mut edits, root, &mut facts, layout, profile)
+        .map_err(|error| anyhow!("{version} Form.xml root {error:#}"))?;
 
     // Items by id outside the attribute, command and parameter sections,
     // whose ids number different spaces; commands by id inside theirs.
@@ -606,7 +625,10 @@ fn project_form(
                     if element.parent.is_some_and(|parent| {
                         rules::requires_child_identity(&edits.elements[parent].tag)
                     }) {
-                        bail!("<{}> has no id for its 8.5 properties", element.tag);
+                        bail!(
+                            "Form.xml <{}> has no id for its 8.5 properties",
+                            element.tag
+                        );
                     }
                     continue;
                 };
@@ -647,7 +669,7 @@ fn project_form(
         load_item(
             &mut edits, element, &tag, &name, &mut item, source, assets, layout,
         )
-        .with_context(|| format!("{version} form item <{tag}> {name} (id {id})"))?;
+        .map_err(|error| anyhow!("{version} Form.xml item <{tag}> {name} (id {id}) {error:#}"))?;
         // Revision 14 mirrors TextColor. Decoration revision 8 has a
         // constant black tuple even when TextColor is absent.
         if facts.xml_2_22
@@ -660,7 +682,8 @@ fn project_form(
             } else {
                 peek(&edits, element, "TextColor")?
                     .map(|text| color_member(&text, "TextColor", source))
-                    .transpose()?
+                    .transpose()
+                    .with_context(|| format!("Form.xml <{tag}> {name} (id {id})"))?
             };
             if let Some(colour) = colour {
                 store_fact_slot(rule.source, colour, None, Some(&mut item), None)?;
@@ -681,10 +704,12 @@ fn project_form(
             source,
             assets,
             layout,
-        )?;
+        )
+        .map_err(|error| anyhow!("{version} Form.xml Command id {id} {error:#}"))?;
         facts.commands.insert(id, tail);
     }
-    load_choice_value_pictures(&mut edits, &mut facts, source, assets)?;
+    load_choice_value_pictures(&mut edits, &mut facts, source, assets)
+        .context("Form.xml ChoiceList.Picture")?;
     // All edits start after the root opening tag. Only rewrite its version,
     // after selecting command slots from the original document.
     let mut xml20 = super::xml_2_21_writer::finish_xml_2_21_edits(edits)?;
@@ -901,11 +926,13 @@ fn apply_declarative_load_rules(
         }
         let encoded = match rule.object {
             FactObject::Localized => match take_subtree(edits, element, rule.element)? {
-                Some(sub) => Some(localized_member(edits, sub)?),
+                Some(sub) => Some(localized_member(edits, sub).context(rule.element)?),
                 None => None,
             },
             FactObject::Picture => match take_subtree(edits, element, rule.element)? {
-                Some(sub) => Some(picture_member(edits, sub, tag, name, source, assets)?),
+                Some(sub) => Some(
+                    picture_member(edits, sub, tag, name, source, assets).context(rule.element)?,
+                ),
                 None => None,
             },
             FactObject::Color => {
@@ -1132,9 +1159,12 @@ fn load_item(
         && let Some(child) = take_subtree(edits, element, sweep::MULTIPLE_PICTURE)?
     {
         if layout == FormLayout::V8_3 {
-            bail!("multiple-value picture requires 8.5 storage");
+            bail!("MultipleValuesPicture requires 8.5 storage");
         }
-        item.multiple_picture = Some(picture_member(edits, child, tag, name, source, assets)?);
+        item.multiple_picture = Some(
+            picture_member(edits, child, tag, name, source, assets)
+                .context(sweep::MULTIPLE_PICTURE)?,
+        );
     }
     if FIELD_TAGS.contains(&tag) {
         load_field_custom(edits, element, tag, item)?;
@@ -1144,7 +1174,7 @@ fn load_item(
             if let Some(value) = take(edits, element, sweep::SERVER_BEHAVIOR)? {
                 let code = slots::property(tag, sweep::SERVER_BEHAVIOR)
                     .and_then(|spec| spec.code(&value))
-                    .with_context(|| format!("unknown button server behavior {value}"))?;
+                    .with_context(|| format!("unknown {} value", sweep::SERVER_BEHAVIOR))?;
                 store_fact_slot(
                     sweep::BUTTON_SERVER,
                     code.to_owned(),
@@ -1232,17 +1262,19 @@ fn load_field_custom(
     // 3; without it the member is EditMode's own code (Directly 0, unset 1,
     // EnterOnInput 2). The bars and the chart keep EditMode in record member
     // 26, where the 8.3.27 reader skips it.
-    let copies = edits.direct_children(element, sweep::SERVER_BEHAVIOR);
+    let behavior = sweep::SERVER_BEHAVIOR;
+    let copies = edits.direct_children(element, behavior);
     if copies.len() > 1 {
         let [first, second, third] = copies.as_slice() else {
-            bail!("unexpected server behavior multiplicity");
+            bail!("unexpected number of <{behavior}> copies");
         };
-        let value = simple_text(edits, *first).context("missing server behavior")?;
+        let value =
+            simple_text(edits, *first).with_context(|| format!("missing <{behavior}> value"))?;
         if [second, third]
             .iter()
             .any(|child| simple_text(edits, **child) != Some(value))
         {
-            bail!("conflicting server behavior copies");
+            bail!("conflicting <{behavior}> copies");
         }
         edits.remove(*second);
         edits.remove(*third);
@@ -1304,7 +1336,7 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
         })
         .collect::<Vec<_>>();
     let mut reader = quick_xml::NsReader::from_str(xml);
-    let mut path = Vec::<(String, bool)>::new();
+    let mut path = Vec::<(String, bool, quick_xml::events::BytesStart<'_>)>::new();
     loop {
         let event = reader.read_event()?;
         match &event {
@@ -1314,7 +1346,7 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
                 let in_form = matches!(reader.resolve_element(node.name()).0,
                     quick_xml::name::ResolveResult::Bound(ns)
                     if ns.as_ref() == form_schema::FORM_LOGFORM_NS.as_bytes());
-                if let Some((parent, parent_in_form)) = path.last()
+                if let Some((parent, parent_in_form, owner)) = path.last()
                     && (rules
                         .iter()
                         .any(|rule| rule.element == name && rule.tags.contains(&parent.as_str()))
@@ -1322,22 +1354,28 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
                         || (name == sweep::SERVER_BEHAVIOR
                             && FIELD_TAGS.contains(&parent.as_str())))
                 {
+                    let refusal = |reason: &str| {
+                        let control = crate::xml_attribute_value(owner, "name")
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        anyhow!("Form.xml <{parent}> {control} <{name}> {reason}")
+                    };
                     if !in_form || !*parent_in_form || node.name().as_ref() != name.as_bytes() {
-                        bail!(
-                            "Form <{parent}> has unsupported namespace or qualified name on <{name}>"
-                        );
+                        return Err(refusal("has an unsupported namespace or qualified name"));
                     }
                     if matches!(event, Event::Empty(_)) {
-                        bail!("Form <{parent}> <{name}> must carry a value");
+                        return Err(refusal("must carry a value"));
                     }
                     for attribute in node.attributes() {
-                        if attribute?.key.as_namespace_binding().is_none() {
-                            bail!("Form <{parent}> has an unsupported attribute on <{name}>");
+                        let attr = attribute.map_err(|_| refusal("has a malformed attribute"))?;
+                        if attr.key.as_namespace_binding().is_none() {
+                            return Err(refusal("has an unsupported attribute"));
                         }
                     }
                 }
                 if matches!(event, Event::Start(_)) {
-                    path.push((name.to_owned(), in_form));
+                    path.push((name.to_owned(), in_form, node.clone()));
                 }
             }
             Event::End(_) => {
@@ -1796,7 +1834,9 @@ fn fill_multiple_picture(bag: &mut [Node], picture: &str) -> Result<()> {
     if !form_slots::is_multiple_values_tuple(&fields) {
         bail!("unknown multiple-value settings tuple");
     }
-    members[form_slots::MULTIPLE_VALUES_PICTURE] = node_of(picture)?;
+    *members
+        .get_mut(form_slots::MULTIPLE_VALUES_PICTURE)
+        .context("missing picture member")? = node_of(picture)?;
     Ok(())
 }
 
@@ -1983,7 +2023,13 @@ impl UpConversion<'_> {
             self.convert(member)?;
         }
         if let Some(id) = item_identity(members) {
-            return self.convert_item(members, &id);
+            return self.convert_item(members, &id).map_err(|error| {
+                if let Some(item) = self.facts.items.get(&id) {
+                    anyhow!("Form.xml <{}> {} (id {id}) {error:#}", item.tag, item.name)
+                } else {
+                    anyhow!("Form.xml item id {id} {error:#}")
+                }
+            });
         }
         if let Some(id) = command_identity(members) {
             let member_count = members
@@ -2085,10 +2131,10 @@ impl UpConversion<'_> {
         };
         let has_prefix = matches!(members.get(5), Some(Node::List(_)));
         let prefix = form_schema::modern_item_prefix(v8_5_1, members.len(), has_prefix)
-            .context("unsupported modern item prefix")?;
+            .with_context(|| format!("unsupported revision {v8_5_1} record prefix"))?;
         if revision == "55" && facts.is_some_and(|facts| facts.complex_settings_view_mode) {
             set_complex_settings_view_mode(members, prefix)
-                .with_context(|| format!("form table {id}"))?;
+                .context("Table ComplexSettingsViewMode")?;
         }
         if let Some(facts) = facts {
             for (index, value) in &facts.record {
@@ -2128,7 +2174,7 @@ impl UpConversion<'_> {
                 }
             }
             if let Some(picture) = facts.and_then(|f| f.multiple_picture.as_deref()) {
-                fill_multiple_picture(bag, picture)?;
+                fill_multiple_picture(bag, picture).context(sweep::MULTIPLE_PICTURE)?;
             }
             let revision = if self.facts.xml_2_22 {
                 form_schema::picture_bag_revision_2_22(&revision, &kind, bag_v8_5_1)
@@ -2276,6 +2322,11 @@ fn set_complex_settings_view_mode(members: &mut Vec<Node>, prefix: usize) -> Res
         .and_then(leaf)
         .and_then(|count| count.parse().ok())
         .ok_or_else(|| anyhow!("the table record carries no property bag count at member {at}"))?;
+    // The count comes from the record. Bound it before reserving or
+    // computing the end of the key/value range.
+    if count > (members.len() - at - 1) / 2 {
+        bail!("property bag count {count} exceeds the table record");
+    }
     let mut pairs = Vec::with_capacity(count + 1);
     for index in 0..count {
         let key = members
@@ -2365,10 +2416,13 @@ pub(crate) fn compile_form_8_5_with_defaults(
         items_root,
         None,
         defaults,
-    )?;
+    )
+    .map_err(|error| form_error(items_root, error))?;
     match layout {
         FormLayout::V8_3 => Ok(body),
-        FormLayout::V8_5_1 => up_convert_form_body_8_5_1(&body, &facts),
+        FormLayout::V8_5_1 => {
+            up_convert_form_body_8_5_1(&body, &facts).map_err(|error| form_error(items_root, error))
+        }
     }
 }
 
@@ -2743,6 +2797,67 @@ mod tests {
                 unreachable!()
             };
             assert!(!item.bag_tail.contains_key(&slot));
+        }
+    }
+
+    #[test]
+    fn table_bag_count_is_bounded_before_allocation() {
+        let mut members = vec![Node::Leaf("0".into()); 55];
+        members[0] = Node::Leaf("55".into());
+        members[1] = Node::List(vec![
+            Node::Leaf("17".into()),
+            Node::Leaf(FORM_ITEM_CLASS_UUID.into()),
+        ]);
+        members[54] = Node::Leaf(usize::MAX.to_string());
+        let mut facts = FormLoadFactsV8_5_1::default();
+        facts.items.insert(
+            "17".into(),
+            ItemFacts {
+                tag: "Table".into(),
+                name: "Rows".into(),
+                complex_settings_view_mode: true,
+                ..Default::default()
+            },
+        );
+        let mut state = UpConversion {
+            facts: &facts,
+            choice_values: 0,
+        };
+        let error = state.convert(&mut Node::List(members)).unwrap_err();
+        let message = error.to_string();
+        for part in [
+            "Form.xml",
+            "Table",
+            "Rows",
+            "ComplexSettingsViewMode",
+            "count",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    #[test]
+    fn strict_scalar_errors_identify_the_form_control_without_echoing_input() {
+        for property in [
+            "<Orientation/>",
+            "<Orientation xmlns='urn:other'>private-input</Orientation>",
+            "<Orientation extra='x'>private-input</Orientation>",
+            "<Orientation>private-input</Orientation>",
+        ] {
+            let xml = hierarchy_table(property).replace("Table", "TrackBarField");
+            let items = Path::new("Example/Ext/Form/Items");
+            let error = down_convert_xml_2_21_form(&xml, None, Some(items)).unwrap_err();
+            let message = error.to_string();
+            for part in [
+                "Form.xml",
+                "Example",
+                "TrackBarField",
+                "Rows",
+                "Orientation",
+            ] {
+                assert!(message.contains(part), "{message}");
+            }
+            assert!(!message.contains("private-input"), "{message}");
         }
     }
 

@@ -8,7 +8,7 @@
 //! writes the listed element value. A code a rule does not list refuses the
 //! form instead of writing a guessed spelling.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_form_schema::{
     FormRootChildItemsTitleLocationSchema, FormTableHierarchyPanelLocationSchema,
     FormTableMarkRequiredCompleteSchema,
@@ -66,11 +66,10 @@ pub(super) mod slots {
     // native field header precedes the kind-specific options on all 20 kinds.
     pub(crate) fn child_order(tag: &str) -> Option<Cow<'static, [&'static str]>> {
         let base = ibcmd_format_schema::form_xml_order::child_order_2_21(tag);
-        // The tooltip is a service owner outside the isolated slot sweeps.
-        if tag == "ExtendedTooltip" {
-            return ibcmd_form_schema::measured_order::modern(tag, base, ["Border"].into_iter());
-        }
         let Some(properties) = Build::V854.controls().get(tag) else {
+            if tag == ibcmd_form_schema::measured_order::TOOLTIP {
+                return ibcmd_form_schema::measured_order::modern(tag, base, std::iter::empty());
+            }
             return base;
         };
         ibcmd_form_schema::measured_order::modern(tag, base, properties.keys().map(String::as_str))
@@ -200,11 +199,12 @@ fn fact_node<'f>(
             ),
             _ => None,
         },
-        FactSource::ItemPair(..) => unreachable!("pairs are read by apply_rules"),
+        FactSource::ItemPair(..) => bail!("expected a single member instead of a pair"),
         FactSource::ItemMember(revision, index) => match item {
             Some(item) if item.revision == revision => Some(
-                item.record
-                    .get(index + item.prefix_offset)
+                index
+                    .checked_add(item.prefix_offset)
+                    .and_then(|slot| item.record.get(slot))
                     .ok_or_else(|| anyhow!("8.5 item record has no member {index}"))?,
             ),
             _ => None,
@@ -228,7 +228,11 @@ fn apply_complex_settings_view_mode(
     table: usize,
     item: &FormItemFactsV8_5_1,
 ) -> Result<()> {
-    let stored = match item.record.get(58 + item.prefix_offset) {
+    let record = item
+        .record
+        .get(item.prefix_offset..)
+        .context("invalid ComplexSettingsViewMode prefix")?;
+    let stored = match record.get(rules::TABLE_COMPLEX_SETTINGS_MEMBER) {
         Some(Node::List(members))
             if members.len() == 3
                 && members[0].as_leaf() == Some("\"#\"")
@@ -397,6 +401,9 @@ fn apply_rules(
     writes_picture_color: bool,
 ) -> Result<()> {
     let tag = edits.elements[element].tag.clone();
+    let read = |source, property: &str| {
+        fact_node(source, facts, item, command).with_context(|| format!("<{property}>"))
+    };
     for rule in FACT_OBJECT_RULES {
         if !rule.tags.contains(&tag.as_str()) {
             continue;
@@ -409,7 +416,7 @@ fn apply_rules(
             }
             if writes_picture_color {
                 let text_color = child_text(edits, element, "TextColor")?;
-                let stored = fact_node(rule.source, facts, item, command)?;
+                let stored = read(rule.source, rule.element)?;
                 // When 8.5.1 reads the newer decoration it uses the last
                 // colour in the bag for both XML values (raw-85x, E16).
                 if tag == rules::PICTURE_DECORATION
@@ -417,10 +424,10 @@ fn apply_rules(
                         == Some(rules::DECORATION_BAG_2_22)
                 {
                     let Some(colour) = stored else {
-                        bail!("missing decoration colour");
+                        bail!("missing PictureColor");
                     };
                     if colour.to_text() != rules::BLACK_COLOR {
-                        bail!("unexpected revision 8 decoration colour");
+                        bail!("unexpected revision 8 PictureColor");
                     }
                     if let Some((child, _)) = text_color {
                         edits.remove(child);
@@ -443,7 +450,7 @@ fn apply_rules(
             }
             continue;
         }
-        let Some(node) = fact_node(rule.source, facts, item, command)? else {
+        let Some(node) = read(rule.source, rule.element)? else {
             continue;
         };
         let mut payload = None;
@@ -451,7 +458,7 @@ fn apply_rules(
             .map_err(|error| anyhow!("<{tag}> {error}"))?;
         if let Some((file_name, content)) = payload {
             let item_name = element_name(edits, element)
-                .ok_or_else(|| anyhow!("<{tag}> with an inline picture has no name"))?;
+                .ok_or_else(|| anyhow!("inline <{}> has no owner name", rule.element))?;
             assets.push(ibcmd_form_body::FormItemAsset {
                 item_name,
                 file_name,
@@ -468,7 +475,7 @@ fn apply_rules(
     if tag == FormRootChildItemsTitleLocationSchema::FORM_XML_NAME && !facts.root_tail.is_empty() {
         let schema = FormRootChildItemsTitleLocationSchema::from_raw_layout(facts.root_tail.len());
         if schema.is_none() {
-            bail!("Form has an unsupported root tail shape");
+            bail!("unsupported Form trailer for ChildItemsTitleLocation");
         }
     }
     if let Some(item) = item {
@@ -485,7 +492,9 @@ fn apply_rules(
                     item.tail.len(),
                 );
                 if hierarchy_schema.is_none() || mark_required_schema.is_none() {
-                    bail!("Table has an unsupported hierarchy-panel or mark-required tail shape");
+                    bail!(
+                        "unsupported Table trailer for HierarchyPanelLocation and MarkRequiredComplete"
+                    );
                 }
                 apply_complex_settings_view_mode(edits, element, item)?
             }
@@ -498,7 +507,7 @@ fn apply_rules(
         }
     }
     for (name, source) in rules::scalars(&tag) {
-        let Some(node) = fact_node(source, facts, item, command)? else {
+        let Some(node) = read(source, name)? else {
             continue;
         };
         let code = node
@@ -527,7 +536,8 @@ fn apply_rules(
             }
         }
         if tag == rules::INPUT_TAG && item.bag_revision.as_deref() == Some(rules::INPUT_BAG) {
-            emit_multiple_values_picture(edits, element, item, object_refs, assets)?;
+            emit_multiple_values_picture(edits, element, item, object_refs, assets)
+                .context(rules::MULTIPLE_PICTURE)?;
         }
     }
     for rule in FACT_RULES {
@@ -536,8 +546,8 @@ fn apply_rules(
         }
         let code = match rule.source {
             FactSource::ItemPair(revision, first, second) => {
-                let first = fact_node(FactSource::Item(revision, first), facts, item, command)?;
-                let second = fact_node(FactSource::Item(revision, second), facts, item, command)?;
+                let first = read(FactSource::Item(revision, first), rule.element)?;
+                let second = read(FactSource::Item(revision, second), rule.element)?;
                 match (
                     first.and_then(Node::as_leaf),
                     second.and_then(Node::as_leaf),
@@ -551,7 +561,7 @@ fn apply_rules(
                 }
             }
             source => {
-                let Some(node) = fact_node(source, facts, item, command)? else {
+                let Some(node) = read(source, rule.element)? else {
                     continue;
                 };
                 node.as_leaf()
@@ -597,9 +607,8 @@ fn apply_rules(
     // (88 buttons of the БСП 8.5 ServiceDesk extension, none of them the other
     // way round), while the 8.3.27 slot that also says so is set on six of the
     // eight default buttons and left `0` on two.
-    if tag == "Button"
-        && fact_node(FactSource::Item("34", 5), facts, item, command)?.and_then(Node::as_leaf)
-            == Some("0")
+    if ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&tag)
+        && read(rules::BUTTON_IMPORTANCE, "ButtonImportance")?.and_then(Node::as_leaf) == Some("0")
         && edits.direct_children(element, "DefaultButton").is_empty()
     {
         edits.insert_child(
@@ -630,7 +639,9 @@ fn emit_multiple_values_picture(
     }
     let name = rules::MULTIPLE_PICTURE;
     let mut payload = None;
-    let picture = &block[form_slots::MULTIPLE_VALUES_PICTURE];
+    let picture = block
+        .get(form_slots::MULTIPLE_VALUES_PICTURE)
+        .context("missing picture member")?;
     if let Some(body) = fact_object_xml(
         FactObject::Picture,
         name,
@@ -778,8 +789,15 @@ pub fn apply_form_facts_for_dialect(
     writes_picture_color: bool,
 ) -> Result<(String, Vec<ibcmd_form_body::FormItemAsset>)> {
     let mut assets = Vec::new();
-    let mut edits = XmlEdits::new(&xml)?;
+    let mut edits = XmlEdits::new(&xml).context("8.5 Form.xml")?;
     let root = edits.root()?;
+    let refusal = |edits: &XmlEdits<'_>, element: usize, error: anyhow::Error| {
+        let version = if writes_picture_color { "2.21" } else { "2.22" };
+        let tag = &edits.elements[element].tag;
+        let name = element_name(edits, element).unwrap_or_default();
+        let id = edits.elements[element].id.as_deref().unwrap_or("-");
+        anyhow!("{version} Form.xml <{tag}> {name} (id {id}) {error:#}")
+    };
     apply_rules(
         &mut edits,
         root,
@@ -790,8 +808,10 @@ pub fn apply_form_facts_for_dialect(
         adoption,
         &mut assets,
         writes_picture_color,
-    )?;
-    apply_choice_value_pictures(&mut edits, facts, object_refs)?;
+    )
+    .map_err(|error| refusal(&edits, root, error))?;
+    apply_choice_value_pictures(&mut edits, facts, object_refs)
+        .context("Form.xml ChoiceList.Picture")?;
     match facts.root_scale.as_deref() {
         None | Some("100") => {}
         Some(scale) => {
@@ -843,7 +863,8 @@ pub fn apply_form_facts_for_dialect(
                 adoption,
                 &mut assets,
                 writes_picture_color,
-            )?;
+            )
+            .map_err(|error| refusal(&edits, element, error))?;
             if edits.elements[element].tag == "HTMLDocumentField"
                 && let Some(Node::List(tuple)) = item.bag_tail.first()
                 && let [_, _, _, code, width, _, _] = tuple.as_slice()
@@ -866,10 +887,12 @@ pub fn apply_form_facts_for_dialect(
                 &edits.elements[element].tag,
                 &item.revision,
             ) {
-                omit_automatic_button_background(&mut edits, element)?;
+                omit_automatic_button_background(&mut edits, element)
+                    .map_err(|error| refusal(&edits, element, error))?;
             }
             if writes_default_button_importance {
-                default_button_importance(&mut edits, element, item)?;
+                default_button_importance(&mut edits, element, item)
+                    .map_err(|error| refusal(&edits, element, error))?;
             }
         }
     }
@@ -885,10 +908,14 @@ pub fn apply_form_facts_for_dialect(
                 adoption,
                 &mut assets,
                 writes_picture_color,
-            )?;
+            )
+            .map_err(|error| refusal(&edits, element, error))?;
         }
     }
-    Ok((edits.finish_with_order(slots::child_order)?, assets))
+    let xml = edits
+        .finish_with_order(slots::child_order)
+        .map_err(|error| anyhow!("8.5 Form.xml child order {error}"))?;
+    Ok((xml, assets))
 }
 
 #[cfg(test)]
@@ -1033,6 +1060,47 @@ mod tests {
             ("InputField", "TimeChoiceMode"),
         ] {
             assert!(slots::scalar_xml(tag, name, "999").is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_slots_report_the_form_owner_and_property() {
+        for (tag, property, item) in [
+            (
+                "Button",
+                "BackPicture",
+                FormItemFactsV8_5_1 {
+                    revision: "34".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "InputField",
+                "MultipleValuesPicture",
+                FormItemFactsV8_5_1 {
+                    bag_revision: Some("38".into()),
+                    bag_tail: vec![
+                        Node::Leaf("{1,0}".into()),
+                        Node::Leaf(ibcmd_format_schema::form::EMPTY_PICTURE_BRACE.into()),
+                        Node::Leaf("{1,0}".into()),
+                    ],
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let xml = form(&format!("<{tag} name=\"Probe\" id=\"17\"></{tag}>"));
+            let facts = FormFactsV8_5_1 {
+                items: BTreeMap::from([("17".into(), item)]),
+                ..Default::default()
+            };
+            let Err(error) = apply_form_facts_8_5_1(xml, &facts, &BTreeMap::new(), None, false)
+            else {
+                panic!("Form <{tag}> accepted missing {property}");
+            };
+            let message = format!("{error:#}");
+            for part in ["Form", tag, "Probe", "17", property] {
+                assert!(message.contains(part), "{message}");
+            }
         }
     }
 

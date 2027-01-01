@@ -964,7 +964,7 @@ pub const FACT_RULES: &[FactRule] = &[
     // Buttons: members the `34` record appends.
     FactRule {
         tags: &["Button"],
-        source: FactSource::Item("34", 5),
+        source: crate::form_v85_slots::BUTTON_IMPORTANCE,
         element: "ButtonImportance",
         replaces: &[],
         values: &form_schema::BUTTON_IMPORTANCE_VALUES,

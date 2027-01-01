@@ -9401,7 +9401,10 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
                         && (period_behavior.len() != 3
                             || !period_behavior.windows(2).all(|p| p[0] == p[1]))
                     {
-                        return Err(anyhow!("unexpected PeriodField server behavior copies"));
+                        return Err(anyhow!(
+                            "Form.xml PeriodField has unexpected {} copies",
+                            sweep::SERVER_BEHAVIOR
+                        ));
                     }
                     period_depth = None;
                 }

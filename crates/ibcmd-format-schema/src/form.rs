@@ -86,6 +86,9 @@ pub const FORM_CHOICE_LIST_VALUE_UUID: &str = "0e704aa2-07bd-48b9-8223-a0212c4d5
 /// Event UUID for `UsualGroup.Click` introduced in 8.5.
 pub const GROUP_CLICK_EVENT_UUID: &str = "a3da1388-983a-4d28-87f2-5096d7e3a4ef";
 
+/// Designer stores the item assets below the owning form directory.
+pub const FORM_ITEMS_SUFFIX: &str = "Ext/Form/Items";
+
 /// Canonical native brace sentinels for unset/default form members.
 pub const EMPTY_PICTURE_BRACE: &str = "{4,0,{0},\"\",-1,-1,1,0,\"\"}";
 /// Unset color in 8.3.27 encoding (`{3,4,{0}}`; becomes `{4,4,{0},4}` in 8.5.1).

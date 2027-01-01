@@ -113,6 +113,9 @@ pub fn rank(tag: &str, name: &str) -> Option<usize> {
     names(tag).position(|child| child == name)
 }
 
+/// The tooltip is a service owner outside the isolated slot sweeps.
+pub const TOOLTIP: &str = "ExtendedTooltip";
+
 /// Modern controls inherit the measured header and service anchors. In both
 /// 8.5 builds hyperlink representation precedes display variant.
 pub fn modern(
@@ -170,7 +173,7 @@ pub fn modern(
             ("ChildItemsTitleLocation", "ShowTitle"),
         ],
         "Popup" => &[("Height", "ShapeRepresentation")],
-        "ExtendedTooltip" => &[("MaxHeight", "Title")],
+        TOOLTIP => &[("MaxHeight", "Title"), ("Border", anchor)],
         "GanttChartField" => &[("Table", "Events")],
         "PDFDocumentField" => &[("ViewStatusAddition", "Events")],
         "UsualGroup" => &[
