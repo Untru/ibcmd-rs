@@ -901,6 +901,7 @@ fn assert_unchanged_sync(root: &Path, db: &Path, unlisted_file: Option<(&str, &s
     assert!(!out.join("manifest.json").exists());
     let info = out.join("ConfigDumpInfo.xml");
     let stamp = fs::metadata(&info).unwrap().modified().unwrap();
+    let original = fs::read(out.join("Configuration.xml")).unwrap();
     fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
     if let Some((id, file)) = unlisted_file {
         assert!(!fs::read_to_string(&info).unwrap().contains(id));
@@ -925,6 +926,15 @@ fn assert_unchanged_sync(root: &Path, db: &Path, unlisted_file: Option<(&str, &s
     assert_eq!(value["incremental"]["written_files"], 0);
     assert_eq!(tree(&out), before);
     assert_eq!(fs::metadata(info).unwrap().modified().unwrap(), stamp);
+
+    if unlisted_file.is_some() {
+        // Repairing the root must not convert unlisted rows either.
+        fs::rename(out.join("Configuration.xml"), root.join("edited.xml")).unwrap();
+        let mut expected = before;
+        expected.insert("Configuration.xml".to_owned(), original);
+        ok(&run(db, &["--sync"], &[out.clone().into_os_string()]));
+        assert_eq!(tree(&out), expected);
+    }
 }
 
 #[test]
@@ -2135,20 +2145,29 @@ fn mutate_configuration(
 #[test]
 fn sync_restores_a_missing_descriptor_even_with_current_versions() {
     let (root, db) = lab("sync-missing-root");
-    let full = root.join("full");
-    ok(&run(&db, &[], &[full.clone().into_os_string()]));
     let sync = root.join("sync");
-    fs::create_dir(&sync).unwrap();
-    fs::copy(
-        full.join("ConfigDumpInfo.xml"),
-        sync.join("ConfigDumpInfo.xml"),
+    ok(&run(&db, &[], &[sync.clone().into_os_string()]));
+    fs::write(
+        sync.join("CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl"),
+        b"local edit",
     )
     .unwrap();
+    let mut expected = tree(&sync);
+    fs::rename(sync.join("Configuration.xml"), root.join("original.xml")).unwrap();
     ok(&run(&db, &["--sync"], &[sync.clone().into_os_string()]));
-    assert_eq!(
-        fs::read(sync.join("Configuration.xml")).unwrap(),
-        fs::read(full.join("Configuration.xml")).unwrap()
-    );
+    assert_eq!(tree(&sync), expected);
+
+    // An inventory alone authorizes the same repair, not a full export.
+    let sparse = root.join("sparse");
+    fs::create_dir(&sparse).unwrap();
+    fs::copy(
+        sync.join("ConfigDumpInfo.xml"),
+        sparse.join("ConfigDumpInfo.xml"),
+    )
+    .unwrap();
+    ok(&run(&db, &["--sync"], &[sparse.clone().into_os_string()]));
+    expected.retain(|name, _| matches!(name.as_str(), "Configuration.xml" | "ConfigDumpInfo.xml"));
+    assert_eq!(tree(&sparse), expected);
 }
 
 #[test]
@@ -3100,15 +3119,20 @@ fn extension_export_info_status_objects_and_base_sync_match_native_8327_hashes()
         &[sync_dir.as_os_str().to_owned()],
     );
     ok(&sync_noop);
+    fs::write(
+        sync_dir.join("CommonModules/ТестРасширение_Модуль/Ext/Module.bsl"),
+        b"local edit",
+    )
+    .unwrap();
+    let expected = tree(&sync_dir);
     let descriptor = sync_dir.join("Configuration.xml");
-    let original = root.join("original.xml");
-    fs::rename(&descriptor, &original).unwrap();
+    fs::rename(&descriptor, root.join("original.xml")).unwrap();
     ok(&run_ext(
         &applied_db,
         &["--extension", ext, "--sync"],
         &[sync_dir.as_os_str().to_owned()],
     ));
-    assert_eq!(fs::read(&descriptor).unwrap(), fs::read(original).unwrap());
+    assert_eq!(tree(&sync_dir), expected);
     stop_after_inventory_rename(&sync_dir);
     // A local edit alone does not change the extension inventory.
     fs::write(&descriptor, b"local edit").unwrap();
