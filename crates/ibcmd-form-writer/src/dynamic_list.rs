@@ -326,7 +326,7 @@ impl FieldMap {
     }
 
     /// The field-map block of the bag.
-    pub(crate) fn pairs(&self, required: &[String]) -> Vec<(String, String)> {
+    pub(crate) fn pairs(&self, required: &[String], fresh: bool) -> Vec<(String, String)> {
         let mut pairs = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
             pairs.push((
@@ -354,7 +354,7 @@ impl FieldMap {
         }
         pairs.push((
             "FieldsMapSecondaryNamesLoaded".to_string(),
-            format!("{{\"B\",{}}}", u8::from(!self.entries.is_empty())),
+            format!("{{\"B\",{}}}", u8::from(!fresh || !self.entries.is_empty())),
         ));
         let mut required = required.to_vec();
         required.sort_by_key(|id| id.parse::<i64>().unwrap_or(i64::MAX));
@@ -1106,12 +1106,12 @@ pub(crate) mod automatic {
         if scalar(&props, "Name")? != name {
             return None;
         }
-        if schema::explicit_use(&scalar(&props, "AutoUse")?)? {
-            return schema::independent_separator(
-                &scalar(&props, "DataSeparation")?,
-                &scalar(&props, "SeparatedDataUse")?,
-            )
-            .then_some(());
+        if schema::automatic_separator(
+            &scalar(&props, "AutoUse")?,
+            &scalar(&props, "DataSeparation")?,
+            &scalar(&props, "SeparatedDataUse")?,
+        )? {
+            return Some(());
         }
         for (tag, raw) in children(&props, "Content")? {
             if tag != schema::CONTENT_ITEM {
@@ -1362,6 +1362,9 @@ pub(crate) mod automatic {
         let manual = scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?;
         let table = scalar(&settings, "MainTable").unwrap_or_default();
         let query = if manual {
+            if configuration(source)?.script_variant != schema::RUSSIAN_SCRIPT {
+                return None;
+            }
             let text = scalar(&settings, "QueryText")?;
             let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
             if query.sources().len() != 1 {
@@ -1760,6 +1763,7 @@ pub(crate) fn dynamic_list_bag(
     attribute: &str,
     map: &FieldMap,
     required: &[String],
+    fresh: bool,
     configuration: &ListConfiguration<'_>,
 ) -> Result<String> {
     let inner = settings_inner(form, attribute)?;
@@ -1812,7 +1816,7 @@ pub(crate) fn dynamic_list_bag(
     let manual_query =
         scalar("ManualQuery").ok_or_else(|| anyhow!("a dynamic list names no <ManualQuery>"))?;
     pairs.push(("ManualQuery".into(), boolean(manual_query == "true")));
-    pairs.extend(map.pairs(required));
+    pairs.extend(map.pairs(required, fresh));
     pairs.push((
         "AutoSaveUserSettings".into(),
         boolean(scalar("AutoSaveUserSettings").as_deref() != Some("false")),
@@ -2171,10 +2175,17 @@ mod tests {
     </Settings>
 </Attribute>"#;
         assert!(
-            dynamic_list_bag(form, "List", &FieldMap::default(), &[], &configuration)
-                .unwrap_err()
-                .to_string()
-                .contains("UnsupportedKey")
+            dynamic_list_bag(
+                form,
+                "List",
+                &FieldMap::default(),
+                &[],
+                false,
+                &configuration,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("UnsupportedKey")
         );
         let mut settings = crate::FormXmlDynamicListSettings {
             main_table: Some("Catalog.Sample".into()),
@@ -2273,7 +2284,7 @@ mod tests {
         assert_eq!(twin_of(&map, "Ref"), None);
         assert_eq!(twin_of(&map, "DeletionMark"), None);
         assert_eq!(twin_of(&map, "Code"), Some("Код"));
-        let pairs = map.pairs(&[]);
+        let pairs = map.pairs(&[], true);
         let secondary = pairs
             .iter()
             .filter(|(key, _)| key.starts_with("FieldsMapItemSecondaryName"))

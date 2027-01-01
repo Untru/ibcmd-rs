@@ -2666,6 +2666,7 @@ fn native_dynamic_list_bag(
     attribute: &str,
     map: &crate::dynamic_list::FieldMap,
     required: &[String],
+    fresh: bool,
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
     use crate::dynamic_list::{ListConfiguration, dynamic_list_bag};
@@ -2691,6 +2692,7 @@ fn native_dynamic_list_bag(
         attribute,
         map,
         required,
+        fresh,
         &ListConfiguration {
             type_id: &type_id,
             style_item: &style_item,
@@ -8722,6 +8724,22 @@ fn declared_appearance_bindings(
                 ));
                 continue;
             }
+            let folded = rest.to_lowercase();
+            if attribute
+                .columns
+                .iter()
+                .any(|c| c.name.to_lowercase() == folded)
+            {
+                return None;
+            }
+        } else {
+            let folded = head.to_lowercase();
+            if attributes
+                .iter()
+                .any(|attr| attr.name.to_lowercase() == folded)
+            {
+                return None;
+            }
         }
         bindings.push_str(&format!(",{path},\"\",{{0}},{{0}}"));
     }
@@ -9302,6 +9320,7 @@ fn format_native_form_body_with_bindings(
                     &attribute.name,
                     map,
                     required,
+                    fresh_layout,
                     source,
                 )?)
             }
@@ -9861,7 +9880,7 @@ fn inherited_attribute_record(
     let settings = lists
         .get(&attribute.name)
         .and_then(|(map, required)| {
-            native_dynamic_list_bag(form_text, &attribute.name, map, required, Some(source)).ok()
+            native_dynamic_list_bag(form_text, &attribute.name, map, required, false, Some(source)).ok()
         })
         .or_else(|| {
             if !matches!(attribute.types.as_slice(), [kind] if kind == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE)
@@ -29609,6 +29628,9 @@ mod tests {
             .replace("xsi", "instance");
         assert_eq!(bind(&aliases).as_deref(), Some(expected));
         assert_eq!(bind(&section.replace("Rows.Cost", "Rows.Cost.Code")), None);
+        for mismatched in ["rows.Cost", "Rows.cost"] {
+            assert_eq!(bind(&section.replace("Rows.Cost", mismatched)), None);
+        }
         for kind in ["dcscor:Unknown", "xs:Field", "other:Field"] {
             assert_eq!(
                 bind(&section.replace("dcscor:Field\">Rows<", &format!("{kind}\">Rows<"))),
@@ -31266,7 +31288,7 @@ mod tests {
             .filter(|(required, _)| *required)
             .map(|(_, path)| map.required_id(path).unwrap())
             .collect::<Vec<_>>();
-        let pairs = map.pairs(&required);
+        let pairs = map.pairs(&required, true);
         assert!(pairs.contains(&("ReqMapFieldId0".into(), r#"{"N",11}"#.into())));
         assert!(pairs.contains(&("ReqMapFieldId1".into(), r#"{"N",15}"#.into())));
         let lists = [("Rows".to_owned(), (map, required))].into_iter().collect();

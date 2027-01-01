@@ -12911,8 +12911,14 @@ pub mod automatic_list {
         }
     }
 
-    pub fn independent_separator(separation: &str, usage: &str) -> bool {
-        separation == "Separate" && usage == "Independently"
+    /// Only the independent automatic separator is absent from the search.
+    pub fn automatic_separator(auto: &str, separation: &str, usage: &str) -> Option<bool> {
+        match (auto, separation, usage) {
+            ("Use", "Separate", "Independently") => Some(true),
+            ("DontUse", "DontUse", "Independently")
+            | ("DontUse", "Separate", "IndependentlyAndSimultaneously") => Some(false),
+            _ => None,
+        }
     }
 }
 

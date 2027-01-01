@@ -976,6 +976,46 @@ fn main_table_less_dynamic_list_root_command_set_preserves_find_by_current_value
 }
 
 #[test]
+fn localized_manual_projection_requires_russian_script() -> Result<()> {
+    let xml = format!(
+        r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
+        <Attributes><Attribute name="Rows" id="1">
+            <Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+            <UseAlways><Field>Rows.Номер</Field></UseAlways>
+            <Settings xsi:type="DynamicList">
+                <ManualQuery>true</ManualQuery><DynamicDataRead>true</DynamicDataRead>
+                <MainTable>Document.Probe</MainTable>
+                <QueryText>ВЫБРАТЬ T.Ссылка, T.ПометкаУдаления, T.Номер, T.Дата, T.Проведен ИЗ Документ.Probe КАК T</QueryText>
+                <ListSettings/>
+            </Settings>
+        </Attribute></Attributes></Form>"#
+    );
+    for (script, id) in [("Russian", 2), ("English", 1)] {
+        let mut source = StubMetadataSource::default();
+        source.ref_uuids.insert(
+            "Document.Probe".into(),
+            "40000000-0000-4000-8000-000000000001".into(),
+        );
+        source.files.insert(
+            "Configuration.xml".into(),
+            format!(
+                "<MetaDataObject><Configuration><Properties><ScriptVariant>{script}</ScriptVariant>\
+                </Properties></Configuration></MetaDataObject>"
+            )
+            .into_bytes(),
+        );
+        source.files.insert(
+            "Documents/Probe.xml".into(),
+            b"<MetaDataObject><Document><Properties><Name>Probe</Name></Properties></Document></MetaDataObject>".to_vec(),
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None)?;
+        assert!(body.contains(&format!(r#""FieldsMapItemId0",{{"N",{id}}}"#)));
+        assert!(body.contains(&format!(r#""ReqMapFieldId0",{{"N",{id}}}"#)));
+    }
+    Ok(())
+}
+
+#[test]
 fn automatic_lists_share_a_refused_common_attribute_index() -> Result<()> {
     let mut source = StubMetadataSource::default();
     source.ref_uuids.insert(
