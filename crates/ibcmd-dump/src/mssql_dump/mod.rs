@@ -1832,6 +1832,25 @@ fn dump_config_inner(
     hooks: DumpHooks,
     scope: DescriptorScope<'_>,
 ) -> Result<MssqlDumpConfigReport> {
+    let needs_stage = || -> Result<bool> {
+        Ok(hooks.sink.is_none()
+            && args.overwrite
+            && !profile_indexes_only()
+            && args.output_dir.try_exists()?
+            && fs::read_dir(&args.output_dir)
+                .with_context(|| {
+                    format!("cannot read output directory {}", args.output_dir.display())
+                })?
+                .next()
+                .transpose()?
+                .is_some())
+    };
+    // Reserve the actual sibling before reading the snapshot. The destination
+    // itself may be writable even when its parent is not.
+    let collect_manifest = args.collect_all_source_asset_diagnostics && args.write_manifest;
+    let mut diagnostics = (collect_manifest && needs_stage()?)
+        .then(|| CandidateDirectory::reserve(&args.output_dir))
+        .transpose()?;
     // Lab aid: `IBCMD_RS_EXTENSION_MODE=1` runs this export as an extension
     // export's converters run (rows written by `IBCMD_RS_EXTENSION_NORMALIZED_ROWS_OUT`),
     // to probe one row without a database.
@@ -2005,16 +2024,10 @@ fn dump_config_inner(
     // A body can fail after descriptor preflight. Hold both tables and their
     // manifest together until all rows have converted. Profiling writes only
     // its manifest and must never withdraw a source tree.
-    let overwrite = if to_disk
-        && args.overwrite
-        && !profile_indexes_only()
-        && args.output_dir.try_exists()?
-        && fs::read_dir(&args.output_dir)
-            .with_context(|| format!("cannot read output directory {}", args.output_dir.display()))?
-            .next()
-            .transpose()?
-            .is_some()
-    {
+    let overwrite = if needs_stage()? {
+        if collect_manifest && diagnostics.is_none() {
+            diagnostics = Some(CandidateDirectory::reserve(&args.output_dir)?);
+        }
         Some(crate::overwrite::Overwrite::prepare(&args.output_dir)?)
     } else {
         None
@@ -2149,10 +2162,10 @@ fn dump_config_inner(
 
     if let Err(error) = checks {
         let error = before_publication(error);
-        if overwrite.is_some() && args.collect_all_source_asset_diagnostics && write_manifest {
+        if let (Some(_), Some(dir)) = (&overwrite, diagnostics) {
             // The stage is discarded. Keep only the candidate manifest beside
             // the destination, leaving the previous manifest with its tree.
-            let saved = save_candidate_manifest(&args.output_dir, &manifest_path);
+            let saved = dir.save(&manifest_path);
             return Err(match saved {
                 Ok(path) => error.context(format!("Candidate manifest: {}", path.display())),
                 Err(cause) => error.context(format!("Cannot save candidate manifest: {cause:#}")),
@@ -2180,16 +2193,40 @@ fn dump_config_inner(
     })
 }
 
-fn save_candidate_manifest(output: &Path, manifest: &Path) -> Result<PathBuf> {
-    let output = fs::canonicalize(output)?;
-    let dir = output
-        .parent()
-        .context("no parent directory for the diagnostic export")?
-        .join(format!(".ibcmd-diagnostics-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let path = dir.join("manifest.json");
-    fs::copy(manifest, &path).with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(path)
+struct CandidateDirectory(PathBuf);
+
+impl CandidateDirectory {
+    fn reserve(output: &Path) -> Result<Self> {
+        let output = fs::canonicalize(output)?;
+        let dir = output
+            .parent()
+            .context("no parent directory for the diagnostic export")?
+            .join(format!(".ibcmd-diagnostics-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).with_context(|| {
+            format!(
+                "--collect-all-source-asset-diagnostics cannot create {} beside the export",
+                dir.display()
+            )
+        })?;
+        Ok(Self(dir))
+    }
+
+    fn save(&self, manifest: &Path) -> Result<PathBuf> {
+        let path = self.0.join("manifest.json");
+        let mut source = fs::File::open(manifest)?;
+        let mut target = fs::File::create_new(&path)
+            .with_context(|| format!("cannot create {}", path.display()))?;
+        std::io::copy(&mut source, &mut target)
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        Ok(path)
+    }
+}
+
+impl Drop for CandidateDirectory {
+    fn drop(&mut self) {
+        // Remove only an unused reservation. A saved report keeps its directory.
+        let _ = fs::remove_dir(&self.0);
+    }
 }
 
 /// The rows an active dynamic generation of the Config table publishes under
