@@ -12534,7 +12534,7 @@ pub(super) struct FormOwnerScopedBindingIndexes {
     invalid_nested_table_columns: BTreeSet<(String, String)>,
     /// Whether an extension export runs (`FormParseContext::extension_export`).
     /// Form-wide, and carried here for the same reason `form_main_attribute`
-    /// is: the readers that ask -- a planner's drag flag, an input field's
+    /// is: the readers that ask -- an input field's
     /// available types and an additional column's type pattern -- are reached
     /// through this bundle.
     extension_export: bool,
@@ -15498,10 +15498,8 @@ fn parse_form_child_item_with_metadata_owners(
             }),
         enable_drag: table_schema
             .and_then(|schema| schema.enable_drag(fields))
-            .or_else(|| {
-                parse_planner_field_enable_drag(tag, fields, owner_scoped_bindings.extension_export)
-            }),
-        file_drag_mode: if tag == "Table" {
+            .or_else(|| parse_planner_field_enable_drag(tag, fields)),
+        file_drag_mode: if tag == FormTableSchema::XML_TAG {
             if let Some(schema) = table_schema {
                 schema.file_drag_mode(fields)
             } else {
@@ -19229,19 +19227,13 @@ fn parse_form_excluded_commands(tag: &str, fields: &[&str]) -> Vec<&'static str>
 /// record.
 const FORM_EXCLUDED_COMMAND_SLOT: usize = 48;
 
-/// The mirror of `parse_form_document_field_flag` for a flag whose unwritten
-/// default is `0`: only the `1` state reaches the XML.
-/// A `PlannerField` keeps `EnableDrag` in the option slot behind
-/// `EnableStartDrag` (slot 6, behind slot 5). Evidence: the one planner of the
-/// ServiceDesk extension (`сд_Канбан2`), written `<EnableStartDrag>true` and
-/// `<EnableDrag>true` with both slots `1`; the planners of the ordinary
-/// corpora write neither. Read in an extension export only.
-fn parse_planner_field_enable_drag(
-    tag: &str,
-    fields: &[&str],
-    extension_export: bool,
-) -> Option<bool> {
-    if tag != "PlannerField" || !extension_export {
+/// In the 8.3.27.2214 contrasts, two ordinary planners independently set
+/// EnableStartDrag (option 5) and EnableDrag (6). The extension example
+/// sets both. The ordinary event fixture has 1,0 and omits EnableDrag.
+fn parse_planner_field_enable_drag(tag: &str, fields: &[&str]) -> Option<bool> {
+    if ibcmd_form_schema::FormControlKind::from_xml_tag(tag)
+        != Some(ibcmd_form_schema::FormControlKind::PlannerField)
+    {
         return None;
     }
     let (_, options) = form_document_field_geometry_options(tag, fields)?;
@@ -19251,6 +19243,8 @@ fn parse_planner_field_enable_drag(
     }
 }
 
+/// The mirror of `parse_form_document_field_flag` for a flag whose unwritten
+/// default is `0`: only the `1` state reaches the XML.
 fn parse_form_document_field_on_flag(
     tag: &str,
     fields: &[&str],

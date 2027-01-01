@@ -25817,6 +25817,7 @@ fn planner_field_writes_its_own_geometry_drag_flag_and_events() {
     assert_eq!(item.enable_start_drag, Some(true));
     let xml = format_form_child_items_xml(std::slice::from_ref(&item), 1);
     assert!(!xml.contains("<Width>"), "no Width expected: {xml}");
+    assert!(!xml.contains("<EnableDrag>"), "{xml}");
     let title = xml.find("<Title>").unwrap();
     let title_location = xml.find("<TitleLocation>None</TitleLocation>").unwrap();
     let height = xml.find("<Height>15</Height>").unwrap();
