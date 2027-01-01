@@ -14560,7 +14560,7 @@ mod tests {
         assert_eq!(&parsed.layout[table_fields[3].clone()], "0");
         assert_eq!(&parsed.layout[table_fields[8].clone()], "2");
         assert_eq!(&parsed.layout[table_fields[13].clone()], "0");
-        assert_eq!(&parsed.layout[table_fields[18].clone()], "0");
+        assert_eq!(&parsed.layout[table_fields[18].clone()], "1");
 
         let xml = std::str::from_utf8(xml)?;
         for (location, code, flag, initial, expected) in [
@@ -14583,6 +14583,35 @@ mod tests {
             assert_eq!(&parsed.layout[table[8].clone()], code);
             assert_eq!(&parsed.layout[table[18].clone()], expected);
         }
+        // Native export drops default-valued members. Re-importing those
+        // omissions must clear the previous non-default values together.
+        let omitted = xml
+            .replace("<Representation>List</Representation>", "")
+            .replace("<CommandBarLocation>Top</CommandBarLocation>", "");
+        let mut previous = fields.clone();
+        for slot in [16, 21, 36, 39, 65, 94] {
+            previous[slot] = "1";
+        }
+        previous[3] = "2";
+        previous[18] = "0";
+        let packed = super::pack_form_body_blob_from_form_xml(
+            &make_base(&previous)?,
+            omitted.as_bytes(),
+            None,
+        )?;
+        let parsed = super::parse_form_body_blob(&packed.blob)?;
+        let layout = super::scan_braced_fields(&parsed.layout, 0)?;
+        let table = super::scan_braced_fields(&parsed.layout, layout[3].start)?;
+        for slot in [3, 8, 18, 97] {
+            assert_eq!(&parsed.layout[table[slot].clone()], "1", "slot {slot}");
+        }
+        for slot in [16, 21, 36, 39, 65, 94] {
+            assert_eq!(&parsed.layout[table[slot].clone()], "0", "slot {slot}");
+        }
+        for slot in [30, 38, 70] {
+            assert_eq!(&parsed.layout[table[slot].clone()], "2", "slot {slot}");
+        }
+
         // The conditional visibility prefix shifts both members by one.
         fields[4] = "1";
         fields.insert(5, r#"{0,{0,{"B",0},0}}"#);

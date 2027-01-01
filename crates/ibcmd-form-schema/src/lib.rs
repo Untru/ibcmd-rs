@@ -8890,7 +8890,8 @@ pub enum FormTableXmlProperty {
     AllowGettingCurrentRowURL,
 }
 
-// Native table-head measurements, member 8. Auto is omitted on export.
+// Table head member 8 (table-head-20260921). The native omission probe
+// confirms Auto's code, None and Top. Bottom comes from the head model.
 const TABLE_COMMAND_BAR_LOCATIONS: [(&str, &str); 4] =
     [("None", "0"), ("Auto", "1"), ("Top", "2"), ("Bottom", "3")];
 
@@ -9636,13 +9637,35 @@ impl FormTableSchema {
         Some(Self)
     }
 
+    pub const CHANGE_ROW_ORDER: &str = "ChangeRowOrder";
+
+    pub const fn representation_slot(self) -> usize {
+        3
+    }
+
+    pub const fn title_slot(self) -> usize {
+        9
+    }
+
+    pub const fn height_in_table_rows_slot(self) -> usize {
+        21
+    }
+
+    pub const fn default_item_slot(self) -> usize {
+        FormTableSlot::DefaultItem.index()
+    }
+
+    pub const fn use_alternation_row_color_slot(self) -> usize {
+        FormTableSlot::UseAlternationRowColor.index()
+    }
+
     pub fn representation(self, value: &str) -> Option<(usize, &'static str)> {
         let code = match value {
             "List" => "0",
             "Tree" => "2",
             _ => return None,
         };
-        Some((3, code))
+        Some((self.representation_slot(), code))
     }
 
     pub fn command_bar_location_slot(self, fields: &[&str]) -> Option<usize> {
@@ -9665,6 +9688,11 @@ impl FormTableSchema {
 
     pub const fn counted_property_bag_pair_count_slot(self) -> usize {
         Self::COUNTED_PROPERTY_BAG_PAIR_COUNT_SLOT
+    }
+
+    pub fn bag_fits_before_tail(self, fields: &[&str], end: usize) -> bool {
+        let fixed = Self::BASE_FIELD_COUNT - Self::COUNTED_PROPERTY_BAG_PAIR_COUNT_SLOT - 1;
+        fields.len().saturating_sub(end) >= fixed
     }
 
     pub fn counted_property_bag_bounds(self, fields: &[&str]) -> Option<(usize, usize)> {
@@ -10126,6 +10154,7 @@ impl FormTableSchema {
     pub fn file_drag_mode_raw_code(self, value: &str) -> Option<&'static str> {
         match value {
             "AsFile" => Some("0"),
+            "AsFileRef" => Some("1"),
             _ => None,
         }
     }
