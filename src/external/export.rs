@@ -392,6 +392,7 @@ mod tests {
             output_dir: "out".into(),
             source_version: "2.20".into(),
             files_written: 1,
+            configuration_id: None,
             source_receipt: None,
             storage: ibcmd_cf::export::StorageExportReport::from_parts(
                 None,

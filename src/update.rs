@@ -37,6 +37,9 @@ use crate::{
     mssql_dump::{StorageImageSourceExportReport, stored_config_versions},
 };
 
+pub(crate) const KEPT_EXPORT: &str = "The previous export was kept. To inspect any partial result, \
+    run cf export into a separate empty directory without --update, --overwrite or --fail-on-opaque";
+
 /// How the tree was brought up to the new file.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UpdateSummary {
@@ -290,13 +293,8 @@ pub fn update_incrementally(
     // decoding into scratch so its graph and digests can be validated; only
     // the changed outputs below are copied to the indexed source tree.
     let report = if is_extension {
-        crate::extension::export_entries_to_source(
-            profile,
-            entries,
-            scratch,
-            false,
-            source_version,
-        )?
+        crate::extension::export_entries_to_source(profile, entries, scratch, false, source_version)
+            .context(KEPT_EXPORT)?
     } else {
         crate::mssql_dump::export_cf_update_to_source(
             profile,
@@ -309,11 +307,10 @@ pub fn update_incrementally(
     // Both subsets retain the root. A refused descriptor can be opaque,
     // so checking only failed rows would let the update advance its index.
     if let Some(reason) = report.missing_configuration_reason() {
-        anyhow::bail!("{reason}; the tree is unchanged");
+        anyhow::bail!("Cannot update Configuration.xml: {reason}. {KEPT_EXPORT}");
     }
-    check_rendered_entries(&report.storage)?;
     let mut outputs = BTreeMap::new();
-    let removed = if is_extension {
+    let removed = if compare_complete_tree(&report.storage, changed, is_extension)? {
         // A predefined list can change a descriptor or form without moving
         // its version. Compare the complete image before marking the tree.
         let diff = load::diff_trees(tree, scratch)?;
@@ -375,15 +372,21 @@ pub fn update_incrementally(
     Ok((Some(report), summary))
 }
 
-/// Before using missing outputs as deletions, account for every row the
-/// subset renderer saw, including descriptors and retained CFE entries.
-fn check_rendered_entries(storage: &ibcmd_cf::export::StorageExportReport) -> Result<()> {
+/// A CF subset must account for every rendered row. If a retained
+/// CFE entry failed, its absent files are not evidence of deletion. Apply
+/// just the changed entries and their indexed removals as for a CF subset.
+fn compare_complete_tree(
+    storage: &ibcmd_cf::export::StorageExportReport,
+    changed: &BTreeSet<String>,
+    is_extension: bool,
+) -> Result<bool> {
     let failed = storage
         .entries
         .iter()
         .filter(|entry| {
             entry.unaccounted()
-                || entry.disposition == ibcmd_cf::export::StorageExportDisposition::Failed
+                || ((!is_extension || changed.contains(&entry.logical_key))
+                    && entry.disposition == ibcmd_cf::export::StorageExportDisposition::Failed)
         })
         .map(|entry| {
             format!(
@@ -399,12 +402,12 @@ fn check_rendered_entries(storage: &ibcmd_cf::export::StorageExportReport) -> Re
         .collect::<Vec<_>>();
     if !failed.is_empty() {
         anyhow::bail!(
-            "{} entries of the new file failed to export, the tree is unchanged: {}",
+            "{} entries of the new file failed to export: {}. {KEPT_EXPORT}",
             failed.len(),
             failed.join("; ")
         );
     }
-    Ok(())
+    Ok(is_extension && storage.failed == 0)
 }
 
 /// The versions the tree was exported at: the index's, or, for an index
@@ -503,12 +506,18 @@ fn incremental_update_refuses_an_opaque_extension_root_before_marking_the_tree()
         &tree,
         profile,
         entries.into_iter().collect(),
-        &BTreeSet::from([id]),
+        &BTreeSet::from([id.clone()]),
         version,
         &dir.join("scratch"),
     )
     .unwrap_err();
     assert!(error.to_string().contains("Configuration.xml"), "{error:#}");
+    assert!(error.to_string().contains(&id), "{error:#}");
+    assert!(
+        error.to_string().contains("ConfigurationExtensionPurpose"),
+        "{error:#}"
+    );
+    assert!(error.to_string().contains("999"), "{error:#}");
     assert!(!index::update_interrupted(&tree));
     assert_eq!(fs::read(index::index_path(&tree))?, before);
     assert_eq!(fs::read(tree.join("Configuration.xml"))?, xml);
@@ -521,7 +530,7 @@ mod tests {
     use ibcmd_cf::export::{StorageExportEntryReport, StorageExportReport};
 
     #[test]
-    fn failed_and_unaccounted_rows_block_incremental_publication() -> Result<()> {
+    fn extension_failure_only_blocks_a_changed_entry() -> Result<()> {
         let failed = StorageExportEntryReport::failed_packed("a.0", "a.0", 1, 10, "refused");
         let supported = StorageExportEntryReport::supported_packed(
             "b.0",
@@ -530,14 +539,20 @@ mod tests {
             10,
             vec!["CommonModules/B/Ext/Module.bsl".to_owned()],
         );
+        let changed = BTreeSet::from(["b.0".to_owned()]);
         let complete = StorageExportReport::from_parts(None, 1, 1, vec![supported.clone()]);
-        check_rendered_entries(&complete)?;
+        assert!(compare_complete_tree(&complete, &changed, true)?);
         let partial = StorageExportReport::from_parts(None, 2, 2, vec![failed, supported]);
-        let error = check_rendered_entries(&partial).unwrap_err();
+        assert!(!compare_complete_tree(&partial, &changed, true)?);
+        let error =
+            compare_complete_tree(&partial, &BTreeSet::from(["a.0".to_owned()]), true).unwrap_err();
         assert!(error.to_string().contains("a.0 (refused)"));
+        assert!(error.to_string().contains("previous export was kept"));
+        assert!(error.to_string().contains("empty directory"));
+        assert!(compare_complete_tree(&partial, &changed, false).is_err());
         let opaque = StorageExportEntryReport::opaque_packed("c.0", "c.0", 1, 10, "unknown");
         let partial = StorageExportReport::from_parts(None, 1, 1, vec![opaque]);
-        let error = check_rendered_entries(&partial).unwrap_err();
+        let error = compare_complete_tree(&partial, &changed, true).unwrap_err();
         assert!(error.to_string().contains("c.0 (unknown)"));
         Ok(())
     }
