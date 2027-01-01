@@ -1,7 +1,7 @@
 //! Native export queries on the common SQL/filedb export pipeline.
 use crate::{
     cli::InfobaseConfigExportArgs,
-    mssql_dump::{DumpHooks, FileSink, dump_config_with},
+    mssql_dump::{DumpHooks, ExportLock, FileSink, dump_config_with},
 };
 use anyhow::{Context, Result};
 use std::{
@@ -154,6 +154,25 @@ impl ObjectSink {
         Ok(sink)
     }
 
+    fn publish_selection(&self, lock: Option<ExportLock>) -> Result<()> {
+        let _destination = match lock {
+            Some(lock) => {
+                lock.check(&self.root)?;
+                lock
+            }
+            None => {
+                let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+                if files.is_empty() {
+                    return Ok(());
+                }
+                validate_unlinked_path(&self.root)?;
+                std::fs::create_dir_all(&self.root)?;
+                ExportLock::acquire(&self.root)?
+            }
+        };
+        self.publish()
+    }
+
     fn publish(&self) -> Result<()> {
         self.publish_files(None).map(|_| ())
     }
@@ -255,9 +274,10 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         std::env::current_dir()?.join(&args.output_dir)
     };
     validate_unlinked_path(&root)?;
+    let lock = ExportLock::existing(&root)?;
     ibcmd_xml::source_tree::check_overwrite(&root)?;
     if let Some(extension) = args.extension.as_deref() {
-        return extension_objects(args, extension, &root, names, recursive);
+        return extension_objects(args, extension, &root, names, recursive, lock);
     }
     let mut request = args.connection();
     request.need = super::PlatformNeed::Export {
@@ -296,7 +316,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         )
     })?;
     report.ensure_selected_complete()?;
-    sink.publish()
+    sink.publish_selection(lock)
 }
 
 struct PrivateStagingDir {
@@ -376,6 +396,7 @@ fn extension_objects(
     root: &Path,
     names: &[String],
     recursive: bool,
+    lock: Option<ExportLock>,
 ) -> Result<()> {
     use crate::native_export_status::ConfigDumpInfoSnapshot;
 
@@ -441,7 +462,7 @@ fn extension_objects(
             .with_context(|| format!("missing staged extension output {relative}"))?;
         sink.accept(&root.join(relative), &bytes)?;
     }
-    sink.publish()
+    sink.publish_selection(lock)
 }
 
 pub(crate) fn export_extension_incremental(

@@ -28,6 +28,32 @@ fn competing_exports_refuse_before_sync_recovery() {
         assert!(!run.status.success(), "{run:?}");
         assert!(String::from_utf8_lossy(&run.stderr).contains("another export"));
         assert_eq!(common::files(&out), before);
+        let update = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(&cf)
+            .arg(&out)
+            .arg("--update")
+            .output()
+            .unwrap();
+        assert!(!update.status.success(), "{update:?}");
+        assert!(String::from_utf8_lossy(&update.stderr).contains("another export"));
+        assert_eq!(common::files(&out), before);
+
+        for extension in [None, Some("--extension=Example")] {
+            let objects = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args(["infobase", "config", "export", "objects"])
+                .arg(format!("--db-path={}", root.join("missing-db").display()))
+                .arg("--platform=8.5.1")
+                .arg(format!("--out={}", out.canonicalize().unwrap().display()))
+                .args(extension)
+                .arg("Configuration")
+                .output()
+                .unwrap();
+            assert!(!objects.status.success(), "{objects:?}");
+            let error = String::from_utf8_lossy(&objects.stderr);
+            assert!(error.contains("another export"), "{error}");
+            assert_eq!(common::files(&out), before);
+        }
         // Bypass Drop to exercise process-exit release.
         std::process::exit(73);
     }

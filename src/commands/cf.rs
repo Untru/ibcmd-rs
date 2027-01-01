@@ -1498,7 +1498,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("invalid storage profile `{}`: {source}", args.profile),
         )
     })?;
-    let destination = if args.overwrite && !args.update {
+    let destination = if args.overwrite || args.update {
         ibcmd_dump::mssql_dump::ExportLock::existing(&args.output_dir).map_err(|error| {
             export_failure(
                 &args,
@@ -1520,7 +1520,8 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("failed to open `{}`: {source}", args.input.display()),
         )
     })?;
-    if args.update && crate::load::index::update_interrupted(&args.output_dir) {
+    let existing_update = args.update && destination.is_some();
+    if existing_update && crate::load::index::update_interrupted(&args.output_dir) {
         return Err(export_failure(
             &args,
             profile.clone(),
@@ -1528,7 +1529,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             crate::update::interrupted(&args.output_dir),
         ));
     }
-    let skipped = if args.update {
+    let skipped = if existing_update {
         Overwrite::clean_abandoned(&args.output_dir).map_err(|error| {
             export_failure(
                 &args,
@@ -1540,7 +1541,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     } else {
         BTreeSet::new()
     };
-    if args.update
+    if existing_update
         && !args.fail_on_opaque
         && let Some(summary) =
             crate::update::already_current(&args.output_dir, &args.input, args.source_version)
@@ -1571,8 +1572,10 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     // Validate the new tree before an update replaces indexed files.
     let mut aside = None;
     if args.update {
-        let fresh = crate::update::preflight(&args.output_dir)
-            .map_err(|reason| export_failure(&args, profile.clone(), "update_refused", reason))?;
+        let fresh = !existing_update
+            || crate::update::preflight(&args.output_dir).map_err(|reason| {
+                export_failure(&args, profile.clone(), "update_refused", reason)
+            })?;
         let entries = crate::external::export::entries_of(&archive);
         let planned = if args.fail_on_opaque {
             Err("--fail-on-opaque checks every entry of the current image".to_owned())
@@ -1691,6 +1694,14 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         crate::extension::base_context::require_separate_destination(base_source, &args.output_dir)
             .map_err(export_error)?;
     }
+    // A first update has no index to inspect. Wait for input validation before
+    // creating the directory, then hold it through the index write.
+    let _new_update = if args.update && !existing_update {
+        fs::create_dir_all(&args.output_dir).map_err(|e| export_error(e.into()))?;
+        Some(ibcmd_dump::mssql_dump::ExportLock::acquire(&args.output_dir).map_err(export_error)?)
+    } else {
+        None
+    };
     let mut overwrite = if aside.is_some() {
         None
     } else if !args.update && args.overwrite {
