@@ -11856,7 +11856,7 @@ fn column_group_header_binding_precedes_the_child_pairs() {
     )
     .unwrap();
     assert_eq!(item.child_items.len(), 1);
-    let xml = format_form_child_items_xml(&[item], 1);
+    let xml = format_form_child_item_xml(&item, 2, false);
     let header = "<HeaderDataPath>Heading</HeaderDataPath>";
     assert_eq!(xml.matches(header).count(), 1, "{xml}");
     assert!(xml.find(header).unwrap() < xml.find("<ChildItems>").unwrap());
