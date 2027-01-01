@@ -107,6 +107,55 @@ fn dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> Value {
 }
 
 #[test]
+fn streamed_and_sync_exports_warn_about_unknown_uncounted_rows() {
+    use ibcmd_cf::payload::{PayloadEncoding, decode_payload, encode_payload};
+    use ibcmd_core::limits::ResourceLimits;
+
+    let temp = common::temp_dir("streamed-unknown");
+    let rows = temp.join("rows");
+    rows_of(&fixture(HOME_PAGE), &rows);
+    let id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.0";
+    let versions = rows.join("versions__part0.bin");
+    let encoding = PayloadEncoding::RawDeflate;
+    let pack = |bytes: &[u8]| encode_payload(encoding, bytes, ResourceLimits::default()).unwrap();
+    let data = decode_payload(
+        encoding,
+        &fs::read(&versions).unwrap(),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    // A native uncounted tail is checked for membership but has no XML name.
+    let prefix = std::str::from_utf8(data.bytes())
+        .unwrap()
+        .trim_end()
+        .strip_suffix('}')
+        .unwrap();
+    let text = format!(r#"{prefix},"{id}",11111111-1111-4111-8111-111111111111}}"#);
+    fs::write(versions, pack(text.as_bytes())).unwrap();
+    fs::write(rows.join(format!("{id}__part0.bin")), pack(b"unknown")).unwrap();
+
+    for (name, flags) in [("full", vec![]), ("sync", vec![OsStr::new("--sync")])] {
+        let tree = temp.join(name);
+        let output = run_dump(&rows, &tree, &flags);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stderr.contains(id), "{stderr}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            report["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| {
+                    let warning = warning.as_str().unwrap();
+                    warning.contains(id) && warning.contains("unknown_storage_row")
+                })
+        );
+        assert!(tree.join("Configuration.xml").is_file());
+        assert!(!config_dump_info(&tree).contains(id));
+    }
+}
+
+#[test]
 fn eds_inline_children_have_native_config_dump_info_names() {
     let temp = common::temp_dir("eds-config-dump-info");
     let rows = temp.join("rows");

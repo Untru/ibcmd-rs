@@ -612,6 +612,7 @@ fn timing_report_add_assign_keeps_sqlcmd_bcp_breakdown() {
 fn dump_timing_summary_extracts_batch_followup_fields() {
     let half_gib = 512 * 1024 * 1024usize;
     let report = MssqlDumpConfigReport {
+        warnings: Vec::new(),
         database: "PerfDb".to_string(),
         output_dir: PathBuf::from(r"E:\ibcmd_lab\perf\full"),
         tables: vec![MssqlDumpedTableReport {

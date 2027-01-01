@@ -347,6 +347,8 @@ const WEB_SERVICE_PARAMETER_COLLECTION_UUID: &str = "b78a00b2-2260-4ef5-a70c-178
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MssqlDumpConfigReport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub database: String,
     pub output_dir: PathBuf,
     pub tables: Vec<MssqlDumpedTableReport>,
@@ -2004,6 +2006,7 @@ fn dump_config_inner(
 
     let mut reports = Vec::new();
     let mut manifest_tables = Vec::new();
+    let mut warnings = Vec::new();
     let mut total_timings = MssqlDumpTimingReport::default();
     let mut incremental_summary = None;
     let write_manifest = to_disk && args.write_manifest;
@@ -2089,6 +2092,24 @@ fn dump_config_inner(
                 ))
                 .map_err(before_publication)?;
         }
+        warnings.extend(dumped.rows.iter().filter_map(|row| {
+            let code = row.warning?;
+            let detail = match code {
+                UNRESOLVED_PARENT_LIST => {
+                    "ParentConfigurations.bin saved, supplier files could not be matched"
+                }
+                UNRESOLVED_PARENT_BODY => "vendor .cf has no unique supplier name",
+                _ => "no source file written",
+            };
+            let identity = row
+                .omission_identity
+                .as_deref()
+                .unwrap_or("kind=Configuration");
+            Some(format!(
+                "{code}: {detail} [id={} {identity}]",
+                row.file_name
+            ))
+        }));
         reports.push(MssqlDumpedTableReport {
             table: table.to_string(),
             rows: dumped.rows.len(),
@@ -2170,6 +2191,7 @@ fn dump_config_inner(
     }
 
     Ok(MssqlDumpConfigReport {
+        warnings,
         database: args.database.clone(),
         output_dir: args.output_dir.clone(),
         total_rows: reports.iter().map(|table| table.rows).sum(),
@@ -2971,6 +2993,24 @@ const UNRESOLVED_PARENT_LIST: &str = "unresolved_parent_configurations";
 const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
 
 impl DumpRowContext<'_> {
+    fn classify_omission(
+        &self,
+        row: &mut MssqlDumpRowManifest,
+        templates: &BTreeMap<String, TemplateSourceReference>,
+        has_diagnostic: bool,
+    ) {
+        let id = row.file_name.as_str();
+        let owner = id.split_once('.').map_or(id, |(base, _)| base);
+        if templates
+            .get(owner)
+            .is_some_and(|template| template.orphaned)
+        {
+            row.no_file_kind = Some("OrphanCommonTemplate");
+        } else if !has_diagnostic {
+            row.warning = self.omission_warning(id);
+        }
+    }
+
     /// A recognized descriptor or routed companion owes a file. An unknown
     /// suffix alone cannot establish that obligation, even on a known owner.
     fn omission_warning(&self, id: &str) -> Option<&'static str> {
@@ -4533,15 +4573,11 @@ fn dump_table_rows_with_options_mode(
         {
             let id = row.file_name.as_str();
             if dumped.manifest.module_text_path.is_none() && cf_service_kind(id, source).is_none() {
-                let owner = id.split_once('.').map_or(id, |(base, _)| base);
-                if template_refs
-                    .get(owner)
-                    .is_some_and(|template| template.orphaned)
-                {
-                    dumped.manifest.no_file_kind = Some("OrphanCommonTemplate");
-                } else if !source_asset_diagnostics.contains_key(id) {
-                    dumped.manifest.warning = context.omission_warning(id);
-                }
+                context.classify_omission(
+                    &mut dumped.manifest,
+                    &template_refs,
+                    source_asset_diagnostics.contains_key(id),
+                );
             }
             if dumped.manifest.module_text_path.is_none()
                 || !dumped.source_assets.affected_assets.is_empty()
@@ -6740,7 +6776,26 @@ fn dump_table_rows_streamed(
             timings.process_rows_wall_ms += process_wall_ms;
             cpu_add(&mut timings, "process_rows", process_cpu);
             for dumped in dumped_rows? {
-                let dumped = dumped?;
+                let mut dumped = dumped?;
+                let row = &mut dumped.manifest;
+                if generate_config_dump_info
+                    && row.metadata_xml_path.is_none()
+                    && row.module_text_path.is_none()
+                    && row.source_asset_path.is_none()
+                    && row.no_file_kind.is_none()
+                    && cf_service_kind(&row.file_name, SourceOrigin::FullCf).is_none()
+                    && !cf_dynamic_alias(&row.file_name)
+                    && source_asset_discovery_misses
+                        .get(&row.file_name)
+                        .map(String::as_str)
+                        != Some(ACCUMULATION_REGISTER_AGGREGATES_EMPTY)
+                {
+                    let diagnosed = source_asset_diagnostics.contains_key(&row.file_name);
+                    context.classify_omission(row, &template_refs, diagnosed);
+                    if row.warning.is_some() {
+                        row.omission_identity = Some(context.row_identity(&row.file_name));
+                    }
+                }
                 binary_bytes += dumped.binary_bytes;
                 inflated_rows += dumped.inflated_rows;
                 module_text_rows += dumped.module_text_rows;

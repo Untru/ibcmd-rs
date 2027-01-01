@@ -35,6 +35,8 @@ use crate::settings::{DatabaseTarget, PlatformHint, SettingSource, Settings};
 
 #[derive(Debug, Serialize)]
 pub struct InfobaseConfigExportReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub operation: &'static str,
     pub backend: &'static str,
     pub format: &'static str,
@@ -613,6 +615,7 @@ fn export_config_report_policy(
         output_dir,
         temp_dump_dir: dump_args.output_dir,
         exported_files,
+        warnings: dump.warnings,
         raw_rows: dump.total_rows,
         metadata_xml_rows: dump.total_metadata_xml_rows,
         module_text_rows: dump.total_module_text_rows,
@@ -736,6 +739,7 @@ pub(crate) fn export_extension_with_storage(
         temp_dump_dir: output_dir.clone(),
         output_dir,
         exported_files: Some(export.files_written),
+        warnings: Vec::new(),
         raw_rows: export.storage.physical_entries,
         metadata_xml_rows: 0,
         module_text_rows: 0,
