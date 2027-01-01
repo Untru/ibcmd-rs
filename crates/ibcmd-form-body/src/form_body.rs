@@ -9380,9 +9380,17 @@ pub struct FormDynamicListQuerySelection {
     pub(super) plain_path_occurrences: Vec<(String, String, String)>,
     /// Selection expressions not represented by a plain path or supported star.
     pub(super) unclassified_selection_expression_count: usize,
+    /// The writer can use the aliases as the whole search set only for
+    /// single selections with a distinct explicit name on every expression.
+    explicit_projection: bool,
 }
 
 impl FormDynamicListQuerySelection {
+    #[doc(hidden)]
+    pub fn explicit_projection(&self) -> bool {
+        self.explicit_projection
+    }
+
     #[doc(hidden)]
     pub fn aliases(&self) -> &BTreeSet<String> {
         &self.aliases
@@ -9959,10 +9967,32 @@ fn parse_form_dynamic_list_query_selection_projected(
         index += 1;
     }
     let mut selection = FormDynamicListQuerySelection {
+        explicit_projection: diagnostic_projection
+            && batches.len() == 1
+            && extension.is_none()
+            && tokens
+                .iter()
+                .filter(|token| is_1c_query_keyword(token, Q_SELECT))
+                .count()
+                == 1
+            && !tokens.iter().any(|token| {
+                is_1c_query_keyword(token, Q_INTO)
+                    || is_1c_query_keyword(token, Q_JOIN)
+                    || ibcmd_form_schema::automatic_list::compound_token(token)
+            }),
         extension,
         ..FormDynamicListQuerySelection::default()
     };
     for item in split_1c_query_items(&selection_tokens) {
+        if selection.explicit_projection {
+            selection.explicit_projection = matches!(
+                item.as_slice(),
+                [_, .., keyword, name]
+                    if is_1c_query_keyword(keyword, Q_AS)
+                        && is_1c_query_ident(name)
+                        && !selection.aliases.contains(name)
+            );
+        }
         match form_query_selection_item_alias(&item) {
             // A tabular-section star `<alias>.<section>.*` selects the section
             // as one nested-table field, not every field of the source: ERP WE

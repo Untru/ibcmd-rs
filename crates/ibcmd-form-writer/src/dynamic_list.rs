@@ -1063,12 +1063,16 @@ fn scalar(children: &XmlChildren, name: &str) -> Option<String> {
 }
 
 pub(crate) mod automatic {
-    //! The searchable fields of a fresh automatic list. Only bindings become
+    //! The searchable fields of a fresh list. Only bindings become
     //! entries, but each search also visits unbound names, including sections.
 
     use std::collections::{BTreeMap, BTreeSet};
 
     use ibcmd_form_body::MetadataTableStandardAttributes;
+    use ibcmd_form_body::form_body::{
+        FormDynamicListQuerySelection, form_dynamic_list_std_attribute_pairs,
+        parse_form_dynamic_list_query_selection_diagnostic,
+    };
     use ibcmd_form_schema::automatic_list as schema;
     use ibcmd_metadata_source::MetadataSource;
 
@@ -1232,23 +1236,112 @@ pub(crate) mod automatic {
         Some(fields)
     }
 
+    /// An explicit result name is already the name to rank, even when it
+    /// repeats a localized standard field. Require the key projections so
+    /// that an implicit field cannot change the ranks.
+    pub(super) fn explicit_fields(
+        query: &FormDynamicListQuerySelection,
+        reference: &str,
+        xml: &str,
+    ) -> Option<BTreeSet<String>> {
+        let (kind, name) = reference.split_once('.')?;
+        let [(Some(source), Some(alias))] = query.sources().as_slice() else {
+            return None;
+        };
+        if source != reference || !query.explicit_projection() {
+            return None;
+        }
+        let fields = query.aliases();
+        let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
+        if pairs.iter().any(|(_, english)| fields.contains(*english)) {
+            return None;
+        }
+        let mut projected = BTreeSet::new();
+        for (owner, field, _) in query.plain_path_occurrences() {
+            if owner.to_lowercase() != alias.to_lowercase() {
+                return None;
+            }
+            if let Some((_, canonical)) = pairs.iter().find(|(local, english)| {
+                field.to_lowercase() == local.to_lowercase() || field.eq_ignore_ascii_case(english)
+            }) && !projected.insert(*canonical)
+            {
+                return None;
+            }
+        }
+        let table = object(xml, kind)?;
+        let props = children(&table, "Properties")?;
+        if scalar(&props, "Name")? != name {
+            return None;
+        }
+        let required: &[&str] = match kind {
+            CATALOG
+                if !scalar(&props, "Hierarchical")?.parse::<bool>().ok()?
+                    && children(&props, "Owners")?.is_empty() =>
+            {
+                &["Ref", DELETION_MARK]
+            }
+            DOCUMENT => &["Ref", DELETION_MARK, "Date", "Posted", "Number"],
+            schema::REGISTER if scalar(&props, "WriteMode")? == schema::INDEPENDENT => {
+                for (tag, raw) in children(&table, "ChildObjects")? {
+                    if tag == schema::DIMENSION {
+                        let dimension = direct_children(inner_of(&raw)?).ok()?;
+                        let name = scalar(&children(&dimension, "Properties")?, "Name")?;
+                        if !fields.contains(&name) {
+                            return None;
+                        }
+                    }
+                }
+                let period = scalar(&props, "InformationRegisterPeriodicity")?;
+                if schema::register_period(&period)? {
+                    &["Period"]
+                } else {
+                    &[]
+                }
+            }
+            _ => return None,
+        };
+        required
+            .iter()
+            .all(|name| projected.contains(*name))
+            .then(|| fields.clone())
+    }
+
     pub(crate) fn fields(
         form: &str,
         attribute: &str,
         source: &dyn MetadataSource,
     ) -> Option<BTreeSet<String>> {
         let settings = direct_children(settings_inner(form, attribute).ok()?).ok()?;
-        if scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?
-            || scalar(&settings, "AutoFillAvailableFields")
-                .map(|flag| flag.parse::<bool>())
-                .transpose()
-                .ok()?
-                == Some(false)
+        if scalar(&settings, "AutoFillAvailableFields")
+            .map(|flag| flag.parse::<bool>())
+            .transpose()
+            .ok()?
+            == Some(false)
             || element(&settings, "CalculatedField").is_some()
         {
             return None;
         }
-        let table = scalar(&settings, "MainTable")?;
+        let manual = scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?;
+        let table = scalar(&settings, "MainTable").unwrap_or_default();
+        let query = if manual {
+            let text = scalar(&settings, "QueryText")?;
+            let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
+            if !query.explicit_projection() || query.sources().len() != 1 {
+                return None;
+            }
+            if table.is_empty() {
+                // Without a main table there is no standard-field owner.
+                // Avoid names for which the fallback could supply a twin.
+                return query
+                    .aliases()
+                    .iter()
+                    .all(|name| !name.is_ascii())
+                    .then(|| query.aliases().clone());
+            }
+            Some(query)
+        } else {
+            None
+        };
         let (kind, name) = table.split_once('.')?;
         if !matches!(kind, CATALOG | DOCUMENT | schema::REGISTER) || !identifier(name) {
             return None;
@@ -1258,7 +1351,11 @@ pub(crate) mod automatic {
             .join(format!("{kind}s"))
             .join(format!("{name}.xml"));
         let xml = source.read_source(&path).ok()?;
-        let mut fields = table_fields(std::str::from_utf8(&xml).ok()?, kind, name)?;
+        let xml = std::str::from_utf8(&xml).ok()?;
+        if let Some(query) = query {
+            return explicit_fields(&query, &table, xml);
+        }
+        let mut fields = table_fields(xml, kind, name)?;
         extend_common_fields(source, &table, &mut fields)?;
         Some(fields)
     }

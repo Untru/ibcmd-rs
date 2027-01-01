@@ -1,4 +1,4 @@
-use super::automatic::{common_fields, table_fields};
+use super::automatic::{common_fields, explicit_fields, table_fields};
 use super::{DOCUMENT, FieldMap, parse_list_path};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,6 +12,30 @@ fn empty_map_has_no_loaded_secondary_names() {
             r#"{"B",0}"#.to_owned()
         )]
     );
+}
+
+#[test]
+fn explicit_aliases_keep_local_names_and_virtual_rank_gaps() {
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let text = "ВЫБРАТЬ T.Ссылка КАК Ссылка, T.ПометкаУдаления КАК ПометкаУдаления, \
+                T.Код КАК Код ИЗ Справочник.Probe КАК T";
+    let xml = "<MetaDataObject><Catalog><Properties><Name>Probe</Name>\
+               <Hierarchical>false</Hierarchical><Owners/></Properties></Catalog></MetaDataObject>";
+    let query = parse(text).unwrap();
+    let fields = explicit_fields(&query, "Catalog.Probe", xml).unwrap();
+    let paths = ["Rows.Ссылка", "Rows.Код"]
+        .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+    let map = FieldMap::from_query_fields(fields, &paths).unwrap();
+    assert_eq!(map.id_of("Ссылка", &None).as_deref(), Some("3"));
+    assert_eq!(map.id_of("Код", &None).as_deref(), Some("4"));
+    for query in [
+        text.replace(" КАК Код", ""),
+        text.replace("T.ПометкаУдаления КАК ПометкаУдаления, ", ""),
+        format!("{text} ОБЪЕДИНИТЬ {text}"),
+    ] {
+        assert!(explicit_fields(&parse(&query).unwrap(), "Catalog.Probe", xml).is_none());
+    }
 }
 
 #[test]

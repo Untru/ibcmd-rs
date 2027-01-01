@@ -12557,11 +12557,19 @@ pub mod automatic_list {
     pub const REGISTER: &str = "InformationRegister";
     pub const RUSSIAN_SCRIPT: &str = "Russian";
     pub const INDEPENDENT: &str = "Independent";
+    pub const DIMENSION: &str = "Dimension";
+
+    pub fn compound_token(token: &str) -> bool {
+        matches!(
+            token.to_uppercase().as_str(),
+            "{" | ";" | "ВЫБОР" | "CASE" | "ОБЪЕДИНИТЬ" | "UNION"
+        )
+    }
 
     pub fn table_member(kind: &str) -> bool {
         matches!(
             kind,
-            "Attribute" | "Dimension" | "Resource" | "TabularSection"
+            "Attribute" | DIMENSION | "Resource" | "TabularSection"
         )
     }
 
