@@ -447,6 +447,7 @@ fn read_generation_id_inner(
         true,
     )?;
     let table = MssqlConfigurationTableRole::Current.sql_name();
+    let tree = offline_rows::active().and_then(|rows| rows.object_generation.clone());
     let census = counts
         .map(|counts| checked_mssql_generation_census(sql, database, counts))
         .transpose()?;
@@ -457,7 +458,9 @@ fn read_generation_id_inner(
             stored_empty,
             "nonempty stored configuration has no effective inventory"
         );
-        return Ok(super::config_dump_info::config_version(uuid::Uuid::nil()));
+        return Ok(
+            tree.unwrap_or_else(|| super::config_dump_info::config_version(uuid::Uuid::nil()))
+        );
     }
     let sizes = checked_generation_headers(&headers)?;
     let inventory = sizes.keys().cloned().collect::<BTreeSet<_>>();
@@ -506,7 +509,7 @@ fn read_generation_id_inner(
         "effective root descriptor identity or compatibility differs"
     );
     crate::cancel::check()?;
-    Ok(super::config_dump_info::config_version(generation))
+    Ok(tree.unwrap_or_else(|| super::config_dump_info::config_version(generation)))
 }
 
 struct PhysicalGenerationCensus {

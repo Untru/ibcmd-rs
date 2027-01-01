@@ -2983,9 +2983,8 @@ fn dump_full_rows_mode(
     )
 }
 
-// Graph readers that group V79 with V76 validate both against 8.5.1.
-// Keep the 2.22 writer and object rows, but use a compatibility mode and
-// service record accepted by both readers. Preserve the exact inventory.
+// Exercise the 2.22 CF writer with 8.5.1 compatibility while retaining the
+// exact inventory. The settled graph test uses the native V79 service row.
 fn graph_snapshot(
     mut rows: Snapshot,
     version: InfobaseConfigSourceVersion,
@@ -3306,7 +3305,7 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
             assert!(!args.output_dir.join(path).exists());
         }
 
-        let active = graph_snapshot(rows, version, members)?
+        let active = rows
             .into_iter()
             .map(|(id, bytes)| (id, Arc::unwrap_or_clone(bytes)))
             .collect();
