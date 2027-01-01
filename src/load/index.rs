@@ -41,7 +41,7 @@ use crate::{
     mssql_dump::{StorageImageSourceExportReport, stored_config_versions},
 };
 
-pub const INDEX_DIR: &str = ".ibcmd";
+pub use ibcmd_xml::source_tree::INDEX_DIR;
 const INDEX_FILE: &str = "index.tsv";
 const HEADER: &str = "# ibcmd-rs tree index 2";
 const UPDATE_MARK: &str = "update-in-progress";
@@ -90,9 +90,13 @@ impl TreeIndex {
     }
 }
 
-/// Whether an update of `tree` was begun and never finished.
+/// An overwrite moves the entire index directory, so its mark lives outside it.
 pub fn update_interrupted(tree: &Path) -> bool {
-    tree.join(INDEX_DIR).join(UPDATE_MARK).exists()
+    ibcmd_xml::source_tree::check_overwrite(tree).is_err()
+        || !matches!(
+            fs::symlink_metadata(tree.join(INDEX_DIR).join(UPDATE_MARK)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
 }
 
 /// Marks `tree` as being rewritten, before the first file changes.
@@ -110,6 +114,29 @@ pub fn finish_update(tree: &Path) -> Result<()> {
 
 pub fn index_path(tree: &Path) -> PathBuf {
     tree.join(INDEX_DIR).join(INDEX_FILE)
+}
+
+#[test]
+fn an_index_is_unreadable_during_either_kind_of_publication() -> Result<()> {
+    let root = crate::test_scratch::TestScratch::new("index-publication");
+    let input = root.join("base.cf");
+    fs::write(&input, b"base")?;
+    let version = InfobaseConfigSourceVersion::V2_20;
+    for mark in [".ibcmd-overwrite-pending", ".ibcmd/update-in-progress"] {
+        let tree = root.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(tree.join(INDEX_DIR))?;
+        let digest = file_sha256(&input)?;
+        fs::write(
+            index_path(&tree),
+            format!("{HEADER}\nbase\t{digest}\ndialect\t2.20\nwritten\t1\n"),
+        )?;
+        assert!(crate::update::already_current(&tree, &input, version).is_some());
+        fs::write(tree.join(mark), "")?;
+        assert!(read_tree_index(&tree).is_none());
+        assert!(crate::update::already_current(&tree, &input, version).is_none());
+        assert!(crate::update::preflight(&tree).is_err());
+    }
+    Ok(())
 }
 
 /// SHA-256 of a file, streamed (a configuration runs to gigabytes).
@@ -320,6 +347,9 @@ fn write_index_text(
 
 /// The index of `tree`, when there is one this version reads.
 pub fn read_tree_index(tree: &Path) -> Option<TreeIndex> {
+    if update_interrupted(tree) {
+        return None;
+    }
     let text = fs::read_to_string(index_path(tree)).ok()?;
     let mut lines = text.lines();
     if lines.next()? != HEADER {

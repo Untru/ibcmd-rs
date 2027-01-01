@@ -29,6 +29,7 @@ use ibcmd_core::{
     },
     version::XmlDialect,
 };
+use ibcmd_dump::overwrite::Overwrite;
 use ibcmd_v8::{
     format::Revision,
     reader::{ContainerIndex, EntryIndex, StreamingReader},
@@ -1470,7 +1471,7 @@ fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> 
     }
 }
 
-/// Own only the staging directory and clean it on every exit.
+/// A full update stages outside the destination and never parks old files here.
 struct ExportScratch(PathBuf);
 
 impl Drop for ExportScratch {
@@ -1508,6 +1509,16 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         ));
     }
     if args.update
+        && let Err(error) = Overwrite::clean_abandoned(&args.output_dir)
+    {
+        return Err(export_failure(
+            &args,
+            profile.clone(),
+            "update_refused",
+            format!("{error:#}"),
+        ));
+    }
+    if args.update
         && !args.fail_on_opaque
         && let Some(summary) =
             crate::update::already_current(&args.output_dir, &args.input, args.source_version)
@@ -1533,11 +1544,9 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("failed to read packed CF archive: {source}"),
         )
     })?;
-    let overwrite = args.overwrite || args.update;
     let write_index = args.index || args.update;
     let mut update = None;
-    // Validate the new tree before an update replaces indexed files or
-    // an overwrite clears the destination's contents.
+    // Validate the new tree before an update replaces indexed files.
     let mut aside = None;
     if args.update {
         let fresh = crate::update::preflight(&args.output_dir)
@@ -1652,39 +1661,41 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         crate::extension::base_context::require_separate_destination(base_source, &args.output_dir)
             .map_err(export_error)?;
     }
-    if args.overwrite && !args.update && args.output_dir.exists() {
-        // Stage on the destination filesystem, even for a mount point or
-        // directory link. Publication needs no access to the parent directory.
-        let output = fs::canonicalize(&args.output_dir).map_err(|e| export_error(e.into()))?;
-        let scratch = output.join(format!(".ibcmd-export-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&scratch).map_err(|e| export_error(e.into()))?;
-        aside = Some(ExportScratch(scratch));
-    }
-    let target = aside
-        .as_ref()
-        .map(|scratch| scratch.0.join("tree"))
-        .unwrap_or_else(|| args.output_dir.clone());
-    let external = crate::external::export::export_if_external(
-        &archive,
-        &target,
-        overwrite,
-        args.source_version,
-    )
-    .map_err(|source| {
-        export_failure(
-            &args,
-            profile.clone(),
-            "export_failed",
-            format!("failed to export external object: {source:#}"),
-        )
-    })?;
+    let overwrite = if args.update {
+        None
+    } else if args.overwrite {
+        fs::create_dir_all(&args.output_dir).map_err(|e| export_error(e.into()))?;
+        Some(Overwrite::prepare(&args.output_dir).map_err(export_error)?)
+    } else {
+        Overwrite::clean_abandoned(&args.output_dir).map_err(export_error)?;
+        None
+    };
+    // Render only into a new or empty directory. No adapter may clear the
+    // live output, even if a previously empty destination has changed.
+    let target = if let Some(stage) = &overwrite {
+        stage.tree()
+    } else if let Some(scratch) = &aside {
+        scratch.0.join("tree")
+    } else {
+        args.output_dir.clone()
+    };
+    let external =
+        crate::external::export::export_if_external(&archive, &target, false, args.source_version)
+            .map_err(|source| {
+                export_failure(
+                    &args,
+                    profile.clone(),
+                    "export_failed",
+                    format!("failed to export external object: {source:#}"),
+                )
+            })?;
     let is_external = external.is_some();
     let export = match external {
         Some(report) => report,
         None => crate::extension::export_packed_cf_archive_with_base(
             archive,
             &target,
-            overwrite,
+            false,
             args.source_version,
             args.base_source.as_deref(),
         )
@@ -1751,19 +1762,20 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             })),
         });
     }
-    if let Some(scratch) = &aside {
-        if args.update {
-            replace_from_aside(&args.output_dir, &target, &export).map_err(|message| {
-                export_failure(&args, profile.clone(), "update_failed", message)
-            })?;
-        } else {
-            publish_overwrite(&scratch.0, &target).map_err(export_error)?;
-        }
-        export.output_dir = args.output_dir.clone();
-    }
+    let index_root = if aside.is_some() {
+        replace_from_aside(&args.output_dir, &target, &export)
+            .map_err(|message| export_failure(&args, profile.clone(), "update_failed", message))?;
+        &args.output_dir
+    } else {
+        &target
+    };
+    // An overwrite publishes its index with the staged data. A partial
+    // result accepted without --fail-on-opaque cannot certify a later no-op.
+    let failed = export.storage.failed;
     if write_index
+        && failed == 0
         && let Err(source) = crate::load::write_tree_index(
-            &args.output_dir,
+            index_root,
             &args.input,
             &export,
             args.source_version,
@@ -1777,8 +1789,11 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("failed to write the tree index: {source:#}"),
         ));
     }
-    if args.update
-        && aside.is_some()
+    if let Some(stage) = overwrite {
+        stage.publish().map_err(export_error)?;
+    }
+    export.output_dir = args.output_dir.clone();
+    if aside.is_some()
         && let Err(source) = crate::load::index::finish_update(&args.output_dir)
     {
         return Err(export_failure(
@@ -1788,7 +1803,6 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("{source:#}"),
         ));
     }
-    let failed = export.storage.failed;
     let mut report = CfExportReport {
         schema_version: REPORT_SCHEMA_VERSION,
         command: "export",
@@ -1811,30 +1825,6 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         });
     }
     Ok(CfCommandReport::Export(report))
-}
-
-/// Keep the output directory itself in place. Only a validated export reaches
-/// this point. As with a direct overwrite, I/O errors can leave a partial tree.
-fn publish_overwrite(scratch: &Path, staged: &Path) -> anyhow::Result<()> {
-    let output = scratch
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing output directory"))?;
-    let entries = fs::read_dir(staged)?.collect::<std::io::Result<Vec<_>>>()?;
-    let previous = fs::read_dir(output)?.collect::<std::io::Result<Vec<_>>>()?;
-    for entry in previous {
-        if entry.path() == scratch {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    for entry in entries {
-        fs::rename(entry.path(), output.join(entry.file_name()))?;
-    }
-    Ok(())
 }
 
 /// A full update's tree replaced by the export made aside; refused, the tree

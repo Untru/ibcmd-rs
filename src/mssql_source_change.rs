@@ -1511,6 +1511,19 @@ fn capture_inventory(
         if entry.path() == anchor.path {
             continue;
         }
+        // A held source must inventory every member. Refuse a second export
+        // tree explicitly instead of silently omitting it from the census.
+        if entry.depth() == 1
+            && entry.file_name().to_str().is_some_and(|name| {
+                name == ibcmd_xml::source_tree::OVERWRITE_PENDING
+                    || ibcmd_xml::source_tree::is_export_scratch(name)
+            })
+        {
+            return Err(SourceChangeError::Io(format!(
+                "active or interrupted CF export at {}",
+                entry.path().display()
+            )));
+        }
         entries = entries
             .checked_add(1)
             .ok_or(SourceChangeError::InventoryLimit("entry count overflow"))?;

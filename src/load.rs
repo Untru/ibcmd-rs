@@ -813,10 +813,8 @@ fn load_onto_base_with_context(
     let main = main.as_ref();
     let mut compile_context = main.map(ExtensionCompileContext::new);
     if index::update_interrupted(edited) {
-        return Err(LoadError::Failed(anyhow::anyhow!(
-            "an update of `{}` was interrupted: the tree mixes two files; export it again with \
-             --overwrite",
-            edited.display()
+        return Err(LoadError::Failed(anyhow::Error::msg(
+            crate::update::interrupted(edited),
         )));
     }
     if let Some(dialect) = tree_dialect(edited)

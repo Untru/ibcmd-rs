@@ -54,8 +54,8 @@ pub struct UpdateSummary {
 
 /// Whether `tree` may be updated: `Ok(true)` when it holds nothing yet (a
 /// plain export into it), `Ok(false)` for an indexed tree without edits;
-/// `Err` says why not. `ConfigDumpInfo.xml` is not an edit: the export owns
-/// it, and a tree may lack it.
+/// `Err` says why not. The export owns `ConfigDumpInfo.xml` and some trees
+/// omit it, but a missing file that the index actually lists is a loss.
 pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
     if index::update_interrupted(tree) {
         return Err(interrupted(tree));
@@ -76,8 +76,8 @@ pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
         .changed
         .iter()
         .chain(&diff.added)
-        .chain(&diff.removed)
         .filter(|path| path.as_str() != "ConfigDumpInfo.xml")
+        .chain(&diff.removed)
         .cloned()
         .collect::<Vec<_>>();
     if edits.is_empty() {
@@ -102,6 +102,9 @@ pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
 }
 
 pub fn interrupted(tree: &Path) -> String {
+    if let Err(error) = ibcmd_xml::source_tree::check_overwrite(tree) {
+        return error.to_string();
+    }
     format!(
         "an earlier update of {} was interrupted: the tree mixes two files; export it again with \
          --overwrite",
@@ -156,17 +159,22 @@ fn prune_empty_dirs(tree: &Path) {
     }
 }
 
-/// `Some(unchanged)` when the tree's index already names `input` (same
-/// digest, same dialect): nothing to decode or export.
+/// Even an unmarked tree may have lost files in an older overwrite. Check
+/// their presence without rehashing the output or decoding the archive.
 pub fn already_current(
     tree: &Path,
     input: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Option<UpdateSummary> {
     let index = index::read_tree_index(tree)?;
-    let current =
-        index.dialect == source_version.as_str() && index::file_sha256(input).ok()? == index.base;
-    current.then(|| UpdateSummary {
+    if index.dialect != source_version.as_str() || index::file_sha256(input).ok()? != index.base {
+        return None;
+    }
+    let present = load::relative_files(tree).ok()?;
+    if !index.paths().all(|path| present.contains(path)) || index::update_interrupted(tree) {
+        return None;
+    }
+    Some(UpdateSummary {
         mode: "unchanged",
         ..UpdateSummary::default()
     })

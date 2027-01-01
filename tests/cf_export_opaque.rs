@@ -547,6 +547,59 @@ fn strict_successful_update_replaces_metadata_and_moves_the_index() {
 }
 
 #[test]
+fn a_missing_indexed_file_cannot_be_unchanged_even_without_a_marker() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("base.cf");
+    let tree = temp.0.join("out");
+    fs::write(&input, archive("Example", false)).unwrap();
+    indexed(&input, &tree, "2.20");
+    fs::rename(tree.join("Configuration.xml"), temp.0.join("aside")).unwrap();
+    let output = run(&input, &tree, "2.20", &["--update"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Configuration.xml"));
+    assert!(!tree.join("Configuration.xml").exists());
+}
+
+#[test]
+fn interrupted_overwrite_blocks_the_same_input_fast_path_and_preserves_recovery_data() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("base.cf");
+    let tree = temp.0.join("out");
+    fs::write(&input, archive("Example", false)).unwrap();
+    indexed(&input, &tree, "2.20");
+    let scratch = ".ibcmd-export-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let old = tree.join(scratch).join("old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(tree.join(".ibcmd-overwrite-pending"), scratch).unwrap();
+    fs::rename(
+        tree.join("Configuration.xml"),
+        old.join("Configuration.xml"),
+    )
+    .unwrap();
+    let before = common::files(&tree);
+    for flag in ["--update", "--overwrite"] {
+        let output = run(&input, &tree, "2.20", &[flag]);
+        assert!(!output.status.success(), "{flag}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(".ibcmd-overwrite-pending"), "{error}");
+        assert_eq!(common::files(&tree), before);
+    }
+    for command in ["load", "bootstrap"] {
+        let destination = temp.0.join(format!("{command}.cf"));
+        let mut reader = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        reader.args(["cf", command]).arg(&tree).arg(&destination);
+        if command == "load" {
+            reader.arg("--base").arg(&input);
+        }
+        let result = reader.output().unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(".ibcmd-overwrite-pending"), "{error}");
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
 fn overwrite_replaces_the_contents_of_the_current_directory() {
     let temp = TempDirectory::new();
     let input = temp.0.join("input.cf");
@@ -636,6 +689,8 @@ fn missing_root_reports_the_decoder_error_even_after_other_opaque_entries() {
     success(run(&base, &existing, "2.20", &["--overwrite", "--index"]));
     assert!(existing.join(".ibcmd/index.tsv").is_file());
     assert!(!existing.join(".user").exists());
+    let again = success(run(&base, &existing, "2.20", &["--update"]));
+    assert_eq!(again["update"]["mode"], "unchanged");
 
     let converted = temp.0.join("converted");
     let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
