@@ -512,6 +512,16 @@ fn compatibility_of(properties: &Element, dialect: &str) -> Result<u32> {
             .ok_or_else(|| anyhow!("Configuration.CompatibilityMode is missing in XML {dialect}"))?
             .trim(),
     };
+    if properties.child(cfg::F_COMPATIBILITY_MODE.0).is_some()
+        && cfg::ROOT_COMPATIBILITY_SENTINELS
+            .from_xml(Some(text))
+            .is_some()
+    {
+        super::profile_for_version(dialect)?;
+        return CompatibilityMode::from_xml(text)
+            .map(CompatibilityMode::packed)
+            .context("unknown Configuration.CompatibilityMode sentinel");
+    }
     pack_version(text, dialect)
         .ok_or_else(|| anyhow!("Configuration.CompatibilityMode {text:?} is not VersionX_Y_Z"))
 }
@@ -579,8 +589,18 @@ fn resolve(text: &str, kind: &str, context: &DescriptorContext) -> Result<String
 // imports of Use keep the writer's root even in a lower compatibility mode.
 fn needs_current_root(properties: &Element, compatibility: u32) -> bool {
     compatibility == VERSION_8_1_PACKED
+        || cfg::ROOT_COMPATIBILITY_SENTINELS
+            .from_xml(Some(text_of(properties, cfg::F_COMPATIBILITY_MODE.0)))
+            .is_some()
         || (ConfigurationShape::for_compatibility(compatibility) == ConfigurationShape::V67
-            && text_of(properties, cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE.0) == "Use")
+            && properties
+                .child_text(cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE.0)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_some_and(|value| {
+                    cfg::field_default(cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE)
+                        .is_some_and(|(_, default)| value != default)
+                }))
 }
 
 pub(super) fn configuration_shape(
@@ -819,13 +839,14 @@ fn properties_tuple(
         compatibility
     };
     let writer = super::profile_for_version(&context.version)?;
-    ir.set(
-        cfg::F_COMPATIBILITY_MODE,
-        IrValue::Enum(Some(CompatibilityMode::stored_xml_name(
-            compatibility,
-            writer,
-        )?)),
-    );
+    let sentinel = cfg::ROOT_COMPATIBILITY_SENTINELS
+        .from_xml(p.child_text(cfg::F_COMPATIBILITY_MODE.0).map(str::trim))
+        .filter(|_| !extension);
+    let mode = match sentinel.and_then(|entry| entry.xml) {
+        Some(name) => name.to_owned(),
+        None => CompatibilityMode::stored_xml_name(compatibility, writer)?,
+    };
+    ir.set(cfg::F_COMPATIBILITY_MODE, IrValue::Enum(Some(mode)));
     ir.set(
         cfg::F_CONFIG_EXT_COMPAT_MODE,
         IrValue::Enum(Some(CompatibilityMode::stored_xml_name(
@@ -904,6 +925,12 @@ fn properties_tuple(
         writer,
         &mut extra.into_iter(),
     )?;
+    if let Some(entry) = sentinel {
+        let slot =
+            cfg::property_slot(cfg::F_COMPATIBILITY_MODE).context("missing compatibility slot")?;
+        let fields = tuple.as_list_mut().context("configuration properties")?;
+        fields[slot] = Brace::atom(entry.brace);
+    }
     if shape == ConfigurationShape::V67 {
         // 8.3.27 with older compatibility omits just the V68 terminal flag.
         let fields = tuple.as_list_mut().context("configuration properties")?;
@@ -2205,9 +2232,9 @@ mod tests {
     }
 
     #[test]
-    fn earlier_profiles_keep_their_numeric_compatibility_rows() {
+    fn base_service_rows_use_the_native_compatibility_numbers() {
         for dialect in ["2.20", "2.21"] {
-            for (name, number) in [("Version8_2_13", 80213), ("Version8_2_16", 80216)] {
+            for (name, number) in [("Version8_2_13", 2), ("Version8_2_16", 80214)] {
                 let xml = format!(
                     r#"<MetaDataObject version="{dialect}"><Configuration uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
                     <Properties><CompatibilityMode>{name}</CompatibilityMode></Properties>

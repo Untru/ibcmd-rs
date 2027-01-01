@@ -294,6 +294,16 @@ pub fn fold_split_compatibility(row: &Brace) -> Option<(Brace, u32)> {
     if parsed.shape != ConfigurationShape::V68 {
         return None;
     }
+    // Short codes belong only to the base descriptor. Its split is
+    // already readable as-is, and copying a service code into the
+    // extension slot would change its meaning or make it unreadable.
+    let slot = cfg::property_slot(cfg::F_COMPATIBILITY_MODE)?;
+    if cfg::ROOT_COMPATIBILITY_SENTINELS
+        .from_brace(parsed.tuple.get(slot)?.as_atom()?)
+        .is_some()
+    {
+        return None;
+    }
     let compatibility = stored_compatibility(parsed.tuple).ok()?;
     let extension = packed(parsed.tuple, 43).ok()?;
     if extension <= compatibility {
@@ -874,7 +884,17 @@ fn packed(tuple: &[Brace], index: usize) -> Result<u32> {
 }
 
 fn stored_compatibility(tuple: &[Brace]) -> Result<u32> {
-    packed(tuple, 26)
+    let slot = cfg::property_slot(cfg::F_COMPATIBILITY_MODE)
+        .ok_or_else(|| anyhow!("missing compatibility slot"))?;
+    if let Some(name) = cfg::ROOT_COMPATIBILITY_SENTINELS
+        .from_brace(atom(item(tuple, slot)?)?)
+        .and_then(|entry| entry.xml)
+    {
+        return CompatibilityMode::from_xml(name)
+            .map(CompatibilityMode::packed)
+            .context("unknown Configuration.CompatibilityMode sentinel");
+    }
+    packed(tuple, slot)
 }
 
 /// The top-level objects by kind in `<ChildObjects>` order, as XML elements.
@@ -1865,6 +1885,33 @@ mod tests {
                 super::read_row(&parsed).unwrap().tuple[45].as_atom(),
                 Some(code)
             );
+            assert_eq!(
+                export_descriptor("Configuration", &bytes, &context).unwrap(),
+                input
+            );
+        }
+        for (name, code, service) in [("Version8_2_13", "2", 2), ("Version8_2_16", "0", 80214)] {
+            let input = xml.replace(
+                "<CompatibilityMode>Version8_3_27",
+                &format!("<CompatibilityMode>{name}"),
+            );
+            let bytes = compile_descriptor(
+                "Configuration",
+                &path,
+                input.as_bytes(),
+                &descriptor_context,
+            )
+            .unwrap();
+            let tree = parse_row(&bytes).unwrap();
+            assert_eq!(
+                super::read_row(&tree).unwrap().tuple[26].as_atom(),
+                Some(code)
+            );
+            assert_eq!(
+                configuration_service_facts(&tree).unwrap().compatibility,
+                service
+            );
+            assert!(super::fold_split_compatibility(&tree).is_none());
             assert_eq!(
                 export_descriptor("Configuration", &bytes, &context).unwrap(),
                 input

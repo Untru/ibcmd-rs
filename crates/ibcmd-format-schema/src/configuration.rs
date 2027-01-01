@@ -439,6 +439,13 @@ const fn designer_option(brace: &'static str, xml: &'static str) -> EnumEntry {
     }
 }
 
+/// Base descriptor codes. The service version row instead uses the
+/// compatibility mode's packed number, including 80214 for Version8_2_16.
+pub static ROOT_COMPATIBILITY_SENTINELS: ValueMap = ValueMap::new(&[
+    designer_option("2", "Version8_2_13"),
+    designer_option("0", "Version8_2_16"),
+]);
+
 static WINDOW_MODES: ValueMap = ValueMap::new(&[
     designer_option("0", "Normal"),
     designer_option("1", "Workplace"),

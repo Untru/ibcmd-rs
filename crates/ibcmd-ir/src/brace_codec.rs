@@ -950,7 +950,22 @@ pub fn decode_tuple_members_for_profile(
                 let label = format!("{:?}.{}", schema.kind, field_id.0);
                 let val = match (spec.brace, spec.value_kind) {
                     (_, ValueKind::VersionToken) => {
-                        IrValue::Enum(Some(decode_version_token(&items[index], &label, profile)?))
+                        use ibcmd_format_schema::configuration as cfg;
+                        let sentinel = if schema.kind == ObjectKind::Configuration
+                            && *field_id == cfg::F_COMPATIBILITY_MODE
+                            && !object.is_adopted()
+                        {
+                            cfg::ROOT_COMPATIBILITY_SENTINELS
+                                .from_brace(as_atom(&items[index], &label)?)
+                                .and_then(|entry| entry.xml)
+                        } else {
+                            None
+                        };
+                        let token = match sentinel {
+                            Some(name) => name.to_owned(),
+                            None => decode_version_token(&items[index], &label, profile)?,
+                        };
+                        IrValue::Enum(Some(token))
                     }
                     (_, kind)
                         if resolver.retain_reference_lists()
