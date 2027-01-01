@@ -29,6 +29,7 @@ use ibcmd_core::{
     },
     version::XmlDialect,
 };
+use ibcmd_dump::overwrite::Overwrite;
 use ibcmd_v8::{
     format::Revision,
     reader::{ContainerIndex, EntryIndex, StreamingReader},
@@ -264,7 +265,7 @@ pub struct CfLoadReport {
     pub compiled_objects: Vec<String>,
     /// Objects the tree lost whole, removed from the file.
     pub removed_objects: Vec<String>,
-    /// Loaded, but worth a look (an object the base changed since export).
+    /// Conflicting base edits and form handlers discarded during compilation.
     pub warnings: Vec<String>,
     pub errors: Vec<CfDiagnostic>,
 }
@@ -473,6 +474,9 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             report
                 .errors
                 .push(diagnostic(error.code(), error.to_string()));
+            if let crate::load::LoadError::NoChangesWithWarnings(warnings) = error {
+                report.warnings = warnings;
+            }
             Err(CfCommandError {
                 report: Box::new(CfCommandReport::Load(report)),
             })
@@ -1261,7 +1265,11 @@ fn bootstrap_external(
             entries_written: 0,
             entries_validated: 0,
         }),
-        warnings: Vec::new(),
+        warnings: loaded
+            .warnings
+            .into_iter()
+            .map(|message| diagnostic("form_handler_dropped", message))
+            .collect(),
         errors: Vec::new(),
     }))
 }
@@ -1470,11 +1478,10 @@ fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> 
     }
 }
 
-/// A full update may fail before the exporter returns a report. Own only
-/// the directory created here and clean it on every exit.
-struct FullUpdateScratch(PathBuf);
+/// A full update stages outside the destination and never parks old files here.
+struct ExportScratch(PathBuf);
 
-impl Drop for FullUpdateScratch {
+impl Drop for ExportScratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -1508,6 +1515,18 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             crate::update::interrupted(&args.output_dir),
         ));
     }
+    let skipped = if args.update {
+        Overwrite::clean_abandoned(&args.output_dir).map_err(|error| {
+            export_failure(
+                &args,
+                profile.clone(),
+                "update_refused",
+                format!("{error:#}"),
+            )
+        })?
+    } else {
+        BTreeSet::new()
+    };
     if args.update
         && !args.fail_on_opaque
         && let Some(summary) =
@@ -1534,11 +1553,9 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("failed to read packed CF archive: {source}"),
         )
     })?;
-    let overwrite = args.overwrite || args.update;
     let write_index = args.index || args.update;
     let mut update = None;
-    // A full update of an existing tree exports here first, then replaces
-    // the tree's exported files (`update::replace_tree`).
+    // Validate the new tree before an update replaces indexed files.
     let mut aside = None;
     if args.update {
         let fresh = crate::update::preflight(&args.output_dir)
@@ -1557,7 +1574,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         } else {
             crate::update::plan(&args.output_dir, &entries, args.source_version)
         };
-        match planned {
+        let reason = match planned {
             Ok(changed) => {
                 let scratch = std::env::temp_dir().join(format!(
                     "ibcmd-update-{}-{}",
@@ -1577,59 +1594,71 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                     &scratch,
                 );
                 let _ = std::fs::remove_dir_all(&scratch);
-                let (partial, summary) = result.map_err(|source| {
-                    export_failure(
-                        &args,
-                        profile.clone(),
-                        "update_failed",
-                        format!("failed to update the tree: {source:#}"),
-                    )
-                })?;
-                return Ok(CfCommandReport::Export(CfExportReport {
-                    schema_version: REPORT_SCHEMA_VERSION,
-                    command: "export",
-                    ok: true,
-                    input: display_path(&args.input),
-                    output_dir: display_path(&args.output_dir),
-                    source_version: args.source_version.as_str(),
-                    profile,
-                    export: partial,
-                    update: Some(summary),
-                    errors: Vec::new(),
-                }));
-            }
-            Err(reason) => {
-                update = Some(crate::update::UpdateSummary {
-                    mode: "full",
-                    reason: Some(reason),
-                    ..crate::update::UpdateSummary::default()
-                });
-                if !fresh {
-                    let scratch = std::env::temp_dir().join(format!(
-                        "ibcmd-update-full-{}-{}",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or_default()
-                    ));
-                    fs::create_dir(&scratch).map_err(|source| {
-                        export_failure(
+                match result {
+                    Ok((partial, summary)) => {
+                        return Ok(CfCommandReport::Export(CfExportReport {
+                            schema_version: REPORT_SCHEMA_VERSION,
+                            command: "export",
+                            ok: true,
+                            input: display_path(&args.input),
+                            output_dir: display_path(&args.output_dir),
+                            source_version: args.source_version.as_str(),
+                            profile,
+                            export: partial,
+                            update: Some(summary),
+                            errors: Vec::new(),
+                        }));
+                    }
+                    // Only the prepublication reference check can request a
+                    // retry. Never retry a failed write over a mixed tree.
+                    Err(source) if source.is::<crate::mssql_dump::FullCfExportRequired>() => {
+                        source.to_string()
+                    }
+                    Err(source) => {
+                        return Err(export_failure(
                             &args,
                             profile.clone(),
                             "update_failed",
-                            format!("failed to create update directory: {source}"),
-                        )
-                    })?;
-                    aside = Some(FullUpdateScratch(scratch));
+                            format!("failed to update the tree: {source:#}"),
+                        ));
+                    }
                 }
             }
+            Err(reason) => reason,
+        };
+        update = Some(crate::update::UpdateSummary {
+            mode: "full",
+            reason: Some(reason),
+            ..crate::update::UpdateSummary::default()
+        });
+        if !fresh {
+            let scratch = std::env::temp_dir().join(format!(
+                "ibcmd-update-full-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or_default()
+            ));
+            fs::create_dir(&scratch).map_err(|source| {
+                export_failure(
+                    &args,
+                    profile.clone(),
+                    "update_failed",
+                    format!("failed to create update directory: {source}"),
+                )
+            })?;
+            aside = Some(ExportScratch(scratch));
         }
     }
-    let target = aside
-        .as_ref()
-        .map(|scratch| scratch.0.join("tree"))
-        .unwrap_or_else(|| args.output_dir.clone());
+    let export_error = |source: anyhow::Error| {
+        export_failure(
+            &args,
+            profile.clone(),
+            "export_failed",
+            format!("{source:#}"),
+        )
+    };
     let versions = if write_index {
         crate::load::archive_versions(&archive)
     } else {
@@ -1646,37 +1675,48 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         ));
     }
     if let Some(base_source) = &args.base_source {
-        crate::extension::base_context::require_separate_destination(base_source, &target)
+        crate::extension::base_context::require_separate_destination(base_source, &args.output_dir)
+            .map_err(export_error)?;
+    }
+    let overwrite = if aside.is_some() {
+        None
+    } else if !args.update && args.overwrite {
+        fs::create_dir_all(&args.output_dir).map_err(|e| export_error(e.into()))?;
+        Some(Overwrite::prepare(&args.output_dir).map_err(export_error)?)
+    } else {
+        let skipped = if args.update {
+            skipped
+        } else {
+            Overwrite::clean_abandoned(&args.output_dir).map_err(export_error)?
+        };
+        Overwrite::prepare_empty(&args.output_dir, skipped).map_err(export_error)?
+    };
+    // Render only into a new or empty directory. No adapter may clear the
+    // live output, even if a previously empty destination has changed.
+    let target = if let Some(stage) = &overwrite {
+        stage.tree()
+    } else if let Some(scratch) = &aside {
+        scratch.0.join("tree")
+    } else {
+        args.output_dir.clone()
+    };
+    let external =
+        crate::external::export::export_if_external(&archive, &target, false, args.source_version)
             .map_err(|source| {
                 export_failure(
                     &args,
                     profile.clone(),
                     "export_failed",
-                    format!("{source:#}"),
+                    format!("failed to export external object: {source:#}"),
                 )
             })?;
-    }
-    let external = crate::external::export::export_if_external(
-        &archive,
-        &target,
-        overwrite,
-        args.source_version,
-    )
-    .map_err(|source| {
-        export_failure(
-            &args,
-            profile.clone(),
-            "export_failed",
-            format!("failed to export external object: {source:#}"),
-        )
-    })?;
     let is_external = external.is_some();
     let export = match external {
         Some(report) => report,
         None => crate::extension::export_packed_cf_archive_with_base(
             archive,
             &target,
-            overwrite,
+            false,
             args.source_version,
             args.base_source.as_deref(),
         )
@@ -1691,47 +1731,23 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     };
 
     let mut export = export;
-    let missing_root = !is_external
-        && !export.storage.entries.iter().any(|entry| {
-            entry.disposition == ibcmd_cf::export::StorageExportDisposition::Supported
-                && entry
-                    .outputs
-                    .iter()
-                    .any(|output| output == "Configuration.xml")
-        });
+    let missing_root = if is_external {
+        None
+    } else {
+        export.missing_configuration_reason().map(str::to_owned)
+    };
     if (args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0))
-        || missing_root
+        || missing_root.is_some()
     {
         // Full update exports are still isolated here: neither the original
         // tree nor its index has changed. Keep every per-entry reason in the
         // report even when the rejected temporary export is removed.
         export.output_dir = args.output_dir.clone();
         let mut errors = Vec::new();
-        if missing_root {
-            let reason = export
-                .storage
-                .entries
-                .iter()
-                .find(|entry| {
-                    entry.disposition != ibcmd_cf::export::StorageExportDisposition::Supported
-                        && (entry
-                            .outputs
-                            .iter()
-                            .any(|output| output == "Configuration.xml")
-                            || entry.message.is_some())
-                })
-                .and_then(|entry| {
-                    entry
-                        .message
-                        .as_deref()
-                        .map(|msg| format!(" ({}: {msg})", entry.logical_name))
-                })
-                .unwrap_or_default();
+        if let Some(message) = missing_root {
             errors.push(diagnostic(
                 "missing_root_descriptor",
-                format!(
-                    "CF export did not produce Configuration.xml{reason}; see export.storage.entries for names and reasons"
-                ),
+                format!("{message}. See export.storage.entries for names and reasons"),
             ));
         }
         if args.fail_on_opaque && export.storage.opaque > 0 {
@@ -1767,14 +1783,20 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             })),
         });
     }
-    if aside.is_some() {
+    let index_root = if aside.is_some() {
         replace_from_aside(&args.output_dir, &target, &export)
             .map_err(|message| export_failure(&args, profile.clone(), "update_failed", message))?;
-        export.output_dir = args.output_dir.clone();
-    }
+        &args.output_dir
+    } else {
+        &target
+    };
+    // An overwrite publishes its index with the staged data. A partial
+    // result accepted without --fail-on-opaque cannot certify a later no-op.
+    let failed = export.storage.failed;
     if write_index
+        && failed == 0
         && let Err(source) = crate::load::write_tree_index(
-            &args.output_dir,
+            index_root,
             &args.input,
             &export,
             args.source_version,
@@ -1788,6 +1810,10 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("failed to write the tree index: {source:#}"),
         ));
     }
+    if let Some(stage) = overwrite {
+        stage.publish().map_err(export_error)?;
+    }
+    export.output_dir = args.output_dir.clone();
     if aside.is_some()
         && let Err(source) = crate::load::index::finish_update(&args.output_dir)
     {
@@ -1798,7 +1824,6 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("{source:#}"),
         ));
     }
-    let failed = export.storage.failed;
     let mut report = CfExportReport {
         schema_version: REPORT_SCHEMA_VERSION,
         command: "export",
@@ -1832,8 +1857,8 @@ fn replace_from_aside(
 ) -> std::result::Result<(), String> {
     if export.storage.failed > 0 {
         return Err(format!(
-            "{} entries of the new file failed to export, the tree is unchanged; export it \
-             with --overwrite to take the partial export",
+            "{} entries of the new file failed to export. The tree is unchanged. \
+             To inspect the partial export, export into a separate empty directory",
             export.storage.failed
         ));
     }

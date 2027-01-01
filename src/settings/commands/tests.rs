@@ -282,6 +282,10 @@ fn a_platform_profile_names_the_xml_format_of_its_build() {
         load("platform-8.3.27.2214", &["--source-version", "2.21"]).unwrap(),
         InfobaseConfigSourceVersion::V2_21
     );
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let error = load("platform-8.5.1.1150", &["--platform", build]).unwrap_err();
+        assert!(error.to_string().contains("is not the build of"), "{error}");
+    }
     let error = format!(
         "{:#}",
         load("platform-8.3.27.2214", &["--platform", "8.5.1"]).unwrap_err()

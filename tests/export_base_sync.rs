@@ -9,6 +9,8 @@
 
 use crate::common;
 
+pub(super) mod properties;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -124,6 +126,10 @@ fn strict_model_export_reports_http_service_fallback() {
     let temp = common::temp_dir("strict-model-fallback");
     let rows = temp.join("rows");
     rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
+    assert_service_refused(&rows, &temp.join("strict"), &[]);
+}
+
+fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
     let row = rows.join("839141d0-9eb6-4c48-a445-9d5a2d58f77e__part0.bin");
     let mut decoded = String::new();
     std::io::Read::read_to_string(
@@ -142,7 +148,8 @@ fn strict_model_export_reports_http_service_fallback() {
         .env_remove("IBCMD_RS_LEGACY_EXPORT")
         .env_remove("IBCMD_RS_MODEL_EXPORT")
         .args(["mssql-dump-config", "--rows-dir"])
-        .arg(&rows)
+        .arg(rows)
+        .args(extra)
         .args([
             "--model-export",
             "--extract-metadata-xml",
@@ -151,7 +158,7 @@ fn strict_model_export_reports_http_service_fallback() {
             "2.21",
             "-o",
         ])
-        .arg(temp.join("strict"))
+        .arg(out)
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -165,6 +172,20 @@ fn strict_model_export_reports_http_service_fallback() {
         !stderr.contains("the legacy converter writes it"),
         "{stderr}"
     );
+}
+
+#[test]
+fn refused_sync_preserves_the_inventory_and_all_data_files() {
+    let temp = common::temp_dir("sync-refused-service");
+    let rows = temp.join("rows");
+    let out = temp.join("tree");
+    rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
+    dump(&rows, &out, &[]);
+    assert!(out.join("ConfigDumpInfo.xml").is_file());
+    fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    let before = common::files(&out);
+    assert_service_refused(&rows, &out, &["--extract-module-text", "--sync"]);
+    assert_eq!(common::files(&out), before);
 }
 
 fn base_arg(path: &Path) -> Vec<&OsStr> {
@@ -448,6 +469,7 @@ configVersion=\"0123456789abcdef0123456789abcdef00000000\"/>\r\n";
 
     // --base --sync: the folder ends as the full export, the user's files stay
     let synced = make_folder("synced");
+    fs::write(synced.join("ConfigDumpInfo.xml"), &base_text).unwrap();
     let report = dump(
         &exported.rows,
         &synced,
@@ -458,11 +480,11 @@ configVersion=\"0123456789abcdef0123456789abcdef00000000\"/>\r\n";
         serde_json::json!([
             "Catalogs/Удалённый.xml",
             "Catalogs/Удалённый/Ext/ObjectModule.bsl",
-            "CommonForms/Лишняя.xml",
         ]),
         "{report}"
     );
     let mut ours = tree(&synced);
+    assert_eq!(ours.remove("CommonForms/Лишняя.xml").unwrap(), b"stray");
     assert_eq!(ours.remove("README.md").as_deref(), Some(&b"mine"[..]));
     assert_eq!(
         ours.remove(".git/HEAD").as_deref(),
@@ -473,13 +495,12 @@ configVersion=\"0123456789abcdef0123456789abcdef00000000\"/>\r\n";
 }
 
 #[test]
-fn sync_without_a_base_leaves_the_full_export() {
+fn sync_without_a_base_keeps_unlisted_files() {
     let tag = "base-sync-full";
     let exported = exported(HOME_PAGE, tag);
     let folder = common::temp_dir(&format!("{tag}-folder"));
     copy_tree(&exported.full, &folder);
-    // an object removed since, a file of a form that lost its module, a stale
-    // file of the configuration, and the user's own
+    // Neither the inventory nor any old object names these files.
     put(&folder, "CommonForms/Старая.xml", "old");
     put(&folder, "CommonForms/Старая/Ext/Form.xml", "old");
     put(&folder, "Ext/Splash.xml", "old");
@@ -490,16 +511,15 @@ fn sync_without_a_base_leaves_the_full_export() {
     let incremental = &report["incremental"];
     assert_eq!(incremental["mode"], "full", "{report}");
     assert_eq!(incremental["unchanged_entries"], 0, "{report}");
-    assert_eq!(
-        incremental["removed_files"],
-        serde_json::json!([
-            "CommonForms/Старая.xml",
-            "CommonForms/Старая/Ext/Form.xml",
-            "Ext/Splash.xml",
-        ]),
-        "{report}"
-    );
+    assert_eq!(incremental["removed_files"], serde_json::json!([]));
     let mut ours = tree(&folder);
+    for path in [
+        "CommonForms/Старая.xml",
+        "CommonForms/Старая/Ext/Form.xml",
+        "Ext/Splash.xml",
+    ] {
+        assert_eq!(ours.remove(path).unwrap(), b"old");
+    }
     assert!(ours.remove("notes.txt").is_some());
     assert!(ours.remove(".ibcmd/index.tsv").is_some());
     // every file written again, the edited one too
@@ -747,6 +767,8 @@ fn the_options_need_a_source_export_of_the_whole_configuration() {
 const COMMAND_ID: &str = "1fcf0022-79f4-5912-8092-3cef95d5ab37";
 const COMMAND_FIXTURE: &str =
     "1c-fixtures/coverage/8.3.27.2342/commoncommands/configuration.cf.b64";
+const COMMAND_XML: &str = "CommonCommands/CovGroup_ActionsPanelCreate.xml";
+const REPORTS_COMMAND_ID: &str = "b07800fc-4f5f-5a8f-9404-a60cf2b940bc";
 const MISSING_GROUP: &str = "11111111-2222-4333-8444-555555555555";
 
 fn replace_in_row(rows: &Path, id: &str, old: &str, new: &str) {
@@ -772,23 +794,336 @@ fn replace_group(rows: &Path, value: &str) {
 }
 
 #[path = "common/owner_members.rs"]
-#[expect(dead_code, reason = "only one catalog attribute is needed here")]
+#[expect(
+    dead_code,
+    reason = "only the catalog attribute helpers are needed here"
+)]
 mod owner_members;
 
-#[test]
-fn sync_rejects_a_removed_content_target_of_an_unchanged_functional_option() -> anyhow::Result<()> {
-    reject_removed_target(RemovedTarget::Catalog)
+fn catalog_without_list_form(name: &str) -> anyhow::Result<String> {
+    let seed =
+        fixture("native-evidence/8.3.27.2214/dcs-form-list-settings-server-state/seed/Catalogs");
+    Ok(fs::read_to_string(seed.join(format!("{name}.xml")))?
+        .replace("<Form>ListForm</Form>", "")
+        .replace(&format!("Catalog.{name}.Form.ListForm"), ""))
+}
+
+// A catalog with a reference to one of its own predefined items. Its
+// descriptor stays byte-identical when the list changes.
+fn reference_catalog(dir: &Path) -> anyhow::Result<(String, Vec<u8>, Vec<u8>)> {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor, xml::MetadataXml,
+    };
+
+    let xml = catalog_without_list_form("CorpusList")?;
+    let path = dir.join("Catalogs/CorpusList.xml");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, &xml)?;
+    let context = DescriptorContext::new(dir, "2.20")?;
+    let id = MetadataXml::parse(xml.as_bytes())?
+        .object()?
+        .attr("uuid")
+        .unwrap()
+        .to_owned();
+    let ty = context
+        .index
+        .generated_type_id("CatalogRef.CorpusList")
+        .unwrap();
+    let mut attr =
+        owner_members::attribute_xml("50000000-0000-4000-8000-000000000001", "Related", true)
+            .replace(
+                r#"<FillValue xsi:type="xs:string"/>"#,
+                &format!(r#"<FillValue xsi:type="xr:DesignTimeRef">{ty}.{ITEM}</FillValue>"#),
+            );
+    let start = attr.find("<Type>").unwrap();
+    let end = attr.find("</Type>").unwrap() + "</Type>".len();
+    attr.replace_range(
+        start..end,
+        "<Type><v8:Type>cfg:CatalogRef.CorpusList</v8:Type></Type>",
+    );
+    let original = owner_members::append_children(&xml, &attr);
+    let extra = owner_members::attribute_xml("50000000-0000-4000-8000-000000000002", "Extra", true);
+    let extended = owner_members::append_children(&original, &extra);
+    let compile = |xml: &str| compile_descriptor("Catalog", &path, xml.as_bytes(), &context);
+    Ok((id, compile(&original)?, compile(&extended)?))
+}
+
+const ITEM: &str = "60000000-0000-4000-8000-000000000001";
+
+fn reference_list(dir: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
+    reference_list_with_code(dir, id, None)
+}
+
+fn reference_list_with_code(dir: &Path, id: &str, code: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, bodies_predefined, brace::serialize_row, xml::MetadataXml,
+    };
+    let path = dir.join("Catalogs/CorpusList.xml");
+    let list = bodies_predefined::predefined_path(&path);
+    fs::create_dir_all(list.parent().unwrap())?;
+    let code = code
+        .map(|value| format!("<Code>{value}</Code>"))
+        .unwrap_or_default();
+    fs::write(
+        list,
+        format!(
+            r#"<PredefinedData><Item id="{id}"><Name>First</Name>{code}</Item></PredefinedData>"#
+        ),
+    )?;
+    let owner = MetadataXml::parse(&fs::read(&path)?)?;
+    let body = bodies_predefined::predefined_row(
+        "Catalog",
+        owner.object()?,
+        &path,
+        &DescriptorContext::standalone("2.20"),
+    )?
+    .unwrap();
+    Ok(serialize_row(&body))
+}
+
+// The streamed and indexed CF tests use identical states. In each
+// transition only the edited rows get a new version.
+pub(super) fn reference_archives(dir: &Path) -> anyhow::Result<()> {
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor, index::ObjectEntry, root,
+    };
+    use ibcmd_module_blob::{deflate_raw, pack_module_blob_bytes_base_free};
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+
+    const CONFIG: &str = "10000000-0000-4000-8000-000000000001";
+    const MODULE: &str = "20000000-0000-4000-8000-000000000001";
+    const OWNER: &str = "30000000-0000-4000-8000-000000000001";
+    const GONE: &str = "40000000-0000-4000-8000-000000000001";
+    let seed = dir.join("seed");
+    let (catalog, original, extended) = reference_catalog(&seed)?;
+    let list = format!("{catalog}.1c");
+    let mut context = DescriptorContext::standalone("2.20");
+    for (kind, name, id) in [
+        ("CommonModule", "Portable", MODULE),
+        ("Subsystem", "Section", OWNER),
+        ("Catalog", "CorpusList", catalog.as_str()),
+    ] {
+        let full_name = format!("{kind}.{name}");
+        context
+            .index
+            .objects_by_uuid
+            .insert(id.into(), full_name.clone());
+        context.index.objects.insert(
+            full_name.clone(),
+            ObjectEntry {
+                kind: kind.into(),
+                name: name.into(),
+                uuid: id.into(),
+                full_name,
+                path: PathBuf::from(format!("{kind}s/{name}.xml")),
+            },
+        );
+    }
+    let subsystem = |comment: &str| {
+        let xml = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+            <Subsystem uuid="{OWNER}"><Properties><Name>Section</Name><Synonym/><Comment>{comment}</Comment>
+            <IncludeHelpInContents>false</IncludeHelpInContents><IncludeInCommandInterface>true</IncludeInCommandInterface>
+            <UseOneCommand>false</UseOneCommand><Explanation/><Picture/><Content>
+            <xr:Item xsi:type="xr:MDObjectRef">CommonModule.Portable</xr:Item>
+            <xr:Item xsi:type="xr:MDObjectRef">{GONE}</xr:Item></Content></Properties>
+            <ChildObjects/></Subsystem></MetaDataObject>"#
+        );
+        compile_descriptor(
+            "Subsystem",
+            Path::new("Subsystems/Section.xml"),
+            xml.as_bytes(),
+            &context,
+        )
+    };
+    let initial = subsystem("initial")?;
+    let edited = subsystem("edited")?;
+    let module = compile_descriptor(
+        "CommonModule",
+        Path::new("CommonModules/Portable.xml"),
+        include_bytes!(
+            "fixtures/bootstrap/8.3.27.1989/xcf-2.20/minimal/CommonModules/Portable.xml"
+        ),
+        &context,
+    )?;
+    let configuration = crate::cf_ordinary_empty_families::configuration_record(
+        CONFIG,
+        "Example",
+        "<CommonModule>Portable</CommonModule><Subsystem>Section</Subsystem><Catalog>CorpusList</Catalog>",
+        context.index,
+    );
+    let facts = root::ConfigurationFacts {
+        uuid: CONFIG.into(),
+        compatibility: 80327,
+        shape: root::ConfigurationShape::V68,
+        features: Vec::new(),
+    };
+    let body = format!("{MODULE}.0");
+    let mut rows = BTreeMap::from([
+        ("root".to_owned(), deflate_raw(&root::root_row(&facts))?),
+        (
+            "version".to_owned(),
+            deflate_raw(&root::version_row(&facts)?)?,
+        ),
+        (CONFIG.to_owned(), deflate_raw(&configuration)?),
+        (OWNER.to_owned(), deflate_raw(&initial)?),
+        (MODULE.to_owned(), deflate_raw(&module)?),
+        (catalog.clone(), deflate_raw(&original)?),
+        (list.clone(), deflate_raw(&reference_list(&seed, ITEM)?)?),
+        (
+            body.clone(),
+            pack_module_blob_bytes_base_free(b"// before\r\n", None)?.blob,
+        ),
+    ]);
+    fs::create_dir_all(dir)?;
+    let fresh = || uuid::Uuid::new_v4().to_string();
+    let mut versions = BTreeMap::new();
+    for step in [
+        "initial",
+        "descriptor",
+        "body",
+        "deletion",
+        "attribute",
+        "list",
+    ] {
+        match step {
+            "descriptor" => {
+                rows.insert(OWNER.into(), deflate_raw(&edited)?);
+            }
+            "body" => {
+                let changed = pack_module_blob_bytes_base_free(b"// after\r\n", None)?;
+                rows.insert(body.clone(), changed.blob);
+            }
+            "deletion" => {
+                let root = root::export::patch_root_collections(
+                    &configuration,
+                    &BTreeMap::from([("CommonModule".into(), Vec::new())]),
+                )?;
+                rows.insert(CONFIG.into(), deflate_raw(&root)?);
+                rows.remove(MODULE);
+                rows.remove(&body);
+            }
+            "attribute" => {
+                rows.insert(catalog.clone(), deflate_raw(&extended)?);
+            }
+            "list" => {
+                let replacement = reference_list(&seed, "60000000-0000-4000-8000-000000000002")?;
+                rows.insert(list.clone(), deflate_raw(&replacement)?);
+            }
+            _ => {}
+        }
+        let mut entries = rows.clone();
+        let names = entries.keys().cloned().collect::<Vec<_>>();
+        // versions_row puts the generation first, then the sorted names
+        // (including root and version), then the versions row itself.
+        let row_ids = entries
+            .values()
+            .map(|bytes| versions.entry(bytes.clone()).or_insert_with(fresh).clone());
+        let mut ids = std::iter::once(fresh())
+            .chain(row_ids)
+            .chain(std::iter::once(fresh()));
+        let inventory = root::versions_row(&names, || ids.next().unwrap());
+        entries.insert("versions".into(), deflate_raw(&inventory)?);
+        let elements = entries
+            .into_iter()
+            .map(|(name, bytes)| Format15Element::named(&name, Some(bytes)))
+            .collect();
+        let cf = dir.join(format!("{step}.cf"));
+        fs::write(
+            &cf,
+            write_format15_to_vec(&Format15Document::new(7, elements))?,
+        )?;
+    }
+    Ok(())
 }
 
 #[test]
-fn sync_rejects_a_removed_catalog_attribute_of_an_unchanged_functional_option() -> anyhow::Result<()>
-{
-    reject_removed_target(RemovedTarget::OptionAttribute)
+fn sync_matches_full_after_edits_deletions_and_restorations() -> anyhow::Result<()> {
+    let dir = common::temp_dir("sync-deleted-references");
+    reference_archives(&dir)?;
+    let synced = dir.join("synced");
+    let initial = dir.join("initial");
+    rows_of(&dir.join("initial.cf"), &initial);
+    dump(&initial, &synced, &[]);
+    let path = synced.join("Subsystems/Section.xml");
+    let live = ">CommonModule.Portable</xr:Item>";
+    assert!(fs::read_to_string(&path)?.contains(live));
+    for (step, converted) in [
+        ("descriptor", 1),
+        ("body", 1),
+        ("deletion", 2), // configuration roster and the unchanged subsystem
+        ("attribute", 1),
+        ("list", 2), // list and unchanged catalog
+        ("restore_item", 2),
+        ("remove_attribute", 1),
+        ("restore_module", 4), // roster, module, module body and subsystem
+    ] {
+        let archive = match step {
+            "restore_item" => "attribute",
+            "remove_attribute" => "deletion",
+            "restore_module" => "body",
+            _ => step,
+        };
+        let source = dir.join(step);
+        rows_of(&dir.join(format!("{archive}.cf")), &source);
+        let base = synced.join("ConfigDumpInfo.xml");
+        let report = dump(
+            &source,
+            &synced,
+            &["--base".as_ref(), base.as_os_str(), "--sync".as_ref()],
+        );
+        let expected = dir.join(format!("{step}-full"));
+        dump(&source, &expected, &[]);
+        assert_eq!(tree(&synced), tree(&expected), "{step}");
+        let xml = fs::read_to_string(&path)?;
+        assert!(xml.contains("<Comment>edited</Comment>"), "{xml}");
+        assert!(xml.contains(">40000000-0000-4000-8000-000000000001</xr:Item>"));
+        assert_eq!(
+            report["incremental"]["mode"], "incremental",
+            "{step}: {report}"
+        );
+        assert_eq!(
+            report["incremental"]["changed_entries"], converted,
+            "{step}: {report}"
+        );
+        let catalog = fs::read_to_string(synced.join("Catalogs/CorpusList.xml"))?;
+        if step == "list" {
+            assert!(
+                catalog.contains(&format!(".{ITEM}</FillValue>")),
+                "{catalog}"
+            );
+        } else {
+            assert!(
+                catalog.contains(">Catalog.CorpusList.First</FillValue>"),
+                "{catalog}"
+            );
+        }
+        if !matches!(archive, "descriptor" | "body") {
+            assert!(!xml.contains(live));
+            assert!(xml.contains(">20000000-0000-4000-8000-000000000001</xr:Item>"));
+        } else {
+            assert!(xml.contains(live));
+        }
+    }
+    Ok(())
 }
 
 #[test]
-fn sync_rejects_a_removed_attribute_in_an_unchanged_catalog_choice_link() -> anyhow::Result<()> {
-    reject_removed_target(RemovedTarget::ChoiceAttribute)
+fn sync_matches_full_after_removing_content_target_of_an_unchanged_functional_option()
+-> anyhow::Result<()> {
+    sync_removed_target(RemovedTarget::Catalog)
+}
+
+#[test]
+fn sync_matches_full_after_removing_catalog_attribute_of_an_unchanged_functional_option()
+-> anyhow::Result<()> {
+    sync_removed_target(RemovedTarget::OptionAttribute)
+}
+
+#[test]
+fn sync_matches_full_after_removing_attribute_in_an_unchanged_catalog_choice_link()
+-> anyhow::Result<()> {
+    sync_removed_target(RemovedTarget::ChoiceAttribute)
 }
 
 enum RemovedTarget {
@@ -797,7 +1132,7 @@ enum RemovedTarget {
     ChoiceAttribute,
 }
 
-fn reject_removed_target(case: RemovedTarget) -> anyhow::Result<()> {
+fn sync_removed_target(case: RemovedTarget) -> anyhow::Result<()> {
     use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
     use ibcmd_module_blob::{deflate_raw, inflate_raw};
     use ibcmd_restructure::configuration_service::parse_root_plain;
@@ -879,7 +1214,7 @@ fn reject_removed_target(case: RemovedTarget) -> anyhow::Result<()> {
     let config = parse_root_plain(&inflate_raw(&fs::read(row(&old, "root"))?)?)?.configuration_uuid;
     let roster = root::export::patch_root_collections(
         &inflate_raw(&fs::read(row(&old, &config))?)?,
-        &BTreeMap::from([("Catalog".to_owned(), catalogs)]),
+        &BTreeMap::from([("Catalog".to_owned(), catalogs.clone())]),
     )?;
     fs::write(row(&old, &config), deflate_raw(&roster)?)?;
 
@@ -912,7 +1247,7 @@ fn reject_removed_target(case: RemovedTarget) -> anyhow::Result<()> {
         remove_attribute
     );
     if !remove_attribute {
-        assert!(versions.insert(config, fresh()).is_some());
+        assert!(versions.insert(config.clone(), fresh()).is_some());
     }
     versions.insert("versions".to_owned(), fresh());
     write_versions(&old, &versions)?;
@@ -961,36 +1296,81 @@ fn reject_removed_target(case: RemovedTarget) -> anyhow::Result<()> {
     let before = common::files(&out);
     assert!(before.contains_key("Catalogs/CovTemplate.xml"));
     let item = if choice {
-        format!(">0:{target}</xr:DataPath>")
+        format!(r#"<xr:DataPath xsi:type="xs:string">0:{target}</xr:DataPath>"#)
     } else {
         format!("<xr:Object>{reference}</xr:Object>")
     };
     assert!(std::str::from_utf8(&before[file])?.contains(&item));
-    for (dest, sync) in [(dir.join("full"), false), (out.clone(), true)] {
-        let before_dest = common::files(&dest);
-        let result = run(&new, &dest, sync)?;
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            !result.status.success(),
-            "sync={sync}: stale reference accepted"
-        );
-        assert!(stderr.contains(target), "sync={sync}: {stderr}");
-        assert!(
-            common::files(&dest) == before_dest,
-            "sync={sync}: destination changed"
-        );
+    let reason = if choice {
+        format!("field {target} does not belong to {name}")
+    } else {
+        format!("no name for uuid {target}")
+    };
+
+    let unproven = dir.join("unproven");
+    copy_tree(&out, &unproven);
+
+    // With a complete inventory Designer omits the deleted content member.
+    // A foreign field path already had the same 0:UUID spelling while live.
+    let full = dir.join("full");
+    let result = run(&new, &full, false)?;
+    assert!(result.status.success(), "{result:?}");
+    let current = config_dump_info(&full);
+    assert!(entries(&current).contains(&(name.to_owned(), dependent.to_owned())));
+    assert!(!current.contains(target));
+    assert_eq!(
+        full.join("Catalogs/CovTemplate.xml").is_file(),
+        remove_attribute
+    );
+    let actual = fs::read(full.join(file))?;
+    if choice {
+        assert_eq!(actual, before[file]);
+    } else {
+        assert_eq!(actual, fs::read(set.join("native").join(file))?);
     }
+
+    let synced = run(&new, &out, true)?;
+    assert!(synced.status.success(), "{synced:?}");
+    assert_eq!(tree(&out), tree(&full));
+
+    // Keep the removed catalog declared, or leave another catalog unread
+    // that could own the missing field. Even a full export must now refuse.
+    let incomplete = if remove_attribute {
+        catalogs.push(fresh());
+        root::export::patch_root_collections(
+            &roster,
+            &BTreeMap::from([("Catalog".to_owned(), catalogs)]),
+        )?
+    } else {
+        roster
+    };
+    fs::write(row(&new, &config), deflate_raw(&incomplete)?)?;
+    let refused = run(&new, &unproven, true)?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "unproven absence accepted");
+    assert!(stderr.contains(&reason), "{stderr}");
+    assert_eq!(common::files(&unproven), before);
+
+    let dest = dir.join("incomplete");
+    let refused = run(&new, &dest, false)?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "unproven absence accepted");
+    assert!(stderr.contains(&reason), "{stderr}");
+    assert!(
+        common::files(&dest).is_empty(),
+        "published incomplete export"
+    );
     Ok(())
 }
 
 #[test]
-fn refused_command_does_not_advance_the_checkpoint_or_prune_its_xml() {
+fn command_sync_distinguishes_an_absent_group_from_a_wrong_kind() {
     let dir = common::temp_dir("refused-command-sync");
     let rows = dir.join("rows");
     let out = dir.join("out");
     rows_of(&fixture(COMMAND_FIXTURE), &rows);
     let full = dir.join("full");
-    let run = |sync: bool| {
+    let run = |dest: &Path, extra: &[&OsStr]| {
         Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
             .env_remove("IBCMD_RS_FAIL_ON_MODEL_FALLBACK")
             .args(["--telemetry", "mssql-dump-config", "--rows-dir"])
@@ -1003,53 +1383,91 @@ fn refused_command_does_not_advance_the_checkpoint_or_prune_its_xml() {
                 "--platform",
                 "8.3.27.2342",
             ])
-            .args(sync.then_some("--sync"))
+            .args(extra)
             .arg("-o")
-            .arg(if sync { &out } else { &full })
+            .arg(dest)
             .output()
             .unwrap()
     };
-    let valid = run(true);
+    let sync = OsStr::new("--sync");
+    let valid = run(&out, &[sync]);
     assert!(
         valid.status.success(),
         "{}",
         String::from_utf8_lossy(&valid.stderr)
     );
     let checkpoint = out.join("ConfigDumpInfo.xml");
-    let command = out.join("CommonCommands/CovGroup_ActionsPanelCreate.xml");
-    let prior = fs::read(&command).unwrap();
-    let id = COMMAND_ID;
-    assert!(fs::read_to_string(&checkpoint).unwrap().contains(id));
+    let prior = fs::read(out.join(COMMAND_XML)).unwrap();
 
     replace_group(&rows, MISSING_GROUP);
-    // Make --sync select this row, just as a changed Config version would.
+    // Give the checkpoint a distinct version so a rewrite is observable.
     let previous = fs::read_to_string(&checkpoint).unwrap();
-    let original = with_version_moved(&previous, id).into_bytes();
+    assert!(previous.contains(COMMAND_ID));
+    let original = with_version_moved(&previous, COMMAND_ID).into_bytes();
     assert_ne!(original, previous.as_bytes());
     fs::write(&checkpoint, &original).unwrap();
-    for sync in [true, false] {
-        let refused = run(sync);
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(!refused.status.success(), "sync={sync}: {stderr}");
-        assert!(stderr.contains(MISSING_GROUP), "sync={sync}: {stderr}");
-        assert_eq!(fs::read(&checkpoint).unwrap(), original);
-        assert_eq!(fs::read(&command).unwrap(), prior);
-        assert!(!full.join("ConfigDumpInfo.xml").exists());
-        assert!(
-            !full
-                .join("CommonCommands/CovGroup_ActionsPanelCreate.xml")
-                .exists()
-        );
-    }
-
+    let before = common::files(&out);
+    let with_base = [sync, OsStr::new("--base"), checkpoint.as_os_str()];
+    // A complete inventory distinguishes a live command used as a group
+    // from an absent group. Reject the former before writing any sibling.
     let sibling = "CommonCommands/CovGroup_ActionsPanelReports.xml";
     assert!(out.join(sibling).is_file());
-    replace_in_row(&rows, COMMAND_ID, MISSING_GROUP, "bad");
-    let refused = run(false);
+    replace_in_row(&rows, COMMAND_ID, MISSING_GROUP, REPORTS_COMMAND_ID);
+    for flags in [&[sync][..], with_base.as_slice()] {
+        assert_group_refusal(&run(&out, flags), "WrongKind", REPORTS_COMMAND_ID);
+        assert_eq!(common::files(&out), before);
+    }
+    assert_group_refusal(&run(&full, &[]), "WrongKind", REPORTS_COMMAND_ID);
+    assert!(common::files(&full).is_empty());
+    assert_eq!(common::files(&out), before);
+
+    replace_in_row(&rows, COMMAND_ID, REPORTS_COMMAND_ID, "not-a-group-uuid");
+    let refused = run(&full, &[]);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success(), "{stderr}");
     assert!(!full.join(sibling).exists(), "published sibling: {stderr}");
     assert!(stderr.contains("bad command group uuid"), "{stderr}");
+    assert!(common::files(&full).is_empty());
+
+    replace_in_row(&rows, COMMAND_ID, "not-a-group-uuid", MISSING_GROUP);
+    let exported = run(&full, &[]);
+    assert!(exported.status.success(), "{exported:?}");
+    assert!(full.join("ConfigDumpInfo.xml").is_file());
+    assert!(full.join(sibling).is_file());
+    assert_absent_group(&full, &prior);
+    let explicit = dir.join("explicit");
+    copy_tree(&out, &explicit);
+    let explicit_checkpoint = explicit.join("ConfigDumpInfo.xml");
+    let explicit_base = [sync, OsStr::new("--base"), explicit_checkpoint.as_os_str()];
+    for (dest, flags) in [(&out, &[sync][..]), (&explicit, explicit_base.as_slice())] {
+        let synced = run(dest, flags);
+        assert!(synced.status.success(), "{synced:?}");
+        assert_eq!(tree(dest), tree(&full));
+    }
+}
+
+fn assert_group_refusal(run: &std::process::Output, code: &str, target: &str) {
+    assert!(!run.status.success(), "{run:?}");
+    let reason =
+        format!("owner {COMMAND_ID} BasicCommand.Group: {code} {target} (expected CommandGroup)");
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains(&reason),
+        "{run:?}"
+    );
+}
+
+fn assert_absent_group(tree: &Path, prior: &[u8]) {
+    // Native CommonCommand.Group is an object reference (bare UUID).
+    let live = std::str::from_utf8(prior).unwrap();
+    let expected = live.replace(
+        "<Group>ActionsPanelCreate</Group>",
+        &format!("<Group>{MISSING_GROUP}</Group>"),
+    );
+    assert_ne!(expected, live);
+    assert_eq!(
+        fs::read_to_string(tree.join(COMMAND_XML)).unwrap(),
+        expected
+    );
 }
 
 #[test]
@@ -1085,10 +1503,10 @@ fn refused_command_preserves_indexed_cf_update() {
     );
     let before = common::files(&tree);
     assert!(before.contains_key(".ibcmd/index.tsv"));
-    assert!(before.contains_key("CommonCommands/CovGroup_ActionsPanelCreate.xml"));
+    assert!(before.contains_key(COMMAND_XML));
 
     rows_of(&source, &rows);
-    replace_group(&rows, MISSING_GROUP);
+    replace_group(&rows, REPORTS_COMMAND_ID);
     // A changed descriptor version forces --update down the full export path.
     replace_in_row(
         &rows,
@@ -1096,27 +1514,23 @@ fn refused_command_preserves_indexed_cf_update() {
         &format!(r#""{COMMAND_ID}",55a6abd4-7ec6-450e-87ff-84fbabee5666"#),
         &format!(r#""{COMMAND_ID}",55a6abd4-7ec6-450e-87ff-84fbabee5667"#),
     );
-    let entries = common::files(&rows)
-        .into_iter()
-        .map(|(name, data)| {
-            Format15Element::named(name.strip_suffix("__part0.bin").unwrap(), Some(data))
-        })
-        .collect();
-    fs::write(
-        &input,
-        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
-    )
-    .unwrap();
-    let refused = export("--update");
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success(), "{stderr}");
-    assert!(
-        stderr.contains(MISSING_GROUP)
-            || String::from_utf8_lossy(&refused.stdout).contains(MISSING_GROUP),
-        "{stderr}"
-    );
+    let update = || {
+        let entries = common::files(&rows)
+            .into_iter()
+            .map(|(name, data)| {
+                Format15Element::named(name.strip_suffix("__part0.bin").unwrap(), Some(data))
+            })
+            .collect();
+        fs::write(
+            &input,
+            write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+        )
+        .unwrap();
+        export("--update")
+    };
+    assert_group_refusal(&update(), "WrongKind", REPORTS_COMMAND_ID);
     assert_eq!(common::files(&tree), before);
-    for entry in fs::read_dir(scratch).unwrap() {
+    for entry in fs::read_dir(&scratch).unwrap() {
         let path = entry.unwrap().path();
         assert!(
             !path
@@ -1127,4 +1541,21 @@ fn refused_command_preserves_indexed_cf_update() {
             "left {path:?}"
         );
     }
+
+    // The same descriptor change with a proven absent group can now
+    // replace the tree and advance the index to this archive.
+    replace_in_row(&rows, COMMAND_ID, REPORTS_COMMAND_ID, MISSING_GROUP);
+    let updated = update();
+    assert!(updated.status.success(), "{updated:?}");
+    let report: Value = serde_json::from_slice(&updated.stdout).unwrap();
+    assert_eq!(report["update"]["mode"], "full", "{report}");
+    assert_absent_group(&tree, &before[COMMAND_XML]);
+    assert_ne!(
+        fs::read(tree.join(".ibcmd/index.tsv")).unwrap(),
+        before[".ibcmd/index.tsv"]
+    );
+    let again = export("--update");
+    assert!(again.status.success(), "{again:?}");
+    let report: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(report["update"]["mode"], "unchanged", "{report}");
 }

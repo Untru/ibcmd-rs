@@ -26,7 +26,7 @@ use super::{
 
 pub(crate) struct EdsExport<'a> {
     context: ExportContext,
-    eds_names: NameIndex,
+    pub(super) eds_names: NameIndex,
     descriptors: HashMap<&'a str, EdsDescriptor<'a>>,
     #[cfg(test)]
     rows_reusing_headers: std::sync::atomic::AtomicUsize,

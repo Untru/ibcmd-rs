@@ -896,9 +896,14 @@ fn apply_declarative_load_rules(
                     }
                 }
             }
-            FactLoadBehavior::TakeDisallowV83 => {
-                let value = take(edits, element, rule.element)?;
-                if layout == FormLayout::V8_3 && value.is_some() {
+            FactLoadBehavior::TakeDisallowV83 | FactLoadBehavior::Keep => {
+                let keep = rule.load == FactLoadBehavior::Keep;
+                let value = if keep {
+                    peek(edits, element, rule.element)?
+                } else {
+                    take(edits, element, rule.element)?
+                };
+                if !keep && layout == FormLayout::V8_3 && value.is_some() {
                     bail!(
                         "{tag} {} cannot be stored losslessly in the 8.3 layout",
                         rule.element
@@ -1170,7 +1175,9 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
         .filter(|rule| {
             matches!(
                 rule.load,
-                FactLoadBehavior::TakeDisallowV83 | FactLoadBehavior::TableFlag { .. }
+                FactLoadBehavior::TakeDisallowV83
+                    | FactLoadBehavior::Keep
+                    | FactLoadBehavior::TableFlag { .. }
             ) && xml.contains(rule.element)
         })
         .collect::<Vec<_>>();
@@ -2185,6 +2192,8 @@ pub(crate) fn compile_form_8_5_with_defaults(
 ) -> Result<String> {
     let xml = std::str::from_utf8(form_xml).context("8.5 Form.xml is not valid UTF-8")?;
     let (xml20, facts) = down_convert_xml_2_21_form_as(xml, source, items_root, layout)?;
+    // The projected root says 2.20 even when Gantt settings use 2.22.
+    defaults.projected_from_xml_2_22 = is_xml_2_22_form(form_xml);
     defaults.native_8_5_layout = layout == FormLayout::V8_5_1;
     let body = crate::compile_native_form_body_8_3_inner(
         xml20.as_bytes(),
@@ -2504,6 +2513,65 @@ mod tests {
     }
 
     #[test]
+    fn picture_color_alias_in_221_and_direct_load_item_for_222_without_production_routing() {
+        for tag in ["PictureField", "PictureDecoration"] {
+            let xml = hierarchy_table("\t\t\t<TextColor>#112233</TextColor>\r\n\t\t\t<PictureColor>#445566</PictureColor>\r\n")
+                .replace("Table", tag);
+            let (projected, _) = down_convert_xml_2_21_form(&xml, None, None).unwrap();
+            assert!(projected.contains("<TextColor>#445566</TextColor>"));
+            assert!(!projected.contains("PictureColor"));
+            let xml = xml.replace("2.21", "2.22");
+            let mut edits = XmlEdits::new_lenient(&xml).unwrap();
+            let index = edits
+                .elements
+                .iter()
+                .position(|item| item.tag == tag)
+                .unwrap();
+            let mut item = ItemFacts::default();
+            load_item(
+                &mut edits,
+                index,
+                tag,
+                "Rows",
+                &mut item,
+                None,
+                PictureAssets::Write(None),
+                FormLayout::V8_5_1,
+            )
+            .unwrap();
+            let projected = super::super::xml_2_21_writer::finish_xml_2_21_edits(edits).unwrap();
+            assert!(projected.contains("<TextColor>#112233</TextColor>"));
+            assert!(!projected.contains("PictureColor"));
+            let rule = FACT_OBJECT_RULES
+                .iter()
+                .find(|rule| rule.tags.contains(&tag) && rule.object == FactObject::Color)
+                .unwrap();
+            let FactSource::Bag(_, slot) = rule.source else {
+                unreachable!()
+            };
+            assert!(!item.bag_tail.contains_key(&slot));
+        }
+    }
+
+    #[test]
+    fn label_password_mode_survives_both_layouts() {
+        for layout in [FormLayout::V8_3, FormLayout::V8_5_1] {
+            for value in ["false", "true"] {
+                let property = format!("<PasswordMode>{value}</PasswordMode>");
+                let xml = hierarchy_table(&format!("\t\t\t{property}\r\n"))
+                    .replace("Table", "LabelField");
+                let (projected, _) =
+                    down_convert_xml_2_21_form_as(&xml, None, None, layout).unwrap();
+                assert!(projected.contains(&property));
+                let invalid = xml.replace(&property, "<PasswordMode>bad</PasswordMode>");
+                let error =
+                    down_convert_xml_2_21_form_as(&invalid, None, None, layout).unwrap_err();
+                assert!(format!("{error:#}").contains("bad"));
+            }
+        }
+    }
+
+    #[test]
     fn extended_facts_cannot_disappear_in_legacy_storage() {
         for (tag, element, value) in [
             ("Button", "ShowAsCard", "true"),
@@ -2512,7 +2580,6 @@ mod tests {
             ("InputField", "CellMark", "IconCircle"),
             ("LabelField", "CellMark", "ShapeUnderTextOval"),
             ("InputField", "TimeChoiceMode", "Interval60Minutes"),
-            ("LabelField", "PasswordMode", "true"),
             ("PictureDecoration", "BackgroundShowMode", "DontShow"),
             ("PictureField", "BackgroundShowMode", "ShowAndIncreaseSize"),
             ("RadioButtonField", "HorizontalAlign", "Center"),

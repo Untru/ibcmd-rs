@@ -12,6 +12,7 @@ use ibcmd_ir::{
 };
 use ibcmd_restructure::brace_list;
 use ibcmd_schema::external_data_source_children as schema;
+use ibcmd_schema::metadata_kind::COMMAND_KIND;
 use ibcmd_xml::{AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 
 use super::attribute::compile_inline_item;
@@ -32,27 +33,19 @@ fn validate_column_names<'a>(kind: &str, names: impl Iterator<Item = &'a str>) -
         columns.insert(schema::DIMENSION_PARENT_BUILTIN_NAME.to_lowercase());
     }
     for qualified in names {
-        let (_, name) = qualified
+        let (parent, name) = qualified
             .rsplit_once('.')
             .ok_or_else(|| anyhow!("missing EDS column name"))?;
+        // Commands belong to the identity graph but project no columns.
+        if parent.rsplit('.').next() == Some(COMMAND_KIND) {
+            continue;
+        }
         ensure!(
             columns.insert(name.to_lowercase()),
             "ambiguous EDS projected column name"
         );
     }
     Ok(())
-}
-
-#[test]
-fn projected_columns_have_one_namespace_per_virtual_relation() {
-    let duplicate = ["Cube.Dimension.Amount", "Cube.Resource.amount"];
-    assert!(validate_column_names(schema::CUBE_KIND, duplicate.into_iter()).is_err());
-    for name in ["Field.member_unique_name", "Field.PARENT_UNIQUE_NAME"] {
-        assert!(
-            validate_column_names(schema::DIMENSION_TABLE_KIND, std::iter::once(name)).is_err()
-        );
-        assert!(validate_column_names(schema::TABLE_KIND, std::iter::once(name)).is_ok());
-    }
 }
 
 fn identity(raw: &str) -> Result<String> {
@@ -93,8 +86,8 @@ fn named_member(context: &DescriptorContext, full: &str, kind: &str, name: &str)
     identity(&entry.uuid)
 }
 
-/// A form slot cannot name an arbitrary object or an inline field. Choice
-/// forms may also refer to a common form; default owner-form slots name Form.
+/// Inline ChoiceForm already accepts CommonForm. For default slots this
+/// target was measured only in the 2.20 layout.
 fn form_reference(context: &DescriptorContext, text: &str, allow_common: bool) -> Result<Brace> {
     if text.is_empty() {
         return Ok(Brace::nil_uuid());
@@ -104,12 +97,24 @@ fn form_reference(context: &DescriptorContext, text: &str, allow_common: bool) -
         .objects
         .get(text)
         .ok_or_else(|| anyhow!("missing EDS form {text}"))?;
-    ensure!(
-        object.kind == schema::FORM_KIND
-            || (allow_common && object.kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND),
-        "EDS form slot names a non-form object: {text}"
-    );
+    if object.kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND {
+        ensure!(
+            allow_common,
+            "unmeasured EDS default CommonForm in Designer {}: {text}",
+            context.version
+        );
+    } else {
+        ensure!(
+            object.kind == schema::FORM_KIND,
+            "EDS form slot names a non-form object: {text}"
+        );
+    }
     Ok(Brace::uuid(&identity(&object.uuid)?))
+}
+
+fn default_form_reference(context: &DescriptorContext, text: &str) -> Result<Brace> {
+    let measured = context.version == ibcmd_platform::XmlFormat::V2_20.as_str();
+    form_reference(context, text, measured)
 }
 
 fn field_id(context: &DescriptorContext, full: &str, text: &str) -> Result<String> {
@@ -162,6 +167,8 @@ fn validate_members(obj: &Obj<'_>, full: &str, kind: &str) -> Result<()> {
             || (cube && tag == schema::DIMENSION_TABLE_KIND)
         {
             named_member(obj.cx, full, tag, &child.text)?
+        } else if tag == COMMAND_KIND {
+            inline_identity(obj, full, child)?
         } else if (cube && matches!(tag, schema::DIMENSION_KIND | schema::RESOURCE_KIND))
             || (!cube && tag == schema::FIELD_KIND)
         {
@@ -464,7 +471,7 @@ fn finish_descriptor(
         "DefaultListForm",
         "DefaultChoiceForm",
     ] {
-        form_reference(obj.cx, obj.text(name), false)?;
+        default_form_reference(obj.cx, obj.text(name))?;
     }
     let mut ir = super::decode_metadata_element(obj.xml.element, object_kind, obj.cx)?;
     let mut data_type_normalized = false;
@@ -721,4 +728,99 @@ fn verify_roundtrip(original: &[u8], rendered: &[u8], data_type_normalized: bool
         "EDS child source contains a property, identity, or child not represented by the native descriptor"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata_model::index::ObjectEntry;
+
+    #[test]
+    fn projected_columns_have_one_namespace_per_virtual_relation() {
+        let duplicate = ["Cube.Dimension.Amount", "Cube.Resource.amount"];
+        assert!(validate_column_names(schema::CUBE_KIND, duplicate.into_iter()).is_err());
+        for name in ["Field.member_unique_name", "Field.PARENT_UNIQUE_NAME"] {
+            assert!(
+                validate_column_names(schema::DIMENSION_TABLE_KIND, std::iter::once(name)).is_err()
+            );
+            assert!(validate_column_names(schema::TABLE_KIND, std::iter::once(name)).is_ok());
+        }
+    }
+
+    #[test]
+    fn default_form_reference_checks_the_indexed_kind_and_dialect() -> Result<()> {
+        let id = uuid::Uuid::from_u128(1).to_string();
+        for version in ["2.20", "2.21", "2.22"] {
+            let mut cx = DescriptorContext::standalone(version);
+            for (kind, accepted) in [
+                (
+                    ibcmd_schema::configuration_root::COMMON_FORM_KIND,
+                    version == "2.20",
+                ),
+                (schema::FORM_KIND, true),
+                (ibcmd_schema::metadata_kind::CATALOG_KIND, false),
+            ] {
+                let full_name = format!("{kind}.Example");
+                cx.index.objects.insert(
+                    full_name.clone(),
+                    ObjectEntry {
+                        kind: kind.into(),
+                        name: "Example".into(),
+                        uuid: id.clone(),
+                        full_name: full_name.clone(),
+                        path: Default::default(),
+                    },
+                );
+                if accepted {
+                    assert_eq!(default_form_reference(&cx, &full_name)?, Brace::uuid(&id));
+                } else {
+                    assert!(default_form_reference(&cx, &full_name).is_err());
+                }
+                if kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND {
+                    assert_eq!(form_reference(&cx, &full_name, true)?, Brace::uuid(&id));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn table_command_can_share_a_field_name_but_not_its_identity() -> Result<()> {
+        let full = "ExternalDataSource.Source.Table.T";
+        let field = uuid::Uuid::new_v4().to_string();
+        let command = uuid::Uuid::new_v4().to_string();
+        let mut context = DescriptorContext::standalone("2.20");
+        context
+            .index
+            .children
+            .insert(format!("{full}.Field.Open"), field.clone());
+        let check = |context: &DescriptorContext, id: &str| -> Result<()> {
+            let xml = format!(
+                r#"<Table><Properties/><ChildObjects>
+                <Field uuid="{field}"><Properties><Name>Open</Name></Properties></Field>
+                <Command uuid="{id}"><Properties><Name>Open</Name></Properties></Command>
+                </ChildObjects></Table>"#
+            );
+            let element = super::super::xml::parse_element_tree(xml.as_bytes())?;
+            let table = ObjectXml {
+                element: &element,
+                kind: schema::TABLE_KIND,
+                uuid: uuid::Uuid::new_v4().to_string(),
+                name: "T".into(),
+                path: std::path::Path::new("T.xml"),
+            };
+            validate_members(&Obj::new(&table, context)?, full, table.kind)?;
+            validate_column_names(
+                table.kind,
+                context.index.children.keys().map(String::as_str),
+            )
+        };
+        let key = format!("{full}.Command.Open");
+        context.index.children.insert(key.clone(), command.clone());
+        check(&context, &command)?;
+        assert!(check(&context, &field).is_err());
+        context.index.children.insert(key, field.clone());
+        assert!(check(&context, &field).is_err());
+        Ok(())
+    }
 }

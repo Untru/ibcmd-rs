@@ -67,6 +67,13 @@ fn a_metadata_object_not_written_is_named_with_its_reason() {
             .any(|error| error["code"] == "missing_root_descriptor"),
         "{report}"
     );
+    assert!(!out.join("Configuration.xml").exists(), "{report}");
+    assert!(
+        report
+            .to_string()
+            .contains("Configuration.xml not written ("),
+        "{report}"
+    );
     let (disposition, message) = find_entry(&report, "5b6f3a52-0c0e-4d0b-9d49-3f7f2f8e1a12");
     assert_eq!(disposition, "opaque");
     assert!(
@@ -107,33 +114,30 @@ fn a_withheld_form_body_is_named() {
 }
 
 #[test]
-fn an_unresolved_default_form_withholds_configuration_xml_and_says_so() {
-    // Field 37 names no object of the container: the property used to vanish
-    // silently from an otherwise written Configuration.xml. It fails closed,
-    // as the reader always did, exits 2 with `missing_root_descriptor`, and
-    // the stderr report names the file.
+fn an_absent_default_form_keeps_its_uuid_and_a_supported_configuration_entry() {
+    // The fixture changes only DefaultSearchForm in the native search_form
+    // archive. Like DefaultReportForm, it is a CommonForm object reference.
+    // A complete inventory proves this UUID absent, so Designer keeps it.
     let out = common::temp_dir("notes-search-form");
     let run = common::export(
         &common::fixture("export_notes").join("unresolved_search_form.cf"),
         &out,
     );
-    assert_eq!(run.status.code(), Some(2));
-    assert!(run.stdout.is_empty());
+    assert!(run.status.success(), "{run:?}");
+    assert!(!run.stdout.is_empty());
     let report = export_report(&run);
-    assert_eq!(report["ok"], false);
-    assert!(
-        report["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|error| error["code"] == "missing_root_descriptor"),
-        "{report}"
+    assert_eq!(report["ok"], true, "{report}");
+    let (disposition, message) = find_entry(&report, "ba46775a-8ecc-49a2-8dc9-f4173b708a73");
+    assert_eq!(disposition, "supported");
+    assert!(message.is_empty(), "{message}");
+    let native = std::fs::read_to_string(common::fixture("search_form/Configuration.xml")).unwrap();
+    let expected = native.replace(
+        "<DefaultSearchForm>CommonForm.ФормаПоиска</DefaultSearchForm>",
+        "<DefaultSearchForm>ffffffff-0000-4000-8000-0000000000aa</DefaultSearchForm>",
     );
-    assert!(!out.join("Configuration.xml").exists(), "{report}");
-    assert!(
-        report
-            .to_string()
-            .contains("Configuration.xml not written ("),
-        "{report}"
+    assert_ne!(expected, native);
+    assert_eq!(
+        std::fs::read_to_string(out.join("Configuration.xml")).unwrap(),
+        expected
     );
 }

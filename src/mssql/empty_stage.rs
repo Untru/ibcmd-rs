@@ -898,7 +898,7 @@ pub(crate) fn prepare_empty_objects_with_base(
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     register_descriptors: &crate::extension::adopted_type_witness::DescriptorOverrides,
 ) -> Result<Vec<EmptyStageObject>> {
-    let walked = source_listing::walk(root);
+    let walked = source_listing::walk(root)?;
     let paths = descriptor_xmls_of(root, &walked.files);
     let mut files = read_descriptor_xmls(&paths)?;
     for (path, bytes) in &mut files {
@@ -980,9 +980,9 @@ fn prepare_stage(
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
     let walked = if bootstrap_templates.is_some() {
-        source_listing::walk_cf_bootstrap(root)
+        source_listing::walk_cf_bootstrap(root)?
     } else {
-        source_listing::walk(root)
+        source_listing::walk(root)?
     };
     let streams_body = |path: &Path| bootstrap_templates.is_some_and(|m| m.contains_key(path));
     let paths = descriptor_xmls_of(root, &walked.files);
@@ -1038,7 +1038,7 @@ fn prepare_stage(
             path,
             false,
             streams_body(path),
-            bootstrap_templates.is_some(),
+            bootstrap_templates.is_some() || context.extension,
         )
     })?;
     if stage_timing::enabled() {
@@ -1486,7 +1486,7 @@ pub fn audit_empty_stage(
     let stored = StoredRows::scan(rows)?;
     stage_timing::record(setup, "setup: stored row list", "", "");
     let setup = stage_timing::start();
-    let walked = source_listing::walk(root);
+    let walked = source_listing::walk(root)?;
     let paths = descriptor_xmls_of(root, &walked.files);
     stage_timing::record(setup, "setup: tree walk", "", "");
     let setup = stage_timing::start();
@@ -2645,7 +2645,7 @@ mod tests {
             fs::write(&path, b"x").unwrap();
         }
         let serial = crate::metadata_model::audit::descriptor_xmls(&root);
-        let parallel = descriptor_xmls_of(&root, &source_listing::walk(&root).files);
+        let parallel = descriptor_xmls_of(&root, &source_listing::walk(&root).unwrap().files);
         let _ = fs::remove_dir_all(&root);
         assert_eq!(serial.len(), 7, "{serial:?}");
         assert_eq!(parallel, serial);

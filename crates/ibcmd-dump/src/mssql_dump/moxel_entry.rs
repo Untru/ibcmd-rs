@@ -94,6 +94,7 @@ pub fn try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
         generated_types,
         policy,
         AbsoluteFontScale::PreserveMask,
+        false,
     )
 }
 
@@ -109,9 +110,10 @@ pub(super) fn template_font_scale(
         SourceOrigin::FullInfobase | SourceOrigin::Infobase => AbsoluteFontScale::OmitDefault,
         // A CF cannot tell us whether the source base had been applied.
         // Preserve the XML author's choice when the record encodes it.
-        SourceOrigin::FullCf | SourceOrigin::VerifiedCf(_) | SourceOrigin::Standalone => {
-            AbsoluteFontScale::PreserveMask
-        }
+        SourceOrigin::FullCf
+        | SourceOrigin::VerifiedCf(_)
+        | SourceOrigin::CfUpdate(_)
+        | SourceOrigin::Standalone => AbsoluteFontScale::PreserveMask,
         // EPF/ERF packages have no configuration mode.
         SourceOrigin::External(_) => {
             return if source_version == super::InfobaseConfigSourceVersion::V2_22 {
@@ -142,6 +144,7 @@ pub(super) fn extract_for_source_layout(
     generated_types: &BTreeMap<String, String>,
     policy: MoxelChartSeriesAutomaticName,
     font_scale: AbsoluteFontScale,
+    xml_2_22: bool,
 ) -> Result<String, MxlDiagnostic> {
     let body = ibcmd_compiler::compiler::bodies::mxl::decode_compatible_mxl(bytes)
         .map_err(|error| binary_container_diagnostic(error.to_string()))?;
@@ -157,6 +160,7 @@ pub(super) fn extract_for_source_layout(
         None,
         policy.into(),
         font_scale,
+        xml_2_22,
     )
 }
 

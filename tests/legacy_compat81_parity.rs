@@ -735,6 +735,47 @@ fn file_854_cf(scratch: &Path) -> PathBuf {
 }
 
 #[test]
+fn format_only_build_stages_supported_xml_and_cf_in_the_object_store() {
+    use ibcmd_filedb::{ConfigHead, FileDb};
+
+    let scratch = common::Scratch::new("file-854-format-only");
+    for (op, input) in [
+        ("import", file_854_fixture().join("xml")),
+        ("load", file_854_cf(&scratch)),
+    ] {
+        let db = scratch.join(op);
+        common::empty_854(&db, "ru");
+        let result = ibcmd_rs()
+            .args([
+                "infobase",
+                "config",
+                op,
+                "--platform=8.5.4.2145",
+                "--no-prompt",
+            ])
+            .arg(format!("--db-path={}", db.display()))
+            .arg(input)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(message.matches("штатный ibcmd").count(), 1, "{message}");
+        let mut reader = FileDb::open(&db).unwrap();
+        let main = reader
+            .object_configuration(ConfigHead::Main)
+            .unwrap()
+            .unwrap();
+        assert!(main.pending && !main.rows.is_empty());
+        let active = reader
+            .object_configuration(ConfigHead::Database)
+            .unwrap()
+            .unwrap();
+        assert!(active.rows.is_empty());
+        assert!(reader.config_rows("CONFIG").unwrap().is_empty());
+    }
+}
+
+#[test]
 fn file_854_native_first_publication_and_legacy_refusal() {
     check_file_854_publication(false);
 }
@@ -795,6 +836,32 @@ fn check_file_854_publication(configured: bool) {
     run(ibcmd_rs()
         .args(["infobase", "config", "load", &db])
         .arg(file_854_cf(&scratch)));
+    {
+        let mut reader = FileDb::open(&db_dir).unwrap();
+        let main = reader
+            .object_configuration(ibcmd_filedb::ConfigHead::Main)
+            .unwrap()
+            .unwrap();
+        assert!(main.pending && main.blob_versions.is_none());
+        assert!(reader.config_rows("CONFIG").unwrap().is_empty());
+        let marker = reader.config_rows("CONFIGSAVE").unwrap();
+        assert_eq!(marker.len(), 1);
+        assert_eq!(marker[0].file_name, "version");
+        let version =
+            ibcmd_restructure::configuration_service::inflate_complete_row(&marker[0].binary)
+                .unwrap();
+        assert_eq!(
+            ibcmd_restructure::configuration_service::parse_version_plain(&version)
+                .unwrap()
+                .compatibility,
+            80504
+        );
+    }
+    let prepared = scratch.join("prepared");
+    run(ibcmd_rs()
+        .args(["infobase", "config", "export", &db])
+        .arg(&prepared));
+    assert!(common::files(&prepared) == common::files(&fixture.join("xml")));
     run(ibcmd_rs().args(["infobase", "config", "apply", &db, "--force"]));
     let mut database = FileDb::open(&db_dir).unwrap();
     assert_eq!(database.config_rows("CONFIG").unwrap().len(), 16);
@@ -871,28 +938,35 @@ fn file_854_stages_legacy_xml_but_only_applies_after_upgrade() {
             let xml = fs::read_to_string(&root).unwrap();
             fs::write(&root, xml.replace(">Version8_1<", ">Version8_3_27<")).unwrap();
         }
-        let output = ibcmd_rs()
-            .args([
-                "infobase",
-                "create",
-                "--locale=ru_RU",
-                "--platform=8.5.4",
-                "--no-prompt",
-                "--apply",
-                "--force",
-            ])
-            .arg(format!("--db-path={}", path.display()))
-            .arg(format!("--import={}", input.display()))
-            .output()
-            .unwrap();
+        let create = |extra: &[&str]| {
+            ibcmd_rs()
+                .args([
+                    "infobase",
+                    "create",
+                    "--locale=ru_RU",
+                    "--platform=8.5.4",
+                    "--no-prompt",
+                ])
+                .args(extra)
+                .arg(format!("--db-path={}", path.display()))
+                .arg(format!("--import={}", input.display()))
+                .output()
+                .unwrap()
+        };
+        let output = create(&["--apply", "--force"]);
         assert_eq!(output.status.success(), !legacy, "{output:?}");
-        let mut database = ibcmd_filedb::FileDb::open(&path).unwrap();
         if legacy {
             assert!(
                 String::from_utf8_lossy(&output.stderr)
                     .contains("Несоответствие режима совместимости"),
                 "{output:?}"
             );
+            assert!(!path.exists());
+            let staged = create(&[]);
+            assert!(staged.status.success(), "{staged:?}");
+        }
+        let mut database = ibcmd_filedb::FileDb::open(&path).unwrap();
+        if legacy {
             assert!(database.config_rows("CONFIG").unwrap().is_empty());
             assert!(!database.config_rows("CONFIGSAVE").unwrap().is_empty());
         } else {
@@ -1107,11 +1181,83 @@ fn file_854_create_selects_the_seed_from_xml_before_import() {
         .output()
         .unwrap();
     assert!(created.status.success(), "{created:?}");
+    assert!(
+        !String::from_utf8_lossy(&created.stderr).contains("ibcmd-rs infobase config apply"),
+        "{created:?}"
+    );
     let mut database = ibcmd_filedb::FileDb::open(&db).unwrap();
     let schema = ibcmd_filedb::Cell::Binary(fs::read(fixture.join("DBSchema.txt")).unwrap());
     assert!(database.rows("DBSCHEMA").unwrap() == vec![vec![schema]]);
     assert!(database.config_rows("CONFIGSAVE").unwrap().is_empty());
     assert_eq!(database.config_rows("CONFIG").unwrap().len(), 16);
+}
+
+#[test]
+fn format_only_builds_refuse_apply_before_database_io() {
+    let scratch = common::temp_dir("format-only-apply");
+    fs::create_dir_all(&*scratch).unwrap();
+    let settings = scratch.join("settings.json");
+    let existing = scratch.join("existing");
+    fs::create_dir(&existing).unwrap();
+    let data = existing.join("1Cv8.1CD");
+    fs::write(&data, b"must not be opened for apply").unwrap();
+    let new = scratch.join("new");
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        fs::write(&settings, format!(r#"{{"platform-version":"{build}"}}"#)).unwrap();
+        fs::write(
+            scratch.join("ibcmd-rs.toml"),
+            format!("platform = \"{build}\""),
+        )
+        .unwrap();
+        for dbms in ["File", "MSSQLServer", "PostgreSQL"] {
+            for create in [false, true] {
+                let mut command = ibcmd_rs();
+                command.env_remove("IBCMD_RS_PLATFORM").arg("infobase");
+                if create {
+                    command.args(["create", "--apply", "--import=unused"]);
+                } else {
+                    command.args(["config", "apply"]);
+                }
+                command.arg("--no-prompt");
+                match dbms {
+                    "File" => {
+                        let path = if create { &new } else { &existing };
+                        command
+                            .arg(format!("--db-path={}", path.display()))
+                            .env("IBCMD_RS_PLATFORM", build);
+                    }
+                    "MSSQLServer" => {
+                        command.arg(format!("--settings={}", settings.display()));
+                    }
+                    _ => {
+                        command.current_dir(&*scratch);
+                    }
+                }
+                if dbms != "File" {
+                    if create {
+                        command.arg("--create-database");
+                    }
+                    command
+                        .arg(format!("--dbms={dbms}"))
+                        .args(["--db-server=127.0.0.1:1", "--db-name=test1645"]);
+                }
+                let output = command.output().unwrap();
+                let message = String::from_utf8_lossy(&output.stderr);
+                assert!(!output.status.success(), "{command:?}");
+                for expected in [build, "XML", ".cf"] {
+                    assert!(message.contains(expected), "{command:?} {output:?}");
+                }
+                if build == "8.5.4.2145" {
+                    for expected in ["используйте штатный config apply", "не увидит"]
+                    {
+                        assert!(message.contains(expected), "{command:?} {output:?}");
+                    }
+                }
+                assert!(!new.exists());
+                assert_eq!(fs::read(&data).unwrap(), b"must not be opened for apply");
+            }
+        }
+    }
 }
 
 #[test]

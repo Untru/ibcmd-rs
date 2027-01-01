@@ -19,6 +19,22 @@ pub use ibcmd_platform_spec::platform::{
     parse_flag,
 };
 
+pub(crate) fn require_apply_profile(platform: PlatformSpec) -> anyhow::Result<()> {
+    if platform.has_only_format_evidence() {
+        let advice = if platform.release() == [8, 5, 4] {
+            "Для применения подготовленной конфигурации из хранилища объектов или классической базы используйте штатный config apply. \
+             В новой файловой базе штатный config apply не увидит конфигурацию из CONFIGSAVE. \
+             Создайте базу отдельно и выполните полный импорт XML."
+        } else {
+            "Для конфигурации, подготовленной штатными средствами, используйте штатный config apply."
+        };
+        anyhow::bail!(
+            "Для сборки {platform} подтверждена только работа с XML и .cf. ibcmd-rs не применяет конфигурацию на этой сборке. {advice}"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) use ibcmd_platform_spec::platform::{clear_export_platform, of_xml_dialect};
 // The tests' per-thread override of the export platform (the crate's
 // `test-fixtures` feature).

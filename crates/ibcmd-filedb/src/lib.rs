@@ -20,6 +20,7 @@
 
 mod blob;
 mod config;
+mod config_storage;
 mod descr;
 mod error;
 mod extensions;
@@ -28,6 +29,7 @@ pub mod index;
 mod local_clock;
 mod lock;
 mod object;
+mod object_write;
 mod pager;
 mod read_limits;
 mod record;
@@ -46,6 +48,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub use config::ConfigRow;
+pub use config_storage::{ConfigHead, ConfigStorage, ObjectConfiguration};
 pub use descr::{Field, FieldKind, IndexDefinition, IndexField, Table, TableDefinition};
 pub use error::{Error, Result};
 pub use extensions::{
@@ -53,6 +56,10 @@ pub use extensions::{
 };
 pub use general::{Cell, Row, regenerated_row_version};
 pub use index::Collation;
+pub use object_write::{
+    ObjectApplyStage, ObjectConfigRow, ObjectConfigSource, ObjectReferences, ObjectReset,
+    PreparedGeneration,
+};
 pub use read_limits::ReadLimits;
 pub use record::Timestamp;
 pub use write_paths::ReadDirectory;
@@ -446,6 +453,8 @@ pub struct ReplaceReport {
     pub table: String,
     pub rows_before: usize,
     pub rows_after: usize,
+    /// Payload bytes supplied by the mutation. For Append this counts
+    /// only the new rows, while rows_after is the total live row count.
     pub bytes_after: u64,
     pub pages_before: u32,
     pub pages_after: u32,
@@ -464,6 +473,12 @@ pub enum Mutation<'a> {
         table: &'a str,
         rows: &'a [Row],
     },
+    /// Insert into an existing general table. Reused free slots can
+    /// precede existing rows in physical read order.
+    Append {
+        table: &'a str,
+        rows: &'a [Row],
+    },
     Define {
         definition: &'a TableDefinition,
         rows: &'a [Row],
@@ -476,7 +491,10 @@ pub enum Mutation<'a> {
 impl Mutation<'_> {
     fn name(&self) -> &str {
         match self {
-            Self::Config { table, .. } | Self::Rows { table, .. } | Self::Drop { table } => table,
+            Self::Config { table, .. }
+            | Self::Rows { table, .. }
+            | Self::Append { table, .. }
+            | Self::Drop { table } => table,
             Self::Define { definition, .. } => &definition.name,
         }
     }
@@ -987,7 +1005,7 @@ impl WriteSession {
                         "CONFIG-family table {table} must retain its physical definition"
                     )));
                 }
-                Mutation::Rows { .. } if config_family => {
+                Mutation::Rows { .. } | Mutation::Append { .. } if config_family => {
                     return Err(Error::Refused(format!(
                         "use Config mutation for CONFIG-family table {table}"
                     )));
@@ -1002,7 +1020,7 @@ impl WriteSession {
                     }
                     general::validate(definition)?;
                 }
-                Mutation::Rows { .. } => {
+                Mutation::Rows { .. } | Mutation::Append { .. } => {
                     let existing = self
                         .tables
                         .get(table)
@@ -1022,6 +1040,38 @@ impl WriteSession {
         if !general_mutations.is_empty() {
             descr::check_mutation_definitions(&mut self.pager(&self.file)?, &general_mutations)?;
         }
+        let mut appends = BTreeMap::new();
+        for mutation in mutations {
+            if let Mutation::Append { table, rows } = mutation {
+                let plan = general::append::plan(
+                    &mut self.pager(&self.file)?,
+                    &self.tables[*table],
+                    rows,
+                    self.collation,
+                )?;
+                appends.insert(*table, plan);
+            }
+        }
+        self.publish_copy(source_identity, check, |session, copy, backup| {
+            session.write_mutation_copy(mutations, appends, copy, backup, registry_epoch, None)
+        })
+    }
+
+    fn initialize_copy(&self, copy: &mut File) -> Result<()> {
+        let mut original = &self.file;
+        original.seek(SeekFrom::Start(0))?;
+        keep_owner_and_mode(&self.file, copy, &self.path)?;
+        self.copy_checked(&mut original, copy)
+    }
+
+    /// Stage on a private file, keeping the same final gates and recovery
+    /// protocol for ordinary mutations and streaming object writes.
+    fn publish_copy<T>(
+        self,
+        source_identity: Option<&str>,
+        mut check: impl FnMut(&fs::Metadata) -> Result<()>,
+        stage: impl FnOnce(&Self, &mut File, &Path) -> Result<T>,
+    ) -> Result<T> {
         let work = sibling(&self.path, WORK_SUFFIX);
         let backup = sibling(&self.path, BACKUP_SUFFIX);
         let mut copy = match self.paths.create_new(&work, true) {
@@ -1035,7 +1085,9 @@ impl WriteSession {
             }
             Err(err) => return Err(Error::Io(err)),
         };
-        let result = self.write_mutation_copy(mutations, &mut copy, &backup, registry_epoch);
+        let result = self
+            .initialize_copy(&mut copy)
+            .and_then(|()| stage(&self, &mut copy, &backup));
         let report = match result {
             Ok(report) => report,
             Err(err) => {
@@ -1110,15 +1162,12 @@ impl WriteSession {
     fn write_mutation_copy(
         &self,
         mutations: &[Mutation<'_>],
+        mut appends: BTreeMap<&str, general::append::Plan>,
         copy: &mut File,
         backup: &Path,
         registry_epoch: Option<u32>,
+        staged: Option<(&str, BTreeSet<u32>)>,
     ) -> Result<Vec<ReplaceReport>> {
-        let mut original = &self.file;
-        original.seek(SeekFrom::Start(0))?;
-        keep_owner_and_mode(&self.file, copy, &self.path)?;
-        self.copy_checked(&mut original, copy)?;
-
         let (pages_before, rows_before, mut owners, mut target_owners) = {
             let mut pager = self.pager(&self.file)?;
             let mut names = vec![
@@ -1143,6 +1192,9 @@ impl WriteSession {
             for table in self.tables.values() {
                 let owner = names.len() as u32;
                 names.push(format!("таблице {}", table.name));
+                if staged.as_ref().is_some_and(|(name, _)| *name == table.name) {
+                    target_owners.insert(table.name.clone(), owner);
+                }
                 if let Some(mutation) = mutations.iter().find(|mutation| match mutation {
                     Mutation::Config { table: target, .. } => {
                         target.eq_ignore_ascii_case(&table.name)
@@ -1159,7 +1211,10 @@ impl WriteSession {
                 .iter()
                 .map(
                     |mutation| match find_table(&self.tables, mutation.name())? {
-                        Some(table) => general::count(&mut pager, table),
+                        Some(table) => match appends.get(mutation.name()) {
+                            Some(plan) => Ok(plan.rows_before),
+                            None => general::count(&mut pager, table),
+                        },
                         None => Ok(0),
                     },
                 )
@@ -1175,6 +1230,18 @@ impl WriteSession {
         }
         let mut pager = self.pager(&*copy)?;
         let mut written_pages = BTreeSet::new();
+        if let Some((name, pages)) = staged {
+            let owner = target_owners
+                .get(name)
+                .ok_or_else(|| Error::Corrupt(format!("missing owner for staged table {name}")))?;
+            for page in pages {
+                if page < pages_before && owners.get(&page) != Some(owner) {
+                    return Err(Error::Corrupt(format!("foreign page {page} in {name}")));
+                }
+                owners.insert(page, *owner);
+                written_pages.insert(page);
+            }
+        }
         let mut definitions = Vec::new();
         for mutation in mutations {
             let name = mutation.name();
@@ -1191,6 +1258,12 @@ impl WriteSession {
                     general::replace(&mut pager, &self.tables[name], rows, self.collation)?,
                     None,
                 ),
+                Mutation::Append { .. } => {
+                    let plan = appends
+                        .get_mut(name)
+                        .ok_or_else(|| Error::Corrupt(format!("missing append plan for {name}")))?;
+                    (plan.apply(&mut pager)?, None)
+                }
                 Mutation::Define { definition, rows } => {
                     let table = general::create(&mut pager, definition)?;
                     let pages = general::replace(&mut pager, &table, rows, self.collation)?;
@@ -1261,6 +1334,15 @@ impl WriteSession {
                     }
                     verify_index(&mut pager, &tables, name, self.collation)?;
                     (rows.len(), rows.iter().map(|r| r.binary.len() as u64).sum())
+                }
+                Mutation::Append { rows, .. } => {
+                    if tables.get(name) != self.tables.get(name) {
+                        return Err(Error::Corrupt(format!(
+                            "table {name} changed during append"
+                        )));
+                    }
+                    appends[name].verify(&mut pager, &tables[name], rows, self.collation)?;
+                    (rows_before + rows.len(), general::binary_bytes(rows))
                 }
                 Mutation::Rows { rows, .. } | Mutation::Define { rows, .. } => {
                     let table = tables.get(name).ok_or_else(|| {

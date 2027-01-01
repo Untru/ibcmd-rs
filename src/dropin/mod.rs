@@ -48,7 +48,7 @@ mod external_package;
 mod file_apply;
 mod file_export;
 mod first_profile;
-pub(crate) use first_profile::configured_file_platform;
+pub(crate) use first_profile::{configured_file_platform, named_file_platform};
 mod generation_id;
 pub mod help;
 mod import_out;
@@ -120,6 +120,21 @@ pub fn program_name() -> String {
         })
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "ibcmd".to_string())
+}
+
+/// Check the selector before extraction. Full imports can publish an object
+/// generation, but even an all-skipped partial import requires classic storage.
+fn preflight_file_import(common: &Common, partial: bool) -> ibcmd_filedb::Result<()> {
+    if common.extension.is_none()
+        && let Some(path) = common.db_path.as_deref()
+        && let Ok(mut db) = ibcmd_filedb::FileDb::open(path)
+    {
+        let storage = db.configuration_storage()?;
+        if partial || matches!(storage, ibcmd_filedb::ConfigStorage::FutureObjects(_)) {
+            storage.require_classic_operation("Частичная загрузка файлов")?;
+        }
+    }
+    Ok(())
 }
 
 /// `ibcmd infobase ...`: returns the exit code.
@@ -722,9 +737,14 @@ fn run_create(mut request: CreateRequest) -> i32 {
     {
         args.platform = cli_platform;
     }
-    match crate::infobase_create::create_infobase(&args) {
+    match crate::infobase_create::create_with_apply_preflight(&args, request.apply) {
         Ok(value) if request.apply => create_apply::finish(&request, value),
-        Ok(value) => CREATE.succeed(report.as_deref(), &value),
+        Ok(value) => {
+            if let Some(warning) = value.import.as_ref().and_then(|stage| stage.warning) {
+                eprintln!("[WARN] {warning}");
+            }
+            CREATE.succeed(report.as_deref(), &value)
+        }
         Err(error) => CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
     }
 }
@@ -911,37 +931,39 @@ fn run_export(mut request: ExportRequest) -> i32 {
         None
     };
     operation.start();
-    if request.sync {
-        if !args.output_dir.is_dir() {
-            let message = format!(
-                "Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог {} не существует.",
-                args.output_dir.display()
-            );
-            eprintln!("[ERROR] {message}");
-            // An ordinary report could create the missing sync directory.
-            if matches!(report, OutputReport::Protected(_)) {
-                report.record_failure(operation, &message);
-            } else {
-                crate::error_report::record_error(Some(operation.command), &message);
-            }
-            return EXIT_FAILED;
+    if request.sync && !args.output_dir.is_dir() {
+        let message = format!(
+            "Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог {} не существует.",
+            args.output_dir.display()
+        );
+        eprintln!("[ERROR] {message}");
+        // An ordinary report could create the missing sync directory.
+        if matches!(report, OutputReport::Protected(_)) {
+            report.record_failure(operation, &message);
+        } else {
+            crate::error_report::record_error(Some(operation.command), &message);
         }
-        args.base = Some(args.output_dir.join("ConfigDumpInfo.xml"));
+        return EXIT_FAILED;
     }
+    // Sync selects against the same inventory it will publish. A --base
+    // patch must also avoid creating its destination on a no-op.
     if let Some(base_path) = &args.base {
-        let changes = (|| -> anyhow::Result<String> {
-            let base = std::fs::read(base_path)?;
+        let changes = (|| -> anyhow::Result<_> {
+            use crate::native_export_status::ConfigDumpInfoSnapshot;
+            crate::mssql_dump::incremental::SyncPublication::check_patch_target(&args.output_dir)?;
+            let base = ConfigDumpInfoSnapshot::parse(&std::fs::read(base_path)?)?;
             let current = crate::infobase::export_commands::info(&args)?;
-            crate::infobase::export_commands::status(&current, &base, false)
+            let current = ConfigDumpInfoSnapshot::parse(&current)?;
+            Ok(current.compare(&base))
         })();
         match changes {
-            Ok(changes) if changes == "modified: all\n" => {
+            Ok(status) if status.full_required => {
                 let message = full_export_required_message(request.sync);
                 eprintln!("[ERROR] {message}");
                 report.record_failure(operation, &message);
                 return EXIT_FAILED;
             }
-            Ok(changes) if changes.is_empty() => {
+            Ok(status) if status.changes.is_empty() => {
                 return report.succeed(operation, &serde_json::json!({ "unchanged": true }));
             }
             Ok(_) => {}
@@ -957,6 +979,19 @@ fn run_export(mut request: ExportRequest) -> i32 {
     }
     match crate::infobase::export_config_native(&args) {
         Ok(value) => {
+            if let Some(summary) = &value.incremental {
+                if let Some(reason) = &summary.reason {
+                    println!("[INFO] Выполнена полная выгрузка ({reason}).");
+                } else if summary.sync
+                    && summary.written_files == 0
+                    && summary.removed_files.is_empty()
+                {
+                    return report.succeed(
+                        operation,
+                        &serde_json::json!({ "unchanged": true, "incremental": summary }),
+                    );
+                }
+            }
             if let (Some(dest), Some(staging)) = (archive_dest.as_deref(), archive_staging.as_ref())
                 && let Err(error) = xml_archive::pack_directory_to_zip(staging.path(), dest)
             {
@@ -1024,6 +1059,12 @@ fn run_import(mut request: ImportRequest) -> i32 {
         Ok(report) => report,
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
+    if (request.source_format == ImportSourceFormat::Edt || source.is_file())
+        && let Err(error) = preflight_file_import(&request.common, false)
+    {
+        operation.start();
+        return report.fail(operation, &error.to_string());
+    }
     if let Err(message) = read_requested_password(&mut request.common) {
         operation.start();
         return report.fail(operation, &message);
@@ -1059,7 +1100,12 @@ fn run_import(mut request: ImportRequest) -> i32 {
     let args = import_args(&request);
     operation.start();
     match crate::infobase::import_config(&args) {
-        Ok(value) => report.succeed(operation, &value),
+        Ok(value) => {
+            if let Some(warning) = value.warning {
+                eprintln!("[WARN] {warning}");
+            }
+            report.succeed(operation, &value)
+        }
         Err(error) => report.fail(operation, &format!("{error:#}")),
     }
 }
@@ -1071,6 +1117,12 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
         Ok(report) => report,
         Err(error) => return IMPORT_FILES.fail_with(&format!("{error:#}"), None),
     };
+    if (request.partial || request.archive.is_some())
+        && let Err(error) = preflight_file_import(&request.common, true)
+    {
+        IMPORT_FILES.start();
+        return report.fail(IMPORT_FILES, &error.to_string());
+    }
     if let Err(message) = read_requested_password(&mut request.common) {
         IMPORT_FILES.start();
         return report.fail(IMPORT_FILES, &message);
@@ -1135,7 +1187,12 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
     }
     let args = import_files_args(&request);
     match crate::infobase::import_config(&args) {
-        Ok(value) => report.succeed(IMPORT_FILES, &value),
+        Ok(value) => {
+            if let Some(warning) = value.warning {
+                eprintln!("[WARN] {warning}");
+            }
+            report.succeed(IMPORT_FILES, &value)
+        }
         Err(error) => match error.downcast_ref::<FilesRefused>() {
             Some(refusal) => refused(refusal),
             None => report.fail(IMPORT_FILES, &format!("{error:#}")),
@@ -1195,7 +1252,12 @@ fn run_load(mut request: LoadRequest) -> i32 {
         };
     }
     match crate::infobase::load_config(&args) {
-        Ok(value) => report.succeed(LOAD, &value),
+        Ok(value) => {
+            if let Some(warning) = value.warning {
+                eprintln!("[WARN] {warning}");
+            }
+            report.succeed(LOAD, &value)
+        }
         Err(error) => report.fail(LOAD, &format!("{error:#}")),
     }
 }

@@ -90,9 +90,37 @@ pub fn apply_with_target(
     target: Option<ibcmd_platform_spec::platform::PlatformSpec>,
 ) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
-    let raw = file::read_physical(&mut session)?;
+    let (raw, settled_generation) = file::read_for_apply(&mut session)?;
+    if raw.object_stage.is_some() {
+        ensure!(
+            profile == Some(BootstrapProfile::Platform854),
+            "Для применения конфигурации из хранилища 8.5.4 укажите --platform=8.5.4 или используйте штатный ibcmd."
+        );
+    }
     if let Some(expected) = expected_stage {
         expected.require_first(&raw.configuration)?;
+    }
+    if let Some(generation) = settled_generation {
+        // An applied object tree has no classic generation UUID or pending
+        // rows. Report its config OID without planning a schema transition.
+        let mut result = report(&raw.configuration);
+        result.nothing_to_apply = true;
+        result.generation = Some(generation);
+        return Ok(result);
+    }
+    // Selected classic stages can inherit the active version. Check the
+    // effective mode before planning, including stages left by create.
+    if !raw.configuration.staged.is_empty()
+        && (session.has_object_tables()? || profile == Some(BootstrapProfile::Platform854))
+    {
+        let admission = require_file_854_mode(&raw.configuration.staged, &raw.configuration.active);
+        if raw.storage == ibcmd_filedb::ConfigStorage::Objects && raw.object_stage.is_none() {
+            admission.context(
+                "Штатный ibcmd 8.5.4 не видит эту подготовку в CONFIGSAVE. Чтобы заменить её, выполните ibcmd-rs infobase config reset и повторите импорт или загрузку штатным ibcmd.",
+            )?;
+        } else {
+            admission?;
+        }
     }
     let (source, pending_files) = repair::resume(&mut session, raw)?;
     let state = source.configuration.validate_for_publication()?;
@@ -106,7 +134,7 @@ pub fn apply_with_target(
     // platform: 8.5.1 can apply configurations at 8.3.27 compatibility.
     // The empty-stage return above is independent of the publication profile.
     let profile = profile.context(
-        "nonempty File stage requires an explicit target platform (--platform=8.3.27 or --platform=8.5.1, or an explicit target setting); XML source version and configuration compatibility do not identify it",
+        "nonempty File stage requires an explicit target platform (--platform=8.3.27, 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1, 8.5.1.1150, 8.5.1.1529, 8.5.4, 8.5.4.2072 or an explicit target setting). XML source version and configuration compatibility do not identify it",
     )?;
     let options = BootstrapOptions {
         profile,
@@ -130,6 +158,22 @@ pub fn apply_with_target(
         files.require_plan(&plan)?;
     }
     apply_plan(session, &source, &plan)
+}
+
+fn require_file_854_mode(staged: &[StoredRow], active: &[StoredRow]) -> Result<()> {
+    use ibcmd_restructure::service_cache::configuration_rows::VERSION;
+
+    let version = staged
+        .iter()
+        .chain(active)
+        .find(|row| row.name.eq_ignore_ascii_case(VERSION))
+        .context("Для применения в базе 8.5.4 нужна строка version. Используйте штатный ibcmd.")?;
+    ensure!(
+        version.part == 0 && version.data_size == version.bytes.len() as u64,
+        "Неполная строка version в базе 8.5.4. Используйте штатный ibcmd."
+    );
+    ibcmd_filedb::ConfigStorage::require_classic_apply(&version.bytes)?;
+    Ok(())
 }
 
 pub fn repair_first(
@@ -324,7 +368,11 @@ pub fn apply_plan(
         generation_matches,
         "File publication output has a different active generation"
     );
+    if session.has_object_tables()? {
+        require_file_854_mode(&output.active, &[])?;
+    }
     let config = physical(&output.active)?;
+    session.require_config_write(&config)?;
     let stage = physical(&output.staged)?;
     let params = physical(&output.params)?;
     let files = physical(&output.files)?;
@@ -389,6 +437,10 @@ pub fn apply_plan(
             rows: &stage,
         },
     ];
+    if let Some(stage) = &source.object_stage {
+        ensure!(first, "object transition requires a first publication");
+        mutations.push(stage.mutation());
+    }
     // Preserve pages of unmodified service tables in an existing publication,
     // rather than rewriting an unchanged physical preimage.
     if first || output.params != source.configuration.params {

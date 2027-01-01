@@ -342,9 +342,9 @@ mod tests {
         }
     }
     #[test]
-    fn sql_main_view_reads_configsave_and_uses_unfiltered_main_export() {
+    fn sql_main_view_reads_configsave_and_keeps_the_export_selection() {
         if crate::test_process::isolated_engine_test(
-            "stored_objects::version_status::tests::sql_main_view_reads_configsave_and_uses_unfiltered_main_export",
+            "stored_objects::version_status::tests::sql_main_view_reads_configsave_and_keeps_the_export_selection",
         ) {
             return;
         }
@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(active_args.file_names, vec!["some-row"]);
         let main_args = main.view_export_args(selected);
         assert!(main_args.main_configuration);
-        assert!(main_args.file_names.is_empty());
+        assert_eq!(main_args.file_names, vec!["some-row"]);
         let sql = match main.source() {
             super::super::ConfigSource::Database { sql, .. } => sql,
             _ => unreachable!(),

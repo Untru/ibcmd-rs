@@ -317,6 +317,15 @@ mod tests {
         );
         assert!(!actual.contains("<CheckBoxType>Auto</CheckBoxType>"));
         assert!(actual.contains("<PictureColor>style:AccentColor</PictureColor>"));
+        for (xml, from) in [
+            (input, ProfileId::V8_3_27),
+            (actual.as_str(), ProfileId::V8_5_1),
+        ] {
+            let modern = migrate_form_xml(xml, from, ProfileId::V8_5_4, child_order_2_21).unwrap();
+            assert!(!modern.contains("PictureColor"));
+            assert!(modern.contains("<TextColor>#112233</TextColor>"));
+            assert!(modern.contains("<TextColor>style:AccentColor</TextColor>"));
+        }
 
         // Table must NOT synthesize MarkRequiredComplete from AutoMarkIncomplete (#905).
         let table_start = actual.find("<Table").unwrap();

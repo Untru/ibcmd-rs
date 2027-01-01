@@ -3,7 +3,7 @@ use super::config_dump_info;
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict},
-    root::{ConfigurationShape, export as root, validate_service_version_plain},
+    root::{export as root, validate_service_version_plain},
     simple::export::common_attribute_separator_identity,
 };
 use ibcmd_restructure::{
@@ -73,12 +73,8 @@ pub(super) fn collect_names(
         facts.uuid == id,
         "Configuration descriptor differs from its root identity"
     );
-    let profile = if root::stored_shape(&configuration)? == ConfigurationShape::V76 {
-        "2.21"
-    } else {
-        "2.20"
-    };
-    validate_service_version_plain(&version, facts.compatibility, profile)?;
+    let profile = super::config_check::descriptor_version(&configuration)?;
+    validate_service_version_plain(&version, facts.compatibility, profile.as_str())?;
     let mut seen = BTreeSet::from([id]);
     let mut members = Vec::new();
     for (kind, ids) in facts.children {

@@ -20,6 +20,8 @@ pub const F_DEFAULT_RUN_MODE: FieldId = FieldId("DefaultRunMode");
 pub const F_USE_PURPOSES: FieldId = FieldId("UsePurposes");
 pub use crate::basic_form::{USE_PURPOSE_VALUES, USE_PURPOSES_GUID};
 pub const F_SCRIPT_VARIANT: FieldId = FieldId("ScriptVariant");
+pub const F_DEFAULT_INTERFACE: FieldId = FieldId("DefaultInterface");
+pub const F_ADDITIONAL_DICTIONARIES: FieldId = FieldId("AdditionalFullTextSearchDictionaries");
 pub const F_DEFAULT_ROLES: FieldId = FieldId("DefaultRoles");
 pub const F_VENDOR: FieldId = FieldId("Vendor");
 pub const F_VERSION: FieldId = FieldId("Version");
@@ -415,14 +417,14 @@ const SLOTS_V68: &[SlotAccounting] = &[
     SlotAccounting::Field(F_CONFIG_INFO_ADDRESS),                // 8
     SlotAccounting::Field(F_DEFAULT_STYLE),                      // 9
     SlotAccounting::Field(F_DEFAULT_LANGUAGE),                   // 10
-    SlotAccounting::IgnoredWithDefault(NIL),                     // 11
+    SlotAccounting::Field(F_DEFAULT_INTERFACE),                  // 11
     SlotAccounting::DeferredUnmodeled,                           // 12: first default role mirror
     SlotAccounting::Field(F_INCLUDE_HELP_IN_CONTENTS),           // 13
     SlotAccounting::Field(F_VENDOR),                             // 14
     SlotAccounting::Field(F_VERSION),                            // 15
     SlotAccounting::Field(F_UPDATE_CATALOG_ADDRESS),             // 16
     SlotAccounting::Field(F_DATA_LOCK_CONTROL_MODE),             // 17
-    SlotAccounting::IgnoredWithDefault("{0,0}"),                 // 18
+    SlotAccounting::Field(F_ADDITIONAL_DICTIONARIES),            // 18
     SlotAccounting::Field(F_OBJECT_AUTONUMERATION_MODE),         // 19
     SlotAccounting::IgnoredWithDefault("{0,0}"),                 // 20
     SlotAccounting::Field(F_DEFAULT_RUN_MODE),                   // 21
@@ -720,6 +722,27 @@ const fn reference(
     }
 }
 
+// Measured Designer references. No EDT binding or extension property ID
+// is inferred from the storage slot.
+const fn designer_reference(id: FieldId, value_kind: ValueKind) -> FieldSpec {
+    FieldSpec {
+        id,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
+        value_kind,
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::RecordField,
+        xml: XmlBinding {
+            tag: id.0,
+            namespace: None,
+            empty_style: XmlEmptyStyle::SelfClosing,
+            default_xml: None,
+        },
+        edt: None,
+        si: None,
+    }
+}
+
 const FIELDS_V8_3_27: &[FieldSpec] = &[
     FieldSpec {
         id: F_EXTENSION_PURPOSE,
@@ -1003,6 +1026,12 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         }),
         si: None,
     },
+    designer_reference(
+        F_ADDITIONAL_DICTIONARIES,
+        ValueKind::DesignTimeRefList {
+            expected_kind: Some("CommonTemplate"),
+        },
+    ),
     reference(
         F_COMMON_SETTINGS_STORAGE,
         "982ff47a-aba8-41b2-aedb-cde5e10291a2",
@@ -1072,6 +1101,12 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         DEFAULT_SEARCH_FORM_GUID,
         "defaultSearchForm",
         "CommonForm",
+    ),
+    designer_reference(
+        F_DEFAULT_INTERFACE,
+        ValueKind::DesignTimeRef {
+            expected_kind: Some("Interface"),
+        },
     ),
     reference(F_DEFAULT_STYLE, DEFAULT_STYLE_GUID, "defaultStyle", "Style"),
     reference(

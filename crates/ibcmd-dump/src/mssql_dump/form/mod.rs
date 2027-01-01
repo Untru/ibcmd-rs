@@ -42,13 +42,15 @@ pub(super) fn apply_form_facts_8_5_1_for_export(
     facts: &layout_8_5_1::FormFactsV8_5_1,
     object_refs: &std::collections::BTreeMap<String, String>,
     adoption: Option<&ibcmd_form_body::FormAdoption>,
+    version: super::InfobaseConfigSourceVersion,
 ) -> anyhow::Result<(String, Vec<ibcmd_form_body::FormItemAsset>)> {
-    xml_2_21_writer::apply_form_facts_8_5_1(
+    xml_2_21_writer::apply_form_facts_for_dialect(
         xml,
         facts,
         object_refs,
         adoption,
         ibcmd_platform_spec::platform::export_writes_default_button_importance(),
+        version == super::InfobaseConfigSourceVersion::V2_21,
     )
 }
 
@@ -99,6 +101,7 @@ mod tests {
                         &facts,
                         &BTreeMap::new(),
                         None,
+                        super::super::InfobaseConfigSourceVersion::V2_21,
                     )
                 },
             )

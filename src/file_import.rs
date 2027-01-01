@@ -90,6 +90,8 @@ pub struct Preflight {
     pub files: Vec<String>,
     pub missing_references: Vec<MissingReference>,
     pub ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -132,6 +134,7 @@ fn open_session(
 /// Contents are private: callers cannot substitute compiled rows or fingerprints.
 pub struct Plan {
     summary: Preflight,
+    storage: ibcmd_filedb::ConfigStorage,
     snapshot: String,
     source: HeldSourceRoot,
     rows: Option<Vec<ibcmd_filedb::ConfigRow>>,
@@ -163,9 +166,12 @@ impl Plan {
             let rows = self.rows.as_ref().ok_or_else(|| anyhow!("unresolved references; confirm dependencies and repeat preflight before importing"))?;
             self.source.require_unchanged()?;
             let session = open_session(&current, self.read_control.as_ref(), guard)?;
-            if session.snapshot()? != self.snapshot {
+            let storage = session.configuration_storage()?;
+            storage.require_classic_operation("Частичная загрузка файлов")?;
+            if storage != self.storage || session.snapshot()? != self.snapshot {
                 bail!("file database changed since import preflight; nothing written");
             }
+            session.require_config_write(rows)?;
             let result = session.replace_guarded("CONFIGSAVE", rows, |metadata| {
                 self.source
                     .require_unchanged()
@@ -310,6 +316,9 @@ fn prepare_locked(
     };
     let target = fs::canonicalize(ibcmd_filedb::data_file(target)).context("file import target")?;
     let mut session = open_session(&target, read_control.as_ref(), guard)?;
+    let storage = session.configuration_storage()?;
+    let warning = crate::file_infobase::stage_warning(storage, Some(platform))?;
+    storage.require_classic_operation("Частичная загрузка файлов")?;
     let snapshot = session.snapshot()?;
     let config = session.config_rows("CONFIG")?;
     let saved = session.config_rows("CONFIGSAVE")?;
@@ -496,7 +505,9 @@ fn prepare_locked(
             .filter(|name| !entries.contains_key(*name))
             .cloned()
             .collect::<Vec<_>>();
-        Some(crate::file_infobase::stage_rows(&entries, &deleted)?)
+        let rows = crate::file_infobase::stage_rows(&entries, &deleted)?;
+        session.require_config_write(&rows)?;
+        Some(rows)
     } else {
         None
     };
@@ -511,6 +522,7 @@ fn prepare_locked(
         (control.check)()?;
     }
     Ok(Plan {
+        storage,
         read_control,
         summary: Preflight {
             target,
@@ -518,6 +530,7 @@ fn prepare_locked(
             missing_references,
             warnings,
             ready,
+            warning,
         },
         snapshot,
         source,

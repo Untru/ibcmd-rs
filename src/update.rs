@@ -1,16 +1,16 @@
 //! Incremental export (`cf export <file> <tree> --update`): a tree exported
 //! with `--index` from an earlier version of a configuration or extension is
-//! brought up to the new file by rewriting only the entries whose
-//! `configVersion` moved.
+//! brought up to the new file. For a complete extension export every
+//! staged file is compared, including dependents whose own versions did not move.
 //!
-//! Only module, form, template and other body entries (`<uuid>.<n>`) are
-//! rewritten in place. A changed metadata row (`<uuid>`) may rename what other
+//! Only changes to module, form, template and other body entries (`<uuid>.<n>`)
+//! qualify for this path. A changed metadata row (`<uuid>`) may rename what other
 //! objects' XML names, an added or removed entry changes the configuration's
 //! child lists, and an external object keeps no versions at all: each of
 //! those takes a full export. The rewritten entries come out of an export of
-//! the new file's metadata rows and the changed bodies only -- the metadata
-//! rows carry every name the bodies' XML resolves -- so the tree ends exactly
-//! as a full export of the new file writes it (`tests/cf_update.rs`).
+//! the new file's metadata rows and changed bodies. Retained predefined
+//! lists supply names to the converters. A changed list or a descriptor
+//! reference the subset cannot resolve requires the full archive.
 //!
 //! The tree is someone's working copy, so an update changes it only when
 //! nothing can be lost: it needs the tree's index (without one the tree's
@@ -28,6 +28,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use ibcmd_xml::config_dump_info::FILE_NAME as CONFIG_DUMP_INFO;
 use serde::Serialize;
 
 use crate::{
@@ -48,14 +49,14 @@ pub struct UpdateSummary {
     pub changed_entries: Vec<String>,
     /// Files written again.
     pub rewritten: Vec<String>,
-    /// Files of the changed entries the new file no longer produces.
+    /// Indexed files the new export no longer produces.
     pub removed: Vec<String>,
 }
 
 /// Whether `tree` may be updated: `Ok(true)` when it holds nothing yet (a
 /// plain export into it), `Ok(false)` for an indexed tree without edits;
-/// `Err` says why not. `ConfigDumpInfo.xml` is not an edit: the export owns
-/// it, and a tree may lack it.
+/// `Err` says why not. The derived `ConfigDumpInfo.xml` is optional even
+/// when the index lists it.
 pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
     if index::update_interrupted(tree) {
         return Err(interrupted(tree));
@@ -65,11 +66,18 @@ pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
     }
     let mut entries = fs::read_dir(tree)
         .map_err(|source| format!("failed to read {}: {source}", tree.display()))?;
-    if entries.next().is_none() {
+    if entries.all(|entry| {
+        entry.is_ok_and(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(ibcmd_xml::source_tree::is_export_scratch)
+        })
+    }) {
         return Ok(true);
     }
     let index = index::read_tree_index(tree).ok_or(
-        "the tree has no index this version reads: export it with --index (or again with --overwrite)",
+        "the tree has no index this version reads. Export with --index into a separate empty directory",
     )?;
     let diff = index::diff_against_index(tree, &index).map_err(|source| format!("{source:#}"))?;
     let mut edits = diff
@@ -77,7 +85,7 @@ pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
         .iter()
         .chain(&diff.added)
         .chain(&diff.removed)
-        .filter(|path| path.as_str() != "ConfigDumpInfo.xml")
+        .filter(|path| path.as_str() != CONFIG_DUMP_INFO)
         .cloned()
         .collect::<Vec<_>>();
     if edits.is_empty() {
@@ -96,15 +104,18 @@ pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
         String::new()
     };
     Err(format!(
-        "the tree has edits not loaded yet ({shown}{more}): load them with `cf load`, or export \
-         again with --overwrite to drop them"
+        "the tree has edits not loaded yet ({shown}{more}). Load them with `cf load`, or export \
+         into a separate empty directory"
     ))
 }
 
 pub fn interrupted(tree: &Path) -> String {
+    if let Err(error) = ibcmd_xml::source_tree::check_overwrite(tree) {
+        return error.to_string();
+    }
     format!(
-        "an earlier update of {} was interrupted: the tree mixes two files; export it again with \
-         --overwrite",
+        "an earlier update of {} was interrupted. Preserve the tree and export again with \
+         --index into a separate empty directory",
         tree.display()
     )
 }
@@ -141,32 +152,42 @@ fn remove_if_present(path: &Path) -> Result<()> {
 
 /// Removes the directories the old export left empty (never a dot directory).
 fn prune_empty_dirs(tree: &Path) {
+    // Filter before descent so even empty directories inside skipped scratch
+    // stay intact. Reverse the walk afterwards to remove children first.
     let dirs = walkdir::WalkDir::new(tree)
         .min_depth(1)
-        .contents_first(true)
         .into_iter()
         .filter_entry(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .filter_map(std::result::Result::ok)
         .filter(|entry| entry.file_type().is_dir())
         .map(|entry| entry.into_path())
         .collect::<Vec<_>>();
-    for dir in dirs {
+    for dir in dirs.into_iter().rev() {
         // Fails on a directory that still has files: that one stays.
         let _ = fs::remove_dir(dir);
     }
 }
 
-/// `Some(unchanged)` when the tree's index already names `input` (same
-/// digest, same dialect): nothing to decode or export.
+/// Even an unmarked tree may have lost files in an older overwrite. Check
+/// their presence without rehashing the output or decoding the archive.
 pub fn already_current(
     tree: &Path,
     input: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Option<UpdateSummary> {
     let index = index::read_tree_index(tree)?;
-    let current =
-        index.dialect == source_version.as_str() && index::file_sha256(input).ok()? == index.base;
-    current.then(|| UpdateSummary {
+    if index.dialect != source_version.as_str() || index::file_sha256(input).ok()? != index.base {
+        return None;
+    }
+    let present = load::relative_files(tree).ok()?;
+    if !index
+        .paths()
+        .all(|path| path == CONFIG_DUMP_INFO || present.contains(path))
+        || index::update_interrupted(tree)
+    {
+        return None;
+    }
+    Some(UpdateSummary {
         mode: "unchanged",
         ..UpdateSummary::default()
     })
@@ -215,8 +236,7 @@ pub fn plan(
     Ok(changed)
 }
 
-/// Brings `tree` up to `input` (its `entries`, of `profile`) by rewriting the
-/// `changed` body entries; `scratch` receives the partial export.
+/// Export a CF subset or a complete CFE to `scratch` before updating `tree`.
 pub fn update_incrementally(
     input: &Path,
     tree: &Path,
@@ -238,7 +258,9 @@ pub fn update_incrementally(
         changed_entries: changed.iter().cloned().collect(),
         ..UpdateSummary::default()
     };
-    if changed.is_empty() {
+    let is_extension = entries.iter().any(|(name, _)| name == "configinfo")
+        && !entries.iter().any(|(name, _)| name == "root");
+    if changed.is_empty() && !is_extension {
         // Another file with the same versions (resaved): only the index
         // moves on to it.
         index::update_tree_index(tree, input, &index, &new_versions, &[], &[])?;
@@ -247,29 +269,102 @@ pub fn update_incrementally(
     // A CFE manifest binds every packed row. Retain the full extension while
     // decoding into scratch so its graph and digests can be validated; only
     // the changed outputs below are copied to the indexed source tree.
-    let is_extension = entries.iter().any(|(name, _)| name == "configinfo")
-        && !entries.iter().any(|(name, _)| name == "root");
-    let subset = if is_extension {
-        entries
+    let report = if is_extension {
+        crate::extension::export_entries_to_source(
+            profile,
+            entries,
+            scratch,
+            false,
+            source_version,
+        )?
     } else {
-        entries
-            .into_iter()
-            .filter(|(name, _)| !name.contains('.') || changed.contains(name))
-            .collect::<Vec<_>>()
+        crate::mssql_dump::export_cf_update_to_source(
+            profile,
+            entries,
+            changed,
+            scratch,
+            source_version,
+        )?
     };
-    let report = crate::extension::export_entries_to_source(
-        profile,
-        subset,
-        scratch,
-        false,
-        source_version,
-    )?;
-    // Nothing is written until every changed entry is exported: a failed
-    // one would leave its old files removed and the index moved on. (The
-    // partial export's own `versions` fails, lacking most entries; the
-    // update rewrites ConfigDumpInfo.xml itself.)
-    let failed = report
-        .storage
+    // Both subsets retain the root. A refused descriptor can be opaque,
+    // so checking only failed rows would let the update advance its index.
+    if let Some(reason) = report.missing_configuration_reason() {
+        anyhow::bail!("{reason}; the tree is unchanged");
+    }
+    let mut outputs = BTreeMap::new();
+    let removed = if compare_complete_tree(&report.storage, changed, is_extension)? {
+        // A predefined list can change a descriptor or form without moving
+        // its version. Compare the complete image before marking the tree.
+        let diff = load::diff_trees(tree, scratch)?;
+        let mut keys = load::keys_by_output(&report);
+        for path in diff.changed.into_iter().chain(diff.added) {
+            // Companion files need a digest even without an individual key.
+            let key = keys.remove(&path).unwrap_or_default();
+            outputs.insert(path, key);
+        }
+        let indexed = index.paths().map(String::as_str).collect::<BTreeSet<_>>();
+        diff.removed
+            .into_iter()
+            .filter(|path| indexed.contains(path.as_str()))
+            .collect::<Vec<_>>()
+    } else {
+        for entry in &report.storage.entries {
+            if changed.contains(&entry.logical_key) {
+                for path in &entry.outputs {
+                    outputs.insert(path.replace('\\', "/"), entry.logical_key.clone());
+                }
+            }
+        }
+        index
+            .keys()
+            .into_iter()
+            .filter(|(path, key)| changed.contains(key) && !outputs.contains_key(path))
+            .map(|(path, _)| path)
+            .collect()
+    };
+
+    index::begin_update(tree)?;
+    let mut rewritten = Vec::new();
+    for (path, key) in outputs {
+        let target = tree.join(&path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(scratch.join(&path), &target)
+            .with_context(|| format!("failed to write {}", target.display()))?;
+        rewritten.push((path, key));
+    }
+    for path in &removed {
+        remove_if_present(&tree.join(path))?;
+    }
+    // A tree whose export skipped entries has no ConfigDumpInfo.xml; the
+    // index keeps the versions either way.
+    let dump_info = tree.join("ConfigDumpInfo.xml");
+    if !is_extension && dump_info.exists() {
+        rewrite_config_versions(&dump_info, changed, &old_versions, &new_versions)?;
+        rewritten.push(("ConfigDumpInfo.xml".to_owned(), String::new()));
+    }
+    index::update_tree_index(tree, input, &index, &new_versions, &rewritten, &removed)?;
+    index::finish_update(tree)?;
+    summary.rewritten = rewritten.into_iter().map(|(path, _)| path).collect();
+    summary.rewritten.sort();
+    summary.rewritten.dedup();
+    summary.removed = removed;
+    if !summary.rewritten.is_empty() || !summary.removed.is_empty() {
+        summary.mode = "incremental";
+    }
+    Ok((Some(report), summary))
+}
+
+/// Only a failed changed entry blocks an incremental update. If a retained
+/// CFE entry failed, its absent files are not evidence of deletion. Apply
+/// just the changed entries and their indexed removals as for a CF subset.
+fn compare_complete_tree(
+    storage: &ibcmd_cf::export::StorageExportReport,
+    changed: &BTreeSet<String>,
+    is_extension: bool,
+) -> Result<bool> {
+    let failed = storage
         .entries
         .iter()
         .filter(|entry| {
@@ -295,49 +390,7 @@ pub fn update_incrementally(
             failed.join("; ")
         );
     }
-
-    index::begin_update(tree)?;
-    let mut rewritten = Vec::new();
-    for entry in &report.storage.entries {
-        if !changed.contains(&entry.logical_key) {
-            continue;
-        }
-        for output in &entry.outputs {
-            let output = output.replace('\\', "/");
-            let target = tree.join(&output);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(scratch.join(&output), &target)
-                .with_context(|| format!("failed to write {}", target.display()))?;
-            rewritten.push((output, entry.logical_key.clone()));
-        }
-    }
-    let written = rewritten
-        .iter()
-        .map(|(path, _)| path.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut removed = Vec::new();
-    for (path, key) in index.keys() {
-        if changed.contains(&key) && !written.contains(path.as_str()) {
-            remove_if_present(&tree.join(&path))?;
-            removed.push(path);
-        }
-    }
-    // A tree whose export skipped entries has no ConfigDumpInfo.xml; the
-    // index keeps the versions either way.
-    let dump_info = tree.join("ConfigDumpInfo.xml");
-    if !changed.is_empty() && dump_info.exists() {
-        rewrite_config_versions(&dump_info, changed, &old_versions, &new_versions)?;
-        rewritten.push(("ConfigDumpInfo.xml".to_owned(), String::new()));
-    }
-    index::update_tree_index(tree, input, &index, &new_versions, &rewritten, &removed)?;
-    index::finish_update(tree)?;
-    summary.rewritten = rewritten.into_iter().map(|(path, _)| path).collect();
-    summary.rewritten.sort();
-    summary.rewritten.dedup();
-    summary.removed = removed;
-    Ok((Some(report), summary))
+    Ok(is_extension && storage.failed == 0)
 }
 
 /// The versions the tree was exported at: the index's, or, for an index
@@ -381,4 +434,96 @@ fn rewrite_config_versions(
         }
     }
     fs::write(path, out).with_context(|| format!("failed to write {}", path.display()))
+}
+
+#[test]
+fn incremental_update_refuses_an_opaque_extension_root_before_marking_the_tree() -> Result<()> {
+    use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
+    use crate::module_blob::{deflate_raw, encode_base64, inflate_raw};
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_format_schema::configuration as cfg;
+    use sha1::{Digest, Sha1};
+
+    let _lock = crate::test_scratch::extension_export_lock();
+    let dir = crate::test_scratch::TestScratch::new("update-opaque-cfe");
+    let tree = dir.join("tree");
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/test_extension/input.cfe");
+    let profile = "storage:cf-cli";
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        fs::File::open(&input)?,
+        ResourceLimits::default(),
+        StorageProfileId::parse(profile).unwrap(),
+    )
+    .unwrap();
+    let entries = crate::external::export::entries_of(&archive);
+    let export =
+        crate::extension::export_packed_cf_archive_to_source(archive, &tree, false, version)?;
+    let versions = stored_config_versions(&entries).unwrap();
+    index::write_tree_index(&tree, &input, &export, version, &versions)?;
+    let before = fs::read(index::index_path(&tree))?;
+    let xml = fs::read(tree.join("Configuration.xml"))?;
+
+    // Keep the manifest valid so only the XML reader refuses the root.
+    let mut entries = entries.into_iter().collect::<BTreeMap<_, _>>();
+    let id = load::keys_by_output(&export)["Configuration.xml"].clone();
+    let mut row = parse_row(&inflate_raw(&entries[&id])?)?;
+    let fields = row.as_list_mut().unwrap()[3].as_list_mut().unwrap()[1]
+        .as_list_mut()
+        .unwrap()[1]
+        .as_list_mut()
+        .unwrap();
+    fields[cfg::property_slot(cfg::F_EXTENSION_PURPOSE).unwrap()] = Brace::num(999);
+    entries.insert(id.clone(), deflate_raw(&serialize_row(&row))?);
+    let digest = encode_base64(&Sha1::digest(&entries[&id]));
+    let manifest = String::from_utf8(inflate_raw(&entries["configinfo"])?)?;
+    let updated =
+        load::with_configinfo_digests(&manifest, &BTreeMap::from([(id.clone(), digest)]))?;
+    entries.insert("configinfo".into(), deflate_raw(updated.as_bytes())?);
+
+    // The planner normally routes UUID changes to a full export. Exercise
+    // the incremental writer directly with the root in the changed set.
+    let error = update_incrementally(
+        &input,
+        &tree,
+        profile,
+        entries.into_iter().collect(),
+        &BTreeSet::from([id]),
+        version,
+        &dir.join("scratch"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Configuration.xml"), "{error:#}");
+    assert!(!index::update_interrupted(&tree));
+    assert_eq!(fs::read(index::index_path(&tree))?, before);
+    assert_eq!(fs::read(tree.join("Configuration.xml"))?, xml);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_cf::export::{StorageExportEntryReport, StorageExportReport};
+
+    #[test]
+    fn extension_failure_only_blocks_a_changed_entry() -> Result<()> {
+        let failed = StorageExportEntryReport::failed_packed("a.0", "a.0", 1, 10, "refused");
+        let supported = StorageExportEntryReport::supported_packed(
+            "b.0",
+            "b.0",
+            1,
+            10,
+            vec!["CommonModules/B/Ext/Module.bsl".to_owned()],
+        );
+        let changed = BTreeSet::from(["b.0".to_owned()]);
+        let complete = StorageExportReport::from_parts(None, 1, 1, vec![supported.clone()]);
+        assert!(compare_complete_tree(&complete, &changed, true)?);
+        let partial = StorageExportReport::from_parts(None, 2, 2, vec![failed, supported]);
+        assert!(!compare_complete_tree(&partial, &changed, true)?);
+        let error =
+            compare_complete_tree(&partial, &BTreeSet::from(["a.0".to_owned()]), true).unwrap_err();
+        assert!(error.to_string().contains("a.0 (refused)"));
+        Ok(())
+    }
 }

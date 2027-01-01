@@ -56,6 +56,13 @@ impl SelectedSource {
             !selection.files().is_empty(),
             "selected files changed before planning; repeat the import"
         );
+        // Sparse staging uses one platform for stored owners and source assets.
+        let required = if config.xml_version_given {
+            let source = config.legacy_source_version()?;
+            Some((source, config.import_writer_version(source)?))
+        } else {
+            None
+        };
         let mut version = None;
         for owner in selection.owners() {
             let xml = held.source_bytes(owner)?;
@@ -63,6 +70,18 @@ impl SelectedSource {
                 .with_context(|| format!("{owner}: missing XML dialect"))?;
             let found = <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(&dialect, true)
                 .map_err(|_| anyhow!("{owner}: unsupported XML dialect {dialect}"))?;
+            if let Some((source, target)) = required {
+                ensure!(
+                    found == target,
+                    "{owner} is XML {dialect}, but selected import requires target XML {} (check --platform)",
+                    target.as_str()
+                );
+                ensure!(
+                    found == source,
+                    "{owner} is XML {dialect}, but the selected source dialect is XML {}",
+                    source.as_str()
+                );
+            }
             ensure!(
                 version.is_none_or(|previous| previous == found),
                 "selected owner XML dialects differ"
@@ -70,12 +89,6 @@ impl SelectedSource {
             version = Some(found);
         }
         let version = version.context("no selected metadata owner")?;
-        if config.xml_version_given {
-            ensure!(
-                version == config.legacy_source_version()?,
-                "selected XML dialect differs from the target source dialect"
-            );
-        }
         held.require_unchanged()?;
         Ok(Self {
             held,
@@ -636,6 +649,7 @@ pub(super) fn import(
     let mut session = ibcmd_filedb::open_for_write(db)?;
     session.validate_table_layouts(&["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"])?;
     let snapshot = ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)?;
+    let warning = super::stage_warning(snapshot.storage, config.file_platform)?;
     if !snapshot.configuration.staged.is_empty() {
         return Err(FilesRefused::existing_stage(i64::try_from(
             snapshot.configuration.staged.len(),
@@ -661,6 +675,7 @@ pub(super) fn import(
     } else {
         plan_stage(config, args, &source, &snapshot.configuration.active)?
     };
+    session.require_config_write(&stage.rows)?;
     snapshot.require_current(&session)?;
     let (rows, backup) = if stage.rows.is_empty() {
         ((0, 0), None)
@@ -695,6 +710,9 @@ pub(super) fn import(
         rows,
         backup,
     );
+    if report.staged_rows_after > 0 {
+        report.warning = warning;
+    }
     report.operation = "infobase config import files";
     report.files = source.selection.files().to_vec();
     Ok(report)

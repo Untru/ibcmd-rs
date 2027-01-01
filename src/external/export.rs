@@ -263,23 +263,8 @@ fn finish(
     Ok(())
 }
 
-// Windows scanners can briefly hold a directory after its files are written.
-// Retry only access/sharing failures, keeping other errors immediate.
 fn rename_directory(from: &Path, to: &Path) -> std::io::Result<()> {
-    for attempt in 0..10 {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if cfg!(windows)
-                    && matches!(error.raw_os_error(), Some(5 | 32 | 33))
-                    && attempt < 9 =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!()
+    ibcmd_dump::overwrite::retry_rename(|| fs::rename(from, to))
 }
 
 /// Renames XML references. Help links are resolved by the dump pipeline;

@@ -54,7 +54,18 @@ pub(super) fn capture_bundle(
 }
 
 pub(in crate::dropin) fn settled_inventory(db: &mut FileDb) -> Result<Vec<NativeRegistryEntry>> {
-    require_settled_with_stage(db, false, true)?;
+    if let Some((pending, _)) = db.object_pending()? {
+        ensure!(
+            !pending && db.config_headers("CONFIGCASSAVE")?.is_empty(),
+            "prepared configuration or extension stage must be resolved first"
+        );
+        for row in db.config_headers("PARAMS")? {
+            require_no_dynamic(&row.file_name)?;
+        }
+        require_schemas(db, true)?;
+    } else {
+        require_settled_with_stage(db, false, true)?;
+    }
     let mut entries = Vec::new();
     for row in db.extension_registry_inventory_source()? {
         crate::cancel::check()?;
@@ -110,13 +121,15 @@ macro_rules! held_file_read {
 held_file_read!(FileDb);
 held_file_read!(WriteSession);
 
-pub(in crate::dropin) fn require_settled(db: &mut impl HeldFileRead) -> Result<()> {
+pub(in crate::dropin) fn require_settled(db: &mut WriteSession) -> Result<()> {
+    db.configuration_storage()?
+        .require_classic_operation("Изменение расширения")?;
     require_settled_with_stage(db, false, false)
 }
 
-pub(in crate::dropin) fn require_settled_for_extension_delete(
-    db: &mut impl HeldFileRead,
-) -> Result<()> {
+pub(in crate::dropin) fn require_settled_for_extension_delete(db: &mut WriteSession) -> Result<()> {
+    db.configuration_storage()?
+        .require_classic_operation("Удаление расширения")?;
     require_settled_with_stage(db, true, false)
 }
 
