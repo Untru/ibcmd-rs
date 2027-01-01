@@ -4470,6 +4470,7 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         output_dir: "output".into(),
         source_version: "2.20".to_owned(),
         files_written: 1,
+        configuration_id: None,
         storage: StorageExportReport::from_parts(None, 2, 2, vec![root, omitted]),
         source_receipt: Some(StorageImageSourceReceipt {
             paths: BTreeSet::from([PathBuf::from("Configuration.xml")]),
