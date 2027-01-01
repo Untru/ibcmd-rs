@@ -4723,6 +4723,100 @@ impl FormFieldSchema {
         Self::validate_measured_scalar_property_value(field, property, "") == Some(false)
     }
 
+    /// The short text editor template stores dimensions directly. Event
+    /// name/handler pairs may follow its 43 fixed members.
+    pub fn compact_document_size(fields: &[&str], name: &str) -> Option<usize> {
+        let events = fields.get(43..)?;
+        if fields[0] != "48"
+            || fields[5] != "7"
+            || fields[Self::OPTIONS_BASE_SLOT] != "0"
+            || !events.len().is_multiple_of(2)
+            || !events.iter().all(|value| value.starts_with('"'))
+        {
+            return None;
+        }
+        match name {
+            "Width" => Some(22),
+            "Height" => Some(23),
+            _ => None,
+        }
+    }
+
+    /// The 8.3.27.2214 isolated field probes place Width and Height in
+    /// options 1 and 2 for these controls. InputField has its own layout.
+    pub fn has_document_dimensions(tag: &str) -> bool {
+        matches!(
+            tag,
+            "SpreadSheetDocumentField"
+                | "TextDocumentField"
+                | "FormattedDocumentField"
+                | "HTMLDocumentField"
+                | "PDFDocumentField"
+                | "ChartField"
+                | "GanttChartField"
+                | "PlannerField"
+                | "DendrogramField"
+                | "GraphicalSchemaField"
+                | "GeographicalSchemaField"
+                | "CalendarField"
+                | "ProgressBarField"
+                | "TrackBarField"
+        )
+    }
+
+    pub fn document_options_slot(fields: &[&str], tag: &str) -> Option<usize> {
+        let offset = usize::from(fields.get(5)?.starts_with('{'));
+        FormFieldTitleLocationSchema::from_raw_layout(
+            fields.first()?,
+            fields.len(),
+            tag,
+            offset,
+            fields.get(5 + offset).copied(),
+        )?;
+        Some(Self::OPTIONS_BASE_SLOT + offset)
+    }
+
+    pub fn document_dimensions(
+        fields: &[&str],
+        tag: &str,
+        mut options: Vec<&str>,
+    ) -> Option<[Option<u32>; 2]> {
+        if !Self::has_document_dimensions(tag) {
+            return None;
+        }
+        let offset = Self::document_options_slot(fields, tag)? - Self::OPTIONS_BASE_SLOT;
+        let kind = *fields.get(5 + offset)?;
+        let mut count = fields.len();
+        if fields[0] == "48" {
+            let spec = ibcmd_format_schema::form::item_revision_from_8_5_1(fields[0])?;
+            count = count.checked_sub(spec.v8_5_1_tail_len)?;
+            let (revision, tail) = ibcmd_format_schema::form::down_bag_revision(
+                spec.v8_3_rev,
+                kind,
+                options.first()?,
+                options.len(),
+            )?;
+            options.truncate(options.len().checked_sub(tail)?);
+            *options.first_mut()? = revision;
+        }
+        Self::from_raw_layout("37", count, tag, offset, Some(kind), &options)
+            .map(|_| ())
+            .or_else(|| {
+                let special = FormSpecialFieldSchema::from_raw_layout(
+                    "37",
+                    count,
+                    Some(kind),
+                    offset,
+                    &options,
+                    fields
+                        .get(FormSpecialFieldSchema::NESTED_ITEM_COUNT_SLOT + offset)
+                        .copied(),
+                )?;
+                (special.xml_tag() == tag && !special.gantt_short_option_revision()).then_some(())
+            })?;
+        Some([options.get(1)?.parse().ok(), options.get(2)?.parse().ok()])
+    }
+
     pub const OPTIONS_BASE_SLOT: usize = 39;
     pub const CALENDAR_NAVIGATION_XML_TAG: &'static str = "CalendarNavigation";
     pub const ENABLE_START_DRAG_XML_TAG: &'static str = "EnableStartDrag";

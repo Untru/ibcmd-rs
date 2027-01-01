@@ -12099,7 +12099,8 @@ fn form_attribute_is_exact_settings_composer(attribute: &FormAttribute) -> bool 
     )
 }
 
-fn parse_exact_form_attribute_binding_id(field: &str) -> Option<String> {
+#[doc(hidden)]
+pub fn parse_exact_form_attribute_binding_id(field: &str) -> Option<String> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
     if fields.len() != 2 || fields.first().map(|field| field.trim()) != Some("1") {
         return None;
@@ -29444,8 +29445,8 @@ pub struct OverlayTableBindings {
 }
 
 impl OverlayTableBindings {
-    pub fn from_body(body: &ParsedFormBodyBlob) -> Self {
-        let attributes = extract_form_body_attributes_with_dcs_type_index(
+    pub fn from_body(body: &ParsedFormBodyBlob, names_by_id: &BTreeMap<&str, &str>) -> Self {
+        let mut attributes = extract_form_body_attributes_with_dcs_type_index(
             &body.trailing,
             &BTreeMap::new(),
             &DcsTypeIndex::new(),
@@ -29456,11 +29457,57 @@ impl OverlayTableBindings {
             false,
             false,
         );
-        let fields = split_1c_braced_fields(&body.layout, 0).unwrap_or_default();
+        for attribute in &mut attributes {
+            if let Some(&name) = names_by_id.get(attribute.id.as_str()) {
+                attribute.name = name.to_owned();
+            }
+        }
+        // An empty item list keeps declared columns and built-in members
+        // without inferring section or column names from the controls.
         Self {
-            indexes: collect_form_child_item_indexes(&fields, &attributes),
+            indexes: collect_form_child_item_indexes(&[], &attributes),
             owners: form_attribute_metadata_owners_by_id(&attributes),
         }
+    }
+
+    pub fn has_list_defaults(&self, fields: &[&str]) -> bool {
+        fields
+            .get(FormTableSchema.data_path_slot())
+            .and_then(|binding| parse_exact_form_attribute_binding_id(binding))
+            .is_some_and(|id| {
+                self.indexes
+                    .owner_scoped_bindings
+                    .list_ids_with_defaults
+                    .contains(&id)
+            })
+    }
+
+    pub fn root_default(&self, fields: &[&str], key: TableRootBagKey) -> Option<bool> {
+        if !self.has_list_defaults(fields) {
+            return None;
+        }
+        let mut item = FormChildItem::default();
+        apply_dynamic_list_defaults(&mut item, fields);
+        match key {
+            TableRootBagKey::RestoreCurrentRow => item.restore_current_row,
+            TableRootBagKey::ShowRoot => item.show_root,
+            TableRootBagKey::AllowRootChoice => item.allow_root_choice,
+            TableRootBagKey::TopLevelParent => item.top_level_parent_nil,
+        }
+    }
+
+    pub fn has_period_default(fields: &[&str]) -> bool {
+        let mut item = FormChildItem::default();
+        apply_dynamic_list_defaults(&mut item, fields);
+        item.period.is_some()
+    }
+
+    pub fn attribute_root(binding: &str) -> Option<&str> {
+        let segments = parse_form_bound_chain_segments(binding)?;
+        let &[id] = segments.first()?.as_slice() else {
+            return None;
+        };
+        Some(id.trim())
     }
 
     pub fn data_path(&self, fields: &[&str]) -> Option<String> {
@@ -29475,13 +29522,6 @@ impl OverlayTableBindings {
             &BTreeMap::new(),
             false,
         )
-    }
-
-    pub fn user_settings_group(&self, fields: &[&str]) -> Option<&str> {
-        self.indexes
-            .user_settings_group_by_table_id
-            .get(form_child_item_id(fields)?)
-            .map(String::as_str)
     }
 
     pub fn row_picture_path(&self, fields: &[&str], table: &str) -> Option<String> {
@@ -29930,8 +29970,7 @@ pub(super) fn form_child_item_binding_fields<'a>(tag: &str, fields: &'a [&'a str
     }
 }
 
-#[doc(hidden)]
-pub fn parse_form_attribute_binding_id(field: &str) -> Option<String> {
+pub(super) fn parse_form_attribute_binding_id(field: &str) -> Option<String> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
     if fields.first().map(|field| field.trim()) != Some("1") {
         return None;

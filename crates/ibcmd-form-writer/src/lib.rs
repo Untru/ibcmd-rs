@@ -1233,6 +1233,7 @@ fn pack_form_template(
     source: Option<&dyn MetadataSource>,
     form_item_assets_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
+    let mut warning = None;
     if let Some(properties) = properties {
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
@@ -1311,7 +1312,7 @@ fn pack_form_template(
                 &form_main_attribute_class(properties),
             )
             .context("failed to patch Form layout events")?;
-            patch_form_layout_child_items(
+            warning = patch_form_layout_child_items(
                 &mut layout,
                 properties,
                 &plain,
@@ -1388,6 +1389,9 @@ fn pack_form_template(
         patch_form_item_picture_assets_with_source(&mut plain, form_item_assets_root, source)?;
     }
     let blob = deflate_raw(plain.as_bytes())?;
+    if let Some(message) = warning {
+        eprintln!("{message}");
+    }
     let output_sha256 = hex_sha256(&blob);
     Ok(PackedRawDeflatedBlob {
         blob,
@@ -18170,13 +18174,95 @@ fn form_layout_event_name_is_kept(name: &str, keep_identifiers: &[Vec<&str>]) ->
     })
 }
 
+// The structural editor skips some nested controls and special field kinds.
+// Compare their explicit sizes independently, without making those controls
+// creatable or applying the compact editor's header coordinates to them.
+fn compare_document_sizes(
+    text: &str,
+    items: &[FormXmlChildItem],
+    bindings: &mut stored_table::Bindings<'_>,
+) -> Result<()> {
+    let requested = items
+        .iter()
+        .filter(|item| {
+            (item.width.is_some() || item.height.is_some())
+                && FormFieldSchema::has_document_dimensions(&item.tag)
+        })
+        .collect::<Vec<_>>();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let mut pending = vec![0];
+    while let Some(start) = pending.pop() {
+        let fields = scan_braced_fields(text, start)?;
+        pending.extend(
+            fields
+                .iter()
+                .filter(|r| text[(*r).clone()].starts_with('{'))
+                .map(|r| r.start),
+        );
+        let Some(wrapper) = fields.first().map(|r| text[r.clone()].trim()) else {
+            continue;
+        };
+        if !matches!(
+            ibcmd_format_schema::form::form_wrapper_kind(wrapper),
+            Some(
+                ibcmd_format_schema::form::FormWrapperKind::FieldV37
+                    | ibcmd_format_schema::form::FormWrapperKind::FieldV48
+            )
+        ) {
+            continue;
+        }
+        let raw = fields
+            .iter()
+            .map(|r| text[r.clone()].trim())
+            .collect::<Vec<_>>();
+        for item in &requested {
+            let Some(slot) = FormFieldSchema::document_options_slot(&raw, &item.tag) else {
+                continue;
+            };
+            if !form_layout_child_item_identity_matches(text, &fields, wrapper, item)
+                || FormFieldSchema::compact_document_size(&raw, "Width").is_some()
+            {
+                continue;
+            }
+            let dimensions = fields
+                .get(slot)
+                .filter(|r| scan_1c_braced_value_range(text, r.start).as_ref() == Some(*r))
+                .and_then(|r| scan_braced_fields(text, r.start).ok())
+                .and_then(|cells| {
+                    let options = cells.iter().map(|r| text[r.clone()].trim()).collect();
+                    FormFieldSchema::document_dimensions(&raw, &item.tag, options)
+                });
+            let [width, height] = dimensions.unwrap_or_default();
+            for (property, value, stored) in [
+                ("Width", &item.width, width),
+                ("Height", &item.height, height),
+            ] {
+                let Some(value) = value else { continue };
+                let Some(stored) = stored else {
+                    bindings.warn(item, property);
+                    continue;
+                };
+                anyhow::ensure!(
+                    value.parse::<u32>() == Ok(stored),
+                    "unsupported change to {}.{property} on {} (revision {wrapper})",
+                    item.tag,
+                    item.name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn patch_form_layout_child_items(
     layout: &mut String,
     properties: &FormXmlBodyProperties,
     plain: &str,
     command_uuids: &BTreeMap<String, String>,
     source: Option<&dyn MetadataSource>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let items = &properties.child_items;
     let commands = &properties.commands;
     let attributes = &properties.attributes;
@@ -18187,8 +18273,10 @@ fn patch_form_layout_child_items(
     let table_column_ids_by_name = form_layout_table_column_ids_by_name(layout)?;
     let attribute_ids_by_name = form_attribute_ids_by_name(attributes);
     let item_ids_by_name = form_xml_child_item_ids_by_name(items);
-    let bindings = stored_table::Bindings::new(plain, properties, source, &attribute_ids_by_name);
-    patch_form_layout_tables(layout, items, &item_ids_by_name, &bindings)?;
+    let mut bindings =
+        stored_table::Bindings::new(plain, properties, source, &attribute_ids_by_name);
+    compare_document_sizes(layout, items, &mut bindings)?;
+    patch_form_layout_tables(layout, items, &item_ids_by_name, &mut bindings)?;
     for item in items {
         if item.depth != 0 {
             continue;
@@ -18218,14 +18306,14 @@ fn patch_form_layout_child_items(
             .with_context(|| format!("failed to append Form layout child item {}", item.name))?;
         }
     }
-    Ok(())
+    Ok(bindings.summary())
 }
 
 fn patch_form_layout_tables(
     layout: &mut String,
     items: &[FormXmlChildItem],
     item_ids_by_name: &BTreeMap<String, String>,
-    bindings: &stored_table::Bindings<'_>,
+    bindings: &mut stored_table::Bindings<'_>,
 ) -> Result<()> {
     // The parser includes nested controls in this flat list as well as in
     // their parents. Visit each stored table once.
@@ -18284,7 +18372,7 @@ fn patch_form_layout_table(
     text: &mut String,
     item: &FormXmlChildItem,
     group_id: Option<&str>,
-    bindings: &stored_table::Bindings<'_>,
+    bindings: &mut stored_table::Bindings<'_>,
 ) -> Result<bool> {
     let fields = scan_braced_fields(text, 0)?;
     if form_layout_child_item_matches(text, &fields, item) {
@@ -19937,9 +20025,16 @@ fn form_layout_child_item_matches(
     let Some(wrapper) = fields.first().map(|range| text[range.clone()].trim()) else {
         return false;
     };
-    if form_layout_child_item_tag(wrapper, text, fields) != Some(item.tag.as_str()) {
-        return false;
-    }
+    form_layout_child_item_tag(wrapper, text, fields) == Some(item.tag.as_str())
+        && form_layout_child_item_identity_matches(text, fields, wrapper, item)
+}
+
+fn form_layout_child_item_identity_matches(
+    text: &str,
+    fields: &[Range<usize>],
+    wrapper: &str,
+    item: &FormXmlChildItem,
+) -> bool {
     let existing_id = fields
         .get(1)
         .and_then(|range| scan_braced_fields(text, range.start).ok())
@@ -20481,7 +20576,7 @@ fn patch_form_layout_child_item_entry(
             replacements.push((range.clone(), code.to_owned()));
         }
     }
-    if item.tag == FormTableSchema::XML_TAG && !full_table {
+    if item.tag == FormTableSchema::XML_TAG && short_table {
         if let Some(data_path) = &item.data_path
             && let Some(data_path_range) = fields.get(11)
             && text[data_path_range.clone()].trim_start().starts_with('{')
@@ -20589,11 +20684,9 @@ fn patch_form_layout_child_item_entry(
                     ),
                 ));
             } else {
-                // apply_dynamic_list_defaults exports Items for a sparse bag.
+                // Missing full-record keys were compared with the bound list.
                 anyhow::ensure!(
-                    !short_table
-                        && range.is_none()
-                        && choice == FormXmlUseForFoldersAndItems::Items,
+                    !short_table && range.is_none(),
                     "cannot patch Form Table {} ChoiceFoldersAndItems without an existing strict property-bag value",
                     item.name
                 );
@@ -20625,7 +20718,7 @@ fn patch_form_layout_child_item_entry(
         {
             replacements.push((row_filter_range.clone(), r#"{"U"}"#.to_string()));
         }
-        if !full_table
+        if short_table
             && let Some(row_picture_data_path) = &item.row_picture_data_path
             && let Some(row_picture_range) = form_layout_table_property_bag_value_range(
                 text,
@@ -20633,8 +20726,6 @@ fn patch_form_layout_child_item_entry(
                 TableBagKey::RowPictureDataPath,
             )
             && is_form_property_bag_string_value(&text[row_picture_range.clone()])
-            // An empty string delegates to the separate row-picture path tuple.
-            && (short_table || !one_c_values_equal_ignoring_ws(&text[row_picture_range.clone()], r#"{"S",""}"#))
         {
             replacements.push((
                 row_picture_range.clone(),
@@ -20846,17 +20937,20 @@ fn patch_form_layout_child_item_entry(
     {
         replacements.push((height_range.clone(), height.to_string()));
     }
-    if item.tag == "TextDocumentField"
-        && let Some(width) = &item.width
-        && let Some(width_range) = fields.get(22)
+    if (item.width.is_some() || item.height.is_some())
+        && FormFieldSchema::has_document_dimensions(&item.tag)
     {
-        replacements.push((width_range.clone(), width.to_string()));
-    }
-    if item.tag == "TextDocumentField"
-        && let Some(height) = &item.height
-        && let Some(height_range) = fields.get(23)
-    {
-        replacements.push((height_range.clone(), height.to_string()));
+        let raw = fields
+            .iter()
+            .map(|r| text[r.clone()].trim())
+            .collect::<Vec<_>>();
+        for (name, size) in [("Width", &item.width), ("Height", &item.height)] {
+            if let Some(size) = size
+                && let Some(slot) = FormFieldSchema::compact_document_size(&raw, name)
+            {
+                replacements.push((fields[slot].clone(), size.clone()));
+            }
+        }
     }
     if item.tag == "Page"
         && let Some(scroll_on_compress) = item.scroll_on_compress
