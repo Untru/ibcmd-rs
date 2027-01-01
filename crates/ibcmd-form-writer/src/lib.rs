@@ -28651,7 +28651,13 @@ mod tests {
                         (
                             "21",
                             table(super::FORM_CONVERSATIONS_REPRESENTATION_UUID, "1"),
+                            table(super::FORM_CONVERSATIONS_REPRESENTATION_UUID, "99"),
+                        ),
+                        // 8.3.27.2214 stores Show as 2 and Apply as 1.
+                        (
+                            "21",
                             table(super::FORM_CONVERSATIONS_REPRESENTATION_UUID, "2"),
+                            table(super::FORM_CONVERSATIONS_REPRESENTATION_UUID, "02"),
                         ),
                         (
                             "23",
@@ -28671,7 +28677,18 @@ mod tests {
                             ),
                             table(
                                 super::FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+                                "99",
+                            ),
+                        ),
+                        (
+                            "29",
+                            table(
+                                super::FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
                                 "1",
+                            ),
+                            table(
+                                super::FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+                                "01",
                             ),
                         ),
                     ],
