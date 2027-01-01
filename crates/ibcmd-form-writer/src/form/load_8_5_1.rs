@@ -883,7 +883,7 @@ fn apply_declarative_load_rules(
             } else {
                 slots::property(tag, property)
                     .and_then(|spec| spec.code(&value))
-                    .with_context(|| format!("unknown {tag}.{property} value {value}"))?
+                    .with_context(|| format!("unknown {tag}.{property} value"))?
                     .to_owned()
             };
             store_fact_slot(
@@ -1323,14 +1323,16 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
                             && FIELD_TAGS.contains(&parent.as_str())))
                 {
                     if !in_form || !*parent_in_form || node.name().as_ref() != name.as_bytes() {
-                        bail!("unsupported namespace or qualified name on <{name}>");
+                        bail!(
+                            "Form <{parent}> has unsupported namespace or qualified name on <{name}>"
+                        );
                     }
                     if matches!(event, Event::Empty(_)) {
-                        bail!("<{name}> must carry a value");
+                        bail!("Form <{parent}> <{name}> must carry a value");
                     }
                     for attribute in node.attributes() {
                         if attribute?.key.as_namespace_binding().is_none() {
-                            bail!("unsupported attribute on <{name}>");
+                            bail!("Form <{parent}> has an unsupported attribute on <{name}>");
                         }
                     }
                 }
@@ -2524,6 +2526,7 @@ mod tests {
     fn bag_table_inverts_the_exporter_table() {
         let owners = [("22", 0..=9), ("37", 0..=20), ("12", 0..=1)];
         let mut checked = 0;
+        let mut aliases = 0;
         for (owner, kinds) in owners {
             for kind in kinds {
                 let kind = kind.to_string();
@@ -2537,14 +2540,23 @@ mod tests {
                                 .unwrap_or_else(|| {
                                     panic!("no inverse for {owner}/{kind}/{revision}/{len}")
                                 });
-                            assert_eq!((v8_5_1, defaults.len()), (revision.as_str(), appended));
+                            // E16 measures two additional revisions with the same suffix
+                            // lengths, 14/26 for fields and 8/15 for decorations.
+                            let expected = match (owner, kind.as_str(), revision.as_str(), len) {
+                                ("37", "4", "14", 26) | ("12", "1", "8", 15) => {
+                                    aliases += 1;
+                                    form_schema::picture_bag_revision_2_22(owner, &kind, v8_5_1)
+                                }
+                                _ => v8_5_1,
+                            };
+                            assert_eq!((expected, defaults.len()), (revision.as_str(), appended));
                             checked += 1;
                         }
                     }
                 }
             }
         }
-        assert_eq!(checked, 31);
+        assert_eq!((checked, aliases), (33, 2));
     }
 
     #[test]
