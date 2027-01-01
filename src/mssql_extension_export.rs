@@ -466,16 +466,24 @@ mod tests {
     #[test]
     fn extension_without_a_root_is_refused_before_publication() {
         use ibcmd_cf::export::{StorageExportEntryReport, StorageExportReport};
-        let opaque = StorageExportEntryReport::opaque_packed("id", "id", 1, 10, "unreadable");
+        let opaque = StorageExportEntryReport::opaque_packed(
+            "id",
+            "id",
+            1,
+            10,
+            "Configuration.xml not written (unrelated row)",
+        );
         let mut report = StorageImageSourceExportReport {
             output_dir: "out".into(),
             source_version: "2.20".into(),
             files_written: 0,
+            configuration_id: None,
             source_receipt: None,
             storage: StorageExportReport::from_parts(None, 1, 1, vec![opaque.clone()]),
         };
         let error = check_extension_export(&report).unwrap_err();
         assert!(error.to_string().contains("Configuration.xml"));
+        assert!(!error.to_string().contains("unrelated row"));
 
         let mut root = StorageExportEntryReport::supported_packed(
             "root",
@@ -484,14 +492,17 @@ mod tests {
             10,
             vec!["Configuration.xml".into()],
         );
-        report.storage = StorageExportReport::from_parts(None, 2, 2, vec![root.clone(), opaque]);
+        report.storage =
+            StorageExportReport::from_parts(None, 2, 2, vec![root.clone(), opaque.clone()]);
         assert!(!check_extension_export(&report).unwrap());
 
         // SQL apply consumes this tree. A diagnostic root suitable for
         // inspecting a file export cannot replace a supported descriptor.
         root.disposition = ibcmd_cf::export::StorageExportDisposition::Failed;
-        report.storage = StorageExportReport::from_parts(None, 1, 1, vec![root]);
-        assert!(check_extension_export(&report).is_err());
+        root.message = Some("extension root: unknown controlled property".into());
+        report.storage = StorageExportReport::from_parts(None, 2, 2, vec![opaque, root]);
+        let error = check_extension_export(&report).unwrap_err();
+        assert!(error.to_string().contains("unknown controlled property"));
     }
 
     #[test]

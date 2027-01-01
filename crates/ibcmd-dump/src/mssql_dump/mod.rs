@@ -48,7 +48,9 @@ use ibcmd_1c_vocab::{
     role_right_name, role_right_uuid,
 };
 use ibcmd_cf::archive::PackedCfArchive;
-use ibcmd_cf::export::{StorageExportEntryReport, StorageExportPlan, StorageExportReport};
+use ibcmd_cf::export::{
+    StorageExportDisposition, StorageExportEntryReport, StorageExportPlan, StorageExportReport,
+};
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::diagnostic::MetadataSourceFailureClass;
 use ibcmd_core::family::FamilyId;
@@ -948,6 +950,10 @@ pub struct StorageImageSourceExportReport {
     pub source_version: String,
     pub files_written: usize,
     pub storage: StorageExportReport,
+    /// The model identifies the descriptor even when decoding failed before
+    /// the writer could record a path.
+    #[serde(skip)]
+    pub configuration_id: Option<String>,
     /// Not the legacy per-row manifest: this is the writer's complete
     /// path ledger and typed conversion audit for a held extension tree.
     #[serde(skip)]
@@ -967,11 +973,11 @@ const MISSING_CONFIGURATION: &str =
     "Configuration.xml not written (missing or unreadable configuration descriptor)";
 
 impl StorageImageSourceExportReport {
-    fn has_configuration_output(
+    fn configuration_output(
         &self,
-        disposition: ibcmd_cf::export::StorageExportDisposition,
-    ) -> bool {
-        self.storage.entries.iter().any(|entry| {
+        disposition: StorageExportDisposition,
+    ) -> Option<&StorageExportEntryReport> {
+        self.storage.entries.iter().find(|entry| {
             entry.disposition == disposition
                 && entry.outputs.iter().any(|path| path == CONFIGURATION_XML)
         })
@@ -982,21 +988,32 @@ impl StorageImageSourceExportReport {
     #[doc(hidden)]
     pub fn has_diagnostic_configuration(&self) -> bool {
         self.storage.failed > 0
-            && self.has_configuration_output(ibcmd_cf::export::StorageExportDisposition::Failed)
+            && self
+                .configuration_output(StorageExportDisposition::Failed)
+                .is_some()
     }
 
     /// Check the writer's own outputs for a full configuration export. An
     /// unrelated opaque entry or a stale file cannot explain a missing root.
     pub fn missing_configuration_reason(&self) -> Option<&str> {
-        if self.has_configuration_output(ibcmd_cf::export::StorageExportDisposition::Supported) {
+        if self
+            .configuration_output(StorageExportDisposition::Supported)
+            .is_some()
+        {
             return None;
         }
+        let failed_root = self
+            .configuration_output(StorageExportDisposition::Failed)
+            .or_else(|| {
+                let id = self.configuration_id.as_deref()?;
+                self.storage.entries.iter().find(|entry| {
+                    entry.disposition == StorageExportDisposition::Failed
+                        && entry.logical_name == id
+                })
+            });
         Some(
-            self.storage
-                .entries
-                .iter()
-                .filter_map(|entry| entry.message.as_deref())
-                .find(|message| message.starts_with(CONFIGURATION_NOT_WRITTEN))
+            failed_root
+                .and_then(|entry| entry.message.as_deref())
                 .unwrap_or(MISSING_CONFIGURATION),
         )
     }
@@ -3089,6 +3106,7 @@ fn export_direct_storage_rows_to_source(
         output_dir: output_dir.to_path_buf(),
         source_version: source_version.as_str().to_owned(),
         files_written,
+        configuration_id: dumped.configuration_id,
         source_receipt,
         storage: StorageExportReport::from_parts(
             source_profile,
@@ -3193,6 +3211,7 @@ fn export_entry_note(notes: Option<&Vec<(String, String)>>, outputs: &[String]) 
 struct DumpedTable {
     rows: Vec<MssqlDumpRowManifest>,
     failed_rows: Vec<FailedDumpRow>,
+    configuration_id: Option<String>,
     binary_bytes: usize,
     inflated_rows: usize,
     module_text_rows: usize,
@@ -4391,6 +4410,10 @@ fn dump_table_rows_with_options_mode(
     Ok(DumpedTable {
         rows: manifests,
         failed_rows,
+        configuration_id: model_export
+            .as_ref()
+            .and_then(model_export::ModelExport::configuration_id)
+            .map(str::to_owned),
         binary_bytes,
         inflated_rows,
         module_text_rows,
@@ -4425,6 +4448,7 @@ fn native_inventory_table_report(timings: MssqlDumpTimingReport) -> DumpedTable 
     DumpedTable {
         rows: Vec::new(),
         failed_rows: Vec::new(),
+        configuration_id: None,
         binary_bytes: 0,
         inflated_rows: 0,
         module_text_rows: 0,
@@ -4580,6 +4604,7 @@ fn dump_table_rows_streamed(
         return Ok(DumpedTable {
             rows: Vec::new(),
             failed_rows: Vec::new(),
+            configuration_id: None,
             binary_bytes: 0,
             inflated_rows: 0,
             module_text_rows: 0,
@@ -5904,6 +5929,7 @@ fn dump_table_rows_streamed(
         return Ok(DumpedTable {
             rows: Vec::new(),
             failed_rows: Vec::new(),
+            configuration_id: None,
             binary_bytes: 0,
             inflated_rows: 0,
             module_text_rows: 0,
@@ -6578,6 +6604,7 @@ fn dump_table_rows_streamed(
     Ok(DumpedTable {
         rows: manifests,
         failed_rows: Vec::new(),
+        configuration_id: None,
         binary_bytes,
         inflated_rows,
         module_text_rows,
