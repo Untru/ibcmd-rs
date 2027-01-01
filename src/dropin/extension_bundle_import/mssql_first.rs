@@ -257,24 +257,7 @@ pub(crate) fn stage_xml_first(
             plan,
         })
     })?;
-    let rows = &captured.plan.rows;
-    let manifest = rows
-        .iter()
-        .find(|(k, _)| k.ends_with("__configinfo"))
-        .context("missing staged manifest")?
-        .1;
-    let entry = MssqlExtensionLoadEntry {
-        name: name.to_owned(),
-        input_dir: args.input_dir.display().to_string(),
-        staged_rows: rows.len(),
-        staged_bytes: rows.values().map(|r| r.len() as u64).sum(),
-        proposed_cas_root: format!("{:x}", sha1::Sha1::digest(manifest)),
-        compiled_targets: rows.len() - 1,
-        retained_base_targets: 0,
-        selection: "tree",
-        changed_files: vec![],
-        compiled_objects: vec![],
-    };
+    let entry = first_stage_entry(name, &args.input_dir, &captured.plan)?;
     publish_capture(client, &args.database, &captured, &mut || tree.verify())?;
     Ok(MssqlExtensionLoadReport {
         schema_version: 1,
@@ -290,6 +273,33 @@ pub(crate) fn stage_xml_first(
         executed: true,
         extensions: vec![entry],
         unchanged_extensions: vec![],
+        unchanged_warnings: BTreeMap::new(),
+    })
+}
+
+fn first_stage_entry(
+    name: &str,
+    input_dir: &Path,
+    plan: &StagePlan,
+) -> Result<MssqlExtensionLoadEntry> {
+    let rows = &plan.rows;
+    let manifest = rows
+        .iter()
+        .find(|(k, _)| k.ends_with("__configinfo"))
+        .context("missing staged manifest")?
+        .1;
+    Ok(MssqlExtensionLoadEntry {
+        name: name.to_owned(),
+        input_dir: input_dir.display().to_string(),
+        staged_rows: rows.len(),
+        staged_bytes: rows.values().map(|r| r.len() as u64).sum(),
+        proposed_cas_root: format!("{:x}", sha1::Sha1::digest(manifest)),
+        compiled_targets: rows.len() - 1,
+        retained_base_targets: 0,
+        selection: "tree",
+        changed_files: vec![],
+        compiled_objects: vec![],
+        warnings: plan.warnings.clone(),
     })
 }
 
@@ -583,6 +593,47 @@ mod tests {
         assert_eq!(cas_rows(archive)?.len(), 3);
         rows.pop_first();
         assert!(read_stage(&rows).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn first_sql_stage_reports_handler_warning_once() -> Result<()> {
+        let _guard = crate::test_scratch::extension_export_lock();
+        let scratch = crate::test_scratch::TestScratch::new("first-sql-handler");
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/external/adopted/form_events/input.cfe");
+        let tree = scratch.join("source");
+        crate::load::export_base(&base, &tree, Version::V2_20)?;
+        let relative = "Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form.xml";
+        let form = tree.join(relative);
+        let original = fs::read_to_string(&form)?;
+        let edited = original.replacen(
+            "<Events>",
+            r#"<Events><Event name="OnOpen" callType="Before">Discarded</Event>"#,
+            1,
+        );
+        assert_ne!(edited, original);
+        fs::write(form, edited)?;
+        let temp = scratch.join("temp");
+        fs::create_dir(&temp)?;
+        let archive = compile_tree(&tree, None, Version::V2_20, &temp)?;
+        assert_eq!(archive.warnings.len(), 1);
+        let warning = archive.warnings[0].clone();
+        assert!(warning.contains(relative) && warning.contains("Discarded"));
+        let mut plan = StagePlan::default();
+        plan.stage_archive("Sample".into(), [1; 16], archive)?;
+        let entry = first_stage_entry("Sample", &tree, &plan)?;
+        assert_eq!(entry.warnings, [warning.as_str()]);
+        let mut output = Vec::new();
+        crate::dropin::extension::write_extension_warnings(
+            &mut output,
+            &[entry],
+            &BTreeMap::from([("Other".into(), vec!["retained".into()])]),
+        )?;
+        assert_eq!(
+            String::from_utf8(output)?,
+            format!("[WARN] Sample: {warning}\n[WARN] Other: retained\n")
+        );
         Ok(())
     }
 

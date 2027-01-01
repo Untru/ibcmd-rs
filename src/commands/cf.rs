@@ -264,7 +264,7 @@ pub struct CfLoadReport {
     pub compiled_objects: Vec<String>,
     /// Objects the tree lost whole, removed from the file.
     pub removed_objects: Vec<String>,
-    /// Loaded, but worth a look (an object the base changed since export).
+    /// Conflicting base edits and form handlers discarded during compilation.
     pub warnings: Vec<String>,
     pub errors: Vec<CfDiagnostic>,
 }
@@ -473,6 +473,9 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             report
                 .errors
                 .push(diagnostic(error.code(), error.to_string()));
+            if let crate::load::LoadError::NoChangesWithWarnings(warnings) = error {
+                report.warnings = warnings;
+            }
             Err(CfCommandError {
                 report: Box::new(CfCommandReport::Load(report)),
             })
@@ -1261,7 +1264,11 @@ fn bootstrap_external(
             entries_written: 0,
             entries_validated: 0,
         }),
-        warnings: Vec::new(),
+        warnings: loaded
+            .warnings
+            .into_iter()
+            .map(|message| diagnostic("form_handler_dropped", message))
+            .collect(),
         errors: Vec::new(),
     }))
 }

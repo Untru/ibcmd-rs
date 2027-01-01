@@ -453,6 +453,58 @@ fn config_import_out_builds_local_extensions_on_both_profiles() {
 }
 
 #[test]
+fn config_import_out_cfe_reports_one_warning_for_a_form_with_two_losses() {
+    let scratch = TempDir::new("cfe-handler-report");
+    let source = scratch.path().join("source");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/v85_extension/v85_form");
+    let form = "CommonForms/ТестРасширение_Форма85/Ext/Form.xml";
+    for (relative, mut bytes) in file_export_tree(&fixture) {
+        if relative == Path::new("Configuration.xml") {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("<Version/>", "<Version>1.0.0.1</Version>")
+                .into_bytes();
+        } else if relative == Path::new(form) {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replacen(
+                    "<Action>",
+                    "<Action>OldOne</Action><Action>OldTwo</Action><Action>",
+                    1,
+                )
+                .into_bytes();
+        }
+        let target = source.join(relative);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, bytes).unwrap();
+    }
+    let output = scratch.path().join("built.cfe");
+    let report = scratch.path().join("report.json");
+    let result = run(&[
+        "infobase",
+        "config",
+        "import",
+        "--out",
+        output.to_str().unwrap(),
+        "--platform",
+        "8.5.1.1529",
+        "--report",
+        report.to_str().unwrap(),
+        source.to_str().unwrap(),
+    ]);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    let receipt: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    let warnings = receipt["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    let message = warnings[0].as_str().unwrap();
+    for part in [form, "OldOne", "OldTwo"] {
+        assert!(message.contains(part));
+        assert_eq!(text(&result.stderr).matches(part).count(), 1);
+    }
+}
+
+#[test]
 fn config_import_out_refuses_unavailable_extension_context_and_invalid_source() {
     let scratch = TempDir::new("standalone-cfe-refusals");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));

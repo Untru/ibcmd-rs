@@ -145,6 +145,9 @@ pub(crate) struct CompiledEdit {
     pub dropped: BTreeSet<String>,
     pub prefixes: BTreeSet<String>,
     pub removed: BTreeSet<String>,
+    pub warnings: Vec<String>,
+    /// A changed module may share a row with a retained layout.
+    pub retained: BTreeSet<String>,
 }
 
 pub(crate) fn compile_edit_with_base_references(
@@ -153,6 +156,7 @@ pub(crate) fn compile_edit_with_base_references(
     whole_diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
     base: Option<super::ExtensionCompileContext<'_>>,
+    forms: &crate::mssql::FormImports,
 ) -> std::result::Result<CompiledEdit, LoadError> {
     compile_edit(
         edited,
@@ -160,6 +164,7 @@ pub(crate) fn compile_edit_with_base_references(
         whole_diff,
         keys,
         base.map(super::CompileContext::Extension),
+        forms,
     )
 }
 
@@ -172,6 +177,7 @@ pub(crate) fn compile_edit(
     whole_diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
     base: Option<super::CompileContext<'_>>,
+    forms: &crate::mssql::FormImports,
 ) -> std::result::Result<CompiledEdit, LoadError> {
     // Module text is overlaid on the base's body as `cf load` always did
     // (a form's module into its base body); only the other edits compile --
@@ -236,14 +242,29 @@ pub(crate) fn compile_edit(
         return Err(LoadError::Unsupported(unowned));
     }
     let removed = removed_objects(diff);
-    let prefixes = diff
-        .changed
-        .iter()
-        .chain(&diff.added)
-        .chain(&diff.removed)
-        .filter_map(|path| object_prefix(path))
-        .filter(|prefix| !removed.contains(prefix))
-        .collect::<BTreeSet<_>>();
+    // Keep top-level owners for membership, verification and reporting.
+    // Updating an existing layout needs only its form, even when a sibling
+    // or the parent descriptor cannot be compiled.
+    let mut prefixes = BTreeSet::new();
+    let mut compile_prefixes = BTreeSet::new();
+    let mut layouts = BTreeMap::new();
+    for path in diff.changed.iter().chain(&diff.added).chain(&diff.removed) {
+        let Some(owner) = object_prefix(path).filter(|owner| !removed.contains(owner)) else {
+            continue;
+        };
+        prefixes.insert(owner.clone());
+        if let Some(stem) = path.strip_suffix(super::FORM_XML_SUFFIX)
+            && let Some(key) = keys.get(path)
+            && let Some(stored) = base_rows.get(key)
+            && !diff.removed.contains(path)
+            && !super::adopted_form(edited, stem)?
+        {
+            layouts.insert(path.as_str(), (key.as_str(), stored.clone()));
+            compile_prefixes.insert(stem.to_owned());
+        } else {
+            compile_prefixes.insert(owner);
+        }
+    }
 
     let replaced = replaced_descriptors(diff, edited, keys)?;
     let old_to_new = replaced
@@ -295,12 +316,17 @@ pub(crate) fn compile_edit(
         .into_iter()
         .filter(|parent| parent != "Configuration.xml")
         .collect::<Vec<_>>();
-    let compiled = if prefixes.is_empty() {
+    let compiled = if compile_prefixes.is_empty() {
         crate::mssql::CompiledContainerRows::default()
     } else {
-        let prefixes = prefixes.iter().cloned().collect::<Vec<_>>();
+        let prefixes = compile_prefixes.into_iter().collect::<Vec<_>>();
         crate::mssql::offline_compile::compile_source_rows_offline_with_base(
-            edited, base_rows, &prefixes, &fresh, base,
+            edited,
+            base_rows,
+            &prefixes,
+            &fresh,
+            base,
+            Some(forms),
         )
         .context("failed to compile the edited objects")?
     };
@@ -430,7 +456,21 @@ pub(crate) fn compile_edit(
             _ => {}
         }
     }
+    for (&path, (key, stored)) in &layouts {
+        if let Some(row) = rows.get(*key) {
+            if crate::mssql::same_body(stored, row) {
+                rows.remove(*key);
+            } else {
+                // Rebuilding a whole object bypasses the patch writer.
+                forms.record_reset(path, stored, row);
+            }
+        }
+    }
+    let mut retained = forms.retained_layouts();
+    retained.retain(|path| layouts.contains_key(path.as_str()));
     Ok(CompiledEdit {
+        retained,
+        warnings: forms.warnings_for(|path| layouts.contains_key(path)),
         rows,
         dropped,
         prefixes,
@@ -493,57 +533,58 @@ pub(crate) fn load_compiled(
         super::LoadTarget::File => None,
         super::LoadTarget::Archive(main) => main,
     };
-    let configuration = main.is_none() && base_rows.contains_key("root");
-    let context = match main {
-        Some(main) => Some(super::CompileContext::Extension(main)),
-        None if configuration => Some(super::CompileContext::Configuration(forms)),
-        None => None,
-    };
-    let mut edit = compile_edit(edited, base_rows, diff, keys, context)?;
-    if configuration {
-        // Compiling a parent can also visit unselected sibling forms.
-        let layouts = diff
-            .changed
-            .iter()
-            .map(String::as_str)
-            .filter(|path| path.ends_with(super::FORM_XML_SUFFIX))
-            .collect::<BTreeSet<_>>();
-        for &path in &layouts {
-            if let Some(key) = keys.get(path)
-                && let Some(row) = edit.rows.get(key)
-                && let Some(entry) = archive.entry(key)
-            {
-                if crate::mssql::same_body(entry.packed_payload(), row) {
-                    edit.rows.remove(key);
-                } else {
-                    // Rebuilding a whole object bypasses the patch writer.
-                    forms.record_reset(path, entry.packed_payload(), row);
-                }
-            }
-        }
-        report
-            .warnings
-            .extend(forms.warnings_for(|path| layouts.contains(path)));
-    }
+    let context = main.map(super::CompileContext::Extension);
+    let extension = base_rows.contains_key("configinfo") && !base_rows.contains_key("root");
+    let mut edit = compile_edit(edited, base_rows, diff, keys, context, forms)?;
+    report.applied = applied_paths(diff, &edit.retained);
+    report.warnings.extend(edit.warnings);
     for (owner, body, stored) in template_owners {
         if edit.rows.contains_key(body) && !is_dropped(&edit.dropped, owner) {
             edit.rows.entry(owner.clone()).or_insert(stored);
         }
     }
+    if extension {
+        check_package_edit(diff, &edit.retained, &edit.rows, &edit.dropped, report)?;
+    }
     write_edit(&archive, edit.rows, &edit.dropped, output, limits)?;
     report.compiled_objects = edit.prefixes.into_iter().collect();
     report.removed_objects = edit.removed.into_iter().collect();
-    report.applied = applied_paths(diff);
+    Ok(())
+}
+
+/// Only implicit, retained layouts can bypass readback. An explicit edit
+/// that compiles to the same bytes still needs verification.
+pub(super) fn check_package_edit(
+    diff: &TreeDiff,
+    retained: &BTreeSet<String>,
+    rows: &BTreeMap<String, Vec<u8>>,
+    dropped: &BTreeSet<String>,
+    report: &mut LoadReport,
+) -> std::result::Result<(), LoadError> {
+    if !retained.is_empty()
+        && rows.is_empty()
+        && dropped.is_empty()
+        && diff.added.iter().all(|path| path == CONFIG_DUMP_INFO)
+        && diff.removed.is_empty()
+        && diff
+            .changed
+            .iter()
+            .all(|path| path == CONFIG_DUMP_INFO || retained.contains(path))
+    {
+        return Err(LoadError::NoChangesWithWarnings(std::mem::take(
+            &mut report.warnings,
+        )));
+    }
     Ok(())
 }
 
 /// The files of `diff` a load took, sorted.
-pub(crate) fn applied_paths(diff: &TreeDiff) -> Vec<String> {
+pub(super) fn applied_paths(diff: &TreeDiff, retained: &BTreeSet<String>) -> Vec<String> {
     let mut applied = diff
         .changed
         .iter()
         .chain(&diff.added)
-        .filter(|path| path.as_str() != CONFIG_DUMP_INFO)
+        .filter(|path| path.as_str() != CONFIG_DUMP_INFO && !retained.contains(*path))
         .cloned()
         .collect::<Vec<_>>();
     applied.sort();

@@ -104,7 +104,9 @@ use crate::sql::{
 pub mod base_free_cf;
 pub mod cf_load_stage;
 mod delta_stage;
-pub(crate) use delta_stage::{FormImports, default_handler_slots, same_body};
+pub(crate) use delta_stage::{
+    FormImports, default_handler_slots, handler_slot_defaults, same_body,
+};
 mod import_guard;
 mod incremental_object_add;
 pub(crate) use import_guard::PreparedImport;
@@ -118,9 +120,9 @@ mod stage_guard;
 // For the import into a file infobase (`crate::file_infobase`).
 pub(crate) use override_stage::deleted_row as stage_deleted_row;
 pub(crate) use stage_guard::{
-    GuardRequest, StageKind, TreeFiles, merge_form_warnings, projected_form_matches,
-    strict_import_content_equal, strict_source_content_equal, verify_staged_state,
-    verify_staged_state_locked, wanted as stage_guard_wanted,
+    GuardRequest, StageKind, TreeFiles, external_form_equal, handler_warning, merge_form_warnings,
+    projected_form_matches, strict_import_content_equal, strict_source_content_equal,
+    verify_staged_state, verify_staged_state_locked, wanted as stage_guard_wanted,
 };
 mod stage_timing;
 
