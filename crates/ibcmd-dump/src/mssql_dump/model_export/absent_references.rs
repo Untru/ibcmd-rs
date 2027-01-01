@@ -207,6 +207,55 @@ fn saved_form_uses_the_unchanged_current_owner() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn detached_owners_cannot_claim_live_nested_paths() -> Result<()> {
+    let (version, profile) = DIALECTS[0];
+    let nested = |id: &str, name: &str, children: Vec<String>| -> Result<ConfigRow> {
+        let mut object = IrObject::new(Kind::Subsystem, id);
+        object.set(F_NAME, IrValue::Str(name.into()));
+        object.child_uuids = children;
+        let tree = encode_subsystem_row(&object, profile, &MapResolver::default())?;
+        Ok(descriptor_row(id.into(), &tree))
+    };
+    let rows = [
+        configuration(
+            version,
+            &[
+                ("Subsystem", "Root", SUBSYSTEM),
+                ("DataProcessor", "Work", OTHER),
+            ],
+        )?,
+        subsystem_with_children(profile, &[], vec![ATTRIBUTE.into()])?,
+        nested(GONE, "Removed", vec![ATTRIBUTE.into()])?,
+        nested(ATTRIBUTE, "Nested", vec![])?,
+        processor_with_form(OTHER, "Work", LIVE)?,
+        processor_with_form(COMMON, "Old", LIVE)?,
+        managed_form(LIVE, "Edit")?,
+    ];
+    let (audit, inputs) = audit_for_model(&rows, true);
+    let plan = ModelPlan::from_inputs(&rows, &audit.rows, version, false, inputs);
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    assert!(orphans.contains_row(GONE) && orphans.contains_row(COMMON));
+    let sources = eds_export::SourceRows::new(&audit.rows, None).with_orphans(&orphans);
+    let subsystems = build_subsystem_refs_for_rows(&sources);
+    assert_eq!(
+        subsystems[ATTRIBUTE].relative_path,
+        Path::new("Subsystems/Root/Subsystems/Nested.xml")
+    );
+    let owners = build_body_owner_source_index_for_rows(&sources, &subsystems);
+    assert_eq!(
+        owners[ATTRIBUTE].object_path,
+        Path::new("Subsystems/Root/Subsystems/Nested")
+    );
+    let forms = build_form_refs_for_rows(&sources);
+    assert_eq!(
+        forms[LIVE].relative_path,
+        Path::new("DataProcessors/Work/Forms/Edit.xml")
+    );
+    assert!(form_owner_diagnostics(&sources, None).is_empty());
+    Ok(())
+}
+
 fn subsystem_with_children(
     profile: ProfileId,
     members: &[&str],

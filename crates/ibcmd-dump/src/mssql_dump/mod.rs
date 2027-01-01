@@ -4102,7 +4102,8 @@ fn dump_table_rows_with_options_mode(
     let inputs = model_plan
         .as_ref()
         .map_or(&descriptor_inputs, |plan| &plan.inputs);
-    let mut sources = eds_export::SourceRows::new(metadata_texts, eds_export.as_ref());
+    let mut sources =
+        eds_export::SourceRows::new(metadata_texts, eds_export.as_ref()).with_orphans(&orphans);
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
     if refs_for_standalone || extract_module_text {
@@ -4181,9 +4182,7 @@ fn dump_table_rows_with_options_mode(
                                     },
                                     || {
                                         if refs_for_standalone {
-                                            build_subsystem_source_reference_index_from_texts(
-                                                metadata_texts,
-                                            )
+                                            build_subsystem_refs_for_rows(&sources)
                                         } else {
                                             BTreeMap::new()
                                         }
@@ -4434,10 +4433,8 @@ fn dump_table_rows_with_options_mode(
         &template_refs,
         &subsystem_refs,
     );
-    let source_asset_diagnostics = build_form_owner_resolution_diagnostics_from_texts(
-        metadata_texts,
-        verified_cf.map(|verified| &verified.common_forms),
-    );
+    let source_asset_diagnostics =
+        form_owner_diagnostics(&sources, verified_cf.map(|verified| &verified.common_forms));
     let rows_by_file_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))
@@ -5888,7 +5885,8 @@ fn dump_table_rows_streamed(
         &index_metadata_texts,
         eds_export.as_ref(),
     );
-    let mut sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref());
+    let mut sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref())
+        .with_orphans(&orphans);
 
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
@@ -5998,7 +5996,7 @@ fn dump_table_rows_streamed(
         && (source_reference_needs.subsystem_refs || build_selected_local_refs))
         || needs_standalone_refs
     {
-        build_subsystem_source_reference_index_from_texts(&index_metadata_texts)
+        build_subsystem_refs_for_rows(&sources)
     } else {
         BTreeMap::new()
     };
@@ -6256,8 +6254,7 @@ fn dump_table_rows_streamed(
         detail_started,
     );
     let detail_started = PartClock::start();
-    let source_asset_diagnostics =
-        build_form_owner_resolution_diagnostics_from_texts(sources.texts, None);
+    let source_asset_diagnostics = form_owner_diagnostics(&sources, None);
     detail_ms(
         &mut timings,
         "source_assets.form_owner_diagnostics",

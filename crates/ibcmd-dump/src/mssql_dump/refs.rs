@@ -1203,7 +1203,7 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
 ) -> MetadataObjectReferenceIndexes {
     let rows = sources.texts;
     let mut index = MetadataObjectReferenceIndexes::default();
-    let subsystem_refs = build_subsystem_source_reference_index_from_texts(rows);
+    let subsystem_refs = build_subsystem_refs_for_rows(sources);
     let recalculation_refs = build_calculation_recalculation_reference_index(rows);
     // EDS children are named by their whole chain, not by `kind.name`.
     // An incomplete graph cannot drive the XML writer. Still retain the
@@ -3111,7 +3111,7 @@ pub(super) fn build_form_refs_for_rows(
     // row's folder alone does not name.
     let eds_dirs = sources.owner_dirs();
     let owned = |(row, is_form): (&MetadataTextRow, &bool)| {
-        if *is_form {
+        if *is_form || !sources.may_own(row) {
             return None;
         }
         let (Some(kind), Some(folder), Some(header)) =
@@ -3175,10 +3175,19 @@ pub(super) fn build_form_refs_for_rows(
     index
 }
 
+#[cfg(test)]
 pub(super) fn build_form_owner_resolution_diagnostics_from_texts(
     rows: &[MetadataTextRow],
     declared_common_forms: Option<&BTreeSet<String>>,
 ) -> BTreeMap<String, String> {
+    form_owner_diagnostics(&SourceRows::new(rows, None), declared_common_forms)
+}
+
+pub(super) fn form_owner_diagnostics(
+    sources: &SourceRows<'_>,
+    declared_common_forms: Option<&BTreeSet<String>>,
+) -> BTreeMap<String, String> {
+    let rows = sources.texts;
     let mut forms = Vec::<MetadataHeader>::new();
     let mut owner_paths_by_ref = BTreeMap::<String, BTreeSet<PathBuf>>::new();
 
@@ -3195,7 +3204,7 @@ pub(super) fn build_form_owner_resolution_diagnostics_from_texts(
         .collect::<BTreeSet<_>>();
 
     for row in rows {
-        if is_form_metadata_text(&row.text, &row.file_name) {
+        if !sources.may_own(row) || is_form_metadata_text(&row.text, &row.file_name) {
             continue;
         }
         let (Some(kind), Some(folder), Some(header)) =
@@ -3316,7 +3325,7 @@ pub(super) fn build_template_refs_for_rows<'a>(
         else {
             return None;
         };
-        if !metadata_kind_can_own_templates(kind) {
+        if !metadata_kind_can_own_templates(kind) || !sources.may_own(row) {
             return None;
         }
         let owner_path = eds_dirs.get(&header.uuid).cloned().unwrap_or_else(|| {
@@ -3414,13 +3423,19 @@ pub(super) fn build_subsystem_source_reference_index(
 pub(super) fn build_subsystem_source_reference_index_from_texts(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, SubsystemSourceReference> {
+    build_subsystem_refs_for_rows(&SourceRows::new(rows, None))
+}
+
+pub(super) fn build_subsystem_refs_for_rows(
+    sources: &SourceRows<'_>,
+) -> BTreeMap<String, SubsystemSourceReference> {
     let mut subsystems = BTreeMap::<String, (MetadataHeader, String)>::new();
 
-    for row in rows {
+    for row in sources.texts {
         let Some(kind) = row.kind.as_deref() else {
             continue;
         };
-        if kind != "Subsystem" {
+        if kind != ibcmd_format_schema::subsystem::KIND || !sources.may_own(row) {
             continue;
         }
         let Some(header) = row.header.as_ref() else {
