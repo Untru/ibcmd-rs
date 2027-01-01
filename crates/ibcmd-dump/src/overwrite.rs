@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::mssql_dump::ExportLock;
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_xml::config_dump_info::FILE_NAME as CONFIG_DUMP_INFO;
 use ibcmd_xml::source_tree::{
@@ -56,6 +57,7 @@ pub struct Overwrite {
     skipped: BTreeSet<OsString>,
     replace: bool,
     lock: Option<File>,
+    _destination: Option<ExportLock>,
     cleanup: bool,
 }
 
@@ -63,9 +65,21 @@ impl Overwrite {
     /// Stage inside the resolved destination, including a mount point or a
     /// directory link. No write access to its parent is required.
     pub fn prepare(output: &Path) -> Result<Self> {
-        let output = fs::canonicalize(output)?;
-        let skipped = Self::scan_output(&output, true)?;
-        Self::prepare_with(&output, skipped, true, rename_directory_new)
+        Self::prepare_with_lock(output, ExportLock::acquire(output)?)
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_with_lock(output: &Path, destination: ExportLock) -> Result<Self> {
+        destination.check(output)?;
+        let mut stage = Self::prepare_locked(&destination)?;
+        stage._destination = Some(destination);
+        Ok(stage)
+    }
+
+    pub(crate) fn prepare_locked(destination: &ExportLock) -> Result<Self> {
+        let output = &destination.root;
+        let skipped = Self::scan_output(output, true)?;
+        Self::prepare_with(output, skipped, true, rename_directory_new)
     }
 
     /// Keep an otherwise empty destination isolated from skipped scratch.
@@ -98,6 +112,7 @@ impl Overwrite {
             skipped,
             replace,
             lock: None,
+            _destination: None,
             cleanup: true,
         };
         let lock = File::create_new(stage.scratch.join(LOCK))?;
@@ -173,13 +188,18 @@ impl Overwrite {
         self.scratch.join(TREE)
     }
 
+    /// Check for previous output without counting the staging tree itself.
+    pub fn destination_is_empty(&self) -> Result<bool> {
+        let output = self.scratch.parent().context("missing output directory")?;
+        Ok(entries(output, Some(&self.skipped))?.is_empty())
+    }
+
     /// A partial export may fill an empty destination. Check the same entries
     /// publication would withdraw, and forbid withdrawal even if files arrive
     /// between this check and publication.
     pub fn restrict_to_empty(&mut self) -> Result<bool> {
         self.replace = false;
-        let output = self.scratch.parent().context("missing output directory")?;
-        Ok(entries(output, Some(&self.skipped))?.is_empty())
+        self.destination_is_empty()
     }
 
     /// The caller applies the root, failed-row and opacity checks first.
@@ -367,6 +387,7 @@ fn reap(path: &Path, name: &str) -> Result<()> {
         skipped: BTreeSet::new(),
         replace: false,
         lock: Some(lock),
+        _destination: None,
         cleanup: false,
     }
     .remove()?;

@@ -13,11 +13,11 @@ use uuid::Uuid;
 use crate::cli::{
     MssqlDumpExtensionArgs, MssqlExtensionImage, MssqlExtensionListArgs, MssqlExtensionListFormat,
 };
-use crate::mssql_dump::StorageImageSourceExportReport;
 use crate::mssql_dump::cas::{
     CasHash, CasStorageRow, MssqlStorageTable, fetch_cas_storage_image_layered,
     fetch_cas_storage_image_with_manifest,
 };
+use crate::mssql_dump::{ExportLock, ExportLocks, StorageImageSourceExportReport};
 use crate::mssql_extension_stage::extension_namespace_prefix;
 use crate::mssql_extensions::{MssqlExtensionInfo, list_extensions};
 use crate::sql::{SqlExec, SqlOptions};
@@ -28,6 +28,8 @@ const MAX_STAGED_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 pub struct MssqlExtensionDumpReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub schema_version: u32,
     pub database: String,
     pub all_extensions: bool,
@@ -51,6 +53,12 @@ pub struct MssqlExtensionDumpEntry {
 }
 
 pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDumpReport> {
+    let locks = ExportLocks::default();
+    let _lock = if args.overwrite {
+        locks.existing(&args.output_dir)?
+    } else {
+        None
+    };
     let registry = list_extensions(&MssqlExtensionListArgs {
         sqlcmd: args.sqlcmd.clone(),
         server: args.server.clone(),
@@ -162,11 +170,18 @@ pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDu
     } else {
         staging_root.join("payload")
     };
-    publish_atomic_tree(&publication_tree, &args.output_dir, args.overwrite)?;
+    publish_atomic_tree(
+        &publication_tree,
+        &args.output_dir,
+        args.overwrite,
+        args.all_extensions,
+        &locks,
+    )?;
     if !args.all_extensions {
         let _ = fs::remove_dir(&staging_root);
     }
     Ok(MssqlExtensionDumpReport {
+        warnings: locks.warnings(),
         schema_version: 1,
         database: args.database.clone(),
         all_extensions: args.all_extensions,
@@ -331,7 +346,26 @@ pub(crate) fn prepare_atomic_staging_root(output: &Path) -> Result<PathBuf> {
     Ok(staging)
 }
 
-fn publish_atomic_tree(staging: &Path, output: &Path, overwrite: bool) -> Result<()> {
+fn lock_extension_directories(output: &Path, locks: &ExportLocks) -> Result<Vec<ExportLock>> {
+    // The whole tree moves, including extensions absent from the new registry.
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(output)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort_unstable();
+    paths.iter().map(|path| locks.acquire(path)).collect()
+}
+
+fn publish_atomic_tree(
+    staging: &Path,
+    output: &Path,
+    overwrite: bool,
+    all_extensions: bool,
+    locks: &ExportLocks,
+) -> Result<()> {
     if !output.exists() {
         fs::rename(staging, output)?;
         return Ok(());
@@ -351,6 +385,12 @@ fn publish_atomic_tree(staging: &Path, output: &Path, overwrite: bool) -> Result
             output.display()
         );
     }
+    let _children = all_extensions
+        .then(|| lock_extension_directories(output, locks))
+        .transpose()
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(staging);
+        })?;
     let backup = output.with_file_name(format!(".ibcmd-rs-extension-backup-{}", Uuid::new_v4()));
     fs::rename(output, &backup)?;
     if let Err(error) = fs::rename(staging, output) {
@@ -605,6 +645,24 @@ mod tests {
     }
 
     #[test]
+    fn all_extensions_preserves_a_busy_child_even_when_removed_from_the_registry() {
+        let root = crate::test_scratch::TestScratch::new("busy-extension");
+        let output = root.join("output");
+        let child = output.join("Old");
+        let staging = root.join("staging");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(staging.join("New")).unwrap();
+        fs::write(child.join("keep.txt"), b"old").unwrap();
+        let _lock = ExportLock::acquire(&child).unwrap();
+
+        let error = publish_atomic_tree(&staging, &output, true, true, &ExportLocks::default())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("another export"), "{error:#}");
+        assert_eq!(fs::read(child.join("keep.txt")).unwrap(), b"old");
+        assert!(!staging.exists());
+    }
+
+    #[test]
     fn atomic_publish_replaces_the_whole_tree() {
         let root = std::env::temp_dir().join(format!(
             "ibcmd-rs-extension-publish-test-{}",
@@ -618,7 +676,7 @@ mod tests {
         fs::write(output.join("stale.txt"), b"stale").unwrap();
         fs::write(staging.join("fresh.txt"), b"fresh").unwrap();
 
-        publish_atomic_tree(&staging, &output, true).unwrap();
+        publish_atomic_tree(&staging, &output, true, false, &ExportLocks::default()).unwrap();
 
         assert!(!output.join("stale.txt").exists());
         assert_eq!(fs::read(output.join("fresh.txt")).unwrap(), b"fresh");

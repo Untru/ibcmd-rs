@@ -821,8 +821,13 @@ fn run(
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::MssqlDumpConfig(mut args) => {
+            let lock = if args.sync || args.overwrite || args.base.is_some() {
+                ibcmd_dump::mssql_dump::ExportLock::existing(&args.output_dir)?
+            } else {
+                None
+            };
             ibcmd_rs::settings::commands::prepare_dump_config(&mut args, subcommand)?;
-            let report = ibcmd_rs::mssql_dump::dump_config(&args)?;
+            let report = ibcmd_rs::stored_objects::dump_config_locked(&args, lock.as_ref())?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::MssqlSaveConfig(args) => {

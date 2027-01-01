@@ -6,8 +6,8 @@
 //! The moved code keeps its `crate::…` paths: the module keeps its name, and
 //! the root modules it read through single-crate facades are aliased below.
 
-// The atomic file replace, the UI language and the process CPU time are read
-// through Windows FFI.
+// Windows FFI supplies atomic file replacement, the UI language,
+// the destination lock and process CPU time.
 #[allow(unsafe_code)]
 pub mod mssql_dump;
 pub mod overwrite;
