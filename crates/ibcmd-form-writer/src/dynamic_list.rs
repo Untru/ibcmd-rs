@@ -1455,8 +1455,8 @@ pub(crate) mod available {
         children, extend_common_fields, identifier, object, table_fields, table_fields_for_search,
     };
     use super::{
-        CATALOG, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, FieldMap, ListPath, XmlChildren,
-        direct_children, element, inner_of, pseudo_id, scalar, settings_inner,
+        CATALOG, DEFAULT_PICTURE, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, FieldMap, ListPath,
+        XmlChildren, direct_children, element, inner_of, pseudo_id, scalar, settings_inner,
     };
 
     const FIELD: &str = "Field";
@@ -1726,6 +1726,33 @@ pub(crate) mod available {
         Some(fields)
     }
 
+    pub(super) fn manual_map(
+        query: &FormDynamicListQuerySelection,
+        table: &str,
+        xml: &str,
+        decl: &Declarations,
+        parameter: bool,
+        references: &[(bool, ListPath)],
+    ) -> Option<FieldMap> {
+        // DefaultPicture keeps its fixed ID across union arms. A real
+        // failed lookup would also need the parameter state of each arm.
+        if (query.has_union()
+            && references
+                .iter()
+                .any(|(_, path)| path.marker && path.rest != DEFAULT_PICTURE))
+            || (query.star_with_parameter() && parameter)
+        {
+            return None;
+        }
+        let group = if parameter {
+            Some(true)
+        } else {
+            query.parameter_group()
+        };
+        let fields = projection(query, table, xml, decl)?;
+        FieldMap::from_search_fields(fields, references, group, &decl.calculated)
+    }
+
     pub(crate) fn map(
         form: &str,
         attribute: &str,
@@ -1756,30 +1783,18 @@ pub(crate) mod available {
         };
         let xml = std::str::from_utf8(xml.as_deref().unwrap_or_default()).ok()?;
         let parameter = element(&settings, "Parameter").is_some();
-        let (fields, group) = if manual {
+        if manual {
             let text = scalar(&settings, "QueryText")?;
             let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
-            if (query.has_union() && references.iter().any(|(_, path)| path.marker))
-                || (query.star_with_parameter() && parameter)
-            {
-                return None;
-            }
-            let group = if parameter {
-                Some(true)
-            } else {
-                query.parameter_group()
-            };
-            (projection(&query, &table, xml, &decl)?, group)
-        } else {
-            if parameter || !decl.named.is_empty() {
-                return None;
-            }
-            let (kind, name) = table.split_once('.')?;
-            let mut fields = table_fields_for_search(xml, kind, name, decl.calculated.is_empty())?;
-            extend_common_fields(source, &table, &mut fields)?;
-            (fields, Some(false))
-        };
-        FieldMap::from_search_fields(fields, references, group, &decl.calculated)
+            return manual_map(&query, &table, xml, &decl, parameter, references);
+        }
+        if parameter || !decl.named.is_empty() {
+            return None;
+        }
+        let (kind, name) = table.split_once('.')?;
+        let mut fields = table_fields_for_search(xml, kind, name, decl.calculated.is_empty())?;
+        extend_common_fields(source, &table, &mut fields)?;
+        FieldMap::from_search_fields(fields, references, Some(false), &decl.calculated)
     }
 }
 

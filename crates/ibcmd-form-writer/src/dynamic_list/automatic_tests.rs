@@ -396,6 +396,25 @@ fn a_query_only_union_binds_by_the_first_result_names() {
     assert_eq!(map.required_id(&paths[1].1).as_deref(), Some("3"));
     assert!(fields(&text.replace(" КАК Код", "")).is_none());
     assert!(fields(&format!("{text}; {text}")).is_none());
+
+    let first = parse(text).unwrap();
+    let required = |path: &str| {
+        let marked = (true, parse_list_path(path, "Rows", &[])?);
+        let map = super::available::manual_map(
+            &first,
+            "",
+            "",
+            &Declarations::default(),
+            false,
+            &[marked.clone(), paths[0].clone(), paths[1].clone()],
+        )?;
+        Some((map.required_id(&marked.1)?, map.required_id(&paths[1].1)?))
+    };
+    assert_eq!(
+        required("~Rows.DefaultPicture"),
+        Some(("10000000".to_string(), "3".to_string()))
+    );
+    assert_eq!(required("~Rows.Absent"), None);
 }
 
 #[test]
