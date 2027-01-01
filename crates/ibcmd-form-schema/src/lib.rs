@@ -4788,7 +4788,14 @@ impl FormPeriodFieldSchema {
                 .filter(|c| !c.is_whitespace())
                 .collect::<String>()
         };
-        [Self::WIDTH, Self::HEIGHT, Self::MAX_WIDTH, Self::MAX_HEIGHT]
+        let dimensions = [
+            Self::WIDTH,
+            Self::HEIGHT,
+            Self::MIN_WIDTH,
+            Self::MAX_WIDTH,
+            Self::MAX_HEIGHT,
+        ];
+        dimensions
             .iter()
             .all(|slot| options[*slot].parse::<u32>().is_ok())
             && [
@@ -4804,7 +4811,6 @@ impl FormPeriodFieldSchema {
             && compact(options[Self::EVENTS]) == "{0,1,0}"
             && (compact(options[Self::BORDER]).starts_with("{3,0,")
                 || compact(options[Self::BORDER]).starts_with("{4,0,"))
-            && options[Self::MIN_WIDTH] == "0"
     }
 }
 

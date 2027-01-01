@@ -424,28 +424,6 @@ fn export(parsed: &ParsedFormBodyBlob) -> Result<String> {
 fn check_probe(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -> Result<()> {
     let source = form(tag, name, &element(name, value));
     let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
-    if tag == "PeriodField" && name == "MinWidth" && value != "0" {
-        // The field codec knows this slot, but the stored body requires zero.
-        // Check the writer before admission and the refusal on both edit paths.
-        check_storage(at(&body, &[1])?, tag, name, value, spec)?;
-        let reason = "PeriodField has an unmeasured property bag";
-        let error = parse_form_body_plain(&body).unwrap_err();
-        anyhow::ensure!(error.to_string().contains(reason), "{error:#}");
-        let base = deflate_raw(body.as_bytes())?;
-        let edit = format!("{FORM}<ReadOnly>true</ReadOnly></Form>");
-        for xml in [edit.as_bytes(), &[]] {
-            let error = pack_form_body_blob_from_form_xml_through(
-                &base,
-                xml,
-                Some(b"// module"),
-                None,
-                None,
-            )
-            .unwrap_err();
-            anyhow::ensure!(error.to_string().contains(reason), "{error:#}");
-        }
-        return Ok(());
-    }
     let parsed = parse_form_body_plain(&body)?;
     let storage = check_storage(&parsed.layout, tag, name, value, spec);
     let xml = export(&parsed)?;
@@ -469,6 +447,25 @@ fn check_probe(tag: &str, name: &str, value: &str, spec: &form_slots::Property) 
         "expected {expected:?}, got {actual:?}, storage {storage:?}"
     );
     storage?;
+    Ok(())
+}
+
+#[test]
+fn period_field_min_width_round_trips_as_u32() -> Result<()> {
+    let tag = "PeriodField";
+    let name = "MinWidth";
+    let spec = form_slots::property(tag, name).unwrap();
+    for value in ["1", "17", "300", "4294967295"] {
+        check_probe(tag, name, value, spec)?;
+    }
+    let source = form(tag, name, &element(name, "0"));
+    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    let parsed = parse_form_body_plain(&body)?;
+    check_storage(&parsed.layout, tag, name, "0", spec)?;
+    assert_eq!(
+        projection(&export(&parsed)?, tag, name)?,
+        projection(&form(tag, name, ""), tag, name)?
+    );
     Ok(())
 }
 
