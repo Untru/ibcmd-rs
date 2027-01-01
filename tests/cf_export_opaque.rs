@@ -582,6 +582,40 @@ fn an_unreadable_interface_of_a_removed_subsystem_only_warns() {
 const GROUP: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000101";
 const INTERFACE: &str = r#"{7,1,1,{0},{{0,{{"B",1}},0}},0,0,0,0,0}"#;
 
+#[test]
+fn uncounted_rows_cannot_claim_the_root_interfaces() {
+    for (group, suffix, file) in [
+        (GROUP, "9", "MainSectionCommandInterface"),
+        (GROUP, "a", "CommandInterface"),
+        (
+            "00000000-0000-0000-0000-000000000002",
+            "a",
+            "CommandInterface",
+        ),
+    ] {
+        for stale in ["{8,0}", INTERFACE] {
+            let temp = TempDirectory::new();
+            let id = format!("{group}.{suffix}");
+            let other = format!("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.{suffix}");
+            let mut entries = canonical_configuration_entries("Demo");
+            entries.push(packed(&id, INTERFACE));
+            entries.push(packed(&other, stale));
+            entries.push(packed(
+                "versions",
+                &format!(
+                    r#"{{1,3,"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION},"{id}",{FIRST_VERSION},"{other}",{NEXT_VERSION}}}"#
+                ),
+            ));
+            check_storage_warning(&temp.0, entries, &other, "unknown_storage_row");
+            let path = format!("Ext/{file}.xml");
+            assert_eq!(
+                fs::read(temp.0.join("streamed").join(&path)).unwrap(),
+                fs::read(temp.0.join("cf").join(&path)).unwrap()
+            );
+        }
+    }
+}
+
 fn interface_archive(id: &str, body: &str, stamp: &str) -> Vec<u8> {
     let mut entries = canonical_configuration_entries("Demo");
     entries.push(packed(id, body));

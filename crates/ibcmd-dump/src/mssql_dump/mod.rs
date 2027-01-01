@@ -4288,9 +4288,12 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeMap::new()
     };
+    let configuration_module_groups =
+        configuration_module_groups(&file_names_owned, metadata_texts);
     let source_assets = source_asset_paths_with_indexes(
         &rows,
         &sources,
+        &configuration_module_groups,
         &command_refs,
         &metadata_refs,
         &object_refs,
@@ -4436,15 +4439,6 @@ fn dump_table_rows_with_options_mode(
         &mut metadata_object_refs,
         &metadata_value_predefined_item_refs,
     )?;
-    let mut configuration_module_groups = configuration_module_groups(&file_names_owned);
-    // An extension keeps only the root modules it extends; its configuration
-    // row names the header they hang off (see `module_body_paths_from_texts_with_forms`).
-    configuration_module_groups.extend(
-        metadata_audit
-            .rows
-            .iter()
-            .filter_map(|row| parse_configuration_header_uuid(&row.text)),
-    );
     // A path claimed by two storage entries is a refusal about those entries,
     // not about the export: both are withheld and named, and everything that
     // claims its path alone is still produced.
@@ -6022,9 +6016,12 @@ fn dump_table_rows_streamed(
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
     let detail_started = PartClock::start();
+    let configuration_module_groups =
+        configuration_module_groups(&file_names, &index_metadata_texts);
     let mut source_assets = source_asset_paths_with_indexes(
         &write_index_rows,
         &sources,
+        &configuration_module_groups,
         &command_refs,
         &metadata_refs,
         &object_refs,
@@ -6171,14 +6168,6 @@ fn dump_table_rows_streamed(
     };
     timings.prepare_standalone_refs_ms += elapsed_ms(index_part_started);
     cpu_add(&mut timings, "prepare.standalone_refs", index_part_cpu);
-    let mut configuration_module_groups = configuration_module_groups(&file_names);
-    // An extension keeps only the root modules it extends; its configuration
-    // row names the header they hang off (see `module_body_paths_from_texts_with_forms`).
-    configuration_module_groups.extend(
-        index_metadata_texts
-            .iter()
-            .filter_map(|row| parse_configuration_header_uuid(&row.text)),
-    );
     // A path claimed by two storage entries is a refusal about those entries,
     // not about the export: both are withheld and named, and everything that
     // claims its path alone is still produced.

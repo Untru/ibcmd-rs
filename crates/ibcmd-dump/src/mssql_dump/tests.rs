@@ -2838,6 +2838,7 @@ fn maps_selected_configuration_ext_headers_without_module_group() {
     let paths = source_asset_paths_with_indexes(
         &rows,
         &eds_export::SourceRows::new(&[], None),
+        &BTreeSet::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -2891,6 +2892,7 @@ fn does_not_treat_orphan_picture_suffix_as_configuration_splash() {
     let paths = source_asset_paths_with_indexes(
         &rows,
         &eds_export::SourceRows::new(&[], None),
+        &BTreeSet::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -2939,6 +2941,7 @@ fn publishes_the_plain_row_when_superseded_generations_claim_its_path() {
     let paths = source_asset_paths_with_indexes(
         &rows,
         &eds_export::SourceRows::new(&[], None),
+        &BTreeSet::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),

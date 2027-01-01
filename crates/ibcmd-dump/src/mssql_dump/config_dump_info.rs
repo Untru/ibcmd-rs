@@ -929,7 +929,9 @@ fn add_configuration_group_references(
 /// The index is already built from the canonical root-envelope decoder by the
 /// time this runs, so scanning it directly avoids re-decoding raw blob text
 /// (which this function has no access to anyway).
-fn configuration_top_level_reference(object_refs: &BTreeMap<String, String>) -> Option<&str> {
+pub(super) fn configuration_top_level_reference(
+    object_refs: &BTreeMap<String, String>,
+) -> Option<&str> {
     object_refs
         .values()
         .find(|reference| {

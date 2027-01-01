@@ -111,7 +111,10 @@ pub(super) fn build_body_owner_source_index_for_rows(
     index
 }
 
-pub(super) fn configuration_module_groups(file_names: &BTreeSet<String>) -> BTreeSet<String> {
+pub(super) fn configuration_module_groups(
+    file_names: &BTreeSet<String>,
+    metadata: &[MetadataTextRow],
+) -> BTreeSet<String> {
     let mut suffixes_by_id = BTreeMap::<&str, BTreeSet<&str>>::new();
     for file_name in file_names {
         let Ok(row_id) = ConfigRowId::parse(file_name) else {
@@ -129,6 +132,13 @@ pub(super) fn configuration_module_groups(file_names: &BTreeSet<String>) -> BTre
                 && is_configuration_module_group(metadata_id, suffixes)
         })
         .map(|(metadata_id, _)| metadata_id.to_string())
+        // Sparse configurations and extensions can store just one body
+        // under the embedded header, without any application modules.
+        .chain(
+            metadata
+                .iter()
+                .filter_map(|row| super::parse_configuration_header_uuid(&row.text)),
+        )
         .collect()
 }
 
@@ -1015,6 +1025,7 @@ fn is_superseded_generation_owner(owner: &str) -> bool {
 pub(super) fn source_asset_paths_with_indexes(
     rows: &[ConfigRow],
     sources: &SourceRows<'_>,
+    configuration_groups: &BTreeSet<String>,
     command_refs: &BTreeMap<String, String>,
     metadata_refs: &BTreeMap<String, MetadataCommandReference>,
     object_refs: &BTreeMap<String, String>,
@@ -1051,6 +1062,8 @@ pub(super) fn source_asset_paths_with_indexes(
     let metadata_texts = sources.texts;
     let eds_dirs = sources.owner_dirs();
 
+    let has_configuration =
+        super::config_dump_info::configuration_top_level_reference(object_refs).is_some();
     let mut paths = BTreeMap::new();
     for (metadata_id, suffixes) in suffixes_by_id {
         if file_names.contains(metadata_id) {
@@ -1106,6 +1119,14 @@ pub(super) fn source_asset_paths_with_indexes(
                 .expect("configuration command-interface route is registered");
             let suffix = route.suffix().trim_start_matches('.');
             if !is_configuration_group && !suffixes.contains(suffix) {
+                continue;
+            }
+            // A selection can lack the root. When present, use the same
+            // owners as dynamic discovery even if an unrelated body decodes.
+            if has_configuration
+                && !configuration_groups.contains(metadata_id)
+                && !super::config_dump_info::is_configuration_alias(metadata_id, object_refs)
+            {
                 continue;
             }
             let interface_id = format!("{metadata_id}.{suffix}");
