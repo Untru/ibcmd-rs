@@ -3101,6 +3101,62 @@ fn import_selected_with_report(source: &str, report: &Path, selected: &str) -> O
 }
 
 #[test]
+fn both_import_commands_remove_staging_after_crc_failure() {
+    let root = TempDir::new("import-crc");
+    let archive = root.path().join("bad.zip");
+    // Stored file "x" with one byte and a deliberately zero CRC in both headers.
+    let mut zip = [0u8; 32 + 47 + 22];
+    zip[..4].copy_from_slice(b"PK\x03\x04");
+    zip[4] = 20;
+    zip[18] = 1;
+    zip[22] = 1;
+    zip[26] = 1;
+    zip[30] = b'x';
+    let central = &mut zip[32..79];
+    central[..4].copy_from_slice(b"PK\x01\x02");
+    central[4] = 20;
+    central[6] = 20;
+    central[20] = 1;
+    central[24] = 1;
+    central[28] = 1;
+    central[46] = b'x';
+    let end = &mut zip[79..];
+    end[..4].copy_from_slice(b"PK\x05\x06");
+    end[8] = 1;
+    end[10] = 1;
+    end[12] = 47;
+    end[16] = 32;
+    fs::write(&archive, zip).unwrap();
+
+    let temp = TempDir::new("import-crc-staging");
+    for files in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        cmd.args(["infobase", "config", "import"]);
+        if files {
+            cmd.args(["files", "--db-name=b", "--partial"])
+                .arg(format!("--archive={}", archive.display()))
+                .arg("Catalogs/X/Ext/ManagerModule.bsl");
+        } else {
+            cmd.args(["-e", "Example", "--db-name=b"]).arg(&archive);
+        }
+        let output = cmd
+            .env("PATH", "")
+            .env_remove("IBCMD_DB_PSW")
+            .env("IBCMD_RS_REPORT_ISSUE", "0")
+            .env("IBCMD_RS_TELEMETRY", "0")
+            .env("TMPDIR", temp.path())
+            .env("TEMP", temp.path())
+            .env("TMP", temp.path())
+            .output()
+            .unwrap();
+        let error = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(FAILED), "{error}");
+        assert!(error.contains("CRC-32 mismatch"), "{error}");
+        assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+}
+
+#[test]
 fn import_files_report_preserves_the_archive_on_skip_and_failure() {
     let root = TempDir::new("import-files-zip-report");
     let archive = root.path().join("source.zip");

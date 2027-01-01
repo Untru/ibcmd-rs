@@ -14,7 +14,7 @@
 //! Larger archives use the single-disk ZIP64 extensions (APPNOTE 4.3.14–16,
 //! 4.5.3). Import safety limits apply equally to both formats.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -47,12 +47,13 @@ struct ImportLimits {
     unpacked_bytes: u64,
 }
 
-// Count explicit directories too. Cap expanded data independently of the
+// Count implicit and explicit directories. Cap expanded data independently of the
 // compression ratio so even highly repetitive XML has a fixed disk budget.
 // The writer stores incompressible files verbatim. Allow the full 16 GiB
 // plus both copies of every possible u16-length name, fixed headers (30+46),
 // maximum ZIP64 extras (20+28) and end records (56+20+22).
 const MAX_ENTRIES: u64 = 1_000_000;
+const MAX_PATH_DEPTH: usize = 64;
 const MAX_UNPACKED: u64 = 16 * 1024 * 1024 * 1024;
 const IMPORT_LIMITS: ImportLimits = ImportLimits {
     entries: MAX_ENTRIES,
@@ -431,15 +432,13 @@ pub(crate) fn extract_zip_to_directory(zip_path: &Path, dest_dir: &Path) -> Resu
         |relative, contents| {
             let target = dest_dir.join(relative);
             if let Some(decoded) = contents {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut file = fs::File::create(&target)
+                let mut file = fs::File::create_new(&target)
                     .with_context(|| format!("failed to create {}", target.display()))?;
                 std::io::copy(decoded, &mut file)
                     .with_context(|| format!("failed to extract {}", target.display()))?;
-            } else if !relative.as_os_str().is_empty() {
-                fs::create_dir_all(target)?;
+            } else {
+                fs::create_dir(&target)
+                    .with_context(|| format!("failed to create {}", target.display()))?;
             }
             Ok(())
         },
@@ -590,7 +589,7 @@ fn visit_zip(
 ) -> Result<usize> {
     let directory = read_directory(source, limits)?;
     let cd_end = directory.end;
-    let mut seen_files = BTreeSet::new();
+    let mut paths = BTreeMap::new();
     let mut total_uncompressed = 0u64;
     let mut remaining_packed = directory.start;
     let mut extracted_files = 0usize;
@@ -598,6 +597,7 @@ fn visit_zip(
     let mut variable = Vec::new();
 
     for _ in 0..directory.entries {
+        let entry_offset = pos;
         ensure!(pos + 46 <= cd_end, "corrupted ZIP central directory entry");
         let header = &read_at::<46>(source, pos)?;
         ensure!(
@@ -642,17 +642,45 @@ fn visit_zip(
             "corrupted ZIP local file header for {}",
             relative.display()
         );
+        // Visit each directory once, before its children. Keep only digests
+        // and central offsets, even for a million long names.
+        let mut prefix = PathBuf::new();
+        let mut folded = Sha256::new();
+        for segment in &relative {
+            prefix.push(segment);
+            // Also catch trailing dots and spaces ignored by Win32.
+            let name = segment.to_string_lossy();
+            let name = name.trim_end_matches(['.', ' ']);
+            folded.update(name.to_lowercase().to_uppercase().as_bytes());
+            folded.update(b"/");
+            let key = folded.clone().finalize();
+            let directory = is_dir || prefix != relative;
+            let spelling = directory.then(|| Sha256::digest(segment.as_encoded_bytes()));
+            if let Some(&(offset, previous)) = paths.get(&key) {
+                if directory && previous == spelling {
+                    continue;
+                }
+                let first = read_at::<46>(source, offset)?;
+                let mut name = vec![0; usize::from(read_u16(&first, 28)?)];
+                source.read_exact(&mut name)?;
+                bail!(
+                    "duplicate entry in ZIP archive: {} and {raw_name}",
+                    std::str::from_utf8(&name)?
+                );
+            }
+            ensure!(
+                (paths.len() as u64) < limits.entries,
+                "ZIP archive has too many entries including parent directories (limit {})",
+                limits.entries
+            );
+            paths.insert(key, (entry_offset, spelling));
+            if directory {
+                visit(&prefix, None)?;
+            }
+        }
         if is_dir {
-            visit(&relative, None)?;
             continue;
         }
-        // Bound duplicate tracking even for a million very long names.
-        // A digest collision also fails closed.
-        ensure!(
-            seen_files.insert(Sha256::digest(relative.as_os_str().as_encoded_bytes())),
-            "duplicate entry in ZIP archive: {}",
-            relative.display()
-        );
         total_uncompressed = total_uncompressed
             .checked_add(uncompressed_size)
             .filter(|sum| *sum <= limits.unpacked_bytes)
@@ -754,6 +782,7 @@ fn sanitize_zip_entry_path(raw: &str, ext_attr: u32) -> Result<(PathBuf, bool)> 
         return Ok((PathBuf::new(), true));
     }
     let mut relative = PathBuf::new();
+    let mut depth = 0;
     for segment in trimmed.split('/') {
         if segment.is_empty() || segment == "." {
             continue;
@@ -765,6 +794,11 @@ fn sanitize_zip_entry_path(raw: &str, ext_attr: u32) -> Result<(PathBuf, bool)> 
         ensure!(
             !segment.contains(':'),
             "drive-prefixed path in ZIP archive is not allowed: {raw}"
+        );
+        depth += 1;
+        ensure!(
+            depth <= MAX_PATH_DEPTH,
+            "ZIP entry exceeds path depth limit ({MAX_PATH_DEPTH}): {raw}"
         );
         relative.push(segment);
     }
@@ -904,6 +938,76 @@ mod tests {
         .unwrap();
         let err = scan(&bytes, IMPORT_LIMITS).unwrap_err();
         assert!(err.to_string().contains("duplicate entry in ZIP archive"));
+    }
+
+    #[test]
+    fn collisions_name_both_entries_even_for_implicit_directories() {
+        for (first, second) in [
+            ("dir/Файл", "dir/файл"),
+            ("dir/x", "dir/X. "),
+            ("dir/Σ", "dir/ς"),
+            ("Dir/a", "dir/b"),
+            ("Dir/", "dir/"),
+            ("dir", "dir/file"),
+        ] {
+            let (bytes, _) = build_zip(
+                [first, second]
+                    .map(|name| Ok((name.into(), (!name.ends_with('/')).then(Vec::new)))),
+            )
+            .unwrap();
+            let error = scan(&bytes, IMPORT_LIMITS).unwrap_err().to_string();
+            assert!(error.contains(first) && error.contains(second), "{error}");
+        }
+    }
+
+    #[test]
+    fn extraction_never_truncates_an_existing_file() {
+        let root = PrivateTempDir::new("zip-existing").unwrap();
+        let archive = root.path().join("input.zip");
+        let target = root.path().join("a");
+        fs::write(&target, b"keep").unwrap();
+        let (bytes, _) = build_zip([Ok(("a".into(), Some(vec![])))]).unwrap();
+        fs::write(&archive, bytes).unwrap();
+        assert!(extract_zip_to_directory(&archive, root.path()).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn implicit_parents_count_once_and_depth_is_bounded() {
+        let (bytes, _) = build_zip([
+            Ok(("a/b/x".into(), Some(vec![]))),
+            Ok(("a/b/y".into(), Some(vec![]))),
+            Ok(("a/b/".into(), None)),
+        ])
+        .unwrap();
+        let mut limits = IMPORT_LIMITS;
+        limits.entries = 4;
+        assert_eq!(scan(&bytes, limits).unwrap(), 2);
+        limits.entries = 3;
+        let err = scan(&bytes, limits).unwrap_err();
+        assert!(err.to_string().contains("too many entries"));
+
+        for depth in [64, 65] {
+            let name = format!("{}x", "d/".repeat(depth - 1));
+            let (bytes, _) = build_zip([Ok((name, Some(vec![])))]).unwrap();
+            assert_eq!(scan(&bytes, IMPORT_LIMITS).is_ok(), depth == 64);
+        }
+    }
+
+    #[test]
+    fn overlapping_payloads_cannot_exceed_the_data_region() {
+        // Twelve distinct names share one stored payload. Each fits alone,
+        // but 12 * 3 bytes exceed the 30 + 1 + 3 bytes before the directory.
+        let (mut bytes, _) = build_zip([Ok(("a".into(), Some(b"abc".to_vec())))]).unwrap();
+        let mut header = bytes[34..81].to_vec();
+        bytes.truncate(34);
+        for name in b'a'..=b'l' {
+            header[46] = name;
+            bytes.extend_from_slice(&header);
+        }
+        write_directory_end(&mut bytes, 12, 12 * 47, 34, false);
+        let err = scan(&bytes, IMPORT_LIMITS).unwrap_err();
+        assert_eq!(err.to_string(), "ZIP payloads exceed archive data region");
     }
 
     #[test]
@@ -1139,6 +1243,21 @@ mod tests {
 
         bytes[35] = 4; // inconsistent local uncompressed size
         assert!(scan(&bytes, IMPORT_LIMITS).is_err());
+
+        // A streaming writer leaves placeholders and appends a ZIP64 descriptor.
+        bytes[6] |= 8;
+        bytes[14..18].fill(0);
+        bytes[35..51].fill(0);
+        let mut central = bytes[54..129].to_vec();
+        central[8] |= 8;
+        bytes.truncate(54);
+        push_u32(&mut bytes, 0x0807_4b50);
+        push_u32(&mut bytes, crc32_of(b"abc"));
+        push_u64(&mut bytes, 3);
+        push_u64(&mut bytes, 3);
+        bytes.extend_from_slice(&central);
+        write_directory_end(&mut bytes, 1, 75, 54 + 24, true);
+        assert_eq!(scan(&bytes, IMPORT_LIMITS).unwrap(), 1);
     }
 
     #[test]
