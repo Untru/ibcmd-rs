@@ -83,6 +83,53 @@ fn a_supplier_list_rename_rebuilds_the_cf_tree() -> Result<()> {
 }
 
 #[test]
+fn an_incremental_cf_update_keeps_the_missing_supplier_warning() -> Result<()> {
+    let dir = common::temp_dir("cf-update-missing-supplier");
+    let mut rows = Rows::load(&dir);
+    let other = "22222222-2222-4222-8222-222222222222";
+    let vendors = vendor_rows(CONFIG, &rows.0[CONFIG], b"present")?;
+    let list = vendors[0].0.clone();
+    rows.0.extend(vendors);
+    let suppliers = format!(
+        r#"{{6,0,2,{VENDOR},0,{CONFIG},"1","A","First",0,{other},0,{CONFIG},"1","B","Second",0,1,0}}"#
+    );
+    rows.insert(&list, suppliers.as_bytes())?;
+    let interface = "00000000-0000-0000-0000-000000000002.a";
+    rows.insert(interface, br#"{7,1,1,{0},{0,{0,{"B",1},0}},0,0,0,0,0}"#)?;
+    rows.pair(&dir, interface, b"{7,0,0,0,0,0,0}")?;
+    let tree = dir.join("tree");
+    for (name, flag) in [("old.cf", "--index"), ("new.cf", "--update")] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(dir.join(name))
+            .arg(&tree)
+            .arg(flag)
+            .output()?;
+        let warning = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{warning}");
+        assert!(
+            warning.lines().any(|line| {
+                line.contains("unresolved_parent_configurations")
+                    && line.contains(&list)
+                    && line.contains("Second.cf")
+                    && !line.contains("First.cf")
+            }),
+            "{warning}"
+        );
+        if flag == "--update" {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(report["update"]["mode"], "incremental", "{report}");
+            assert!(!tree.join("Ext/CommandInterface.xml").exists());
+        }
+        assert_eq!(
+            fs::read(tree.join("Ext/ParentConfigurations/First.cf"))?,
+            b"present"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn sync_removes_only_the_renamed_supplier_from_an_existing_tree() -> Result<()> {
     let dir = common::temp_dir("sync-multi-vendor");
     let mut rows = Rows::load(&dir);

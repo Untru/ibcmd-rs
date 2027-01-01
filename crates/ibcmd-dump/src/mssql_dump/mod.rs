@@ -2915,6 +2915,12 @@ pub fn export_verified_ordinary_cf_entries_to_source(
     Ok((report, paths))
 }
 
+struct CfUpdateInputs<'a> {
+    changed: &'a BTreeSet<String>,
+    predefined: Vec<ConfigRow>,
+    supplier_ids: Vec<String>,
+}
+
 #[derive(Clone, Copy)]
 enum SourceOrigin<'a> {
     FullInfobase,
@@ -2922,9 +2928,9 @@ enum SourceOrigin<'a> {
     Infobase,
     FullCf,
     VerifiedCf(&'a VerifiedOrdinaryCf),
-    /// All descriptors and changed bodies of a main CF. Retained list
-    /// candidates are index inputs only, outside the render inventory.
-    CfUpdate(&'a [ConfigRow]),
+    /// Descriptors, changed bodies and supplier lists. Unchanged supplier
+    /// payloads stay out of the render, but their names remain available.
+    CfUpdate(&'a CfUpdateInputs<'a>),
     /// Detached CF entries or a standalone CFE.
     Standalone,
     External(&'a ForeignReferences),
@@ -3294,6 +3300,9 @@ pub fn export_cf_update_to_source(
     scratch: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
+    use ibcmd_compiler_families::compiler::families::assets::{
+        ConfigRowId, SourceAssetRegistry, SourceAssetRole,
+    };
     use ibcmd_metadata_model::metadata_model::{
         export::names::predefined_suffix, index::ROOT_COLLECTIONS,
     };
@@ -3314,16 +3323,38 @@ pub fn export_cf_update_to_source(
         .iter()
         .filter_map(|(_, kind)| predefined_suffix(kind))
         .collect::<BTreeSet<_>>();
+    let list = SourceAssetRegistry
+        .route("Configuration", SourceAssetRole::ParentConfigurations)
+        .expect("registered configuration supplier list");
+    // As in full discovery, a descriptor of its own disqualifies a
+    // configuration group. Do not render unrelated, unchanged bodies.
+    let mut list_owners = entries
+        .iter()
+        .filter_map(|(name, _)| name.strip_suffix(list.suffix()))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    for (name, _) in &entries {
+        list_owners.remove(name);
+    }
     let mut subset = Vec::new();
-    let mut retained = Vec::new();
+    let mut retained = CfUpdateInputs {
+        changed,
+        predefined: Vec::new(),
+        supplier_ids: Vec::new(),
+    };
     for (name, payload) in entries {
         if !name.contains('.') || changed.contains(&name) {
             subset.push((name, payload));
-        } else if name
-            .split_once('.')
-            .is_some_and(|(_, suffix)| suffixes.contains(suffix))
-        {
-            retained.push(packed_config_row(name, payload)?);
+        } else if let Some((_, suffix)) = name.split_once('.') {
+            if is_uuid_like_ascii(suffix.as_bytes()) && !cf_dynamic_alias(&name) {
+                retained.supplier_ids.push(name);
+            } else if name.ends_with(list.suffix())
+                && ConfigRowId::parse(&name).is_ok_and(|id| list_owners.contains(id.owner()))
+            {
+                subset.push((name, payload));
+            } else if suffixes.contains(suffix) {
+                retained.predefined.push(packed_config_row(name, payload)?);
+            }
         }
     }
     export_packed_rows(
@@ -4297,7 +4328,7 @@ fn dump_table_rows_with_options_mode(
     };
     let configuration_module_groups =
         configuration_module_groups(&file_names_owned, metadata_texts);
-    let source_assets = source_asset_paths_with_indexes(
+    let mut source_assets = source_asset_paths_with_indexes(
         &rows,
         &sources,
         &configuration_module_groups,
@@ -4310,13 +4341,6 @@ fn dump_table_rows_with_options_mode(
         &template_refs,
         &subsystem_refs,
     );
-    // The reduced image contains only changed bodies. Resolve the list
-    // through its actual route, since unrelated objects can also own .4.
-    if matches!(source, SourceOrigin::CfUpdate(_))
-        && !source_assets::parent_configuration_list_ids(&source_assets).is_empty()
-    {
-        return Err(FullCfExportRequired("a supplier list changed").into());
-    }
     let source_asset_diagnostics = build_form_owner_resolution_diagnostics_from_texts(
         metadata_texts,
         verified_cf.map(|verified| &verified.common_forms),
@@ -4325,6 +4349,33 @@ fn dump_table_rows_with_options_mode(
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
+    let lists = source_assets::parent_configuration_list_ids(&source_assets);
+    if !lists.is_empty() {
+        let mut names = rows_by_file_name.keys().copied().collect::<BTreeSet<_>>();
+        if let SourceOrigin::CfUpdate(inputs) = source {
+            if lists.iter().any(|id| inputs.changed.contains(id)) {
+                return Err(FullCfExportRequired("a supplier list changed").into());
+            }
+            names.extend(inputs.supplier_ids.iter().map(String::as_str));
+        }
+        let list_texts = lists
+            .into_iter()
+            .filter_map(|id| {
+                let bytes = rows_by_file_name.get(id.as_str())?.binary_bytes().ok()?;
+                Some((id, source_assets::inflated_row_text(&bytes)?))
+            })
+            .collect();
+        source_assets::insert_parent_configuration_assets(
+            &mut source_assets,
+            &list_texts,
+            &names,
+            metadata_texts,
+        );
+        // Retained names prove presence, but this render owes no vendor files.
+        if matches!(source, SourceOrigin::CfUpdate(_)) {
+            source_assets.retain(|id, _| file_names_owned.contains(id));
+        }
+    }
     let mut source_asset_discovery_misses = source_asset_discovery_misses(
         &sources,
         &file_names_owned.iter().map(String::as_str).collect(),
@@ -4377,7 +4428,8 @@ fn dump_table_rows_with_options_mode(
         refs
     };
     let (list_inputs, needs_predefined_item_refs) = match source {
-        SourceOrigin::CfUpdate(retained) => {
+        SourceOrigin::CfUpdate(inputs) => {
+            let retained = inputs.predefined.as_slice();
             if !predefined_data_body_file_names(&body_owners).is_disjoint(&file_names_owned) {
                 return Err(FullCfExportRequired("a predefined item list changed").into());
             }
@@ -4449,7 +4501,6 @@ fn dump_table_rows_with_options_mode(
     // A path claimed by two storage entries is a refusal about those entries,
     // not about the export: both are withheld and named, and everything that
     // claims its path alone is still produced.
-    let mut source_assets = source_assets;
     let mut source_asset_diagnostics = source_asset_diagnostics;
     for (file_name, message) in
         colliding_source_asset_paths(&source_assets, &source_asset_diagnostics)

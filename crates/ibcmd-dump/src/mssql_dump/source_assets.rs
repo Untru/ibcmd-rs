@@ -1160,17 +1160,6 @@ pub(super) fn source_asset_paths_with_indexes(
             }
         }
     }
-    let list_texts = parent_configuration_list_ids(&paths)
-        .into_iter()
-        .filter_map(|list_id| {
-            let bytes = rows_by_file_name
-                .get(list_id.as_str())?
-                .binary_bytes()
-                .ok()?;
-            Some((list_id, inflated_row_text(&bytes)?))
-        })
-        .collect::<BTreeMap<_, _>>();
-    insert_parent_configuration_assets(&mut paths, &list_texts, &file_names, metadata_texts);
     let discoveries = parallel::install(|| {
         metadata_texts
             .par_iter()
