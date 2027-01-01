@@ -24413,6 +24413,10 @@ fn shared_owner_revisions_index_the_generated_types_of_the_actual_owner() {
         ("20", 21, 5, "EnumRef", 1),
         ("19", 18, 3, "ReportObject", 2),
         ("20", 19, 3, "ReportObject", 2),
+        ("21", 20, 3, "ReportObject", 2),
+        ("21", 29, 15, "AccountingRegisterRecord", 7),
+        ("21", 30, 15, "AccountingRegisterRecord", 7),
+        ("21", 33, 15, "CalculationRegisterRecord", 7),
         ("20", 29, 15, "AccountingRegisterRecord", 7),
     ] {
         let mut owner = vec![tag.to_owned()];
@@ -24428,6 +24432,42 @@ fn shared_owner_revisions_index_the_generated_types_of_the_actual_owner() {
         assert_eq!(entries.len(), count, "{tag} {first_type}");
         assert_eq!(entries[0].reference, format!("cfg:{first_type}.Sample"));
         assert_eq!(entries[0].type_id, owner[1]);
+        if first_type == "ReportObject" {
+            assert_eq!(entries[1].reference, "cfg:ReportManager.Sample");
+            assert_eq!(entries[1].type_id, owner[12]);
+            assert_eq!(row.kind.as_deref(), Some("Report"));
+        }
+    }
+}
+
+#[test]
+fn unknown_owner_shapes_cannot_borrow_generated_type_names() {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let header = format!(
+        r#"{{0,{{3,{{1,0,{uuid}}},"Sample",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}}}"#
+    );
+    for (tag, arity, position) in [
+        ("21", 19, 3),
+        ("21", 20, 4),
+        ("21", 31, 15),
+        ("21", 33, 3),
+        ("22", 30, 16),
+        ("19", 20, 4),
+        ("30", 48, 1),
+        ("33", 59, 1),
+        ("37", 49, 9),
+        ("0", 9, 3),
+    ] {
+        let mut owner = vec![tag.to_owned()];
+        owner.extend((1..arity).map(|i| format!("22222222-2222-4222-8222-{i:012}")));
+        owner[position] = header.clone();
+        if tag == "22" {
+            owner[1] = "0".into();
+        }
+        let row =
+            metadata_text_row_from_text(uuid, format!("{{1,{{{}}},0}}", owner.join(","))).unwrap();
+        let entries = parse_indexed_generated_types_from_text(&row).unwrap();
+        assert!(entries.is_empty(), "{tag}/{arity}/{position}: {entries:?}");
     }
 }
 
@@ -24493,12 +24533,7 @@ fn revision_16_data_processor_generated_types_require_the_complete_record() {
         let entries =
             parse_generated_type_entries_from_blob(&deflate_for_test(text.as_bytes()), uuid)
                 .unwrap();
-        assert!(
-            entries
-                .iter()
-                .all(|(_, reference)| !reference.starts_with("cfg:DataProcessor")),
-            "{count}-field record incorrectly indexed as a data processor: {entries:?}",
-        );
+        assert!(entries.is_empty(), "{count}-field record: {entries:?}");
     }
 }
 

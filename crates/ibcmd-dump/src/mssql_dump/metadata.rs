@@ -641,6 +641,16 @@ fn classify_object_fields(
     {
         return Some(family);
     }
+    if header_index.is_some()
+        && let Some(family) =
+            ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
+                code,
+                fields.len(),
+                header_index,
+            )
+    {
+        return Some(family);
+    }
     match code {
         ibcmd_schema::interface::InterfaceLayout::RECORD_CODE
             if header_index == Some(ibcmd_schema::interface::InterfaceLayout::HEADER) =>
@@ -767,23 +777,6 @@ fn classify_object_fields(
         }
         16 => Some(("Constant", "Constants")),
         17 => Some(("DataProcessor", "DataProcessors")),
-        // Older owners share numeric codes with other families. Only the
-        // complete schema shape and matching object header select a reader.
-        18 | 19 | 25 | 29 | 31..=33 | 35
-            if header_index.is_some()
-                && ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
-                    code,
-                    fields.len(),
-                    header_index,
-                )
-                .is_some() =>
-        {
-            ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
-                code,
-                fields.len(),
-                header_index,
-            )
-        }
         19 => Some(("Report", "Reports")),
         20 if header_index == Some(5) => Some(("Enum", "Enums")),
         20 if header_index == Some(3) => Some(("Report", "Reports")),
@@ -793,33 +786,12 @@ fn classify_object_fields(
             ibcmd_format_schema::subsystem::KIND,
             ibcmd_format_schema::subsystem::SOURCE_FOLDER,
         )),
-        21 if is_code21_accounting_register_fields(fields, uuid) => {
-            Some(("AccountingRegister", "AccountingRegisters"))
-        }
-        21 => Some(("CalculationRegister", "CalculationRegisters")),
-        22 if field_is_unsigned_integer(fields.get(1)) => {
-            Some(("AccountingRegister", "AccountingRegisters"))
-        }
         26 => Some(("DocumentJournal", "DocumentJournals")),
         28 => Some(("AccumulationRegister", "AccumulationRegisters")),
         30 => Some(("BusinessProcess", "BusinessProcesses")),
         32 => Some(("ChartOfAccounts", "ChartsOfAccounts")),
         33 if header_index == Some(1) => Some(("Task", "Tasks")),
         33 => Some(("InformationRegister", "InformationRegisters")),
-        34 | 37
-            if ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
-                code,
-                fields.len(),
-                header_index,
-            )
-            .is_some() =>
-        {
-            ibcmd_format_schema::basic_db_object::owner_kind_and_folder_with_header(
-                code,
-                fields.len(),
-                header_index,
-            )
-        }
         34 => Some(("ChartOfCharacteristicTypes", "ChartsOfCharacteristicTypes")),
         35 => Some(("ChartOfCalculationTypes", "ChartsOfCalculationTypes")),
         36 | 37 => Some(("ExchangePlan", "ExchangePlans")),
@@ -827,33 +799,6 @@ fn classify_object_fields(
         46 | 47 | 52..=57 => Some(("Catalog", "Catalogs")),
         _ => None,
     }
-}
-
-pub(super) fn is_code21_accounting_register_fields(fields: &[&str], uuid: &str) -> bool {
-    if fields.first().map(|field| field.trim()) != Some("21") {
-        return false;
-    }
-    let Some(header_index) = metadata_header_field_index(fields, uuid) else {
-        return false;
-    };
-
-    field_is_unsigned_integer(fields.get(header_index + 1))
-        && field_is_unsigned_integer(fields.get(header_index + 2))
-        && fields
-            .get(header_index + 3)
-            .copied()
-            .and_then(parse_uuid_field)
-            .is_some()
-        && fields
-            .get(header_index + 4)
-            .copied()
-            .and_then(parse_uuid_field)
-            .is_some()
-        && field_is_unsigned_integer(fields.get(header_index + 5))
-        && field_is_unsigned_integer(fields.get(header_index + 6))
-        && field_is_unsigned_integer(fields.get(header_index + 7))
-        && field_is_unsigned_integer(fields.get(header_index + 8))
-        && field_starts_with(fields.get(header_index + 9), "{")
 }
 
 /// Tags 3 and 4 also occur on enclosing records. Only the header

@@ -145,6 +145,8 @@ mod form_extension;
 pub use refs::constant_row_always_used;
 mod eds_export;
 mod forms;
+#[cfg(test)]
+mod generated_type_tests;
 pub use forms::{DeclaredFormType, declared_form_type_for_dependency_scan};
 pub mod help_audit;
 pub mod incremental;
@@ -11658,19 +11660,6 @@ enum MetadataChildFillValue {
     },
 }
 
-#[derive(Clone)]
-struct GeneratedTypeEntry {
-    name: String,
-    type_id: String,
-}
-
-impl From<owner_graph::DecodedGeneratedType> for GeneratedTypeEntry {
-    fn from(value: owner_graph::DecodedGeneratedType) -> Self {
-        let (name, _category, type_id, _value_id) = value.into_parts();
-        Self { name, type_id }
-    }
-}
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct HttpServiceUrlTemplateProperties {
     header: MetadataHeader,
@@ -11942,117 +11931,12 @@ fn parse_indexed_generated_types_from_text(
     row: &MetadataTextRow,
 ) -> Option<Vec<IndexedGeneratedType>> {
     let text = row.text.as_str();
-    let object_code = row.object_code?;
     let header = row.header.as_ref()?;
     let root_fields = split_1c_braced_fields(text, 0)?;
     let object_text = *root_fields.get(1)?;
     let fields = split_1c_braced_fields(object_text, 0)?;
-    let mut entries = Vec::new();
-    let header_index = metadata_header_field_index(&fields, &row.file_name);
-
-    // Historical owners keep their generated type pairs. The header position
-    // distinguishes shared revisions, e.g. Document and ExchangePlan at 37.
-    use ibcmd_format_schema::{
-        SlotAccounting, basic_db_object, basic_register, catalog,
-        chart_of_characteristic_types as chart, defined_type, document, enum_object, exchange_plan,
-    };
-    use ibcmd_schema::metadata_kind::{CATALOG_KIND, DOCUMENT_KIND};
-    let owner = header_index.and_then(|index| {
-        basic_db_object::owner_kind_and_folder_with_header(object_code, fields.len(), Some(index))
-    });
-    let schema_code = match owner {
-        Some((CATALOG_KIND, _)) => catalog::BASE.revision.revision_tag.parse().ok()?,
-        Some((DOCUMENT_KIND, _)) => document::BASE.revision.revision_tag.parse().ok()?,
-        Some((exchange_plan::KIND, _)) => exchange_plan::BASE.revision.revision_tag.parse().ok()?,
-        Some((chart::KIND, _)) => chart::BASE.revision.revision_tag.parse().ok()?,
-        Some((enum_object::KIND, _)) => enum_object::BASE.revision.revision_tag.parse().ok()?,
-        _ => basic_register::generated_type_code(object_code, fields.len(), header_index),
-    };
-    let defined_code = defined_type::BASE.revision.revision_tag.parse::<u32>().ok();
-    if Some(schema_code) == defined_code {
-        push_indexed_generated_type(
-            &mut entries,
-            &fields,
-            defined_type_slot(SlotAccounting::GeneratedTypeId(defined_type::KIND))?,
-            defined_type::KIND,
-            &header.name,
-            generated_type_dcs_policy(Some(defined_type::KIND)),
-        );
-    }
-    for schema in raw_generated_type_schemas() {
-        if schema.matches(schema_code, header_index, &fields) {
-            push_indexed_generated_type_slots(
-                &mut entries,
-                &fields,
-                schema.slots,
-                schema_code,
-                &header.name,
-            );
-        }
-    }
-
-    // Accounting revision 20 shares the type prefix of 21 but the numeric
-    // code of modern Enum and Report. Only the register header disambiguates it.
-    if object_code == 20
-        && matches!(
-            basic_register::owner_kind_and_folder(object_code, fields.len(), header_index),
-            Some((ibcmd_schema::metadata_kind::ACCOUNTING_REGISTER_KIND, _))
-        )
-    {
-        let start_index = ibcmd_format_schema::accounting_register::REV_21_SLOTS
-            .iter()
-            .position(|slot| {
-                matches!(
-                    slot,
-                    ibcmd_format_schema::SlotAccounting::GeneratedTypeId(_)
-                )
-            })?;
-        push_indexed_accounting_register_generated_type_entries(
-            &mut entries,
-            &fields,
-            start_index,
-            &header.name,
-        );
-    }
-    if object_code == 21 {
-        let register_kind = if is_code21_accounting_register_fields(&fields, &row.file_name) {
-            "AccountingRegister"
-        } else {
-            "CalculationRegister"
-        };
-        let start_index =
-            register_generated_type_start_index(register_kind, &fields, &row.file_name)?;
-        if register_kind == "AccountingRegister" {
-            push_indexed_accounting_register_generated_type_entries(
-                &mut entries,
-                &fields,
-                start_index,
-                &header.name,
-            );
-        } else {
-            match parse_exact_calculation_register_generated_types(&fields, header) {
-                Some(Some(generated_types)) => {
-                    entries.extend(indexed_generated_types_from_entries(&generated_types));
-                }
-                Some(None) => push_indexed_register_generated_type_entries(
-                    &mut entries,
-                    &fields,
-                    start_index,
-                    register_kind,
-                    &header.name,
-                ),
-                None => return Some(Vec::new()),
-            }
-        }
-    }
-    if object_code == 22 && header_index != Some(1) && field_is_unsigned_integer(fields.get(1)) {
-        push_indexed_accounting_register_generated_type_entries(
-            &mut entries,
-            &fields,
-            2,
-            &header.name,
-        );
-    }
+    let mut entries =
+        generated_types::index_owner(row, &root_fields, &fields, header).unwrap_or_default();
     push_indexed_tabular_section_generated_types(&mut entries, text, &header.name);
 
     Some(entries)
@@ -12198,495 +12082,116 @@ fn parse_indexed_recalculation_generated_types_from_text(
     (entries.len() == 3).then_some(entries)
 }
 
-#[derive(Clone, Copy)]
-struct RawGeneratedTypeSlot {
-    field_index: usize,
-    generated_type: &'static str,
-}
+mod generated_types {
+    //! The revision number belongs to an owner family. Only a matching layout
+    //! can give a type UUID its Designer name.
+    use super::{
+        IndexedGeneratedType, MetadataHeader, MetadataTextRow, generated_type_dcs_policy,
+        metadata_header_field_index, parse_information_register_non_zero_uuid, parse_uuid_field,
+        parse_wrapped_register_owner_header, push_indexed_generated_type,
+    };
+    use ibcmd_format_schema::{ObjectKind, SlotAccounting, generated_types as schema};
+    use std::collections::BTreeSet;
 
-#[derive(Clone, Copy)]
-enum RawGeneratedTypeCondition {
-    HeaderIndex(usize),
-    FieldCount(usize),
-    FieldPrefix(usize, &'static str),
-    FieldUuid(usize),
-    FieldUuidRange(usize, usize),
-}
-
-#[derive(Clone, Copy)]
-struct RawGeneratedTypeSchema {
-    object_codes: &'static [u32],
-    conditions: &'static [RawGeneratedTypeCondition],
-    slots: &'static [RawGeneratedTypeSlot],
-}
-
-impl RawGeneratedTypeSchema {
-    fn matches(self, object_code: u32, header_index: Option<usize>, fields: &[&str]) -> bool {
-        self.object_codes.contains(&object_code)
-            && self.conditions.iter().all(|condition| match *condition {
-                RawGeneratedTypeCondition::HeaderIndex(expected) => header_index == Some(expected),
-                RawGeneratedTypeCondition::FieldCount(expected) => fields.len() == expected,
-                RawGeneratedTypeCondition::FieldPrefix(index, prefix) => {
-                    field_starts_with(fields.get(index), prefix)
+    fn valid_pairs(
+        kind: ObjectKind,
+        slots: &[SlotAccounting],
+        fields: &[&str],
+        expected: &MetadataHeader,
+    ) -> bool {
+        use ObjectKind::*;
+        use SlotAccounting::*;
+        if kind == CalculationRegister {
+            let mut ids = BTreeSet::new();
+            for (slot, raw) in slots.iter().zip(fields) {
+                match slot {
+                    WrappedHeader => {
+                        let parsed = parse_wrapped_register_owner_header(raw);
+                        if parsed.as_ref() != Some(expected) {
+                            return false;
+                        }
+                    }
+                    GeneratedTypeId(_) | GeneratedValueId(_) => {
+                        let Some(id) = parse_information_register_non_zero_uuid(raw) else {
+                            return false;
+                        };
+                        if !ids.insert(id.to_ascii_lowercase()) {
+                            return false;
+                        }
+                    }
+                    _ if metadata_header_field_index(&[*raw], &expected.uuid).is_some() => {
+                        return false;
+                    }
+                    _ => {}
                 }
-                RawGeneratedTypeCondition::FieldUuid(index) => fields
-                    .get(index)
-                    .copied()
-                    .and_then(parse_uuid_field)
-                    .is_some(),
-                RawGeneratedTypeCondition::FieldUuidRange(start, count) => start
-                    .checked_add(count)
-                    .and_then(|end| fields.get(start..end))
-                    .is_some_and(|fields| {
-                        fields.iter().all(|field| parse_uuid_field(field).is_some())
-                    }),
-            })
-    }
-}
-
-const RAW_GENERATED_TYPE_SCHEMAS: &[RawGeneratedTypeSchema] = &[
-    RawGeneratedTypeSchema {
-        object_codes: &[6],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(7),
-            RawGeneratedTypeCondition::FieldUuidRange(1, 6),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "SequenceRecord",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "SequenceManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "SequenceRecordSet",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[16],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 2,
-                generated_type: "ConstantManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 4,
-                generated_type: "ConstantValueManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 13,
-                generated_type: "ConstantValueKey",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[30],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "BusinessProcessObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "BusinessProcessRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "BusinessProcessSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "BusinessProcessList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 11,
-                generated_type: "BusinessProcessManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 13,
-                generated_type: "BusinessProcessRoutePointRef",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[36, 37],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "ExchangePlanObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "ExchangePlanRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "ExchangePlanSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "ExchangePlanList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "ExchangePlanManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[40],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "DocumentObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "DocumentRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 26,
-                generated_type: "DocumentManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[17],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "DataProcessorObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "DataProcessorManager",
-            },
-        ],
-    },
-    // Revision 16 shares its discriminator with Constant. The schema owns
-    // both its complete shape and the generated type pair positions.
-    RawGeneratedTypeSchema {
-        object_codes: &[DataProcessorRevision16Layout::OBJECT_CODE],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(DataProcessorRevision16Layout::HEADER_INDEX),
-            RawGeneratedTypeCondition::FieldCount(DataProcessorRevision16Layout::FIELD_COUNT),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: DataProcessorRevision16Layout::OBJECT_TYPE_ID,
-                generated_type: "DataProcessorObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: DataProcessorRevision16Layout::MANAGER_TYPE_ID,
-                generated_type: "DataProcessorManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[19],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "ReportObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 12,
-                generated_type: "ReportManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[2],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(1),
-            RawGeneratedTypeCondition::FieldPrefix(1, "{0,"),
-        ],
-        slots: &[RawGeneratedTypeSlot {
-            field_index: 2,
-            generated_type: "SettingsStorageManager",
-        }],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[56, 57],
-        conditions: &[],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "CatalogObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "CatalogRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "CatalogSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "CatalogList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 34,
-                generated_type: "CatalogManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[20],
-        conditions: &[RawGeneratedTypeCondition::HeaderIndex(5)],
-        slots: &[RawGeneratedTypeSlot {
-            field_index: 1,
-            generated_type: "EnumRef",
-        }],
-    },
-    // The 8.5 report record: `20` with its header at index 3, the 8.3.27
-    // `19` record plus one appended member (`<AuxiliaryVariantForm>`), whose
-    // generated types sit where `19` puts them. An enum `20` keeps its header
-    // at index 5, which is what tells the two apart (`metadata_source_for_
-    // object_fields` reads the same distinction).
-    RawGeneratedTypeSchema {
-        object_codes: &[20],
-        conditions: &[RawGeneratedTypeCondition::HeaderIndex(3)],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "ReportObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 12,
-                generated_type: "ReportManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[28],
-        conditions: &[],
-        slots: &[RawGeneratedTypeSlot {
-            field_index: 9,
-            generated_type: "AccumulationRegisterRecordSet",
-        }],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[33],
-        conditions: &[
-            RawGeneratedTypeCondition::FieldUuid(1),
-            RawGeneratedTypeCondition::HeaderIndex(
-                ibcmd_format_schema::basic_register::INFORMATION_REGISTER_HEADER_INDEX,
-            ),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "InformationRegisterRecord",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "InformationRegisterManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "InformationRegisterSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "InformationRegisterList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "InformationRegisterRecordSet",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 11,
-                generated_type: "InformationRegisterRecordKey",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 13,
-                generated_type: "InformationRegisterRecordManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[33],
-        conditions: &[RawGeneratedTypeCondition::HeaderIndex(1)],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "TaskObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "TaskRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "TaskSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "TaskList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 11,
-                generated_type: "TaskManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[34],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(13),
-            RawGeneratedTypeCondition::FieldUuidRange(1, 12),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "ChartOfCharacteristicTypesObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "ChartOfCharacteristicTypesRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "ChartOfCharacteristicTypesSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "ChartOfCharacteristicTypesList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "Characteristic",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 11,
-                generated_type: "ChartOfCharacteristicTypesManager",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[35],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(1),
-            RawGeneratedTypeCondition::FieldUuidRange(2, 22),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 2,
-                generated_type: "ChartOfCalculationTypesObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 4,
-                generated_type: "ChartOfCalculationTypesRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 6,
-                generated_type: "ChartOfCalculationTypesSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 8,
-                generated_type: "ChartOfCalculationTypesList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 10,
-                generated_type: "ChartOfCalculationTypesManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 12,
-                generated_type: "DisplacingCalculationTypes",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 14,
-                generated_type: "DisplacingCalculationTypesRow",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 16,
-                generated_type: "BaseCalculationTypes",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 18,
-                generated_type: "BaseCalculationTypesRow",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 20,
-                generated_type: "LeadingCalculationTypes",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 22,
-                generated_type: "LeadingCalculationTypesRow",
-            },
-        ],
-    },
-    RawGeneratedTypeSchema {
-        object_codes: &[32],
-        conditions: &[
-            RawGeneratedTypeCondition::HeaderIndex(15),
-            RawGeneratedTypeCondition::FieldUuidRange(1, 14),
-        ],
-        slots: &[
-            RawGeneratedTypeSlot {
-                field_index: 1,
-                generated_type: "ChartOfAccountsObject",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 3,
-                generated_type: "ChartOfAccountsRef",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 5,
-                generated_type: "ChartOfAccountsSelection",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 7,
-                generated_type: "ChartOfAccountsList",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 9,
-                generated_type: "ChartOfAccountsManager",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 11,
-                generated_type: "ChartOfAccountsExtDimensionTypes",
-            },
-            RawGeneratedTypeSlot {
-                field_index: 13,
-                generated_type: "ChartOfAccountsExtDimensionTypesRow",
-            },
-        ],
-    },
-];
-
-fn raw_generated_type_schemas() -> &'static [RawGeneratedTypeSchema] {
-    RAW_GENERATED_TYPE_SCHEMAS
-}
-
-fn push_indexed_generated_type_slots(
-    entries: &mut Vec<IndexedGeneratedType>,
-    fields: &[&str],
-    slots: &[RawGeneratedTypeSlot],
-    object_code: u32,
-    name: &str,
-) {
-    for slot in slots {
-        push_indexed_generated_type(
-            entries,
-            fields,
-            slot.field_index,
-            slot.generated_type,
-            name,
-            raw_generated_type_dcs_policy(object_code, slot.field_index),
+            }
+        }
+        let check_all = matches!(
+            kind,
+            Sequence | ChartOfAccounts | ChartOfCalculationTypes | ChartOfCharacteristicTypes
         );
+        slots.iter().zip(fields).all(|(slot, raw)| match slot {
+            GeneratedTypeId(_) | GeneratedValueId(_) if check_all => {
+                parse_uuid_field(raw).is_some()
+            }
+            GeneratedTypeId("Record") if kind == InformationRegister => {
+                parse_uuid_field(raw).is_some()
+            }
+            ConstDefault(value) if kind == AccountingRegister => raw.trim() == *value,
+            WrappedHeader if kind == SettingsStorage => {
+                parse_wrapped_register_owner_header(raw).as_ref() == Some(expected)
+            }
+            _ => true,
+        })
+    }
+
+    pub(super) fn index_owner(
+        row: &MetadataTextRow,
+        root: &[&str],
+        fields: &[&str],
+        header: &MetadataHeader,
+    ) -> Option<Vec<IndexedGeneratedType>> {
+        let code = row.object_code?;
+        let position = metadata_header_field_index(fields, &row.file_name);
+        let mut entries = Vec::new();
+        let tag = fields.first()?.trim();
+        let (owner, slots) = if let Some(index) = position {
+            if tag.parse::<u32>().ok()? != code {
+                return None;
+            }
+            schema::layout(tag, fields.len(), index).or_else(|| {
+                schema::partial_layout(
+                    row.kind.as_deref()?,
+                    tag,
+                    fields.len(),
+                    index,
+                    matches!(root, [_, _]),
+                )
+            })?
+        } else {
+            schema::detached_processor(row.kind.as_deref()?, root.first()?.trim(), code, fields)?
+        };
+        if !valid_pairs(owner.kind, slots, fields, header) {
+            return None;
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            let SlotAccounting::GeneratedTypeId(category) = *slot else {
+                continue;
+            };
+            if !owner.indexes(category) {
+                continue;
+            }
+            let produced = owner.types.iter().find(|p| p.category == category)?;
+            push_indexed_generated_type(
+                &mut entries,
+                fields,
+                index,
+                produced.designer_type_prefix,
+                &header.name,
+                generated_type_dcs_policy(Some(category)),
+            );
+        }
+        Some(entries)
     }
 }
 
@@ -12843,13 +12348,6 @@ fn generated_type_dcs_policy(category: Option<&str>) -> GeneratedTypeDcsPolicy {
     }
 }
 
-fn raw_generated_type_dcs_policy(object_code: u32, field_index: usize) -> GeneratedTypeDcsPolicy {
-    match (object_code, field_index) {
-        (34, 9) => GeneratedTypeDcsPolicy::TypeSet,
-        _ => GeneratedTypeDcsPolicy::Type,
-    }
-}
-
 fn xml_attribute_value_ns(
     reader: &NsReader<&[u8]>,
     event: &quick_xml::events::BytesStart<'_>,
@@ -12884,56 +12382,6 @@ fn push_indexed_generated_type(
             reference: format!("cfg:{generated_type}.{name}"),
             dcs_policy,
         });
-    }
-}
-
-fn push_indexed_register_generated_type_entries(
-    entries: &mut Vec<IndexedGeneratedType>,
-    fields: &[&str],
-    start_index: usize,
-    type_prefix: &str,
-    name: &str,
-) {
-    for (offset, suffix) in register_generated_type_suffixes() {
-        push_indexed_generated_type(
-            entries,
-            fields,
-            start_index + offset,
-            &format!("{type_prefix}{suffix}"),
-            name,
-            GeneratedTypeDcsPolicy::Type,
-        );
-    }
-}
-
-fn indexed_generated_types_from_entries(
-    entries: &[GeneratedTypeEntry],
-) -> Vec<IndexedGeneratedType> {
-    entries
-        .iter()
-        .map(|entry| IndexedGeneratedType {
-            type_id: entry.type_id.clone(),
-            reference: format!("cfg:{}", entry.name),
-            dcs_policy: GeneratedTypeDcsPolicy::Type,
-        })
-        .collect()
-}
-
-fn push_indexed_accounting_register_generated_type_entries(
-    entries: &mut Vec<IndexedGeneratedType>,
-    fields: &[&str],
-    start_index: usize,
-    name: &str,
-) {
-    for (offset, suffix, _) in accounting_register_generated_type_slots() {
-        push_indexed_generated_type(
-            entries,
-            fields,
-            start_index + offset,
-            &format!("AccountingRegister{suffix}"),
-            name,
-            GeneratedTypeDcsPolicy::Type,
-        );
     }
 }
 
@@ -13196,12 +12644,6 @@ fn enclosing_counted_block_start(text: &str, content_start: usize) -> Option<usi
 fn field_starts_with(field: Option<&&str>, prefix: &str) -> bool {
     field
         .map(|value| value.trim_start().starts_with(prefix))
-        .unwrap_or(false)
-}
-
-fn field_is_unsigned_integer(field: Option<&&str>) -> bool {
-    field
-        .map(|value| value.trim().chars().all(|ch| ch.is_ascii_digit()))
         .unwrap_or(false)
 }
 
@@ -13940,37 +13382,6 @@ fn parse_wrapped_register_owner_header(value: &str) -> Option<MetadataHeader> {
     parse_information_register_owner_header(wrapper.get(1)?)
 }
 
-fn validate_exact_wrapped_register_owner_layout(
-    fields: &[&str],
-    expected_header: &MetadataHeader,
-    expected_code: &str,
-    expected_field_count: usize,
-    expected_header_index: usize,
-) -> Option<bool> {
-    if fields.first().map(|field| field.trim()) != Some(expected_code)
-        || fields.len() != expected_field_count
-    {
-        return Some(false);
-    }
-
-    let parsed_header = parse_wrapped_register_owner_header(fields.get(expected_header_index)?)?;
-    let mut matching_header_indexes = fields.iter().enumerate().filter_map(|(index, field)| {
-        (metadata_header_field_index(&[*field], &expected_header.uuid) == Some(0)).then_some(index)
-    });
-    if matching_header_indexes.next() != Some(expected_header_index)
-        || matching_header_indexes.next().is_some()
-        || !parsed_header
-            .uuid
-            .eq_ignore_ascii_case(&expected_header.uuid)
-        || parsed_header.name != expected_header.name
-        || parsed_header.synonyms != expected_header.synonyms
-        || parsed_header.comment != expected_header.comment
-    {
-        return None;
-    }
-    Some(true)
-}
-
 fn unique_case_insensitive_object_reference<'a>(
     uuid: &str,
     object_refs: &'a BTreeMap<String, String>,
@@ -13980,73 +13391,6 @@ fn unique_case_insensitive_object_reference<'a>(
         .filter(|(candidate, _)| candidate.eq_ignore_ascii_case(uuid));
     let (_, reference) = matches.next()?;
     matches.next().is_none().then_some(reference.as_str())
-}
-
-const CALCULATION_REGISTER_GENERATED_TYPE_SLOTS: &[(usize, usize, &str, &str)] = &[
-    (1, 2, "CalculationRegisterRecord", "Record"),
-    (3, 4, "CalculationRegisterManager", "Manager"),
-    (5, 6, "CalculationRegisterSelection", "Selection"),
-    (7, 8, "CalculationRegisterList", "List"),
-    (9, 10, "CalculationRegisterRecordSet", "RecordSet"),
-    (11, 12, "CalculationRegisterRecordKey", "RecordKey"),
-    (13, 14, "RecalculationsManager", "Recalcs"),
-];
-
-fn parse_exact_calculation_register_generated_types(
-    fields: &[&str],
-    expected_header: &MetadataHeader,
-) -> Option<Option<Vec<GeneratedTypeEntry>>> {
-    if !validate_exact_wrapped_register_owner_layout(fields, expected_header, "21", 33, 15)? {
-        return Some(None);
-    }
-
-    let mut ids = BTreeSet::new();
-    let mut entries = Vec::with_capacity(CALCULATION_REGISTER_GENERATED_TYPE_SLOTS.len());
-    for (type_index, value_index, name, _category) in CALCULATION_REGISTER_GENERATED_TYPE_SLOTS {
-        let type_id = parse_information_register_non_zero_uuid(fields.get(*type_index)?)?;
-        let value_id = parse_information_register_non_zero_uuid(fields.get(*value_index)?)?;
-        if !ids.insert(type_id.to_ascii_lowercase()) || !ids.insert(value_id.to_ascii_lowercase()) {
-            return None;
-        }
-        entries.push(GeneratedTypeEntry {
-            name: format!("{name}.{}", expected_header.name),
-            type_id,
-        });
-    }
-
-    Some(Some(entries))
-}
-
-fn register_generated_type_start_index(kind: &str, fields: &[&str], uuid: &str) -> Option<usize> {
-    match kind {
-        "AccountingRegister" if is_code21_accounting_register_fields(fields, uuid) => Some(1),
-        "AccountingRegister" => Some(2),
-        "AccumulationRegister" | "CalculationRegister" => Some(1),
-        _ => None,
-    }
-}
-
-fn register_generated_type_suffixes() -> &'static [(usize, &'static str)] {
-    &[
-        (0, "Object"),
-        (2, "Manager"),
-        (4, "Selection"),
-        (6, "List"),
-        (8, "RecordSet"),
-        (10, "RecordKey"),
-    ]
-}
-
-fn accounting_register_generated_type_slots() -> &'static [(usize, &'static str, &'static str)] {
-    &[
-        (0, "Record", "Record"),
-        (2, "ExtDimensions", "ExtDimensions"),
-        (4, "RecordSet", "RecordSet"),
-        (6, "RecordKey", "RecordKey"),
-        (8, "Selection", "Selection"),
-        (10, "List", "List"),
-        (12, "Manager", "Manager"),
-    ]
 }
 
 fn register_child_object_tag(kind: &str, text: &str, marker_start: usize) -> Option<&'static str> {

@@ -61,6 +61,7 @@ pub mod form_v85_slots;
 pub mod form_xml_order;
 pub mod functional_option;
 pub mod functional_options_parameter;
+pub mod generated_types;
 pub mod http_service;
 pub mod information_register;
 pub mod integration_service;
