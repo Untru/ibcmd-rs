@@ -729,3 +729,144 @@ fn overlay_refuses_a_foreign_owner_or_service_payload_before_editing() -> Result
     }
     Ok(())
 }
+
+fn patch_plain(body: &str, xml: &str) -> Result<String> {
+    let stored = deflate_raw(body.as_bytes())?;
+    let packed =
+        pack_form_body_blob_from_form_xml_through(&stored, xml.as_bytes(), None, None, None)?;
+    Ok(String::from_utf8(inflate_raw(&packed.blob)?)?)
+}
+
+/// Wrap the same measured control without recompiling it in a different
+/// context. Each group has a real {29} payload and its own retained tooltip.
+fn enclose(record: String, xml: String, parent: &str, id: &str) -> Result<(String, String)> {
+    use ibcmd_form_native as native;
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let wrapper = at(&record, &[0])?.parse::<u8>()?;
+    let child_kind = native::child_kind_uuid(if wrapper == 73 { 55 } else { wrapper })
+        .context("missing child kind")?;
+    let name = format!("Container{id}");
+    let record = if parent == "Table" {
+        format!(r#"{{73,{{{id},{uuid}}},0,1,0,"{name}",0,0,0,{{1,0}},1,{child_kind},{record}}}"#)
+    } else {
+        let payload = native::format_usual_group_payload(&native::NativeUsualGroupPayload {
+            group: Some("Horizontal"),
+            ..native::NativeUsualGroupPayload::plain()
+        })
+        .context("missing group options")?;
+        native::format_group_item(&native::NativeGroupItem {
+            id,
+            name: &name,
+            tooltip_title: r#"{1,1,{"en","Retained"}}"#,
+            payload: &payload,
+            children: &[(child_kind, record)],
+            ..native::NativeGroupItem::default()
+        })
+        .context("missing group")?
+    };
+    let group = if parent == "Table" {
+        ""
+    } else {
+        "<Group>Horizontal</Group>"
+    };
+    let xml = format!(
+        r#"<{parent} name="{name}" id="{id}">{group}<ChildItems>{xml}</ChildItems></{parent}>"#
+    );
+    Ok((record, xml))
+}
+
+#[test]
+fn every_matrix_control_keeps_its_bytes_and_changes_only_visibility_at_each_depth() -> Result<()> {
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../ibcmd-schema/data/form-oracle-slots-8.3.27.2214.json"
+    ))?;
+    let mut cases = 0;
+    for (tag, entries) in data["controls"].as_object().unwrap() {
+        if tag == "Form" {
+            continue;
+        }
+        let source = form(tag, "Visible", "<Visible>false</Visible>");
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        let child = only_child(&parsed.layout)?;
+        let mut slot = entries["Visible"]["slot_access"][0][0].as_u64().unwrap() as usize;
+        if tag == "Table" {
+            slot += scan_braced_fields(child, 0)?.len() - 99;
+        }
+        assert_eq!(at(child, &[slot])?, "0", "{tag}");
+        let mut changed = child.to_owned();
+        replace_braced_field(&mut changed, slot, "1")?;
+        let (before, rest) = source.split_once("<ChildItems>").unwrap();
+        let (item, after) = rest.rsplit_once("</ChildItems>").unwrap();
+        for parents in [
+            &[][..],
+            &["UsualGroup"][..],
+            &["UsualGroup", "UsualGroup"][..],
+            &["Table", "UsualGroup"][..],
+        ] {
+            let mut stored = child.to_owned();
+            let mut requested = item.to_owned();
+            for (index, parent) in parents.iter().enumerate() {
+                (stored, requested) =
+                    enclose(stored, requested, parent, &(100 + index).to_string())?;
+            }
+            let original = if parents.is_empty() {
+                body.clone()
+            } else {
+                let mut layout = parsed.layout.clone();
+                let fields = scan_braced_fields(&layout, 0)?;
+                let span = form_layout_root_child_items_span(&layout, &fields)
+                    .context("missing root child")?;
+                layout.replace_range(fields[span.first_uuid_index + 1].clone(), &stored);
+                layout.replace_range(
+                    fields[span.first_uuid_index].clone(),
+                    ibcmd_form_native::child_kind_uuid(22).unwrap(),
+                );
+                body.replacen(&parsed.layout, &layout, 1)
+            };
+            let xml = format!("{before}<ChildItems>{requested}</ChildItems>{after}");
+            let patch = |xml: &str| {
+                patch_plain(&original, xml).with_context(|| format!("{tag} in {parents:?}"))
+            };
+            assert_eq!(patch(&xml)?, original, "identity {tag} {parents:?}");
+            let edit = xml.replacen("<Visible>false</Visible>", "<Visible>true</Visible>", 1);
+            let expected = original.replacen(child, &changed, 1);
+            assert_eq!(patch(&edit)?, expected, "edit {tag} {parents:?}");
+            let unknown = xml.replacen(
+                "<Visible>false</Visible>",
+                "<UnknownMember>1</UnknownMember>",
+                1,
+            );
+            assert!(patch(&unknown).is_err(), "unknown {tag} {parents:?}");
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 36 * 4);
+    Ok(())
+}
+
+#[test]
+fn form_width_changes_only_the_measured_root_member() -> Result<()> {
+    let source = form("Form", "Width", "<Width>1</Width>");
+    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    assert_eq!(patch_plain(&body, &source)?, body);
+    let parsed = parse_form_body_plain(&body)?;
+    let mut layout = parsed.layout.clone();
+    replace_braced_field(&mut layout, 3, "2")?;
+    let expected = body.replacen(&parsed.layout, &layout, 1);
+    let edit = source.replace("<Width>1</Width>", "<Width>2</Width>");
+    assert_eq!(patch_plain(&body, &edit)?, expected);
+    Ok(())
+}
+
+#[test]
+fn a_missing_full_table_column_requires_a_writer_even_without_scalar_properties() -> Result<()> {
+    let source = form("Table", "Visible", "<Visible>false</Visible>");
+    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    let xml = format!(
+        r#"{FORM}<ChildItems><Table name="Probe" id="1"><ChildItems>
+        <LabelField name="NewColumn" id="100"/></ChildItems></Table></ChildItems></Form>"#
+    );
+    assert!(patch_plain(&body, &xml).is_err());
+    Ok(())
+}
