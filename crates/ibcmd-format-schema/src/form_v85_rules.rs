@@ -364,6 +364,8 @@ pub enum FactSource {
 /// What an appended member holds when it is not a scalar code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactObject {
+    /// One quoted string. The empty key is omitted.
+    StringKey,
     /// A colour tuple; the unset `{3,4,{0}}` writes nothing.
     Color,
     /// A picture tuple; the empty `{4,0,{0},...}` writes nothing.
@@ -383,6 +385,18 @@ pub struct FactObjectRule {
 
 /// Every object-valued 8.5.1 fact rule (total function over the 8.5.1 corpus).
 pub const FACT_OBJECT_RULES: &[FactObjectRule] = &[
+    FactObjectRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 4),
+        element: "IconSaveColorsKey",
+        object: FactObject::StringKey,
+    },
+    FactObjectRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 5),
+        element: "ShapeSaveColorsKey",
+        object: FactObject::StringKey,
+    },
     FactObjectRule {
         tags: &["Form"],
         source: FactSource::Root(1),
@@ -492,6 +506,29 @@ impl FactRule {
 // Non-default values measured against the paired 8.5.1 form records in
 // corpus-form-observed-scalars and corpus-form-bound-scalars. Unknown
 // wire codes and unknown spellings must fail in both directions.
+static SAVE_COLORS: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("ForUser"),
+        edt: None,
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("ByKeyForUser"),
+        edt: None,
+    },
+    EnumEntry {
+        brace: "3",
+        xml: Some("DontUse"),
+        edt: None,
+    },
+]);
+
 static POINTER_TYPE: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
@@ -641,6 +678,14 @@ pub const CELL_HYPERLINK_REPRESENTATION: FactRule = FactRule {
 
 /// Complete declarative table of scalar/pair 8.5.1 <-> XML 2.21 fact rules.
 pub const FACT_RULES: &[FactRule] = &[
+    FactRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 3),
+        element: "SaveColors",
+        replaces: &[],
+        values: &SAVE_COLORS,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
     FactRule {
         tags: &["SpreadSheetDocumentField"],
         source: FactSource::BagMember("15", 27),
@@ -1140,8 +1185,8 @@ mod tests {
     #[test]
     fn v85_fact_rules_are_well_formed() {
         assert!(is_canonical_uuid(COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID));
-        assert_eq!(FACT_OBJECT_RULES.len(), 9);
-        assert_eq!(FACT_RULES.len(), 60);
+        assert_eq!(FACT_OBJECT_RULES.len(), 11);
+        assert_eq!(FACT_RULES.len(), 61);
         let mut projections = std::collections::BTreeSet::new();
         for rule in FACT_RULES {
             for tag in rule.tags {

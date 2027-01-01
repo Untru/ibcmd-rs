@@ -942,6 +942,13 @@ fn apply_declarative_load_rules(
             continue;
         }
         let encoded = match rule.object {
+            FactObject::StringKey => match take(edits, element, rule.element)? {
+                Some(_) if layout == FormLayout::V8_3 => {
+                    bail!("Table.{} requires 8.5 storage", rule.element)
+                }
+                Some(value) => Some(quote_1c(&quick_xml::escape::unescape(&value)?)),
+                None => None,
+            },
             FactObject::Localized => match take_subtree(edits, element, rule.element)? {
                 Some(sub) => Some(localized_member(edits, sub).context(rule.element)?),
                 None => None,

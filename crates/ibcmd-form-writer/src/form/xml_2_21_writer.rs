@@ -101,6 +101,16 @@ fn fact_object_xml(
 ) -> Result<Option<String>> {
     let text = node.to_text();
     Ok(match object {
+        FactObject::StringKey => {
+            let key = crate::parse_1c_quoted_string(&text)
+                .with_context(|| format!("invalid {element}"))?;
+            (!key.is_empty()).then(|| {
+                format!(
+                    "<{element}>{}</{element}>\r\n",
+                    ibcmd_1c_text::escape_xml_element_text(&key)
+                )
+            })
+        }
         FactObject::Color => {
             if text == "{3,4,{0}}" {
                 return Ok(None);

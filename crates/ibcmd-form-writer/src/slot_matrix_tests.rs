@@ -1318,3 +1318,20 @@ fn modern_field_tail_values_round_trip_outside_input_fields() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn modern_table_color_settings_use_separate_tail_members() -> Result<()> {
+    for dialect in ["2.21", "2.22"] {
+        for (name, value) in [
+            ("SaveColors", "ByKeyForUser"),
+            ("IconSaveColorsKey", "Icon&amp;Key"),
+            ("ShapeSaveColorsKey", "Shape"),
+        ] {
+            let property = element(name, value);
+            let source = modern_xml("Table", name, &property, dialect);
+            let xml = round_trip_control(&source, dialect)?;
+            assert_eq!(xml.matches(property.as_str()).count(), 1, "{xml}");
+        }
+    }
+    Ok(())
+}

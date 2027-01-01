@@ -2398,9 +2398,9 @@ const TABLE_SLOTS_V73_TAIL: &[SlotAccounting] = &[
     SlotAccounting::Field(F_TABLE_HORIZONTAL_LINES_BWA), // 0: HorizontalLinesBWA
     SlotAccounting::Field(F_TABLE_VERTICAL_LINES_BWA),   // 1: VerticalLinesBWA
     SlotAccounting::Field(F_TABLE_HIERARCHY_PANEL_LOCATION), // 2: HierarchyPanelLocation
-    SlotAccounting::ConstDefault("0"),                   // 3
-    SlotAccounting::DeferredUnmodeled,                   // 4
-    SlotAccounting::DeferredUnmodeled,                   // 5
+    SlotAccounting::DeferredUnmodeled,                   // 3: SaveColors
+    SlotAccounting::DeferredUnmodeled,                   // 4: IconSaveColorsKey
+    SlotAccounting::DeferredUnmodeled,                   // 5: ShapeSaveColorsKey
     SlotAccounting::DeferredUnmodeled,                   // 6: InitialRowActivation
     SlotAccounting::DeferredUnmodeled,                   // 7
     SlotAccounting::DeferredUnmodeled,                   // 8: generated selected-rows panel
