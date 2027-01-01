@@ -37,15 +37,34 @@ pub(super) fn edits(
         schema.change_row_order_slot(),
         flag(native_scalar_tristate(item, FormTableSchema::CHANGE_ROW_ORDER)?.unwrap_or(true)),
     );
-    if item.table_representation.is_none() {
-        put(schema.representation_slot(), "1");
-    } else if let Some((slot, code)) = item
-        .table_representation
-        .as_deref()
-        .and_then(|v| schema.representation(v))
-    {
+    if let Some(value) = item.table_representation.as_deref() {
+        let (slot, code) = schema
+            .representation(value)
+            .ok_or_else(|| anyhow!("unsupported Table Representation {value}"))?;
         put(slot, code);
+    } else {
+        put(schema.representation_slot(), "1");
     }
+    put(
+        schema
+            .skip_on_input_slot(values)
+            .context("unsupported SkipOnInput")?,
+        item.skip_on_input.map_or("2", flag),
+    );
+    put(
+        schema.enable_start_drag_slot(),
+        flag(item.enable_start_drag.unwrap_or(false)),
+    );
+    put(
+        schema.enable_drag_slot(),
+        flag(item.enable_drag.unwrap_or(false)),
+    );
+    put(
+        schema.row_selection_mode_slot(),
+        schema
+            .row_selection_mode_code(item.row_selection_mode.as_deref())
+            .context("unsupported Table RowSelectionMode")?,
+    );
     put(
         schema.default_item_slot(),
         flag(item.default_item.unwrap_or(false)),

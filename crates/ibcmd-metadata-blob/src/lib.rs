@@ -14856,27 +14856,75 @@ mod tests {
     }
 
     #[test]
-    fn packs_form_body_xml_existing_wrapper55_table_skip_on_input() -> anyhow::Result<()> {
-        let base = super::deflate_raw(
-            br##"{4,{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{55,{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb},0,1,0,"Rows",0,0,0,{1,0},{1,0},{0},1,1,0,0,1,0,0,0,0,0,0,0,1,0,1,1,0,1,2,2,1,1,0,0,1,0,2,0,0,1,1,{1,{10000000}},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{0,0,0},1,0,2,5,{"B",1},6,{"N",30}}},"Old module",{0}}"##,
-        )?;
-        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
-	<ChildItems>
-		<Table name="Rows" id="1">
-			<SkipOnInput>false</SkipOnInput>
-		</Table>
-	</ChildItems>
-</Form>
-"#;
-
-        let packed = super::pack_form_body_blob_from_form_xml(&base, xml, None)?;
-        let parsed = super::parse_form_body_blob(&packed.blob)?;
-        let layout_fields = super::scan_braced_fields(&parsed.layout, 0)?;
-        let table_fields = super::scan_braced_fields(&parsed.layout, layout_fields[3].start)?;
-
-        assert_eq!(&parsed.layout[table_fields[12].clone()], "0");
-        assert_eq!(&parsed.layout[table_fields[13].clone()], "1");
+    fn native_table_selection_and_drag_leave_unrelated_members_alone() -> anyhow::Result<()> {
+        let mut fields = vec!["0"; 99];
+        fields[..6].copy_from_slice(&[
+            "55",
+            "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}",
+            "0",
+            "1",
+            "0",
+            r#""Rows""#,
+        ]);
+        fields[69] = "2";
+        let source = |properties: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Table name="Rows" id="1">{properties}</Table></ChildItems></Form>"#
+            )
+        };
+        for shifted in [false, true] {
+            if shifted {
+                fields[4] = "1";
+                fields.insert(5, r#"{0,{0,{"B",0},0}}"#);
+            }
+            let base = super::deflate_raw(
+                format!(
+                    r#"{{4,{{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{{{}}}}},"Old module",{{0}}}}"#,
+                    fields.join(",")
+                )
+                .as_bytes(),
+            )?;
+            let edit = source(concat!(
+                "<Representation>Tree</Representation><SkipOnInput>true</SkipOnInput>",
+                "<RowSelectionMode>Row</RowSelectionMode>",
+                "<EnableStartDrag>true</EnableStartDrag><EnableDrag>true</EnableDrag>"
+            ));
+            let changed = super::pack_form_body_blob_from_form_xml(&base, edit.as_bytes(), None)?;
+            let check = |blob: &[u8], expected: [&str; 5]| -> anyhow::Result<()> {
+                let parsed = super::parse_form_body_blob(blob)?;
+                let layout = super::scan_braced_fields(&parsed.layout, 0)?;
+                let table = super::scan_braced_fields(&parsed.layout, layout[3].start)?;
+                let shift = usize::from(shifted);
+                for index in [12, 24, 26, 29] {
+                    assert_eq!(&parsed.layout[table[index + shift].clone()], "0");
+                }
+                for (index, code) in [3, 25 + shift, 52 + shift, 53 + shift, table.len() - 30]
+                    .into_iter()
+                    .zip(expected)
+                {
+                    assert_eq!(&parsed.layout[table[index].clone()], code);
+                }
+                Ok(())
+            };
+            check(&changed.blob, ["2", "1", "1", "1", "1"])?;
+            for properties in [
+                "",
+                "<RowSelectionMode>Cell</RowSelectionMode><SkipOnInput>false</SkipOnInput>",
+            ] {
+                let reset = super::pack_form_body_blob_from_form_xml(
+                    &changed.blob,
+                    source(properties).as_bytes(),
+                    None,
+                )?;
+                let skip = if properties.is_empty() { "2" } else { "0" };
+                check(&reset.blob, ["1", "0", "0", "0", skip])?;
+            }
+            let unsupported = source("<Representation>HierarchicalList</Representation>");
+            let error =
+                super::pack_form_body_blob_from_form_xml(&base, unsupported.as_bytes(), None)
+                    .expect_err("unsupported Representation must not be ignored");
+            assert!(format!("{error:#}").contains("Representation"));
+        }
         Ok(())
     }
 

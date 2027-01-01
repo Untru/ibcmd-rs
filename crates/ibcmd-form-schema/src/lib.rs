@@ -9677,6 +9677,34 @@ impl FormTableSchema {
             .then_some(SLOT)
     }
 
+    pub const fn enable_start_drag_slot(self) -> usize {
+        FormTableSlot::EnableStartDrag.index()
+    }
+
+    pub const fn enable_drag_slot(self) -> usize {
+        FormTableSlot::EnableDrag.index()
+    }
+
+    pub const fn row_selection_mode_slot(self) -> usize {
+        FormTableSlot::RowSelectionMode.index()
+    }
+
+    pub fn row_selection_mode_code(self, value: Option<&str>) -> Option<&'static str> {
+        match value {
+            None | Some("Cell") => Some("0"),
+            Some("Row") => Some("1"),
+            _ => None,
+        }
+    }
+
+    pub fn skip_on_input_slot(self, fields: &[&str]) -> Option<usize> {
+        let slot = fields
+            .len()
+            .checked_sub(Self::SKIP_ON_INPUT_REVERSE_OFFSET)?;
+        FormTableSkipOnInput::from_raw(fields.get(slot)?)?;
+        Some(slot)
+    }
+
     pub const fn change_row_order_slot(self) -> usize {
         FormTableSlot::ChangeRowOrder.index()
     }

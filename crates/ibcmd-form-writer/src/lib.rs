@@ -18224,6 +18224,12 @@ fn patch_form_layout_tables(
             let found =
                 patch_form_layout_table(layout, item, group_id.map(String::as_str), attributes)
                     .with_context(|| format!("failed to patch Table {}", item.name))?;
+            if !found
+                && let Some(value) = item.table_representation.as_deref()
+                && form_table_representation_code(value).is_none()
+            {
+                anyhow::bail!("unsupported Table {} Representation {value}", item.name);
+            }
             if head_requested && !found {
                 anyhow::bail!(
                     "Table {} needs an existing layout for CommandBarLocation or ChangeRowOrder",
@@ -18277,6 +18283,24 @@ fn patch_form_layout_table(
             || item.scalars.contains_key(FormTableSchema::CHANGE_ROW_ORDER)
         {
             anyhow::bail!("unsupported Table CommandBarLocation or ChangeRowOrder layout");
+        }
+        let compact = fields.first().and_then(|wrapper| {
+            FormTableSchema::compact_representation_slot(text[wrapper.clone()].trim(), fields.len())
+        });
+        if let Some(value) = item.table_representation.as_deref()
+            && (compact.is_none() || form_table_representation_code(value).is_none())
+        {
+            anyhow::bail!("unsupported Table Representation {value} for stored layout");
+        }
+        if compact.is_none()
+            && (item.row_selection_mode.is_some()
+                || item.enable_start_drag.is_some()
+                || item.enable_drag.is_some()
+                || item.skip_on_input.is_some())
+        {
+            anyhow::bail!(
+                "unsupported Table layout for RowSelectionMode, EnableStartDrag, EnableDrag or SkipOnInput"
+            );
         }
         let mut replacements = Vec::new();
         if let Some(group_id) = group_id
@@ -19270,10 +19294,14 @@ fn format_form_layout_new_table_item(
         })
         .collect::<Vec<_>>();
     let mut text = format!(
-        "{{73,{{{},{}}},0,1,0,{},0,0,0,{},{}",
+        "{{73,{{{},{}}},0,1,0,{},0,0,{},{},{}",
         item.id,
         item_uuid,
         format_1c_string(&item.name),
+        item.table_representation
+            .as_deref()
+            .and_then(form_table_representation_code)
+            .unwrap_or("0"),
         format_1c_synonyms(&item.title),
         creatable_children.len()
     );
@@ -20401,7 +20429,17 @@ fn patch_form_layout_child_item_entry(
     {
         replacements.push((tooltip_range, tooltip));
     }
-    if item.tag == "Table" {
+    if item.tag == FormTableSchema::XML_TAG
+        && let Some(slot) = FormTableSchema::compact_representation_slot(wrapper, fields.len())
+    {
+        let code = item
+            .table_representation
+            .as_deref()
+            .and_then(form_table_representation_code)
+            .unwrap_or("0");
+        if let Some(range) = fields.get(slot) {
+            replacements.push((range.clone(), code.to_owned()));
+        }
         if let Some(row_selection_mode) = &item.row_selection_mode
             && let Some(code) = form_table_row_selection_mode_code(row_selection_mode)
             && let Some(row_selection_range) = fields.get(24)
@@ -20434,12 +20472,6 @@ fn patch_form_layout_child_item_entry(
         }
     }
     if item.tag == FormTableSchema::XML_TAG && !full_table {
-        if let Some(representation) = item.table_representation.as_deref()
-            && let Some((range, code)) =
-                form_layout_table_representation(text, fields, wrapper, representation)
-        {
-            replacements.push((range, code.to_owned()));
-        }
         if let Some(data_path) = &item.data_path
             && let Some(data_path_range) = fields.get(11)
             && text[data_path_range.clone()].trim_start().starts_with('{')
@@ -22301,23 +22333,6 @@ fn form_data_path_ref_points_to_attribute(existing: &str, attribute_id: &str) ->
     path_fields
         .first()
         .is_some_and(|range| path_text[range.clone()].trim() == attribute_id)
-}
-
-fn form_layout_table_representation(
-    text: &str,
-    fields: &[Range<usize>],
-    wrapper: &str,
-    value: &str,
-) -> Option<(Range<usize>, &'static str)> {
-    let (slot, code) =
-        if let Some(slot) = FormTableSchema::compact_representation_slot(wrapper, fields.len()) {
-            (slot, form_table_representation_code(value)?)
-        } else {
-            let (slot, code) = FormTableSchema.representation(value)?;
-            let raw = form_layout_table_raw_slot(text, fields, |_, _| Some(slot))?;
-            (raw, code)
-        };
-    Some((fields.get(slot)?.clone(), code))
 }
 
 fn form_layout_table_property_bag_value_range(
