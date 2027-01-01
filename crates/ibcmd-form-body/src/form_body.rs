@@ -17450,29 +17450,39 @@ fn parse_form_child_item_with_metadata_owners(
                 .and_then(|field| parse_form_button_type(field))
         } else if tag.ends_with("Addition") {
             fields
-                .get(5)
-                .and_then(|field| parse_form_search_addition_type(field))
+                .get(FormSearchStringAdditionSchema::SOURCE_SLOT)
+                .and_then(|raw| split_1c_braced_fields(raw.trim(), 0))
+                .and_then(|pair| match pair.as_slice() {
+                    [_, code] => parse_form_search_addition_type(code),
+                    _ => None,
+                })
         } else {
             None
         },
         addition_source_item: if tag.ends_with("Addition") {
-            fields.get(19).and_then(|field| {
-                parse_form_search_addition_source_item(field, table_name_by_id)
-                    .or_else(|| {
-                        // A view-status addition owned by a PDF viewer field names
-                        // that field, not a table, so the table-only index cannot
-                        // answer it. Slot 19 holds `{<owner id>,1}` on all five such
-                        // additions of UT 11.5.27.75 and the id is the owning
-                        // `PDFDocumentField`'s own, which is what the platform
-                        // writes in `<AdditionSource><Item>`. The wider item index is
-                        // consulted only under that owner, so no addition that the
-                        // table index already answers changes hands.
-                        (parent_tag == Some("PDFDocumentField"))
-                            .then(|| parse_form_search_addition_source_item(field, item_name_by_id))
-                            .flatten()
-                    })
-                    .or_else(|| parse_form_search_string_non_table_source(field, item_name_by_id))
-            })
+            fields
+                .get(FormSearchStringAdditionSchema::SOURCE_SLOT)
+                .and_then(|field| {
+                    parse_form_search_addition_source_item(field, table_name_by_id)
+                        .or_else(|| {
+                            // A view-status addition owned by a PDF viewer field names
+                            // that field, not a table, so the table-only index cannot
+                            // answer it. Slot 19 holds `{<owner id>,1}` on all five such
+                            // additions of UT 11.5.27.75 and the id is the owning
+                            // `PDFDocumentField`'s own, which is what the platform
+                            // writes in `<AdditionSource><Item>`. The wider item index is
+                            // consulted only under that owner, so no addition that the
+                            // table index already answers changes hands.
+                            (parent_tag == Some("PDFDocumentField"))
+                                .then(|| {
+                                    parse_form_search_addition_source_item(field, item_name_by_id)
+                                })
+                                .flatten()
+                        })
+                        .or_else(|| {
+                            parse_form_search_string_non_table_source(field, item_name_by_id)
+                        })
+                })
         } else {
             None
         },

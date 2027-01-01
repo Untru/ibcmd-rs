@@ -2859,6 +2859,7 @@ pub struct NativeTableAddition<'a> {
     pub extended_tooltip: &'a str,
     /// Member 19: the id of the item `<AdditionSource><Item>` names.
     pub source_item: &'a str,
+    pub source_kind: u8,
     /// Member 20: the count of the addition's own children, then a
     /// `<kind uuid>,<record>` pair per child -- the group child grammar (1 of
     /// 1; `0` in 36 349).
@@ -2940,7 +2941,7 @@ fn format_table_addition_with_identity(
         source_member = if addition.source_item == "-1" {
             "{-1,-1}".to_string()
         } else {
-            format!("{{{},{}}}", addition.source_item, addition.kind)
+            format!("{{{},{}}}", addition.source_item, addition.source_kind)
         },
         children = addition.children,
     ))

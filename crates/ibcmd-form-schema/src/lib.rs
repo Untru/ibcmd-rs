@@ -6103,6 +6103,7 @@ pub struct FormSearchStringAdditionSchema {
 }
 
 impl FormSearchStringAdditionSchema {
+    pub const SOURCE_SLOT: usize = 19;
     pub const OPTIONS_SLOT: usize = 13;
     const FIELD_COUNT: usize = 24;
     const TOOLTIP_REPRESENTATION_SLOT: usize = 11;

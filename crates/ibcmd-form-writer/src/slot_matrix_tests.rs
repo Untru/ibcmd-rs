@@ -1350,3 +1350,20 @@ fn empty_typed_strings_are_distinct_from_absent_properties() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn addition_source_kind_is_independent_of_control_kind() -> Result<()> {
+    let source = form("Table", "", "")
+        .replace(">ViewStatusRepresentation<", ">SearchStringRepresentation<")
+        .replace(">SearchControl<", ">SearchStringRepresentation<");
+    let xml = round_trip_control(&source, "2.20")?;
+    assert_eq!(
+        xml.matches("<Type>SearchStringRepresentation</Type>")
+            .count(),
+        3,
+        "{xml}"
+    );
+    assert!(xml.contains("<ViewStatusAddition "));
+    assert!(xml.contains("<SearchControlAddition "));
+    Ok(())
+}

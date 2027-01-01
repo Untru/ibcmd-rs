@@ -4943,6 +4943,7 @@ fn native_implicit_table_services(table: &str, table_id: &str) -> Option<(String
                 context_menu: &menu,
                 extended_tooltip: &tip,
                 source_item: table_id,
+                source_kind: kind as u8,
                 children: "0",
                 group_horizontal_align: None,
                 display_importance: None,
@@ -5100,6 +5101,12 @@ fn native_table_addition(
         context_menu: &context_menu,
         extended_tooltip: &extended_tooltip,
         source_item: &source_item,
+        source_kind: match item.item_type.as_deref() {
+            Some(value) => form_search_addition_type_code(value)
+                .and_then(|code| code.parse().ok())
+                .context("unmeasured AdditionSource.Type")?,
+            None => kind,
+        },
         children: &children,
         group_horizontal_align: item.scalars.get("GroupHorizontalAlign").map(String::as_str),
         display_importance: item.display_importance.as_deref(),
