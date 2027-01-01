@@ -922,6 +922,18 @@ fn convert_items_checked(
         item_facts.bag_tail = bag.split_off(bag_kept);
         item_facts.bag_revision = Some(bag_lead);
         bag[0] = Node::Leaf(bag_v8_3.to_owned());
+        if v8_3 == "37" && kind == ibcmd_form_schema::FormFieldSchema::REPRESENTABLE_KIND {
+            use ibcmd_form_schema::FormFieldSchema as Field;
+            if bag
+                .get(Field::DOCUMENT_EVENTS)
+                .map(Node::to_text)
+                .as_deref()
+                != Some("{0,1,0}")
+            {
+                bail!("unmeasured RepresentableDocumentField.Events");
+            }
+            members[Field::KIND + offset] = Node::Leaf(Field::DOCUMENT_KIND.to_owned());
+        }
         item_facts.kind = Some(kind);
     }
     facts.items.insert(id, item_facts);

@@ -9581,6 +9581,11 @@ fn validate_form_document_with(
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if local == FormFieldSchema::REPRESENTABLE
+                    && (!full_writer || !form::load_8_5_1::is_xml_2_22_form(xml))
+                {
+                    anyhow::bail!("RepresentableDocumentField requires XML 2.22");
+                }
                 // Resolve after the event so declarations on this element and all
                 // ancestor rebindings participate in PeriodField admission.
                 if (local == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG
@@ -9696,6 +9701,11 @@ fn validate_form_document_with(
             }
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if local == FormFieldSchema::REPRESENTABLE
+                    && (!full_writer || !form::load_8_5_1::is_xml_2_22_form(xml))
+                {
+                    anyhow::bail!("RepresentableDocumentField requires XML 2.22");
+                }
                 // Resolve after the event so declarations on this element and all
                 // ancestor rebindings participate in PeriodField admission.
                 if (local == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG

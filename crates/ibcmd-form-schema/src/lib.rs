@@ -4883,6 +4883,14 @@ impl FormFieldSchema {
         }
     }
 
+    // The 2.22 document bag shares the thirteen HTML members up to,
+    // but excluding, the 8.5 HTML border. Kind 21 has no 2.20 spelling.
+    pub const REPRESENTABLE: &'static str = "RepresentableDocumentField";
+    pub const REPRESENTABLE_KIND: &'static str = "21";
+    pub const DOCUMENT_CODEC: &'static str = "HTMLDocumentField";
+    pub const DOCUMENT_KIND: &'static str = "15";
+    pub const DOCUMENT_BAG_LEN: usize = 13;
+    pub const DOCUMENT_EVENTS: usize = 5;
     pub const SERVICE_NAME: usize = 6;
     pub const KIND: usize = 5;
     pub const PDF_VIEW_COUNT: usize = 57;

@@ -31,6 +31,7 @@ use ibcmd_form_body::FormLayout;
 use ibcmd_form_body::layout_8_5_1::{
     Node, is_height_only_auto_font_tuple, parse_raw_node as parse_raw, short_tuple_end as tuple_end,
 };
+use ibcmd_form_schema::FormFieldSchema as Field;
 use ibcmd_format_schema::ProfileId;
 use ibcmd_format_schema::form::{self as form_schema, is_canonical_uuid as is_uuid};
 use ibcmd_format_schema::form_commands;
@@ -612,6 +613,35 @@ fn project_form(
     };
     let mut edits = XmlEdits::new_lenient(xml)?;
     let root = edits.root()?;
+    let mut documents = std::collections::BTreeSet::new();
+    for index in 0..edits.elements.len() {
+        let el = &edits.elements[index];
+        if el.tag != Field::REPRESENTABLE {
+            continue;
+        }
+        if !facts.xml_2_22
+            || layout == FormLayout::V8_3
+            || el.self_closing
+            || item_attribute(&edits, index, "id")?.is_none()
+        {
+            bail!("RepresentableDocumentField requires XML 2.22, 8.5 storage and an item id");
+        }
+        if !el
+            .parent
+            .is_some_and(|p| edits.elements[p].tag == "ChildItems")
+        {
+            bail!("unsupported RepresentableDocumentField parent");
+        }
+        for &child in &el.children {
+            let name = &edits.elements[child].tag;
+            if matches!(name.as_str(), "Border" | "Events") {
+                bail!("unmeasured RepresentableDocumentField.{name}");
+            }
+        }
+        edits.rename_in_output(index, Field::DOCUMENT_CODEC)?;
+        edits.elements[index].tag = Field::DOCUMENT_CODEC.to_owned();
+        documents.insert(index);
+    }
     if profile == ProfileId::V8_5_4 {
         validate_2_22_properties(&edits)?;
     }
@@ -696,6 +726,9 @@ fn project_form(
             if let Some(colour) = colour {
                 store_fact_slot(rule.source, colour, None, Some(&mut item), None)?;
             }
+        }
+        if documents.contains(&element) {
+            item.tag = Field::REPRESENTABLE.to_owned();
         }
         facts.items.insert(id, item);
     }
@@ -2195,7 +2228,16 @@ impl UpConversion<'_> {
                 bail!("form item {id} (kind {kind}) carries no property bag at member {slot}");
             };
             let bag_revision = bag.first().and_then(leaf).unwrap_or_default().to_owned();
-            let (bag_v8_5_1, bag_defaults) = up_bag(&revision, &kind, &bag_revision, bag.len())
+            let document = facts.is_some_and(|f| f.tag == Field::REPRESENTABLE);
+            let (bag_v8_5_1, bag_defaults) = if document {
+                if !self.facts.xml_2_22 || revision != "37" || kind != Field::DOCUMENT_KIND
+                    || bag_revision != "3" || bag.len() != Field::DOCUMENT_BAG_LEN {
+                    bail!("unexpected RepresentableDocumentField property bag");
+                }
+                Some(("0", &[] as &[&str]))
+            } else {
+                up_bag(&revision, &kind, &bag_revision, bag.len())
+            }
                 .ok_or_else(|| {
                     anyhow!(
                         "form item {id} (revision {revision}, kind {kind}) carries a property bag {{{bag_revision},...}} of {} members 8.5 does not name",
@@ -2232,6 +2274,9 @@ impl UpConversion<'_> {
                     .find(|index| **index >= bag_defaults.len())
             {
                 bail!("form item {id} names bag member {index}, which its 8.5 bag does not append");
+            }
+            if document {
+                members[Field::KIND + prefix] = Node::Leaf(Field::REPRESENTABLE_KIND.to_owned());
             }
         } else if let Some(facts) = facts
             && (!facts.bag_tail.is_empty() || !facts.bag.is_empty())

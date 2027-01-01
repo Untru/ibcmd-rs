@@ -863,6 +863,13 @@ pub fn apply_form_facts_for_dialect(
     }
     for (element, id) in items {
         if let Some(item) = facts.items.get(&id) {
+            use ibcmd_form_schema::FormFieldSchema as Field;
+            if item.revision == "48" && item.kind.as_deref() == Some(Field::REPRESENTABLE_KIND) {
+                if writes_picture_color || edits.elements[element].tag != Field::DOCUMENT_CODEC {
+                    bail!("RepresentableDocumentField requires XML 2.22 and a document field");
+                }
+                edits.rename_in_output(element, Field::REPRESENTABLE)?;
+            }
             apply_rules(
                 &mut edits,
                 element,

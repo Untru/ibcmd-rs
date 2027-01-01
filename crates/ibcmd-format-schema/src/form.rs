@@ -906,6 +906,8 @@ pub fn down_bag_revision(
     // 8.5.4 retains the two-member suffix but changes its colour semantics.
     // Match both revisions by the bag itself, including its measured length.
     let rev_8_5_1 = match (owner_v8_3, kind, rev_8_5_1, len_8_5_1) {
+        // Kind 21 shares the 13-member document codec, without an HTML border.
+        ("37", "21", "0", 13) => return Some(("3", 0)),
         ("37", "4", "14", 26) => "12",
         ("12", "1", "8", 15) => "6",
         _ => rev_8_5_1,

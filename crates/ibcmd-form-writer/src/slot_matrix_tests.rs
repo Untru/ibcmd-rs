@@ -1468,3 +1468,23 @@ fn collapsed_group_distinguishes_absent_and_empty_item() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn representable_document_has_its_own_kind_and_no_html_border() -> Result<()> {
+    let tag = "RepresentableDocumentField";
+    let source = modern_xml(
+        tag,
+        "Output",
+        "<Output>Disable</Output><Width>52</Width>",
+        "2.22",
+    );
+    let xml = round_trip_control(&source, "2.22")?;
+    assert!(xml.contains("<RepresentableDocumentField "), "{xml}");
+    assert!(xml.contains("</RepresentableDocumentField>"));
+    assert!(xml.contains("<Output>Disable</Output>"));
+    assert!(xml.contains("<Width>52</Width>"));
+    assert!(!xml.contains("HTMLDocumentField"));
+    assert!(round_trip_control(&source.replace("2.22", "2.21"), "2.21").is_err());
+    assert!(round_trip_control(&source.replace(MENU, &format!("<Border/>{MENU}")), "2.22").is_err());
+    Ok(())
+}
