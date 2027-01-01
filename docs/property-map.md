@@ -67,8 +67,12 @@ the schema. The dash records this gap. Slot positions, class IDs, FieldIds
 and XML order are different identifiers.
 
 Each read compares the saved CF owner selected by UUID, the independently
-saved XML and the CLI export. Both inventories include all top-level
-objects of each selected class. Only the default `--inventory expanded`
+saved XML and the CLI export. Both inventories validate all top-level
+objects of each selected class. The historical sample then excludes the
+paths in `tools/coverage/property_owner_additions.txt`. These are the
+top-level owner XML files added to `combined/native` since `CONTROL_LINK`,
+prefixed by build. The history test pins the original path sets by digest.
+Only the default `--inventory expanded`
 also reads nested subsystem owners at every depth. Four children with
 three fields each add 12 reads per build, 36 across all three builds.
 Their full paths distinguish children from parents. Command interface
@@ -78,8 +82,10 @@ templates and named variants.
 The 36 extra reads belong to the expanded inventory alone. The
 `--inventory historical` denominators stay at 4,243, 4,291 and 4,833
 (13,367 total, including the ten explicit zeros outside the dictionary).
-After merging, rerun both selections on the merged revision and check
-their per-build totals separately.
+At fixture revision `060e58e4`, the expanded inventory selects 4,973,
+4,652 and 5,222 reads respectively. The 48 new owners on 8.3.27.2214
+add 359 reads. Two new forms on 8.5.1.1529 add two. These are selection
+counts. The original measurements below retain their own fixture revision.
 
 Before export the audit checks the XML paths in each selected folder
 against `combined/manifest.json`.

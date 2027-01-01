@@ -94,12 +94,14 @@ ibcmd-compiler-families = { path = "../ibcmd-compiler-families", features = ["te
 # The export platform's per-thread override, for the form tests.
 ibcmd-platform-spec = { path = "../ibcmd-platform-spec", features = ["test-fixtures"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
-# The atomic file replace, the UI language and the process CPU time, as in
-# the root.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+# Atomic file replacement, UI language, export lock and process CPU time.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [lints.rust]
-# Three Windows FFI calls of the exporter allow it on its module (`lib.rs`);
+# Windows FFI calls of the exporter allow it on its module (`lib.rs`);
 # nothing else may.
 unsafe_code = "deny"

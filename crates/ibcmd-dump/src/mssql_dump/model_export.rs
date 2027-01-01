@@ -3242,23 +3242,16 @@ mod tests {
             ("8.3.27.2214", InfobaseConfigSourceVersion::V2_20),
             ("8.5.1.1529", InfobaseConfigSourceVersion::V2_21),
         ] {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/fixtures/1c-fixtures/coverage")
-                .join(platform)
-                .join("combined/native");
+            let (set, archive) = measurements::combined_archive(platform);
+            let root = set.join("native");
             let mut context = DescriptorContext::standalone(version.as_str());
             context.index = ConfigIndex::build(&root).unwrap();
-            let mut foreign = ForeignReferences::default();
-            let mut objects = Vec::new();
-            for entry in context.index.objects.values() {
-                if kinds.contains(&entry.kind.as_str()) {
-                    objects.push(entry);
-                } else {
-                    foreign
-                        .objects
-                        .insert(entry.uuid.clone(), entry.full_name.clone());
-                }
-            }
+            let mut objects = context
+                .index
+                .objects
+                .values()
+                .filter(|entry| kinds.contains(&entry.kind.as_str()))
+                .collect::<Vec<_>>();
             for kind in kinds {
                 if kind == "PaletteColor" && version == InfobaseConfigSourceVersion::V2_20 {
                     continue;
@@ -3288,20 +3281,25 @@ mod tests {
                     binary,
                 }));
             }
-            let (audit, inputs) = audit_for_model(&rows, true);
-            let mut plan = ModelPlan::from_inputs(&rows, &audit.rows, version, true, inputs);
-            assert!(!plan.owned.is_empty());
-            for entry in &objects {
-                if !plan.owned_kinds.contains_key(&entry.uuid) {
-                    let kind = *kinds.iter().find(|kind| **kind == entry.kind).unwrap();
-                    plan.kinds.insert(entry.uuid.clone(), kind);
-                }
-            }
-            let model =
-                ModelExport::build(plan, &rows, &audit.rows, &[], None, Some(&foreign), None)
-                    .unwrap();
-            assert_eq!(audit.rows.len(), rows.len());
-            for ((row, text), entry) in rows.iter().zip(&audit.rows).zip(&objects) {
+            let rows = measurements::combined_rows(&archive, rows);
+            let (mut plan, texts, items) = measurements::combined_plan(&rows, version);
+            assert!(
+                objects
+                    .iter()
+                    .any(|entry| plan.owned_kinds.contains_key(&entry.uuid))
+            );
+            let ids = plan
+                .root
+                .iter()
+                .chain(plan.kinds.keys())
+                .chain(plan.owned_kinds.keys())
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            plan.trace = Some(measurements::Trace::default());
+            let model = ModelExport::build(plan, &rows, &texts, &items, None, None, None).unwrap();
+            for ((row, text), entry) in rows.iter().zip(&texts[..objects.len()]).zip(&objects) {
+                assert_eq!(row.file_name, entry.uuid);
+                assert_eq!(text.file_name, entry.uuid);
                 let name = &entry.full_name;
                 assert_eq!(
                     model.names().name(&row.file_name),
@@ -3322,9 +3320,11 @@ mod tests {
                     .plan
                     .descriptor_decodes
                     .load(std::sync::atomic::Ordering::Relaxed),
-                rows.len(),
+                ids.len(),
                 "{platform}"
             );
+            let trace = model.plan.trace.as_ref().unwrap();
+            trace.assert_decodes(platform, &ids);
 
             // Keep the commands but remove their user-defined groups.
             // A valid system command must not leak as a partial batch.

@@ -1,5 +1,8 @@
 {
   "equal": [
+    "CovSubsystemAbsentFirst",
+    "CovSubsystemAbsentLast",
+    "CovSubsystemAbsentOnly",
     "CovSubsystemContentTemplate",
     "configuration"
   ]

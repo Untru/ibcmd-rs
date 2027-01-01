@@ -347,6 +347,8 @@ const WEB_SERVICE_PARAMETER_COLLECTION_UUID: &str = "b78a00b2-2260-4ef5-a70c-178
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MssqlDumpConfigReport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub database: String,
     pub output_dir: PathBuf,
     pub tables: Vec<MssqlDumpedTableReport>,
@@ -1076,6 +1078,8 @@ struct DirectStorageExportRecord {
 
 #[derive(Debug, Serialize)]
 struct MssqlDumpManifest {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     server: String,
     database: String,
     source_assets: SourceAssetCompletenessReport,
@@ -1090,6 +1094,7 @@ mod subprocess_manifest_tests {
     #[test]
     fn manifest_serializes_sanitized_subprocess_journal() {
         let manifest = MssqlDumpManifest {
+            warnings: Vec::new(),
             server: "localhost".to_owned(),
             database: "test".to_owned(),
             source_assets: SourceAssetCompletenessReport::default(),
@@ -1142,6 +1147,219 @@ struct MssqlDumpRowManifest {
     emitted_help: bool,
     #[serde(skip)]
     native_source_asset_omitted: bool,
+}
+
+#[doc(hidden)]
+pub use export_lock::{ExportLock, ExportLocks};
+
+mod export_lock {
+    //! Try to exclude other writers before inventory recovery and selection.
+    //! The scratch lock belongs to a single stage and cannot serialize two scans.
+
+    use std::cell::Cell;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result, ensure};
+
+    #[cfg(not(windows))]
+    type Handle = fs::File;
+    #[cfg(windows)]
+    type Handle = std::os::windows::io::OwnedHandle;
+
+    /// The OS releases the handle on process exit. No entry in the tree or write
+    /// permission on its parent is needed.
+    pub struct ExportLock {
+        pub(crate) root: PathBuf,
+        handle: Option<Handle>,
+    }
+
+    pub(super) enum Outcome {
+        Taken(Handle),
+        Held,
+        Unsupported,
+    }
+
+    pub(super) const WARNING: &str =
+        "the directory cannot be locked here, do not run two exports into it at once";
+
+    /// One warning per command, even when it replaces multiple extension folders.
+    #[derive(Default)]
+    pub struct ExportLocks {
+        warned: Cell<bool>,
+        defer_stderr: bool,
+    }
+
+    impl ExportLocks {
+        /// CF failures already print their entire JSON report on stderr.
+        pub fn deferred() -> Self {
+            Self {
+                defer_stderr: true,
+                ..Self::default()
+            }
+        }
+
+        pub fn warnings(&self) -> Vec<String> {
+            warnings(self.warned.get())
+        }
+
+        pub fn acquire(&self, output: &Path) -> Result<ExportLock> {
+            self.acquire_with(output, lock_directory)
+        }
+
+        pub(super) fn acquire_with(
+            &self,
+            output: &Path,
+            attempt: impl FnOnce(&Path) -> io::Result<Outcome>,
+        ) -> Result<ExportLock> {
+            let root = fs::canonicalize(output)?;
+            ensure!(
+                root.is_dir(),
+                std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!(
+                        "output path exists and is not a directory: {}",
+                        output.display()
+                    ),
+                )
+            );
+            let handle = match attempt(&root)
+                .with_context(|| format!("cannot lock export directory {}", output.display()))?
+            {
+                Outcome::Taken(handle) => Some(handle),
+                Outcome::Held => {
+                    anyhow::bail!("another export is already running in {}", output.display())
+                }
+                Outcome::Unsupported => {
+                    if !self.warned.replace(true) && !self.defer_stderr {
+                        eprintln!("[WARN] {WARNING}");
+                    }
+                    None
+                }
+            };
+            Ok(ExportLock { root, handle })
+        }
+
+        /// Do not create an output just to probe the platform or validate a base.
+        pub fn existing(&self, output: &Path) -> Result<Option<ExportLock>> {
+            if output.try_exists()? {
+                self.acquire(output).map(Some)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    fn warnings(unsupported: bool) -> Vec<String> {
+        if unsupported {
+            vec![WARNING.to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    impl ExportLock {
+        pub fn acquire(output: &Path) -> Result<Self> {
+            ExportLocks::default().acquire(output)
+        }
+
+        pub fn existing(output: &Path) -> Result<Option<Self>> {
+            ExportLocks::default().existing(output)
+        }
+
+        pub fn warnings(&self) -> Vec<String> {
+            warnings(self.handle.is_none())
+        }
+
+        pub fn check(&self, output: &Path) -> Result<()> {
+            ensure!(
+                fs::canonicalize(output)? == self.root,
+                "export destination changed while locked: {}",
+                output.display()
+            );
+            Ok(())
+        }
+    }
+
+    // Only classify errors from the lock primitive. Opening or resolving the
+    // directory must succeed even when its filesystem cannot lock directories.
+    pub(super) fn classify(error: io::Error) -> io::Result<Outcome> {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Ok(Outcome::Held);
+        }
+        // Fallback for filesystems that refuse to lock a directory opened for
+        // reading. ENOTSUP may alias EOPNOTSUPP.
+        #[cfg(unix)]
+        if let Some(code) = error.raw_os_error()
+            && [
+                libc::EBADF,
+                libc::ENOLCK,
+                libc::EOPNOTSUPP,
+                libc::ENOTSUP,
+                libc::ENOSYS,
+                libc::EINVAL,
+            ]
+            .contains(&code)
+        {
+            return Ok(Outcome::Unsupported);
+        }
+        #[cfg(windows)]
+        if let Some(code) = error.raw_os_error() {
+            use windows_sys::Win32::Foundation::{
+                ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION,
+                ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION,
+            };
+            match code as u32 {
+                ERROR_ALREADY_EXISTS | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION => {
+                    return Ok(Outcome::Held);
+                }
+                ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION | ERROR_CALL_NOT_IMPLEMENTED => {
+                    return Ok(Outcome::Unsupported);
+                }
+                _ => {}
+            }
+        }
+        Err(error)
+    }
+
+    #[cfg(not(windows))]
+    fn lock_directory(root: &Path) -> io::Result<Outcome> {
+        let file = fs::File::open(root)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Outcome::Taken(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(Outcome::Held),
+            Err(fs::TryLockError::Error(error)) => classify(error),
+        }
+    }
+
+    // LockFileEx cannot lock a directory. Atomically create a named kernel object
+    // and hold its handle for the run. No thread ownership or wait is involved.
+    #[cfg(windows)]
+    fn lock_directory(root: &Path) -> io::Result<Outcome> {
+        use sha2::{Digest, Sha256};
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
+        let name: Vec<_> = format!("Global\\ibcmd-export-{key:x}\0")
+            .encode_utf16()
+            .collect();
+        // SAFETY: the name is NUL-terminated, attributes are default and the
+        // non-inheritable handle is transferred exactly once to OwnedHandle.
+        let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if raw.is_null() {
+            return classify(io::Error::last_os_error());
+        }
+        let status = unsafe { GetLastError() };
+        let handle = unsafe { Handle::from_raw_handle(raw) };
+        if status == ERROR_ALREADY_EXISTS {
+            Ok(Outcome::Held)
+        } else {
+            Ok(Outcome::Taken(handle))
+        }
+    }
 }
 
 /// The export with no hooks. It has no reader of the stored objects, so it
@@ -1638,7 +1856,17 @@ pub fn dump_config_with(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, DescriptorScope::Export)
+    dump_config_with_lock(args, hooks, None)
+}
+
+/// Carry a destination lock taken before platform probing into the exporter.
+#[doc(hidden)]
+pub fn dump_config_with_lock(
+    args: &MssqlDumpConfigArgs,
+    hooks: DumpHooks,
+    lock: Option<&ExportLock>,
+) -> Result<MssqlDumpConfigReport> {
+    dump_config_with_options(args, hooks, DescriptorScope::Export, lock)
 }
 
 /// Validate an editor's selected map using the model exporter.
@@ -1647,7 +1875,7 @@ pub fn dump_config_with_selected_validation(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, DescriptorScope::Validate(None))
+    dump_config_with_options(args, hooks, DescriptorScope::Validate(None), None)
 }
 
 /// Point reads validate only the descriptor actually returned, on the same raw
@@ -1658,7 +1886,7 @@ pub fn dump_config_with_descriptor_validation(
     hooks: DumpHooks,
     path: &str,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, DescriptorScope::Validate(Some(path)))
+    dump_config_with_options(args, hooks, DescriptorScope::Validate(Some(path)), None)
 }
 
 #[derive(Clone, Copy)]
@@ -1671,6 +1899,7 @@ fn dump_config_with_options(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
     scope: DescriptorScope<'_>,
+    lock: Option<&ExportLock>,
 ) -> Result<MssqlDumpConfigReport> {
     if args.chart_series_names != MoxelChartSeriesAutomaticName::Stored
         && (args.base.is_some() || args.sync)
@@ -1697,6 +1926,18 @@ fn dump_config_with_options(
             args.output_dir.display()
         );
     }
+    // Recovery may remove a completed sync marker, even for a --base patch.
+    // Exclude other writers before opening the journal or reading any rows.
+    let needs_lock = hooks.sink.is_none() && (args.sync || args.overwrite || args.base.is_some());
+    let acquired = if needs_lock && lock.is_none() {
+        ExportLock::existing(&args.output_dir)?
+    } else {
+        None
+    };
+    let destination = lock.or(acquired.as_ref());
+    if let Some(lock) = destination {
+        lock.check(&args.output_dir)?;
+    }
     if args.overwrite && hooks.sink.is_none() {
         ibcmd_xml::source_tree::check_overwrite(&args.output_dir)?;
     }
@@ -1713,7 +1954,7 @@ fn dump_config_with_options(
         &args.database,
         args.runtime_journal.as_deref(),
     )?;
-    match dump_config_inner(args, hooks, scope) {
+    match dump_config_inner(args, hooks, scope, destination) {
         Ok(report) => {
             subprocess_journal.finish_passed()?;
             Ok(report)
@@ -1831,7 +2072,29 @@ fn dump_config_inner(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
     scope: DescriptorScope<'_>,
+    destination: Option<&ExportLock>,
 ) -> Result<MssqlDumpConfigReport> {
+    let needs_stage = || -> Result<bool> {
+        Ok(hooks.sink.is_none()
+            && args.overwrite
+            && !profile_indexes_only()
+            && args.output_dir.try_exists()?
+            && fs::read_dir(&args.output_dir)
+                .with_context(|| {
+                    format!("cannot read output directory {}", args.output_dir.display())
+                })?
+                .next()
+                .transpose()?
+                .is_some())
+    };
+    // Reserve the actual sibling before reading the snapshot. The destination
+    // itself may be writable even when its parent is not.
+    let reserve_diagnostics = args.collect_all_source_asset_diagnostics
+        && args.write_manifest
+        && (args.require_complete_root_metadata || args.require_complete_source_assets);
+    let mut diagnostics = (reserve_diagnostics && needs_stage()?)
+        .then(|| CandidateDirectory::reserve(&args.output_dir))
+        .transpose()?;
     // Lab aid: `IBCMD_RS_EXTENSION_MODE=1` runs this export as an extension
     // export's converters run (rows written by `IBCMD_RS_EXTENSION_NORMALIZED_ROWS_OUT`),
     // to probe one row without a database.
@@ -1915,18 +2178,7 @@ fn dump_config_inner(
     // Into a sink nothing is written: the output folder only names the files.
     let to_disk = hooks.sink.is_none();
     let write_binary_rows = to_disk && args.write_binary_rows && !args.no_binary_rows;
-    // `--base`/`--sync` (#362), read before anything is written: the base may
-    // be the folder's own ConfigDumpInfo.xml.
-    let incremental =
-        incremental::IncrementalExport::load(args.base.as_deref(), args.sync, &args.output_dir)?
-            .map(|plan| {
-                if hooks.native_versions {
-                    plan.use_native_versions()
-                } else {
-                    plan
-                }
-            });
-    if incremental.is_some() {
+    if args.sync || args.base.is_some() {
         if !to_disk {
             bail!("--base and --sync update an output folder; an export into memory has none");
         }
@@ -1944,6 +2196,28 @@ fn dump_config_inner(
                  --file-name, --file-name-list, --object, --include-config-save or --overwrite"
             );
         }
+    }
+    // For a new tree, wait until the source is readable. Take the lock
+    // before the first inventory lookup, including a concurrently created tree.
+    let created = if to_disk && destination.is_none() && (args.sync || args.overwrite) {
+        incremental::prepare_output_dir(&args.output_dir)?;
+        Some(ExportLock::acquire(&args.output_dir)?)
+    } else {
+        None
+    };
+    let destination = destination.or(created.as_ref());
+    // `--base`/`--sync` (#362), read before anything is written: the base may
+    // be the folder's own ConfigDumpInfo.xml.
+    let incremental =
+        incremental::IncrementalExport::load(args.base.as_deref(), args.sync, &args.output_dir)?
+            .map(|plan| {
+                if hooks.native_versions {
+                    plan.use_native_versions()
+                } else {
+                    plan
+                }
+            });
+    if incremental.is_some() {
         if !hooks.native_versions {
             incremental::prepare_output_dir(&args.output_dir)?;
         }
@@ -2005,17 +2279,13 @@ fn dump_config_inner(
     // A body can fail after descriptor preflight. Hold both tables and their
     // manifest together until all rows have converted. Profiling writes only
     // its manifest and must never withdraw a source tree.
-    let overwrite = if to_disk
-        && args.overwrite
-        && !profile_indexes_only()
-        && args.output_dir.try_exists()?
-        && fs::read_dir(&args.output_dir)
-            .with_context(|| format!("cannot read output directory {}", args.output_dir.display()))?
-            .next()
-            .transpose()?
-            .is_some()
-    {
-        Some(crate::overwrite::Overwrite::prepare(&args.output_dir)?)
+    let overwrite = if needs_stage()? {
+        if reserve_diagnostics && diagnostics.is_none() {
+            diagnostics = Some(CandidateDirectory::reserve(&args.output_dir)?);
+        }
+        Some(crate::overwrite::Overwrite::prepare_locked(
+            destination.context("missing overwrite lock")?,
+        )?)
     } else {
         None
     };
@@ -2116,9 +2386,11 @@ fn dump_config_inner(
     }
 
     // Collect-all records both inventories before evaluating the strict gates.
+    let warnings = destination.map(ExportLock::warnings).unwrap_or_default();
     let manifest_path = output_dir.join("manifest.json");
     if write_manifest {
         let manifest = MssqlDumpManifest {
+            warnings: warnings.clone(),
             server: args.server.clone(),
             database: args.database.clone(),
             source_assets: source_assets.clone(),
@@ -2149,10 +2421,10 @@ fn dump_config_inner(
 
     if let Err(error) = checks {
         let error = before_publication(error);
-        if overwrite.is_some() && args.collect_all_source_asset_diagnostics && write_manifest {
+        if let (Some(_), Some(dir)) = (&overwrite, diagnostics) {
             // The stage is discarded. Keep only the candidate manifest beside
             // the destination, leaving the previous manifest with its tree.
-            let saved = save_candidate_manifest(&args.output_dir, &manifest_path);
+            let saved = dir.save(&manifest_path);
             return Err(match saved {
                 Ok(path) => error.context(format!("Candidate manifest: {}", path.display())),
                 Err(cause) => error.context(format!("Cannot save candidate manifest: {cause:#}")),
@@ -2165,6 +2437,7 @@ fn dump_config_inner(
     }
 
     Ok(MssqlDumpConfigReport {
+        warnings,
         database: args.database.clone(),
         output_dir: args.output_dir.clone(),
         total_rows: reports.iter().map(|table| table.rows).sum(),
@@ -2180,16 +2453,42 @@ fn dump_config_inner(
     })
 }
 
-fn save_candidate_manifest(output: &Path, manifest: &Path) -> Result<PathBuf> {
-    let output = fs::canonicalize(output)?;
-    let dir = output
-        .parent()
-        .context("no parent directory for the diagnostic export")?
-        .join(format!(".ibcmd-diagnostics-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let path = dir.join("manifest.json");
-    fs::copy(manifest, &path).with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(path)
+/// Each strict refusal leaves a separate manifest with server and database
+/// names. Operators keep these directories out of Git and remove them after review.
+struct CandidateDirectory(PathBuf);
+
+impl CandidateDirectory {
+    fn reserve(output: &Path) -> Result<Self> {
+        let output = fs::canonicalize(output)?;
+        let dir = output
+            .parent()
+            .context("no parent directory for the diagnostic export")?
+            .join(format!(".ibcmd-diagnostics-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).with_context(|| {
+            format!(
+                "--collect-all-source-asset-diagnostics cannot create {} beside the export",
+                dir.display()
+            )
+        })?;
+        Ok(Self(dir))
+    }
+
+    fn save(&self, manifest: &Path) -> Result<PathBuf> {
+        let path = self.0.join("manifest.json");
+        let mut source = fs::File::open(manifest)?;
+        let mut target = fs::File::create_new(&path)
+            .with_context(|| format!("cannot create {}", path.display()))?;
+        std::io::copy(&mut source, &mut target)
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        Ok(path)
+    }
+}
+
+impl Drop for CandidateDirectory {
+    fn drop(&mut self) {
+        // Remove only an unused reservation. A saved report keeps its directory.
+        let _ = fs::remove_dir(&self.0);
+    }
 }
 
 /// The rows an active dynamic generation of the Config table publishes under

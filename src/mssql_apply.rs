@@ -2115,6 +2115,7 @@ mod tests {
     fn full_owner_report() -> crate::mssql_dump::MssqlDumpConfigReport {
         use crate::mssql_dump::*;
         MssqlDumpConfigReport {
+            warnings: Vec::new(),
             database: "memory-only".into(),
             output_dir: PathBuf::new(),
             tables: vec![MssqlDumpedTableReport {
