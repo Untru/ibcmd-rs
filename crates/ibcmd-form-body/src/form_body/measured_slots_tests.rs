@@ -66,3 +66,33 @@ fn column_zero_requires_a_value_list_owner() {
     bindings.value_list_attribute_ids.insert("1".into());
     assert_eq!(resolve(&bindings).as_deref(), Some("Choices.Value"));
 }
+
+#[test]
+fn a_stored_code_requires_its_own_element_or_attribute() {
+    let mut fields = vec!["0"; 59];
+    fields[0] = "37";
+    fields[5] = "8";
+    fields[55] = "99";
+    let mut checks = Vec::new();
+    measured_slots::require_stored(&mut checks, "CalendarField", &fields, 0);
+    let xml = "<CalendarField>\r\n\t<ContextMenu>\r\n\t\t<Enabled>false</Enabled>\r\n\t</ContextMenu>\r\n</CalendarField>\r\n";
+    assert!(matches!(
+        measured_slots::verify(xml, "CalendarField", &checks, 1),
+        Err(FormSchemaWriteError::UnwrittenControlProperty {
+            property: "DisplayImportance",
+            ..
+        })
+    ));
+    fields[55] = "0";
+    fields[39] = "{6,16,9,1,1,99}";
+    checks.clear();
+    measured_slots::require_stored(&mut checks, "CalendarField", &fields, 0);
+    for name in ["Enabled", "SelectionMode"] {
+        let entry = checks.iter().find(|(key, _)| *key == name).unwrap();
+        let single = vec![entry.clone()];
+        assert!(matches!(
+            measured_slots::verify(xml, "CalendarField", &single, 1),
+            Err(FormSchemaWriteError::UnwrittenControlProperty { property, .. }) if property == name
+        ));
+    }
+}

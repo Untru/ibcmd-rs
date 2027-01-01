@@ -62,6 +62,9 @@ mod measured_slots {
 
     #[derive(Debug, Clone, Eq, PartialEq)]
     pub(crate) enum Value {
+        // A typed codec owns this property. Its direct XML child or
+        // attribute must be present before the control can be published.
+        Required,
         Scalar(String),
         Font(String),
         Localized(Vec<(String, String)>),
@@ -148,18 +151,112 @@ mod measured_slots {
         properties
     }
 
+    pub(super) fn require_stored(
+        properties: &mut Properties,
+        tag: &str,
+        fields: &[&str],
+        offset: usize,
+    ) {
+        let Some(&wrapper) = fields.first() else {
+            return;
+        };
+        if FormChildItemDisplayImportanceSchema::from_raw_layout(wrapper, fields.len(), tag, offset)
+            .is_some_and(|schema| schema.has_stored_importance(fields))
+        {
+            properties.push(("DisplayImportance", Value::Required));
+        }
+        let shortcut = match wrapper {
+            "37" if FormFieldSchema::has_common_header(tag) => {
+                Some(FormFieldSchema::SHORTCUT + offset)
+            }
+            "31" if tag == "Button" => Some(FormFieldSchema::BUTTON_SHORTCUT + offset),
+            "22" if matches!(tag, "ContextMenu" | "AutoCommandBar" | "Popup") => {
+                Some(FormFieldSchema::GROUP_SHORTCUT)
+            }
+            _ => None,
+        };
+        if let Some(raw) = shortcut.and_then(|slot| fields.get(slot))
+            && raw.trim() != "{0,0,0}"
+            && raw.trim().starts_with("{0,")
+        {
+            properties.push(("Shortcut", Value::Required));
+        }
+        let mut payload = None;
+        for &(name, spec) in form_slots::scalar_checks(tag) {
+            let Some((&first, rest)) = spec.path().and_then(|p| p.split_first()) else {
+                continue;
+            };
+            let Some(slot) = form_slots::record_slot(tag, fields, first) else {
+                continue;
+            };
+            let mut value = fields[slot].trim();
+            if let [index] = rest {
+                let options = payload.get_or_insert_with(|| split_1c_braced_fields(value, 0));
+                let Some(raw) = options.as_ref().and_then(|options| options.get(*index)) else {
+                    continue;
+                };
+                value = raw.trim();
+            }
+            if let [default] = spec.control_wire.as_slice()
+                && value != default
+                && value.parse::<i64>().is_ok()
+                && !properties.iter().any(|(key, _)| *key == name)
+            {
+                properties.push((name, Value::Required));
+            }
+        }
+    }
+
+    pub(super) fn verify(
+        xml: &str,
+        tag: &str,
+        properties: &Properties,
+        indent: usize,
+    ) -> Result<(), FormSchemaWriteError> {
+        let mut siblings = None;
+        for (name, value) in properties {
+            if *value != Value::Required {
+                continue;
+            }
+            let written = if *name == "DisplayImportance" {
+                xml.split_once('>')
+                    .is_some_and(|(open, _)| open.contains(" DisplayImportance=\""))
+            } else {
+                if siblings.is_none() {
+                    siblings = Some(measured_order::siblings(xml, indent)?);
+                }
+                siblings
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|(child, _)| child == *name))
+            };
+            if !written {
+                return Err(FormSchemaWriteError::UnwrittenControlProperty {
+                    tag: tag.to_owned(),
+                    property: name,
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn insert(
         xml: &mut String,
         tag: &str,
         properties: &Properties,
         indent: usize,
     ) -> Result<(), FormSchemaWriteError> {
-        if properties.is_empty() {
+        if properties
+            .iter()
+            .all(|(_, value)| *value == Value::Required)
+        {
             return Ok(());
         }
         let siblings = measured_order::siblings(xml, indent)?;
         let mut edits = Vec::new();
-        for entry @ (name, _) in properties {
+        for entry @ (name, value) in properties {
+            if *value == Value::Required {
+                continue;
+            }
             // A typed property may have been emitted by the original layout
             // codec. Do not duplicate it or move its existing siblings.
             if siblings.iter().any(|(child, _)| child == *name) {
@@ -192,6 +289,7 @@ mod measured_slots {
         let tab = "\t".repeat(indent);
         for (name, value) in properties {
             match value {
+                Value::Required => continue,
                 Value::Scalar(value) => {
                     xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
                         indent,
@@ -2767,6 +2865,10 @@ pub(super) type CanonicalFormChoiceParameterCluster = FormChoiceParameterCluster
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum FormSchemaWriteError {
+    UnwrittenControlProperty {
+        tag: String,
+        property: &'static str,
+    },
     InvalidControlXml,
     UnresolvedReferenceMember {
         item_id: String,
@@ -4395,7 +4497,11 @@ pub(super) fn parse_form_auto_command_bar_fields(
         shortcut: fields
             .get(FormFieldSchema::GROUP_SHORTCUT)
             .and_then(|raw| parse_common_command_shortcut_value(raw)),
-        measured: measured_slots::read("AutoCommandBar", fields, object_refs, true),
+        measured: {
+            let mut properties = measured_slots::read("AutoCommandBar", fields, object_refs, true);
+            measured_slots::require_stored(&mut properties, "AutoCommandBar", fields, 0);
+            properties
+        },
         id: id.to_string(),
         name,
         display_importance: schema.display_importance(fields),
@@ -15267,6 +15373,12 @@ fn parse_form_child_item_with_metadata_owners(
                 ));
                 values.sort_by_key(|(name, _)| measured_order::rank(tag, name));
             }
+            measured_slots::require_stored(
+                &mut values,
+                tag,
+                fields,
+                display_importance_top_level_offset,
+            );
             values
         },
         tag,
@@ -33232,13 +33344,17 @@ fn format_form_body_open_xml_with_dcs_profiles(
         }
     }
     if let Some(command_bar) = auto_command_bar {
+        let start = xml.len();
         let display_importance = command_bar
             .display_importance
             .map(|value| format!(" DisplayImportance=\"{}\"", escape_xml_text(value)))
             .unwrap_or_default();
         if command_bar.user_visible.is_some()
             || command_bar.shortcut.is_some()
-            || !command_bar.measured.is_empty()
+            || command_bar
+                .measured
+                .iter()
+                .any(|(name, _)| *name != "DisplayImportance")
             || command_bar.horizontal_align.is_some()
             || command_bar.autofill == Some(false)
             || !command_bar.child_items.is_empty()
@@ -33280,6 +33396,7 @@ fn format_form_body_open_xml_with_dcs_profiles(
                 escape_xml_text(&command_bar.id)
             ));
         }
+        measured_slots::verify(&xml[start..], "AutoCommandBar", &command_bar.measured, 2)?;
     }
     if !events.is_empty() {
         xml.push_str("\t<Events>\r\n");
@@ -34460,7 +34577,9 @@ pub(super) fn format_form_child_item_xml(
     table_addition_child: bool,
 ) -> Result<String, FormSchemaWriteError> {
     if item.tag == "ContextMenu" {
-        return format_form_context_menu_xml(item, indent);
+        let xml = format_form_context_menu_xml(item, indent)?;
+        measured_slots::verify(&xml, item.tag, &item.measured, indent + 1)?;
+        return Ok(xml);
     }
     let tab = "\t".repeat(indent);
     let display_importance = item
@@ -34473,9 +34592,14 @@ pub(super) fn format_form_child_item_xml(
         && item.item_shortcut.is_none()
         && item.title.is_empty()
         && item.tooltip.is_empty()
-        && item.measured.is_empty()
+        && item
+            .measured
+            .iter()
+            .all(|(name, _)| *name == "DisplayImportance")
     {
-        return Ok(empty_form_service_item_xml(item, &tab, &display_importance));
+        let xml = empty_form_service_item_xml(item, &tab, &display_importance);
+        measured_slots::verify(&xml, item.tag, &item.measured, indent + 1)?;
+        return Ok(xml);
     }
     let early_title_for_field = matches!(
         item.tag,
@@ -37533,6 +37657,7 @@ pub(super) fn format_form_child_item_xml(
     }
     xml.push_str(&format!("{tab}</{}>\r\n", item.tag));
     measured_slots::insert(&mut xml, item.tag, &item.measured, indent + 1)?;
+    measured_slots::verify(&xml, item.tag, &item.measured, indent + 1)?;
     Ok(xml)
 }
 
@@ -38797,7 +38922,10 @@ pub(super) fn format_form_context_menu_xml(
         .unwrap_or_default();
     if item.user_visible.is_some()
         || item.item_shortcut.is_some()
-        || !item.measured.is_empty()
+        || item
+            .measured
+            .iter()
+            .any(|(name, _)| *name != "DisplayImportance")
         || item.autofill == Some(false)
         || !item.child_items.is_empty()
     {

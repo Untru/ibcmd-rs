@@ -3521,6 +3521,10 @@ impl FormChildItemDisplayImportanceSchema {
         Some(Self { slot })
     }
 
+    pub fn has_stored_importance(self, fields: &[&str]) -> bool {
+        fields.get(self.slot).is_some_and(|raw| raw.trim() != "0")
+    }
+
     pub fn display_importance(self, fields: &[&str]) -> Option<&'static str> {
         match fields.get(self.slot)?.trim() {
             "1" => Some("VeryHigh"),

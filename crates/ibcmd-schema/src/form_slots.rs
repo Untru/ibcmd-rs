@@ -233,6 +233,43 @@ pub fn reader_bindings(tag: &str) -> &'static [(&'static str, &'static Property)
     bindings(tag, true)
 }
 
+/// Properties with one numeric baseline and one address. Multi-cell
+/// replacements and context-dependent table templates have their own codecs.
+pub fn scalar_checks(tag: &str) -> &'static [(&'static str, &'static Property)] {
+    type Checks = BTreeMap<&'static str, Vec<(&'static str, &'static Property)>>;
+    static CHECKS: OnceLock<Checks> = OnceLock::new();
+    CHECKS
+        .get_or_init(|| {
+            let mut checks = Checks::new();
+            for (control, properties) in &oracle().controls {
+                if !control.ends_with("Field")
+                    && !control.ends_with("Addition")
+                    && !matches!(
+                        control.as_str(),
+                        "Button" | "ContextMenu" | "AutoCommandBar" | "Popup"
+                    )
+                {
+                    continue;
+                }
+                for (name, spec) in properties {
+                    if control == "Popup" && !shared_property(control, name) {
+                        continue;
+                    }
+                    if matches!(spec.control_wire.as_slice(), [raw] if raw.parse::<i64>().is_ok())
+                        && spec.replacement.is_empty()
+                        && (spec.number_probe.is_some() || !spec.wire_mappings.is_empty())
+                        && spec.path().is_some_and(|path| matches!(path, [_] | [_, _]))
+                    {
+                        checks.entry(control).or_default().push((name, spec));
+                    }
+                }
+            }
+            checks
+        })
+        .get(tag)
+        .map_or(&[], Vec::as_slice)
+}
+
 fn bindings(tag: &str, reader: bool) -> &'static [(&'static str, &'static Property)] {
     type Bindings = BTreeMap<&'static str, Vec<(&'static str, &'static Property)>>;
     static WRITER: OnceLock<Bindings> = OnceLock::new();
