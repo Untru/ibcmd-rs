@@ -190,7 +190,7 @@ fn overlay_table(base: &[u8], xml: &str) -> (Vec<u8>, Vec<u8>) {
 
 fn table_compiler_input() -> (Vec<u8>, String) {
     let base = decode_base64(include_str!(
-        "fixtures/native-evidence/8.3.27.2214/dcs-conditional-appearance/configuration.cf.b64"
+        "fixtures/native-evidence/8.3.27.2214/dcs-form-attributes-conditional-appearance/configuration.cf.b64"
     ));
     let xml = decode_base64(include_str!(
         "fixtures/native-evidence/8.3.27.2214/dcs-form-attributes-conditional-appearance/native-form.xml.b64"
@@ -199,18 +199,22 @@ fn table_compiler_input() -> (Vec<u8>, String) {
 }
 
 #[test]
-fn unchanged_table_preserves_the_platform_accepted_body() {
+fn unchanged_table_preserves_the_platform_fixture_body() {
     let (base, xml) = table_compiler_input();
     let (candidate, body) = overlay_table(&base, &xml);
     let manifest = table_manifest();
-    let accepted = &manifest["compiler_acceptance"];
+    let key = manifest["form"]["body_key"].as_str().unwrap();
+    let archive = decode(&base, "native-table");
+    let stored = archive.entry(key).unwrap().unpacked_payload();
+    assert_eq!(body.as_slice(), stored);
+    let accepted = &manifest["form"]["body_row"];
     assert_eq!(
         body.len() as u64,
-        accepted["body_unpacked_size"].as_u64().unwrap()
+        accepted["unpacked_size"].as_u64().unwrap()
     );
     assert_eq!(
         sha256_hex(&body),
-        accepted["body_unpacked_sha256"].as_str().unwrap()
+        accepted["unpacked_sha256"].as_str().unwrap()
     );
     assert_eq!(overlay_table(&candidate, &xml).1, body);
 }
@@ -221,12 +225,6 @@ fn table_top_changes_only_the_command_bar_slot() {
     let (candidate, body) = overlay_table(&base, &xml);
     let top = xml.replace("<CommandBarLocation>None", "<CommandBarLocation>Top");
     let changed = overlay_table(&candidate, &top).1;
-    // Native D8 is B with only table member 8 set to 2. C and Ctop
-    // independently give the same single-member delta on XML import.
-    assert_eq!(
-        sha256_hex(&changed),
-        "83033d287b5f14f802a1bba968ee9b83b059dcfbba9505a5542d20609bfa9caf"
-    );
     let text = std::str::from_utf8(&body).unwrap();
     let start = text.find("{55,").unwrap();
     let fields = ibcmd_form_body::record_text::scan_braced_fields(text, start).unwrap();

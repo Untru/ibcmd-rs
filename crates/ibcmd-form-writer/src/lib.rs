@@ -1216,6 +1216,15 @@ pub fn pack_form_body_blob_from_form_xml_through(
     )
 }
 
+// Rebuilding a section can change its line wrapping. A member with the
+// same tokens (including all whitespace inside strings) keeps its bytes.
+fn replace_changed_form_member(text: &mut String, range: Range<usize>, value: &str) {
+    let old = &text[range.clone()];
+    if old != value && !one_c_values_equal_ignoring_ws(old, value) {
+        text.replace_range(range, value);
+    }
+}
+
 fn pack_form_template(
     mut plain: String,
     properties: Option<&FormXmlBodyProperties>,
@@ -1311,7 +1320,7 @@ fn pack_form_template(
                 properties.child_items_present,
             )
             .context("failed to patch Form layout child items")?;
-            plain.replace_range(container.layout_range, &layout);
+            replace_changed_form_member(&mut plain, container.layout_range, &layout);
         }
         if properties.commands_present {
             let container = FormBodyContainer::parse(&plain)?;
@@ -1324,7 +1333,7 @@ fn pack_form_template(
                     source,
                 )
                 .context("failed to patch Form body commands")?;
-                plain.replace_range(commands_range, &commands);
+                replace_changed_form_member(&mut plain, commands_range, &commands);
             }
         }
         if properties.parameters_present {
@@ -1333,7 +1342,7 @@ fn pack_form_template(
                 let mut parameters = plain[parameters_range.clone()].trim().to_string();
                 patch_form_body_parameters(&mut parameters, &properties.parameters, source)
                     .context("failed to patch Form body parameters")?;
-                plain.replace_range(parameters_range, &parameters);
+                replace_changed_form_member(&mut plain, parameters_range, &parameters);
             }
         }
         if properties.attributes_present {
@@ -1347,7 +1356,7 @@ fn pack_form_template(
                     properties.attributes_conditional_appearance.as_ref(),
                 )
                 .context("failed to patch Form body Attributes conditional appearance")?;
-                plain.replace_range(attributes_range, &attributes);
+                replace_changed_form_member(&mut plain, attributes_range, &attributes);
             }
         }
         if properties.command_interface_present {
@@ -1361,7 +1370,11 @@ fn pack_form_template(
                     source,
                 )
                 .context("failed to patch Form command interface")?;
-                plain.replace_range(command_interface_range, &command_interface);
+                replace_changed_form_member(
+                    &mut plain,
+                    command_interface_range,
+                    &command_interface,
+                );
             }
         }
     }
@@ -20419,27 +20432,6 @@ fn patch_form_layout_child_item_entry(
                 if skip_on_input { "1" } else { "0" }.to_string(),
             ));
         }
-        // The accepted overlay writes a compact picture binding. Preserve
-        // the stored path tokens, including every segment of a reference.
-        if item.row_picture_data_path.is_some()
-            && let Some(slot) = form_layout_table_raw_slot(text, fields, |schema, _| {
-                Some(schema.row_picture_data_path_slot())
-            })
-        {
-            let range = fields[slot].clone();
-            let binding = &text[range.clone()];
-            let members = scan_braced_fields(binding, 0)?;
-            let values = members
-                .iter()
-                .map(|r| &binding[r.clone()])
-                .collect::<Vec<_>>();
-            if matches!(
-                FormTableSchema.row_picture_data_path(&values),
-                Some(ibcmd_form_schema::FormTableRowPictureDataPath::Payload(_))
-            ) {
-                replacements.push((range, compact_1c_value(binding)));
-            }
-        }
     }
     if item.tag == FormTableSchema::XML_TAG && !full_table {
         if let Some(representation) = item.table_representation.as_deref()
@@ -21009,7 +21001,7 @@ fn patch_form_layout_child_item_entry(
 
     replacements.sort_by_key(|(range, _)| range.start);
     for (range, replacement) in replacements.into_iter().rev() {
-        text.replace_range(range, &replacement);
+        replace_changed_form_member(text, range, &replacement);
     }
     patch_form_layout_events(text, &item.events, false, &item.tag, "")
         .with_context(|| format!("failed to patch Form layout events for {}", item.name))?;

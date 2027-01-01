@@ -261,7 +261,7 @@ fn patch_bag(
             continue;
         };
         if let Some(value) = replacement {
-            if old != value {
+            if old != value && !one_c_values_equal_ignoring_ws(old, &value) {
                 edits.push((range(slot + 1), value));
             }
         } else {

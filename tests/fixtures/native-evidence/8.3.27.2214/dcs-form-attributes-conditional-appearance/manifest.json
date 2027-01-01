@@ -51,7 +51,14 @@
     "packed_rows_equal_between_rounds": true,
     "unpacked_rows_equal_between_rounds": true
   },
+  "unchanged_overlay": {
+    "input_cf": "configuration_cf",
+    "input_xml": "form.native_xml",
+    "criterion": "The unpacked overlay body equals form.body_row byte for byte. Compression and outer CF bytes are outside this comparison."
+  },
   "compiler_acceptance": {
+    "variant": "B",
+    "scope": "Separate platform acceptance of the compact picture binding and period when adding the wrapper to the seed. This is not the unchanged overlay oracle.",
     "status": "platform_load_apply_save_export_passed",
     "profile": "storage:mssql-config-configsave",
     "base_fixture_id": "8.3.27.2214-xml-2.20-dcs-conditional-appearance",
@@ -170,7 +177,7 @@
     "The complete selected Catalog tree and both Form raw rows are byte-stable across two fresh ru_RU file-infobase rounds.",
     "The physical payload is an unkeyed direct base64 Settings document after exact active descriptor fields and has no record-type UUID.",
     "The absent baseline has no Form wrapper and retains the exact inactive 0,0 plus empty Settings tail representation.",
-    "The production offline form overlay loaded, applied, saved, and re-exported through the pinned platform; its packed and unpacked body row remained exact."
+    "The platform retained the unpacked body of reconstructed variant B with a compact picture binding and period. It exported the same Form.xml as the fixture."
   ],
   "non_claims": [
     "No boolean, Font, StyleItem reference, missing selection/filter, metadata, multiple rule, multiple selected field, multiple appearance value, different operator/right/value type, or empty item behavior is inferred.",
