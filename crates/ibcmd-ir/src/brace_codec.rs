@@ -63,6 +63,13 @@ fn decode_localized(node: &Brace, label: &str) -> Result<LocalizedText> {
     decode_localized_pairs(&items[1..], |v| as_str(v, label))
 }
 
+/// Some metadata lists accept more than one class of object. Only the
+/// class component participates in the comparison.
+pub(crate) fn reference_list_accepts(kinds: &str, name: &str) -> bool {
+    name.split_once('.')
+        .is_some_and(|(kind, _)| kinds.split('|').any(|candidate| candidate == kind))
+}
+
 fn decode_design_time_ref_list(
     node: &Brace,
     expected_kind: Option<&str>,
@@ -77,7 +84,7 @@ fn decode_design_time_ref_list(
             match resolver.name_of(&uuid) {
                 Some(name) => {
                     if let Some(kind) = expected_kind
-                        && !name.starts_with(&format!("{kind}."))
+                        && !reference_list_accepts(kind, name)
                     {
                         bail!("{label}: expected `{kind}.*`, resolved `{name}`");
                     }
@@ -152,7 +159,7 @@ fn encode_design_time_ref_list(
             return Ok(name.to_ascii_lowercase());
         }
         if let Some(kind) = expected_kind
-            && !name.starts_with(&format!("{kind}."))
+            && !reference_list_accepts(kind, name)
         {
             bail!("{label}: expected `{kind}.*`, got `{name}`");
         }
@@ -423,7 +430,10 @@ pub fn decode_record_field(
             ValueKind::EnumList(map),
         ) => decode_use_purposes(node, map, label),
         (
-            F_DEFAULT_ROLES | F_ADDITIONAL_DICTIONARIES | F_CONTENT,
+            F_DEFAULT_ROLES
+            | F_ADDITIONAL_DICTIONARIES
+            | F_CONTENT
+            | ibcmd_format_schema::configuration::F_RESTRICTION_ROLES,
             ValueKind::DesignTimeRefList { expected_kind },
         ) => {
             if as_list(node, label)?.len() < 2 {

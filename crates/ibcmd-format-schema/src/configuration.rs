@@ -24,6 +24,8 @@ pub const F_USE_PURPOSES: FieldId = FieldId("UsePurposes");
 pub use crate::basic_form::{USE_PURPOSE_VALUES, USE_PURPOSES_GUID};
 pub const F_SCRIPT_VARIANT: FieldId = FieldId("ScriptVariant");
 pub const F_DEFAULT_INTERFACE: FieldId = FieldId("DefaultInterface");
+pub const F_RESTRICTION_ROLES: FieldId = FieldId("StandaloneConfigurationRestrictionRoles");
+pub const F_APPEARANCE_TEMPLATE: FieldId = FieldId("DefaultReportAppearanceTemplate");
 pub const F_ADDITIONAL_DICTIONARIES: FieldId = FieldId("AdditionalFullTextSearchDictionaries");
 pub const F_DEFAULT_ROLES: FieldId = FieldId("DefaultRoles");
 pub const F_VENDOR: FieldId = FieldId("Vendor");
@@ -504,11 +506,11 @@ const SLOTS_V68: &[SlotAccounting] = &[
     SlotAccounting::Field(F_KEEP_MAPPING),                       // 49
     SlotAccounting::Field(F_USERS_CHOICE_FORM),                  // 50
     SlotAccounting::DeferredUnmodeled,                           // 51
-    SlotAccounting::IgnoredWithDefault("{0,0}"),                 // 52
+    SlotAccounting::Field(F_RESTRICTION_ROLES),                  // 52
     SlotAccounting::DeferredUnmodeled, // 53: UsedMobileApplicationFunctionalities
     SlotAccounting::IgnoredWithDefault("{0}"), // 54
     SlotAccounting::Field(F_URL_STORAGE), // 55
-    SlotAccounting::IgnoredWithDefault("\"\""), // 56
+    SlotAccounting::Field(F_APPEARANCE_TEMPLATE), // 56
     SlotAccounting::Field(F_BINARY_DATA_STORAGE_MODE), // 57
     SlotAccounting::IgnoredWithDefault("1"), // 58
     SlotAccounting::DeferredUnmodeled, // 59: AllowedIncomingShareRequestTypes
@@ -651,6 +653,12 @@ pub fn historical_prefix_tail(tag: &str, arity: usize) -> Option<Vec<HistoricalP
                 ),
             ) => HistoricalPrefixTailValue::Literal(NIL),
             (51, SlotAccounting::DeferredUnmodeled) => HistoricalPrefixTailValue::PermissionFlags,
+            (_, SlotAccounting::Field(F_RESTRICTION_ROLES)) => {
+                HistoricalPrefixTailValue::Literal("{0,0}")
+            }
+            (_, SlotAccounting::Field(F_APPEARANCE_TEMPLATE)) => {
+                HistoricalPrefixTailValue::Literal("\"\"")
+            }
             (53, SlotAccounting::DeferredUnmodeled) => {
                 HistoricalPrefixTailValue::FunctionalityTable
             }
@@ -1104,7 +1112,7 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     designer_field(
         F_ADDITIONAL_DICTIONARIES,
         ValueKind::DesignTimeRefList {
-            expected_kind: Some("CommonTemplate"),
+            expected_kind: Some("CommonTemplate|Constant"),
         },
     ),
     reference(
@@ -1173,6 +1181,7 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         "defaultReportSettingsForm",
         "CommonForm",
     ),
+    designer_field(F_APPEARANCE_TEMPLATE, ValueKind::Str),
     root_reference(F_DYNAMIC_LIST_FORM, "CommonForm"),
     reference(
         F_DEFAULT_SEARCH_FORM,
@@ -1184,6 +1193,12 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
     root_reference(F_VERSION_FORM, "CommonForm"),
     root_reference(F_DIFFERENCES_FORM, "CommonForm"),
     root_reference(F_USERS_CHOICE_FORM, "CommonForm"),
+    designer_field(
+        F_RESTRICTION_ROLES,
+        ValueKind::DesignTimeRefList {
+            expected_kind: Some("Role"),
+        },
+    ),
     designer_enum(F_WINDOW_MODE, &WINDOW_MODES, "Normal", ProfileId::V8_3_27),
     designer_field(
         F_DEFAULT_INTERFACE,

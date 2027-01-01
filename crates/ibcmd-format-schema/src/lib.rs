@@ -801,6 +801,7 @@ pub enum ValueKind {
         expected_kind: Option<&'static str>,
     },
     DesignTimeRefList {
+        /// Single class name or a pipe-separated set of allowed classes.
         expected_kind: Option<&'static str>,
     },
     /// Reference list whose empty form omits the count atom (`{0}` instead of `{0,0}`).

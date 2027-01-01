@@ -1004,9 +1004,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         (42, "\"\""),
         (44, "1"),
         (49, "1"),
-        (52, "{0,0}"),
         (54, "{0}"),
-        (56, "\"\""),
         (58, "1"),
     ] {
         expect(t, index, expected)?;
@@ -1418,7 +1416,9 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     push(property(cfg::F_DEFAULT_REPORT_FORM)?);
     push(property(cfg::F_DEFAULT_REPORT_VARIANT_FORM)?);
     push(property(cfg::F_DEFAULT_REPORT_SETTINGS_FORM)?);
-    push(el("DefaultReportAppearanceTemplate"));
+    let template = property(cfg::F_APPEARANCE_TEMPLATE)?;
+    super::validate_appearance_template(&template.text)?;
+    push(template);
     push(property(cfg::F_DYNAMIC_LIST_FORM)?);
     // Field 37, written by `root.rs` (Управление задачами names
     // `CommonForm.ФормаПоиска` there).
@@ -1448,7 +1448,13 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     }
     push(el("RequiredMobileApplicationPermissions"));
     push(functionalities);
-    push(el("StandaloneConfigurationRestrictionRoles"));
+    push(
+        el(cfg::F_RESTRICTION_ROLES.0).children(
+            refs(cfg::F_RESTRICTION_ROLES)?
+                .iter()
+                .map(|role| leaf("xr:Item", role).attr("type", "xr:MDObjectRef")),
+        ),
+    );
     push(el("MobileApplicationURLs"));
     push(share_types);
     // A tuple older than 8.5 read by 8.5 gets the defaults 8.5 gives such a
@@ -2173,6 +2179,16 @@ mod tests {
             compat: compatibility(&writer),
         };
         let mut xml = fs::read_to_string(&path).unwrap();
+        let role = "20000000-0000-4000-8000-000000000052";
+        writer
+            .index
+            .external_objects
+            .insert("Role.Restricted".into(), role.into());
+        reader.names.set_name(role, "Role.Restricted");
+        xml = xml.replace("<StandaloneConfigurationRestrictionRoles/>",
+            "<StandaloneConfigurationRestrictionRoles><xr:Item>Role.Restricted</xr:Item></StandaloneConfigurationRestrictionRoles>")
+            .replace("<DefaultReportAppearanceTemplate/>",
+                "<DefaultReportAppearanceTemplate>CommonTemplate.Print</DefaultReportAppearanceTemplate>");
         let mut expected = Vec::new();
         for (slot, tag, kind) in [
             (22usize, "CommonSettingsStorage", "SettingsStorage"),
@@ -2226,6 +2242,13 @@ mod tests {
         let tree = parse_row(&bytes).unwrap();
         let tuple = super::read_row(&tree).unwrap().tuple;
         let output = export_descriptor("Configuration", &bytes, &reader).unwrap();
+        assert_eq!(
+            tuple[52].at(&[2, 2, 1]).and_then(Brace::as_atom),
+            Some(role)
+        );
+        assert_eq!(tuple[56].as_str(), Some("CommonTemplate.Print"));
+        assert!(output.contains(">Role.Restricted</xr:Item>"));
+        assert!(output.contains(">CommonTemplate.Print</DefaultReportAppearanceTemplate>"));
         for (slot, id, element) in expected {
             assert_eq!(tuple[slot].as_atom(), Some(id.as_str()));
             assert!(output.contains(&element), "{element}");

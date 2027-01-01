@@ -640,6 +640,18 @@ fn source_properties<'a>(
     Ok(result)
 }
 
+// The platform stores the qualified XML text itself, not a UUID.
+fn validate_appearance_template(value: &str) -> Result<()> {
+    if !value.is_empty()
+        && value
+            .strip_prefix("CommonTemplate.")
+            .is_none_or(str::is_empty)
+    {
+        bail!("Configuration.DefaultReportAppearanceTemplate has unknown target {value:?}");
+    }
+    Ok(())
+}
+
 fn properties_tuple(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,
@@ -653,9 +665,7 @@ fn properties_tuple(
     // default block already have their own codecs (for example DefaultRoles).
     let defaults = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
     for name in [
-        "DefaultReportAppearanceTemplate",
         "RequiredMobileApplicationPermissions",
-        "StandaloneConfigurationRestrictionRoles",
         "MobileApplicationURLs",
         "DatabaseTablespacesUseMode",
     ] {
@@ -713,6 +723,12 @@ fn properties_tuple(
         }
     }
 
+    if let Some(template) = p.child(cfg::F_APPEARANCE_TEMPLATE.0) {
+        if !template.children.is_empty() || !template.attrs.is_empty() {
+            bail!("Configuration.DefaultReportAppearanceTemplate requires scalar text");
+        }
+        validate_appearance_template(&template.text)?;
+    }
     let functionalities = mobile_functionalities(p)?;
     let permissions = permissions_of(&functionalities);
     let legacy_permissions = legacy_permissions_of(&functionalities);
@@ -1904,6 +1920,14 @@ mod tests {
             compile_root(name, value).unwrap();
             assert!(compile_root(name, "Unknown").is_err());
         }
+        assert!(compile_root("DefaultReportAppearanceTemplate", "Catalog.A").is_err());
+        assert!(
+            compile_root(
+                "StandaloneConfigurationRestrictionRoles",
+                "<Item>Catalog.A</Item>"
+            )
+            .is_err()
+        );
         assert!(compile_root("DefaultInterface", "Interface.Unknown").is_err());
         assert!(
             compile_root(
@@ -1914,11 +1938,6 @@ mod tests {
         );
         for (name, value) in [
             ("UsePurposes", "<Value>MobilePlatformApplication</Value>"),
-            ("DefaultReportAppearanceTemplate", "CommonTemplate.A"),
-            (
-                "StandaloneConfigurationRestrictionRoles",
-                "<Item>Role.A</Item>",
-            ),
             (
                 "RequiredMobileApplicationPermissions",
                 "<Value>Camera</Value>",

@@ -953,6 +953,18 @@ fn configuration_projects_absent_roles_dictionaries_and_defaults() -> Result<()>
             "AdditionalFullTextSearchDictionaries",
             "CommonTemplate.Dictionary",
         );
+        context.names.set_name(OTHER, "Constant.Dictionary");
+        let constant = export_descriptor("Configuration", &bytes, &context)?;
+        assert!(constant.contains(">Constant.Dictionary</xr:Item>"));
+        let named = configuration_with_properties(
+            version,
+            &[("Constant", "Dictionary", OTHER)],
+            "<AdditionalFullTextSearchDictionaries><xr:Item xsi:type=\"xr:MDObjectRef\">Constant.Dictionary</xr:Item></AdditionalFullTextSearchDictionaries>",
+        )?;
+        let xml = export_descriptor("Configuration", &raw_row_text(&named)?, &context)?;
+        assert!(xml.contains(">Constant.Dictionary</xr:Item>"));
+        context.names.set_name(OTHER, "Catalog.Unrelated");
+        assert!(export_descriptor("Configuration", &bytes, &context).is_err());
         let out = TestScratch::new("configuration-defaults");
         dump_full_rows(&out, vec![root], version)?;
         let xml = std::fs::read_to_string(out.join("Configuration.xml"))?;
