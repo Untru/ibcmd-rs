@@ -27,6 +27,30 @@ pub fn base_free_entries(
     collect_entries(stage)
 }
 
+pub(crate) fn file_import_entries(
+    root: &Path,
+    version: InfobaseConfigSourceVersion,
+    stored: &BTreeMap<String, Vec<u8>>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let stage = super::empty_stage::prepare_empty_stage(root, Some(version.as_str()))?;
+    for row in stage
+        .rows()
+        .filter(|row| row.source.ends_with("/Ext/Form.xml"))
+    {
+        if let Some(base) = stored.get(&row.file_name)
+            && !super::default_handler_slots(base)
+        {
+            warnings.extend(super::delta_stage::slot_warning(
+                &row.source,
+                base,
+                Some(&row.blob),
+            ));
+        }
+    }
+    collect_entries(stage)
+}
+
 fn collect_entries(stage: super::empty_stage::EmptyStage) -> Result<BTreeMap<String, Vec<u8>>> {
     let failures = stage.failures().collect::<Vec<_>>();
     if !failures.is_empty() {
@@ -79,6 +103,7 @@ pub(crate) fn bootstrap_patch(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
     templates: Vec<BootstrapTemplate>,
+    warnings: &mut Vec<crate::extension::build::BuildIssue>,
 ) -> Result<(StoragePatch, usize, BTreeMap<StorageKey, BootstrapTemplate>)> {
     let mut owners = BTreeMap::new();
     for template in templates {
@@ -89,9 +114,10 @@ pub(crate) fn bootstrap_patch(
     }
     let mut bodies = BTreeMap::new();
     let (patch, retained) = build_patch(|| {
-        let stage =
+        let mut stage =
             super::empty_stage::prepare_cf_bootstrap(root, source_version.as_str(), &owners)?;
-        for object in &stage.objects {
+        for object in &mut stage.objects {
+            warnings.append(&mut object.warnings);
             if let Some(template) = owners.remove(&object.xml) {
                 let key = StorageKey::new(&format!("{}.0", object.uuid))?;
                 if bodies.insert(key, template).is_some() {
