@@ -454,13 +454,19 @@ pub fn decode_font_brace(node: &Brace, _resolver: &dyn RefResolver, label: &str)
     let kind = as_atom(item(fields, 1, label)?, label)?;
     if kind == "0" {
         let mask = as_atom(item(fields, 2, label)?, label)?;
-        if mask != "575"
-            && !matches_zero_mask_absolute_font(fields.iter().map(Brace::as_atom))
-            && !matches_extended_absolute_font(fields.iter().map(Brace::as_atom))
-        {
-            bail!("{label}: unsupported absolute font mask");
-        }
+        let explicit_zero_line_height = match mask {
+            "575" => false,
+            "0" if matches_zero_mask_absolute_font(fields.iter().map(Brace::as_atom)) => false,
+            "831" => {
+                if !matches_extended_absolute_font(fields.iter().map(Brace::as_atom)) {
+                    bail!("{label}: unsupported absolute font lineHeight layout or value");
+                }
+                true
+            }
+            _ => bail!("{label}: unsupported absolute font mask"),
+        };
         return Ok(FontIr {
+            explicit_zero_line_height,
             kind: FontKindIr::Absolute,
             reference: None,
             face_name: Some(as_str(item(fields, 16, label)?, label)?.replace("\r\n", "\n")),
@@ -534,6 +540,7 @@ pub fn decode_font_brace(node: &Brace, _resolver: &dyn RefResolver, label: &str)
     };
 
     Ok(FontIr {
+        explicit_zero_line_height: false,
         kind: font_kind,
         reference,
         face_name,
@@ -577,6 +584,9 @@ pub fn encode_font_brace(
         ProfileId::V8_3_27 => 7i64,
         ProfileId::V8_5_1 | ProfileId::V8_5_4 => 8i64,
     };
+    if font.explicit_zero_line_height && (rev != 8 || font.kind != FontKindIr::Absolute) {
+        bail!("{label}: lineHeight requires an 8.5 absolute font");
+    }
     if font.kind == FontKindIr::Absolute {
         let face_name = font
             .face_name
@@ -601,10 +611,15 @@ pub fn encode_font_brace(
         let scale = font
             .scale
             .ok_or_else(|| anyhow!("{label}: Absolute font missing scale"))?;
+        let mask = if font.explicit_zero_line_height {
+            831
+        } else {
+            575
+        };
         let mut items = vec![
             Brace::num(rev),
             Brace::num(0),
-            Brace::num(575),
+            Brace::num(mask),
             Brace::num(height),
             Brace::num(0),
             Brace::num(0),
@@ -723,6 +738,7 @@ pub fn encode_font_brace(
 fn decode_font_designer(
     node: &XmlNode,
     ancestor_namespaces: &[&[(String, String)]],
+    profile: ProfileId,
     label: &str,
 ) -> Result<FontIr> {
     let mut kind: Option<FontKindIr> = None;
@@ -734,6 +750,7 @@ fn decode_font_designer(
     let mut underline = None;
     let mut strikeout = None;
     let mut scale = None;
+    let mut explicit_zero_line_height = false;
 
     for (key, value) in &node.attrs {
         match key.as_str() {
@@ -761,6 +778,12 @@ fn decode_font_designer(
             "italic" => italic = Some(parse_bool_text(value, label)?),
             "underline" => underline = Some(parse_bool_text(value, label)?),
             "strikeout" => strikeout = Some(parse_bool_text(value, label)?),
+            "lineHeight" => {
+                if value != "0" || profile == ProfileId::V8_3_27 {
+                    bail!("{label}: unsupported lineHeight `{value}` for {profile:?}");
+                }
+                explicit_zero_line_height = true;
+            }
             "scale" => {
                 scale = Some(
                     value
@@ -773,6 +796,9 @@ fn decode_font_designer(
         }
     }
 
+    if explicit_zero_line_height && kind != Some(FontKindIr::Absolute) {
+        bail!("{label}: lineHeight requires an absolute font");
+    }
     let kind = match kind {
         Some(k) => k,
         None if reference.is_none()
@@ -805,6 +831,7 @@ fn decode_font_designer(
     }
 
     Ok(FontIr {
+        explicit_zero_line_height,
         kind,
         reference,
         face_name,
@@ -917,6 +944,7 @@ fn decode_font_edt(inner: &XmlNode, label: &str) -> Result<FontIr> {
                 }
             }
             Ok(FontIr {
+                explicit_zero_line_height: false,
                 kind: FontKindIr::Absolute,
                 reference: None,
                 face_name: Some(
@@ -975,6 +1003,7 @@ fn decode_font_edt(inner: &XmlNode, label: &str) -> Result<FontIr> {
                 Some(other) => bail!("{label}: unsupported EDT font ref `{other}`"),
             };
             Ok(FontIr {
+                explicit_zero_line_height: false,
                 kind,
                 reference: reference.map(FontReference::Name),
                 face_name,
@@ -1291,6 +1320,7 @@ fn resolve_v8ui_xsi_type<'a>(
 pub fn decode_style_value_designer(
     node: &XmlNode,
     ancestor_namespaces: &[&[(String, String)]],
+    profile: ProfileId,
     declared_type: Option<&str>,
     label: &str,
 ) -> Result<StyleValueIr> {
@@ -1311,6 +1341,7 @@ pub fn decode_style_value_designer(
         "Font" => Ok(StyleValueIr::Font(decode_font_designer(
             node,
             ancestor_namespaces,
+            profile,
             label,
         )?)),
         "Border" => Ok(StyleValueIr::Border(decode_border_designer(node, label)?)),

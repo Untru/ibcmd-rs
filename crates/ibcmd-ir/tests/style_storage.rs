@@ -146,14 +146,39 @@ fn revision_eight_absolute_font_exports_all_explicit_fields() -> anyhow::Result<
             r#"<Value xsi:type="v8ui:Font" faceName="Arial" height="10" bold="false" "#,
             r#"italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>"#,
         )));
-        let restored = decode_metadata_xml_with_resolver(
-            xml.as_bytes(),
-            ObjectKind::StyleItem,
-            profile,
-            true,
-            &NoLookup,
-        )?;
+        assert_eq!(encode_style_item_row(&object, profile, &NoLookup)?, row);
+        let import = |source: &str, target| {
+            decode_metadata_xml_with_resolver(
+                source.as_bytes(),
+                ObjectKind::StyleItem,
+                target,
+                true,
+                &NoLookup,
+            )
+        };
+        let source = xml.replace(r#"scale="100""#, r#"scale="100" lineHeight="0""#);
+        let explicit = import(&source, profile)?;
+        assert_eq!(encode_style_item_row(&explicit, profile, &NoLookup)?, row);
+        assert_eq!(
+            encode_metadata_xml_with_resolver(&explicit, profile, &NoLookup)?,
+            xml
+        );
+        for bad in [
+            source.replace(r#"lineHeight="0""#, r#"lineHeight="1""#),
+            source.replace(r#"kind="Absolute""#, r#"kind="AutoFont""#),
+        ] {
+            let err = import(&bad, profile).unwrap_err();
+            assert!(err.to_string().contains("lineHeight"));
+        }
+        let legacy = source.replace("2.21", "2.20").replace("2.22", "2.20");
+        let err = import(&legacy, ProfileId::V8_3_27).unwrap_err();
+        assert!(err.to_string().contains("lineHeight"));
+
+        let restored = import(&xml, profile)?;
         let canonical = encode_style_item_row(&restored, profile, &NoLookup)?;
+        let omitted = value.replace(",831,", ",575,");
+        let expected = parse_row(format!("{{1,{{3,1,{omitted},{header}}},0}}").as_bytes())?;
+        assert_eq!(canonical, expected);
         let decoded = decode_style_item_row(&canonical, profile, &NoLookup)?;
         let again = encode_metadata_xml_with_resolver(&decoded, profile, &NoLookup)?;
         assert_eq!(again, xml);
