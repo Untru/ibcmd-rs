@@ -15978,26 +15978,42 @@ fn writes_role_rights_to_source_layout() {
     let configuration_uuid = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
     let web_service_uuid = "99999999-9999-4999-9999-999999999999";
     let operation_uuid = "88888888-8888-4888-8888-888888888888";
+    // The root declares the role that owns the rights. The other descriptors
+    // below supply only the reference names used inside the rights body.
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor, index::ObjectEntry,
+    };
+    let mut context = DescriptorContext::standalone("2.20");
+    let role_path = Path::new("Roles/Editor.xml");
+    context.index.objects.insert(
+        "Role.Editor".into(),
+        ObjectEntry {
+            kind: "Role".into(),
+            name: "Editor".into(),
+            uuid: role_uuid.into(),
+            full_name: "Role.Editor".into(),
+            path: role_path.into(),
+        },
+    );
+    let role_xml = format!(
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+        <Role uuid="{role_uuid}"><Properties><Name>Editor</Name><Synonym/><Comment/>
+        </Properties></Role></MetaDataObject>"#
+    );
     let role_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{6,\r\n{{3,\r\n{{1,0,{role_uuid}}},\"Editor\",{{1,\"en\",\"Editor\"}},\"\"}},0}}\r\n}}"
-            )
-            .as_bytes(),
-        );
-    // Rights refer to the configuration by its envelope UUID. Exercise the
-    // full descriptor writer alongside the rights name lookup.
-    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+        &compile_descriptor("Role", role_path, role_xml.as_bytes(), &context).unwrap(),
+    );
     let configuration_xml = format!(
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
         <Configuration uuid="{configuration_uuid}"><Properties><Name>DemoApp</Name>
         <CompatibilityMode>Version8_3_27</CompatibilityMode></Properties>
-        <ChildObjects/></Configuration></MetaDataObject>"#
+        <ChildObjects><Role>Editor</Role></ChildObjects></Configuration></MetaDataObject>"#
     );
     let configuration = compile_descriptor(
         "Configuration",
         Path::new("Configuration.xml"),
         configuration_xml.as_bytes(),
-        &DescriptorContext::standalone("2.20"),
+        &context,
     )
     .unwrap();
     let configuration_metadata = deflate_for_test(&configuration);
@@ -16075,6 +16091,9 @@ fn writes_role_rights_to_source_layout() {
     let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
 
     assert!(root.join("Configuration.xml").is_file());
+    let configuration = fs::read_to_string(root.join("Configuration.xml")).unwrap();
+    assert!(configuration.contains("<Role>Editor</Role>"));
+    assert!(root.join(role_path).is_file());
     assert_eq!(dumped.source_asset_rows, 1);
     let xml = fs::read_to_string(root.join("Roles/Editor/Ext/Rights.xml")).unwrap();
     assert!(xml.starts_with('\u{feff}'));
