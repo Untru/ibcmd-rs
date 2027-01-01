@@ -1796,7 +1796,13 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                     export.storage.failed
                 )
             };
-            errors.push(diagnostic("entry_export_failed", message));
+            // A full update used to refuse these rows at replacement time.
+            let code = if aside.is_some() && !args.fail_on_opaque && errors.is_empty() {
+                "update_failed"
+            } else {
+                "entry_export_failed"
+            };
+            errors.push(diagnostic(code, message));
         }
         return Err(CfCommandError {
             report: Box::new(CfCommandReport::Export(CfExportReport {
