@@ -450,6 +450,179 @@ fn check_probe(tag: &str, name: &str, value: &str, spec: &form_slots::Property) 
     Ok(())
 }
 
+// Keep the native child intact, including its service controls. A minimal
+// envelope isolates the stored editor from root and attribute rewriting.
+fn stored_field(tag: &str, name: &str, property: &str) -> Result<String> {
+    let source = form(tag, name, property);
+    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    let parsed = parse_form_body_plain(&body)?;
+    Ok(only_child(&parsed.layout)?.to_owned())
+}
+
+fn field_overlay(tag: &str, record: &str, property: &str, dialect: &str) -> Result<Vec<u8>> {
+    let kind = native_child_kind_uuid(tag).unwrap();
+    let body = format!(r#"{{4,{{59,1,{kind},{record}}},"module",{{0}}}}"#);
+    let head = FORM.replace("2.20", dialect);
+    let xml = format!(
+        r#"{head}<ChildItems><{tag} name="Probe" id="1">{property}</{tag}></ChildItems></Form>"#
+    );
+    let base = deflate_raw(body.as_bytes())?;
+    let packed =
+        pack_form_body_blob_from_form_xml_through(&base, xml.as_bytes(), None, None, None)?;
+    Ok(packed.blob)
+}
+
+fn check_field_overlay(
+    tag: &str,
+    record: &str,
+    property: &str,
+    dialect: &str,
+    expected: &str,
+) -> Result<()> {
+    let kind = native_child_kind_uuid(tag).unwrap();
+    let body = format!(r#"{{4,{{59,1,{kind},{expected}}},"module",{{0}}}}"#);
+    let actual = field_overlay(tag, record, property, dialect)?;
+    assert_eq!(actual, deflate_raw(body.as_bytes())?, "{tag} {property}");
+    Ok(())
+}
+
+fn with_dimension(record: &str, spec: &form_slots::Property, value: &str) -> Result<String> {
+    let [outer, inner] = spec.path().unwrap() else {
+        anyhow::bail!("expected one nested slot");
+    };
+    let bag = scan_braced_fields(record, 0)?[*outer].clone();
+    let cell = scan_braced_fields(record, bag.start)?[*inner].clone();
+    let mut changed = record.to_owned();
+    changed.replace_range(cell, value);
+    Ok(changed)
+}
+
+#[test]
+fn stored_period_sizes_replace_reset_and_insert() -> Result<()> {
+    let tag = "PeriodField";
+    let base = stored_field(tag, "MinWidth", "")?;
+    for name in ["MinWidth", "Width", "Height", "MaxWidth", "MaxHeight"] {
+        let spec = form_slots::property(tag, name).unwrap();
+        let one = with_dimension(&base, spec, "1")?;
+        let changed = with_dimension(&base, spec, "17")?;
+        check_field_overlay(tag, &one, &element(name, "17"), "2.20", &changed)?;
+        check_field_overlay(tag, &changed, "", "2.20", &base)?;
+        check_field_overlay(tag, &base, &element(name, "1"), "2.20", &one)?;
+        check_field_overlay(tag, &changed, &element(name, "17"), "2.20", &changed)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unchanged_stored_document_sizes_leave_the_entire_body_intact() -> Result<()> {
+    let tag = "TextDocumentField";
+    let property = "<Width>52</Width><Height>11</Height>";
+    let record = stored_field(tag, "Width", property)?;
+    check_field_overlay(tag, &record, property, "2.20", &record)
+}
+
+#[test]
+fn stored_fields_use_their_own_size_cells_and_control_defaults() -> Result<()> {
+    for tag in [
+        "CalendarField",
+        "ChartField",
+        "DendrogramField",
+        "FormattedDocumentField",
+        "GanttChartField",
+        "GeographicalSchemaField",
+        "GraphicalSchemaField",
+        "HTMLDocumentField",
+        "InputField",
+        "LabelField",
+        "PDFDocumentField",
+        "PictureField",
+        "PlannerField",
+        "ProgressBarField",
+        "SpreadSheetDocumentField",
+        "TextDocumentField",
+        "TrackBarField",
+    ] {
+        let base = stored_field(tag, "Width", "")?;
+        let mut changed = base.clone();
+        let mut xml = String::new();
+        for (name, value) in [
+            ("MinWidth", "1"),
+            ("Width", "52"),
+            ("Height", "11"),
+            ("MaxWidth", "80"),
+            ("MaxHeight", "20"),
+        ] {
+            if let Some(spec) = form_slots::property(tag, name) {
+                assert_eq!(
+                    at(&base, spec.path().unwrap())?,
+                    spec.control_wire[0],
+                    "{tag}.{name}"
+                );
+                changed = with_dimension(&changed, spec, value)?;
+                xml.push_str(&element(name, value));
+            }
+        }
+        check_field_overlay(tag, &base, &xml, "2.20", &changed)?;
+        check_field_overlay(tag, &changed, "", "2.20", &base)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_input_width_limit_follows_the_conditional_prefix() -> Result<()> {
+    let tag = "InputField";
+    let name = "MinWidth";
+    let record = stored_field(tag, name, "")?;
+    let changed = with_dimension(&record, form_slots::property(tag, name).unwrap(), "17")?;
+    let prefix = |mut text: String| -> Result<String> {
+        let fields = scan_braced_fields(&text, 0)?;
+        text.insert_str(fields[5].start, r#"{0,{0,{"B",0},0}},"#);
+        text.replace_range(fields[4].clone(), "1");
+        Ok(text)
+    };
+    check_field_overlay(
+        tag,
+        &prefix(record)?,
+        &element(name, "17"),
+        "2.20",
+        &prefix(changed)?,
+    )
+}
+
+#[test]
+fn stored_compact_input_refuses_an_unmeasured_minimum() -> Result<()> {
+    let tag = "InputField";
+    let xml = form(tag, "Width", "<Width>22</Width>");
+    let properties = parse_writable_form(xml.as_bytes())?;
+    let item = properties
+        .child_items
+        .iter()
+        .find(|i| i.tag == tag)
+        .unwrap();
+    let record = format_form_layout_new_extended_input_field_item(item, "0", &BTreeMap::new());
+    let error = field_overlay(tag, &record, "<MinWidth>17</MinWidth>", "2.20").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("InputField.MinWidth"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn stored_fields_refuse_unmapped_or_invalid_sizes_by_name() -> Result<()> {
+    for (tag, name, value) in [
+        ("PlannerField", "MaxHeight", "17"),
+        ("CheckBoxField", "Width", "17"),
+        ("RadioButtonField", "MinWidth", "17"),
+        ("InputField", "MinWidth", "bad"),
+    ] {
+        let record = stored_field(tag, name, "")?;
+        let error = field_overlay(tag, &record, &element(name, value), "2.20").unwrap_err();
+        assert!(format!("{error:#}").contains(name), "{error:#}");
+    }
+    Ok(())
+}
+
 #[test]
 fn period_field_min_width_round_trips_as_u32() -> Result<()> {
     let tag = "PeriodField";

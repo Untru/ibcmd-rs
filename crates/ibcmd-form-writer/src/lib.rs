@@ -35,11 +35,57 @@ use form::load_8_5_1::writes_8_5_layout;
 
 pub mod adopted_form;
 mod measured_slots {
-    //! Fill the formerly constant members of a freshly formatted record. Never
-    //! apply unshifted sample coordinates to an arbitrary stored patch target.
+    //! Fill fresh templates or edit measured sizes on an existing field.
+    //! Resolve sample coordinates only after recognizing the stored layout.
 
     use super::*;
     use ibcmd_schema::form_slots::{self, Kind};
+
+    const SIZES: [&str; 5] = ["MinWidth", "Width", "Height", "MaxWidth", "MaxHeight"];
+
+    pub(super) fn is_size(tag: &str, name: &str) -> bool {
+        SIZES.contains(&name) && ibcmd_form_native::native_field_kind(tag).is_some()
+    }
+
+    // Omission resets a dimension only on fields present in the XML.
+    fn sizes(item: &FormXmlChildItem) -> BTreeSet<&'static str> {
+        if ibcmd_form_native::native_field_kind(&item.tag).is_none() {
+            return BTreeSet::new();
+        }
+        SIZES
+            .into_iter()
+            .filter(|name| {
+                item.scalars.contains_key(*name) || form_slots::property(&item.tag, name).is_some()
+            })
+            .collect()
+    }
+
+    fn size_label(item: &FormXmlChildItem, names: &BTreeSet<&str>) -> String {
+        let explicit = names
+            .iter()
+            .copied()
+            .filter(|name| item.scalars.contains_key(*name))
+            .collect::<Vec<_>>();
+        if explicit.is_empty() {
+            names.iter().copied().collect::<Vec<_>>().join("/")
+        } else {
+            explicit.join("/")
+        }
+    }
+
+    pub(super) fn refused_sizes(properties: &FormXmlBodyProperties) -> String {
+        properties
+            .child_items
+            .iter()
+            .filter_map(|item| {
+                let names = sizes(item);
+                (!names.is_empty()).then(|| format!("{}.{}", item.tag, size_label(item, &names)))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 
     fn requested(item: &FormXmlChildItem) -> BTreeSet<&str> {
         let mut names = item
@@ -165,6 +211,109 @@ mod measured_slots {
                 range = members.get(child).context("missing option")?.clone();
             }
             Ok(range)
+        }
+
+        fn stage_compact_sizes(
+            &self,
+            item: &FormXmlChildItem,
+            names: BTreeSet<&str>,
+            edits: &mut Vec<(Range<usize>, String)>,
+        ) -> Result<()> {
+            // Compact records have a separate sparse-edit contract. Only
+            // their pre-existing explicit coordinates are known.
+            for name in names {
+                let Some(value) = item.scalars.get(name) else {
+                    continue;
+                };
+                let missing = || anyhow!("unmeasured compact {}.{name}", item.tag);
+                let range = if FormFieldSchema::is_input_field(&item.tag) {
+                    let bag = self
+                        .fields
+                        .get(FormFieldSchema::OPTIONS_BASE_SLOT)
+                        .ok_or_else(missing)?;
+                    let cells = scan_braced_fields(self.text, bag.start)?;
+                    let options = cells
+                        .iter()
+                        .map(|r| self.text[r.clone()].trim())
+                        .collect::<Vec<_>>();
+                    let slot = FormFieldSchema::compact_input_size(&self.raw, &options, name)
+                        .ok_or_else(missing)?;
+                    cells.get(slot).ok_or_else(missing)?.clone()
+                } else {
+                    let slot = FormFieldSchema::compact_document_size(&self.raw, name)
+                        .ok_or_else(missing)?;
+                    self.fields[slot].clone()
+                };
+                self.compare(range, value.clone(), edits)?;
+            }
+            Ok(())
+        }
+
+        fn stage_sizes(
+            &self,
+            item: &FormXmlChildItem,
+            names: BTreeSet<&str>,
+            edits: &mut Vec<(Range<usize>, String)>,
+        ) -> Result<()> {
+            let tag = &item.tag;
+            let raw = &self.raw;
+            let Some(slot) = form_slots::record_slot(tag, raw, FormFieldSchema::OPTIONS_BASE_SLOT)
+            else {
+                if FormFieldSchema::is_compact_patch_field(raw, tag) {
+                    return self.stage_compact_sizes(item, names, edits);
+                }
+                anyhow::bail!("unknown field record");
+            };
+            let bag = self.fields[slot].clone();
+            anyhow::ensure!(
+                scan_1c_braced_value_range(self.text, bag.start) == Some(bag.clone()),
+                "invalid field options"
+            );
+            let cells = scan_braced_fields(self.text, bag.start)?;
+            let mut options = cells
+                .iter()
+                .map(|range| self.text[range.clone()].trim())
+                .collect::<Vec<_>>();
+            // The 8.5 owner and options each have their own appended tail.
+            // Normalize only the schema view, keeping the original byte ranges.
+            if raw.len() != self.fields.len() {
+                if FormFieldSchema::is_short_patch_input(raw, &options)
+                    && !names.iter().any(|name| item.scalars.contains_key(*name))
+                {
+                    return Ok(());
+                }
+                let kind = ibcmd_form_native::native_field_kind(tag).context("unknown field")?;
+                let (revision, tail) = ibcmd_format_schema::form::down_bag_revision(
+                    raw[0],
+                    &kind.to_string(),
+                    options.first().context("empty field options")?,
+                    options.len(),
+                )
+                .context("unknown 8.5 field options")?;
+                options.truncate(options.len() - tail);
+                options[0] = revision;
+            }
+            anyhow::ensure!(
+                FormFieldSchema::overlay_options(raw, tag, &options),
+                "unknown field options"
+            );
+            for name in names {
+                let missing = || anyhow!("unmeasured {tag}.{name}");
+                let spec = form_slots::property(tag, name).ok_or_else(missing)?;
+                let (Some([FormFieldSchema::OPTIONS_BASE_SLOT, cell]), [default]) =
+                    (spec.path(), spec.control_wire.as_slice())
+                else {
+                    return Err(missing());
+                };
+                let old = options.get(*cell).ok_or_else(missing)?;
+                let value = item.scalars.get(name).unwrap_or(default);
+                if old.parse::<u32>().map_err(|_| missing())?
+                    != value.parse::<u32>().map_err(|_| missing())?
+                {
+                    edits.push((cells[*cell].clone(), value.clone()));
+                }
+            }
+            Ok(())
         }
 
         fn stage_multiple_values(
@@ -354,9 +503,40 @@ mod measured_slots {
         }
     }
 
-    /// Work from the final tree, including controls the structural patcher
-    /// cannot create. Locate each requested item once before changing ranges.
-    pub(super) fn fill_template(
+    // The 8.5 record keeps its 8.3.27 prefix. Check its length before
+    // projecting that prefix so compact records keep their own coordinates.
+    fn field_identity<'a>(raw: &mut Vec<&'a str>) -> Option<(&'static str, &'a str)> {
+        use ibcmd_form_body::form_body::stored_control_identity;
+        use ibcmd_format_schema::form::{FormWrapperKind, form_wrapper_kind};
+
+        match form_wrapper_kind(raw.first()?)? {
+            FormWrapperKind::FieldV37 => stored_control_identity(raw),
+            FormWrapperKind::FieldV48 => {
+                let (revision, tail) = ibcmd_form_body::layout_8_5_1::item_revision(raw[0])?;
+                let kept = raw.len().saturating_sub(tail);
+                let original = std::mem::replace(&mut raw[0], revision);
+                if let Some(identity) = stored_control_identity(&raw[..kept])
+                    && form_slots::record_slot(
+                        identity.0,
+                        &raw[..kept],
+                        FormFieldSchema::OPTIONS_BASE_SLOT,
+                    )
+                    .is_some()
+                {
+                    raw.truncate(kept);
+                    return Some(identity);
+                }
+                raw[0] = original;
+                stored_control_identity(raw)
+            }
+            _ => None,
+        }
+    }
+
+    /// Locate each requested item once, including fields nested in containers
+    /// the structural patcher skips. Use the final tree after insertions.
+    pub(super) fn fill_layout(
+        target: LayoutTarget,
         layout: &mut String,
         props: &FormXmlBodyProperties,
         source: Option<&dyn MetadataSource>,
@@ -375,7 +555,10 @@ mod measured_slots {
         while let Some(item) = todo.pop() {
             todo.extend(&item.child_items);
             todo.extend(item.extended_tooltip_item.as_deref());
-            let names = requested(item);
+            let names = match target {
+                LayoutTarget::Template => requested(item),
+                LayoutTarget::Stored => sizes(item),
+            };
             if !names.is_empty() {
                 let key = (item.tag.as_str(), item.id.as_str());
                 anyhow::ensure!(
@@ -411,17 +594,21 @@ mod measured_slots {
                     .filter(|range| text[(*range).clone()].starts_with('{'))
                     .map(|r| r.start),
             );
-            let raw = fields
+            let mut raw = fields
                 .iter()
                 .map(|r| text[r.clone()].trim())
                 .collect::<Vec<_>>();
-            if let Some(identity) = ibcmd_form_body::form_body::stored_control_identity(&raw) {
+            let identity = match target {
+                LayoutTarget::Stored => field_identity(&mut raw),
+                LayoutTarget::Template => ibcmd_form_body::form_body::stored_control_identity(&raw),
+            };
+            if let Some(identity) = identity {
                 // Match the structural writer when a retained control is
                 // addressed by name and the supplied id has changed.
                 let key = if pending.contains_key(&identity) {
                     identity
                 } else if let Some(name) =
-                    form_layout_child_item_name(LayoutTarget::Template, text, raw[0], &fields)
+                    form_layout_child_item_name(target, text, raw[0], &fields)
                     && let Some(&key) = by_name.get(&(identity.0, name.as_str()))
                 {
                     key
@@ -429,21 +616,26 @@ mod measured_slots {
                     continue;
                 };
                 let mut stored = Stored { text, fields, raw };
-                if let Some(prefix) = form_layout_header_skip(text, &stored.fields) {
+                if target == LayoutTarget::Template
+                    && let Some(prefix) = form_layout_header_skip(text, &stored.fields)
+                {
                     stored.fields.remove(prefix);
                     stored.raw.remove(prefix);
                 }
-                anyhow::ensure!(
-                    records.insert(key, stored).is_none(),
-                    "ambiguous stored control {key:?}"
-                );
+                if records.insert(key, stored).is_some() {
+                    if target == LayoutTarget::Stored {
+                        let (item, names) = &pending[&key];
+                        anyhow::bail!("ambiguous stored {}.{}", item.tag, size_label(item, names));
+                    }
+                    anyhow::bail!("ambiguous stored control {key:?}");
+                }
             }
         }
         let mut edits = Vec::new();
         for (key, (item, names)) in pending {
             let record = records.get(&key);
             let wrapper = record
-                .and_then(|record| record.raw.first().copied())
+                .and_then(|record| record.fields.first().map(|r| text[r.clone()].trim()))
                 .unwrap_or("missing");
             let context = |name: &str| {
                 format!(
@@ -451,6 +643,14 @@ mod measured_slots {
                     item.tag, item.name
                 )
             };
+            if target == LayoutTarget::Stored {
+                let label = size_label(item, &names);
+                record
+                    .with_context(|| context(&label))?
+                    .stage_sizes(item, names, &mut edits)
+                    .with_context(|| context(&label))?;
+                continue;
+            }
             let mut bindings = Vec::new();
             for name in names {
                 if let Some(path) = form_slots::binding_path(&item.tag, name)
@@ -1857,6 +2057,9 @@ pub fn pack_form_body_blob_from_form_xml_through(
     // An overlay edits the stored ranges. A full import would reset omitted
     // properties, opaque members and the module when no BSL was supplied.
     if form::load_8_5_1::is_xml_2_22_form(form_xml) {
+        let properties = adopted_form::parse_template_form_for(form_xml, FormReadMode::Stored)?;
+        let sizes = measured_slots::refused_sizes(&properties);
+        anyhow::ensure!(sizes.is_empty(), "2.22 Form overlay cannot patch {sizes}");
         anyhow::bail!(
             "2.22 Form overlay cannot safely patch the stored layout and its 8.5 properties"
         );
@@ -2022,14 +2225,13 @@ fn pack_form_template(
                 properties.child_items_present,
             )
             .context("failed to patch Form layout child items")?;
-            if target == LayoutTarget::Template {
-                measured_slots::fill_template(
-                    &mut layout,
-                    properties,
-                    source,
-                    form_item_assets_root,
-                )?;
-            }
+            measured_slots::fill_layout(
+                target,
+                &mut layout,
+                properties,
+                source,
+                form_item_assets_root,
+            )?;
             plain.replace_range(container.layout_range, &layout);
         }
         if properties.commands_present {
@@ -10020,6 +10222,10 @@ enum FormReadMode {
 impl FormReadMode {
     fn scalar_is_valid(self, tag: &str, name: &str, text: &str) -> Option<bool> {
         if self == Self::Stored {
+            if measured_slots::is_size(tag, name) {
+                let value = text.trim();
+                return Some(value.parse::<u32>().is_ok_and(|n| n.to_string() == value));
+            }
             FormFieldSchema::validate_patch_scalar_property_value(tag, name, text)
         } else {
             FormFieldSchema::validate_measured_scalar_property_value(tag, name, text)
@@ -10185,6 +10391,13 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
                         anyhow::bail!("{local} requires a nonempty {attr} attribute");
                     }
                 }
+            }
+            if let Some(owner) = owner
+                && mode == FormReadMode::Stored
+                && measured_slots::is_size(&owner.tag, local)
+                && owner.scalars.contains_key(local)
+            {
+                anyhow::bail!("duplicate {}.{local}", owner.tag);
             }
             if let Some(owner) = owner
                 && mode != FormReadMode::Stored
@@ -22315,17 +22528,20 @@ fn patch_form_layout_child_item_entry(
             form_use_for_folders_and_items_code(choice_folders_and_items).to_string(),
         ));
     }
-    if item.tag == "InputField"
+    if FormFieldSchema::is_input_field(&item.tag)
         && form_layout_input_field_is_extended(fields)
         && let Some(options_range) = form_layout_input_field_extended_options_range(text, fields)?
-        && let Some(options) =
-            patch_form_layout_input_field_extended_options(&text[options_range.clone()], item)
-                .with_context(|| {
-                    format!(
-                        "failed to patch Form layout input options for {}",
-                        item.name
-                    )
-                })?
+        && let Some(options) = patch_form_layout_input_field_extended_options(
+            target,
+            &text[options_range.clone()],
+            item,
+        )
+        .with_context(|| {
+            format!(
+                "failed to patch Form layout input options for {}",
+                item.name
+            )
+        })?
     {
         replacements.push((options_range.clone(), options));
     }
@@ -22335,17 +22551,20 @@ fn patch_form_layout_child_item_entry(
     {
         replacements.push((height_range.clone(), height.to_string()));
     }
-    if item.tag == "TextDocumentField"
-        && let Some(width) = &item.width
-        && let Some(width_range) = fields.get(22)
-    {
-        replacements.push((width_range.clone(), width.to_string()));
-    }
-    if item.tag == "TextDocumentField"
-        && let Some(height) = &item.height
-        && let Some(height_range) = fields.get(23)
-    {
-        replacements.push((height_range.clone(), height.to_string()));
+    // Only compact templates keep these sizes outside the field options.
+    if target == LayoutTarget::Template {
+        if item.tag == "TextDocumentField"
+            && let Some(width) = &item.width
+            && let Some(width_range) = fields.get(22)
+        {
+            replacements.push((width_range.clone(), width.to_string()));
+        }
+        if item.tag == "TextDocumentField"
+            && let Some(height) = &item.height
+            && let Some(height_range) = fields.get(23)
+        {
+            replacements.push((height_range.clone(), height.to_string()));
+        }
     }
     if item.tag == "Page"
         && let Some(scroll_on_compress) = item.scroll_on_compress
@@ -22817,6 +23036,7 @@ fn patch_form_layout_usual_group_extended_options(
 }
 
 fn patch_form_layout_input_field_extended_options(
+    target: LayoutTarget,
     existing: &str,
     item: &FormXmlChildItem,
 ) -> Result<Option<String>> {
@@ -22940,13 +23160,17 @@ fn patch_form_layout_input_field_extended_options(
             )?;
         }
     }
-    if let Some(width) = &item.width {
+    if target == LayoutTarget::Template
+        && let Some(width) = &item.width
+    {
         let fields = scan_braced_fields(&text, 0)?;
         if fields.get(InputFieldSlot::Width.index()).is_some() {
             replace_braced_field(&mut text, InputFieldSlot::Width.index(), width)?;
         }
     }
-    if let Some(height) = &item.height {
+    if target == LayoutTarget::Template
+        && let Some(height) = &item.height
+    {
         let fields = scan_braced_fields(&text, 0)?;
         if fields.get(InputFieldSlot::Height.index()).is_some() {
             replace_braced_field(&mut text, InputFieldSlot::Height.index(), height)?;
@@ -22965,7 +23189,9 @@ fn patch_form_layout_input_field_extended_options(
             }
         }
     }
-    if let Some(max_width) = &item.max_width {
+    if target == LayoutTarget::Template
+        && let Some(max_width) = &item.max_width
+    {
         let fields = scan_braced_fields(&text, 0)?;
         if fields.get(InputFieldSlot::MaxWidth.index()).is_some() {
             replace_braced_field(&mut text, InputFieldSlot::MaxWidth.index(), max_width)?;
@@ -22977,7 +23203,9 @@ fn patch_form_layout_input_field_extended_options(
             replace_braced_field(&mut text, InputFieldSlot::AutoMaxHeight.index(), "0")?;
         }
     }
-    if let Some(max_height) = &item.max_height {
+    if target == LayoutTarget::Template
+        && let Some(max_height) = &item.max_height
+    {
         let fields = scan_braced_fields(&text, 0)?;
         if fields.get(InputFieldSlot::MaxHeight.index()).is_some() {
             replace_braced_field(&mut text, InputFieldSlot::MaxHeight.index(), max_height)?;
