@@ -4319,6 +4319,7 @@ pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
 /// the stored bag. A catalog's optional storage keys are recovered separately.
 #[derive(Default)]
 pub(crate) struct RootPatchDefaults {
+    new_2_20: bool,
     adopted_form: bool,
     one_slot_commands: bool,
     anonymous_skeleton_services: bool,
@@ -4363,6 +4364,15 @@ impl std::fmt::Display for LegacyFormRoot {
 impl std::error::Error for LegacyFormRoot {}
 
 impl RootPatchDefaults {
+    // A stored empty bag is evidence too. Only a fresh ordinary import
+    // derives the missing members from events and excluded commands.
+    fn for_new_form(form_xml: &[u8]) -> Self {
+        Self {
+            new_2_20: form::load_8_5_1::form_root_declares_version(form_xml, "2.20"),
+            ..Self::default()
+        }
+    }
+
     fn for_adopted_form() -> Self {
         Self {
             adopted_form: true,
@@ -4629,13 +4639,16 @@ fn native_root_property_bag(
     let mut bag: Vec<(&'static str, String)> = Vec::new();
     const CATALOG_OBJECT: &str = "cfg:CatalogObject";
     const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
+    let write_defaults = defaults.new_2_20
+        && !main_attribute_class.is_empty()
+        && (!properties.events.is_empty() || !properties.command_set_excluded_commands.is_empty());
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
     defaults.validate_native_destination(properties, main_attribute_class)?;
     match main_attribute_class {
         "cfg:DynamicList" => {
             if let Some(group) = properties.group_list.as_deref() {
                 bag.push(("1", format!("{{\"N\",{}}}", item_id(Some(group))?)));
-            } else if defaults.empty_group_list {
+            } else if defaults.empty_group_list || write_defaults {
                 bag.push((
                     FormRootItemReferenceSchema::GROUP_LIST_KEY,
                     EMPTY_GROUP_LIST.to_owned(),
@@ -27283,7 +27296,7 @@ pub fn compile_native_form_body_through(
         module_text,
         source,
         items_root,
-        RootPatchDefaults::default().with_command_slots(form_xml, false),
+        RootPatchDefaults::for_new_form(form_xml).with_command_slots(form_xml, false),
     )
 }
 
@@ -27387,6 +27400,7 @@ pub fn pack_native_form_body_blob_options(
         Some(base) => {
             RootPatchDefaults::read_base(base, form::load_8_5_1::is_xml_2_22_form(form_xml))?
         }
+        None if !adopted => RootPatchDefaults::for_new_form(form_xml),
         None => RootPatchDefaults::default(),
     };
     // Admit the destination before any unrelated compilation error could

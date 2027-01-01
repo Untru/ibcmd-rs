@@ -42,6 +42,55 @@ fn table_services() -> String {
     )
 }
 
+fn dynamic_list_form(root: &str, children: &str) -> String {
+    let head = FORM.replace(
+        "version=",
+        r#"xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" version="#,
+    );
+    format!(
+        r#"{head}{root}{BAR}{children}<Attributes><Attribute name="Rows" id="1">
+        <Type><v8:Type>cfg:DynamicList</v8:Type></Type><MainAttribute>true</MainAttribute>
+        <Settings xsi:type="DynamicList"><ManualQuery>false</ManualQuery>
+        <DynamicDataRead>true</DynamicDataRead></Settings></Attribute></Attributes></Form>"#
+    )
+}
+
+#[test]
+fn new_list_root_materializes_the_empty_group_reference() -> Result<()> {
+    for trigger in [
+        r#"<Events><Event name="OnOpen">OpenForm</Event></Events>"#,
+        "<CommandSet><ExcludedCommand>CustomizeForm</ExcludedCommand></CommandSet>",
+    ] {
+        let xml = dynamic_list_form(trigger, "");
+        let packed = pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;
+        assert!(RootPatchDefaults::read_base(&packed.blob, false)?.empty_group_list);
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        let old_blob = deflate_raw(old.as_bytes())?;
+        let patched = pack_native_form_body_blob_for_patch(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            Some(&old_blob),
+        )?;
+        assert!(!RootPatchDefaults::read_base(&patched.blob, false)?.empty_group_list);
+        assert_eq!(
+            export(&parse_form_body_blob(&patched.blob)?)?,
+            export(&parse_form_body_blob(&packed.blob)?)?
+        );
+    }
+    let quiet = dynamic_list_form("", "");
+    let packed = pack_native_form_body_blob_through(quiet.as_bytes(), None, None, None)?;
+    assert!(!RootPatchDefaults::read_base(&packed.blob, false)?.empty_group_list);
+    Ok(())
+}
+
 fn element(name: &str, value: &str) -> String {
     if let Some(attrs) = value.strip_prefix('@') {
         format!("<{name} {attrs}/>")
