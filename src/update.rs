@@ -37,6 +37,9 @@ use crate::{
     mssql_dump::{StorageImageSourceExportReport, stored_config_versions},
 };
 
+pub(crate) const KEPT_EXPORT: &str = "The previous export was kept. To inspect any partial result, \
+    run cf export into a separate empty directory without --update, --overwrite or --fail-on-opaque";
+
 /// How the tree was brought up to the new file.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UpdateSummary {
@@ -270,13 +273,8 @@ pub fn update_incrementally(
     // decoding into scratch so its graph and digests can be validated; only
     // the changed outputs below are copied to the indexed source tree.
     let report = if is_extension {
-        crate::extension::export_entries_to_source(
-            profile,
-            entries,
-            scratch,
-            false,
-            source_version,
-        )?
+        crate::extension::export_entries_to_source(profile, entries, scratch, false, source_version)
+            .context(KEPT_EXPORT)?
     } else {
         crate::mssql_dump::export_cf_update_to_source(
             profile,
@@ -289,7 +287,7 @@ pub fn update_incrementally(
     // Both subsets retain the root. A refused descriptor can be opaque,
     // so checking only failed rows would let the update advance its index.
     if let Some(reason) = report.missing_configuration_reason() {
-        anyhow::bail!("{reason}; the tree is unchanged");
+        anyhow::bail!("Cannot update Configuration.xml: {reason}. {KEPT_EXPORT}");
     }
     let mut outputs = BTreeMap::new();
     let removed = if compare_complete_tree(&report.storage, changed, is_extension)? {
@@ -385,7 +383,7 @@ fn compare_complete_tree(
         .collect::<Vec<_>>();
     if !failed.is_empty() {
         anyhow::bail!(
-            "{} entries of the new file failed to export, the tree is unchanged: {}",
+            "{} entries of the new file failed to export: {}. {KEPT_EXPORT}",
             failed.len(),
             failed.join("; ")
         );
@@ -489,12 +487,18 @@ fn incremental_update_refuses_an_opaque_extension_root_before_marking_the_tree()
         &tree,
         profile,
         entries.into_iter().collect(),
-        &BTreeSet::from([id]),
+        &BTreeSet::from([id.clone()]),
         version,
         &dir.join("scratch"),
     )
     .unwrap_err();
     assert!(error.to_string().contains("Configuration.xml"), "{error:#}");
+    assert!(error.to_string().contains(&id), "{error:#}");
+    assert!(
+        error.to_string().contains("ConfigurationExtensionPurpose"),
+        "{error:#}"
+    );
+    assert!(error.to_string().contains("999"), "{error:#}");
     assert!(!index::update_interrupted(&tree));
     assert_eq!(fs::read(index::index_path(&tree))?, before);
     assert_eq!(fs::read(tree.join("Configuration.xml"))?, xml);
@@ -524,6 +528,8 @@ mod tests {
         let error =
             compare_complete_tree(&partial, &BTreeSet::from(["a.0".to_owned()]), true).unwrap_err();
         assert!(error.to_string().contains("a.0 (refused)"));
+        assert!(error.to_string().contains("previous export was kept"));
+        assert!(error.to_string().contains("empty directory"));
         Ok(())
     }
 }

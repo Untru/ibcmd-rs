@@ -173,6 +173,24 @@ fn a_renamed_extension_item_rewrites_the_retained_catalog_and_its_index() -> any
 }
 
 #[test]
+fn an_unknown_extension_property_is_named_before_replacing_the_indexed_tree() {
+    let tree = common::temp_dir("update-unknown-property");
+    export_indexed(&common::fixture("test_extension/input.cfe"), &tree);
+    let before = common::files(&tree);
+    let input = common::fixture("extension_roots/unknown_property/input.cfe");
+    let (ok, report) = update_status(&input, &tree);
+    assert!(!ok, "{report}");
+    assert_eq!(common::files(&tree), before);
+    let message = report["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("previous export was kept"), "{message}");
+    assert!(message.contains("empty directory"), "{message}");
+    assert!(
+        message.contains("ffffffff-0000-4000-8000-000000000001"),
+        "{message}"
+    );
+}
+
+#[test]
 fn an_extension_module_changed_is_rewritten_alone() {
     let base = common::fixture("test_extension").join("input.cfe");
     let newer = newer(&base, "update-cfe", |tree| {

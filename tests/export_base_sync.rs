@@ -77,9 +77,8 @@ fn rows_of(cf: &Path, dir: &Path) {
     }
 }
 
-/// `mssql-dump-config --rows-dir <rows> -o <out> <extra>`: its report.
-fn dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+fn run_dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["mssql-dump-config", "--rows-dir"])
         .arg(rows)
         .args([
@@ -93,7 +92,12 @@ fn dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> Value {
         .arg(out)
         .args(extra)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// `mssql-dump-config --rows-dir <rows> -o <out> <extra>`: its report.
+fn dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> Value {
+    let output = run_dump(rows, out, extra);
     assert!(
         output.status.success(),
         "{extra:?}: {}",
@@ -126,7 +130,9 @@ fn strict_model_export_reports_http_service_fallback() {
     let temp = common::temp_dir("strict-model-fallback");
     let rows = temp.join("rows");
     rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
-    assert_service_refused(&rows, &temp.join("strict"), &[]);
+    let out = temp.join("strict");
+    assert_service_refused(&rows, &out, &[]);
+    assert!(common::files(&out).is_empty());
 }
 
 fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
@@ -163,6 +169,9 @@ fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
+    // The invalid row cannot supply a child name. Root preflight must
+    // retain the model's row diagnostic even though no batches run.
+    assert!(stderr.contains("Configuration.xml not written"), "{stderr}");
     assert!(stderr.contains("metadata model refused"), "{stderr}");
     assert!(
         stderr.contains("839141d0-9eb6-4c48-a445-9d5a2d58f77e: code 1001 is not mapped"),
@@ -172,6 +181,67 @@ fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
         !stderr.contains("the legacy converter writes it"),
         "{stderr}"
     );
+}
+
+#[test]
+fn streamed_overwrite_names_a_file_in_place_of_the_output_directory() {
+    let temp = common::temp_dir("streamed-output-file");
+    let rows = temp.join("rows");
+    fs::create_dir_all(&rows).unwrap();
+    let file = temp.join("previous.xml");
+    fs::write(&file, b"previous").unwrap();
+    let run = run_dump(&rows, &file, &[OsStr::new("--overwrite")]);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "{stderr}");
+    assert!(stderr.contains("not a directory"), "{stderr}");
+    assert!(stderr.contains(&file.display().to_string()), "{stderr}");
+    assert_eq!(fs::read(file).unwrap(), b"previous");
+}
+
+#[test]
+fn a_late_flowchart_failure_preserves_streamed_and_cf_overwrites() {
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+
+    let Exported { rows, full } = exported("v010_scheme/flowchart-filled-control.cf", "late-row");
+    fs::write(full.join("notes.bin"), [0, 255, 42]).unwrap();
+    let before = common::files(&full);
+    // Flowchart values are decoded by the asset writer after root preflight.
+    let id = "ae5d11d4-ed34-4889-9052-f5f181d2b13a.7";
+    replace_in_row(&rows, id, r#"{"S","CHECK_4827"}"#, r#"{"X","BAD"}"#);
+    let streamed = run_dump(&rows, &full, &[OsStr::new("--overwrite")]);
+    let stderr = String::from_utf8_lossy(&streamed.stderr);
+    assert!(!streamed.status.success(), "{stderr}");
+    assert!(stderr.contains("Flowchart.xml"), "{stderr}");
+    assert!(stderr.contains(id), "{stderr}");
+    assert!(stderr.contains("previous export was kept"), "{stderr}");
+    assert!(stderr.contains("empty directory"), "{stderr}");
+    assert_eq!(common::files(&full), before);
+
+    let input = common::temp_file("late-row", "cf");
+    let entries = common::files(&rows)
+        .into_iter()
+        .map(|(name, data)| {
+            Format15Element::named(name.strip_suffix("__part0.bin").unwrap(), Some(data))
+        })
+        .collect();
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let run = common::export(&input, &full);
+    assert_eq!(run.status.code(), Some(2), "{run:?}");
+    assert_eq!(common::files(&full), before);
+    let report: Value = serde_json::from_slice(&run.stderr).unwrap();
+    assert_eq!(report["errors"][0]["code"], "entry_export_failed");
+    let message = report["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains(id), "{message}");
+
+    replace_in_row(&rows, id, r#"{"X","BAD"}"#, r#"{"S","CHECK_4827"}"#);
+    dump(&rows, &full, &[OsStr::new("--overwrite")]);
+    assert!(!full.join("notes.bin").exists());
+    assert!(full.join("Configuration.xml").is_file());
+    assert!(full.join("manifest.json").is_file());
 }
 
 #[test]

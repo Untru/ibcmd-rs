@@ -48,7 +48,9 @@ use ibcmd_1c_vocab::{
     role_right_name, role_right_uuid,
 };
 use ibcmd_cf::archive::PackedCfArchive;
-use ibcmd_cf::export::{StorageExportEntryReport, StorageExportPlan, StorageExportReport};
+use ibcmd_cf::export::{
+    StorageExportDisposition, StorageExportEntryReport, StorageExportPlan, StorageExportReport,
+};
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::diagnostic::MetadataSourceFailureClass;
 use ibcmd_core::family::FamilyId;
@@ -587,6 +589,14 @@ impl SourceAssetCompletenessReport {
             bail!("source asset completeness proof is scoped, not full");
         }
         if !self.candidate_set_complete {
+            if let Some(entry) = self.affected_assets.first() {
+                bail!(
+                    "source asset candidate set is incomplete: first affected {} row {} ({})",
+                    entry.table,
+                    entry.source_row_id,
+                    entry.code
+                );
+            }
             bail!("source asset candidate set is incomplete");
         }
         let first = self
@@ -594,9 +604,10 @@ impl SourceAssetCompletenessReport {
             .first()
             .map(|entry| {
                 format!(
-                    "{} (row={}, item={}, slot={}, sha256={})",
+                    "{} (row={}, code={}, item={}, slot={}, sha256={})",
                     entry.asset_path,
                     entry.source_row_id,
+                    entry.code,
                     entry.form_item_id,
                     entry.property_slot,
                     entry.raw_sha256
@@ -950,6 +961,10 @@ pub struct StorageImageSourceExportReport {
     pub source_version: String,
     pub files_written: usize,
     pub storage: StorageExportReport,
+    /// The configuration model or extension manifest identifies the descriptor
+    /// even when decoding failed before the writer could record a path.
+    #[serde(skip)]
+    pub configuration_id: Option<String>,
     /// Not the legacy per-row manifest: this is the writer's complete
     /// path ledger and typed conversion audit for a held extension tree.
     #[serde(skip)]
@@ -969,21 +984,47 @@ const MISSING_CONFIGURATION: &str =
     "Configuration.xml not written (missing or unreadable configuration descriptor)";
 
 impl StorageImageSourceExportReport {
+    fn configuration_output(
+        &self,
+        disposition: StorageExportDisposition,
+    ) -> Option<&StorageExportEntryReport> {
+        self.storage.entries.iter().find(|entry| {
+            entry.disposition == disposition
+                && entry.outputs.iter().any(|path| path == CONFIGURATION_XML)
+        })
+    }
+
+    /// Only the extension writer retains diagnostic XML on a failed row.
+    /// A consumer that requires a supported root must still reject it.
+    #[doc(hidden)]
+    pub fn has_diagnostic_configuration(&self) -> bool {
+        self.storage.failed > 0
+            && self
+                .configuration_output(StorageExportDisposition::Failed)
+                .is_some()
+    }
+
     /// Check the writer's own outputs for a full configuration export. An
     /// unrelated opaque entry or a stale file cannot explain a missing root.
     pub fn missing_configuration_reason(&self) -> Option<&str> {
-        if self.storage.entries.iter().any(|entry| {
-            entry.disposition == ibcmd_cf::export::StorageExportDisposition::Supported
-                && entry.outputs.iter().any(|path| path == CONFIGURATION_XML)
-        }) {
+        if self
+            .configuration_output(StorageExportDisposition::Supported)
+            .is_some()
+        {
             return None;
         }
+        let refused_root = self
+            .configuration_output(StorageExportDisposition::Failed)
+            .or_else(|| {
+                let id = self.configuration_id.as_deref()?;
+                self.storage.entries.iter().find(|entry| {
+                    entry.disposition != StorageExportDisposition::Supported
+                        && entry.logical_name == id
+                })
+            });
         Some(
-            self.storage
-                .entries
-                .iter()
-                .filter_map(|entry| entry.message.as_deref())
-                .find(|message| message.starts_with(CONFIGURATION_NOT_WRITTEN))
+            refused_root
+                .and_then(|entry| entry.message.as_deref())
                 .unwrap_or(MISSING_CONFIGURATION),
         )
     }
@@ -1650,6 +1691,12 @@ fn dump_config_with_options(
         );
     }
     // Check before opening the journal, including runs that only write a manifest.
+    if hooks.sink.is_none() && args.output_dir.is_file() {
+        bail!(
+            "output path exists and is not a directory: {}",
+            args.output_dir.display()
+        );
+    }
     if args.overwrite && hooks.sink.is_none() {
         ibcmd_xml::source_tree::check_overwrite(&args.output_dir)?;
     }
@@ -1955,6 +2002,37 @@ fn dump_config_inner(
     let mut total_timings = MssqlDumpTimingReport::default();
     let mut incremental_summary = None;
     let write_manifest = to_disk && args.write_manifest;
+    // A body can fail after descriptor preflight. Hold both tables and their
+    // manifest together until all rows have converted. Profiling writes only
+    // its manifest and must never withdraw a source tree.
+    let overwrite = if to_disk
+        && args.overwrite
+        && !profile_indexes_only()
+        && args.output_dir.try_exists()?
+        && fs::read_dir(&args.output_dir)
+            .with_context(|| format!("cannot read output directory {}", args.output_dir.display()))?
+            .next()
+            .transpose()?
+            .is_some()
+    {
+        Some(crate::overwrite::Overwrite::prepare(&args.output_dir)?)
+    } else {
+        None
+    };
+    let output_dir = overwrite.as_ref().map_or_else(
+        || args.output_dir.clone(),
+        crate::overwrite::Overwrite::tree,
+    );
+    let before_publication = |error: anyhow::Error| {
+        if overwrite.is_some() {
+            error.context(
+                "The previous export was kept. To inspect any partial output, \
+                 export into a separate empty directory",
+            )
+        } else {
+            error
+        }
+    };
     for role in table_roles {
         let inventory_plan = MssqlExportInventoryPlan::new(
             role,
@@ -1971,7 +2049,7 @@ fn dump_config_inner(
             &args.database,
             &selected_file_names,
             inventory_plan,
-            &args.output_dir,
+            &output_dir,
             to_disk && args.overwrite && role == MssqlConfigurationTableRole::Current,
             write_binary_rows,
             args.inflate,
@@ -1988,8 +2066,8 @@ fn dump_config_inner(
                 .filter(|_| role == MssqlConfigurationTableRole::Current),
             hooks.object_recursion.is_some() && !args.objects.is_empty(),
             scope,
-        )?;
-        let mut dumped = dumped;
+        );
+        let mut dumped = dumped.map_err(before_publication)?;
         if dumped.incremental.is_some() {
             incremental_summary = dumped.incremental.take();
         }
@@ -2003,7 +2081,8 @@ fn dump_config_inner(
                 .context(format!(
                     "strict full {} root metadata check failed",
                     MssqlConfigurationTableRole::Current.sql_name()
-                ))?;
+                ))
+                .map_err(before_publication)?;
         }
         reports.push(MssqlDumpedTableReport {
             table: table.to_string(),
@@ -2036,7 +2115,21 @@ fn dump_config_inner(
         source_assets.merge(&report.source_assets);
     }
 
-    // Keep diagnostics even on a strict refusal.
+    // Collect-all records both inventories before evaluating the strict gates.
+    let manifest_path = output_dir.join("manifest.json");
+    if write_manifest {
+        let manifest = MssqlDumpManifest {
+            server: args.server.clone(),
+            database: args.database.clone(),
+            source_assets: source_assets.clone(),
+            tables: manifest_tables,
+            subprocess_journal,
+        };
+        let manifest_json = serde_json::to_string_pretty(&manifest)?;
+        fs::write(&manifest_path, manifest_json)
+            .with_context(|| format!("failed to write {}", manifest_path.display()))
+            .map_err(before_publication)?;
+    }
     let checks = if args.collect_all_source_asset_diagnostics {
         let root_metadata_inventory = reports
             .iter()
@@ -2054,23 +2147,22 @@ fn dump_config_inner(
             .context("strict full source asset check failed")
     };
 
-    if write_manifest {
-        let manifest = MssqlDumpManifest {
-            server: args.server.clone(),
-            database: args.database.clone(),
-            source_assets: source_assets.clone(),
-            tables: manifest_tables,
-            subprocess_journal,
-        };
-        let manifest_json = serde_json::to_string_pretty(&manifest)?;
-        fs::write(args.output_dir.join("manifest.json"), manifest_json).with_context(|| {
-            format!(
-                "failed to write {}",
-                args.output_dir.join("manifest.json").display()
-            )
-        })?;
+    if let Err(error) = checks {
+        let error = before_publication(error);
+        if overwrite.is_some() && args.collect_all_source_asset_diagnostics && write_manifest {
+            // The stage is discarded. Keep only the candidate manifest beside
+            // the destination, leaving the previous manifest with its tree.
+            let saved = save_candidate_manifest(&args.output_dir, &manifest_path);
+            return Err(match saved {
+                Ok(path) => error.context(format!("Candidate manifest: {}", path.display())),
+                Err(cause) => error.context(format!("Cannot save candidate manifest: {cause:#}")),
+            });
+        }
+        return Err(error);
     }
-    checks?;
+    if let Some(stage) = overwrite {
+        stage.publish()?;
+    }
 
     Ok(MssqlDumpConfigReport {
         database: args.database.clone(),
@@ -2086,6 +2178,18 @@ fn dump_config_inner(
         tables: reports,
         incremental: incremental_summary,
     })
+}
+
+fn save_candidate_manifest(output: &Path, manifest: &Path) -> Result<PathBuf> {
+    let output = fs::canonicalize(output)?;
+    let dir = output
+        .parent()
+        .context("no parent directory for the diagnostic export")?
+        .join(format!(".ibcmd-diagnostics-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let path = dir.join("manifest.json");
+    fs::copy(manifest, &path).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(path)
 }
 
 /// The rows an active dynamic generation of the Config table publishes under
@@ -3076,6 +3180,7 @@ fn export_direct_storage_rows_to_source(
         output_dir: output_dir.to_path_buf(),
         source_version: source_version.as_str().to_owned(),
         files_written,
+        configuration_id: dumped.configuration_id,
         source_receipt,
         storage: StorageExportReport::from_parts(
             source_profile,
@@ -3180,6 +3285,7 @@ fn export_entry_note(notes: Option<&Vec<(String, String)>>, outputs: &[String]) 
 struct DumpedTable {
     rows: Vec<MssqlDumpRowManifest>,
     failed_rows: Vec<FailedDumpRow>,
+    configuration_id: Option<String>,
     binary_bytes: usize,
     inflated_rows: usize,
     module_text_rows: usize,
@@ -4148,10 +4254,13 @@ fn dump_table_rows_with_options_mode(
             context.validate_asset_references(&row.file_name, &bytes, continue_on_row_error)?;
         }
     }
+    if replace_output {
+        prepare_output_dir(output_dir, true)?;
+    }
     prepare_dump_output(
         output_dir,
         table,
-        replace_output,
+        false,
         write_binary_rows,
         inflate,
         extract_module_text,
@@ -4198,17 +4307,7 @@ fn dump_table_rows_with_options_mode(
         }
         manifests.push(dumped.manifest);
     }
-    if !model_fallbacks.is_empty() {
-        let failures = model_fallbacks
-            .into_iter()
-            .map(|(name, reason)| format!("{name}: {reason}"))
-            .collect::<Vec<_>>();
-        bail!(
-            "metadata model refused {} descriptor rows:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
+    model_export::check_fallbacks(model_fallbacks)?;
     if let Some(extension) = extension::active() {
         for (file_name, diagnostic) in &metadata_extraction_diagnostics {
             extension.note_diagnostic(file_name, extension::describe_diagnostic(diagnostic));
@@ -4392,6 +4491,10 @@ fn dump_table_rows_with_options_mode(
     Ok(DumpedTable {
         rows: manifests,
         failed_rows,
+        configuration_id: model_export
+            .as_ref()
+            .and_then(model_export::ModelExport::configuration_id)
+            .map(str::to_owned),
         binary_bytes,
         inflated_rows,
         module_text_rows,
@@ -4426,6 +4529,7 @@ fn native_inventory_table_report(timings: MssqlDumpTimingReport) -> DumpedTable 
     DumpedTable {
         rows: Vec::new(),
         failed_rows: Vec::new(),
+        configuration_id: None,
         binary_bytes: 0,
         inflated_rows: 0,
         module_text_rows: 0,
@@ -4581,6 +4685,7 @@ fn dump_table_rows_streamed(
         return Ok(DumpedTable {
             rows: Vec::new(),
             failed_rows: Vec::new(),
+            configuration_id: None,
             binary_bytes: 0,
             inflated_rows: 0,
             module_text_rows: 0,
@@ -4666,7 +4771,7 @@ fn dump_table_rows_streamed(
     }
     // The dotless metadata read includes the effective versions row, after
     // generation and stage overlays. Check it before any narrower index read
-    // and before an overwrite can clear the previous export.
+    // and before an overwrite can publish a replacement.
     let mut early_versions_blob = None;
     let inventory_verified = if check_full_inventory {
         let blob = config_versions_blob(&metadata_rows)?;
@@ -5906,6 +6011,7 @@ fn dump_table_rows_streamed(
         return Ok(DumpedTable {
             rows: Vec::new(),
             failed_rows: Vec::new(),
+            configuration_id: None,
             binary_bytes: 0,
             inflated_rows: 0,
             module_text_rows: 0,
@@ -6100,6 +6206,7 @@ fn dump_table_rows_streamed(
         convert_file_names.remove(configuration_rows::ROOT);
         convert_file_names.remove(configuration_rows::VERSION);
     }
+    let fail_on_model_fallback = model_writer_enabled && model_export::fail_on_fallback();
     if model_writer_enabled && let Some(model) = &mut model {
         if inventory_scope == RootMetadataInventoryScope::Scoped && extension::active().is_none() {
             model.validate_references_with(&convert_file_names, |error| {
@@ -6111,13 +6218,20 @@ fn dump_table_rows_streamed(
             model.validate_reference_publication(&convert_file_names)?;
         }
         validate_selected_fields(model, &field_rows, &convert_file_names)?;
-        model
-            .prepare_configuration(
-                &convert_file_names,
-                &metadata_rows,
-                &metadata_texts_by_file_name,
-            )
-            .context(CONFIGURATION_NOT_WRITTEN)?;
+        if let Err(error) = model.prepare_configuration(
+            &convert_file_names,
+            &metadata_rows,
+            &metadata_texts_by_file_name,
+        ) {
+            let error = error.context(CONFIGURATION_NOT_WRITTEN);
+            if fail_on_model_fallback
+                && let Err(refusal) =
+                    model_export::check_fallbacks(model.invalid_values(&convert_file_names))
+            {
+                return Err(error.context(refusal));
+            }
+            return Err(error);
+        }
     }
     let publication = incremental
         .zip(selection.as_ref())
@@ -6160,7 +6274,7 @@ fn dump_table_rows_streamed(
     let context = DumpRowContext {
         asset_names: &asset_names,
         output: &output,
-        fail_on_model_fallback: model_writer_enabled && model_export::fail_on_fallback(),
+        fail_on_model_fallback,
         model_export: model.as_ref().filter(|_| model_writer_enabled),
         eds_export: eds_export.as_ref(),
         output_dir,
@@ -6327,7 +6441,18 @@ fn dump_table_rows_streamed(
                 // slower.
                 let dumped_rows = parallel::install(|| {
                     rows.par_iter()
-                        .map(|row| dump_table_binary_row(context, row))
+                        .map(|row| {
+                            let result = dump_table_binary_row(context, row);
+                            if replace_output
+                                || inventory_plan.role() == MssqlConfigurationTableRole::Saved
+                            {
+                                result.with_context(|| {
+                                    format!("failed to export {table} row {}", row.file_name)
+                                })
+                            } else {
+                                result
+                            }
+                        })
                         .collect::<Vec<_>>()
                 });
                 (dumped_rows, elapsed_ms(process_started), process_cpu)
@@ -6374,17 +6499,7 @@ fn dump_table_rows_streamed(
         }
         Ok(())
     })?;
-    if !model_fallbacks.is_empty() {
-        let failures = model_fallbacks
-            .into_iter()
-            .map(|(name, reason)| format!("{name}: {reason}"))
-            .collect::<Vec<_>>();
-        bail!(
-            "metadata model refused {} descriptor rows:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
+    model_export::check_fallbacks(model_fallbacks)?;
     // Check this writer's receipt before advancing ConfigDumpInfo or pruning
     // the tree. An unchanged root or an index-only dependency is not an output.
     if let Some(id) = context
@@ -6585,6 +6700,7 @@ fn dump_table_rows_streamed(
     Ok(DumpedTable {
         rows: manifests,
         failed_rows: Vec::new(),
+        configuration_id: None,
         binary_bytes,
         inflated_rows,
         module_text_rows,
@@ -15967,13 +16083,15 @@ const MODULE_BODY_SUFFIXES: &[&str] = &["0", "1", "2", "3", "5", "6", "7", "8", 
 fn prepare_dump_output(
     output_dir: &Path,
     table: &str,
-    replace_output: bool,
+    require_empty: bool,
     write_binary_rows: bool,
     inflate: bool,
     extract_module_text: bool,
 ) -> Result<()> {
-    if replace_output {
-        prepare_output_dir(output_dir, true)?;
+    if require_empty {
+        // A streamed overwrite now targets an empty stage or a fresh
+        // destination. Never clear files that appeared during preflight.
+        prepare_output_dir(output_dir, false)?;
     }
     let table_dir = output_dir.join(table);
     if write_binary_rows {

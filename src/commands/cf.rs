@@ -16,6 +16,7 @@ use std::{
 use ibcmd_cf::{
     archive::{decode_archive_uniform, decode_packed_archive},
     bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new},
+    export::StorageExportDisposition,
     overlay::{OverlayCodec, OverlayReport, PublishOverlayError, publish_overlay_new},
     payload::{PayloadDecoder, PayloadEncoding, decode_payload},
 };
@@ -1678,7 +1679,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         crate::extension::base_context::require_separate_destination(base_source, &args.output_dir)
             .map_err(export_error)?;
     }
-    let overwrite = if aside.is_some() {
+    let mut overwrite = if aside.is_some() {
         None
     } else if !args.update && args.overwrite {
         fs::create_dir_all(&args.output_dir).map_err(|e| export_error(e.into()))?;
@@ -1711,6 +1712,11 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 )
             })?;
     let is_external = external.is_some();
+    let recovery = if aside.is_some() {
+        format!(". {}", crate::update::KEPT_EXPORT)
+    } else {
+        String::new()
+    };
     let export = match external {
         Some(report) => report,
         None => crate::extension::export_packed_cf_archive_with_base(
@@ -1725,18 +1731,26 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 &args,
                 profile.clone(),
                 "export_failed",
-                format!("failed to export CF storage image: {source:#}"),
+                format!("failed to export CF storage image: {source:#}{recovery}"),
             )
         })?,
     };
 
     let mut export = export;
-    let missing_root = if is_external {
+    // A failed row can still have useful output, but it can never authorize
+    // withdrawing the previous tree. An update requires a supported root.
+    let keep_existing = if let Some(stage) = &mut overwrite {
+        export.storage.failed > 0 && !stage.restrict_to_empty().map_err(export_error)?
+    } else {
+        aside.is_some() && export.storage.failed > 0
+    };
+    let missing_root = if is_external || (!args.update && export.has_diagnostic_configuration()) {
         None
     } else {
         export.missing_configuration_reason().map(str::to_owned)
     };
-    if (args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0))
+    if keep_existing
+        || (args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0))
         || missing_root.is_some()
     {
         // Full update exports are still isolated here: neither the original
@@ -1747,7 +1761,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         if let Some(message) = missing_root {
             errors.push(diagnostic(
                 "missing_root_descriptor",
-                format!("{message}. See export.storage.entries for names and reasons"),
+                format!("{message}{recovery}. See export.storage.entries for names and reasons"),
             ));
         }
         if args.fail_on_opaque && export.storage.opaque > 0 {
@@ -1760,13 +1774,35 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             ));
         }
         if export.storage.failed > 0 {
-            errors.push(diagnostic(
-                "entry_export_failed",
+            let message = if keep_existing {
+                let names = export
+                    .storage
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.disposition == StorageExportDisposition::Failed)
+                    .map(|entry| match &entry.message {
+                        Some(reason) => format!("{} ({reason})", entry.logical_name),
+                        None => entry.logical_name.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Failed to export CF storage rows {names}. {}",
+                    crate::update::KEPT_EXPORT
+                )
+            } else {
                 format!(
                     "{} CF storage entries could not be exported",
                     export.storage.failed
-                ),
-            ));
+                )
+            };
+            // A full update used to refuse these rows at replacement time.
+            let code = if aside.is_some() && !args.fail_on_opaque && errors.is_empty() {
+                "update_failed"
+            } else {
+                "entry_export_failed"
+            };
+            errors.push(diagnostic(code, message));
         }
         return Err(CfCommandError {
             report: Box::new(CfCommandReport::Export(CfExportReport {
@@ -1784,7 +1820,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         });
     }
     let index_root = if aside.is_some() {
-        replace_from_aside(&args.output_dir, &target, &export)
+        replace_from_aside(&args.output_dir, &target)
             .map_err(|message| export_failure(&args, profile.clone(), "update_failed", message))?;
         &args.output_dir
     } else {
@@ -1848,20 +1884,8 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     Ok(CfCommandReport::Export(report))
 }
 
-/// A full update's tree replaced by the export made aside; refused, the tree
-/// untouched, when any entry failed to export.
-fn replace_from_aside(
-    tree: &Path,
-    aside: &Path,
-    export: &crate::mssql_dump::StorageImageSourceExportReport,
-) -> std::result::Result<(), String> {
-    if export.storage.failed > 0 {
-        return Err(format!(
-            "{} entries of the new file failed to export. The tree is unchanged. \
-             To inspect the partial export, export into a separate empty directory",
-            export.storage.failed
-        ));
-    }
+/// Replace indexed files only after the full update passed the row checks.
+fn replace_from_aside(tree: &Path, aside: &Path) -> std::result::Result<(), String> {
     let index = crate::load::index::read_tree_index(tree).ok_or("the tree index went away")?;
     crate::update::replace_tree(tree, aside, &index).map_err(|source| format!("{source:#}"))
 }
