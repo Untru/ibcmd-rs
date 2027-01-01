@@ -104,10 +104,10 @@ pub fn decode_color_brace(
     }
 
     let color = match (space, payload) {
-        ("4", [code]) => match (version, as_atom(code, label)?) {
-            ("3", "0") | ("4", "-1") => ColorIr::Auto,
-            ("3", "-1") => ColorIr::AutoMinusOne,
-            (_, other) => bail!("{label}: unsupported automatic color code `{other}`"),
+        ("4", [code]) => match as_atom(code, label)? {
+            "0" => ColorIr::Auto,
+            "-1" => ColorIr::AutoMinusOne,
+            other => bail!("{label}: unsupported automatic color code `{other}`"),
         },
         ("0", [code]) => {
             let bgr = as_i64(code, label)?;
@@ -183,8 +183,8 @@ pub fn encode_color_brace(
                 Brace::num(5)
             ])
         }
-        ColorIr::Auto if profile == ProfileId::V8_3_27 => Ok(wrap(4, brace_list![Brace::num(0)])),
-        ColorIr::Auto | ColorIr::AutoMinusOne => Ok(wrap(4, brace_list![Brace::num(-1)])),
+        ColorIr::Auto => Ok(wrap(4, brace_list![Brace::num(0)])),
+        ColorIr::AutoMinusOne => Ok(wrap(4, brace_list![Brace::num(-1)])),
         ColorIr::Rgb { r, g, b } => {
             let bgr = (i64::from(*b) << 16) | (i64::from(*g) << 8) | i64::from(*r);
             Ok(wrap(0, brace_list![Brace::num(bgr)]))
