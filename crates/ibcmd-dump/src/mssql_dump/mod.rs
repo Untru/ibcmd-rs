@@ -1985,6 +1985,26 @@ fn dump_config_inner(
     let mut total_timings = MssqlDumpTimingReport::default();
     let mut incremental_summary = None;
     let write_manifest = to_disk && args.write_manifest;
+    // A body can fail after descriptor preflight. Hold both tables and their
+    // manifest together until all rows have converted. Profiling writes only
+    // its manifest and must never withdraw a source tree.
+    let overwrite = if to_disk
+        && args.overwrite
+        && !profile_indexes_only()
+        && args.output_dir.try_exists()?
+        && fs::read_dir(&args.output_dir)?
+            .next()
+            .transpose()?
+            .is_some()
+    {
+        Some(crate::overwrite::Overwrite::prepare(&args.output_dir)?)
+    } else {
+        None
+    };
+    let output_dir = overwrite.as_ref().map_or_else(
+        || args.output_dir.clone(),
+        crate::overwrite::Overwrite::tree,
+    );
     for role in table_roles {
         let inventory_plan = MssqlExportInventoryPlan::new(
             role,
@@ -2001,7 +2021,7 @@ fn dump_config_inner(
             &args.database,
             &selected_file_names,
             inventory_plan,
-            &args.output_dir,
+            &output_dir,
             to_disk && args.overwrite && role == MssqlConfigurationTableRole::Current,
             write_binary_rows,
             args.inflate,
@@ -2018,8 +2038,15 @@ fn dump_config_inner(
                 .filter(|_| role == MssqlConfigurationTableRole::Current),
             hooks.object_recursion.is_some() && !args.objects.is_empty(),
             scope,
-        )?;
-        let mut dumped = dumped;
+        );
+        let mut dumped = if overwrite.is_some() {
+            dumped.context(
+                "The previous export was kept. To inspect any partial output, \
+                 export into a separate empty directory",
+            )?
+        } else {
+            dumped?
+        };
         if dumped.incremental.is_some() {
             incremental_summary = dumped.incremental.take();
         }
@@ -2066,7 +2093,8 @@ fn dump_config_inner(
         source_assets.merge(&report.source_assets);
     }
 
-    // Keep diagnostics even on a strict refusal.
+    // A fresh diagnostic export keeps its manifest even on strict refusal.
+    // An overwrite must keep the previous manifest with the previous tree.
     let checks = if args.collect_all_source_asset_diagnostics {
         let root_metadata_inventory = reports
             .iter()
@@ -2093,14 +2121,14 @@ fn dump_config_inner(
             subprocess_journal,
         };
         let manifest_json = serde_json::to_string_pretty(&manifest)?;
-        fs::write(args.output_dir.join("manifest.json"), manifest_json).with_context(|| {
-            format!(
-                "failed to write {}",
-                args.output_dir.join("manifest.json").display()
-            )
-        })?;
+        let path = output_dir.join("manifest.json");
+        fs::write(&path, manifest_json)
+            .with_context(|| format!("failed to write {}", path.display()))?;
     }
     checks?;
+    if let Some(stage) = overwrite {
+        stage.publish()?;
+    }
 
     Ok(MssqlDumpConfigReport {
         database: args.database.clone(),
@@ -4176,10 +4204,13 @@ fn dump_table_rows_with_options_mode(
             context.validate_asset_references(&row.file_name, &bytes, continue_on_row_error)?;
         }
     }
+    if replace_output {
+        prepare_output_dir(output_dir, true)?;
+    }
     prepare_dump_output(
         output_dir,
         table,
-        replace_output,
+        false,
         write_binary_rows,
         inflate,
         extract_module_text,
@@ -4690,7 +4721,7 @@ fn dump_table_rows_streamed(
     }
     // The dotless metadata read includes the effective versions row, after
     // generation and stage overlays. Check it before any narrower index read
-    // and before an overwrite can clear the previous export.
+    // and before an overwrite can publish a replacement.
     let mut early_versions_blob = None;
     let inventory_verified = if check_full_inventory {
         let blob = config_versions_blob(&metadata_rows)?;
@@ -6356,7 +6387,16 @@ fn dump_table_rows_streamed(
                 // slower.
                 let dumped_rows = parallel::install(|| {
                     rows.par_iter()
-                        .map(|row| dump_table_binary_row(context, row))
+                        .map(|row| {
+                            let result = dump_table_binary_row(context, row);
+                            if replace_output {
+                                result.with_context(|| {
+                                    format!("failed to export {table} row {}", row.file_name)
+                                })
+                            } else {
+                                result
+                            }
+                        })
                         .collect::<Vec<_>>()
                 });
                 (dumped_rows, elapsed_ms(process_started), process_cpu)
@@ -15960,13 +16000,15 @@ const MODULE_BODY_SUFFIXES: &[&str] = &["0", "1", "2", "3", "5", "6", "7", "8", 
 fn prepare_dump_output(
     output_dir: &Path,
     table: &str,
-    replace_output: bool,
+    require_empty: bool,
     write_binary_rows: bool,
     inflate: bool,
     extract_module_text: bool,
 ) -> Result<()> {
-    if replace_output {
-        prepare_output_dir(output_dir, true)?;
+    if require_empty {
+        // A streamed overwrite now targets an empty stage or a fresh
+        // destination. Never clear files that appeared during preflight.
+        prepare_output_dir(output_dir, false)?;
     }
     let table_dir = output_dir.join(table);
     if write_binary_rows {
