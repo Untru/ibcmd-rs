@@ -52,6 +52,11 @@ the baseline lists 1080/1080 on 8.3.27.2214, 1306/1307 on 8.5.1.1150 and
 CommonTemplates/CovCompositionStandardPictures. These counts describe the
 baseline. No converter run or database publication follows from inclusion.
 
+At fixture revision `060e58e4` the combined baselines list 1128/1128,
+1306/1307 and 1513/1515 respectively. The two new 8.5.1.1529 forms
+belong to #1612. The [stage 1 export measurements](../tests/fixtures/coverage/README.md)
+cover 8.3.27.2214 only.
+
 ## Reproduce the two control families
 
 Use the [public fixtures at e8f9acadd](https://github.com/Untru/1c-fixtures/tree/e8f9acadd3e3525812bcaa44693cd25e71905404/coverage).

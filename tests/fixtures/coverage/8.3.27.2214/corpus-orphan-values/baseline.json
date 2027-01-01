@@ -1,0 +1,15 @@
+{
+  "equal": [
+    "CovAbsentEnumParameter",
+    "CovAbsentEnumValue",
+    "CovAbsentPredefined",
+    "CovAbsentTypeEmpty",
+    "CovAbsentTypeParameter",
+    "CovAbsentTypeStandard",
+    "CovAbsentTypeValue",
+    "CovAbsentValueTemplate",
+    "CovForeignEnumValue",
+    "CovForeignValueOfCatalog",
+    "configuration"
+  ]
+}

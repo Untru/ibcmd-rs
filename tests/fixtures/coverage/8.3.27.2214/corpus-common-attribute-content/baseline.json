@@ -1,0 +1,12 @@
+{
+  "equal": [
+    "CovCommonContentAbsentFirst",
+    "CovCommonContentAbsentLast",
+    "CovCommonContentAbsentOnly",
+    "CovCommonContentLiveFirst",
+    "CovCommonContentLiveLast",
+    "CovCommonContentLiveOnly",
+    "CovCommonContentTemplate",
+    "configuration"
+  ]
+}
