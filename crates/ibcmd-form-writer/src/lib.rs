@@ -4739,6 +4739,7 @@ fn native_root_property_bag(
         // 21, `CustomSettingsFolder` 23 as an item id, `ReportResultViewMode`
         // 27 and `ViewModeApplicationOnSetReportResult` 29.
         "cfg:ReportObject" => {
+            let write_references = write_defaults && properties.report_form_type.is_some();
             let scalar = |name: &str| properties.root_scalars.get(name).map(|value| value.trim());
             let attribute_ref = |name: &str| -> Result<String> {
                 // A bare number is the id of an attribute the form no longer
@@ -4782,12 +4783,12 @@ fn native_root_property_bag(
                 if let Some(name) = scalar(property) {
                     return attribute_ref(name).map(Some);
                 }
-                // The exporter omits the measured empty reference. Retain it
-                // only when the stored form actually carried that sentinel.
-                Ok(defaults
-                    .empty_report_references
-                    .contains(key)
-                    .then(empty_report_reference))
+                // The empty reference is invisible on export. Preserve its
+                // presence on patches and initialize it on fresh reports.
+                Ok(
+                    (write_references || defaults.empty_report_references.contains(key))
+                        .then(empty_report_reference),
+                )
             };
             for (tag, key) in [
                 ("ReportResult", FormRootPropertyBagSchema::REPORT_RESULT_KEY),
@@ -4825,7 +4826,7 @@ fn native_root_property_bag(
                     FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY,
                     format!("{{\"N\",{}}}", item_id(Some(name))?),
                 ));
-            } else if defaults.empty_custom_settings_folder {
+            } else if defaults.empty_custom_settings_folder || write_references {
                 // The native source omits the property's measured zero item
                 // reference; a no-op patch must not drop it from the bag.
                 bag.push((

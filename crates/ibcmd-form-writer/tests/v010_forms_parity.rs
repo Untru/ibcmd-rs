@@ -262,6 +262,36 @@ fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -
     Ok(())
 }
 
+#[test]
+fn report_defaults_keep_explicit_attribute_references() -> Result<()> {
+    let ty = "cfg:ReportObject.Probe";
+    let type_id = "20000000-0000-4000-8000-000000000003";
+    let mut source = StubMetadataSource::default();
+    source.type_ids.insert(ty.into(), type_id.into());
+    let xml = format!(
+        r#"{FORM_HEADER}<ReportFormType>Main</ReportFormType><ReportResult>13</ReportResult>
+        <AutoShowState>Auto</AutoShowState><ReportResultViewMode>Auto</ReportResultViewMode>
+        <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>
+        <Events><Event name="OnOpen">OpenForm</Event></Events>
+        <AutoCommandBar name="Bar" id="-1"/>
+        <Attributes><Attribute name="Report" id="1"><Type><v8:Type>{ty}</v8:Type></Type>
+        <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+    );
+    let body = compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None)?;
+    let uuid = ibcmd_format_schema::form_commands::FORM_REPORT_ATTRIBUTE_REF_UUID;
+    let empty = format!(r##"{{"#",{uuid},{{0,""}}}}"##);
+    assert!(body.contains(&format!(",6,{empty},7,")));
+    assert!(body.contains(&format!(",20,{empty},21,")));
+    assert!(body.contains(r#",23,{"N",0},27,"#));
+    let types = BTreeMap::from([(type_id.to_owned(), ty.to_owned())]);
+    let exported = export_form(&body, &types, &BTreeMap::new(), None)?;
+    assert!(exported.contains("<ReportResult>13</ReportResult>"));
+    for absent in ["DetailsData", "VariantAppearance", "CustomSettingsFolder"] {
+        assert!(!exported.contains(&format!("<{absent}")));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Issue #1307: embedded ChoiceButtonPicture.bmp round-trip & missing-asset refusal
 // ---------------------------------------------------------------------------
