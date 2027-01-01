@@ -383,7 +383,7 @@ fn compare_complete_tree(
         .collect::<Vec<_>>();
     if !failed.is_empty() {
         anyhow::bail!(
-            "{} entries of the new file failed to export, the tree is unchanged: {}",
+            "{} entries of the new file failed to export: {}. {KEPT_EXPORT}",
             failed.len(),
             failed.join("; ")
         );
@@ -528,6 +528,8 @@ mod tests {
         let error =
             compare_complete_tree(&partial, &BTreeSet::from(["a.0".to_owned()]), true).unwrap_err();
         assert!(error.to_string().contains("a.0 (refused)"));
+        assert!(error.to_string().contains("previous export was kept"));
+        assert!(error.to_string().contains("empty directory"));
         Ok(())
     }
 }
