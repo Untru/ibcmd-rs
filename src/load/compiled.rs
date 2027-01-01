@@ -447,6 +447,7 @@ pub(crate) fn load_compiled(
     diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
     report: &mut LoadReport,
+    forms: &crate::mssql::FormImports,
     target: super::LoadTarget<super::ExtensionCompileContext<'_>>,
 ) -> std::result::Result<(), LoadError> {
     let (archive, limits) = decode_base(base)?;
@@ -492,7 +493,38 @@ pub(crate) fn load_compiled(
         super::LoadTarget::File => None,
         super::LoadTarget::Archive(main) => main,
     };
-    let mut edit = compile_edit_with_base_references(edited, base_rows, diff, keys, main)?;
+    let configuration = main.is_none() && base_rows.contains_key("root");
+    let context = match main {
+        Some(main) => Some(super::CompileContext::Extension(main)),
+        None if configuration => Some(super::CompileContext::Configuration(forms)),
+        None => None,
+    };
+    let mut edit = compile_edit(edited, base_rows, diff, keys, context)?;
+    if configuration {
+        // Compiling a parent can also visit unselected sibling forms.
+        let layouts = diff
+            .changed
+            .iter()
+            .map(String::as_str)
+            .filter(|path| path.ends_with(super::FORM_XML_SUFFIX))
+            .collect::<BTreeSet<_>>();
+        for &path in &layouts {
+            if let Some(key) = keys.get(path)
+                && let Some(row) = edit.rows.get(key)
+                && let Some(entry) = archive.entry(key)
+            {
+                if crate::mssql::same_body(entry.packed_payload(), row) {
+                    edit.rows.remove(key);
+                } else {
+                    // Rebuilding a whole object bypasses the patch writer.
+                    forms.record_reset(path, entry.packed_payload(), row);
+                }
+            }
+        }
+        report
+            .warnings
+            .extend(forms.warnings_for(|path| layouts.contains(path)));
+    }
     for (owner, body, stored) in template_owners {
         if edit.rows.contains_key(body) && !is_dropped(&edit.dropped, owner) {
             edit.rows.entry(owner.clone()).or_insert(stored);
