@@ -2234,6 +2234,41 @@ impl UpConversion<'_> {
     }
 }
 
+/// The state common to freshly initialized report bags in both layouts.
+pub(crate) fn report_state_values(
+    report: &str,
+    configuration: &str,
+) -> impl Iterator<Item = (&'static str, String)> {
+    const VARIANT: &str = "{\"S\",\"Основной\"}";
+    let variants = format!(
+        "{{\"#\",{},{{6,{},0,0,\
+{{1,{{{},{{\"Основной\",0,{{\"S\",\"Основной\"}},{{4,0,{{0}},\"\",-1,-1,0,0,\"\"}},0,0,\"\"}}}}}},\
+{{\"Pattern\"}},0,0}}}}",
+        form_commands::FORM_VALUE_LIST_TYPE_UUID,
+        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
+        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
+    );
+    let urn = |property: u8| format!("{{\"S\",\"urn:form:md:{property}:{configuration}\"}}");
+    let values = [
+        urn(14),
+        urn(13),
+        urn(16),
+        urn(15),
+        format!("{{\"S\",{}}}", quote_1c(report)),
+        VARIANT.to_owned(),
+        "{\"B\",0}".to_owned(),
+        "{\"U\"}".to_owned(),
+        "{\"B\",0}".to_owned(),
+        variants,
+        VARIANT.to_owned(),
+        "{\"S\",\"\"}".to_owned(),
+        format!("{{\"S\",\"{}\"}}", form_commands::NIL_UUID),
+    ];
+    ibcmd_form_schema::FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS
+        .into_iter()
+        .zip(values)
+}
+
 /// The report state of a report form's root bag (member 18: a count, then
 /// that many key/value pairs, keys ascending), as the 8.5.1.1150 BSP forms
 /// store it beside the keys the 8.3.27 writer takes from `Form.xml` (5, 6,
@@ -2245,18 +2280,9 @@ impl UpConversion<'_> {
 /// state (ERP УХ: 210 of 212, the other two external-report copies).
 fn add_report_state(members: &mut Vec<Node>, state: &ReportState) -> Result<()> {
     const BAG: usize = 18;
-    const VARIANT: &str = "{\"S\",\"Основной\"}";
     let empty_reference = format!(
         "{{\"#\",{},{{0,\"\"}}}}",
         form_commands::FORM_REPORT_ATTRIBUTE_REF_UUID
-    );
-    let variants = format!(
-        "{{\"#\",{},{{6,{},0,0,\
-{{1,{{{},{{\"Основной\",0,{{\"S\",\"Основной\"}},{{4,0,{{0}},\"\",-1,-1,0,0,\"\"}},0,0,\"\"}}}}}},\
-{{\"Pattern\"}},0,0}}}}",
-        form_commands::FORM_VALUE_LIST_TYPE_UUID,
-        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
-        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
     );
     let count: usize = members
         .get(BAG)
@@ -2281,32 +2307,15 @@ fn add_report_state(members: &mut Vec<Node>, state: &ReportState) -> Result<()> 
     if !pairs.contains_key(&7) {
         bail!("the report form root bag holds no report form type (key 7)");
     }
-    let urn = |property: u8| {
-        format!(
-            "{{\"S\",\"urn:form:md:{property}:{}\"}}",
-            state.configuration
-        )
-    };
     let defaults = [
         (5, empty_reference.clone()),
         (6, empty_reference.clone()),
-        (8, urn(14)),
-        (9, urn(13)),
-        (10, urn(16)),
-        (11, urn(15)),
-        (12, format!("{{\"S\",{}}}", quote_1c(&state.report))),
-        (13, VARIANT.to_owned()),
-        (14, "{\"B\",0}".to_owned()),
-        (15, "{\"U\"}".to_owned()),
-        (16, "{\"B\",0}".to_owned()),
-        (17, variants),
-        (18, VARIANT.to_owned()),
-        (19, "{\"S\",\"\"}".to_owned()),
         (20, empty_reference),
-        (22, format!("{{\"S\",\"{}\"}}", form_commands::NIL_UUID)),
         (23, "{\"N\",0}".to_owned()),
     ];
-    for (key, value) in defaults {
+    let stored = report_state_values(&state.report, &state.configuration)
+        .map(|(key, value)| (key.parse::<u32>().expect("numeric report key"), value));
+    for (key, value) in defaults.into_iter().chain(stored) {
         if let std::collections::btree_map::Entry::Vacant(entry) = pairs.entry(key) {
             entry.insert(node_of(&value)?);
         }

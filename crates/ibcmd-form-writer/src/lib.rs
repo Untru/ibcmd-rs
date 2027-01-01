@@ -4397,6 +4397,36 @@ impl RootPatchDefaults {
         }
     }
 
+    fn initialize_report(&mut self, properties: &FormXmlBodyProperties, configuration: &str) {
+        if !self.new_2_20
+            || properties.report_form_type.is_none()
+            || (properties.events.is_empty() && properties.command_set_excluded_commands.is_empty())
+        {
+            return;
+        }
+        let Some(main) = properties
+            .attributes
+            .iter()
+            .find(|attr| attr.main_attribute == Some(true))
+        else {
+            return;
+        };
+        let [ty] = main.types.as_slice() else {
+            return;
+        };
+        let report = if ty == FormRootPropertyBagSchema::REPORT_OBJECT_TYPE {
+            String::new()
+        } else if let Some((FormRootPropertyBagSchema::REPORT_OBJECT_TYPE, name)) =
+            ty.split_once('.')
+        {
+            format!("Отчет.{name}")
+        } else {
+            return;
+        };
+        self.report_values =
+            form::load_8_5_1::report_state_values(&report, configuration).collect();
+    }
+
     fn for_adopted_form() -> Self {
         Self {
             adopted_form: true,
@@ -4754,10 +4784,9 @@ fn native_root_property_bag(
                 ));
             }
         }
-        // A report form's bag carries stored keys nothing in Form.xml decides
-        // -- the default forms, the variant name, a settings value, the
-        // report's name -- and the export reads none of them back. The eight
-        // it does read are written from the root's own elements:
+        // Preserve stored variant state on patches. A new report's default
+        // forms and variant require the configuration and main report type.
+        // The eight properties the export reads come from the root elements:
         // `ReportResult` 5, `DetailsData` 6 and `VariantAppearance` 20 as a
         // reference to a form attribute, `ReportFormType` 7, `AutoShowState`
         // 21, `CustomSettingsFolder` 23 as an item id, `ReportResultViewMode`
@@ -8739,6 +8768,12 @@ fn format_native_form_body_with_bindings(
 
     let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
     let one_slot_commands = defaults.one_slot_commands;
+    if defaults.new_2_20
+        && properties.report_form_type.is_some()
+        && let Some(configuration) = source.and_then(MetadataSource::configuration_uuid)
+    {
+        defaults.initialize_report(properties, &configuration);
+    }
     let root_bag = native_root_property_bag(
         properties,
         &bindings.attributes,
@@ -30362,6 +30397,41 @@ mod tests {
                 [Some(expected.to_owned()), None, None]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_report_state_uses_the_main_attribute_and_configuration() -> anyhow::Result<()> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<ReportFormType>Main</ReportFormType>\
+             <Events><Event name=\"OnOpen\">Start</Event></Events>\
+             <Attributes><Attribute name=\"Output\" id=\"1\">\
+             <Type><v8:Type>cfg:ReportObject.Probe</v8:Type></Type>\
+             <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let configuration = "11111111-2222-3333-4444-555555555555";
+        let mut defaults = super::RootPatchDefaults::for_new_form(xml.as_bytes());
+        defaults.initialize_report(&properties, configuration);
+        let bag = super::native_root_property_bag(
+            &properties,
+            &properties.attributes,
+            &Default::default(),
+            "cfg:ReportObject",
+            defaults,
+        )?;
+        let values = bag
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            values["8"],
+            format!(r#"{{"S","urn:form:md:14:{configuration}"}}"#)
+        );
+        assert_eq!(values["12"], r#"{"S","Отчет.Probe"}"#);
+        assert!(values["17"].contains(r#"{"S","Основной"}"#));
+        let mut patch = super::RootPatchDefaults::default();
+        patch.initialize_report(&properties, configuration);
+        assert!(patch.report_values.is_empty());
         Ok(())
     }
 
