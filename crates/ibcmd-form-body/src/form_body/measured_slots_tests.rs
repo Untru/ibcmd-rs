@@ -353,3 +353,83 @@ fn picture_decoration_v2_exports_the_complete_form() {
     assert!(xml.contains("<xr:Abs>Picture.png</xr:Abs>"));
     assert!(xml.contains("</Form>"));
 }
+
+fn gantt(id: &str) -> FormChildItem {
+    use measured_slots::Value::Required;
+    let bar = FormChildItem {
+        tag: "AutoCommandBar",
+        name: "Bar".into(),
+        id: "0".into(),
+        autofill: Some(false),
+        measured: vec![("Autofill", Required)],
+        ..Default::default()
+    };
+    let table = FormChildItem {
+        tag: "Table",
+        name: "Rows".into(),
+        id: "0".into(),
+        width: Some("42".into()),
+        measured: vec![("Width", Required)],
+        child_items: vec![bar],
+        ..Default::default()
+    };
+    FormChildItem {
+        tag: "GanttChartField",
+        name: format!("Chart{id}"),
+        id: id.into(),
+        child_items: vec![table],
+        ..Default::default()
+    }
+}
+
+fn gantt_xml(items: &mut [FormChildItem]) -> (String, measurement_checks::Checks) {
+    let mut checks = measurement_checks::Checks::default();
+    renumber_form_zero_item_ids(None, items).unwrap();
+    checks.collect(None, items).unwrap();
+    let children = format_form_child_items_xml(items, 1).unwrap();
+    (format!("<Form>{children}</Form>"), checks)
+}
+
+#[test]
+fn gantt_table_and_its_bar_check_their_published_ids() {
+    let mut chart = gantt("41");
+    let table = &mut chart.child_items[0];
+    table.extended_tooltip = Some(FormExtendedTooltip::new("Tip".into(), "0".into()));
+    table.child_items.push(FormChildItem {
+        tag: "ContextMenu",
+        name: "Menu".into(),
+        id: "0".into(),
+        ..Default::default()
+    });
+    let (xml, checks) = gantt_xml(&mut [chart]);
+    assert!(xml.contains(r#"<Table name="Rows" id="0">"#));
+    assert!(xml.contains("<Width>42</Width>"));
+    assert!(xml.contains(r#"<ContextMenu name="Menu" id="42""#));
+    assert!(xml.contains(r#"<AutoCommandBar name="Bar" id="43">"#));
+    assert!(xml.contains(r#"<ExtendedTooltip name="Tip" id="44""#));
+    assert!(xml.contains("<Autofill>false</Autofill>"));
+    checks.verify(&xml).unwrap();
+}
+
+#[test]
+fn two_gantt_tables_keep_separate_requirements_in_document_order() {
+    let (xml, checks) = gantt_xml(&mut [gantt("7"), gantt("2")]);
+    assert_eq!(xml.matches(r#"<Table name="Rows" id="0">"#).count(), 2);
+    assert!(xml.contains(r#"<AutoCommandBar name="Bar" id="8">"#));
+    assert!(xml.contains(r#"<AutoCommandBar name="Bar" id="9">"#));
+    checks.verify(&xml).unwrap();
+
+    // The first table still occupies its position when it has no requirements.
+    let mut first = gantt("7");
+    first.child_items[0].measured.clear();
+    let mut second = gantt("2");
+    second.child_items[0].width = None;
+    let (xml, checks) = gantt_xml(&mut [first, second]);
+    assert!(matches!(
+        checks.verify(&xml),
+        Err(FormSchemaWriteError::UnwrittenControlProperty {
+            property: "Width",
+            ..
+        })
+    ));
+}

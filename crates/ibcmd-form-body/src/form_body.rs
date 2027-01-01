@@ -8,6 +8,7 @@ mod measurement_checks {
         FormFieldSchema, FormSchemaWriteError, measured_slots::Value,
     };
     use quick_xml::{Reader, events::Event};
+    use std::collections::VecDeque;
 
     struct Control {
         tag: &'static str,
@@ -27,7 +28,11 @@ mod measurement_checks {
     }
 
     #[derive(Default)]
-    pub(super) struct Checks(BTreeMap<String, Control>);
+    pub(super) struct Checks {
+        by_id: BTreeMap<String, Control>,
+        // Even a table without required properties consumes one occurrence.
+        gantt_tables: VecDeque<Control>,
+    }
 
     impl Checks {
         pub(super) fn add(
@@ -40,9 +45,11 @@ mod measurement_checks {
                 .iter()
                 .filter_map(|(name, value)| (*value == Value::Required).then_some(*name))
                 .collect();
-            if !missing.is_empty()
+            if id == "0" && tag == "Table" {
+                self.gantt_tables.push_back(Control { tag, missing });
+            } else if !missing.is_empty()
                 && self
-                    .0
+                    .by_id
                     .insert(id.to_owned(), Control { tag, missing })
                     .is_some()
             {
@@ -80,7 +87,7 @@ mod measurement_checks {
         }
 
         pub(super) fn verify(mut self, xml: &str) -> Result<(), FormSchemaWriteError> {
-            if self.0.is_empty() {
+            if self.by_id.is_empty() && self.gantt_tables.is_empty() {
                 return Ok(());
             }
             fn invalid<E>(_: E) -> FormSchemaWriteError {
@@ -111,16 +118,18 @@ mod measurement_checks {
                         let mut control = None;
                         let [root] = ibcmd_format_schema::form::FORM_ROOT_PATH;
                         if stack.is_empty() && tag == root.as_bytes() {
-                            control = self.0.remove("");
+                            control = self.by_id.remove("");
                         } else if let Some(id) = element.try_get_attribute("id").map_err(invalid)? {
                             let id = std::str::from_utf8(&id.value)
                                 .map_err(|_| FormSchemaWriteError::InvalidControlXml)?;
-                            if let Some(expected) = self.0.get(id)
+                            if id == "0" && tag == b"Table" {
+                                control = self.gantt_tables.pop_front();
+                            } else if let Some(expected) = self.by_id.get(id)
                                 && (expected.tag.as_bytes() == tag
                                     || (expected.tag == FormFieldSchema::DOCUMENT_CODEC
                                         && tag == FormFieldSchema::REPRESENTABLE.as_bytes()))
                             {
-                                control = self.0.remove(id);
+                                control = self.by_id.remove(id);
                             }
                         }
                         if let Some(current) = &mut control
@@ -151,7 +160,7 @@ mod measurement_checks {
                     _ => {}
                 }
             }
-            for missing in self.0.into_values() {
+            for missing in self.by_id.into_values().chain(self.gantt_tables) {
                 missing.check()?;
             }
             Ok(())
@@ -869,36 +878,80 @@ impl<'a> FormParseContext<'a> {
 /// Документооборот 3.0 `Catalogs/ПроектныеЗадачи/Forms/ФормаПланаПроекта`:
 /// items reach `474`, and the twelve service items read `475`..`486`.
 /// Attributes and commands number their own ids and are left alone.
-fn renumber_form_zero_item_ids(xml: String) -> String {
-    const ZERO: &str = " id=\"0\"";
-    let items_end = xml.find("\n\t<Attributes>").unwrap_or(xml.len());
-    if !xml[..items_end].contains(ZERO) {
-        return xml;
+fn renumber_form_zero_item_ids(
+    bar: Option<&mut FormAutoCommandBar>,
+    children: &mut [FormChildItem],
+) -> Result<(), FormSchemaWriteError> {
+    #[derive(Default)]
+    struct Numbering<'a> {
+        highest: u64,
+        pending: Vec<&'a mut String>,
     }
-    let mut max_id = 0u64;
-    for (at, _) in xml[..items_end].match_indices(" id=\"") {
-        let digits = &xml[at + 5..];
-        let end = digits.find('"').unwrap_or(0);
-        if let Ok(id) = digits[..end].parse::<u64>() {
-            max_id = max_id.max(id);
+
+    impl<'a> Numbering<'a> {
+        fn visit(&mut self, id: &'a mut String, table: bool) {
+            if id == "0" && !table {
+                self.pending.push(id);
+            } else if let Ok(value) = id.parse::<u64>() {
+                self.highest = self.highest.max(value);
+            }
+        }
+
+        fn item(&mut self, item: &'a mut FormChildItem) {
+            self.visit(&mut item.id, item.tag == "Table");
+            // Match the writer's service order without reordering the tree.
+            // Only tables and their additions can have zero-id children.
+            if (item.tag == "Table" || item.tag.ends_with("Addition"))
+                && item.child_items.iter().any(|child| child.id == "0")
+            {
+                let mut children: Vec<_> = item.child_items.iter_mut().collect();
+                children.sort_by_key(|child| match child.tag {
+                    "ContextMenu" => 0,
+                    "AutoCommandBar" => 1,
+                    tag if is_form_table_service_child_item(tag) => 2,
+                    _ => 3,
+                });
+                let mut children = children.into_iter().peekable();
+                while let Some(child) =
+                    children.next_if(|child| matches!(child.tag, "ContextMenu" | "AutoCommandBar"))
+                {
+                    self.item(child);
+                }
+                if let Some(tip) = &mut item.extended_tooltip {
+                    self.visit(&mut tip.id, false);
+                }
+                for child in children {
+                    self.item(child);
+                }
+            } else {
+                if let Some(tip) = &mut item.extended_tooltip {
+                    self.visit(&mut tip.id, false);
+                }
+                for child in &mut item.child_items {
+                    self.item(child);
+                }
+            }
         }
     }
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = &xml[..items_end];
-    while let Some(at) = rest.find(ZERO) {
-        let tag_start = rest[..at].rfind('<').unwrap_or(0);
-        out.push_str(&rest[..at]);
-        if rest[tag_start..].starts_with("<Table ") {
-            out.push_str(ZERO);
-        } else {
-            max_id += 1;
-            out.push_str(&format!(" id=\"{max_id}\""));
+
+    let mut ids = Numbering::default();
+    if let Some(bar) = bar {
+        ids.visit(&mut bar.id, false);
+        for child in &mut bar.child_items {
+            ids.item(child);
         }
-        rest = &rest[at + ZERO.len()..];
     }
-    out.push_str(rest);
-    out.push_str(&xml[items_end..]);
-    out
+    for child in children {
+        ids.item(child);
+    }
+    for id in ids.pending {
+        ids.highest = ids
+            .highest
+            .checked_add(1)
+            .ok_or(FormSchemaWriteError::InvalidControlXml)?;
+        *id = ids.highest.to_string();
+    }
+    Ok(())
 }
 
 pub fn extract_form_body_xml_from_body_timed(
@@ -1554,8 +1607,8 @@ fn extract_form_body_xml_from_body_detailed_single(
         );
     }
     let started = Instant::now();
-    if let Err(error) = checks
-        .add("", "Form", &measured_slots::root(&form_fields))
+    if let Err(error) = renumber_form_zero_item_ids(auto_command_bar.as_mut(), &mut child_items)
+        .and_then(|()| checks.add("", "Form", &measured_slots::root(&form_fields)))
         .and_then(|()| checks.collect(auto_command_bar.as_ref(), &child_items))
     {
         return Some(DetailedFormBodyExtraction::Rejected { diagnostics, error });
@@ -1588,7 +1641,6 @@ fn extract_form_body_xml_from_body_detailed_single(
         with_no_main_table_default_picture_unmarked(xml, &attributes)
     };
     let xml = with_excluded_help_command_unresolved(xml, &properties.command_set_excluded_commands);
-    let xml = renumber_form_zero_item_ids(xml);
     let mut xml = if context.dcs_target_profile.as_str() == "xml-2.20" {
         with_v85_only_events_by_identifier(xml)
     } else {
