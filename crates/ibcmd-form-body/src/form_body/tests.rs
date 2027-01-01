@@ -745,6 +745,29 @@ fn form_navigation_panel_resolves_retry_and_open_from_standalone_server() {
 }
 
 #[test]
+fn unbound_table_only_resolves_the_change_event_uuid() {
+    let change = ibcmd_format_schema::form_events::FIELD_ON_CHANGE_EVENT_UUID;
+    let row = "2391e7b8-7235-45d7-ab7e-6ff3dc086396";
+    let unknown = "11111111-2222-4333-8444-555555555555";
+    for (field, bound, expected) in [
+        (change, false, "OnChange"),
+        (
+            &format!(r#""{}""#, change.to_ascii_uppercase()),
+            false,
+            "OnChange",
+        ),
+        (row, false, row),
+        (row, true, "BeforeAddRow"),
+        (unknown, false, unknown),
+    ] {
+        assert_eq!(
+            parse_form_child_item_event_identifier(field, bound).as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn maps_form_event_uuid_aliases_to_names() {
     assert_eq!(
         form_event_name_from_identifier("52dbb775-1631-4fd5-8c55-1615b5881dac"),
