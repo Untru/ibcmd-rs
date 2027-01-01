@@ -8,6 +8,7 @@ use ibcmd_schema::form_slots;
 use quick_xml::{Reader, events::Event};
 
 const FORM: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema"
     xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable"
     xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" version="2.20">"#;
@@ -426,10 +427,15 @@ fn round_trip(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -
         Some(replacement) => replacement.as_deref(),
         None => Some(value),
     };
-    let expected = canonical
+    let mut expected = canonical
         .filter(|v| Some(*v) != spec.default_xml.as_deref())
         .map(|v| element(name, v))
         .unwrap_or_default();
+    // Only this probe binds a ValueTable. The 8.3.27.2214 export adds
+    // its nil filter after the picture path, before the service controls.
+    if tag == "Table" && name == "RowPictureDataPath" {
+        expected.push_str(r#"<RowFilter xsi:nil="true"/>"#);
+    }
     let expected = projection(&form(tag, name, &expected), tag, name)?;
     let actual = projection(&xml, tag, name)?;
     anyhow::ensure!(
