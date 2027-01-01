@@ -330,6 +330,31 @@ fn encode_db_row(
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
     let spec = db_wire_spec(codec.object_kind()).expect("registered DB descriptor");
+    // Revision 56 omits TypeReductionMode. Native imports use revision 57
+    // with revision-14 bags even at lower logical compatibility when a
+    // standard attribute carries a value the old default cannot reproduce.
+    let compat = if !compat.is_modern()
+        && object.kind == ObjectKind::Catalog
+        && let Some(ibcmd_ir::IrValue::StandardAttributes(attributes)) =
+            object.get(ibcmd_format_schema::basic_db_object::F_STANDARD_ATTRIBUTES)
+        && attributes.iter().any(|attribute| {
+            let Some(mode) = attribute.type_reduction_mode.as_deref() else {
+                return false;
+            };
+            let default = ibcmd_schema::legacy_standard_attribute_property_default(
+                object.kind.xml_name(),
+                Some(&attribute.name),
+                "TypeReductionMode",
+            );
+            let code = ibcmd_format_schema::basic_feature::TYPE_REDUCTION_MODE_VALUES
+                .from_xml(Some(mode))
+                .and_then(|entry| entry.brace.parse::<i64>().ok());
+            code.is_none() || code != default
+        }) {
+        DbWriteCompat::Modern8_3_27
+    } else {
+        compat
+    };
     db_object_codec::encode_db_object_row(object, spec, profile, compat, resolver)
 }
 
@@ -1372,6 +1397,72 @@ mod tests {
         );
         base.insert_base_enum_value(value, "Enum.Other", "Enum.Other.EnumValue.Open");
         assert!(decode_design_time_ref(ty, value, &ExportResolver(&base)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_owner_keeps_an_explicit_nondefault_type_reduction() -> Result<()> {
+        use ibcmd_ir::xml_codec::XmlNode;
+        let resolver = MapResolver::default();
+        let uuid = "11111111-0000-4000-8000-000000000001";
+        let mdo = format!(r#"<Object uuid="{uuid}"><name>Example</name></Object>"#);
+        let kind = ObjectKind::Catalog;
+        let codec = IrCodec::Db(kind);
+        for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1, ProfileId::V8_5_4] {
+            let mut object = ibcmd_ir::edt_codec::decode_edt_mdo(mdo.as_bytes(), kind, profile)?;
+            for (i, ty) in ResolvedSchema::resolve_cached(kind, profile)
+                .produced_types
+                .iter()
+                .enumerate()
+            {
+                let id = |n: usize| format!("33333333-0000-4000-8000-{n:012}");
+                object.set_generated_type(ty.category, id(2 * i), id(2 * i + 1));
+            }
+            for (mode, revision) in [("TransformValues", "57"), ("Deny", "56")] {
+                let node = XmlNode {
+                    local: "StandardAttributes".into(),
+                    children: vec![XmlNode {
+                        local: "StandardAttribute".into(),
+                        attrs: vec![("name".into(), "Owner".into())],
+                        children: [
+                            ("FillChecking", "DontCheck"),
+                            ("CreateOnInput", "Auto"),
+                            ("TypeReductionMode", mode),
+                            ("QuickChoice", "Auto"),
+                            ("ChoiceHistoryOnInput", "Auto"),
+                            ("DataHistory", "Use"),
+                            ("FullTextSearch", "Use"),
+                        ]
+                        .into_iter()
+                        .map(|(tag, text)| XmlNode {
+                            local: tag.into(),
+                            text: text.into(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let attributes =
+                    ibcmd_ir::typed_value::decode_standard_attributes_xml(&node, &resolver)?;
+                let field = basic_db_object::F_STANDARD_ATTRIBUTES;
+                object.set(field, IrValue::StandardAttributes(attributes));
+                let row = encode_db_row(
+                    codec,
+                    &object,
+                    profile,
+                    DbWriteCompat::Legacy8_3_24,
+                    &resolver,
+                )?;
+                assert_eq!(row.at(&[1, 0]).and_then(Brace::as_atom), Some(revision));
+                let decoded = decode_row_ir(codec, &row, profile, &resolver)?;
+                let Some(IrValue::StandardAttributes(attrs)) = decoded.get(field) else {
+                    panic!("missing standard attributes");
+                };
+                assert_eq!(attrs[0].type_reduction_mode.as_deref(), Some(mode));
+            }
+        }
         Ok(())
     }
 
