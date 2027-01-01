@@ -16,6 +16,7 @@ use std::{
 use ibcmd_cf::{
     archive::{decode_archive_uniform, decode_packed_archive},
     bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new},
+    export::StorageExportDisposition,
     overlay::{OverlayCodec, OverlayReport, PublishOverlayError, publish_overlay_new},
     payload::{PayloadDecoder, PayloadEncoding, decode_payload},
 };
@@ -1678,7 +1679,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         crate::extension::base_context::require_separate_destination(base_source, &args.output_dir)
             .map_err(export_error)?;
     }
-    let overwrite = if aside.is_some() {
+    let mut overwrite = if aside.is_some() {
         None
     } else if !args.update && args.overwrite {
         fs::create_dir_all(&args.output_dir).map_err(|e| export_error(e.into()))?;
@@ -1731,14 +1732,20 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     };
 
     let mut export = export;
-    // A file export can publish the known extension fields with an entry
-    // error and no index. An update still requires a supported root.
+    // A failed row can still have useful output, but it can never authorize
+    // withdrawing the previous tree. An update requires a supported root.
+    let keep_existing = if let Some(stage) = &mut overwrite {
+        export.storage.failed > 0 && !stage.restrict_to_empty().map_err(export_error)?
+    } else {
+        false
+    };
     let missing_root = if is_external || (!args.update && export.has_diagnostic_configuration()) {
         None
     } else {
         export.missing_configuration_reason().map(str::to_owned)
     };
-    if (args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0))
+    if keep_existing
+        || (args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0))
         || missing_root.is_some()
     {
         // Full update exports are still isolated here: neither the original
@@ -1762,13 +1769,27 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             ));
         }
         if export.storage.failed > 0 {
-            errors.push(diagnostic(
-                "entry_export_failed",
+            let message = if keep_existing {
+                let names = export
+                    .storage
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.disposition == StorageExportDisposition::Failed)
+                    .map(|entry| entry.logical_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Failed to export CF storage rows {names}. The previous export was kept. \
+                     To get the partial result, run cf export into a separate empty directory \
+                     without --overwrite or --fail-on-opaque."
+                )
+            } else {
                 format!(
                     "{} CF storage entries could not be exported",
                     export.storage.failed
-                ),
-            ));
+                )
+            };
+            errors.push(diagnostic("entry_export_failed", message));
         }
         return Err(CfCommandError {
             report: Box::new(CfCommandReport::Export(CfExportReport {
