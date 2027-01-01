@@ -55,6 +55,13 @@ fn has_event_interceptors(root: &XmlElement) -> bool {
 
 /// The template stores event names and handlers with a fixed Before code.
 pub(super) fn parse_template_form(xml: &[u8]) -> Result<crate::FormXmlBodyProperties> {
+    parse_template_form_for(xml, crate::FormReadMode::PreserveExplicit)
+}
+
+pub(super) fn parse_template_form_for(
+    xml: &[u8],
+    mode: crate::FormReadMode,
+) -> Result<crate::FormXmlBodyProperties> {
     let document = ibcmd_xml::XmlReader::from_slice(xml)?;
     for block in form_elements(document.root(), "Events") {
         let mut names = BTreeSet::new();
@@ -89,7 +96,7 @@ pub(super) fn parse_template_form(xml: &[u8]) -> Result<crate::FormXmlBodyProper
             }
         }
     }
-    let properties = crate::parse_writable_form(xml)?;
+    let properties = crate::parse_form_properties(xml, mode)?;
     if crate::form::load_8_5_1::is_xml_2_22_form(xml)
         && !document.root().children().iter().any(
             |node| matches!(node, XmlNode::Element(child) if child.name().local() == "BaseForm"),

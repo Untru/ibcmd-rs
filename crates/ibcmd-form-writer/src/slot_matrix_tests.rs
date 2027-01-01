@@ -447,17 +447,6 @@ fn round_trip(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -
         "expected {expected:?}, got {actual:?}, storage {storage:?}"
     );
     storage?;
-    if matches!(tag, "ContextMenu" | "AutoCommandBar") && spec.non_default(value) {
-        let bare = form(tag, name, "");
-        let base = compile_native_form_body_through(bare.as_bytes(), None, None, None)?;
-        let patched = patch(&base, &source)?;
-        check_storage(&patched.layout, tag, name, value, spec)?;
-        let actual = projection(&export(&patched)?, tag, name)?;
-        anyhow::ensure!(
-            actual == expected,
-            "patch expected {expected:?}, got {actual:?}"
-        );
-    }
     Ok(())
 }
 
@@ -483,9 +472,8 @@ fn every_measured_form_slot_round_trips_in_native_order() -> Result<()> {
     }
     // Relative bindings require a typed owner outside the scalar oracle.
     // Keep the oracle counts independent and run these in the same sweep.
-    let empty = compile_native_form_body_through(list_form("").as_bytes(), None, None, None)?;
     for (name, member, slot, wire) in LIST_BINDINGS {
-        if let Err(error) = list_binding_round_trip(&empty, name, member, slot, wire) {
+        if let Err(error) = list_binding_round_trip(name, member, slot, wire) {
             failures.push(format!("InputField.{name}=Rows.{member}: {error:#}"));
         }
     }
@@ -530,19 +518,6 @@ fn bound_group_header_and_period_footer_use_the_declared_attribute() -> Result<(
     Ok(())
 }
 
-fn patch(body: &str, xml: &str) -> Result<ParsedFormBodyBlob> {
-    let properties = adopted_form::parse_template_form(xml.as_bytes())?;
-    let packed = pack_form_template(
-        body.to_owned(),
-        Some(&properties),
-        None,
-        None,
-        None,
-        Some(xml.as_bytes()),
-    )?;
-    parse_form_body_blob(&packed.blob)
-}
-
 const LIST: &str =
     r#"<Attribute name="Rows" id="7"><Type><v8:Type>v8:ValueListType</v8:Type></Type></Attribute>"#;
 
@@ -563,53 +538,33 @@ const LIST_BINDINGS: [(&str, &str, usize, &str); 3] = [
     ),
 ];
 
-fn list_binding_round_trip(
-    empty: &str,
-    name: &str,
-    member: &str,
-    slot: usize,
-    wire: &str,
-) -> Result<()> {
+fn list_binding_round_trip(name: &str, member: &str, slot: usize, wire: &str) -> Result<()> {
     let xml = list_form(&element(name, &format!("Rows.{member}")));
     let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
     let expected = projection(&xml, "InputField", name)?;
-    let check = |parsed: &ParsedFormBodyBlob| -> Result<()> {
-        let field = only_child(&parsed.layout)?;
-        anyhow::ensure!(at(field, &[11])? == "{1,{7}}", "wrong owner");
-        let stored = at(field, &[39, 62, slot])?;
-        anyhow::ensure!(stored == wire, "expected {wire}, got {stored}");
-        let actual = projection(&export(parsed)?, "InputField", name)?;
-        anyhow::ensure!(actual == expected, "expected {expected:?}, got {actual:?}");
-        Ok(())
-    };
-    check(&parse_form_body_plain(&body)?)?;
-    check(&patch(empty, &xml)?).context("patch")
+    let parsed = parse_form_body_plain(&body)?;
+    let field = only_child(&parsed.layout)?;
+    anyhow::ensure!(at(field, &[11])? == "{1,{7}}", "wrong owner");
+    let stored = at(field, &[39, 62, slot])?;
+    anyhow::ensure!(stored == wire, "expected {wire}, got {stored}");
+    let actual = projection(&export(&parsed)?, "InputField", name)?;
+    anyhow::ensure!(actual == expected, "expected {expected:?}, got {actual:?}");
+    Ok(())
 }
 
 #[test]
-fn multiple_value_paths_share_one_editor_and_preserve_omitted_bindings() -> Result<()> {
-    let empty = compile_native_form_body_through(list_form("").as_bytes(), None, None, None)?;
+fn multiple_value_paths_share_one_editor() -> Result<()> {
     let all: String = LIST_BINDINGS
         .iter()
         .map(|&(name, member, _, _)| element(name, &format!("Rows.{member}")))
         .collect();
     let xml = list_form(&all);
     let full = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
-    // An active tuple keeps both siblings when only the picture is supplied.
-    let picture = element("MultipleValuePictureDataPath", "Rows.Picture");
-    let partial = xml.replace(&picture, "");
-    let active = compile_native_form_body_through(partial.as_bytes(), None, None, None)?;
-    for parsed in [
-        parse_form_body_plain(&full)?,
-        patch(&empty, &xml)?,
-        patch(&active, &list_form(&picture))?,
-    ] {
-        let actual = export(&parsed)?;
-        assert_eq!(
-            projection(&actual, "InputField", "DataPath")?,
-            projection(&xml, "InputField", "DataPath")?
-        );
-    }
+    let actual = export(&parse_form_body_plain(&full)?)?;
+    assert_eq!(
+        projection(&actual, "InputField", "DataPath")?,
+        projection(&xml, "InputField", "DataPath")?
+    );
     Ok(())
 }
 
@@ -644,7 +599,6 @@ fn multiple_value_paths_use_declared_table_column_ids() -> Result<()> {
 fn multiple_value_paths_cannot_change_owner_or_guess_a_member() -> Result<()> {
     let other = LIST.replace("Rows", "Other").replace('7', "8");
     let xml = |property: &str| list_form(property).replace(LIST, &format!("{LIST}{other}"));
-    let empty = compile_native_form_body_through(xml("").as_bytes(), None, None, None)?;
     for name in [
         "MultipleValueDataPath",
         "MultipleValuePictureDataPath",
@@ -661,7 +615,6 @@ fn multiple_value_paths_cannot_change_owner_or_guess_a_member() -> Result<()> {
                 compile_native_form_body_through(source.as_bytes(), None, None, None).is_err(),
                 "{bad}"
             );
-            assert!(patch(&empty, &source).is_err(), "{bad}");
         }
     }
     Ok(())
@@ -679,13 +632,12 @@ fn standalone_service_autofill_uses_its_own_payload() -> Result<()> {
         let compile =
             |xml: &str| compile_native_form_body_through(xml.as_bytes(), None, None, None);
         let default = form(tag, "Autofill", "");
-        let base = compile(&default)?;
-        let changed = compile(&disabled)?;
-        for (parsed, wire, expected) in [
-            (parse_form_body_plain(&changed)?, off, &disabled),
-            (patch(&base, &disabled)?, off, &disabled),
-            (patch(&changed, &enabled)?, on, &default),
+        for (source, wire, expected) in [
+            (&disabled, off, &disabled),
+            (&enabled, on, &default),
+            (&default, on, &default),
         ] {
+            let parsed = parse_form_body_plain(&compile(source)?)?;
             assert_eq!(at(only_child(&parsed.layout)?, &[20])?, wire, "{tag}");
             assert_eq!(
                 projection(&export(&parsed)?, tag, "Autofill")?,
@@ -701,172 +653,5 @@ fn standalone_service_autofill_uses_its_own_payload() -> Result<()> {
     let body = compile_native_form_body_through(companion.as_bytes(), None, None, None)?;
     let parsed = parse_form_body_plain(&body)?;
     assert_eq!(at(only_child(&parsed.layout)?, &[42, 20])?, "{1,0}");
-    Ok(())
-}
-
-#[test]
-fn overlay_refuses_a_foreign_owner_or_service_payload_before_editing() -> Result<()> {
-    for (xml, slot, invalid) in [
-        (
-            list_form(&element("MultipleValuePictureDataPath", "Rows.Picture")),
-            11,
-            "{1,{8}}",
-        ),
-        (
-            form("ContextMenu", "Autofill", &element("Autofill", "false")),
-            20,
-            "{0,1,1}",
-        ),
-    ] {
-        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
-        let parsed = parse_form_body_plain(&body)?;
-        let mut record = only_child(&parsed.layout)?.to_owned();
-        replace_braced_field(&mut record, slot, invalid)?;
-        let original = record.clone();
-        let props = adopted_form::parse_template_form(xml.as_bytes())?;
-        assert!(measured_slots::overlay(&mut record, &props, None, None, true).is_err());
-        assert_eq!(record, original);
-    }
-    Ok(())
-}
-
-fn patch_plain(body: &str, xml: &str) -> Result<String> {
-    let stored = deflate_raw(body.as_bytes())?;
-    let packed =
-        pack_form_body_blob_from_form_xml_through(&stored, xml.as_bytes(), None, None, None)?;
-    Ok(String::from_utf8(inflate_raw(&packed.blob)?)?)
-}
-
-/// Wrap the same measured control without recompiling it in a different
-/// context. Each group has a real {29} payload and its own retained tooltip.
-fn enclose(record: String, xml: String, parent: &str, id: &str) -> Result<(String, String)> {
-    use ibcmd_form_native as native;
-    let uuid = "11111111-1111-4111-8111-111111111111";
-    let wrapper = at(&record, &[0])?.parse::<u8>()?;
-    let child_kind = native::child_kind_uuid(if wrapper == 73 { 55 } else { wrapper })
-        .context("missing child kind")?;
-    let name = format!("Container{id}");
-    let record = if parent == "Table" {
-        format!(r#"{{73,{{{id},{uuid}}},0,1,0,"{name}",0,0,0,{{1,0}},1,{child_kind},{record}}}"#)
-    } else {
-        let payload = native::format_usual_group_payload(&native::NativeUsualGroupPayload {
-            group: Some("Horizontal"),
-            ..native::NativeUsualGroupPayload::plain()
-        })
-        .context("missing group options")?;
-        native::format_group_item(&native::NativeGroupItem {
-            id,
-            name: &name,
-            tooltip_title: r#"{1,1,{"en","Retained"}}"#,
-            payload: &payload,
-            children: &[(child_kind, record)],
-            ..native::NativeGroupItem::default()
-        })
-        .context("missing group")?
-    };
-    let group = if parent == "Table" {
-        ""
-    } else {
-        "<Group>Horizontal</Group>"
-    };
-    let xml = format!(
-        r#"<{parent} name="{name}" id="{id}">{group}<ChildItems>{xml}</ChildItems></{parent}>"#
-    );
-    Ok((record, xml))
-}
-
-#[test]
-fn every_matrix_control_keeps_its_bytes_and_changes_only_visibility_at_each_depth() -> Result<()> {
-    let data: serde_json::Value = serde_json::from_str(include_str!(
-        "../../ibcmd-schema/data/form-oracle-slots-8.3.27.2214.json"
-    ))?;
-    let mut cases = 0;
-    for (tag, entries) in data["controls"].as_object().unwrap() {
-        if tag == "Form" {
-            continue;
-        }
-        let source = form(tag, "Visible", "<Visible>false</Visible>");
-        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
-        let parsed = parse_form_body_plain(&body)?;
-        let child = only_child(&parsed.layout)?;
-        let mut slot = entries["Visible"]["slot_access"][0][0].as_u64().unwrap() as usize;
-        if tag == "Table" {
-            slot += scan_braced_fields(child, 0)?.len() - 99;
-        }
-        assert_eq!(at(child, &[slot])?, "0", "{tag}");
-        let mut changed = child.to_owned();
-        replace_braced_field(&mut changed, slot, "1")?;
-        let (before, rest) = source.split_once("<ChildItems>").unwrap();
-        let (item, after) = rest.rsplit_once("</ChildItems>").unwrap();
-        for parents in [
-            &[][..],
-            &["UsualGroup"][..],
-            &["UsualGroup", "UsualGroup"][..],
-            &["Table", "UsualGroup"][..],
-        ] {
-            let mut stored = child.to_owned();
-            let mut requested = item.to_owned();
-            for (index, parent) in parents.iter().enumerate() {
-                (stored, requested) =
-                    enclose(stored, requested, parent, &(100 + index).to_string())?;
-            }
-            let original = if parents.is_empty() {
-                body.clone()
-            } else {
-                let mut layout = parsed.layout.clone();
-                let fields = scan_braced_fields(&layout, 0)?;
-                let span = form_layout_root_child_items_span(&layout, &fields)
-                    .context("missing root child")?;
-                layout.replace_range(fields[span.first_uuid_index + 1].clone(), &stored);
-                layout.replace_range(
-                    fields[span.first_uuid_index].clone(),
-                    ibcmd_form_native::child_kind_uuid(22).unwrap(),
-                );
-                body.replacen(&parsed.layout, &layout, 1)
-            };
-            let xml = format!("{before}<ChildItems>{requested}</ChildItems>{after}");
-            let patch = |xml: &str| {
-                patch_plain(&original, xml).with_context(|| format!("{tag} in {parents:?}"))
-            };
-            assert_eq!(patch(&xml)?, original, "identity {tag} {parents:?}");
-            let edit = xml.replacen("<Visible>false</Visible>", "<Visible>true</Visible>", 1);
-            let expected = original.replacen(child, &changed, 1);
-            assert_eq!(patch(&edit)?, expected, "edit {tag} {parents:?}");
-            let unknown = xml.replacen(
-                "<Visible>false</Visible>",
-                "<UnknownMember>1</UnknownMember>",
-                1,
-            );
-            assert!(patch(&unknown).is_err(), "unknown {tag} {parents:?}");
-            cases += 1;
-        }
-    }
-    assert_eq!(cases, 36 * 4);
-    Ok(())
-}
-
-#[test]
-fn form_width_changes_only_the_measured_root_member() -> Result<()> {
-    let source = form("Form", "Width", "<Width>1</Width>");
-    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
-    assert_eq!(patch_plain(&body, &source)?, body);
-    let parsed = parse_form_body_plain(&body)?;
-    let mut layout = parsed.layout.clone();
-    replace_braced_field(&mut layout, 3, "2")?;
-    let expected = body.replacen(&parsed.layout, &layout, 1);
-    let edit = source.replace("<Width>1</Width>", "<Width>2</Width>");
-    assert_eq!(patch_plain(&body, &edit)?, expected);
-    Ok(())
-}
-
-#[test]
-fn a_missing_full_table_column_requires_a_writer_even_without_scalar_properties() -> Result<()> {
-    let source = form("Table", "Visible", "<Visible>false</Visible>");
-    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
-    let xml = format!(
-        r#"{FORM}<ChildItems><Table name="Probe" id="1"><ChildItems>
-        <LabelField name="NewColumn" id="100"/></ChildItems></Table></ChildItems></Form>"#
-    );
-    assert!(patch_plain(&body, &xml).is_err());
     Ok(())
 }

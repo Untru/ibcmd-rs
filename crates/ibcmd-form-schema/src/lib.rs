@@ -61,6 +61,12 @@ pub fn supports_form_xml_version(version: &str) -> bool {
 pub const FORM_EVENT_ELEMENT: &str = "Event";
 pub const FORM_EVENT_CALL_TYPE_ATTRIBUTE: &str = "callType";
 
+pub const FORM_LOCALIZED_ITEM: &str = "item";
+
+pub fn is_form_child_localized_property(name: &str) -> bool {
+    matches!(name, "Title" | "ToolTip" | "WarningOnEdit")
+}
+
 /// The managed-form attribute type that gives a table dynamic-list commands.
 pub const DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE: &str = "cfg:DynamicList";
 
@@ -4076,6 +4082,7 @@ impl FormFixingInTable {
 pub struct FormColumnGroupSchema;
 
 impl FormColumnGroupSchema {
+    pub const XML_TAG: &str = "ColumnGroup";
     pub const OPTIONS_SLOT: usize = 20;
     pub const FIXING_IN_TABLE_OPTION_SLOT: usize = 11;
     pub const COLUMN_TAG: &str = "Column";
@@ -4578,8 +4585,15 @@ impl FormPeriodFieldSchema {
                 | "FixingInTable"
                 | "MinWidth"
                 | "OnMainServerUnavalableBehavior"
-                | "DataPath"
                 | "FooterDataPath"
+        ) || Self::supports_stored_xml_property(name)
+    }
+
+    /// The rows command checks XML before entering the stored range writer.
+    pub fn supports_stored_xml_property(name: &str) -> bool {
+        matches!(
+            name,
+            "DataPath"
                 | "Width"
                 | "Height"
                 | "HorizontalStretch"
@@ -4609,6 +4623,13 @@ impl FormPeriodFieldSchema {
                 | "ContextMenu"
                 | "ExtendedTooltip"
         )
+    }
+
+    pub fn stored_xml_scalar_is_measured(name: &str, value: &str) -> bool {
+        if name == "SkipOnInput" {
+            return matches!(value.trim(), "Auto" | "true" | "false");
+        }
+        Self::xml_scalar_is_measured(name, value)
     }
 
     pub fn xml_attribute_is_measured(name: &[u8], value: &str) -> bool {
@@ -4893,6 +4914,18 @@ impl FormFieldSchema {
             | ("PeriodField", "FooterDataPath") => Some(
                 FormPeriodFieldSchema::xml_scalar_is_measured("FooterDataPath", value),
             ),
+            _ => Self::validate_patch_scalar_property_value(field, property, value),
+        }
+    }
+
+    /// The scalar validation shared with the stored range writer.
+    pub fn validate_patch_scalar_property_value(
+        field: &str,
+        property: &str,
+        value: &str,
+    ) -> Option<bool> {
+        let value = value.trim();
+        match (field, property) {
             ("CalendarField", "CalendarNavigation" | "EnableStartDrag")
             | ("InputField", "AllowMultipleValuesDuplicates")
             | ("ProgressBarField", "VerticalStretch")
@@ -4911,6 +4944,24 @@ impl FormFieldSchema {
 
     pub fn rejects_empty_measured_scalar_property(field: &str, property: &str) -> bool {
         Self::validate_measured_scalar_property_value(field, property, "") == Some(false)
+    }
+
+    // Fixed coordinates of the existing range writer, before any additional
+    // properties are filled on a newly constructed template.
+    pub const PATCH_READ_ONLY_SLOT: usize = 14;
+    pub const PATCH_SKIP_ON_INPUT_SLOT: usize = 15;
+    pub const PATCH_EDIT_MODE_SLOT: usize = 26;
+
+    pub fn supports_patch_read_only(tag: &str) -> bool {
+        matches!(tag, "InputField" | "TextDocumentField")
+    }
+
+    pub fn is_input_field(tag: &str) -> bool {
+        tag == "InputField"
+    }
+
+    pub fn is_patch_column(tag: &str) -> bool {
+        matches!(tag, "InputField" | "LabelField")
     }
 
     pub const OPTIONS_BASE_SLOT: usize = 39;
@@ -5660,6 +5711,14 @@ pub struct FormButtonCommonSchema {
 }
 
 impl FormButtonCommonSchema {
+    // The range writer updates only the coarse type and the fine location.
+    // A long button can have a prefix before these five scalar slots.
+    pub const COARSE_TYPE_SLOT: usize = FORM_SHORT_BUTTON_TYPE_SLOT;
+    pub const REPRESENTATION_SLOT: usize = 10;
+    pub const DEFAULT_BUTTON_SLOT: usize = 11;
+    pub const SKIP_ON_INPUT_SLOT: usize = 29;
+    pub const FINE_LOCATION_SLOT: usize = 49;
+
     pub fn is_item_tag(tag: &str) -> bool {
         tag == "Button"
     }
@@ -7123,6 +7182,17 @@ impl FormRootPropertyBagSchema {
         Self::CATALOG_STORAGE_UNDEFINED_KEY,
         Self::CATALOG_STORAGE_FLAG_KEY,
     ];
+    // Stored-body edits accept only the original XML and wire spellings.
+    // The measured writer also uses the expanded sets below for new records.
+    pub const PATCH_DOCUMENT_AUTO_TIME_VALUES: [(&'static str, &'static str); 2] =
+        [("DontUse", "0"), ("CurrentOrLast", "3")];
+    pub const PATCH_DOCUMENT_POSTING_MODE_VALUES: [(&'static str, &'static str); 2] =
+        [("Regular", "0"), ("Auto", "3")];
+    pub const PATCH_REPORT_AUTO_SHOW_STATE_VALUES: [(&'static str, &'static str); 3] =
+        [("Auto", "0"), ("DontShow", "1"), ("ShowOnComposition", "3")];
+    pub const PATCH_REPORT_RESULT_APPLICATION_MODE_VALUES: [(&'static str, &'static str); 1] =
+        [("Auto", "0")];
+
     pub const DOCUMENT_AUTO_TIME_VALUES: [(&'static str, &'static str); 5] = [
         ("DontUse", "0"),
         ("Last", "1"),
@@ -9130,8 +9200,14 @@ pub enum FormTableXmlProperty {
 
 pub fn normalize_form_table_command_bar_location_xml(value: &str) -> Option<&'static str> {
     match value {
-        "None" => Some("None"),
         "Auto" => Some("Auto"),
+        _ => normalize_patch_table_command_bar_location_xml(value),
+    }
+}
+
+pub fn normalize_patch_table_command_bar_location_xml(value: &str) -> Option<&'static str> {
+    match value {
+        "None" => Some("None"),
         "Top" => Some("Top"),
         "Bottom" => Some("Bottom"),
         _ => None,
@@ -9776,14 +9852,17 @@ impl FormTableTemplateProperty {
         }
     }
 
-    pub fn slot(self, fields: &[&str]) -> Option<usize> {
-        let key = match self {
+    pub const fn key(self) -> &'static str {
+        match self {
             Self::UseAlternationRowColor => "9",
             Self::DefaultItem => "11",
             Self::RestoreCurrentRow => "12",
             Self::RowPictureDataPath => "19",
-        };
-        Self::value_slot(fields, key)
+        }
+    }
+
+    pub fn slot(self, fields: &[&str]) -> Option<usize> {
+        Self::value_slot(fields, self.key())
     }
 
     pub fn value_slot(fields: &[&str], key: &str) -> Option<usize> {
@@ -9800,6 +9879,24 @@ impl FormTableTemplateProperty {
     }
 }
 
+/// Stored ranges distinguish a short group's fifth child from an option
+/// record by requiring the original extended options or a complete span.
+pub fn stored_group_child_pairs(
+    wrapper: &str,
+    kind: Option<&str>,
+    has_options: impl FnOnce() -> bool,
+    has_span: impl FnOnce(usize, usize) -> bool,
+) -> Option<(usize, usize)> {
+    let count = FormControlFramingSchema::GROUP_CHILD_COUNT_SLOT;
+    (wrapper == "22"
+        && (has_options() || (matches!(kind, Some("9" | "3" | "4")) && has_span(count, count + 1))))
+    .then_some((count, count + 1))
+}
+
+pub fn short_child_pairs(wrapper: &str) -> Option<(usize, usize)> {
+    matches!(wrapper, "22" | "73").then_some((10, 11))
+}
+
 /// Container kinds with child pairs after the common group payload.
 pub fn group_child_pairs(wrapper: &str, fields: &[&str]) -> Option<(usize, usize)> {
     if wrapper != "22" {
@@ -9807,37 +9904,9 @@ pub fn group_child_pairs(wrapper: &str, fields: &[&str]) -> Option<(usize, usize
     }
     let offset = usize::from(fields.get(5)?.trim().starts_with('{'));
     let kind = fields.get(5 + offset)?.trim();
-    // In a compact header the grouping code occupies the native tooltip
-    // position. Member 20 can then be the fifth child, never an option bag.
-    let count = if offset == 0 && matches!(fields.get(8)?.trim(), "0" | "1" | "2" | "3" | "4") {
-        10
-    } else {
-        if !matches!(kind, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "8" | "9")
-            || !fields.get(8 + offset)?.trim().starts_with('{')
-            || !fields.get(20 + offset)?.trim().starts_with('{')
-        {
-            return None;
-        }
-        FormControlFramingSchema::GROUP_CHILD_COUNT_SLOT + offset
-    };
-    let pairs = fields.get(count)?.trim().parse::<usize>().ok()?;
-    let start = count + 1;
-    let end = start.checked_add(pairs.checked_mul(2)?)?;
-    if count == 10 {
-        let events = fields.get(end..)?;
-        if !events.len().is_multiple_of(2)
-            || !events.iter().all(|value| value.trim().starts_with('"'))
-        {
-            return None;
-        }
-    }
-    fields
-        .get(start..end)?
-        .chunks_exact(2)
-        .all(|pair| {
-            uuid::Uuid::parse_str(pair[0].trim()).is_ok() && pair[1].trim().starts_with('{')
-        })
-        .then_some((count, start))
+    let payload = fields.get(20 + offset)?.trim();
+    (matches!(kind, "2" | "3" | "4" | "5" | "9") && payload.starts_with('{'))
+        .then_some((21 + offset, 22 + offset))
 }
 
 /// The overlay's wrapper 73 stores either child pairs, a direct binding,
@@ -9920,6 +9989,8 @@ impl FormTableSchema {
     pub fn name_slots(wrapper: &str) -> &'static [usize] {
         if wrapper == "73" { &[5] } else { &[5, 6] }
     }
+
+    pub const PATCH_TITLE_SLOTS: &[usize] = &[9];
 
     pub fn title_slots(wrapper: &str, first_name_slot: &str) -> &'static [usize] {
         if wrapper != "73" && first_name_slot.trim().starts_with('{') {
@@ -10831,21 +10902,6 @@ pub enum FormTablePropertyBagKey {
 }
 
 impl FormTablePropertyBagKey {
-    /// These encoders replace existing values only. Other keys may have a
-    /// separate insertion rule or an implicit value supplied by the reader.
-    pub fn required_patch_key(property: &str) -> Option<Self> {
-        match property {
-            "AutoRefresh" => Some(Self::AutoRefresh),
-            "AutoRefreshPeriod" => Some(Self::AutoRefreshPeriod),
-            "Period" => Some(Self::Period),
-            "ChoiceFoldersAndItems" => Some(Self::ChoiceFoldersAndItems),
-            "RowFilter" => Some(Self::RowFilter),
-            "UpdateOnDataChange" => Some(Self::UpdateOnDataChange),
-            "UserSettingsGroup" => Some(Self::UserSettingsGroup),
-            _ => None,
-        }
-    }
-
     /// The no-period representation written by native_table_property_bag.
     /// The explicit Custom period carries a separate type and date pair.
     pub const EMPTY_PERIOD: &'static str = r##"{"#",2fdc88ec-7c9b-43cd-8b0d-7d4dbbd0d1b3}"##;
@@ -10952,15 +11008,6 @@ pub enum FormInputFieldExtendedOptionSlot {
 }
 
 impl FormInputFieldExtendedOptionSlot {
-    /// The last two dimensions are absent in some compact option revisions.
-    pub fn optional_dimension(property: &str) -> Option<Self> {
-        match property {
-            "AutoMaxHeight" => Some(Self::AutoMaxHeight),
-            "MaxHeight" => Some(Self::MaxHeight),
-            _ => None,
-        }
-    }
-
     pub const fn index(self) -> usize {
         match self {
             Self::ChoiceList => 1,

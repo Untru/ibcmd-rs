@@ -1420,8 +1420,7 @@ mod layout_85 {
     use ibcmd_form_body::layout_8_5_1::{Node, down_convert_form_body_8_5_1, parse_raw_node};
     use ibcmd_form_writer::form::xml_2_21_writer::apply_form_facts_8_5_1;
     use ibcmd_form_writer::{
-        pack_form_body_blob_from_form_xml_through, pack_native_form_body_blob_for_patch,
-        parse_form_body_blob, with_container_settings,
+        pack_native_form_body_blob_for_patch, parse_form_body_blob, with_container_settings,
     };
 
     fn form(version: &str, root: &str, items: &str) -> String {
@@ -1523,50 +1522,7 @@ mod layout_85 {
     }
 
     #[test]
-    fn overlay_preserves_unmentioned_form_data_or_refuses_the_edit() -> Result<()> {
-        for version in ["2.21", "2.22"] {
-            let source = form(version, "<Group>AutoScreenTypeSensitive</Group>", "");
-            let stored = pack_native_form_body_blob_for_patch(
-                source.as_bytes(),
-                Some(b"// stored module"),
-                None,
-                None,
-                None,
-            )?;
-            let header = FORM_HEADER.replace("2.20", version);
-            let xml = format!("{header}<ReadOnly>true</ReadOnly></Form>");
-            let overlay = |module: Option<&[u8]>| {
-                pack_form_body_blob_from_form_xml_through(
-                    &stored.blob,
-                    xml.as_bytes(),
-                    module,
-                    None,
-                    None,
-                )
-            };
-            if version == "2.22" {
-                for module in [None, Some(b"// new".as_slice())] {
-                    let error = overlay(module).unwrap_err();
-                    assert!(error.to_string().contains("2.22 Form overlay"), "{error:#}");
-                }
-                continue;
-            }
-            let mut expected = parse_form_body_blob(&stored.blob)?;
-            let fields = ibcmd_form_body::record_text::scan_braced_fields(&expected.layout, 0)?;
-            assert_eq!(&expected.layout[fields[16].clone()], "0");
-            expected.layout.replace_range(fields[16].clone(), "1");
-            assert_eq!(parse_form_body_blob(&overlay(None)?.blob)?, expected);
-            expected.module_text = "// new".to_owned();
-            assert_eq!(
-                parse_form_body_blob(&overlay(Some(b"// new"))?.blob)?,
-                expected
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn full_import_can_upgrade_a_legacy_group_but_overlay_cannot() -> Result<()> {
+    fn full_import_can_upgrade_a_legacy_group() -> Result<()> {
         let base = form("2.20", "", "");
         let pack = |xml: &str, previous: Option<&[u8]>| {
             pack_native_form_body_blob_for_patch(xml.as_bytes(), None, None, None, previous)
@@ -1585,16 +1541,6 @@ mod layout_85 {
                 &items,
             );
             let packed = pack(&source, Some(&old.blob))?;
-            assert!(
-                pack_form_body_blob_from_form_xml_through(
-                    &old.blob,
-                    source.as_bytes(),
-                    None,
-                    None,
-                    None,
-                )
-                .is_err()
-            );
             let body = parse_form_body_blob(&packed.blob)?;
             let layout = parse_raw_node(&body.layout)?;
             let root = members(&layout);
@@ -1832,14 +1778,7 @@ mod layout_85 {
     }
 
     #[test]
-    fn unsupported_222_properties_cannot_reach_the_legacy_patcher() -> Result<()> {
-        let old = pack_native_form_body_blob_for_patch(
-            form("2.20", "", "").as_bytes(),
-            None,
-            None,
-            None,
-            None,
-        )?;
+    fn native_import_refuses_unsupported_222_properties() -> Result<()> {
         for (root, item, name) in [
             ("<FutureSetting/>", "", "FutureSetting"),
             ("<ScaleVariant>Compact</ScaleVariant>", "", "ScaleVariant"),
@@ -1883,16 +1822,6 @@ mod layout_85 {
             let error =
                 compile_native_form_body_through(xml.as_bytes(), None, None, None).unwrap_err();
             assert!(format!("{error:#}").contains(name), "{error:#}");
-            assert!(
-                pack_form_body_blob_from_form_xml_through(
-                    &old.blob,
-                    xml.as_bytes(),
-                    None,
-                    None,
-                    None
-                )
-                .is_err()
-            );
         }
         Ok(())
     }
