@@ -36,6 +36,15 @@ pub(super) fn configuration(
     version: InfobaseConfigSourceVersion,
     members: &[(&str, &str, &str)],
 ) -> Result<ConfigRow> {
+    let tree = configuration_tree(version, members, false)?;
+    Ok(descriptor_row(ROOT.into(), &tree))
+}
+
+fn configuration_tree(
+    version: InfobaseConfigSourceVersion,
+    members: &[(&str, &str, &str)],
+    extension: bool,
+) -> Result<Brace> {
     let dialect = version.as_str();
     let mut context = DescriptorContext::standalone(dialect);
     let mut children = String::new();
@@ -58,10 +67,20 @@ pub(super) fn configuration(
     } else {
         "Version8_5_1"
     };
+    let properties = if extension {
+        format!(
+            r#"<ObjectBelonging>Adopted</ObjectBelonging>
+            <ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>
+            <NamePrefix>Own_</NamePrefix>
+            <ConfigurationExtensionCompatibilityMode>{mode}</ConfigurationExtensionCompatibilityMode>"#
+        )
+    } else {
+        format!("<CompatibilityMode>{mode}</CompatibilityMode>")
+    };
     let xml = format!(
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{dialect}">
         <Configuration uuid="{ROOT}"><Properties><Name>Example</Name>
-        <CompatibilityMode>{mode}</CompatibilityMode></Properties>
+        {properties}</Properties>
         <ChildObjects>{children}</ChildObjects></Configuration></MetaDataObject>"#
     );
     let bytes = compile_descriptor(
@@ -70,7 +89,26 @@ pub(super) fn configuration(
         xml.as_bytes(),
         &context,
     )?;
-    Ok(descriptor_row(ROOT.into(), &parse_row(&bytes)?))
+    parse_row(&bytes)
+}
+
+fn extension_configuration(
+    version: InfobaseConfigSourceVersion,
+    members: &[(&str, &str, &str)],
+) -> Result<(ConfigRow, extension::ExtensionGuard)> {
+    use ibcmd_metadata_model::metadata_model::brace::serialize;
+
+    let tree = configuration_tree(version, members, true)?;
+    let normalized = extension::normalize_descriptor(&serialize(&tree))?;
+    let header = normalized
+        .adopted
+        .first()
+        .context("missing root adoption")?;
+    let module = header.uuid.clone();
+    let context =
+        extension::ExtensionContext::new(normalized.adopted).with_root_header(Some(module));
+    let row = descriptor_row(ROOT.into(), &parse_row(normalized.text.as_bytes())?);
+    Ok((row, extension::activate(context)?))
 }
 
 fn binary_row(id: &str, binary: Vec<u8>) -> ConfigRow {
@@ -876,6 +914,11 @@ fn assert_catalog_omitted(
     } else {
         dump_table_rows_with_options(&out, table, rows, false, false, false, true, version)?
     };
+    assert_catalog_diagnostic(&out, report);
+    Ok(())
+}
+
+fn assert_catalog_diagnostic(out: &Path, report: DumpedTable) {
     assert!(!out.join("Catalogs/Items.xml").exists());
     let inventory = report.metadata_root_inventory;
     assert!(inventory.missing > 0);
@@ -891,7 +934,6 @@ fn assert_catalog_omitted(
         "metadata_model_export_failed"
     );
     assert_eq!(diagnostic.class, MetadataSourceFailureClass::Unknown);
-    Ok(())
 }
 
 #[test]
@@ -926,9 +968,20 @@ fn unreadable_catalog_hides_its_reference_type() -> Result<()> {
         ))?;
         assert!(text.contains(type_id));
         let incomplete = text.replace(type_id, NIL);
+        let rows = vec![
+            configuration(version, &members)?,
+            catalog(profile, type_id, NIL)?,
+            binary_row(
+                OTHER,
+                ibcmd_module_blob::deflate_raw(incomplete.as_bytes())?,
+            ),
+        ];
+        assert_catalog_omitted(version, "Config", rows)?;
+
+        // Without even a header, the root also fails. Collect both row
+        // diagnostics as the CF exporter does.
         for broken in [
             None,
-            Some(ibcmd_module_blob::deflate_raw(incomplete.as_bytes())?),
             Some(vec![0xff; 4]),
             Some(ibcmd_module_blob::deflate_raw(&[0xff])?),
             Some(ibcmd_module_blob::deflate_raw(b"{0}")?),
@@ -940,7 +993,25 @@ fn unreadable_catalog_hides_its_reference_type() -> Result<()> {
             if let Some(bytes) = broken {
                 rows.push(binary_row(OTHER, bytes));
             }
-            assert_catalog_omitted(version, "Config", rows)?;
+            let expected = format!("no name for the Catalog {OTHER}");
+            let strict = TestScratch::new("unnamed-catalog-strict");
+            let error = dump_full_rows(&strict, rows.clone(), version)
+                .err()
+                .context("expected Configuration.xml refusal")?;
+            let message = format!("{error:#}");
+            assert!(message.contains(&expected), "{message}");
+            assert!(!strict.join("Configuration.xml").exists());
+
+            let out = TestScratch::new("unnamed-catalog");
+            let report = dump_full_rows_mode(&out, rows, version, true)?;
+            let failure = report
+                .failed_rows
+                .iter()
+                .find(|row| row.file_name == ROOT)
+                .context("missing root failure in the CF report")?;
+            assert!(failure.message.contains(&expected), "{}", failure.message);
+            assert!(!out.join("Configuration.xml").exists());
+            assert_catalog_diagnostic(&out, report);
         }
         // ConfigSave can contain just the changed descriptor without a root.
         assert_catalog_omitted(version, "ConfigSave", vec![catalog(profile, type_id, NIL)?])?;
@@ -1296,8 +1367,17 @@ fn service_rows(version: InfobaseConfigSourceVersion, names: &[&str]) -> Result<
 
 pub(super) fn dump_full_rows(
     out: &Path,
+    rows: Vec<ConfigRow>,
+    version: InfobaseConfigSourceVersion,
+) -> Result<DumpedTable> {
+    dump_full_rows_mode(out, rows, version, false)
+}
+
+fn dump_full_rows_mode(
+    out: &Path,
     mut rows: Vec<ConfigRow>,
     version: InfobaseConfigSourceVersion,
+    continue_on_row_error: bool,
 ) -> Result<DumpedTable> {
     let names = rows
         .iter()
@@ -1318,7 +1398,7 @@ pub(super) fn dump_full_rows(
         version,
         RootMetadataInventoryScope::Full,
         SourceAssetCompletenessScope::Full,
-        false,
+        continue_on_row_error,
         false,
         false,
         SourceOrigin::FullCf,
@@ -1641,14 +1721,15 @@ fn staged_removal_keeps_the_reference_in_an_unstaged_subsystem() -> Result<()> {
 #[test]
 fn streamed_extension_preserves_inherited_members_and_refuses_a_missing_style() -> Result<()> {
     // Extension mode affects all exports in the process.
-    if std::env::var_os("IBCMD_RS_EXTENSION_MODE").is_none() {
+    if std::env::var_os("IBCMD_TEST_STREAMED_EXTENSION").is_none() {
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 "mssql_dump::model_export::absent_references::streamed_extension_preserves_inherited_members_and_refuses_a_missing_style",
                 "--nocapture",
             ])
-            .env("IBCMD_RS_EXTENSION_MODE", "1")
+            .env_remove("IBCMD_RS_EXTENSION_MODE")
+            .env("IBCMD_TEST_STREAMED_EXTENSION", "1")
             .output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -1661,19 +1742,24 @@ fn streamed_extension_preserves_inherited_members_and_refuses_a_missing_style() 
     let _engine = ibcmd_cancel::engine();
     let out = TestScratch::new("streamed-extension");
     for (version, profile) in DIALECTS {
+        let (root, _extension) = extension_configuration(
+            version,
+            &[
+                ("CommonAttribute", "Shared", COMMON),
+                ("Subsystem", "Root", SUBSYSTEM),
+            ],
+        )?;
         let rows = snapshot(&[
-            configuration(
-                version,
-                &[
-                    ("CommonAttribute", "Shared", COMMON),
-                    ("Subsystem", "Root", SUBSYSTEM),
-                ],
-            )?,
+            root,
             subsystem(profile, &[GONE])?,
             descriptor_row(COMMON.into(), &common(profile, "")?),
         ])?;
         let args = stream_args(&out.join(version.as_str()), version)?;
         dump_config_with(&args, stream_hooks(rows))?;
+        let xml = std::fs::read_to_string(args.output_dir.join("Configuration.xml"))?;
+        assert!(
+            xml.contains("<ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>")
+        );
         let xml = std::fs::read_to_string(args.output_dir.join("Subsystems/Root.xml"))?;
         assert!(xml.contains(&raw_member(GONE)), "{xml}");
         let xml = std::fs::read_to_string(args.output_dir.join("CommonAttributes/Shared.xml"))?;
@@ -1685,8 +1771,10 @@ fn streamed_extension_preserves_inherited_members_and_refuses_a_missing_style() 
 
     // Palette XML requires a resolved style name even for extensions.
     let version = InfobaseConfigSourceVersion::V2_21;
+    let (root, _extension) =
+        extension_configuration(version, &[("PaletteColor", "Example", OTHER)])?;
     let rows = snapshot(&[
-        configuration(version, &[("PaletteColor", "Example", OTHER)])?,
+        root,
         descriptor_row(OTHER.into(), &super::tests::palette_tree(OTHER, GONE)),
     ])?;
     let args = stream_args(&out.join("palette"), version)?;

@@ -15757,15 +15757,23 @@ fn writes_role_rights_to_source_layout() {
             )
             .as_bytes(),
         );
-    // Canonical root envelope: the declared section count matches the actual
-    // section slots and the evidenced CF root-control tail is present (see
-    // `parse_configuration_root_envelope`).
-    let configuration_metadata = deflate_for_test(
-            format!(
-                "{{2,\r\n{{{configuration_uuid}}},1,\r\n{{9cd510cd-abfc-11d4-9434-004095e12fc7,\r\n{{1,\r\n{{68,\r\n{{0,\r\n{{3,\r\n{{1,0,eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee}},\"DemoApp\",{{1,\"en\",\"Demo app\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}\r\n}}\r\n}}\r\n}}\r\n}},\r\n{{{{1,\"\",\"\"}},{{-1648891888}}}}\r\n}}"
-            )
-            .as_bytes(),
-        );
+    // Rights refer to the configuration by its envelope UUID. Exercise the
+    // full descriptor writer alongside the rights name lookup.
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+    let configuration_xml = format!(
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+        <Configuration uuid="{configuration_uuid}"><Properties><Name>DemoApp</Name>
+        <CompatibilityMode>Version8_3_27</CompatibilityMode></Properties>
+        <ChildObjects/></Configuration></MetaDataObject>"#
+    );
+    let configuration = compile_descriptor(
+        "Configuration",
+        Path::new("Configuration.xml"),
+        configuration_xml.as_bytes(),
+        &DescriptorContext::standalone("2.20"),
+    )
+    .unwrap();
+    let configuration_metadata = deflate_for_test(&configuration);
     let catalog_metadata = deflate_for_test(
             format!(
                 "{{1,\r\n{{57,\r\n{{0,\r\n{{3,\r\n{{1,0,{catalog_uuid}}},\"Products\",{{1,\"en\",\"Products\"}},\"\"}}\r\n}}\r\n}}\r\n}}"
@@ -15839,6 +15847,7 @@ fn writes_role_rights_to_source_layout() {
     ];
     let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
 
+    assert!(root.join("Configuration.xml").is_file());
     assert_eq!(dumped.source_asset_rows, 1);
     let xml = fs::read_to_string(root.join("Roles/Editor/Ext/Rights.xml")).unwrap();
     assert!(xml.starts_with('\u{feff}'));
