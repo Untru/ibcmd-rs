@@ -31,7 +31,7 @@ fn index_test_header(tag: &str, id: &str) -> String {
 
 #[test]
 fn supplier_body_requires_the_full_archive_before_update() {
-    let out = TestScratch::new("supplier-update");
+    let out = crate::test_scratch::TestScratch::new("supplier-update");
     let body =
         "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned();
     let result = export_cf_update_to_source(
