@@ -2879,11 +2879,7 @@ pub fn export_verified_ordinary_cf_entries_to_source(
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
     if let Some(deleted) = rows.get(service::DELETED) {
-        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(deleted)?;
-        anyhow::ensure!(
-            ibcmd_module_blob::parse_deleted_plain(&plain)?.is_empty(),
-            "ordinary CF contains a nonempty deleted service list"
-        );
+        validate_cf_deletion_history(deleted)?;
         service_rows.insert(service::DELETED.to_owned());
     }
     let verified = VerifiedOrdinaryCf {
@@ -2987,6 +2983,17 @@ fn cf_service_kind(name: &str, source: SourceOrigin<'_>) -> Option<&'static str>
     }
 }
 
+// Removal history in a CF snapshot has no source file, regardless of
+// its length. A database preparation has separate activation rules.
+fn validate_cf_deletion_history(packed: &[u8]) -> Result<()> {
+    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(packed)?;
+    for (_, flag) in ibcmd_module_blob::parse_deleted_plain(&plain)? {
+        ibcmd_module_blob::DeletedEntryKind::from_wire(flag)
+            .with_context(|| format!("unclassified deletion flag {flag}"))?;
+    }
+    Ok(())
+}
+
 fn validate_cf_service(row: &ConfigRow, source: SourceOrigin<'_>) -> Result<()> {
     use ibcmd_restructure::configuration_service as protocol;
     use ibcmd_restructure::service_cache::configuration_rows as service;
@@ -3006,12 +3013,8 @@ fn validate_cf_service(row: &ConfigRow, source: SourceOrigin<'_>) -> Result<()> 
         service::VERSION => {
             protocol::parse_version_plain(&plain()?)?;
         }
-        service::DELETED => {
-            // Removal history has no source file, regardless of its length.
-            for (_, flag) in ibcmd_module_blob::parse_deleted_plain(&plain()?)? {
-                ibcmd_module_blob::DeletedEntryKind::from_wire(flag)
-                    .with_context(|| format!("unclassified deletion flag {flag}"))?;
-            }
+        service::DELETED if !matches!(source, SourceOrigin::VerifiedCf(_)) => {
+            validate_cf_deletion_history(&row.binary_bytes()?)?;
         }
         config_dump_info::DYNAMIC_UPDATE_SERVICE_NAME => anyhow::ensure!(
             dynamic_generation::dynamic_generation_history(&row.binary_bytes()?).is_some(),

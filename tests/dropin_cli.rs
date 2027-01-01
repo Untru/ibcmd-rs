@@ -1337,14 +1337,27 @@ fn config_export_file_admits_only_validated_ordinary_service_rows() {
     assert_eq!(file_export_tree(&saved_out), file_export_tree(&reference));
 
     saved.last_mut().unwrap().1 =
-        ibcmd_module_blob::deleted_row(&["ordinary_fixture_row".to_owned()]).unwrap();
-    let unfinished = scratch.path().join("unfinished.cf");
-    let unfinished_out = scratch.path().join("unfinished-out");
-    write_cf(&unfinished, &saved);
-    let refusal = export(&unfinished, &unfinished_out);
-    assert!(!refusal.status.success());
-    assert!(text(&refusal.stderr).contains("nonempty deleted"));
-    assert!(!unfinished_out.exists());
+        ibcmd_module_blob::deflate_raw(br#"2,"old.0",0,"removed",1"#).unwrap();
+    let history = scratch.path().join("history.cf");
+    let history_out = scratch.path().join("history-out");
+    write_cf(&history, &saved);
+    let result = export(&history, &history_out);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    assert_eq!(file_export_tree(&history_out), file_export_tree(&reference));
+
+    for (case, list, reason) in [
+        ("bad-count", r#"2,"old.0",0"#, "deleted row count"),
+        ("bad-flag", r#"1,"old.0",2"#, "unclassified deletion flag 2"),
+    ] {
+        saved.last_mut().unwrap().1 = ibcmd_module_blob::deflate_raw(list.as_bytes()).unwrap();
+        let input = scratch.path().join(format!("{case}.cf"));
+        let output = scratch.path().join(case);
+        write_cf(&input, &saved);
+        let refusal = export(&input, &output);
+        assert!(!refusal.status.success());
+        assert!(text(&refusal.stderr).contains(reason), "{refusal:?}");
+        assert!(!output.exists());
+    }
 
     let orphan_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_owned();
     let mut orphan = entries;
