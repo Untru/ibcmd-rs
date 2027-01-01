@@ -5145,9 +5145,9 @@ fn native_table_property_bag(
     // bound to a list the base configuration's form declares, which the
     // extension's Form.xml does not (the export prints them for dynamic
     // lists alone).
-    let bound_to_list = items
-        .get(&item.name)
-        .is_some_and(|target| target.dynamic_list);
+    let target = items.get(&item.name);
+    let bound_to_list = target.is_some_and(|target| target.dynamic_list);
+    let new_table = target.is_some_and(|target| target.new_2_20_table);
     let dynamic_list = bound_to_list
         || item.auto_refresh_period.is_some()
         || ["AutoRefresh", "UpdateOnDataChange"]
@@ -5214,6 +5214,16 @@ fn native_table_property_bag(
             "14",
             format!("{{\"#\",eac7bfa0-10b4-4369-996c-d258871ad519,{update}}}"),
         ));
+        // On a bound list the table's own handlers or exclusions also
+        // materialize three defaults. The undefined member here is
+        // distinct from the explicit TopLevelParent above.
+        let write_defaults = new_table
+            && bound_to_list
+            && item.top_level_parent_nil == Some(true)
+            && (!item.events.is_empty() || !item.excluded_commands.is_empty());
+        if write_defaults {
+            bag.push((TableBagKey::TopLevelParent.key(), r#"{"U"}"#.to_owned()));
+        }
         if let Some(name) = item.user_settings_group.as_deref() {
             let group = match items.get(name) {
                 Some(target) => target.id.clone(),
@@ -5227,7 +5237,21 @@ fn native_table_property_bag(
                     }
                 },
             };
-            bag.push(("16", format!("{{\"N\",{group}}}")));
+            bag.push((
+                TableBagKey::UserSettingsGroup.key(),
+                format!("{{\"N\",{group}}}"),
+            ));
+        } else if write_defaults {
+            bag.push((
+                TableBagKey::UserSettingsGroup.key(),
+                EMPTY_GROUP_LIST.to_owned(),
+            ));
+        }
+        if write_defaults {
+            bag.push((
+                TableBagKey::PicturePathString.key(),
+                r#"{"S",""}"#.to_owned(),
+            ));
         }
         bag.push(("20", flag("AllowGettingCurrentRowURL", true)));
         // Outside a dynamic list the platform also writes isolated keys
@@ -5593,10 +5617,11 @@ fn native_button_command(
     Ok(format!("{{0,{uuid}}}"))
 }
 
-/// What a standard command needs to know about the item it acts on.
+/// Binding and storage context for a named item and its standard commands.
 struct NativeItemTarget {
     tag: String,
     id: String,
+    new_2_20_table: bool,
     /// Whether the item is bound to an attribute of type `cfg:DynamicList`,
     /// which is what tells two uuids of the same command name apart.
     dynamic_list: bool,
@@ -8456,6 +8481,7 @@ fn format_native_form_body_with_bindings(
             NativeItemTarget {
                 tag: item.tag.clone(),
                 id: item.id.clone(),
+                new_2_20_table: defaults.new_2_20 && item.tag == FormTableSchema::XML_TAG,
                 dynamic_list: list.is_some(),
                 main_table_kind,
                 data_path: item.data_path.clone(),
@@ -8470,6 +8496,7 @@ fn format_native_form_body_with_bindings(
         NativeItemTarget {
             tag: "Form".to_string(),
             id: "0".to_string(),
+            new_2_20_table: false,
             dynamic_list: main_attribute_class
                 == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE,
             main_table_kind: form_main_table_kind(bindings),

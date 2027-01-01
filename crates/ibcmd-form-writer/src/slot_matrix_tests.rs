@@ -91,6 +91,42 @@ fn new_list_root_materializes_the_empty_group_reference() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn list_table_stores_defaults_around_its_settings_group() -> Result<()> {
+    for (trigger, group, expected) in [
+        (
+            r#"<Events><Event name="OnActivateRow">Activate</Event></Events>"#,
+            "",
+            r#",15,{"U"},16,{"N",0},19,{"S",""},20,"#,
+        ),
+        (
+            "<CommandSet><ExcludedCommand>Copy</ExcludedCommand></CommandSet>",
+            "<UserSettingsGroup>Probe</UserSettingsGroup>",
+            r#",15,{"U"},16,{"N",1},19,{"S",""},20,"#,
+        ),
+    ] {
+        let children = format!(
+            r#"<ChildItems><Table name="Probe" id="1">{PATH}
+            <TopLevelParent xsi:nil="true"/>{group}{trigger}{}</Table></ChildItems>"#,
+            table_services()
+        );
+        let xml = dynamic_list_form("", &children);
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        let table = only_child(&parsed.layout)?;
+        assert!(table.contains(expected));
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        assert_eq!(export(&parsed)?, export(&parse_form_body_plain(&old)?)?);
+    }
+    Ok(())
+}
+
 fn element(name: &str, value: &str) -> String {
     if let Some(attrs) = value.strip_prefix('@') {
         format!("<{name} {attrs}/>")
