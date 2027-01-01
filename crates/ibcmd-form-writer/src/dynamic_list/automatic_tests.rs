@@ -96,3 +96,97 @@ fn register_and_common_fields_require_their_own_declarations() {
     assert_eq!(index["InformationRegister.Rates"], ["Region"]);
     assert!(common_fields(&attr.replace("DontUse", "Unknown"), "Region", &mut index).is_none());
 }
+
+#[test]
+fn joined_results_take_keys_only_from_the_main_source() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let text = "ВЫБРАТЬ T.Ссылка КАК Ссылка, T.Код КАК Код, T.Наименование КАК Наименование, \
+                U.ПометкаУдаления КАК D ИЗ Справочник.Probe КАК T \
+                ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Other КАК U ПО T.Link = U.Ссылка";
+    let xml = "<MetaDataObject><Catalog><Properties><Name>Probe</Name>\
+               <Hierarchical>false</Hierarchical><Owners/></Properties></Catalog></MetaDataObject>";
+    let fields = |text: &str| {
+        projection(
+            &parse(text)?,
+            "Catalog.Probe",
+            xml,
+            &Declarations::default(),
+        )
+    };
+    let paths = ["Rows.Код", "Rows.D", "Rows.Ссылка"]
+        .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+    let map = FieldMap::from_query_fields(fields(text).unwrap(), &paths).unwrap();
+    let ids = map.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(ids, [3, 4, 7]);
+    let main = text.replace("U.ПометкаУдаления", "T.ПометкаУдаления");
+    assert!(!fields(&main).unwrap().contains("DeletionMark"));
+    assert!(fields(&text.replace("Other", "Probe")).is_none());
+    assert!(fields(&format!("{text} ОБЪЕДИНИТЬ ВСЕ {text}")).is_none());
+    assert!(fields(&text.replace("КАК D", "КАК Код")).is_none());
+}
+
+#[test]
+fn explicit_list_fields_localize_implicit_results_and_unselected_keys() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let text = "ВЫБРАТЬ T.Ссылка, T.Код, T.Наименование, T.Представление КАК Caption \
+                ИЗ Справочник.Probe КАК T";
+    let xml = "<MetaDataObject><Catalog><Properties><Name>Probe</Name>\
+               <Hierarchical>false</Hierarchical><Owners/></Properties></Catalog></MetaDataObject>";
+    let query = parse(text).unwrap();
+    let select = |decl: &Declarations| projection(&query, "Catalog.Probe", xml, decl).unwrap();
+    assert_eq!(
+        select(&Declarations::default()),
+        BTreeSet::from(["Code", "Description", "Ref", "DeletionMark"].map(String::from))
+    );
+    let field = |name: &str, restriction: &str| {
+        format!(
+            "<Field><dcssch:dataPath>{name}</dcssch:dataPath><dcssch:field>{name}</dcssch:field>\
+             <dcssch:useRestriction>{restriction}</dcssch:useRestriction></Field>"
+        )
+    };
+    let settings = [
+        field("Код", "<dcssch:field>true</dcssch:field>"),
+        field("Наименование", "<dcssch:group>true</dcssch:group>"),
+        field("ПометкаУдаления", ""),
+        field("SortKey", ""),
+    ]
+    .concat();
+    let children = super::direct_children(&settings).unwrap();
+    let decl = Declarations::read(&children).unwrap();
+    assert_eq!(
+        select(&decl),
+        BTreeSet::from(["Наименование", "Ref", "ПометкаУдаления"].map(String::from))
+    );
+}
+
+#[test]
+fn hidden_keys_depend_on_the_physical_table() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let xml = "<MetaDataObject><Document><Properties><Name>Doc</Name></Properties>\
+               </Document></MetaDataObject>";
+    let query = parse("ВЫБРАТЬ T.Ссылка КАК X, T.Дата КАК D ИЗ Документ.Doc КАК T").unwrap();
+    let decl = Declarations::default();
+    let fields = projection(&query, "Document.Doc", xml, &decl).unwrap();
+    assert_eq!(
+        fields,
+        BTreeSet::from(["D", "X", "DeletionMark", "Posted"].map(String::from))
+    );
+    let xml = "<MetaDataObject><InformationRegister><Properties><Name>Rates</Name>\
+               <WriteMode>Independent</WriteMode>\
+               <InformationRegisterPeriodicity>Second</InformationRegisterPeriodicity>\
+               </Properties><ChildObjects><Dimension><Properties><Name>Ссылка</Name>\
+               </Properties></Dimension></ChildObjects></InformationRegister></MetaDataObject>";
+    let fields = |text: &str| projection(&parse(text)?, "InformationRegister.Rates", xml, &decl);
+    let text = "ВЫБРАТЬ T.Цена КАК X ИЗ РегистрСведений.Rates КАК T";
+    assert_eq!(
+        fields(text).unwrap(),
+        BTreeSet::from(["Period", "Ссылка", "X"].map(String::from))
+    );
+    assert!(fields(&text.replace(" ИЗ", " {ВЫБРАТЬ X} ИЗ")).is_none());
+}

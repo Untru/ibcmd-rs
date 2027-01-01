@@ -2704,7 +2704,7 @@ fn native_dynamic_list_field_maps(
     source: Option<&dyn MetadataSource>,
     fresh: bool,
 ) -> Result<BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>> {
-    use crate::dynamic_list::{FieldMap, automatic, native_query_fields};
+    use crate::dynamic_list::{FieldMap, automatic, available, native_query_fields};
     let mut maps = BTreeMap::new();
     for attribute in &properties.attributes {
         if attribute.types.first().map(|value| value.trim()) != Some("cfg:DynamicList") {
@@ -2716,12 +2716,20 @@ fn native_dynamic_list_field_maps(
             Some((references, map))
         };
         let ordered = form_text.and_then(|text| {
-            if fresh
-                && let Some(source) = source
-                && let Some(fields) = automatic::fields(text, &attribute.name, source)
-                && let Some(result) = ranked(fields, ListReferenceOrder::Bindings)
-            {
-                return Some(result);
+            if fresh && let Some(source) = source {
+                if let Some(fields) = automatic::fields(text, &attribute.name, source)
+                    && let Some(result) = ranked(fields, ListReferenceOrder::Bindings)
+                {
+                    return Some(result);
+                }
+                let references = native_dynamic_list_references(
+                    properties,
+                    &attribute.name,
+                    ListReferenceOrder::Bindings,
+                );
+                if let Some(map) = available::map(text, &attribute.name, source, &references) {
+                    return Some((references, map));
+                }
             }
             let fields = native_query_fields(text, &attribute.name, source)?;
             ranked(fields, ListReferenceOrder::Document)

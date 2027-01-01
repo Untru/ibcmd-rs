@@ -12861,6 +12861,13 @@ pub mod automatic_list {
         matches!(token.to_uppercase().as_str(), "ВЫБОР" | "CASE")
     }
 
+    pub fn presentation_token(token: &str) -> bool {
+        matches!(
+            token.to_uppercase().as_str(),
+            "ПРЕДСТАВЛЕНИЕ" | "PRESENTATION" | "ПРЕДСТАВЛЕНИЕССЫЛКИ" | "REFPRESENTATION"
+        )
+    }
+
     pub fn table_member(kind: &str) -> bool {
         matches!(
             kind,

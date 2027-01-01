@@ -1081,17 +1081,17 @@ pub(crate) mod automatic {
         inner_of, scalar, settings_inner, text_of,
     };
 
-    fn children(parent: &XmlChildren, tag: &str) -> Option<Vec<(String, String)>> {
+    pub(super) fn children(parent: &XmlChildren, tag: &str) -> Option<Vec<(String, String)>> {
         let raw = element(parent, tag)?;
         direct_children(inner_of(raw).unwrap_or_default()).ok()
     }
 
-    fn object(xml: &str, kind: &str) -> Option<Vec<(String, String)>> {
+    pub(super) fn object(xml: &str, kind: &str) -> Option<Vec<(String, String)>> {
         let root = direct_children(xml).ok()?;
         children(&children(&root, "MetaDataObject")?, kind)
     }
 
-    fn identifier(name: &str) -> bool {
+    pub(super) fn identifier(name: &str) -> bool {
         !name.is_empty() && name.chars().all(|c| c == '_' || c.is_alphanumeric())
     }
 
@@ -1368,6 +1368,235 @@ pub(crate) mod automatic {
         let mut fields = table_fields(xml, kind, name)?;
         extend_common_fields(source, &table, &mut fields)?;
         Some(fields)
+    }
+}
+
+pub(crate) mod available {
+    //! Additional field searches on fresh lists. Result names belong to the
+    //! outer SELECT. Only a projection from the main source supplies a system key.
+
+    use std::collections::BTreeSet;
+
+    use ibcmd_form_body::form_body::{
+        FormDynamicListQuerySelection, form_dynamic_list_std_attribute_pairs,
+        parse_form_dynamic_list_query_selection_diagnostic,
+    };
+    use ibcmd_form_schema::automatic_list as schema;
+    use ibcmd_metadata_source::MetadataSource;
+
+    use super::automatic::{children, identifier, object};
+    use super::{
+        CATALOG, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, FieldMap, ListPath, XmlChildren,
+        direct_children, element, inner_of, pseudo_id, scalar, settings_inner,
+    };
+
+    const FIELD: &str = "Field";
+    const REFERENCE: &str = "Ref";
+
+    #[derive(Default)]
+    pub(super) struct Declarations {
+        named: BTreeSet<String>,
+        hidden: BTreeSet<String>,
+    }
+
+    impl Declarations {
+        pub(super) fn read(settings: &XmlChildren) -> Option<Self> {
+            let mut fields = Self::default();
+            for (tag, raw) in settings {
+                if tag != FIELD {
+                    continue;
+                }
+                let field = direct_children(inner_of(raw)?).ok()?;
+                let name = scalar(&field, "dcssch:dataPath")?;
+                if scalar(&field, "dcssch:field")? != name || !fields.named.insert(name.clone()) {
+                    return None;
+                }
+                if element(&field, "dcssch:useRestriction").is_some() {
+                    let restriction = children(&field, "dcssch:useRestriction")?;
+                    if scalar(&restriction, "dcssch:field")
+                        .map(|value| value.parse::<bool>())
+                        .transpose()
+                        .ok()?
+                        == Some(true)
+                    {
+                        fields.hidden.insert(name);
+                    }
+                }
+            }
+            Some(fields)
+        }
+    }
+
+    fn main_alias<'a>(
+        query: &'a FormDynamicListQuerySelection,
+        reference: &str,
+    ) -> Option<&'a str> {
+        let ((table, alias), others) = query.sources().split_first()?;
+        let alias = alias.as_deref()?;
+        if table.as_deref()? != reference
+            || others.iter().any(|(table, other)| {
+                table
+                    .as_ref()
+                    .is_some_and(|s| s.to_lowercase() == reference.to_lowercase())
+                    || other
+                        .as_ref()
+                        .is_some_and(|s| s.to_lowercase() == alias.to_lowercase())
+            })
+        {
+            return None;
+        }
+        Some(alias)
+    }
+
+    fn missing_keys(
+        xml: &str,
+        reference: &str,
+        projected: &BTreeSet<String>,
+        extensions: bool,
+    ) -> Option<BTreeSet<String>> {
+        let (kind, name) = reference.split_once('.')?;
+        let table = object(xml, kind)?;
+        let props = children(&table, "Properties")?;
+        if scalar(&props, "Name")? != name {
+            return None;
+        }
+        let mut keys = BTreeSet::new();
+        match kind {
+            CATALOG if projected.contains(REFERENCE) => {
+                if !children(&props, "Owners")?.is_empty() && !projected.contains(schema::OWNER) {
+                    return None;
+                }
+                keys.insert(DELETION_MARK.to_owned());
+                if scalar(&props, "Hierarchical")?.parse::<bool>().ok()? {
+                    keys.insert(schema::PARENT.to_owned());
+                    if scalar(&props, "HierarchyType")? == FOLDER_HIERARCHY {
+                        keys.insert(schema::IS_FOLDER.to_owned());
+                    }
+                }
+            }
+            DOCUMENT if projected.contains(REFERENCE) => {
+                keys.extend([DELETION_MARK, "Date", "Posted"].map(String::from));
+            }
+            schema::REGISTER if scalar(&props, "WriteMode")? == schema::INDEPENDENT => {
+                for (tag, raw) in children(&table, "ChildObjects")? {
+                    if tag == schema::DIMENSION {
+                        let dimension = direct_children(inner_of(&raw)?).ok()?;
+                        let name = scalar(&children(&dimension, "Properties")?, "Name")?;
+                        if extensions && !projected.contains(&name) {
+                            return None;
+                        }
+                        keys.insert(name);
+                    }
+                }
+                if schema::register_period(&scalar(&props, "InformationRegisterPeriodicity")?)? {
+                    keys.insert("Period".to_owned());
+                }
+            }
+            _ => return None,
+        }
+        keys.retain(|key| !projected.contains(key));
+        Some(keys)
+    }
+
+    pub(super) fn projection(
+        query: &FormDynamicListQuerySelection,
+        reference: &str,
+        xml: &str,
+        decl: &Declarations,
+    ) -> Option<BTreeSet<String>> {
+        let implicit = query.implicit_results()?;
+        let mut fields = query.aliases().clone();
+        let (alias, pairs) = if reference.is_empty() {
+            if fields.iter().any(|name| name.is_ascii()) {
+                return None;
+            }
+            (None, &[][..])
+        } else {
+            let (kind, _) = reference.split_once('.')?;
+            let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
+            if pairs.iter().any(|(_, en)| fields.contains(*en)) {
+                return None;
+            }
+            (Some(main_alias(query, reference)?.to_lowercase()), pairs)
+        };
+        let mut projected = BTreeSet::new();
+        for (owner, field, result) in query.plain_path_occurrences() {
+            if schema::presentation_token(field) {
+                fields.remove(result);
+                continue;
+            }
+            let unassigned = implicit.contains(result) && !decl.named.contains(result);
+            if alias.as_ref() != Some(&owner.to_lowercase()) {
+                if unassigned {
+                    return None;
+                }
+                continue;
+            }
+            let standard = pairs.iter().find(|(ru, en)| {
+                field.eq_ignore_ascii_case(en) || field.to_lowercase() == ru.to_lowercase()
+            });
+            if let Some((_, canonical)) = standard {
+                projected.insert((*canonical).to_owned());
+                if unassigned {
+                    fields.remove(result);
+                    if !fields.insert((*canonical).to_owned()) {
+                        return None;
+                    }
+                }
+            } else {
+                projected.insert(field.clone());
+            }
+        }
+        fields.retain(|field| !decl.hidden.contains(field));
+        if !reference.is_empty() {
+            for key in missing_keys(xml, reference, &projected, query.has_extensions())? {
+                let local = pairs.iter().find(|(_, en)| *en == key).map(|(ru, _)| *ru);
+                let name = local.filter(|ru| decl.named.contains(*ru)).unwrap_or(&key);
+                if local.is_some_and(|ru| fields.contains(ru)) || !fields.insert(name.to_owned()) {
+                    return None;
+                }
+            }
+        }
+        if fields.is_empty() || fields.iter().any(|name| pseudo_id(name).is_some()) {
+            return None;
+        }
+        Some(fields)
+    }
+
+    pub(crate) fn map(
+        form: &str,
+        attribute: &str,
+        source: &dyn MetadataSource,
+        references: &[(bool, ListPath)],
+    ) -> Option<FieldMap> {
+        let settings = direct_children(settings_inner(form, attribute).ok()?).ok()?;
+        if !scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?
+            || element(&settings, "CalculatedField").is_some()
+            || scalar(&settings, "AutoFillAvailableFields")
+                .is_some_and(|flag| flag.parse::<bool>() != Ok(true))
+        {
+            return None;
+        }
+        let decl = Declarations::read(&settings)?;
+        let table = scalar(&settings, "MainTable").unwrap_or_default();
+        let xml = if table.is_empty() {
+            None
+        } else {
+            let (kind, name) = table.split_once('.')?;
+            if !matches!(kind, CATALOG | DOCUMENT | schema::REGISTER) || !identifier(name) {
+                return None;
+            }
+            let path = source
+                .source_root()
+                .join(format!("{kind}s"))
+                .join(format!("{name}.xml"));
+            Some(source.read_source(&path).ok()?)
+        };
+        let query =
+            parse_form_dynamic_list_query_selection_diagnostic(&scalar(&settings, "QueryText")?)?;
+        let xml = std::str::from_utf8(xml.as_deref().unwrap_or_default()).ok()?;
+        let fields = projection(&query, &table, xml, &decl)?;
+        FieldMap::from_query_fields(fields, references)
     }
 }
 

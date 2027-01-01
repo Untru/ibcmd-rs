@@ -9657,9 +9657,23 @@ pub struct FormDynamicListQuerySelection {
     named_projection: bool,
     implicit_paths: bool,
     conditional: bool,
+    // Writer diagnostics only. None if any outer item lacks a unique
+    // explicit alias or a simple two-part path.
+    implicit_results: Option<BTreeSet<String>>,
+    has_extensions: bool,
 }
 
 impl FormDynamicListQuerySelection {
+    #[doc(hidden)]
+    pub fn implicit_results(&self) -> Option<&BTreeSet<String>> {
+        self.implicit_results.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn has_extensions(&self) -> bool {
+        self.has_extensions
+    }
+
     #[doc(hidden)]
     pub fn complete_projection(&self, allow_paths: bool, allow_conditional: bool) -> bool {
         self.named_projection
@@ -10148,6 +10162,8 @@ fn parse_form_dynamic_list_query_selection_projected(
     query_text: &str,
     diagnostic_projection: bool,
 ) -> Option<FormDynamicListQuerySelection> {
+    use ibcmd_form_schema::{FormQueryLexeme, automatic_list};
+
     let tokens = tokenize_1c_query(query_text);
     let batches = split_1c_query_batches(&tokens);
     let batch = batches
@@ -10243,6 +10259,18 @@ fn parse_form_dynamic_list_query_selection_projected(
         index += 1;
     }
     let mut selection = FormDynamicListQuerySelection {
+        implicit_results: (diagnostic_projection
+            && batches.len() == 1
+            && !tokens.iter().any(|token| {
+                is_1c_query_keyword(token, Q_INTO)
+                    || (!matches!(FormQueryLexeme::classify(token), FormQueryLexeme::OpenBrace)
+                        && automatic_list::compound_token(token))
+            }))
+        .then(BTreeSet::new),
+        has_extensions: diagnostic_projection
+            && tokens.iter().any(|token| {
+                matches!(FormQueryLexeme::classify(token), FormQueryLexeme::OpenBrace)
+            }),
         conditional: diagnostic_projection
             && tokens
                 .iter()
@@ -10265,12 +10293,42 @@ fn parse_form_dynamic_list_query_selection_projected(
     };
     for item in split_1c_query_items(&selection_tokens) {
         let result = form_query_selection_item_alias(&item);
-        if selection.named_projection {
-            let explicit = matches!(
+        let explicit = matches!(
+            item.as_slice(),
+            [_, .., keyword, name]
+                if is_1c_query_keyword(keyword, Q_AS) && is_1c_query_ident(name)
+        );
+        if let Some(implicit) = &mut selection.implicit_results {
+            let plain = matches!(
                 item.as_slice(),
-                [_, .., keyword, name]
-                    if is_1c_query_keyword(keyword, Q_AS) && is_1c_query_ident(name)
+                [owner, dot, field]
+                    if FormQueryLexeme::classify(dot).is_member_separator()
+                        && is_1c_query_ident(owner) && is_1c_query_ident(field)
             );
+            let expression = if explicit {
+                &item[..item.len() - 2]
+            } else {
+                item.as_slice()
+            };
+            let presentation = expression
+                .iter()
+                .any(|word| automatic_list::presentation_token(word));
+            if let Some(name) = &result
+                && !selection.aliases.contains(name)
+                && (explicit || plain)
+                && (!presentation
+                    || matches!(expression, [_, dot, field]
+                        if FormQueryLexeme::classify(dot).is_member_separator()
+                            && automatic_list::presentation_token(field)))
+            {
+                if !explicit {
+                    implicit.insert(name.clone());
+                }
+            } else {
+                selection.implicit_results = None;
+            }
+        }
+        if selection.named_projection {
             selection.implicit_paths |= !explicit;
             selection.named_projection = result.as_ref().is_some_and(|name| {
                 !selection.aliases.contains(name)
