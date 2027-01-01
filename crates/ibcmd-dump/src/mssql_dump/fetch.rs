@@ -1801,7 +1801,7 @@ pub(super) struct ExactStorageRow {
 }
 
 #[cfg(test)]
-mod activation_capture_tests {
+pub(super) mod activation_capture_tests {
     use super::*;
     use crate::sql::{Dbms, ScriptVariables, SqlLogin, SqlParam, SqlRow, SqlTarget, SqlValue};
     use sha2::{Digest, Sha256};
@@ -1882,7 +1882,9 @@ mod activation_capture_tests {
         }
     }
 
-    fn capture(replies: Vec<Vec<SqlRow>>) -> (SqlExec, Arc<Mutex<Vec<String>>>) {
+    pub(in crate::mssql_dump) fn capture(
+        replies: Vec<Vec<SqlRow>>,
+    ) -> (SqlExec, Arc<Mutex<Vec<String>>>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let sql = SqlExec::with_client(
             SqlTarget {
