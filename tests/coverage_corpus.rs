@@ -31,7 +31,9 @@ use coverage_compare::{
     DUMP_INFO, Exported, Verdict, cf_export_with_base, compare, compose, coverage_sets,
     export_result, extension_base_source, sha256_hex,
 };
-pub(crate) use coverage_compare::{TempDirectory, cf_export, decode_base64, read_tree};
+pub(crate) use coverage_compare::{
+    TempDirectory, cf_export, cf_export_with_selector, decode_base64, read_tree,
+};
 
 // A saved process with no child edits takes the base-preserving descriptor
 // path. Compare the stored row as well as its projection: a self-roundtrip
@@ -4823,15 +4825,15 @@ fn legacy_forms_match_native_854() {
         decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
     )
     .unwrap();
-    let actual = coverage_compare::cf_export_with_selector(
-        &cf,
-        &temp.0.join("export"),
-        ["--platform", "8.5.4"],
-        None,
-    )
-    .unwrap();
+    let actual =
+        cf_export_with_selector(&cf, &temp.0.join("export"), ["--platform", "8.5.4"], None)
+            .unwrap();
     assert!(actual.refusal.is_none(), "{:?}", actual.refusal);
-    let table = &actual.files["CommonForms/CovValueTableChildDataPath/Ext/Form.xml"];
+    assert_legacy_forms_854(&actual.files);
+}
+
+pub(crate) fn assert_legacy_forms_854(files: &BTreeMap<String, Vec<u8>>) {
+    let table = &files["CommonForms/CovValueTableChildDataPath/Ext/Form.xml"];
     let xml = std::str::from_utf8(table).unwrap();
     for property in [
         "version=\"2.22\"",
@@ -4844,7 +4846,7 @@ fn legacy_forms_match_native_854() {
     }
     let mut digest = Sha256::new();
     let mut count = 0;
-    for (path, body) in &actual.files {
+    for (path, body) in files {
         if path.ends_with("/Form.xml") {
             digest.update(path.as_bytes());
             digest.update([0]);
@@ -4857,4 +4859,71 @@ fn legacy_forms_match_native_854() {
         format!("{:x}", digest.finalize()),
         "7a53bff24a965e356426150048101cea4e7e10be837fbba017a8e3f617b85ed5"
     );
+}
+
+#[test]
+fn legacy_gantt_form_upgrades_only_stored_settings_for_854() {
+    use ibcmd_format_schema::form::FORM_ROOT_REVISION_8_3;
+    use ibcmd_v8::reader::StreamingReader;
+
+    let set = coverage_paths::root().join("coverage/8.3.27.2214/corpus-form-facets");
+    let temp = TempDirectory::new();
+    let cf = temp.0.join("facets.cf");
+    let bytes = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+    fs::write(&cf, &bytes).unwrap();
+    let mut reader = StreamingReader::open_default(std::io::Cursor::new(bytes)).unwrap();
+    let export = |build: &str| {
+        let result =
+            cf_export_with_selector(&cf, &temp.0.join(build), ["--platform", build], None).unwrap();
+        assert!(result.refusal.is_none(), "{build}: {:?}", result.refusal);
+        result.files
+    };
+    let old = export("8.3.27.2214");
+    let first = export("8.5.1.1621");
+    let second = export("8.5.4.2145");
+    for (name, has_settings) in [
+        ("CovFacetGanttSettings", true),
+        ("CovFacetGanttBeforeExpand", false),
+    ] {
+        // A replacement fixture saved with modern bodies would miss the legacy pass.
+        let metadata = set.join(format!("native/CommonForms/{name}.xml"));
+        let metadata = fs::read_to_string(metadata).unwrap();
+        let (_, owner) = metadata.split_once("<CommonForm uuid=\"").unwrap();
+        let (uuid, _) = owner.split_once('"').unwrap();
+        let blob = reader
+            .read_named_data(&format!("{uuid}.0"))
+            .unwrap()
+            .unwrap();
+        let body = ibcmd_rs::module_blob::parse_form_body_blob(&blob).unwrap();
+        let layout = ibcmd_1c_text::split_1c_braced_fields(&body.layout, 0).unwrap();
+        assert_eq!(layout.first().unwrap().trim(), FORM_ROOT_REVISION_8_3);
+
+        let path = format!("CommonForms/{name}/Ext/Form.xml");
+        assert_eq!(
+            old[&path],
+            fs::read(set.join("native").join(&path)).unwrap()
+        );
+        let xml_221 = std::str::from_utf8(&first[&path]).unwrap();
+        let xml_222 = std::str::from_utf8(&second[&path]).unwrap();
+        assert!(xml_221.contains("version=\"2.21\""));
+        assert!(xml_222.contains("version=\"2.22\""));
+        for xml in [xml_221, xml_222] {
+            assert!(xml.contains("<WindowOpeningMode>DontBlock</WindowOpeningMode>"));
+            assert!(xml.contains("<Group>Vertical</Group>"));
+            assert_eq!(xml.contains("xsi:type=\"d4p1:GanttChart\""), has_settings);
+        }
+        assert!(!xml_221.contains("intervalEditStep"));
+        let step = "\t\t\t\t<d4p1:intervalEditStep>Auto</d4p1:intervalEditStep>\r\n";
+        assert_eq!(xml_222.matches(step).count(), usize::from(has_settings));
+        if has_settings {
+            assert!(xml_222.contains(&format!(
+                "</d4p1:intervalTextRepresentation>\r\n{step}\t\t\t</Settings>"
+            )));
+        }
+        assert_eq!(
+            xml_222.replace(step, ""),
+            xml_221.replacen("version=\"2.21\"", "version=\"2.22\"", 1),
+            "{name}"
+        );
+    }
 }

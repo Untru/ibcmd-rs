@@ -51,7 +51,7 @@ pub fn migrate_object(object: &mut IrObject, from: ProfileId, to: ProfileId) -> 
 ///   - `Group`: unset -> `"HorizontalIfPossible"`.
 ///   - `ControlRepresentation`: `"Picture"` -> `"Button"`, any other value fails closed.
 /// - **PictureDecoration / PictureField**:
-///   - `PictureColor`: unset & `TextColor` present -> copies `TextColor`.
+///   - Preserve explicit `PictureColor`. Only 2.21 copies `TextColor` when unset.
 /// - **Fields (`InputField`, `CheckBoxField`, `PictureField`, `Field`)**:
 ///   - `AutoEditMode` unset & `EditMode="EnterOnInput"` -> `"true"`;
 ///     `EditMode` unset/`"Directly"` kept; any other value fails closed.
@@ -80,8 +80,9 @@ pub fn migrate_form(form: &mut FormIr, from: ProfileId, to: ProfileId) -> Result
         }
     }
 
-    // Native 8.5.1.1621 aliases PictureColor to TextColor. 8.5.4.2145
-    // discards PictureColor on load and never emits it (102 coloured controls).
+    // Native 8.5.1.1621 adds a TextColor alias on both picture kinds.
+    // A direct legacy upgrade to 2.22 never creates that alias. Any value
+    // already present in the legacy projection is explicit.
     for control in &mut form.controls {
         if matches!(
             control.kind,
@@ -89,10 +90,10 @@ pub fn migrate_form(form: &mut FormIr, from: ProfileId, to: ProfileId) -> Result
         ) {
             match to {
                 ProfileId::V8_5_1 => upgrade_picture_color(control),
-                ProfileId::V8_5_4 => {
+                ProfileId::V8_5_4 if from != ProfileId::V8_3_27 => {
                     control.fields.remove(&form_schema::F_ITEM_PICTURE_COLOR);
                 }
-                ProfileId::V8_3_27 => {}
+                ProfileId::V8_3_27 | ProfileId::V8_5_4 => {}
             }
         }
     }

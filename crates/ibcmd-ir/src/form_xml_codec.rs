@@ -325,6 +325,9 @@ mod tests {
             "\t\t<PictureField name=\"PF\" id=\"8\">\r\n",
             "\t\t\t<TextColor>style:AccentColor</TextColor>\r\n",
             "\t\t</PictureField>\r\n",
+            "\t\t<Table name=\"Alternating\" id=\"9\">\r\n",
+            "\t\t\t<UseAlternationRowColor>true</UseAlternationRowColor>\r\n",
+            "\t\t</Table>\r\n",
             "\t</ChildItems>\r\n",
             "</Form>\r\n",
         );
@@ -336,6 +339,8 @@ mod tests {
         assert!(!actual.contains("LockOwnerWindow"));
         assert!(actual.contains("<ShowCommandBar>true</ShowCommandBar>"));
         assert!(actual.contains("<RowSelectionMode>Cell</RowSelectionMode>"));
+        assert!(!actual.contains("<UseAlternationRowColor>"));
+        assert_eq!(actual.matches("<UseAlternationRowColorBWA>").count(), 1);
         assert!(actual.contains("<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>"));
         assert!(actual.contains("<HorizontalLinesBWA>false</HorizontalLinesBWA>"));
         assert!(!actual.contains("<HorizontalLines>"));
@@ -355,20 +360,45 @@ mod tests {
         );
         assert!(!actual.contains("<CheckBoxType>Auto</CheckBoxType>"));
         assert!(actual.contains("<PictureColor>style:AccentColor</PictureColor>"));
+        let expected_222: String = actual
+            .split_inclusive('\n')
+            .filter(|line| !line.contains("<PictureColor>"))
+            .collect();
         for (xml, from) in [
             (input, ProfileId::V8_3_27),
             (actual.as_str(), ProfileId::V8_5_1),
         ] {
             let modern = migrate_form_xml(xml, from, ProfileId::V8_5_4, child_order_2_21).unwrap();
             assert!(!modern.contains("PictureColor"));
-            assert!(modern.contains("<TextColor>#112233</TextColor>"));
-            assert!(modern.contains("<TextColor>style:AccentColor</TextColor>"));
+            assert_eq!(modern, expected_222, "{from:?}");
         }
 
         // Table must NOT synthesize MarkRequiredComplete from AutoMarkIncomplete (#905).
         let table_start = actual.find("<Table").unwrap();
         let table_end = actual.find("</Table>").unwrap();
         assert!(!actual[table_start..table_end].contains("MarkRequiredComplete"));
+    }
+
+    #[test]
+    fn legacy_upgrade_preserves_explicit_picture_colors() {
+        let controls = concat!(
+            "\t<ChildItems>\r\n",
+            "\t\t<PictureDecoration name=\"Icon\" id=\"1\">\r\n",
+            "\t\t\t<TextColor>#112233</TextColor>\r\n",
+            "\t\t\t<PictureColor>#445566</PictureColor>\r\n",
+            "\t\t</PictureDecoration>\r\n",
+            "\t\t<PictureField name=\"Image\" id=\"2\">\r\n",
+            "\t\t\t<PictureColor>style:AccentColor</PictureColor>\r\n",
+            "\t\t</PictureField>\r\n",
+            "\t</ChildItems>\r\n",
+        );
+        let input = format!("<Form>\r\n{controls}</Form>\r\n");
+        for target in [ProfileId::V8_5_1, ProfileId::V8_5_4] {
+            let xml =
+                migrate_form_xml(&input, ProfileId::V8_3_27, target, child_order_2_21).unwrap();
+            assert!(xml.contains("<WindowOpeningMode>DontBlock</WindowOpeningMode>"));
+            assert!(xml.contains(controls), "{target:?}");
+        }
     }
 
     #[test]
