@@ -1584,6 +1584,13 @@ pub(crate) mod available {
         decl: &Declarations,
     ) -> Option<BTreeSet<String>> {
         let implicit = query.implicit_results()?;
+        // A query-only union exposes the first SELECT's explicit result
+        // names. No table key or implicit spelling is inferred across arms.
+        if query.has_union()
+            && (!reference.is_empty() || !implicit.is_empty() || !decl.calculated.is_empty())
+        {
+            return None;
+        }
         if !query.stars().is_empty() {
             return None;
         }
@@ -1695,6 +1702,9 @@ pub(crate) mod available {
         let (fields, group) = if manual {
             let text = scalar(&settings, "QueryText")?;
             let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
+            if query.has_union() && references.iter().any(|(_, path)| path.marker) {
+                return None;
+            }
             let group = if parameter {
                 Some(true)
             } else {

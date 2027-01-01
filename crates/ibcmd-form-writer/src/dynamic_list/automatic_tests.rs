@@ -357,3 +357,20 @@ fn a_flat_catalog_keeps_the_reference_rank_when_the_query_omits_it() {
     assert!(fields(text, &xml.replace("false", "true")).is_none());
     assert!(fields(&text.replace(" ИЗ", " {ВЫБРАТЬ A} ИЗ"), xml).is_none());
 }
+
+#[test]
+fn a_query_only_union_binds_by_the_first_result_names() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let text = "ВЫБРАТЬ T.Код КАК Код, T.Наименование КАК Наименование, T.Ссылка КАК Ссылка \
+                ИЗ Справочник.Probe КАК T ОБЪЕДИНИТЬ ВСЕ \
+                ВЫБРАТЬ U.Код КАК А, U.Наименование КАК Б, U.Ссылка КАК В ИЗ Справочник.Other КАК U";
+    let fields = |text: &str| projection(&parse(text)?, "", "", &Declarations::default());
+    let paths = ["Rows.Код", "Rows.Ссылка"]
+        .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+    let map = FieldMap::from_query_fields(fields(text).unwrap(), &paths).unwrap();
+    assert_eq!(map.required_id(&paths[1].1).as_deref(), Some("3"));
+    assert!(fields(&text.replace(" КАК Код", "")).is_none());
+    assert!(fields(&format!("{text}; {text}")).is_none());
+}

@@ -9661,6 +9661,7 @@ pub struct FormDynamicListQuerySelection {
     // explicit alias or a simple two-part path.
     implicit_results: Option<BTreeSet<String>>,
     has_extensions: bool,
+    has_union: bool,
     parameter_group: Option<bool>,
     section_stars: Vec<(String, String)>,
 }
@@ -9685,6 +9686,11 @@ impl FormDynamicListQuerySelection {
     #[doc(hidden)]
     pub fn has_extensions(&self) -> bool {
         self.has_extensions
+    }
+
+    #[doc(hidden)]
+    pub fn has_union(&self) -> bool {
+        self.has_union
     }
 
     #[doc(hidden)]
@@ -10299,11 +10305,13 @@ fn parse_form_dynamic_list_query_selection_projected(
         implicit_results: (diagnostic_projection
             && batches.len() == 1
             && !tokens.iter().any(|token| {
-                is_1c_query_keyword(token, Q_INTO)
-                    || (!matches!(FormQueryLexeme::classify(token), FormQueryLexeme::OpenBrace)
-                        && automatic_list::compound_token(token))
+                is_1c_query_keyword(token, Q_INTO) || automatic_list::batch_separator(token)
             }))
         .then(BTreeSet::new),
+        has_union: diagnostic_projection
+            && tokens
+                .iter()
+                .any(|token| automatic_list::union_token(token)),
         has_extensions: diagnostic_projection
             && tokens.iter().any(|token| {
                 matches!(FormQueryLexeme::classify(token), FormQueryLexeme::OpenBrace)

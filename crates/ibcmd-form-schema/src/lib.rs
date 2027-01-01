@@ -12860,11 +12860,16 @@ pub mod automatic_list {
     pub const PARENT: &str = "Parent";
     pub const IS_FOLDER: &str = "IsFolder";
 
+    pub fn union_token(token: &str) -> bool {
+        matches!(token.to_uppercase().as_str(), "ОБЪЕДИНИТЬ" | "UNION")
+    }
+
     pub fn compound_token(token: &str) -> bool {
-        matches!(
-            token.to_uppercase().as_str(),
-            "{" | ";" | "ОБЪЕДИНИТЬ" | "UNION"
-        )
+        matches!(token, "{" | ";") || union_token(token)
+    }
+
+    pub fn batch_separator(token: &str) -> bool {
+        token == ";"
     }
 
     pub fn conditional_token(token: &str) -> bool {
