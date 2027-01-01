@@ -1409,3 +1409,16 @@ fn fields_keep_their_counted_table_as_a_direct_service() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn calendar_limits_are_independent_dates() -> Result<()> {
+    for name in ["BeginOfRepresentationPeriod", "EndOfRepresentationPeriod"] {
+        let property = element(name, "2024-01-01T00:00:00");
+        let source = form("CalendarField", name, &property);
+        let xml = round_trip_control(&source, "2.20")?;
+        assert!(xml.contains(&property), "{xml}");
+        assert!(!xml.contains("0001-01-01T00:00:00"));
+        assert!(round_trip_control(&source.replace("2024-01-01T00:00:00", "bad"), "2.20").is_err());
+    }
+    Ok(())
+}

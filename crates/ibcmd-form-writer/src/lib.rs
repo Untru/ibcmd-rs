@@ -6702,8 +6702,16 @@ fn native_field_payload(
                     FormFieldSchema::CALENDAR_NAVIGATION_XML_TAG
                 )
             })?;
+            let [begin, end] = FormFieldSchema::CALENDAR_DATES.map(|(name, _)| {
+                item.scalars.get(name).map_or_else(
+                    || Ok(FormFieldSchema::EMPTY_DATE.to_owned()),
+                    |value| parse_form_table_period_date_xml(name, value),
+                )
+            });
             Ok(format!(
-                "{{6,{width},{height},{hstretch},{vstretch},{selection},{current},{calendar_navigation},00010101000000,00010101000000,{font},{color},{start_drag},{drag},{events},{months_panel},{across},{down},{border},{auto_max_width},0,0,{auto_max_height},{max_height}}}",
+                "{{6,{width},{height},{hstretch},{vstretch},{selection},{current},{calendar_navigation},{begin},{end},{font},{color},{start_drag},{drag},{events},{months_panel},{across},{down},{border},{auto_max_width},0,0,{auto_max_height},{max_height}}}",
+                begin = begin?,
+                end = end?,
                 width = item.width.as_deref().unwrap_or("16"),
                 height = item.height.as_deref().unwrap_or("9"),
                 // Slot 5 is `<SelectionMode>` (Multiple=1, Interval=2), slot 7

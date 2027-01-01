@@ -5114,6 +5114,11 @@ impl FormFieldSchema {
     }
 
     pub const OPTIONS_BASE_SLOT: usize = 39;
+    pub const CALENDAR_DATES: [(&'static str, usize); 2] = [
+        ("BeginOfRepresentationPeriod", 8),
+        ("EndOfRepresentationPeriod", 9),
+    ];
+    pub const EMPTY_DATE: &'static str = "00010101000000";
     pub const CALENDAR_NAVIGATION_XML_TAG: &'static str = "CalendarNavigation";
     pub const ENABLE_START_DRAG_XML_TAG: &'static str = "EnableStartDrag";
     pub const OUTPUT_XML_TAG: &'static str = "Output";

@@ -15359,6 +15359,24 @@ fn parse_form_child_item_with_metadata_owners(
             Vec::new()
         } else {
             let mut values = measured_slots::read(tag, fields, object_refs, false);
+            if tag == "CalendarField"
+                && let Some((_, options)) = &field_schema_and_options
+            {
+                for (name, slot) in FormFieldSchema::CALENDAR_DATES {
+                    if let Some(raw) = options.get(slot).map(|date| date.trim())
+                        && raw != FormFieldSchema::EMPTY_DATE
+                    {
+                        values.push((
+                            name,
+                            format_1c_date_time(raw).map_or(
+                                measured_slots::Value::Required,
+                                measured_slots::Value::Scalar,
+                            ),
+                        ));
+                    }
+                }
+                values.sort_by_key(|(name, _)| measured_order::rank(tag, name));
+            }
             if column_group_options.is_some()
                 && let Some(options) = fields
                     .get(FormColumnGroupSchema::OPTIONS_SLOT)

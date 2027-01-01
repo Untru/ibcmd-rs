@@ -137,6 +137,14 @@ fn stored_property(tag: &str, property: &str) -> bool {
     {
         return true;
     }
+    if tag == "CalendarField"
+        && matches!(
+            property,
+            "BeginOfRepresentationPeriod" | "EndOfRepresentationPeriod"
+        )
+    {
+        return true;
+    }
     if property == "Table" && FORM_FIELD_TAGS.contains(&tag) {
         return true;
     }
