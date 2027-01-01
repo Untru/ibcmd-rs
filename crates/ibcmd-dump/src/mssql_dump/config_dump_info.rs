@@ -38,7 +38,7 @@ const OPTIONAL_SERVICE_NAME: &str = "deleted";
 /// Dynamic publication marker written beside object rows. It is service
 /// state, is absent from the versions object inventory, and has no source
 /// projection.
-const DYNAMIC_UPDATE_SERVICE_NAME: &str = "DynamicallyUpdated";
+pub(super) const DYNAMIC_UPDATE_SERVICE_NAME: &str = "DynamicallyUpdated";
 
 /// The Configuration object's own metadata text always embeds a `{1,0,...}`
 /// header reference to its (thick-client) `CommandInterface` sub-object at

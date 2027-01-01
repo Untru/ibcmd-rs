@@ -1,4 +1,4 @@
-//! Opt-in complete-image opaque accounting, without a platform or copied CF.
+//! Complete-image accounting, without a platform or copied CF.
 
 use crate::common;
 
@@ -338,12 +338,22 @@ fn known_only_strict_export_publishes_an_index_in_both_profiles() {
 }
 
 #[test]
-fn default_opaque_export_succeeds_but_strict_export_retains_reasons_and_fails() {
+fn unrecognized_body_is_an_error_even_without_strict_mode() {
     let temp = TempDirectory::new();
     let input = temp.0.join("opaque.cf");
     fs::write(&input, archive("OfflineDemo", true)).unwrap();
-    let report = success(run(&input, &temp.0.join("default"), "2.20", &[]));
-    assert_eq!(report["export"]["storage"]["opaque"], 1);
+    for profile in ["2.20", "2.21", "2.22"] {
+        let tree = temp.0.join(profile);
+        let report = refused(run(&input, &tree, profile, &["--index"]), OPAQUE);
+        let storage = &report["export"]["storage"];
+        assert_eq!(storage["known_no_file"], 0);
+        let row = &storage["entries"][1];
+        let message = row["message"].as_str().unwrap();
+        for token in [OPAQUE, "kind=unknown", "name=unknown"] {
+            assert!(message.contains(token), "{message}");
+        }
+        assert!(!tree.join(".ibcmd/index.tsv").exists());
+    }
     let strict = refused(
         run(
             &input,
@@ -355,6 +365,22 @@ fn default_opaque_export_succeeds_but_strict_export_retains_reasons_and_fails() 
     );
     assert_eq!(strict["export"]["storage"]["opaque"], 1);
     assert_eq!(strict["export"]["storage"]["logical_entries"], 2);
+}
+
+#[test]
+fn an_unrouted_companion_names_its_declared_owner() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("body.cf");
+    let id = format!("{CONFIG}.unexpected");
+    let elements = vec![configuration("Demo"), packed(&id, "unknown")];
+    let bytes = write_format15_to_vec(&Format15Document::new(7, elements)).unwrap();
+    fs::write(&input, bytes).unwrap();
+    let report = refused(run(&input, &temp.0.join("tree"), "2.20", &[]), &id);
+    let message = report["export"]["storage"]["entries"][1]["message"]
+        .as_str()
+        .unwrap();
+    assert!(message.contains("kind=Configuration"), "{message}");
+    assert!(message.contains("name=Configuration.Demo"), "{message}");
 }
 
 #[test]
@@ -377,11 +403,11 @@ fn same_file_update_cannot_skip_strict_accounting_or_change_the_existing_tree() 
     let input = temp.0.join("opaque.cf");
     let tree = temp.0.join("tree");
     fs::write(&input, archive("OfflineDemo", true)).unwrap();
-    indexed(&input, &tree, "2.20");
+    legacy_indexed(&input, &tree, "2.20", false);
     let before = common::files(&tree);
-    let default = success(run(&input, &tree, "2.20", &["--update"]));
-    assert_eq!(default["update"]["mode"], "unchanged");
-    assert!(default["export"].is_null());
+    let default = refused(run(&input, &tree, "2.20", &["--update"]), OPAQUE);
+    assert_eq!(default["update"]["mode"], "full");
+    assert_eq!(common::files(&tree), before);
     let strict = refused(
         run(&input, &tree, "2.20", &["--update", "--fail-on-opaque"]),
         OPAQUE,
@@ -393,6 +419,35 @@ fn same_file_update_cannot_skip_strict_accounting_or_change_the_existing_tree() 
         before,
         "including index, .git and unindexed files"
     );
+}
+
+#[test]
+fn a_service_name_does_not_excuse_a_malformed_deletion_list() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("service.cf");
+    let tree = temp.0.join("output");
+    let mut entries = canonical_configuration_entries("Demo");
+    entries.push(packed(
+        "versions",
+        &format!(r#"{{1,2,"",{FIRST_VERSION},"{CONFIG}",{NEXT_VERSION}}}"#),
+    ));
+    entries.push(packed("deleted", "1"));
+    let bytes = write_format15_to_vec(&Format15Document::new(7, entries)).unwrap();
+    fs::write(&input, bytes).unwrap();
+    let output = run(&input, &tree, "2.20", &["--index"]);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let storage = &report["export"]["storage"];
+    assert_eq!(storage["known_no_file"], 3);
+    let row = storage["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["logical_name"] == "deleted")
+        .unwrap();
+    assert_eq!(row["disposition"], "failed");
+    assert!(row["message"].as_str().unwrap().contains("id=deleted"));
+    assert!(!tree.join(".ibcmd/index.tsv").exists());
 }
 
 #[test]
@@ -421,7 +476,14 @@ fn unstored_nil_body_allows_full_export_and_overwrite() {
     let cf = temp.0.join("cf");
     let db = temp.0.join("db");
     for flags in [&[][..], &["--overwrite"][..]] {
-        success(run(&input, &cf, "2.20", flags));
+        let export = success(run(&input, &cf, "2.20", flags));
+        let storage = &export["export"]["storage"];
+        assert_eq!(storage["known_no_file"], 3);
+        for row in storage["entries"].as_array().unwrap() {
+            if row["logical_name"] != CONFIG {
+                assert!(row["no_file_kind"].is_string(), "{row}");
+            }
+        }
         let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
             .args(["mssql-dump-config", "--rows-dir"])
             .arg(&rows)
@@ -521,6 +583,9 @@ fn resaved_incremental_and_full_updates_all_check_the_complete_current_image() {
         let tree = temp.0.join(format!("{scenario}-strict"));
         legacy_indexed(&base, &tree, "2.21", true);
         let before = common::files(&tree);
+        let default = refused(run(&input, &tree, "2.21", &["--update"]), OPAQUE);
+        assert_eq!(default["update"]["mode"], "full");
+        assert_eq!(common::files(&tree), before);
         let strict = refused(
             run(&input, &tree, "2.21", &["--update", "--fail-on-opaque"]),
             OPAQUE,

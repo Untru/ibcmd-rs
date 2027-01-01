@@ -158,11 +158,23 @@ pub struct StorageExportEntryReport {
     pub packed_bytes: usize,
     pub disposition: StorageExportDisposition,
     pub outputs: Vec<String>,
+    /// Why native export writes no individual source file for this entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_file_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
 impl StorageExportEntryReport {
+    /// Opaque service records can have a known projection. Conversely, a
+    /// supported decoder alone is no proof that it produced a file.
+    #[must_use]
+    pub fn unaccounted(&self) -> bool {
+        self.disposition != StorageExportDisposition::Failed
+            && self.outputs.is_empty()
+            && self.no_file_kind.is_none()
+    }
+
     #[must_use]
     pub fn supported(
         record: &StorageExportRecord<'_>,
@@ -299,6 +311,7 @@ impl StorageExportEntryReport {
             packed_bytes,
             disposition,
             outputs,
+            no_file_kind: None,
             message,
         }
     }
@@ -315,6 +328,8 @@ pub struct StorageExportReport {
     pub supported: usize,
     pub opaque: usize,
     pub failed: usize,
+    /// Subset of supported and opaque entries without individual source files.
+    pub known_no_file: usize,
     pub entries: Vec<StorageExportEntryReport>,
 }
 
@@ -354,6 +369,14 @@ impl StorageExportReport {
             .iter()
             .filter(|entry| entry.disposition == StorageExportDisposition::Failed)
             .count();
+        let known_no_file = entries
+            .iter()
+            .filter(|entry| {
+                entry.disposition != StorageExportDisposition::Failed
+                    && entry.outputs.is_empty()
+                    && entry.no_file_kind.is_some()
+            })
+            .count();
         Self {
             schema_version: 1,
             source_profile,
@@ -362,6 +385,7 @@ impl StorageExportReport {
             supported,
             opaque,
             failed,
+            known_no_file,
             entries,
         }
     }
@@ -412,6 +436,20 @@ mod tests {
             b"abcd"
         );
         assert_eq!(plan.records()[1].packed_payload().unwrap().as_ref(), b"x");
+    }
+
+    #[test]
+    fn only_an_explicit_omission_accounts_for_an_empty_output() {
+        let empty = StorageExportEntryReport::supported_packed("a", "a", 1, 1, vec![]);
+        let mut service = StorageExportEntryReport::opaque_packed("root", "root", 1, 1, "root");
+        service.no_file_kind = Some("ConfigurationRoot");
+        let failed = StorageExportEntryReport::failed_packed("b", "b", 1, 1, "failed");
+        assert!(empty.unaccounted());
+        assert!(!service.unaccounted());
+        assert!(!failed.unaccounted());
+        let report = StorageExportReport::from_parts(None, 3, 3, vec![empty, service, failed]);
+        assert_eq!(report.known_no_file, 1);
+        assert_eq!((report.supported, report.opaque, report.failed), (1, 1, 1));
     }
 
     #[test]

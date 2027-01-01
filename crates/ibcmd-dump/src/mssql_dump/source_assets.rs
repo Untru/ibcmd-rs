@@ -261,19 +261,16 @@ pub(super) fn dynamic_source_asset(
     // An empty interface (`{7,0,0,0,0,0,0}`) is named in ConfigDumpInfo.xml
     // but never written (fixture `empty_root_interface`, 8.3.27.2214).
     if context.configuration_module_groups.contains(owner_uuid)
-        && matches!(suffix, "9" | "a")
+        && let Some(route) =
+            ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                .route_by_suffix("Configuration", suffix)
+        && matches!(
+            route.role(),
+            SourceAssetRole::MainSectionCommandInterface | SourceAssetRole::CommandInterface
+        )
         && parse_command_interface_blob(bytes, context.command_refs, context.metadata_refs)
-            .is_some_and(|interface| !interface.is_empty())
+            .is_some()
     {
-        let route = ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
-            .route_by_suffix("Configuration", suffix)
-            .filter(|route| {
-                matches!(
-                    route.role(),
-                    ibcmd_compiler_families::compiler::families::assets::SourceAssetRole::MainSectionCommandInterface
-                        | ibcmd_compiler_families::compiler::families::assets::SourceAssetRole::CommandInterface
-                )
-            })?;
         return Some(SourceAsset {
             primary_path: PathBuf::from(route.relative_path()),
             kind: SourceAssetKind::CommandInterface,
@@ -387,7 +384,8 @@ pub(super) enum OwnerBoundSourceAssetFailure {
 const ROLE_RIGHTS_DECODER_MISS: &str = "role_rights_decoder_failed";
 const ACCUMULATION_REGISTER_AGGREGATES_DECODER_MISS: &str =
     "accumulation_register_aggregates_decoder_failed";
-const ACCUMULATION_REGISTER_AGGREGATES_EMPTY: &str = "accumulation_register_aggregates_empty";
+pub(super) const ACCUMULATION_REGISTER_AGGREGATES_EMPTY: &str =
+    "accumulation_register_aggregates_empty";
 
 pub(super) fn owner_bound_source_asset(
     route: &SourceAssetRoute,
@@ -823,7 +821,7 @@ pub(super) struct SourceAsset {
 
 pub(super) enum WrittenSourceAsset {
     /// The platform retains the storage row in its inventory and writes no file.
-    NativeOmission,
+    NativeOmission(&'static str),
     Emitted {
         primary_path: PathBuf,
         diagnostics: Vec<FormSourceAssetDiagnostic>,
@@ -2988,7 +2986,11 @@ fn write_source_asset_inner(
                 )
             })?;
             if help.pages.is_empty() {
-                return Ok(WrittenSourceAsset::NativeOmission);
+                return Ok(WrittenSourceAsset::NativeOmission(if is_template {
+                    "EmptyHtmlTemplate"
+                } else {
+                    "EmptyHelp"
+                }));
             }
             let mut seen_pages = BTreeSet::new();
             for page in &help.pages {
@@ -3402,7 +3404,7 @@ fn write_source_asset_inner(
             // Decoded cleanly to zero predefined items: the platform keeps the
             // row identity without creating `Ext/Predefined.xml`.
             if items.is_empty() {
-                return Ok(WrittenSourceAsset::NativeOmission);
+                return Ok(WrittenSourceAsset::NativeOmission("EmptyPredefinedData"));
             }
             // A stored string code longer than the catalog's `CodeLength` is
             // written cut to that length: ЛИМС КОРП
@@ -3494,7 +3496,7 @@ fn write_source_asset_inner(
             let entries = asset.command_interface(context, bytes, Some(context.asset_names))?;
             // The platform keeps the row identity without creating an XML file.
             if entries.is_empty() {
-                return Ok(WrittenSourceAsset::NativeOmission);
+                return Ok(WrittenSourceAsset::NativeOmission("EmptyCommandInterface"));
             }
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {
@@ -4145,22 +4147,31 @@ pub(super) fn parse_accumulation_register_aggregates_blob(
     }
 
     let column_descriptors = split_1c_braced_fields(inner.get(1)?.trim(), 0)?;
-    let column_count = column_descriptors.first()?.trim().parse::<usize>().ok()?;
-    let mut columns = Vec::with_capacity(column_count);
-    for descriptor in column_descriptors.iter().skip(1).take(column_count) {
+    let (count, descriptors) = column_descriptors.split_first()?;
+    if count.trim().parse::<usize>().ok()? != descriptors.len() {
+        return None;
+    }
+    let mut columns = Vec::with_capacity(descriptors.len());
+    for descriptor in descriptors {
         columns.push(parse_aggregate_column_kind(descriptor)?);
     }
 
     let data = split_1c_braced_fields(inner.get(2)?.trim(), 0)?;
     let data_column_count = data.get(1)?.trim().parse::<usize>().ok()?;
-    let row_set = split_1c_braced_fields(data.get(2 + data_column_count * 2)?.trim(), 0)?;
-    let row_count = row_set.get(1)?.trim().parse::<usize>().ok()?;
-
-    let mut aggregates = Vec::with_capacity(row_count);
-    for row_field in row_set.iter().skip(2).take(row_count) {
+    let offset = data_column_count.checked_mul(2)?.checked_add(2)?;
+    let row_set = split_1c_braced_fields(data.get(offset)?.trim(), 0)?;
+    let [_, count, rows @ ..] = row_set.as_slice() else {
+        return None;
+    };
+    // Truncated data must not be accepted as a native zero-row omission.
+    if count.trim().parse::<usize>().ok()? != rows.len() {
+        return None;
+    }
+    let mut aggregates = Vec::with_capacity(rows.len());
+    for row_field in rows {
         let row = split_1c_braced_fields(row_field.trim(), 0)?;
         let row_column_count = row.get(2)?.trim().parse::<usize>().ok()?;
-        let cells = row.get(3..3 + row_column_count)?;
+        let cells = row.get(3..)?.get(..row_column_count)?;
         if cells.len() != columns.len() {
             return None;
         }

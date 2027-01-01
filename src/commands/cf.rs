@@ -1736,10 +1736,14 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     } else {
         export.missing_configuration_reason().map(str::to_owned)
     };
-    if (args.fail_on_opaque && export.storage.opaque > 0)
-        || export.storage.failed > 0
-        || missing_root.is_some()
-    {
+    let unaccounted = export
+        .storage
+        .entries
+        .iter()
+        .filter(|row| row.unaccounted())
+        .count();
+    let refuse_opaque = unaccounted > 0 || (args.fail_on_opaque && export.storage.opaque > 0);
+    if refuse_opaque || export.storage.failed > 0 || missing_root.is_some() {
         // Full update exports are still isolated here: neither the original
         // tree nor its index has changed. Keep every per-entry reason in the
         // report even when the rejected temporary export is removed.
@@ -1751,11 +1755,11 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 format!("{message}. See export.storage.entries for names and reasons"),
             ));
         }
-        if args.fail_on_opaque && export.storage.opaque > 0 {
+        if refuse_opaque {
             errors.push(diagnostic(
                 "opaque_export_refused",
                 format!(
-                    "--fail-on-opaque refused {} opaque CF storage entries; see export.storage.entries for names and reasons; no index was published",
+                    "{} opaque CF storage entries, {unaccounted} entries without a source file or known omission. See export.storage.entries for names and reasons. No index was published",
                     export.storage.opaque
                 ),
             ));

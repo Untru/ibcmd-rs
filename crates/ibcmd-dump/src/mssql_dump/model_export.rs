@@ -1563,6 +1563,10 @@ impl ModelExport {
         &self.context.names
     }
 
+    pub(super) fn declared_kind(&self, id: &str) -> Option<&'static str> {
+        self.plan.kind_of(id)
+    }
+
     /// A ready XML descriptor has already passed the IR decoder. Its path
     /// and collisions are still checked alongside all other descriptors.
     fn with_stored_row<T>(

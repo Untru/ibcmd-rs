@@ -1585,6 +1585,7 @@ pub fn export_extension_entries_with_base_to_source(
         ));
     // The index has been consumed and its full graph and packed digests checked.
     let index = report.storage.entries.last_mut().expect("manifest report");
+    index.no_file_kind = Some("ExtensionManifest");
     index.message =
         Some("validated CFE configuration identity and packed SHA-1 manifest".to_owned());
     report.storage = StorageExportReport::from_parts(

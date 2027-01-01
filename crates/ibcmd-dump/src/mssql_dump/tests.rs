@@ -827,6 +827,21 @@ fn source_asset_discovery_fails_closed_for_recognized_family_decoder_misses() {
 }
 
 #[test]
+fn only_a_complete_empty_aggregate_row_set_can_be_omitted() {
+    for (rows, empty) in [("{0,0}", true), ("{0,1}", false), ("{0,0,{0}}", false)] {
+        let plain = r##"{0,{9,{3,{0,"Id",{0,{"#"}}},{0,"UseCode",{0,{"N"}}},{0,"Periodicity",{0,{"N"}}}},{0,0,ROWS}}}"##
+            .replace("ROWS", rows);
+        let decoded =
+            parse_accumulation_register_aggregates_blob(&deflate_for_test(plain.as_bytes()));
+        assert_eq!(
+            decoded.is_some_and(|items| items.is_empty()),
+            empty,
+            "{rows}"
+        );
+    }
+}
+
+#[test]
 fn source_asset_discovery_fails_closed_for_aggregate_decoder_miss() {
     let register_uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
     let body_id = format!("{register_uuid}.3");
@@ -4468,6 +4483,7 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         Vec::new(),
     );
     omitted.message = Some("native omits this source asset".to_owned());
+    omitted.no_file_kind = Some("EmptyHelp");
     let mut assets = SourceAssetCompletenessReport {
         native_omitted: 1,
         ..Default::default()
@@ -4489,6 +4505,9 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         }),
     };
     assert_eq!(report.complete_source_paths().unwrap().len(), 1);
+    report.storage.entries[1].no_file_kind = None;
+    assert!(report.complete_source_paths().is_err());
+    report.storage.entries[1].no_file_kind = Some("EmptyHelp");
     // Keep the legacy JSON contract unchanged, including informative notes.
     assert!(
         serde_json::to_value(&report)
@@ -17625,7 +17644,11 @@ fn an_empty_subsystem_command_interface_is_a_native_omission() {
             .iter()
             .find(|row| row.file_name == body)
             .unwrap();
-        assert_eq!(row.native_source_asset_omitted, omitted, "{payload}");
+        assert_eq!(
+            row.no_file_kind,
+            omitted.then_some("EmptyCommandInterface"),
+            "{payload}"
+        );
     }
 }
 

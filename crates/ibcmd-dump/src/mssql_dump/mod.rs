@@ -997,6 +997,7 @@ impl StorageImageSourceExportReport {
             self.storage.failed == 0
                 && self.storage.opaque == 0
                 && self.storage.supported == self.storage.logical_entries
+                && !self.storage.entries.iter().any(|row| row.unaccounted())
                 && self.storage.entries.len() == self.storage.logical_entries,
             "extension writer is incomplete: {} failed and {} opaque storage rows",
             self.storage.failed,
@@ -1100,7 +1101,9 @@ struct MssqlDumpRowManifest {
     #[serde(skip)]
     emitted_help: bool,
     #[serde(skip)]
-    native_source_asset_omitted: bool,
+    no_file_kind: Option<&'static str>,
+    #[serde(skip)]
+    omission_identity: Option<String>,
 }
 
 /// The export with no hooks. It has no reader of the stored objects, so it
@@ -2766,6 +2769,93 @@ enum SourceOrigin<'a> {
     External(&'a ForeignReferences),
 }
 
+/// Only archive service identities are structural. A suffix, a missing
+/// owner or a failed decoder never proves a native omission.
+fn cf_service_kind(name: &str, source: SourceOrigin<'_>) -> Option<&'static str> {
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+
+    match source {
+        SourceOrigin::FullCf | SourceOrigin::VerifiedCf(_) | SourceOrigin::CfUpdate(_) => {}
+        SourceOrigin::External(_) => {
+            return match name {
+                service::ROOT => Some("ExternalRoot"),
+                service::VERSION => Some("ExternalVersion"),
+                service::VERSIONS => Some("ExternalVersions"),
+                _ => None,
+            };
+        }
+        _ => return None,
+    }
+    match name {
+        service::ROOT => Some("ConfigurationRoot"),
+        service::VERSION => Some("ConfigurationVersion"),
+        service::VERSIONS => Some("ConfigurationVersions"),
+        service::DELETED => Some("EmptyDeletionList"),
+        config_dump_info::DYNAMIC_UPDATE_SERVICE_NAME => Some("DynamicUpdateMarker"),
+        _ => None,
+    }
+}
+
+fn validate_cf_service(row: &ConfigRow, source: SourceOrigin<'_>) -> Result<()> {
+    use ibcmd_restructure::configuration_service as protocol;
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+
+    if !matches!(
+        source,
+        SourceOrigin::FullCf | SourceOrigin::CfUpdate(_) | SourceOrigin::VerifiedCf(_)
+    ) {
+        return Ok(());
+    }
+    // The versions map has its own manifest and inventory checks.
+    let plain = || protocol::inflate_complete_row(&row.binary_bytes()?);
+    match row.file_name.as_str() {
+        service::ROOT => {
+            protocol::parse_root_plain(&plain()?)?;
+        }
+        service::VERSION => {
+            protocol::parse_version_plain(&plain()?)?;
+        }
+        service::DELETED => anyhow::ensure!(
+            ibcmd_module_blob::parse_deleted_plain(&plain()?)?.is_empty(),
+            "nonempty deletion list has no proven source projection"
+        ),
+        config_dump_info::DYNAMIC_UPDATE_SERVICE_NAME => anyhow::ensure!(
+            dynamic_generation::dynamic_generation_history(&row.binary_bytes()?).is_some(),
+            "invalid dynamic generation history"
+        ),
+        _ => {}
+    }
+    Ok(())
+}
+
+impl DumpRowContext<'_> {
+    /// Preserve the graph's declared kind even if the descriptor reader
+    /// failed. For a companion, identify its owner and retain the full row id.
+    fn row_identity(&self, id: &str) -> String {
+        let owner = id.split_once('.').map_or(id, |(base, _)| base);
+        let row = self.metadata_texts_by_file_name.get(owner);
+        let body = self.body_owners.get(owner);
+        let kind = self
+            .model_export
+            .and_then(|model| model.declared_kind(owner))
+            .or_else(|| body.map(|owner| owner.kind.as_str()))
+            .or_else(|| row.and_then(|row| row.kind.as_deref()))
+            .unwrap_or("unknown");
+        let name = self
+            .asset_names
+            .name(owner)
+            .filter(|name| *name != kind)
+            .or_else(|| self.object_refs.get(owner).map(String::as_str))
+            .or_else(|| body.map(|owner| owner.canonical_name.as_str()))
+            .or_else(|| {
+                row.and_then(|row| row.header.as_ref())
+                    .map(|h| h.name.as_str())
+            })
+            .unwrap_or("unknown");
+        format!("kind={kind} name={name}")
+    }
+}
+
 fn config_versions_blob(rows: &[ConfigRow]) -> Result<Option<Cow<'_, [u8]>>> {
     let mut entries = rows
         .iter()
@@ -2993,22 +3083,6 @@ fn export_direct_storage_rows_to_source(
             ));
             continue;
         }
-        // Only the verified ordinary CF path has independently proved these
-        // complete non-source service rows. An invalid or unknown row keeps
-        // the normal writer's opaque/refusal classification.
-        if let SourceOrigin::VerifiedCf(verified) = source
-            && verified.service_rows.contains(&record.logical_name)
-        {
-            entries.push(StorageExportEntryReport::supported_packed(
-                record.logical_name.clone(),
-                record.logical_key.clone(),
-                record.part_count,
-                record.packed_bytes,
-                Vec::new(),
-            ));
-            continue;
-        }
-
         let row = successful.get(&record.logical_name);
         let outputs = row
             .into_iter()
@@ -3023,16 +3097,31 @@ fn export_direct_storage_rows_to_source(
             .cloned()
             .collect::<Vec<_>>();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
-        if outputs.is_empty() && !row.is_some_and(|row| row.native_source_asset_omitted) {
-            entries.push(StorageExportEntryReport::opaque_packed(
+        let no_file_kind = row.and_then(|row| row.no_file_kind);
+        let service = row.and_then(|_| cf_service_kind(&record.logical_name, source));
+        let verified = matches!(source, SourceOrigin::VerifiedCf(proof)
+            if proof.service_rows.contains(&record.logical_name));
+        // Preserve strict mode's distinction between a structural row and
+        // an independently verified service row.
+        if outputs.is_empty() && no_file_kind.is_none() && !verified {
+            let message = if let Some(kind) = service {
+                format!("{kind} service record has no individual source file")
+            } else {
+                let identity = row
+                    .and_then(|row| row.omission_identity.as_deref())
+                    .unwrap_or("kind=unknown name=unknown");
+                let reason = note.as_deref().unwrap_or("no source file written");
+                format!("{reason} [id={} {identity}]", record.logical_name)
+            };
+            let mut entry = StorageExportEntryReport::opaque_packed(
                 record.logical_name.clone(),
                 record.logical_key.clone(),
                 record.part_count,
                 record.packed_bytes,
-                note.unwrap_or_else(|| {
-                    "no legacy family decoder recognized this storage entry".to_owned()
-                }),
-            ));
+                message,
+            );
+            entry.no_file_kind = service;
+            entries.push(entry);
         } else {
             let mut entry = StorageExportEntryReport::supported_packed(
                 record.logical_name.clone(),
@@ -3041,7 +3130,17 @@ fn export_direct_storage_rows_to_source(
                 record.packed_bytes,
                 outputs,
             );
-            entry.message = note;
+            if entry.outputs.is_empty() {
+                entry.no_file_kind = no_file_kind.or(service);
+            }
+            if let Some(reason) = note {
+                // A form module may have been written while Form.xml was withheld.
+                entry.disposition = ibcmd_cf::export::StorageExportDisposition::Failed;
+                let identity = row
+                    .and_then(|row| row.omission_identity.as_deref())
+                    .unwrap_or("kind=unknown name=unknown");
+                entry.message = Some(format!("{reason} [id={} {identity}]", record.logical_name));
+            }
             entries.push(entry);
         }
     }
@@ -3446,7 +3545,8 @@ fn dump_table_rows_with_options_mode(
     };
     let inventory_verified = match source {
         SourceOrigin::VerifiedCf(receipt) => receipt.inventory_proves_absence,
-        SourceOrigin::FullCf => check_archive()?,
+        SourceOrigin::FullCf => check_archive()
+            .context("ConfigDumpInfo.xml not written [id=versions kind=Service name=versions]")?,
         // Detached entries may be a subset exported to fresh scratch.
         // Check any supplied list before allowing them to replace a tree.
         SourceOrigin::Standalone if replace_output => {
@@ -4173,7 +4273,7 @@ fn dump_table_rows_with_options_mode(
     let mut model_fallbacks = BTreeMap::new();
     let mut failed_rows = Vec::new();
     for (row, dumped) in rows.iter().zip(dumped_rows) {
-        let dumped = match dumped {
+        let mut dumped = match dumped {
             Ok(dumped) => dumped,
             Err(error) if continue_on_row_error => {
                 failed_rows.push(FailedDumpRow {
@@ -4184,6 +4284,36 @@ fn dump_table_rows_with_options_mode(
             }
             Err(error) => return Err(error),
         };
+        if dumped.manifest.module_text_path.is_none()
+            && dumped.manifest.metadata_xml_path.is_none()
+            && dumped.manifest.source_asset_path.is_none()
+            && source_asset_discovery_misses
+                .get(&row.file_name)
+                .map(String::as_str)
+                == Some(ACCUMULATION_REGISTER_AGGREGATES_EMPTY)
+        {
+            // An empty aggregate set has no asset path, so discovery is
+            // the last stage that sees the decoded collection.
+            dumped.manifest.no_file_kind = Some("EmptyAggregates");
+            source_asset_discovery_misses.remove(&row.file_name);
+        }
+        if continue_on_row_error
+            && dumped.manifest.metadata_xml_path.is_none()
+            && dumped.manifest.source_asset_path.is_none()
+            && dumped.manifest.no_file_kind.is_none()
+        {
+            if dumped.manifest.module_text_path.is_none()
+                || !dumped.source_assets.affected_assets.is_empty()
+            {
+                dumped.manifest.omission_identity = Some(context.row_identity(&row.file_name));
+            }
+            if let Err(error) = validate_cf_service(row, source) {
+                failed_rows.push(FailedDumpRow {
+                    file_name: row.file_name.clone(),
+                    message: format!("{error:#}"),
+                });
+            }
+        }
         binary_bytes += dumped.binary_bytes;
         inflated_rows += dumped.inflated_rows;
         module_text_rows += dumped.module_text_rows;
@@ -4390,6 +4520,15 @@ fn dump_table_rows_with_options_mode(
     } else {
         RootMetadataInventoryReport::default()
     };
+    for failure in &mut failed_rows {
+        let id = &failure.file_name;
+        let identity = if cf_service_kind(id, source).is_some() {
+            format!("kind=Service name={id}")
+        } else {
+            context.row_identity(id)
+        };
+        failure.message.push_str(&format!(" [id={id} {identity}]"));
+    }
     let (_, written_paths) = output.finish_with_written()?;
     Ok(DumpedTable {
         rows: manifests,
@@ -7529,6 +7668,7 @@ fn dump_table_row_bytes(
 
     let mut source_asset_rows = 0;
     let mut emitted_help = false;
+    let mut no_file_kind = None;
     let mut source_assets = SourceAssetCompletenessReport::default();
     let source_asset_relative = if metadata_xml_relative.is_none() {
         let started = Instant::now();
@@ -7557,7 +7697,8 @@ fn dump_table_row_bytes(
                     &mut timings,
                 )?;
                 let (emitted, primary_path, form_diagnostics, typed_rejection) = match written {
-                    WrittenSourceAsset::NativeOmission => {
+                    WrittenSourceAsset::NativeOmission(kind) => {
+                        no_file_kind = Some(kind);
                         source_assets.native_omitted += 1;
                         (None, asset.primary_path.clone(), Vec::new(), None)
                     }
@@ -7758,7 +7899,8 @@ fn dump_table_row_bytes(
             metadata_xml_path: metadata_xml_relative,
             source_asset_path: source_asset_relative,
             emitted_help,
-            native_source_asset_omitted: source_assets.native_omitted != 0,
+            no_file_kind,
+            omission_identity: None,
         },
         binary_bytes: bytes.len(),
         inflated_rows,

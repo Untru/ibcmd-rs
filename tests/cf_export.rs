@@ -164,7 +164,11 @@ fn clean_room_cf_exports_known_families_with_an_empty_path() {
             .iter()
             .map(|error| error["code"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["missing_root_descriptor", "entry_export_failed"]
+        [
+            "missing_root_descriptor",
+            "opaque_export_refused",
+            "entry_export_failed"
+        ]
     );
     assert_eq!(report["export"]["storage"]["physical_entries"], 5);
     assert_eq!(report["export"]["storage"]["logical_entries"], 5);
