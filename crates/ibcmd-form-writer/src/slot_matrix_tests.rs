@@ -4,7 +4,7 @@
 use super::slot_tests::at;
 use super::*;
 use ibcmd_form_body::form_body::{FormParseContext, extract_form_body_xml_from_body_timed};
-use ibcmd_schema::form_slots;
+use ibcmd_schema::form_slots::{self, Build};
 use quick_xml::{Reader, events::Event};
 
 const FORM: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"
@@ -98,6 +98,12 @@ fn form(tag: &str, name: &str, property: &str) -> String {
             let binding = format!("<CommandName>0</CommandName>{PATH}");
             match name {
                 "BackColor"
+                | "BackPicture"
+                | "BackPictureEffect"
+                | "ButtonImportance"
+                | "CardPictureAndTitleAlign"
+                | "PictureHeight"
+                | "ShowAsCard"
                 | "BorderColor"
                 | "CommandUniqueness"
                 | "Font"
@@ -120,6 +126,11 @@ fn form(tag: &str, name: &str, property: &str) -> String {
             let services = table_services();
             match name {
                 "AllowGettingCurrentRowURL"
+                | "AutoMaxCardHeight"
+                | "MaxCardHeight"
+                | "CardBehaviorOnVerticalCompression"
+                | "CellHyperlinksRepresentation"
+                | "MobileDeviceTableType"
                 | "AllowRootChoice"
                 | "AutoRefresh"
                 | "AutoRefreshPeriod"
@@ -159,9 +170,18 @@ fn form(tag: &str, name: &str, property: &str) -> String {
                 element(&kind, "Auto")
             };
             match name {
-                "BackColor" | "BorderColor" | "ColumnsCount" | "EditFormat"
-                | "EqualColumnsWidth" | "EqualItemsWidth" | "Font" | "ItemHeight"
-                | "ItemTitleHeight" | "ItemWidth" | "TextColor" => {
+                "BackColor"
+                | "BorderColor"
+                | "ColumnsCount"
+                | "EditFormat"
+                | "EqualColumnsWidth"
+                | "EqualItemsWidth"
+                | "Font"
+                | "ItemHeight"
+                | "ItemTitleHeight"
+                | "ItemWidth"
+                | "TextColor"
+                | "TumblerRepresentation" => {
                     format!("{PATH}{anchor}{property}{MENU}{TIP}")
                 }
                 _ => format!("{PATH}{property}{anchor}{MENU}{TIP}"),
@@ -185,11 +205,7 @@ fn form(tag: &str, name: &str, property: &str) -> String {
     )
 }
 
-fn probes<'a>(
-    name: &str,
-    spec: &'a form_slots::Property,
-    raw: &'a serde_json::Value,
-) -> Vec<&'a str> {
+fn probes<'a>(name: &str, spec: &'a form_slots::Property) -> Vec<&'a str> {
     let mut values: Vec<&str> = spec.wire_mappings.keys().map(String::as_str).collect();
     if let Some(default) = &spec.default_xml
         && !spec.wire_mappings.contains_key(default)
@@ -199,7 +215,7 @@ fn probes<'a>(
     if !values.is_empty() {
         return values;
     }
-    if let Some(number) = raw["number_probe"].as_str() {
+    if let Some(number) = spec.number_probe.as_deref() {
         return vec![number];
     }
     vec![match name {
@@ -211,6 +227,9 @@ fn probes<'a>(
         | "Format"
         | "EditFormat"
         | "InputHint"
+        | "CreateButtonsGroupTitle"
+        | "DropListHint"
+        | "ChoiceButtonTitle"
         | "NonselectedPictureText"
         | "CollapsedRepresentationTitle"
         | "FooterText"
@@ -226,8 +245,44 @@ fn probes<'a>(
     }]
 }
 
+const SYSTEM_FONT: &str = r#"@bold="true" kind="WindowsFont" ref="sys:DefaultGUIFont""#;
+const ABSOLUTE_FONT: &str = r#"@bold="false" faceName="Arial" height="10" italic="false" kind="Absolute" scale="100" strikeout="false" underline="false""#;
+
+// Both specimen sets use two consecutive numbers above the control,
+// except for the two PeriodField dimensions and the keyed refresh period.
+fn modern_probes(tag: &str, name: &str, spec: &form_slots::Property) -> Vec<String> {
+    if spec.number_probe.is_some() {
+        let first = match (tag, name) {
+            ("PeriodField", "Height") => 10,
+            ("PeriodField", "Width") => 17,
+            ("Table", "AutoRefreshPeriod") => 1,
+            _ => spec.control_wire[0].parse::<u32>().unwrap() + 1,
+        };
+        return vec![first.to_string(), (first + 1).to_string()];
+    }
+    let mut values = probes(name, spec);
+    if name.ends_with("Color") {
+        values.extend(["#12AB34", "win:ButtonFace", "style:FormTextColor"]);
+    } else if name.ends_with("Font") {
+        values.extend([SYSTEM_FONT, ABSOLUTE_FONT]);
+    } else if name.ends_with("Picture") {
+        values.push(
+            "<xr:Ref>StdPicture.AddListItem</xr:Ref><xr:LoadTransparent>true</xr:LoadTransparent>",
+        );
+    } else if name == "Mask" {
+        values.push("Example2");
+    }
+    values.into_iter().map(str::to_owned).collect()
+}
+
 fn only_child(layout: &str) -> Result<&str> {
     let root = scan_braced_fields(layout, 0)?;
+    if layout.starts_with("{59,") {
+        // The fixture has a 24-member base trailer plus 12 modern members.
+        let child = root.len().checked_sub(37).context("short modern form")?;
+        anyhow::ensure!(child >= 2 && &layout[root[child - 2].clone()] == "1");
+        return Ok(&layout[root[child].clone()]);
+    }
     let span = form_layout_root_child_items_span(layout, &root).context("missing child span")?;
     anyhow::ensure!(span.count == 1, "expected one child");
     Ok(&layout[root[span.first_uuid_index + 1].clone()])
@@ -240,6 +295,7 @@ fn check_storage(
     value: &str,
     spec: &form_slots::Property,
 ) -> Result<()> {
+    let modern = layout.starts_with("{59,");
     let record = if tag == "Form" {
         layout
     } else {
@@ -262,7 +318,8 @@ fn check_storage(
     for (i, path) in spec.slot_access.iter().enumerate() {
         let mut path = path.clone();
         if tag == "Table" && path[0] >= 62 {
-            path[0] += fields.len().checked_sub(99).context("short table")?;
+            let size = if modern { 127 } else { 99 };
+            path[0] += fields.len().checked_sub(size).context("short table")?;
         }
         if let Some(key) = spec.bag_key {
             let count = path[0];
@@ -288,14 +345,27 @@ fn check_storage(
         if let Some(codes) = codes {
             anyhow::ensure!(stored == codes[i], "{path:?}: {stored} != {}", codes[i]);
         } else if name.ends_with("Color") {
+            let (space, payload) = match value {
+                "#12AB34" => ("0", "3451666"),
+                "win:ButtonFace" => ("1", "15"),
+                "web:AliceBlue" => ("2", "1"),
+                "style:FormTextColor" => ("3", "-3"),
+                _ => anyhow::bail!("unknown color probe"),
+            };
             let expected = if spec.slot_access.len() == 1 {
-                "{3,2,{1}}"
-            } else if i == 0 {
-                "2"
+                if modern {
+                    format!("{{4,{space},{{{payload}}},{space}}}")
+                } else {
+                    format!("{{3,{space},{{{payload}}}}}")
+                }
+            } else if i % 3 == 1 {
+                payload.to_owned()
             } else {
-                "1"
+                space.to_owned()
             };
             anyhow::ensure!(stored == expected, "{path:?}: {stored}");
+        } else if name == "MultipleValuesPicture" {
+            anyhow::ensure!(stored.starts_with("{4,1,{0,"), "{path:?}: {stored}");
         } else if name.ends_with("Picture") {
             anyhow::ensure!(
                 if i == 0 {
@@ -306,14 +376,22 @@ fn check_storage(
                 "{path:?}: {stored}"
             );
         } else if name.ends_with("Font") {
-            anyhow::ensure!(stored == "{7,2,0,{-31},1,100}", "{path:?}: {stored}");
+            let expected = match value {
+                ABSOLUTE_FONT => r#"{8,0,575,100,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100,0}"#,
+                SYSTEM_FONT => "{8,1,4,{0},700,1,100}",
+                _ if modern => "{8,2,0,{-31},1,100}",
+                _ => "{7,2,0,{-31},1,100}",
+            };
+            anyhow::ensure!(stored == expected, "{path:?}: {stored}");
         } else if name == "RowPictureDataPath" {
             anyhow::ensure!(stored == "{1,{2}}", "{path:?}: {stored}");
         } else if matches!(tag, "ContextMenu" | "AutoCommandBar")
             && matches!(name, "Title" | "ToolTip")
         {
             anyhow::ensure!(stored == r#"{1,1,{"en","Example"}}"#, "{path:?}: {stored}");
-        } else if name == "Mask" || value.starts_with('<') {
+        } else if name == "Mask" {
+            anyhow::ensure!(stored.contains(value), "{path:?}: {stored}");
+        } else if value.starts_with('<') {
             anyhow::ensure!(stored.contains("Example"), "{path:?}: {stored}");
         } else {
             anyhow::ensure!(stored == value, "{path:?}: {stored}");
@@ -463,17 +541,13 @@ fn round_trip(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -
 
 #[test]
 fn every_measured_form_slot_round_trips_in_native_order() -> Result<()> {
-    let data: serde_json::Value = serde_json::from_str(include_str!(
-        "../../ibcmd-schema/data/form-oracle-slots-8.3.27.2214.json"
-    ))?;
     let mut failures = Vec::new();
     let mut properties = 0;
     let mut cases = 0;
-    for (tag, entries) in data["controls"].as_object().unwrap() {
-        for (name, raw) in entries.as_object().unwrap() {
+    for (tag, entries) in Build::V827.controls() {
+        for (name, spec) in entries {
             properties += 1;
-            let spec = form_slots::property(tag, name).unwrap();
-            for value in probes(name, spec, raw) {
+            for value in probes(name, spec) {
                 cases += 1;
                 if let Err(error) = round_trip(tag, name, value, spec) {
                     failures.push(format!("{tag}.{name}={value}: {error:#}"));
@@ -500,6 +574,247 @@ fn every_measured_form_slot_round_trips_in_native_order() -> Result<()> {
     Ok(())
 }
 
+fn modern_xml(tag: &str, name: &str, property: &str, dialect: &str) -> String {
+    form(tag, name, property)
+        .replace("2.20", dialect)
+        .replace(
+            "xmlns:web=",
+            r#"xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:web="#,
+        )
+        .replace("<CheckBoxType>Auto</CheckBoxType>", "")
+}
+
+fn modern_export(parsed: &ParsedFormBodyBlob, dialect: &str) -> Result<String> {
+    let (base, facts) = ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(parsed)?;
+    let (xml, assets) = crate::form::xml_2_21_writer::apply_form_facts_for_dialect(
+        export(&base)?,
+        &facts,
+        &BTreeMap::new(),
+        None,
+        true,
+        dialect == "2.21",
+    )?;
+    anyhow::ensure!(assets.is_empty(), "unexpected inline resource");
+    Ok(xml)
+}
+
+fn modern_round_trip(
+    dialect: &str,
+    tag: &str,
+    name: &str,
+    value: &str,
+    spec: &form_slots::Property,
+) -> Result<()> {
+    let mut input = element(name, value);
+    let canonical = match spec.replacement.get(value) {
+        Some(replacement) => replacement.as_deref(),
+        None => Some(value),
+    };
+    let mut expected = canonical
+        .filter(|v| spec.non_default(v))
+        .map(|v| element(name, v))
+        .unwrap_or_default();
+    match (tag, name, value) {
+        ("Table", "RowPictureDataPath", _) => expected.push_str(r#"<RowFilter xsi:nil="true"/>"#),
+        (_, "EditMode", "Auto") => expected.push_str("<AutoEditMode>true</AutoEditMode>"),
+        (_, "OnMainServerUnavalableBehavior", _) if tag.ends_with("Field") => {
+            expected = expected.repeat(3);
+        }
+        (_, "CellHyperlinkRepresentation", "DontShow") => {
+            // The isolated contrast holds the display variant fixed.
+            let companion = element("CellHyperlinkDisplayVariant", "Always");
+            input.push_str(&companion);
+            expected.push_str(&companion);
+        }
+        _ => {}
+    }
+    let source = if tag == "CheckBoxField" && name == "CheckBoxType" {
+        form(tag, name, &input).replace("2.20", dialect)
+    } else {
+        modern_xml(tag, name, &input, dialect)
+    };
+    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    let parsed = parse_form_body_plain(&body)?;
+    let layout = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+    anyhow::ensure!(layout.starts_with("{59,"), "expected a modern root");
+    check_storage(&layout, tag, name, value, spec)?;
+    let xml = modern_export(&parsed, dialect)?;
+    let actual = projection(&xml, tag, name)?;
+    let expected = projection(&modern_xml(tag, name, &expected, dialect), tag, name)?;
+    anyhow::ensure!(actual == expected, "expected {expected:?}, got {actual:?}");
+    Ok(())
+}
+
+#[test]
+fn both_modern_sweeps_round_trip_storage_and_ordered_xml() {
+    let mut failures = Vec::new();
+    for (build, dialect, count, cases) in [
+        (Build::V851, "2.21", 1581, 4611),
+        (Build::V854, "2.22", 1583, 4619),
+    ] {
+        let mut properties = 0;
+        let mut probes = 0;
+        for (tag, entries) in build.controls() {
+            for (name, spec) in entries {
+                properties += 1;
+                for value in modern_probes(tag, name, spec) {
+                    probes += 1;
+                    if let Err(error) = modern_round_trip(dialect, tag, name, &value, spec) {
+                        failures.push(format!("{dialect} {tag}.{name}={value}: {error:#}"));
+                    }
+                }
+            }
+        }
+        assert_eq!((properties, probes), (count, cases), "{dialect}");
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn modern_field_companions_and_duplicate_behavior_are_exact() -> Result<()> {
+    let behavior = "OnMainServerUnavalableBehavior";
+    let server = element(behavior, "MakeDisable");
+    let joint = [
+        element("CellHyperlink", "true"),
+        element("CellHyperlinkRepresentation", "Show"),
+        element("CellHyperlinkDisplayVariant", "Always"),
+    ]
+    .concat();
+    for dialect in ["2.21", "2.22"] {
+        for &tag in crate::form::xml_2_21_writer::FIELD_TAGS {
+            for (name, properties) in [
+                (behavior, server.repeat(3)),
+                ("CellHyperlink", joint.clone()),
+                (
+                    "EditMode",
+                    element("EditMode", "EnterOnInput") + &element("AutoEditMode", "true"),
+                ),
+            ] {
+                let xml = modern_xml(tag, name, &properties, dialect);
+                let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+                let actual = modern_export(&parse_form_body_plain(&body)?, dialect)?;
+                assert_eq!(
+                    projection(&actual, tag, name)?,
+                    projection(&xml, tag, name)?,
+                    "{dialect} {tag}.{name}"
+                );
+            }
+            for invalid in [
+                server.repeat(2),
+                server
+                    .repeat(3)
+                    .replacen("MakeDisable", "DontChangeBehavior", 1),
+            ] {
+                let xml = modern_xml(tag, behavior, &invalid, dialect);
+                assert!(
+                    compile_native_form_body_through(xml.as_bytes(), None, None, None).is_err()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn modern_default_button_and_command_bar_keep_their_companions() -> Result<()> {
+    for dialect in ["2.21", "2.22"] {
+        let button = modern_xml(
+            "Button",
+            "DefaultButton",
+            "<DefaultButton>true</DefaultButton>",
+            dialect,
+        )
+        .replace(
+            TIP,
+            &format!("<ButtonImportance>Main</ButtonImportance>{TIP}"),
+        );
+        let body = compile_native_form_body_through(button.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        let layout = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+        let record = only_child(&layout)?;
+        assert_eq!(at(record, &[11])?, "1");
+        assert_eq!(at(record, &[57])?, "0");
+        let actual = modern_export(&parsed, dialect)?;
+        assert_eq!(
+            projection(&actual, "Button", "DefaultButton")?,
+            projection(&button, "Button", "DefaultButton")?
+        );
+        for (location, shown) in [("None", "false"), ("Top", "true"), ("Bottom", "true")] {
+            let name = "CommandBarLocation";
+            let pair = element(name, location) + &element("ShowCommandBar", shown);
+            let source = modern_xml("Form", name, &pair, dialect);
+            let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+            let actual = modern_export(&parse_form_body_plain(&body)?, dialect)?;
+            assert_eq!(
+                projection(&actual, "Form", name)?,
+                projection(&source, "Form", name)?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn modern_picture_alias_follows_the_stored_bag_and_target_dialect() -> Result<()> {
+    for (tag, bag, last, old, new) in [
+        ("PictureDecoration", 18, 14, "6", "8"),
+        ("PictureField", 39, 25, "12", "14"),
+    ] {
+        for (dialect, revision) in [("2.21", old), ("2.22", new)] {
+            let input = element("TextColor", "web:AliceBlue") + &element("PictureColor", "#12AB34");
+            let xml = modern_xml(tag, "TextColor", &input, dialect);
+            let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+            let parsed = parse_form_body_plain(&body)?;
+            let layout = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+            let record = only_child(&layout)?;
+            assert_eq!(at(record, &[bag, 0])?, revision);
+            let (stored, text) = match (dialect, tag) {
+                ("2.21", _) => ("{4,0,{3451666},0}", "#12AB34"),
+                (_, "PictureDecoration") => ("{4,0,{0},0}", "web:AliceBlue"),
+                _ => ("{4,2,{1},2}", "web:AliceBlue"),
+            };
+            assert_eq!(at(record, &[bag, last])?, stored);
+            for target in ["2.21", "2.22"] {
+                let value = if revision == "8" && target == "2.21" {
+                    "#000000"
+                } else {
+                    text
+                };
+                let mut expected = element("TextColor", value);
+                if target == "2.21" {
+                    expected.push_str(&element("PictureColor", value));
+                }
+                let expected = modern_xml(tag, "TextColor", &expected, target);
+                let actual = modern_export(&parsed, target)?;
+                assert_eq!(
+                    projection(&actual, tag, "TextColor")?,
+                    projection(&expected, tag, "TextColor")?
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn modern_sweeps_refuse_unknown_values_and_the_rejected_row_action() {
+    for dialect in ["2.21", "2.22"] {
+        for (tag, name, value) in [
+            ("Table", "RowActionsShowType", "ShowAlways"),
+            ("Button", "PictureLocation", "Unknown"),
+            ("InputField", "TimeChoiceMode", "Unknown"),
+        ] {
+            let xml = modern_xml(tag, name, &element(name, value), dialect);
+            assert!(compile_native_form_body_through(xml.as_bytes(), None, None, None).is_err());
+        }
+    }
+}
+
 #[test]
 fn bound_group_header_and_period_footer_use_the_declared_attribute() -> Result<()> {
     for (tag, name, path) in [
@@ -516,6 +831,9 @@ fn bound_group_header_and_period_footer_use_the_declared_attribute() -> Result<(
             replacement: BTreeMap::new(),
         };
         round_trip(tag, name, "Rows", &spec)?;
+        for dialect in ["2.21", "2.22"] {
+            modern_round_trip(dialect, tag, name, "Rows", &spec)?;
+        }
         for bad in [
             element(name, "Missing"),
             element(name, "Rows.Icon"),
