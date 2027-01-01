@@ -4969,6 +4969,92 @@ impl FormFieldSchema {
         matches!(tag, "InputField" | "LabelField")
     }
 
+    pub const TEXT_DOCUMENT_XML_TAG: &'static str = "TextDocumentField";
+
+    /// The short text editor template stores dimensions directly. Event
+    /// name/handler pairs may follow its 43 fixed members.
+    pub const TEXT_DOCUMENT_TEMPLATE_SIZE_SLOTS: [usize; 2] = [22, 23];
+
+    pub fn compact_document_size_slots(fields: &[&str]) -> Option<[usize; 2]> {
+        let events = fields.get(43..)?;
+        if fields[0] != "48"
+            || Self::item_tag_from_discriminator(fields[5]) != Some(Self::TEXT_DOCUMENT_XML_TAG)
+            || fields[Self::OPTIONS_BASE_SLOT] != "0"
+            || !events.len().is_multiple_of(2)
+            || !events.iter().all(|value| value.starts_with('"'))
+        {
+            return None;
+        }
+        Some(Self::TEXT_DOCUMENT_TEMPLATE_SIZE_SLOTS)
+    }
+
+    /// The 8.3.27.2214 isolated field probes place Width and Height in
+    /// options 1 and 2 for these controls. InputField has its own layout.
+    pub fn has_document_dimensions(tag: &str) -> bool {
+        matches!(
+            tag,
+            "SpreadSheetDocumentField"
+                | "TextDocumentField"
+                | "FormattedDocumentField"
+                | "HTMLDocumentField"
+                | "PDFDocumentField"
+                | "ChartField"
+                | "GanttChartField"
+                | "PlannerField"
+                | "DendrogramField"
+                | "GraphicalSchemaField"
+                | "GeographicalSchemaField"
+                | "CalendarField"
+                | "ProgressBarField"
+                | "TrackBarField"
+        )
+    }
+
+    pub fn document_options_slot(fields: &[&str], tag: &str) -> Option<usize> {
+        let offset = usize::from(fields.get(5)?.starts_with('{'));
+        FormFieldTitleLocationSchema::from_raw_layout(
+            fields.first()?,
+            fields.len(),
+            tag,
+            offset,
+            fields.get(5 + offset).copied(),
+        )?;
+        Some(Self::OPTIONS_BASE_SLOT + offset)
+    }
+
+    /// Validate against the template writer's measured layouts after removing
+    /// the 8.5 extensions. The caller reads dimensions through the slot table.
+    pub fn document_options<'a>(
+        fields: &[&str],
+        tag: &str,
+        mut options: Vec<&'a str>,
+    ) -> Option<Vec<&'a str>> {
+        if !Self::has_document_dimensions(tag) {
+            return None;
+        }
+        let offset = Self::document_options_slot(fields, tag)? - Self::OPTIONS_BASE_SLOT;
+        let kind = *fields.get(5 + offset)?;
+        let mut normalized;
+        let fields = if fields[0] == "48" {
+            let spec = ibcmd_format_schema::form::item_revision_from_8_5_1(fields[0])?;
+            let count = fields.len().checked_sub(spec.v8_5_1_tail_len)?;
+            let (revision, tail) = ibcmd_format_schema::form::down_bag_revision(
+                spec.v8_3_rev,
+                kind,
+                options.first()?,
+                options.len(),
+            )?;
+            options.truncate(options.len().checked_sub(tail)?);
+            *options.first_mut()? = revision;
+            normalized = fields[..count].to_vec();
+            *normalized.first_mut()? = spec.v8_3_rev;
+            normalized.as_slice()
+        } else {
+            fields
+        };
+        Self::overlay_options(fields, tag, &options).then_some(options)
+    }
+
     pub const OPTIONS_BASE_SLOT: usize = 39;
     pub const CALENDAR_NAVIGATION_XML_TAG: &'static str = "CalendarNavigation";
     pub const ENABLE_START_DRAG_XML_TAG: &'static str = "EnableStartDrag";
