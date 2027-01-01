@@ -4961,7 +4961,17 @@ impl FormFieldSchema {
     }
 
     pub fn direct_services(tag: &str, header: &[&str], full_len: usize) -> &'static [&'static str] {
-        if tag == "PDFDocumentField" && header.last().is_some_and(|v| v.trim() != "1") {
+        let offset = usize::from(
+            header
+                .get(Self::KIND)
+                .is_some_and(|s| s.trim().starts_with('{')),
+        );
+        if tag == "PDFDocumentField"
+            && (header.len() == full_len
+                || header
+                    .get(Self::PDF_VIEW_COUNT + offset)
+                    .is_some_and(|count| count.trim() == "1"))
+        {
             &["ContextMenu", "ViewStatusAddition"]
         } else if header.len() != full_len || tag == "GanttChartField" {
             &["ContextMenu", "Table"]
@@ -12763,6 +12773,31 @@ pub fn form_record_has_zero_marker(marker: &str) -> bool {
 #[cfg(test)]
 mod form_observer_shared_schema_tests {
     use super::*;
+    #[test]
+    fn pdf_selects_the_view_when_both_services_are_present_in_the_legacy_header() {
+        for prefix in [false, true] {
+            let mut fields = vec!["0"; FormFieldSchema::PDF_VIEW_COUNT];
+            fields[0] = "37";
+            fields[FormFieldSchema::KIND] = "20";
+            if prefix {
+                fields.insert(FormFieldSchema::KIND, "{0}");
+            }
+            for (tail, service) in [
+                (&["1", "{5,0}", "1", "{55,0}"][..], "ViewStatusAddition"),
+                (&["0", "1", "{55,0}"][..], "Table"),
+            ] {
+                let mut record = fields.clone();
+                record.extend_from_slice(tail);
+                let header = FormFieldSchema::header_without_table(&record);
+                assert_eq!(header.len() + 1, record.len());
+                assert_eq!(
+                    FormFieldSchema::direct_services("PDFDocumentField", header, record.len()),
+                    &["ContextMenu", service]
+                );
+            }
+        }
+    }
+
     #[test]
     fn query_properties_and_envelopes_preserve_exact_lexical_rules() {
         assert_eq!(
