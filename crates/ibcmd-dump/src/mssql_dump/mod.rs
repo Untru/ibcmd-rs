@@ -1647,6 +1647,10 @@ fn dump_config_with_options(
              was given none"
         );
     }
+    // Check before opening the journal, including runs that only write a manifest.
+    if args.overwrite && hooks.sink.is_none() {
+        ibcmd_xml::source_tree::check_overwrite(&args.output_dir)?;
+    }
     let password_marker = if args.sql_user.is_none() {
         password_source_marker(PASSWORD_SOURCE_NONE)
     } else if args.sql_pwd.as_ref().is_some_and(|value| !value.is_empty()) {
@@ -15786,6 +15790,9 @@ fn prepare_output_dir(path: &Path, overwrite: bool) -> Result<()> {
             );
         }
         if overwrite {
+            // Conversion may have taken time since preflight. Never clear
+            // the only recovery copy left by an interrupted CF publication.
+            ibcmd_xml::source_tree::check_overwrite(path)?;
             clear_directory(path)?;
         }
     } else {

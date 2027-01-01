@@ -575,6 +575,67 @@ fn linked_object_output_is_rejected_without_writing_outside_destination() {
     assert!(tree(&outside).is_empty());
 }
 
+#[test]
+fn interrupted_cf_overwrite_protects_recovery_files_from_other_exporters() {
+    use ibcmd_xml::source_tree::{OVERWRITE_PENDING, OVERWRITE_RECOVERY};
+
+    let (root, db) = lab("interrupted-overwrite");
+    let out = root.join("out");
+    let scratch = format!(".ibcmd-export-{}", uuid::Uuid::new_v4());
+    let old = out.join(&scratch).join("old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("Configuration.xml"), b"only original").unwrap();
+    fs::write(out.join(OVERWRITE_PENDING), format!("pending\n{scratch}\n")).unwrap();
+    fs::write(out.join("Configuration.xml"), b"partly published").unwrap();
+    let before = tree(&out);
+    let refused = |output: Output| {
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{error}");
+        assert!(error.contains(OVERWRITE_PENDING), "{error}");
+        assert!(error.contains(OVERWRITE_RECOVERY), "{error}");
+        assert_eq!(tree(&out), before);
+    };
+    refused(run(
+        &db,
+        &["objects"],
+        &[opt("out", &out), "CommonModule.ФайловаяБазаПроверка".into()],
+    ));
+    refused(run(&db, &["info"], &[opt("out", &out)]));
+    refused(run(
+        &db,
+        &["status"],
+        &[
+            opt("base", &fixture().join("tiny-xml/ConfigDumpInfo.xml")),
+            opt("out", &out.join("status.txt")),
+        ],
+    ));
+    refused(run(
+        &db,
+        &["objects", "--archive"],
+        &[
+            opt("out", &out.join("objects.zip")),
+            "CommonModule.ФайловаяБазаПроверка".into(),
+        ],
+    ));
+    refused(
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["mssql-dump-config", "--file-infobase"])
+            .arg(&db)
+            .args([
+                "--main-configuration",
+                "--platform=8.5.1",
+                "--extract-metadata-xml",
+                "--extract-module-text",
+                "--no-binary-rows",
+                "--overwrite",
+                "-o",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap(),
+    );
+}
+
 fn custom_configuration_export(db: &Path, out: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["mssql-dump-config", "--file-infobase"])
