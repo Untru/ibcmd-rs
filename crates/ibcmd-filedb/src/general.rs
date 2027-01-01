@@ -264,7 +264,11 @@ fn valid_timestamp(bytes: &[u8; 7]) -> bool {
         && values[6] < 60
 }
 
-fn decode(field: &Field, bytes: &[u8], blobs: &[u8], pager: &mut Pager<'_>) -> Result<Cell> {
+fn decode(
+    field: &Field,
+    bytes: &[u8],
+    read_blob: impl FnOnce(u32, u64) -> Result<Vec<u8>>,
+) -> Result<Cell> {
     let bytes = if field.nullable {
         match bytes[0] {
             0 => return Ok(Null),
@@ -301,9 +305,7 @@ fn decode(field: &Field, bytes: &[u8], blobs: &[u8], pager: &mut Pager<'_>) -> R
         FieldKind::Image | FieldKind::Text => {
             let start = u32::from_le_bytes(bytes[..4].try_into().unwrap());
             let size = u32::from_le_bytes(bytes[4..].try_into().unwrap());
-            let bytes = blob::read_chain_checked(blobs, start, Some(u64::from(size)), &|| {
-                pager.check_read()
-            })?;
+            let bytes = read_blob(start, u64::from(size))?;
             if field.kind == FieldKind::Image {
                 Binary(bytes)
             } else {
@@ -311,6 +313,98 @@ fn decode(field: &Field, bytes: &[u8], blobs: &[u8], pager: &mut Pager<'_>) -> R
             }
         }
     })
+}
+
+fn record_binary_bytes(table: &Table, offsets: &[(usize, usize)], record: &[u8]) -> Result<u64> {
+    table
+        .fields
+        .iter()
+        .zip(offsets)
+        .filter(|(field, _)| matches!(field.kind, FieldKind::Image | FieldKind::Text))
+        .try_fold(0u64, |sum, (field, &(at, _))| {
+            if field.nullable && record[at] == 0 {
+                return Ok(sum);
+            }
+            let at = at + usize::from(field.nullable);
+            sum.checked_add(u64::from(u32::from_le_bytes(
+                record[at + 4..at + 8].try_into().unwrap(),
+            )))
+            .ok_or_else(|| corrupt("binary length overflow"))
+        })
+}
+
+/// An empty prefix probes for any live key without reading the record.
+pub(crate) fn indexed_number(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    columns: &[&str],
+    prefix: &[u8],
+) -> Result<Option<u32>> {
+    validate_table(table)?;
+    let (slot, definition) = table
+        .indexes
+        .iter()
+        .enumerate()
+        .find(|(_, index)| {
+            index
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .eq(columns.iter().copied())
+        })
+        .ok_or_else(|| corrupt(format!("{}: missing index on {columns:?}", table.name)))?;
+    let width = index_width(table, definition)?;
+    index::lookup(pager, table.index_page, slot, width, prefix)
+}
+
+/// Read one small service record and only its own blob chain. The caller
+/// checks the indexed fields against the decoded values before using them.
+pub(crate) fn indexed_record<'a>(
+    pager: &mut Pager<'_>,
+    table: &'a Table,
+    columns: &[&str],
+    prefix: &[u8],
+    max_bytes: u64,
+) -> Result<Option<std::collections::BTreeMap<&'a str, Cell>>> {
+    let Some(number) = indexed_number(pager, table, columns, prefix)? else {
+        return Ok(None);
+    };
+    record_at(pager, table, number, max_bytes).map(Some)
+}
+
+/// Read a bounded service record identified by an index or a header scan.
+pub(crate) fn record_at<'a>(
+    pager: &mut Pager<'_>,
+    table: &'a Table,
+    number: u32,
+    max_bytes: u64,
+) -> Result<std::collections::BTreeMap<&'a str, Cell>> {
+    let records = Object::open(pager, table.records_page)?;
+    let size = table.record_size();
+    if number == 0 || size as u64 > max_bytes || !records.len.is_multiple_of(size as u64) {
+        return Err(corrupt("invalid indexed record extent"));
+    }
+    pager.materialize_object(size as u64)?;
+    let mut record = vec![0; size];
+    records.read_at(pager, u64::from(number) * size as u64, &mut record)?;
+    if record[0] != 0 {
+        return Err(corrupt("index points at a free record"));
+    }
+    let offsets = layout(table);
+    let bytes = record_binary_bytes(table, &offsets, &record)?;
+    if bytes > max_bytes {
+        return Err(corrupt("oversized service row"));
+    }
+    pager.materialize_record(bytes)?;
+    let mut row = std::collections::BTreeMap::new();
+    for (field, (at, len)) in table.fields.iter().zip(offsets) {
+        let cell = decode(field, &record[at..at + len], |start, bytes| {
+            let object = Object::open(pager, table.blob_page)?;
+            blob::read_object_chain(&object, pager, start, bytes)
+        })?;
+        row.insert(field.name.as_str(), cell);
+    }
+    Ok(row)
 }
 
 pub(crate) fn read(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<Row>> {
@@ -377,27 +471,16 @@ fn read_numbered(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<(u32, Row)>
             0 => {}
             _ => return Err(corrupt("invalid record free flag")),
         }
-        let binary_bytes = table
-            .fields
-            .iter()
-            .zip(&offsets)
-            .filter(|(field, _)| matches!(field.kind, FieldKind::Image | FieldKind::Text))
-            .try_fold(0u64, |sum, (field, &(at, _))| {
-                if field.nullable && record[at] == 0 {
-                    return Ok(sum);
-                }
-                let at = at + usize::from(field.nullable);
-                sum.checked_add(u64::from(u32::from_le_bytes(
-                    record[at + 4..at + 8].try_into().unwrap(),
-                )))
-                .ok_or_else(|| corrupt("binary length overflow"))
-            })?;
-        pager.materialize_record(binary_bytes)?;
+        pager.materialize_record(record_binary_bytes(table, &offsets, record)?)?;
         let row = table
             .fields
             .iter()
             .zip(&offsets)
-            .map(|(field, &(at, n))| decode(field, &record[at..at + n], &blobs, pager))
+            .map(|(field, &(at, n))| {
+                decode(field, &record[at..at + n], |start, size| {
+                    blob::read_chain_checked(&blobs, start, Some(size), &|| pager.check_read())
+                })
+            })
             .collect::<Result<_>>()?;
         rows.push((
             u32::try_from(number).map_err(|_| corrupt("record number exceeds native width"))?,

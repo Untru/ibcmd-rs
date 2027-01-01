@@ -106,6 +106,8 @@ mod tests {
             ("8.3.27.2214", InfobaseConfigSourceVersion::V2_20),
             ("8.5.1", InfobaseConfigSourceVersion::V2_21),
             ("8.5.1.1150", InfobaseConfigSourceVersion::V2_21),
+            ("8.5.1.1621", InfobaseConfigSourceVersion::V2_21),
+            ("8.5.4.2145", InfobaseConfigSourceVersion::V2_22),
         ] {
             let args = dump_config(&["--platform", platform]);
             assert_eq!(args.source_version, xml, "{platform}");

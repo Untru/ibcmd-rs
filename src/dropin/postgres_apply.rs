@@ -53,6 +53,7 @@ pub(super) fn require_unmanaged_main(common: &Common) -> Result<()> {
         "PostgreSQL apply поддерживает только основную конфигурацию через прямое разрешённое подключение к СУБД; параметры входа в информационную базу и управляемого сеанса не реализованы"
     );
     if let Some(platform) = common.platform {
+        crate::platform::require_apply_profile(platform)?;
         ensure!(
             matches!(platform.release(), [8, 3, 27] | [8, 5, 1]),
             "PostgreSQL apply profile is not represented for {platform}"
@@ -141,7 +142,7 @@ fn execute_common(
     created_profile: Option<BootstrapProfile>,
     expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
 ) -> Result<Report> {
-    let config = resolve_for(common, PlatformNeed::Publish)?;
+    let config = resolve_for(common, PlatformNeed::Apply)?;
     let target = config
         .postgres()?
         .ok_or_else(|| anyhow::anyhow!("PostgreSQL backend required"))?;

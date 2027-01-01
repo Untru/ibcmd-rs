@@ -2715,11 +2715,18 @@ mod tests {
             request.common.platform.map(|platform| platform.display()),
             Some("8.3.27.2214")
         );
+        for build in ["8.5.1.1621", "8.5.4.2145"] {
+            let request = import(&["config", "import", "--platform", build, "tree"]);
+            assert_eq!(request.common.platform.unwrap().display(), build);
+            let request = export(&["config", "export", "--platform", build, "out"]);
+            assert_eq!(request.common.platform.unwrap().display(), build);
+        }
         match parse(&["config", "export", "--platform=8.4", "out"]) {
             Err(Refusal::InvalidValue { option, value }) => {
                 assert_eq!(option, "--platform");
                 assert!(value.starts_with("8.4 (известные версии: "), "{value}");
-                assert!(value.contains("8.5.1"), "{value}");
+                assert!(value.contains("8.5.1.1621"), "{value}");
+                assert!(value.contains("8.5.4.2145"), "{value}");
             }
             other => panic!("{other:?}"),
         }
