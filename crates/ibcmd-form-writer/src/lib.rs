@@ -1297,7 +1297,7 @@ fn pack_form_template(
                 &properties.events,
                 properties.events_present,
                 "Form",
-                &form_main_attribute_class(&properties),
+                &form_main_attribute_class(properties),
             )
             .context("failed to patch Form layout events")?;
             patch_form_layout_child_items(
@@ -8328,9 +8328,19 @@ fn missing_service(reason: &str) -> anyhow::Error {
     anyhow::Error::msg(MissingFormService(format!("{reason} is not measured")))
 }
 
-/// An omitted service permits a template only if the original tree also fits it.
+/// Only missing services on the original compact source permit a fallback attempt.
 pub fn permits_compact_form_fallback(xml: &[u8], refusal: &anyhow::Error) -> bool {
     refusal.is::<MissingFormService>() && form::load_8_5_1::is_compact_source_form(xml)
+}
+
+/// Keep the native refusal if the compact writer cannot supply the defaults.
+pub fn check_compact_form_fallback(xml: &[u8], refusal: anyhow::Error) -> Result<()> {
+    if !permits_compact_form_fallback(xml, &refusal) {
+        return Err(refusal);
+    }
+    parse_compact_form(xml)
+        .map(|_| ())
+        .with_context(|| format!("native form writer refused the form: {refusal:#}"))
 }
 
 /// Create an ordinary 2.22 form with no stored row or inherited bindings.
@@ -8381,7 +8391,9 @@ fn set_compact_group_defaults(items: &mut [FormXmlChildItem], xml_2_20: bool) ->
         if ibcmd_form_schema::is_form_usual_group(&item.tag) && item.group.is_none() {
             anyhow::ensure!(
                 xml_2_20,
-                "the compact writer can encode UsualGroup without Group only in XML 2.20"
+                "the compact writer supports the default UsualGroup layout only in XML 2.20. \
+                 For XML 2.21 or 2.22, restore the form's AutoCommandBar and each field's \
+                 ContextMenu and ExtendedTooltip so the native writer can store the Auto layout"
             );
             item.group = Some(FormXmlGroup::HorizontalIfPossible);
         }
@@ -8390,11 +8402,7 @@ fn set_compact_group_defaults(items: &mut [FormXmlChildItem], xml_2_20: bool) ->
     Ok(())
 }
 
-fn pack_compact_form(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-) -> Result<PackedRawDeflatedBlob> {
+fn parse_compact_form(form_xml: &[u8]) -> Result<FormXmlBodyProperties> {
     validate_form_xml_document(form_xml)?;
     let mut properties = adopted_form::parse_template_form(form_xml)?;
     let xml_2_20 = form::load_8_5_1::form_root_declares_version(form_xml, "2.20");
@@ -8402,6 +8410,15 @@ fn pack_compact_form(
     if let Some(bar) = &mut properties.auto_command_bar {
         set_compact_group_defaults(&mut bar.child_items, xml_2_20)?;
     }
+    Ok(properties)
+}
+
+fn pack_compact_form(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+) -> Result<PackedRawDeflatedBlob> {
+    let properties = parse_compact_form(form_xml)?;
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
     if !blockers.is_empty() {
         return Err(anyhow!(
@@ -25658,6 +25675,18 @@ pub fn form_body_base_free_blockers_with_resolver(
     }
     if writes_8_5_layout(form_xml) {
         let xml = std::str::from_utf8(form_xml).context("8.5 Form.xml is not valid UTF-8")?;
+        // Projection changes the dialect and therefore the omitted Group default.
+        // Some service elements can be implicit, so let the native writer decide
+        // whether this form actually needs the compact fallback.
+        let compact = form::load_8_5_1::is_compact_source_form(form_xml);
+        if compact
+            && let Err(reason) = parse_compact_form(form_xml)
+            && let Err(native) = compile_native_form_body_through(form_xml, None, None, None)
+        {
+            return Ok(vec![format!(
+                "native form writer refused the form: {native:#}. {reason:#}"
+            )]);
+        }
         // Read without a configuration: what needs one (a style colour, a
         // common picture) is a blocker of this model, not an error.
         match form::load_8_5_1::down_convert_xml_2_21_form(xml, None, None) {
@@ -25671,7 +25700,7 @@ pub fn form_body_base_free_blockers_with_resolver(
             }
             // A self-closing table cannot receive projected child elements.
             // Check its original source against the template below.
-            Err(_) if form::load_8_5_1::is_compact_source_form(form_xml) => {}
+            Err(_) if compact => {}
             Err(error) => {
                 return Ok(vec![format!(
                     "cannot project the 8.5 form to 8.3.27: {error:#}"

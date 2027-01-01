@@ -2411,7 +2411,7 @@ fn metadata_body_bootstrap_rows(
                 };
                 // A form the readiness model cannot read is a blocker of that
                 // form, not a reason to abandon the whole report.
-                let blockers = form_body_base_free_blockers_for_paths(&form_path, &module_path)
+                let blockers = form_body_base_free_blockers_for_paths(&form_path, &module_path, xml)
                     .unwrap_or_else(|error| {
                         vec![format!(
                             "Form body base-free blockers could not be audited: {error:#}"
@@ -2828,8 +2828,12 @@ fn command_interface_bootstrap_row(
     )]
 }
 
-fn form_body_base_free_blocker_reason(form_path: &Path, module_path: &Path) -> Result<String> {
-    let blockers = form_body_base_free_blockers_for_paths(form_path, module_path)?;
+fn form_body_base_free_blocker_reason(
+    form_path: &Path,
+    module_path: &Path,
+    descriptor: &[u8],
+) -> Result<String> {
+    let blockers = form_body_base_free_blockers_for_paths(form_path, module_path, descriptor)?;
     Ok(format!(
         "Form body requires active base blob: {}",
         blockers.join("; ")
@@ -2839,6 +2843,7 @@ fn form_body_base_free_blocker_reason(form_path: &Path, module_path: &Path) -> R
 fn form_body_base_free_blockers_for_paths(
     form_path: &Path,
     module_path: &Path,
+    descriptor: &[u8],
 ) -> Result<Vec<String>> {
     let form_xml = if form_path.exists() {
         fs::read(form_path)
@@ -2846,6 +2851,10 @@ fn form_body_base_free_blockers_for_paths(
     } else {
         Vec::new()
     };
+    let form_xml = ibcmd_form_writer::form::load_8_5_1::form_with_descriptor_version(
+        &form_xml,
+        source_xml_version_from_bytes(descriptor)?.as_deref(),
+    )?;
     let has_module_text = module_path.exists();
     let form_item_asset_files =
         count_form_item_asset_files(&form_path.with_extension("").join("Items"))?;
@@ -7466,13 +7475,16 @@ fn prepare_form_body_row(
                 }
                 if base.is_none()
                     && ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml)
-                    && (descriptor_adopted
-                        || inherited_form.is_some()
-                        || !ibcmd_form_writer::permits_compact_form_fallback(&form_xml, &error))
                 {
-                    return Err(error).with_context(|| {
+                    let fallback = if descriptor_adopted || inherited_form.is_some() {
+                        Err(error)
+                    } else {
+                        ibcmd_form_writer::check_compact_form_fallback(&form_xml, error)
+                    };
+                    fallback.with_context(|| {
                         format!("failed to compile 2.21 form {}", form_path.display())
-                    });
+                    })?;
+                    return Ok(None);
                 }
                 if error
                     .downcast_ref::<ibcmd_form_writer::StoredFormRootAdmissionError>()
@@ -7556,7 +7568,7 @@ fn prepare_form_body_row(
         };
         bail!("{BASE_FREE_MISSING_ROW} {body_id}: the native form writer refuses it: {refusal}");
     }
-    let reason = form_body_base_free_blocker_reason(&form_path, &module_path)?;
+    let reason = form_body_base_free_blocker_reason(&form_path, &module_path, descriptor)?;
     let provenance = if source_listing::exists(&form_path) {
         &form_path
     } else {
@@ -12500,6 +12512,70 @@ mod tests {
                 assert_eq!(&rows[0].blob, expected, "{version}");
             } else {
                 original = Some(rows[0].blob.clone());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_group_readiness_matches_staging() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("compact-group-readiness");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        let descriptor = br#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><CommonForm uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
+        fs::write(&metadata, descriptor)?;
+        let bar = r#"<AutoCommandBar name="Bar" id="-1"/>"#;
+        for (version, services, ready) in [
+            ("", "", false),
+            (r#" version="2.21""#, "", false),
+            (r#" version="2.20""#, "", true),
+            ("", bar, true),
+        ] {
+            fs::write(
+                &form,
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"{version}>{services}<ChildItems><UsualGroup name="Section" id="1"/></ChildItems></Form>"#
+                ),
+            )?;
+            let report = super::source_bootstrap_readiness_report(
+                &root,
+                std::slice::from_ref(&metadata),
+                &[],
+            )?;
+            let row = report
+                .rows
+                .iter()
+                .find(|r| r.row_kind == "form_body")
+                .unwrap();
+            let staged = super::prepare_form_body_row(
+                &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+                "",
+                &metadata,
+                descriptor,
+                &super::parse_simple_metadata_xml_properties(descriptor)?,
+                None,
+                &super::mssql_compile_axes_from_metadata_xml(descriptor)?,
+                None,
+            );
+            if ready {
+                assert_eq!(row.generation, "can_generate_without_base_blob");
+                assert!(!row.current_staging_fetches_base_blob);
+                assert_eq!(staged?.len(), 1);
+                continue;
+            }
+            assert_eq!(row.generation, "requires_base_blob");
+            assert!(row.current_staging_fetches_base_blob);
+            let reason = format!("{:#}", staged.unwrap_err());
+            assert!(reason.contains("no auto command bar"), "{reason}");
+            for detail in [
+                "UsualGroup",
+                "AutoCommandBar",
+                "ContextMenu",
+                "ExtendedTooltip",
+            ] {
+                assert!(reason.contains(detail), "{reason}");
+                assert!(row.reason.contains(detail), "{}", row.reason);
             }
         }
         Ok(())

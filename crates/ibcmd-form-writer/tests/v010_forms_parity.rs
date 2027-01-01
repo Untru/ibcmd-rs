@@ -1369,16 +1369,33 @@ mod compact_forms {
     }
 
     #[test]
-    fn compact_group_cannot_default_to_vertical_on_85() {
+    fn compact_group_cannot_default_to_vertical_on_85() -> Result<()> {
         for content in [
             r#"<ChildItems><UsualGroup name="Section" id="1"/></ChildItems>"#,
             r#"<ChildItems><UsualGroup name="Section" id="1"><Behavior>Usual</Behavior></UsualGroup></ChildItems>"#,
+            r#"<AutoCommandBar name="Bar" id="-1"/><ChildItems><UsualGroup name="Section" id="1"><ChildItems><InputField name="Entry" id="2"/></ChildItems></UsualGroup></ChildItems>"#,
         ] {
             for version in ["2.21", "2.22"] {
                 let error = pack(version, content).unwrap_err();
-                assert!(format!("{error:#}").contains("UsualGroup"), "{error:#}");
+                let reason = format!("{error:#}");
+                let blockers = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+                    xml(version, content).as_bytes(),
+                    true,
+                    0,
+                    true,
+                )?;
+                for detail in [
+                    "UsualGroup",
+                    "AutoCommandBar",
+                    "ContextMenu",
+                    "ExtendedTooltip",
+                ] {
+                    assert!(reason.contains(detail), "{reason}");
+                    assert!(blockers.iter().any(|b| b.contains(detail)), "{blockers:?}");
+                }
             }
         }
+        Ok(())
     }
 
     #[test]
