@@ -18,13 +18,162 @@ use ibcmd_compiler::compiler::bodies::mxl_native::pack_moxel_spreadsheet_blob_fr
 use ibcmd_metadata_blob::parse_simple_metadata_xml_properties;
 use ibcmd_module_blob::pack_module_blob_bytes;
 
+fn index_test_header(tag: &str, id: &str) -> String {
+    use ibcmd_restructure::brace::NIL_UUID;
+
+    let tail = match tag {
+        "2" => "",
+        "3" => ",0",
+        _ => ",0,0,3",
+    };
+    format!(r#"{{{tag},{{1,0,{id}}},"Field",{{0}},"",0,0,{NIL_UUID}{tail}}}"#)
+}
+
 #[test]
-fn dimension_v1_keeps_the_master_flag() {
+fn innermost_walk_keeps_old_wrapper_rules_and_skips_only_direct_v4_headers() {
+    let id = "10000000-1111-4111-8111-111111111111";
+    let innermost = |text: &str| {
+        let marker = text.find(id).unwrap();
+        let (start, end, _) =
+            innermost_metadata_object_fields_around_header(text, marker, id).unwrap();
+        text[start..end].to_owned()
+    };
+    for tag in ["2", "3", "4"] {
+        let header = index_test_header(tag, id);
+        for wrapper in ["1", "3", "2"] {
+            let extra = if wrapper == "2" { ",0,0,0,0,0,0" } else { "" };
+            let text = format!("{{4,{{{wrapper},{header}{extra}}},0}}");
+            assert_eq!(innermost(&text), text);
+        }
+    }
+    for tag in ["0", "2", "4"] {
+        let record = format!("{{{tag},{{1,0,{id}}},0}}");
+        assert_eq!(innermost(&format!("{{27,{record}}}")), record);
+    }
+}
+
+#[test]
+fn unknown_header_tags_require_an_owned_slot() {
+    let id = "10000000-1111-4111-8111-111111111111";
+    let future = index_test_header("94", id);
+    let other = index_test_header("94", "20000000-1111-4111-8111-111111111111");
+    for tag in ["3", "4"] {
+        let header = index_test_header(tag, id);
+        let text = format!(r#"{{1,{{0,{header},"en"}},2,{{9,{future}}},{{27,{{2,{other},0}}}}}}"#);
+        let row = metadata_text_row_from_text(id, text).unwrap();
+        validate_index_header_revisions(&[row]).unwrap();
+    }
+    let text = format!(r#"{{1,{{0,{future},"en"}},0}}"#);
+    let row = metadata_text_row_from_text(id, text).unwrap();
+    assert!(validate_index_header_revisions(&[row]).is_err());
+}
+
+#[test]
+fn task_attribute_without_counted_header_still_reaches_attribute_lookup() {
+    let id = "10000000-1111-4111-8111-111111111111";
+    for tag in ["3", "4"] {
+        let header = index_test_header(tag, id);
+        let child = parse_metadata_header_from_text(&header, id).unwrap();
+        let lookup = |text: &str| {
+            standalone_child_reference(
+                "Task",
+                "Source",
+                text,
+                text.find(&format!("{{1,0,{id}}}")).unwrap(),
+                &child,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+        };
+        let partial = format!("{{27,{{2,{header},0}}}}");
+        // Space before the comma prevents a counted-prefix match.
+        let bare = partial.replace(&format!("{{{tag},"), &format!("{{{tag} ,"));
+        for text in [&partial, &bare] {
+            assert_eq!(lookup(text).as_deref(), Some("Task.Source.Attribute.Field"));
+            assert_eq!(
+                lookup(&format!("{{4,{text}}}")).as_deref(),
+                Some("Task.Source.AddressingAttribute.Field")
+            );
+        }
+    }
+}
+
+#[test]
+fn form_routing_retains_the_stored_header_revision() {
+    use ibcmd_format_schema::basic_form::USE_PURPOSE_CLASS;
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+
+    let id = "10000000-1111-4111-8111-111111111111";
+    let purposes = format!(r##"{{1,{{"#",{USE_PURPOSE_CLASS},1}}}}"##);
+    for (rev, tail, expected) in [
+        (14, ",1", MdHeaderRevision::V3),
+        (15, ",2,1", MdHeaderRevision::V4),
+    ] {
+        let header = index_test_header(expected.tag(), id);
+        let text = format!("{{1,{{{rev},{header},0,1,{purposes}{tail}}},0}}");
+        let offline = offline_context::OfflineFormContextFactory::from_plain_rows(
+            [(id.to_owned(), text.clone())],
+            None,
+        )
+        .unwrap();
+        assert_eq!(offline.form_header_revisions[id], expected);
+        let row = metadata_text_row_from_text(id, text).unwrap();
+        assert_eq!(
+            declared_form_types(&[row])[id],
+            (DeclaredFormType::Managed, Some(expected))
+        );
+    }
+}
+
+#[test]
+fn indexes_read_each_header_revision_in_a_mixed_descriptor() {
+    use ibcmd_restructure::brace::NIL_UUID;
+
+    let owner = "10000000-1111-4111-8111-111111111111";
+    let child = "20000000-1111-4111-8111-111111111111";
+    let header = |tag: &str, id: &str, name: &str, tail: &str| {
+        format!(r#"{{{tag},{{1,0,{id}}},"{name}",{{0}},"",0,0,{NIL_UUID}{tail}}}"#)
+    };
+    let old = header("3", owner, "Source", ",0");
+    let new = header("4", child, "Related", ",0,0,3");
+    let ty = "30000000-1111-4111-8111-111111111111";
+    let types = BTreeMap::from([(ty.to_owned(), "cfg:CatalogRef.Target".to_owned())]);
+    let row = |nested: &str| {
+        let pattern = format!(r##"{{"Pattern",{{"#",{ty}}}}}"##);
+        let body = format!("{{27,{{2,{nested},{pattern}}}}}");
+        let text = format!("{{1,{{33,{old}}},1,{{3,{body}}}}}");
+        metadata_text_row_from_text(owner, text).unwrap()
+    };
+    let rows = [row(&new)];
+    validate_index_header_revisions(&rows).unwrap();
+    let refs = build_metadata_object_reference_index_from_texts(&rows);
+    assert_eq!(refs[child], "Task.Source.Attribute.Related");
+    let fields =
+        build_metadata_field_type_reference_index_from_texts(&rows, &types, &BTreeMap::new());
+    assert_eq!(fields[child], "cfg:CatalogRef.Target");
+    let parsed = parse_information_register_owner_header(&new).unwrap();
+    assert_eq!(parsed.uuid, child);
+    assert!(parse_information_register_owner_header(&new.replace(",0,3}", ",0,9}")).is_none());
+    let future = header("94", child, "Related", ",0,0,3");
+    for nested in [future.clone(), future.replace("{1,0,", "{0,0,")] {
+        let error = validate_index_header_revisions(&[row(&nested)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("94") && error.contains(child), "{error}");
+    }
+    // A reference with no name, synonym and comment is not a header.
+    validate_index_header_revisions(&[row(&format!("{{94,{{1,0,{child}}},0}}"))]).unwrap();
+}
+
+#[test]
+fn dimension_v1_and_v4_keep_the_master_flag() {
     let uuid = "11111111-2222-4222-8222-111111111111";
     let row = r#"{10,{27,{2,{1,{0,0,UUID},"Product",{0},"",0,0},{"Pattern",{"S",100,1}}},0,{0},{0},0,"",0,{"U"},{"U"},0,00000000-0000-0000-0000-000000000000,2,0,{5006,0},{3,0,0},{0,0},0,{0},{"S",""},0,0,0},1,0,0,1,1,1,0}"#.replace("UUID",uuid);
     let master = |text: &str| {
         let child = parse_metadata_header_from_text(text, uuid).unwrap();
-        let marker = text.find("{0,0,").unwrap();
+        let marker = text
+            .find(&format!("{{1,0,{uuid}}}"))
+            .or_else(|| text.find("{0,0,"))?;
         parse_information_register_dimension_payload(
             text,
             marker,
@@ -36,6 +185,11 @@ fn dimension_v1_keeps_the_master_flag() {
             false,
         )
     };
+    let v4 = row.replace("{1,{0,0,", "{4,{1,0,").replace(
+        r#""",0,0},{"Pattern""#,
+        r#""",0,0,00000000-0000-0000-0000-000000000000,0,0,3},{"Pattern""#,
+    );
+    assert_eq!(master(&v4), Some(true));
     assert_eq!(master(&row), Some(true));
     assert_eq!(
         master(&row.replace("},1,0,0,1,1,1,0}", "},0,0,0,1,1,1,0}")),

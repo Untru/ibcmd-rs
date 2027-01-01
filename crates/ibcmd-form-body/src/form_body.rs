@@ -101,6 +101,7 @@ use ibcmd_form_schema::{
     form_text_document_context_menu_child_is_valid, form_tooltip_representation_schema,
     form_tooltip_representation_xml_order,
 };
+use ibcmd_format_schema::md_object::MdHeaderRevision;
 use ibcmd_moxel::{
     format_moxel_spreadsheet_xml, moxel_style_ref_for_uuid, parse_moxel_style_ref_slot,
 };
@@ -189,6 +190,7 @@ pub struct FormExtensionExport {
 /// Immutable dependencies supplied by the source-asset caller for one form.
 /// Form-local indexes deliberately remain inside the parser.
 pub struct FormParseContext<'a> {
+    stored_header_revision: Option<MdHeaderRevision>,
     inherited_bindings: Option<&'a InheritedFormBindingRecords>,
     inherited_binding_types: Option<&'a BTreeMap<String, String>>,
     /// Type ids the exported object carries from outside its configuration
@@ -326,6 +328,7 @@ impl<'a> FormParseContext<'a> {
         extension_export: Option<FormExtensionExport>,
     ) -> Self {
         Self {
+            stored_header_revision: None,
             inherited_bindings: None,
             inherited_binding_types: None,
             foreign_types: None,
@@ -350,6 +353,11 @@ impl<'a> FormParseContext<'a> {
             trace_sink: None,
             extension_export,
         }
+    }
+
+    pub fn with_stored_header_revision(mut self, revision: Option<MdHeaderRevision>) -> Self {
+        self.stored_header_revision = revision;
+        self
     }
 
     pub fn with_inherited_bindings(
@@ -687,6 +695,9 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.object_refs,
         context.trace_sink,
     );
+    child_item_indexes
+        .owner_scoped_bindings
+        .track_reference_members(context.stored_header_revision);
     child_item_indexes.owner_scoped_bindings.extension_export = context.extension_export.is_some();
     if let Some(index) = FormObjectRefIndex::of(context.object_ref_index, context.object_refs) {
         child_item_indexes.owner_scoped_bindings.reused_references =
@@ -979,6 +990,15 @@ fn extract_form_body_xml_from_body_detailed_single(
     attributes.truncate(own_attribute_count);
     commands.truncate(own_command_count);
 
+    if let Some(error) = child_item_indexes
+        .owner_scoped_bindings
+        .reference_member_error()
+    {
+        return Some(DetailedFormBodyExtraction::Rejected {
+            diagnostics: Vec::new(),
+            error,
+        });
+    }
     let mut diagnostics = Vec::new();
     collect_opaque_choice_list_diagnostics(&child_items, &mut diagnostics);
     if let Some(auto_command_bar) = auto_command_bar.as_ref() {
@@ -2528,6 +2548,9 @@ pub(super) type CanonicalFormChoiceParameterCluster = FormChoiceParameterCluster
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum FormSchemaWriteError {
+    UnresolvedReferenceMember {
+        item_id: String,
+    },
     Corpus(SchemaError),
     WriterRule(WriterRuleLookupError),
     CanonicalDcs(CanonicalDcsSettingsAdapterError),
@@ -12138,6 +12161,8 @@ struct FormAttributeColumnKey {
 
 #[derive(Default)]
 pub(super) struct FormOwnerScopedBindingIndexes {
+    // The main tree and command bar share the first failure for this form.
+    unresolved_reference_member: Option<Arc<std::sync::OnceLock<String>>>,
     reused_references: Option<Arc<crate::form_ref_index::ReusedReferences>>,
     attribute_columns: BTreeMap<FormAttributeColumnKey, Option<String>>,
     /// Attribute ids whose declared type is exactly the built-in value list.
@@ -12248,8 +12273,21 @@ pub(super) struct FormOwnerScopedBindingIndexes {
 }
 
 impl FormOwnerScopedBindingIndexes {
+    fn track_reference_members(&mut self, revision: Option<MdHeaderRevision>) {
+        self.unresolved_reference_member =
+            (revision == Some(MdHeaderRevision::V4)).then(Arc::default);
+    }
+
+    fn reference_member_error(&self) -> Option<FormSchemaWriteError> {
+        let item_id = self.unresolved_reference_member.as_ref()?.get()?;
+        Some(FormSchemaWriteError::UnresolvedReferenceMember {
+            item_id: item_id.clone(),
+        })
+    }
+
     fn command_bar_bindings(&self) -> Self {
         Self {
+            unresolved_reference_member: self.unresolved_reference_member.clone(),
             // In Object.Link.Member, the declared type of Link selects the
             // owner when several metadata members share the final UUID.
             metadata_field_types: Arc::clone(&self.metadata_field_types),
@@ -25099,6 +25137,15 @@ pub(super) fn parse_form_child_item_data_path(
         if !matches!(chain, FormOwnerScopedDataPath::Unknown) {
             return chain;
         }
+        // A standard member belongs to the reference reached by the
+        // preceding UUID. Its marker alone cannot identify a field. Stop
+        // before the table, item-name and footer fallbacks can reuse it.
+        if let Some(failure) = &owner_scoped_bindings.unresolved_reference_member
+            && is_reference_standard_member_chain(field)
+        {
+            failure.get_or_init(|| id.to_owned());
+            return FormOwnerScopedDataPath::Ambiguous;
+        }
         let scoped = if strict_field_data_path {
             FormOwnerScopedDataPath::from_option(resolve_form_strict_field_model_data_path(
                 field,
@@ -26093,6 +26140,23 @@ fn resolve_form_dynamic_list_chain_data_path(
         Default::default()
     };
     FormOwnerScopedDataPath::Resolved(format!("{marker}{}.{}", attribute.name, field_name))
+}
+
+fn is_reference_standard_member_chain(field: &str) -> bool {
+    let Some(segments) = parse_form_bound_chain_segments(field) else {
+        return false;
+    };
+    let [root, .., reference, member] = segments.as_slice() else {
+        return false;
+    };
+    matches!(
+        (root.as_slice(), reference.as_slice(), member.as_slice()),
+        ([attribute], [marker, uuid], [standard])
+            if parse_form_chain_numeric_id(attribute).is_some()
+                && marker.trim().parse::<i64>().is_ok()
+                && parse_non_zero_uuid(uuid.trim()).is_some()
+                && standard.trim().parse::<i64>().is_ok_and(|id| id < 0)
+    )
 }
 
 /// Splits a bound slot `{K,s1,…,sK}` into its `K` segments, each already split

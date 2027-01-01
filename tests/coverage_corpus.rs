@@ -9,6 +9,8 @@
 
 #[path = "common/coverage_compare.rs"]
 mod coverage_compare;
+#[path = "common/coverage_own_cf.rs"]
+mod coverage_own_cf;
 #[path = "common/coverage_paths.rs"]
 mod coverage_paths;
 #[path = "common/coverage_table42.rs"]

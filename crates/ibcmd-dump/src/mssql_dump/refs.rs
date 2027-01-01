@@ -2173,10 +2173,22 @@ pub(super) fn standalone_child_reference(
         // The historical wrapper shares its revision with ordinary task
         // attributes. The parent collection identifies it without rewriting
         // the stored record. Detached current items still have a unique tag.
-        let collection = ibcmd_format_schema::task::ADDRESSING_ATTRIBUTES_COLLECTION_CLASS;
-        if is_offset_inside_metadata_object_code(text, marker_start, 4)
-            || is_offset_inside_any_list_marker(text, marker_start, &[&format!("{{{collection},")])
-        {
+        use ibcmd_format_schema::{basic_feature, task};
+        let collection = task::ADDRESSING_ATTRIBUTES_COLLECTION_CLASS;
+        // Start outside the child's own header. V4 has the same tag as
+        // the addressing wrapper, including on ordinary task attributes.
+        // Without a counted prefix the marker itself remains the old
+        // search boundary, including for a detached addressing wrapper.
+        let header_start =
+            super::enclosing_counted_block_start(text, marker_start).unwrap_or(marker_start);
+        let wrapper = basic_feature::ADDRESSING_ATTRIBUTE_BASE
+            .revision
+            .revision_tag;
+        if is_offset_inside_any_list_marker(
+            text,
+            header_start,
+            &[&format!("{{{collection},"), &format!("{{{wrapper},")],
+        ) {
             return Some(format!(
                 "{owner_kind}.{owner_name}.{}.{}",
                 ibcmd_format_schema::ObjectKind::AddressingAttribute.xml_name(),
