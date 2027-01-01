@@ -20,6 +20,15 @@ The controls known and empty use Catalog.Items.EmptyRef. For each of the other f
 
 The two controls also export with ibcmd-rs. The other four leave the descriptor opaque under the strict reference contract. The report names Catalog.Items.Attribute.ParentItem.FillValue, carries the original pair and distinguishes unknown_design_time_type (unknown, empty-missing, value-unknown) from unresolved_design_time_value (value-known). No XML fallback or relaxation of reference validation is part of this diagnostic fix.
 
+## After integration with #1646
+
+On 4ad8cfa93 (base 5e4885478), repeat the CF export above on the same six inputs.
+All six Items.xml files now match the corresponding FIRST files byte for byte.
+A complete inventory proves absence and permits the native UUID pair.
+The reduced configuration in catalog_fill_value_reports_the_unresolved_endpoint
+still exercises the opaque branch without that proof. The RS hashes below
+describe the original 27ba76c41 run.
+
 ## File counts and SHA-256
 
 Tree digest includes ConfigDumpInfo.xml and all other files. Recompute for each output directory d using Python pathlib and hashlib.

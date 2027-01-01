@@ -1319,7 +1319,7 @@ ibcmd-rs cf load C:\src\MyConf C:\cf\MyConf-new.cf --base C:\cf\MyConf.cf
 | `cf load --platform <версия>` | Версия платформы, для которой написан XML дерева. |
 | `cf export` / `cf bootstrap` / `cf load --base-source <каталог>` | Для CFE: разрешить типы и ссылки основной конфигурации по её XML-дереву. Только чтение; объекты основной конфигурации не добавляются в CFE. |
 
-При неразрешимой ссылке в `FillValue` реквизита справочника запись
+Когда полный индекс подтверждает отсутствие типа или значения, экспорт сохраняет исходную пару UUID в XML. Если разрешить ссылку в `FillValue` реквизита справочника не удалось и отсутствие цели не доказано, запись
 `export.storage.entries[]` с результатом `opaque` содержит объект
 `design_time_reference`. Поле `path` указывает свойство (например,
 `Catalog.Items.Attribute.ParentItem.FillValue`), `type_uuid` и `value_uuid`
