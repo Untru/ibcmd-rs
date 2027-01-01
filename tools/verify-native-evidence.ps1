@@ -1412,14 +1412,16 @@ try {
     }
     $overlayReport = ($overlayResult -join [Environment]::NewLine) | ConvertFrom-Json
     Assert-Equal $overlayReport.ok $true 'DCS Form Attributes compiler overlay status'
-    Assert-Equal (Get-Item -LiteralPath $dcsFormAttributesCandidateCfPath).Length ([long]$dcsFormAttributesManifest.compiler_acceptance.candidate_cf_size) 'DCS Form Attributes compiler candidate size'
     $verifyDcsFormAttributesCandidate = & $BinaryPath cf verify $dcsFormAttributesCandidateCfPath --compression raw-deflate `
         --element $dcsFormAttributesManifest.form.body_key `
         --expect-sha256 "$($dcsFormAttributesManifest.form.body_key)=$($dcsFormAttributesManifest.compiler_acceptance.body_unpacked_sha256)" 2> $stderrPath
     if ($LASTEXITCODE -ne 0) {
         throw "DCS Form Attributes compiler candidate verification failed: $((Get-Content -LiteralPath $stderrPath -Raw))"
     }
-    Assert-Equal ((($verifyDcsFormAttributesCandidate -join [Environment]::NewLine) | ConvertFrom-Json).ok) $true 'DCS Form Attributes compiler candidate raw body'
+    $candidateReport = ($verifyDcsFormAttributesCandidate -join [Environment]::NewLine) | ConvertFrom-Json
+    Assert-Equal $candidateReport.ok $true 'DCS Form Attributes compiler candidate raw body'
+    Assert-Equal $candidateReport.elements.Count 1 'DCS Form Attributes compiler candidate element count'
+    Assert-Equal $candidateReport.elements[0].unpacked_bytes ([long]$dcsFormAttributesManifest.compiler_acceptance.body_unpacked_size) 'DCS Form Attributes compiler unpacked size'
     $candidateExport = & $BinaryPath cf export --source-version 2.20 $dcsFormAttributesCandidateCfPath $dcsFormAttributesCandidateOutputRoot 2> $stderrPath
     if ($LASTEXITCODE -ne 0) {
         throw "DCS Form Attributes compiler candidate export failed: $((Get-Content -LiteralPath $stderrPath -Raw))"

@@ -153,6 +153,89 @@ fn decode(bytes: &[u8], provenance: &str) -> ibcmd_cf::archive::CfArchive {
     .unwrap()
 }
 
+fn table_manifest() -> Value {
+    serde_json::from_str(include_str!(
+        "fixtures/native-evidence/8.3.27.2214/dcs-form-attributes-conditional-appearance/manifest.json"
+    ))
+    .unwrap()
+}
+
+fn overlay_table(base: &[u8], xml: &str) -> (Vec<u8>, Vec<u8>) {
+    let manifest = table_manifest();
+    let key = manifest["form"]["body_key"].as_str().unwrap();
+    let temp = TempDirectory::new();
+    fs::write(temp.path().join("base.cf"), base).unwrap();
+    fs::write(temp.path().join("Form.xml"), xml).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "overlay"])
+        .arg(temp.path().join("base.cf"))
+        .arg(temp.path().join("result.cf"))
+        .args(["--source-version", "2.20"])
+        .arg("--form-xml")
+        .arg(format!("{key}={}", temp.path().join("Form.xml").display()))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cf = fs::read(temp.path().join("result.cf")).unwrap();
+    let archive = decode(&cf, "table-overlay");
+    let body = archive.entry(key).unwrap().unpacked_payload().to_vec();
+    (cf, body)
+}
+
+fn table_compiler_input() -> (Vec<u8>, String) {
+    let base = decode_base64(include_str!(
+        "fixtures/native-evidence/8.3.27.2214/dcs-conditional-appearance/configuration.cf.b64"
+    ));
+    let xml = decode_base64(include_str!(
+        "fixtures/native-evidence/8.3.27.2214/dcs-form-attributes-conditional-appearance/native-form.xml.b64"
+    ));
+    (base, String::from_utf8(xml).unwrap())
+}
+
+#[test]
+fn unchanged_table_preserves_the_platform_accepted_body() {
+    let (base, xml) = table_compiler_input();
+    let (candidate, body) = overlay_table(&base, &xml);
+    let manifest = table_manifest();
+    let accepted = &manifest["compiler_acceptance"];
+    assert_eq!(
+        body.len() as u64,
+        accepted["body_unpacked_size"].as_u64().unwrap()
+    );
+    assert_eq!(
+        sha256_hex(&body),
+        accepted["body_unpacked_sha256"].as_str().unwrap()
+    );
+    assert_eq!(overlay_table(&candidate, &xml).1, body);
+}
+
+#[test]
+fn table_top_changes_only_the_command_bar_slot() {
+    let (base, xml) = table_compiler_input();
+    let (candidate, body) = overlay_table(&base, &xml);
+    let top = xml.replace("<CommandBarLocation>None", "<CommandBarLocation>Top");
+    let changed = overlay_table(&candidate, &top).1;
+    // Native D8 is B with only table member 8 set to 2. C and Ctop
+    // independently give the same single-member delta on XML import.
+    assert_eq!(
+        sha256_hex(&changed),
+        "83033d287b5f14f802a1bba968ee9b83b059dcfbba9505a5542d20609bfa9caf"
+    );
+    let text = std::str::from_utf8(&body).unwrap();
+    let start = text.find("{55,").unwrap();
+    let fields = ibcmd_form_body::record_text::scan_braced_fields(text, start).unwrap();
+    assert_eq!(&text[fields[18].clone()], "1");
+    let mut expected = text.to_owned();
+    expected.replace_range(fields[8].clone(), "2");
+    assert_eq!(changed, expected.as_bytes());
+}
+
 #[test]
 fn cli_overlays_module_raw_asset_and_needs_base_without_platform() {
     let temp = TempDirectory::new();
