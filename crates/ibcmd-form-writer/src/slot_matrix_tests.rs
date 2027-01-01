@@ -1211,3 +1211,329 @@ fn standalone_service_autofill_uses_its_own_payload() -> Result<()> {
     assert_eq!(at(only_child(&parsed.layout)?, &[42, 20])?, "{1,0}");
     Ok(())
 }
+
+fn round_trip_control(source: &str, dialect: &str) -> Result<String> {
+    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    let parsed = parse_form_body_plain(&body)?;
+    if dialect == "2.20" {
+        export(&parsed)
+    } else {
+        modern_export(&parsed, dialect)
+    }
+}
+
+#[test]
+fn importance_survives_field_services_and_empty_groups() -> Result<()> {
+    for tag in [
+        "GanttChartField",
+        "DendrogramField",
+        "GeographicalSchemaField",
+        "PeriodField",
+        "PDFDocumentField",
+        "ContextMenu",
+    ] {
+        let source = form(tag, "", "")
+            .replace(
+                r#"name="Probe" id="1""#,
+                r#"name="Probe" id="1" DisplayImportance="Low""#,
+            )
+            .replace(r#"id="-1""#, r#"id="-1" DisplayImportance="High""#);
+        let xml = round_trip_control(&source, "2.20")?;
+        let end = if tag == "ContextMenu" { "/>" } else { ">" };
+        assert!(
+            xml.contains(&format!(
+                r#"<{tag} name="Probe" id="1" DisplayImportance="Low"{end}"#
+            )),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"id="-1" DisplayImportance="High"/>"#),
+            "{xml}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn common_shortcut_survives_field_group_and_button_headers() -> Result<()> {
+    for tag in [
+        "PeriodField",
+        "TrackBarField",
+        "PDFDocumentField",
+        "ContextMenu",
+        "Popup",
+        "ColumnGroup",
+        "Button",
+        "Page",
+        "Pages",
+        "UsualGroup",
+    ] {
+        let shortcut = "<Shortcut>F9</Shortcut>";
+        let source = form(tag, "Shortcut", shortcut);
+        let xml = round_trip_control(&source, "2.20")?;
+        assert_eq!(xml.matches(shortcut).count(), 1, "{tag}: {xml}");
+    }
+    Ok(())
+}
+
+#[test]
+fn conditional_visibility_preserves_controls_and_services() -> Result<()> {
+    let rights = "<UserVisible><xr:Common>false</xr:Common></UserVisible>";
+    for tag in [
+        "CalendarField",
+        "PeriodField",
+        "TrackBarField",
+        "PDFDocumentField",
+        "ContextMenu",
+        "ViewStatusAddition",
+    ] {
+        let source = form(tag, "UserVisible", rights);
+        let xml = round_trip_control(&source, "2.20")?;
+        assert_eq!(
+            xml.matches("<xr:Common>false</xr:Common>").count(),
+            1,
+            "{tag}: {xml}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn modern_field_tail_values_round_trip_outside_input_fields() -> Result<()> {
+    for dialect in ["2.21", "2.22"] {
+        for (tag, name, value) in [
+            ("PeriodField", "AutoWidthInTable", "ByDataAndTitle"),
+            ("PeriodField", "CellMark", "IconCircle"),
+            ("CalendarField", "CellMark", "ShapeUnderTextOval"),
+            ("RadioButtonField", "Orientation", "Horizontal"),
+            ("SpreadSheetDocumentField", "PointerType", "Regular"),
+        ] {
+            let property = element(name, value);
+            let source = modern_xml(tag, name, &property, dialect);
+            let xml = round_trip_control(&source, dialect)?;
+            assert_eq!(
+                xml.matches(property.as_str()).count(),
+                1,
+                "{dialect} {tag}: {xml}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn modern_table_color_settings_use_separate_tail_members() -> Result<()> {
+    for dialect in ["2.21", "2.22"] {
+        for (name, value) in [
+            ("SaveColors", "ByKeyForUser"),
+            ("IconSaveColorsKey", "Icon&amp;Key"),
+            ("ShapeSaveColorsKey", "Shape"),
+        ] {
+            let property = element(name, value);
+            let source = modern_xml("Table", name, &property, dialect);
+            let xml = round_trip_control(&source, dialect)?;
+            assert_eq!(xml.matches(property.as_str()).count(), 1, "{xml}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_typed_strings_are_distinct_from_absent_properties() -> Result<()> {
+    for (tag, name) in [
+        ("InputField", "MinValue"),
+        ("InputField", "MaxValue"),
+        ("Pages", "AssociatedTableElementId"),
+        ("UsualGroup", "AssociatedTableElementId"),
+    ] {
+        let property = format!(r#"<{name} xsi:type="xs:string"/>"#);
+        let source = form(tag, name, &property);
+        assert!(round_trip_control(&source, "2.20")?.contains(&property));
+    }
+    Ok(())
+}
+
+#[test]
+fn addition_source_kind_is_independent_of_control_kind() -> Result<()> {
+    let source = form("Table", "", "")
+        .replace(">ViewStatusRepresentation<", ">SearchStringRepresentation<")
+        .replace(">SearchControl<", ">SearchStringRepresentation<");
+    let xml = round_trip_control(&source, "2.20")?;
+    assert_eq!(
+        xml.matches("<Type>SearchStringRepresentation</Type>")
+            .count(),
+        3,
+        "{xml}"
+    );
+    assert!(xml.contains("<ViewStatusAddition "));
+    assert!(xml.contains("<SearchControlAddition "));
+    Ok(())
+}
+
+#[test]
+fn isolated_empty_table_values_are_strings_not_undefined() -> Result<()> {
+    for (name, key) in [("TopLevelParent", "10"), ("RowFilter", "13")] {
+        let property = format!("<{name}/>");
+        let source = form("Table", name, &property);
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        let record = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+        assert!(record.contains(&format!(r#",1,{key},{{"S",""}},"#)));
+        assert!(export(&parsed)?.contains(&property));
+    }
+    Ok(())
+}
+
+#[test]
+fn fields_keep_their_counted_table_as_a_direct_service() -> Result<()> {
+    let services = table_services()
+        .replace(r#"name="Menu""#, r#"name="TableMenu""#)
+        .replace(r#"name="Tip""#, r#"name="TableTip""#)
+        .replace(r#"id="2""#, r#"id="21""#)
+        .replace(r#"id="3""#, r#"id="22""#)
+        .replace("<Item>Probe</Item>", "<Item>Nested</Item>");
+    for tag in [
+        "CalendarField",
+        "PeriodField",
+        "TrackBarField",
+        "PDFDocumentField",
+    ] {
+        let table = format!(r#"<Table name="Nested" id="20">{PATH}{services}</Table>"#);
+        let (name, property) = match tag {
+            "CalendarField" => ("MaxWidth", "<MaxWidth>52</MaxWidth>"),
+            "TrackBarField" => ("MaxHeight", "<MaxHeight>52</MaxHeight>"),
+            _ => ("", ""),
+        };
+        let source = form(tag, name, property)
+            .replace(&view_status(), "")
+            .replace(TIP, &format!("{TIP}{table}"));
+        let xml = round_trip_control(&source, "2.20")?;
+        assert!(
+            xml.contains("\t\t\t<Table name=\"Nested\" id=\"20\">"),
+            "{xml}"
+        );
+        assert_eq!(xml.matches("<Item>Nested</Item>").count(), 3, "{xml}");
+        if !property.is_empty() {
+            assert!(xml.contains(property), "{xml}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn calendar_limits_are_independent_dates() -> Result<()> {
+    for name in ["BeginOfRepresentationPeriod", "EndOfRepresentationPeriod"] {
+        let property = element(name, "2024-01-01T00:00:00");
+        let source = form("CalendarField", name, &property);
+        let xml = round_trip_control(&source, "2.20")?;
+        assert!(xml.contains(&property), "{xml}");
+        assert!(!xml.contains("0001-01-01T00:00:00"));
+        assert!(round_trip_control(&source.replace("2024-01-01T00:00:00", "bad"), "2.20").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_width_border_is_an_explicit_style() -> Result<()> {
+    let border = r#"<Border width="0"><v8ui:style xsi:type="v8ui:ControlBorderType">WithoutBorder</v8ui:style></Border>"#;
+    for (tag, dialect) in [
+        ("PeriodField", "2.20"),
+        ("ViewStatusAddition", "2.20"),
+        ("HTMLDocumentField", "2.22"),
+    ] {
+        let source = if tag == "ViewStatusAddition" {
+            form("Table", "", "").replace(
+                r#"<ViewStatusAddition name="A8" id="8">"#,
+                &format!(r#"<ViewStatusAddition name="A8" id="8">{border}"#),
+            )
+        } else {
+            form(tag, "Border", border)
+        };
+        let source = source.replace(
+            "version=\"2.20\"",
+            &format!(r#"xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" version="{dialect}""#),
+        );
+        let xml = round_trip_control(&source, dialect)?;
+        assert_eq!(xml.matches("<Border width=\"0\">").count(), 1, "{xml}");
+        assert!(xml.contains(">WithoutBorder</v8ui:style>"));
+    }
+    Ok(())
+}
+
+#[test]
+fn collapsed_group_distinguishes_absent_and_empty_item() -> Result<()> {
+    let property = r#"<CollapsedRepresentationItem xsi:type="xs:string"/>"#;
+    for dialect in ["2.21", "2.22"] {
+        let source = modern_xml(
+            "UsualGroup",
+            "CollapsedRepresentationItem",
+            property,
+            dialect,
+        );
+        let xml = round_trip_control(&source, dialect)?;
+        assert!(xml.contains(property), "{xml}");
+        let absent = round_trip_control(&source.replace(property, ""), dialect)?;
+        assert!(!absent.contains("CollapsedRepresentationItem"));
+        assert!(round_trip_control(&source.replace("xs:string", "xs:int"), dialect).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn representable_document_has_its_own_kind_and_no_html_border() -> Result<()> {
+    let tag = "RepresentableDocumentField";
+    let source = modern_xml(
+        tag,
+        "Output",
+        "<Output>Disable</Output><Width>52</Width>",
+        "2.22",
+    );
+    let xml = round_trip_control(&source, "2.22")?;
+    assert!(xml.contains("<RepresentableDocumentField "), "{xml}");
+    assert!(xml.contains("</RepresentableDocumentField>"));
+    assert!(xml.contains("<Output>Disable</Output>"));
+    assert!(xml.contains("<Width>52</Width>"));
+    assert!(!xml.contains("HTMLDocumentField"));
+    assert!(round_trip_control(&source.replace("2.22", "2.21"), "2.21").is_err());
+    assert!(
+        round_trip_control(&source.replace(MENU, &format!("<Border/>{MENU}")), "2.22").is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn modern_unprojected_members_only_accept_recorded_defaults() -> Result<()> {
+    use ibcmd_form_body::layout_8_5_1::{Node, down_convert_form_body_8_5_1};
+    for (tag, index, message) in [
+        ("CalendarField", 5, "item revision 48 tail member 5"),
+        ("Table", 21, "item revision 73 tail member 21"),
+        ("ColumnGroup", 1, "property bag 5 tail member 1"),
+    ] {
+        let source = modern_xml(tag, "", "", "2.22");
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        modern_export(&parsed, "2.22")?;
+        let (base, mut facts) = down_convert_form_body_8_5_1(&parsed)?;
+        let item = facts.items.get_mut("1").unwrap();
+        let tail = if tag == "ColumnGroup" {
+            &mut item.bag_tail
+        } else {
+            &mut item.tail
+        };
+        tail[index] = Node::Leaf("99".to_owned());
+        let result = crate::form::xml_2_21_writer::apply_form_facts_for_dialect(
+            export(&base)?,
+            &facts,
+            &BTreeMap::new(),
+            None,
+            true,
+            false,
+        );
+        let Err(error) = result else {
+            panic!("unexpected success for {tag}")
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains(tag) && text.contains(message), "{text}");
+    }
+    Ok(())
+}

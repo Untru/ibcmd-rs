@@ -13342,6 +13342,26 @@ fn extracts_regular_table_search_history_command_set_from_layout_field() {
 }
 
 #[test]
+fn unknown_addition_source_type_refuses_the_named_property() {
+    let item = parse_form_child_item(
+        r#"{6,{44,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,1,"Probe",{1,0},{1,0},1,1,0,1,{1,0},0,0,0,0,0,{25,99}}"#,
+        None,
+        None,
+        &BTreeMap::from([("25".to_string(), "Rows".to_string())]),
+        &BTreeMap::new(),
+        &[],
+        &BTreeMap::new(),
+    ).unwrap();
+    assert!(matches!(
+        super::format_form_child_item_xml(&item, 1, true),
+        Err(FormSchemaWriteError::UnwrittenControlProperty {
+            property: "AdditionSource.Type",
+            ..
+        })
+    ));
+}
+
+#[test]
 fn extracts_form_search_addition_type_from_layout_code() {
     let mut items = Vec::new();
     let table_name_by_id = BTreeMap::from([("25".to_string(), "Rows".to_string())]);

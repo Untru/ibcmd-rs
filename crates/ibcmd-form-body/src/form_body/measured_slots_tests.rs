@@ -66,3 +66,62 @@ fn column_zero_requires_a_value_list_owner() {
     bindings.value_list_attribute_ids.insert("1".into());
     assert_eq!(resolve(&bindings).as_deref(), Some("Choices.Value"));
 }
+
+#[test]
+fn a_stored_code_requires_its_own_element_or_attribute() {
+    let mut fields = vec!["0"; 59];
+    fields[0] = "37";
+    fields[5] = "8";
+    fields[55] = "99";
+    let mut checks = Vec::new();
+    measured_slots::require_stored(&mut checks, "CalendarField", &fields, 0);
+    let xml = "<CalendarField>\r\n\t<ContextMenu>\r\n\t\t<Enabled>false</Enabled>\r\n\t</ContextMenu>\r\n</CalendarField>\r\n";
+    assert!(matches!(
+        measured_slots::verify(xml, "CalendarField", &checks, 1),
+        Err(FormSchemaWriteError::UnwrittenControlProperty {
+            property: "DisplayImportance",
+            ..
+        })
+    ));
+    let shortcut = vec![("Shortcut", measured_slots::Value::Required)];
+    assert!(matches!(
+        measured_slots::verify("<ContextMenu/>", "ContextMenu", &shortcut, 1),
+        Err(FormSchemaWriteError::UnwrittenControlProperty {
+            property: "Shortcut",
+            ..
+        })
+    ));
+    fields[55] = "0";
+    fields[39] = "{6,16,9,1,1,99}";
+    checks.clear();
+    measured_slots::require_stored(&mut checks, "CalendarField", &fields, 0);
+    for name in ["Enabled", "SelectionMode"] {
+        let entry = checks.iter().find(|(key, _)| *key == name).unwrap();
+        let single = vec![entry.clone()];
+        assert!(matches!(
+            measured_slots::verify(xml, "CalendarField", &single, 1),
+            Err(FormSchemaWriteError::UnwrittenControlProperty { property, .. }) if property == name
+        ));
+    }
+}
+
+#[test]
+fn scalar_guard_checks_both_sides_of_counted_children() {
+    let mut fields = vec!["0"; 32];
+    fields[0] = "22";
+    fields[20] = "{2,99}";
+    fields[21] = "1";
+    fields[29] = "99";
+    let mut checks = Vec::new();
+    measured_slots::require_stored(&mut checks, "ColumnGroup", &fields, 0);
+    for name in ["Group", "GroupHorizontalAlign"] {
+        assert!(
+            checks.contains(&(name, measured_slots::Value::Required)),
+            "{checks:?}"
+        );
+    }
+    fields[21] = "2";
+    checks.clear();
+    measured_slots::require_stored(&mut checks, "ColumnGroup", &fields, 0);
+    assert!(checks.is_empty());
+}

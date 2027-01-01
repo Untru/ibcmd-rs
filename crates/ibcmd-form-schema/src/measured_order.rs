@@ -162,6 +162,9 @@ pub fn modern(
             ("ScaleVariant", anchor),
         ],
         "Table" => &[
+            ("SaveColors", anchor),
+            ("IconSaveColorsKey", anchor),
+            ("ShapeSaveColorsKey", anchor),
             ("MinWidth", "Height"),
             ("OnMainServerUnavalableBehavior", "MobileDeviceTableType"),
             ("MaxCardHeight", anchor),
@@ -181,6 +184,7 @@ pub fn modern(
             ("BackPictureEffect", "Hyperlink"),
             ("CardRepresentationType", "Hyperlink"),
             ("BackPicture", "ExtendedTooltip"),
+            ("CollapsedRepresentationItem", "ExtendedTooltip"),
         ],
         _ => &[],
     };

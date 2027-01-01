@@ -193,6 +193,28 @@ impl<'a> XmlEdits<'a> {
         Ok(edits)
     }
 
+    /// Queue a name change without replacing the content or changing the
+    /// lookup key used for ordering edits to children.
+    pub fn rename_in_output(&mut self, element: usize, name: &str) -> Result<(), XmlEditError> {
+        let node = &self.elements[element];
+        let mut positions = vec![node.open_start + 1];
+        if !node.self_closing {
+            let close = self.xml[node.close_line_start..node.line_end]
+                .find("</")
+                .ok_or_else(|| XmlEditError::new("missing closing tag"))?;
+            positions.push(node.close_line_start + close + 2);
+        }
+        for start in positions {
+            let end = start + node.tag.len();
+            if self.xml.get(start..end) != Some(node.tag.as_str()) {
+                return Err(XmlEditError::new("unexpected element name"));
+            }
+            self.edits
+                .push((start, end, name.to_owned(), usize::MAX, self.edits.len()));
+        }
+        Ok(())
+    }
+
     /// Replaces an element with `body` (CRLF-terminated lines) at its own
     /// place and indentation.
     pub fn replace(&mut self, element: usize, body: &str) {

@@ -207,6 +207,7 @@ pub(super) fn validate(
                 );
             }
         } else if kind.is_standard_field() {
+            let view = FormFieldSchema::header_without_table(view);
             let options = fields(
                 view.get(schema.options_slot().context("field options are absent")?)
                     .context("field has no options")?,
@@ -247,7 +248,11 @@ pub(super) fn validate(
             );
         } else if kind.is_special_field() {
             ensure!(
-                form_body::parse_form_special_field_layout(wrapper, properties).is_some(),
+                form_body::parse_form_special_field_layout(
+                    wrapper,
+                    FormFieldSchema::header_without_table(properties),
+                )
+                .is_some(),
                 "special field record revision is unknown"
             );
         } else if is_navigator {

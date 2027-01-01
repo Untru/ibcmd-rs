@@ -93,6 +93,9 @@ pub const FORM_ITEMS_SUFFIX: &str = "Ext/Form/Items";
 pub const EMPTY_PICTURE_BRACE: &str = "{4,0,{0},\"\",-1,-1,1,0,\"\"}";
 /// Unset color in 8.3.27 encoding (`{3,4,{0}}`; becomes `{4,4,{0},4}` in 8.5.1).
 pub const UNSET_COLOR_8_3_BRACE: &str = "{3,4,{0}}";
+/// Explicit zero width with the platform appearance identifier.
+pub const ZERO_WIDTH_BORDER_WITH_APPEARANCE: &str =
+    "{3,0,{0},0,0,0,48312c09-257f-4b29-b280-284dd89efc1e}";
 /// Default control border in 8.3.27 encoding (appended by HTMLDocumentField in 8.5.1).
 pub const DEFAULT_BORDER_8_3_BRACE: &str = "{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}";
 
@@ -906,6 +909,8 @@ pub fn down_bag_revision(
     // 8.5.4 retains the two-member suffix but changes its colour semantics.
     // Match both revisions by the bag itself, including its measured length.
     let rev_8_5_1 = match (owner_v8_3, kind, rev_8_5_1, len_8_5_1) {
+        // Kind 21 shares the 13-member document codec, without an HTML border.
+        ("37", "21", "0", 13) => return Some(("3", 0)),
         ("37", "4", "14", 26) => "12",
         ("12", "1", "8", 15) => "6",
         _ => rev_8_5_1,
@@ -1221,6 +1226,11 @@ pub static ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_2_21_VALUES: ValueMap = ValueMap:
 ]);
 
 pub static RADIO_ORIENTATION_VALUES: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: Some("Horizontal"),
+        edt: None,
+    },
     EnumEntry {
         brace: "1",
         xml: None,
@@ -2393,9 +2403,9 @@ const TABLE_SLOTS_V73_TAIL: &[SlotAccounting] = &[
     SlotAccounting::Field(F_TABLE_HORIZONTAL_LINES_BWA), // 0: HorizontalLinesBWA
     SlotAccounting::Field(F_TABLE_VERTICAL_LINES_BWA),   // 1: VerticalLinesBWA
     SlotAccounting::Field(F_TABLE_HIERARCHY_PANEL_LOCATION), // 2: HierarchyPanelLocation
-    SlotAccounting::ConstDefault("0"),                   // 3
-    SlotAccounting::DeferredUnmodeled,                   // 4
-    SlotAccounting::DeferredUnmodeled,                   // 5
+    SlotAccounting::DeferredUnmodeled,                   // 3: SaveColors
+    SlotAccounting::DeferredUnmodeled,                   // 4: IconSaveColorsKey
+    SlotAccounting::DeferredUnmodeled,                   // 5: ShapeSaveColorsKey
     SlotAccounting::DeferredUnmodeled,                   // 6: InitialRowActivation
     SlotAccounting::DeferredUnmodeled,                   // 7
     SlotAccounting::DeferredUnmodeled,                   // 8: generated selected-rows panel
