@@ -9849,7 +9849,9 @@ impl FormTableTemplate73 {
             return Some(Self::Bound);
         }
         let count = fields.get(10)?.trim().parse::<usize>().ok()?;
-        if count == 0 && fields.get(11)?.trim().starts_with('{') && events(31) {
+        // An empty child list may end at the count itself. Only the
+        // extended layout needs a binding after that zero.
+        if count == 0 && fields.get(11).is_some_and(|v| v.trim().starts_with('{')) && events(31) {
             return Some(Self::Extended);
         }
         let end = count.checked_mul(2)?.checked_add(11)?;
