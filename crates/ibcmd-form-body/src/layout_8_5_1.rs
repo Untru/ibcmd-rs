@@ -811,7 +811,10 @@ fn convert_items_checked(
     };
     // The optional common prefix is a tuple ahead of the kind code and shifts
     // every later member, the bag with them.
-    item_facts.prefix_offset = usize::from(matches!(members.get(5), Some(Node::List(_))));
+    let has_prefix = matches!(members.get(5), Some(Node::List(_)));
+    item_facts.prefix_offset =
+        form_schema::modern_item_prefix(&item_facts.revision, kept, has_prefix)
+            .ok_or_else(|| anyhow!("unsupported 8.5 item {id} prefix length {kept}"))?;
     item_facts.record = members.clone();
     if let Some(base) = bag_base_slot(v8_3) {
         let offset = item_facts.prefix_offset;

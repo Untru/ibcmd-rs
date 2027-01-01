@@ -580,6 +580,22 @@ pub fn item_revision_from_8_3(rev_8_3: &str) -> Option<FormItemRevisionSpec> {
         .find(|spec| spec.v8_3_rev == rev_8_3)
 }
 
+/// Fixed prefix of a modern field/button after splitting the appended tail.
+/// A field can carry an additional service. Button options shift its name,
+/// so its prefix must be determined by length, not the name token.
+pub fn modern_item_prefix(revision: &str, kept: usize, has_prefix: bool) -> Option<usize> {
+    let offset = usize::from(has_prefix);
+    match revision {
+        "34" => match kept {
+            52 => Some(0),
+            53 => Some(1),
+            _ => None,
+        },
+        "48" if !matches!(kept.checked_sub(offset), Some(59 | 60)) => None,
+        _ => Some(offset),
+    }
+}
+
 /// Property-bag base slot (before optional common prefix) for an 8.3.27 item revision.
 pub fn bag_base_slot(v8_3_revision: &str) -> Option<usize> {
     item_revision_from_8_3(v8_3_revision).and_then(|spec| spec.bag_base_slot)
@@ -884,6 +900,13 @@ pub fn down_bag_revision(
     rev_8_5_1: &str,
     len_8_5_1: usize,
 ) -> Option<(&'static str, usize)> {
+    // 8.5.4 retains the two-member suffix but changes its colour semantics.
+    // Match both revisions by the bag itself, including its measured length.
+    let rev_8_5_1 = match (owner_v8_3, kind, rev_8_5_1, len_8_5_1) {
+        ("37", "4", "14", 26) => "12",
+        ("12", "1", "8", 15) => "6",
+        _ => rev_8_5_1,
+    };
     FORM_BAG_REVISIONS.iter().find_map(|spec| {
         (spec.owner_v8_3_rev == owner_v8_3
             && spec.kind_code == kind
@@ -891,6 +914,23 @@ pub fn down_bag_revision(
             && spec.bag_v8_5_1_len() == len_8_5_1)
             .then_some((spec.bag_v8_3_rev, spec.appended_defaults.len()))
     })
+}
+
+/// Both picture revisions retain the background and colour positions.
+pub fn matches_picture_bag(expected: &str, actual: Option<&str>, kind: Option<&str>) -> bool {
+    matches!(
+        (expected, actual, kind),
+        ("12", Some("14"), Some("4")) | ("6", Some("8"), Some("1"))
+    )
+}
+
+/// Exact 2.22 picture bag markers after validating the 8.3.27 source shape.
+pub fn picture_bag_revision_2_22(owner: &str, kind: &str, revision: &'static str) -> &'static str {
+    match (owner, kind, revision) {
+        ("37", "4", "12") => "14",
+        ("12", "1", "6") => "8",
+        _ => revision,
+    }
 }
 
 /// Up-conversion lookup: `(owner_v8_3, kind, bag_8_3_rev, bag_8_3_len) -> (bag_8_5_1_rev, appended_defaults)`.
@@ -3437,6 +3477,24 @@ pub const PICTURE_DECORATION_DELTAS: &[ProfileDelta] = &[ProfileDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modern_bags_and_prefixes_require_the_measured_shape() {
+        for (owner, kind, revision, len, old) in
+            [("37", "4", "14", 26, "10"), ("12", "1", "8", 15, "4")]
+        {
+            assert_eq!(
+                down_bag_revision(owner, kind, revision, len),
+                Some((old, 2))
+            );
+            assert_eq!(down_bag_revision(owner, kind, revision, len - 1), None);
+            assert_eq!(down_bag_revision(owner, kind, revision, len + 1), None);
+        }
+        assert_eq!(modern_item_prefix("34", 53, false), Some(1));
+        assert_eq!(modern_item_prefix("34", 51, false), None);
+        assert_eq!(modern_item_prefix("48", 60, true), Some(1));
+        assert_eq!(modern_item_prefix("48", 59, true), None);
+    }
 
     #[test]
     fn form_bag_revisions_are_exact_bijections() {

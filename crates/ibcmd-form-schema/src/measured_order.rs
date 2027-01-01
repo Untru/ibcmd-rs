@@ -102,10 +102,68 @@ fn order(tag: &str) -> [&'static str; 3] {
     }
 }
 
-pub fn rank(tag: &str, name: &str) -> Option<usize> {
+pub fn names(tag: &str) -> impl Iterator<Item = &'static str> {
     order(tag)
         .into_iter()
         .chain([SERVICES])
         .flat_map(str::split_ascii_whitespace)
-        .position(|child| child == name)
+}
+
+pub fn rank(tag: &str, name: &str) -> Option<usize> {
+    names(tag).position(|child| child == name)
+}
+
+/// Modern controls inherit the measured header and service anchors. In both
+/// 8.5 builds hyperlink representation precedes display variant.
+pub fn modern(
+    tag: &str,
+    base: Option<std::borrow::Cow<'static, [&'static str]>>,
+    properties: impl Iterator<Item = &'static str>,
+) -> Option<std::borrow::Cow<'static, [&'static str]>> {
+    use std::borrow::Cow;
+    let field = ibcmd_format_schema::form_v85_rules::FORM_FIELD_TAGS.contains(&tag);
+    let mut order = if field || tag == "Button" {
+        let mut names: Vec<_> = names(tag).collect();
+        if field {
+            let representation = names
+                .iter()
+                .position(|&n| n == "CellHyperlinkRepresentation")?;
+            let display = names
+                .iter()
+                .position(|&n| n == "CellHyperlinkDisplayVariant")?;
+            names.swap(representation, display);
+        }
+        for &name in base.as_deref().unwrap_or_default() {
+            if !names.contains(&name) {
+                insert_before(&mut names, "ContextMenu", name);
+            }
+        }
+        names
+    } else {
+        base.unwrap_or_default().into_owned()
+    };
+    let anchor = match tag {
+        "Form" => "UseForFoldersAndItems",
+        "Table" => "RowFilter",
+        _ if field => "ContextMenu",
+        _ => "ExtendedTooltip",
+    };
+    if tag == "Form" {
+        order.retain(|&name| name != "Scale");
+        insert_before(&mut order, anchor, "Scale");
+    }
+    for name in properties {
+        if !order.contains(&name) {
+            insert_before(&mut order, anchor, name);
+        }
+    }
+    Some(Cow::Owned(order))
+}
+
+fn insert_before(order: &mut Vec<&'static str>, anchor: &str, name: &'static str) {
+    let at = order
+        .iter()
+        .position(|&n| n == anchor)
+        .unwrap_or(order.len());
+    order.insert(at, name);
 }

@@ -57,6 +57,7 @@ pub mod form;
 pub mod form_commands;
 pub mod form_events;
 pub mod form_v85_rules;
+pub mod form_v85_slots;
 pub mod form_xml_order;
 pub mod functional_option;
 pub mod functional_options_parameter;

@@ -129,7 +129,7 @@ pub fn admits_property(tag: &str, property: &str) -> bool {
 /// its kind-specific payload. PeriodField has its own restricted schema.
 fn stored_property(tag: &str, property: &str) -> bool {
     if tag != "PeriodField"
-        && (FORM_FIELD_TAGS.contains(&tag) || matches!(tag, "GanttChartField" | "DendrogramField"))
+        && FORM_FIELD_TAGS.contains(&tag)
         && matches!(
             property,
             "AutoCellHeight"
@@ -309,6 +309,8 @@ pub const FORM_FIELD_TAGS: &[&str] = &[
     "ProgressBarField",
     "TrackBarField",
     "ChartField",
+    "DendrogramField",
+    "GanttChartField",
     "PlannerField",
     "PeriodField",
     "PDFDocumentField",
@@ -372,6 +374,24 @@ pub struct FactObjectRule {
 
 /// Every object-valued 8.5.1 fact rule (total function over the 8.5.1 corpus).
 pub const FACT_OBJECT_RULES: &[FactObjectRule] = &[
+    FactObjectRule {
+        tags: &["Form"],
+        source: FactSource::Root(1),
+        element: "CreateButtonsGroupPicture",
+        object: FactObject::Picture,
+    },
+    FactObjectRule {
+        tags: &["Button"],
+        source: FactSource::Item("34", 1),
+        element: "BackPicture",
+        object: FactObject::Picture,
+    },
+    FactObjectRule {
+        tags: &["UsualGroup"],
+        source: FactSource::Bag("38", 3),
+        element: "BackPicture",
+        object: FactObject::Picture,
+    },
     FactObjectRule {
         tags: &["Form"],
         source: FactSource::Root(0),
@@ -447,9 +467,9 @@ pub struct FactRule {
 }
 
 impl FactRule {
-    /// Returns the measured value entries valid for `tag`.
+    /// Original paired-corpus entries. The isolated sweeps extend this domain.
     pub fn values_for(&self, tag: &str) -> &'static [EnumEntry] {
-        // Only the named classes have measurements for the final code in these tables.
+        // Additional classes are bound by the versioned form slot oracle.
         match self.element {
             "WidthInCard" if tag != "InputField" => &self.values.entries[..2],
             "CellHyperlinkRepresentation" if !matches!(tag, "InputField" | "LabelField") => {
@@ -1090,7 +1110,7 @@ mod tests {
     #[test]
     fn v85_fact_rules_are_well_formed() {
         assert!(is_canonical_uuid(COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID));
-        assert_eq!(FACT_OBJECT_RULES.len(), 6);
+        assert_eq!(FACT_OBJECT_RULES.len(), 9);
         assert_eq!(FACT_RULES.len(), 59);
         let mut projections = std::collections::BTreeSet::new();
         for rule in FACT_RULES {

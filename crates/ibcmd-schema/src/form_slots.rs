@@ -315,6 +315,10 @@ pub fn overlay_property(tag: &str, name: &str, skipped: bool) -> bool {
 
 /// The field's binding owns the relative multiple-value paths.
 pub const INPUT_DATA_PATH_SLOT: usize = 11;
+/// The optional block in the 8.5 input bag also carries a picture.
+pub const INACTIVE_BLOCK: &str = "0";
+pub const MULTIPLE_VALUES_BLOCK: usize = 62;
+pub const MULTIPLE_VALUES_PICTURE: usize = 8;
 pub const MULTIPLE_VALUE_MEMBER: usize = 9;
 pub const MULTIPLE_VALUE_PICTURE_MEMBER: usize = 12;
 pub const MULTIPLE_VALUE_PRESENT_MEMBER: usize = 15;

@@ -83,7 +83,13 @@ mod tests {
                 FormItemFactsV8_5_1 {
                     revision: "34".to_owned(),
                     tail: (0..6)
-                        .map(|index| Node::Leaf(if index == 5 { "1" } else { "0" }.to_owned()))
+                        .map(|index| match index {
+                            1 => Node::Leaf(
+                                ibcmd_format_schema::form::EMPTY_PICTURE_BRACE.to_owned(),
+                            ),
+                            5 => Node::Leaf("1".to_owned()),
+                            _ => Node::Leaf("0".to_owned()),
+                        })
                         .collect(),
                     record: vec![Node::Leaf("0".to_owned()); 60],
                     ..FormItemFactsV8_5_1::default()
