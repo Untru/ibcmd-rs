@@ -4038,8 +4038,12 @@ mod mxl_source_asset_tests {
                     (Infobase, V2_22, "80307", false),
                     (Standalone, V2_20, "80307", false),
                     (Infobase, V2_20, "80316", false),
-                    (Infobase, V2_20, "0", false),
-                    (Standalone, V2_20, "0", false),
+                    // Base descriptor sentinels 0 and 2 denote the two
+                    // measured compatibility modes before 8.3.7.
+                    (Infobase, V2_20, "0", scale == 100),
+                    (Standalone, V2_20, "0", mask == 63),
+                    (Infobase, V2_20, "2", scale == 100),
+                    (Standalone, V2_20, "2", mask == 63),
                 ] {
                     let root = configuration_properties_row(68, 61, &[(26, stored)]);
                     let xml = extract_moxel_source_asset_xml(
