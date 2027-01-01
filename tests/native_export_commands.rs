@@ -575,13 +575,10 @@ fn linked_object_output_is_rejected_without_writing_outside_destination() {
     assert!(tree(&outside).is_empty());
 }
 
-#[test]
-fn custom_configuration_object_selection_keeps_its_existing_scope() {
-    let (root, db) = lab("custom-config");
-    let out = root.join("out");
-    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+fn custom_configuration_export(db: &Path, out: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["mssql-dump-config", "--file-infobase"])
-        .arg(&db)
+        .arg(db)
         .args([
             "--object",
             "Configuration",
@@ -593,9 +590,16 @@ fn custom_configuration_object_selection_keeps_its_existing_scope() {
             "--no-binary-rows",
             "-o",
         ])
-        .arg(&out)
+        .arg(out)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn custom_configuration_object_selection_keeps_its_existing_scope() {
+    let (root, db) = lab("custom-config");
+    let out = root.join("out");
+    let result = custom_configuration_export(&db, &out);
     assert!(
         result.status.success(),
         "{}",
@@ -1904,6 +1908,141 @@ fn mutate_descriptor(
     ibcmd_filedb::replace_config_table(db, "CONFIG", &rows).unwrap();
 }
 
+fn mutate_configuration(
+    db: &Path,
+    mutate: impl FnOnce(&mut Vec<ibcmd_rs::metadata_model::brace::Brace>),
+) {
+    mutate_descriptor(db, "afb733a6-eae8-418b-b73c-fb9eb581e093", |row| {
+        let fields = row.as_list_mut().unwrap()[3].as_list_mut().unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        mutate(fields);
+    });
+}
+
+#[test]
+fn sync_restores_a_missing_descriptor_even_with_current_versions() {
+    let (root, db) = lab("sync-missing-root");
+    let full = root.join("full");
+    ok(&run(&db, &[], &[full.clone().into_os_string()]));
+    let sync = root.join("sync");
+    fs::create_dir(&sync).unwrap();
+    fs::copy(
+        full.join("ConfigDumpInfo.xml"),
+        sync.join("ConfigDumpInfo.xml"),
+    )
+    .unwrap();
+    ok(&run(&db, &["--sync"], &[sync.clone().into_os_string()]));
+    assert_eq!(
+        fs::read(sync.join("Configuration.xml")).unwrap(),
+        fs::read(full.join("Configuration.xml")).unwrap()
+    );
+}
+
+#[test]
+fn refused_configuration_fails_full_sync_and_selected_exports() {
+    use ibcmd_rs::metadata_model::brace::Brace;
+    let (root, db) = lab("refused-configuration");
+    mutate_configuration(&db, |fields| {
+        fields[40].as_list_mut().unwrap()[0] = Brace::num(0);
+    });
+    let sync = root.join("sync");
+    fs::create_dir(&sync).unwrap();
+    // Only the root has changed. A stale file on disk cannot prove this
+    // export wrote the descriptor, and refusal must not advance the base.
+    let base = fs::read_to_string(fixture().join("tiny-xml/ConfigDumpInfo.xml")).unwrap();
+    let older = base.replace("a86111168911c14b90b4fc704b63ebe600000000", &"0".repeat(40));
+    assert_ne!(older, base);
+    fs::write(sync.join("ConfigDumpInfo.xml"), &older).unwrap();
+    fs::write(sync.join("Configuration.xml"), b"previous").unwrap();
+    let before = tree(&sync);
+    let selected = root.join("selected");
+    for output in [
+        run(&db, &[], &[root.join("full").into_os_string()]),
+        run(&db, &["--sync"], &[sync.clone().into_os_string()]),
+        run(
+            &db,
+            &["objects"],
+            &[opt("out", &selected), "Configuration.Configuration".into()],
+        ),
+    ] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(FAILED), "{stderr}");
+        assert!(stderr.contains("Configuration.xml"), "{stderr}");
+        assert!(stderr.contains("field 40"), "{stderr}");
+    }
+    assert_eq!(tree(&sync), before);
+    assert!(!selected.exists());
+    assert!(!root.join("full/ConfigDumpInfo.xml").exists());
+
+    let custom = custom_configuration_export(&db, &root.join("custom"));
+    let stderr = String::from_utf8_lossy(&custom.stderr);
+    assert!(!custom.status.success(), "{stderr}");
+    assert!(stderr.contains("Configuration.xml"), "{stderr}");
+    assert!(stderr.contains("field 40"), "{stderr}");
+
+    // The root is an index dependency for this selection, not an output.
+    let language = root.join("language");
+    ok(&run(
+        &db,
+        &["objects"],
+        &[opt("out", &language), "Language.English".into()],
+    ));
+    assert!(language.join("Languages/English.xml").is_file());
+}
+
+#[test]
+fn an_unrecognized_configuration_cannot_disappear_from_the_selection() {
+    use ibcmd_rs::metadata_model::brace::Brace;
+    let (root, db) = lab("unrecognized-configuration");
+    // The service row still identifies the descriptor, but its envelope
+    // cannot contribute a kind or path to the metadata index.
+    mutate_descriptor(&db, "afb733a6-eae8-418b-b73c-fb9eb581e093", |row| {
+        *row = Brace::list(vec![Brace::num(999)]);
+    });
+    for output in [
+        run(&db, &[], &[root.join("full").into_os_string()]),
+        run(
+            &db,
+            &["objects"],
+            &[opt("out", &root.join("selected")), "Configuration".into()],
+        ),
+    ] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(FAILED), "{stderr}");
+        assert!(stderr.contains("Configuration.xml"), "{stderr}");
+        assert!(stderr.contains("unreadable"), "{stderr}");
+    }
+}
+
+#[test]
+fn newer_configuration_names_the_required_platform_when_none_was_given() {
+    use ibcmd_rs::metadata_model::brace::Brace;
+    let (root, db) = lab("newer-configuration");
+    mutate_configuration(&db, |fields| {
+        assert_eq!(fields[0], Brace::num(76));
+        fields[26] = Brace::num(80504);
+        fields[43] = Brace::num(80504);
+    });
+    let settings = root.join("settings.toml");
+    fs::write(&settings, "").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .env("IBCMD_RS_CONFIG", settings)
+        .env_remove("IBCMD_RS_PLATFORM")
+        .args(["infobase", "config", "export"])
+        .arg(opt("db-path", &db))
+        .arg(root.join("out"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(FAILED), "{stderr}");
+    for expected in ["Configuration.xml", "80504", "--platform 8.5.4"] {
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
 fn install_unadmitted_common_module_descriptor(db: &Path) {
     use ibcmd_rs::metadata_model::brace::Brace;
     mutate_descriptor(db, "6d1c2a0e-1cd0-4f00-9a00-000000000001", |descriptor| {
@@ -2744,6 +2883,15 @@ fn extension_export_info_status_objects_and_base_sync_match_native_8327_hashes()
         &[sync_dir.as_os_str().to_owned()],
     );
     ok(&sync_noop);
+    let descriptor = sync_dir.join("Configuration.xml");
+    let original = root.join("original.xml");
+    fs::rename(&descriptor, &original).unwrap();
+    ok(&run_ext(
+        &applied_db,
+        &["--extension", ext, "--sync"],
+        &[sync_dir.as_os_str().to_owned()],
+    ));
+    assert_eq!(fs::read(descriptor).unwrap(), fs::read(original).unwrap());
     let sync_update = run_ext(
         &mixed_db,
         &["--extension", ext, "--sync"],

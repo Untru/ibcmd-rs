@@ -138,7 +138,7 @@ impl DumpInfo {
 #[derive(Clone, Debug)]
 pub(crate) struct IncrementalExport {
     base: Option<(PathBuf, DumpInfo)>,
-    sync: bool,
+    pub(super) sync: bool,
     native_versions: bool,
 }
 

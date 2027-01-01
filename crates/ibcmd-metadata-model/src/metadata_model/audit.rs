@@ -86,9 +86,19 @@ struct Measured {
 
 pub use ibcmd_schema::metadata_kind::is_descriptor_xml;
 
+pub(super) fn source_entry(entry: &walkdir::DirEntry) -> bool {
+    !(entry.depth() == 1
+        && entry.file_type().is_dir()
+        && entry
+            .file_name()
+            .to_str()
+            .is_some_and(ibcmd_xml::source_tree::is_export_scratch))
+}
+
 pub fn descriptor_xmls(root: &Path) -> Vec<PathBuf> {
     let mut paths = WalkDir::new(root)
         .into_iter()
+        .filter_entry(source_entry)
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_file())
         .filter(|entry| {

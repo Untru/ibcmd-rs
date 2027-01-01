@@ -1272,7 +1272,7 @@ pub(crate) fn verify_source(
     let complete_export = issues.is_empty();
     fn files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut files = BTreeMap::new();
-        for p in crate::source_listing::walk(root).files {
+        for p in crate::source_listing::walk(root)?.files {
             let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
             if rel == "ConfigDumpInfo.xml" || rel.starts_with(".ibcmd/") {
                 continue;

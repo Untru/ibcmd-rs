@@ -243,6 +243,7 @@ fn any_form_needs_layout_8_5_1(root: &std::path::Path) -> bool {
     use std::io::Read;
     walkdir::WalkDir::new(root)
         .into_iter()
+        .filter_entry(super::audit::source_entry)
         .filter_map(Result::ok)
         .filter(|entry| {
             entry.file_type().is_file()

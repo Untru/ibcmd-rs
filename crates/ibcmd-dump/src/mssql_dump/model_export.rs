@@ -774,6 +774,7 @@ pub(super) struct ModelExport {
     pub(super) report: ModelIndexReport,
     reference_positions: HashMap<String, usize>,
     prepared_rows: HashMap<String, PreparedRow>,
+    absent_default_style: bool,
     #[cfg(test)]
     rows_reusing_headers: std::sync::atomic::AtomicUsize,
 }
@@ -1426,6 +1427,17 @@ impl ModelExport {
         if let Some(trace) = &mut plan.trace {
             trace.capture(&prepared_rows);
         }
+        // Root preflight can replace the parsed descriptor with cached XML.
+        // Keep the style decision available for subsequent body exports.
+        let absent_default_style = plan
+            .root
+            .as_ref()
+            .and_then(|id| prepared_rows.get(id))
+            .and_then(|row| match &row.descriptor {
+                PreparedDescriptor::Configuration(root) => root.default_style_uuid(),
+                _ => None,
+            })
+            .is_some_and(|uuid| context.names.absent_object(uuid) == Some(true));
         // Resolve and serialize each selected descriptor in one
         // worker, freeing the IR before the next job. Keep any errors local
         // to this descriptor for the normal ordered validation/output pass.
@@ -1447,9 +1459,49 @@ impl ModelExport {
             report,
             reference_positions,
             prepared_rows,
+            absent_default_style,
             #[cfg(test)]
             rows_reusing_headers: Default::default(),
         })
+    }
+
+    pub(super) fn configuration_id(&self) -> Option<&str> {
+        self.plan.root.as_deref()
+    }
+
+    /// Render the selected main root before an overwrite or sync can change
+    /// any files. The batch reader reuses this XML only for identical bytes.
+    pub(super) fn prepare_configuration(
+        &mut self,
+        selected: &BTreeSet<String>,
+        rows: &[ConfigRow],
+        texts: &BTreeMap<&str, &MetadataTextRow>,
+    ) -> Result<()> {
+        let Some(id) = self.plan.root.as_deref() else {
+            return Ok(());
+        };
+        if self.extension || !selected.contains(id) {
+            return Ok(());
+        }
+        let row = rows
+            .iter()
+            .find(|row| row.file_name == id)
+            .context("configuration descriptor row is missing")?;
+        let stored = row.binary_bytes()?;
+        let text = texts
+            .get(id)
+            .context("configuration descriptor text is missing")?;
+        let descriptor = self
+            .export_row(text, &stored)
+            .context("no configuration descriptor decoder")??;
+        self.prepared_rows.insert(
+            id.to_owned(),
+            PreparedRow {
+                stored: std::sync::Arc::from(stored.as_ref()),
+                descriptor: PreparedDescriptor::Xml(String::from_utf8(descriptor.xml)?),
+            },
+        );
+        Ok(())
     }
 
     pub(super) fn has_checked_references(&self, id: &str) -> bool {
@@ -1490,15 +1542,7 @@ impl ModelExport {
     }
 
     pub(super) fn absent_default_style(&self) -> bool {
-        self.plan
-            .root
-            .as_ref()
-            .and_then(|id| self.prepared_rows.get(id))
-            .and_then(|row| match &row.descriptor {
-                PreparedDescriptor::Configuration(root) => root.default_style_uuid(),
-                _ => None,
-            })
-            .is_some_and(|uuid| self.names().absent_object(uuid) == Some(true))
+        self.absent_default_style
     }
 
     pub(super) fn names(&self) -> &NameIndex {
@@ -1812,7 +1856,7 @@ impl ModelExport {
     /// `Subsystems/A/Subsystems/B.xml`: the folders follow the full name.
     fn relative_path(&self, file_name: &str, kind: &str) -> Option<PathBuf> {
         if kind == "Configuration" {
-            return Some(PathBuf::from("Configuration.xml"));
+            return Some(PathBuf::from(CONFIGURATION_XML));
         }
         let mut path = self.source_directories.get(file_name)?.clone();
         path.as_mut_os_string().push(".xml");
@@ -1967,10 +2011,16 @@ pub fn configuration_compatibility_from_storage(
 fn configuration_compatibility_from_read(
     read: impl Fn(&str) -> Result<ibcmd_metadata_model::metadata_model::brace::Brace>,
 ) -> Result<bool> {
-    let uuid = ibcmd_metadata_model::metadata_model::root::export::root_configuration_uuid(&read(
-        "root",
-    )?)?;
-    let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape(&read(&uuid)?)?;
+    use ibcmd_metadata_model::metadata_model::root::export::{
+        root_configuration_uuid, stored_shape,
+    };
+
+    let uuid = read("root")
+        .and_then(|row| root_configuration_uuid(&row))
+        .context("cannot locate Configuration.xml")?;
+    let shape = read(&uuid)
+        .and_then(|row| stored_shape(&row))
+        .with_context(|| format!("cannot read Configuration.xml ({uuid})"))?;
     Ok(shape == ibcmd_metadata_model::metadata_model::root::ConfigurationShape::V76)
 }
 
@@ -3858,6 +3908,7 @@ mod tests {
             report: ModelIndexReport::default(),
             reference_positions: HashMap::new(),
             prepared_rows: HashMap::new(),
+            absent_default_style: false,
             rows_reusing_headers: Default::default(),
         };
         assert_eq!(

@@ -1159,6 +1159,15 @@ fn convert_cf_to_xml(
             None,
         )
     })?;
+    if let Some(reason) = export.missing_configuration_reason() {
+        return Err(failure(
+            &mut report,
+            PHASE_PREFLIGHT,
+            "conversion.cf-export-entry-failed",
+            reason.to_owned(),
+            Some("Configuration.xml".to_owned()),
+        ));
+    }
     if export.storage.failed != 0 {
         return Err(failure(
             &mut report,

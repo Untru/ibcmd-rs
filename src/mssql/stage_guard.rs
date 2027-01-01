@@ -492,7 +492,7 @@ fn compare_state(
         TreeFiles::Unlisted => TreeComparer::hashing(
             &output_root,
             request.source_root,
-            source_listing::walk(request.source_root).files,
+            source_listing::walk(request.source_root)?.files,
             request.path_prefix,
         ),
     };
@@ -2757,7 +2757,7 @@ mod tests {
             ],
             &[],
         );
-        let walked = source_listing::walk(&root);
+        let walked = source_listing::walk(&root).unwrap();
         let comparer = TreeComparer::hashing(&root.join("virtual"), &root, walked.files, &[]);
         produce(&comparer, "Configuration.xml", b"<a/>");
         produce(&comparer, "Catalogs/A.xml", b"<a><x>2</x></a>");
@@ -2787,7 +2787,7 @@ mod tests {
             ("Interfaces/OwnInterface.xml", b"<interface/>"),
         ];
         let (root, _) = comparer(files, &[]);
-        let walked = source_listing::walk(&root);
+        let walked = source_listing::walk(&root).unwrap();
         let comparer = TreeComparer::hashing(&root.join("virtual"), &root, walked.files, &[]);
         for (relative, bytes) in files {
             produce(&comparer, relative, bytes);
@@ -2811,7 +2811,7 @@ mod tests {
             let missing = format!("{folder}/Missing.xml");
             let extra = format!("{folder}/Extra.xml");
             let (root, _) = comparer(&[(&changed, b"<old/>"), (&missing, b"<missing/>")], &[]);
-            let walked = source_listing::walk(&root);
+            let walked = source_listing::walk(&root).unwrap();
             let comparer = TreeComparer::hashing(&root.join("virtual"), &root, walked.files, &[]);
             produce(&comparer, &changed, b"<new/>");
             produce(&comparer, &extra, b"<extra/>");

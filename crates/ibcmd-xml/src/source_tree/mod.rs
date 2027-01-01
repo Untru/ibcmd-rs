@@ -16,6 +16,37 @@ pub use reader::{
 pub use writer::rename_directory_new;
 pub use writer::{SourceTreeWriter, publish_new, publish_new_with_limits};
 
+/// Root entries reserved by in-place CF export. Recognition is sufficient
+/// for source traversal only. Cleanup also requires the publisher's receipt.
+pub const EXPORT_SCRATCH_PREFIX: &str = ".ibcmd-export-";
+pub const OVERWRITE_PENDING: &str = ".ibcmd-overwrite-pending";
+pub const OVERWRITE_RECOVERY: &str = "Wait for the export to stop. If the marker remains, \
+    preserve the entire directory. Recover into a separate empty directory from old, or \
+    combine saving with the remaining original entries if old is absent. Include hidden files \
+    but exclude the marker and export scratch. Verify the copy, then rename the original directory \
+    aside and put the verified copy in its place, or use the copy at its new path.";
+pub const INDEX_DIR: &str = ".ibcmd";
+
+pub fn is_export_scratch(name: &str) -> bool {
+    name.strip_prefix(EXPORT_SCRATCH_PREFIX)
+        .is_some_and(|id| ObjectUuid::parse(id).is_ok())
+}
+
+/// The marker stays at the root even while the index directory moves.
+/// A dangling link or an unreadable marker cannot prove completion.
+pub fn check_overwrite(root: &std::path::Path) -> std::io::Result<()> {
+    let path = root.join(OVERWRITE_PENDING);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(std::io::Error::other(format!(
+            "interrupted or active CF overwrite at {}. The second line names the export scratch. \
+             {OVERWRITE_RECOVERY}",
+            path.display()
+        ))),
+    }
+}
+
 /// Classifies a relative source path without reading its payload.
 /// Classification does not validate path safety or source XML.
 pub fn classify_source_path(path: &str) -> SourceKind {
@@ -962,6 +993,31 @@ mod tests {
             })
         ));
     }
+    #[test]
+    fn bootstrap_skips_only_root_export_scratch_and_refuses_pending_publication() {
+        let t = Temp::new();
+        let scratch = ".ibcmd-export-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        t.file(&format!("{scratch}/tree/Configuration.xml"), b"oversize");
+        t.file(&format!("Ext/{scratch}/resource"), b"x");
+        t.file(".ibcmd-export-not-scratch/data", b"y");
+        let limits = ReaderLimits {
+            files: 2,
+            total_bytes: 2,
+            ..ReaderLimits::default()
+        };
+        let reader = SourceTreeReader::new(limits).unwrap();
+        assert_eq!(reader.read_cf_bootstrap(&t.0).unwrap().entries().len(), 2);
+        assert!(matches!(
+            read_source_tree_strict(&t.0, ReaderLimits::default()),
+            Err(SourceTreeError::UnsafePath(path)) if path.contains(scratch)
+        ));
+        t.file(".ibcmd-overwrite-pending", b"pending");
+        assert!(matches!(
+            reader.read_cf_bootstrap(&t.0),
+            Err(SourceTreeError::UnsafePath(path)) if path.contains(".ibcmd-overwrite-pending")
+        ));
+    }
+
     #[test]
     fn cf_bootstrap_excludes_index_before_charging_limits() {
         let t = Temp::new();

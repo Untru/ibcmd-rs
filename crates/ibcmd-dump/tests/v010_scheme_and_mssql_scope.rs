@@ -452,10 +452,32 @@ fn build_scope_rows_dir(rows_dir: &Path, mode: ScopeFixtureMode) {
         classes.len(),
         classes.join(","),
     );
+    // All mobile functionality is disabled. The physical tables still
+    // carry every mandatory key, including the Undefined permission.
+    let keys = ibcmd_schema::metadata_record_upgrades::configuration_permission_map_order(
+        false, false, false,
+    );
+    let mut permissions = vec![keys.len().to_string()];
+    for key in keys {
+        let key = match key {
+            Some(id) => format!(
+                "{{\"#\",{},{id}}}",
+                ibcmd_format_schema::configuration_root::PERMISSION_CLASS_ID
+            ),
+            None => "{\"U\"}".to_owned(),
+        };
+        permissions.push(format!("{{{key},{{\"B\",0}}}}"));
+    }
+    let flags = (1..=38)
+        .filter(|id| !matches!(id, 4 | 13..=15))
+        .map(|id| format!("{{{id},0,0}}"))
+        .collect::<Vec<_>>();
+    let functionalities =
+        ibcmd_schema::configuration_mobile::FUNCTIONALITIES.map(|(id, _)| format!("{{{id},0}}"));
     let settings = format!(
         "{{76,{{0,{}}},\"\",1,{},{},{},{},{},0,\"\",\"\",\"\",1,{{0,0}},1,{{0,0}},1,{},80501,{{0,0}},0,0,{ZERO_UUID},{ZERO_UUID},{ZERO_UUID},\
-         {{1,{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}}},{ZERO_UUID},{ZERO_UUID},2,{ZERO_UUID},3,{{0,0}},{{0}},2,\"\",80501,1,0,\
-         {ZERO_UUID},{ZERO_UUID},{ZERO_UUID},1,{ZERO_UUID},{{2,0}},{{0,0}},{{2,0,0}},{{0}},{ZERO_UUID},\"\",0,1,{{0}},1,0,3,0,{{0}},{{0}},0,1,1,{}}}",
+         {{1,{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,1}}}},{ZERO_UUID},{ZERO_UUID},2,{ZERO_UUID},3,{{0,0}},{{{}}},2,\"\",80501,1,0,\
+         {ZERO_UUID},{ZERO_UUID},{ZERO_UUID},1,{ZERO_UUID},{{2,{},{}}},{{0,0}},{{2,{},{},0}},{{0}},{ZERO_UUID},\"\",0,1,{{0}},1,0,3,0,{{0}},{{0}},0,1,1,{}}}",
         common_header(&synthetic_uid(5), "Example"),
         ["{0}"; 5].join(","),
         ZERO_UUID,
@@ -463,6 +485,11 @@ fn build_scope_rows_dir(rows_dir: &Path, mode: ScopeFixtureMode) {
         ZERO_UUID,
         ZERO_UUID,
         [ZERO_UUID; 4].join(","),
+        permissions.join(","),
+        flags.len(),
+        flags.join(","),
+        functionalities.len(),
+        functionalities.join(","),
         [ZERO_UUID; 8].join(","),
     );
     let header = format!("{{9cd510cd-abfc-11d4-9434-004095e12fc7,{{1,{settings},0}}}}");
@@ -753,6 +780,7 @@ fn mssql_dump_common_form_succeeds_and_conflicting_owned_form_still_reports_unce
         build_scope_rows_dir(&rows_dir, ScopeFixtureMode::WithCommonFormAndLayout);
         let args = scope_dump_args(&rows_dir, &out_dir, Vec::new(), Vec::new());
         let report = run_scope_dump(&args, DumpHooks::default()).unwrap();
+        assert!(out_dir.join("Configuration.xml").is_file());
         let table = &report.tables[0];
         assert!(
             !table
