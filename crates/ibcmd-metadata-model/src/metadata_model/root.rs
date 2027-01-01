@@ -571,18 +571,7 @@ pub(super) fn configuration_shape(
     })
 }
 
-/// Both ordinary export and compilation require the base vocabulary.
-/// Extension export has its own controlled-property projection.
-fn validate_stored_controls(model: &ibcmd_ir::IrObject, extension: bool) -> Result<()> {
-    if !extension
-        && let Some(mode) = model.get(cfg::F_DEFAULT_RUN_MODE).and_then(IrValue::as_str)
-        && cfg::MAIN_RUN_MODES.from_xml(Some(mode)).is_none()
-    {
-        bail!(
-            "Configuration.{} {mode} requires an extension root",
-            cfg::F_DEFAULT_RUN_MODE.0
-        );
-    }
+fn validate_stored_controls(model: &ibcmd_ir::IrObject) -> Result<()> {
     if let Some(IrValue::EnumList(values)) = model.get(cfg::F_USE_PURPOSES)
         && let Some(value) = values
             .iter()
@@ -789,7 +778,7 @@ fn properties_tuple(
         &resolver,
     )?;
     let extension = ir.is_adopted() || ir.get(cfg::F_EXTENSION_PURPOSE).is_some();
-    validate_stored_controls(&ir, extension).map_err(unsupported)?;
+    validate_stored_controls(&ir).map_err(unsupported)?;
     let extension_compatibility = if extension {
         pack_version(
             text_of(p, cfg::F_CONFIG_EXT_COMPAT_MODE.0),
@@ -1904,6 +1893,8 @@ mod tests {
             compile(&object, &context)
         };
         compile_root("DefaultRunMode", "ManagedApplication").unwrap();
+        compile_root("DefaultRunMode", "Auto").unwrap();
+        assert!(compile_root("DefaultRunMode", "Unknown").is_err());
         assert!(compile_root("DefaultInterface", "Interface.Unknown").is_err());
         assert!(
             compile_root(
@@ -1913,7 +1904,6 @@ mod tests {
             .is_err()
         );
         for (name, value) in [
-            ("DefaultRunMode", "Auto"),
             ("UsePurposes", "<Value>MobilePlatformApplication</Value>"),
             ("DynamicListsUserSettingsStorage", "SettingsStorage.A"),
             ("URLExternalDataStorage", "SettingsStorage.A"),

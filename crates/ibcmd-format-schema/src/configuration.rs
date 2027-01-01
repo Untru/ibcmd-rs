@@ -361,7 +361,7 @@ pub static EXTENSION_PURPOSE_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
-// Ordinary roots have two measured modes. Extensions also store Auto.
+// Ordinary roots and extensions share the three stored run modes.
 const ORDINARY: EnumEntry = EnumEntry {
     brace: "0",
     xml: Some("OrdinaryApplication"),
@@ -372,14 +372,13 @@ const MANAGED: EnumEntry = EnumEntry {
     xml: Some("ManagedApplication"),
     edt: Some("ManagedApplication"),
 };
-pub const MAIN_RUN_MODES: ValueMap = ValueMap::new(&[ORDINARY, MANAGED]);
 
 // The mobile value is evidenced only on extension reads. The ordinary
 // reader and the descriptor writer both require this smaller vocabulary.
 pub const ROOT_STORED_PURPOSES: ValueMap =
     ValueMap::new(&[crate::basic_form::PLATFORM_APPLICATION]);
 
-pub static DEFAULT_RUN_MODE_VALUES: ValueMap = ValueMap::new(&[
+pub const MAIN_RUN_MODES: ValueMap = ValueMap::new(&[
     ORDINARY,
     MANAGED,
     EnumEntry {
@@ -388,6 +387,8 @@ pub static DEFAULT_RUN_MODE_VALUES: ValueMap = ValueMap::new(&[
         edt: Some("Auto"),
     },
 ]);
+
+pub static DEFAULT_RUN_MODE_VALUES: ValueMap = MAIN_RUN_MODES;
 
 pub static SCRIPT_VARIANT_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {

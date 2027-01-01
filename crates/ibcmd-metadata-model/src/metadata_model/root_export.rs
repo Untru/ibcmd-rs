@@ -1366,7 +1366,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         "ConfigurationExtensionCompatibilityMode",
         extension_compatibility,
     ));
-    super::validate_stored_controls(&model, false)?;
+    super::validate_stored_controls(&model)?;
     push(property(cfg::F_DEFAULT_RUN_MODE)?);
     let Some(IrValue::EnumList(purposes)) = model.get(cfg::F_USE_PURPOSES) else {
         bail!("missing Configuration UsePurposes");
@@ -1733,6 +1733,18 @@ mod tests {
         assert_eq!(
             export_descriptor("Configuration", &row, &context).unwrap(),
             xml
+        );
+        // The base configuration in the native samples also stores Auto.
+        let auto = xml.replace(">ManagedApplication<", ">Auto<");
+        let compiled =
+            compile_descriptor("Configuration", &path, auto.as_bytes(), &descriptor_context)
+                .unwrap();
+        let parsed = parse_row(&compiled).unwrap();
+        let tuple = super::read_row(&parsed).unwrap().tuple;
+        assert_eq!(tuple[21].as_atom(), Some("2"));
+        assert_eq!(
+            export_descriptor("Configuration", &compiled, &context).unwrap(),
+            auto
         );
         // The row a native import stages: the compatibility in field 26 is the
         // configuration's own (8.3.24), the extension compatibility in field 43
