@@ -699,16 +699,19 @@ pub const CELL_HYPERLINK_REPRESENTATION: FactRule = FactRule {
     load: FactLoadBehavior::Take,
 };
 
+/// Table record member shared by the fact writer and the raw tail codec.
+pub const TABLE_SAVE_COLORS: FactRule = FactRule {
+    tags: &["Table"],
+    source: FactSource::Item("73", 3),
+    element: "SaveColors",
+    replaces: &[],
+    values: &SAVE_COLORS,
+    load: FactLoadBehavior::TakeDisallowV83,
+};
+
 /// Complete declarative table of scalar/pair 8.5.1 <-> XML 2.21 fact rules.
 pub const FACT_RULES: &[FactRule] = &[
-    FactRule {
-        tags: &["Table"],
-        source: FactSource::Item("73", 3),
-        element: "SaveColors",
-        replaces: &[],
-        values: &SAVE_COLORS,
-        load: FactLoadBehavior::TakeDisallowV83,
-    },
+    TABLE_SAVE_COLORS,
     FactRule {
         tags: &["SpreadSheetDocumentField"],
         source: FactSource::BagMember("15", 27),

@@ -3515,6 +3515,23 @@ pub fn encode_form_root_trailer(
     Ok(raw)
 }
 
+// SaveColors is carried in the base tail for the fact writer. The raw
+// codec must still reject codes that have no XML spelling.
+fn check_table_save_colors(kind: ObjectKind, revision: &str, tail: &[Brace]) -> Result<()> {
+    use ibcmd_format_schema::form_v85_rules::{FactSource, TABLE_SAVE_COLORS};
+    let rule = TABLE_SAVE_COLORS;
+    if kind == ObjectKind::FormTable
+        && let FactSource::Item(expected, slot) = rule.source
+        && revision == expected
+    {
+        let raw = as_atom(item(tail, slot, rule.element)?, rule.element)?;
+        if rule.values.from_brace(raw).is_none() {
+            bail!("Table.{}: unknown code {raw}", rule.element);
+        }
+    }
+    Ok(())
+}
+
 /// Decodes a form control's appended tail (e.g. rev-73 Table 28-slot tail or
 /// rev-48 InputField 1-slot tail) directly from `ResolvedSchema`.
 pub fn decode_form_item_tail(
@@ -3540,6 +3557,7 @@ pub fn decode_form_item_tail(
             tail.len()
         );
     }
+    check_table_save_colors(kind, revision, tail)?;
     for (index, accounting) in schema.revision.slots.iter().enumerate() {
         match accounting {
             SlotAccounting::ConstDefault(expected_raw) => {
@@ -3621,6 +3639,7 @@ pub fn encode_form_item_tail(
             tail[slot] = encode_field_value(value, spec.value_kind, profile, resolver, &label)?;
         }
     }
+    check_table_save_colors(object.kind, schema.revision.revision_tag, &tail)?;
     Ok(tail)
 }
 
