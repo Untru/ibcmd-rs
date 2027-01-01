@@ -260,8 +260,8 @@ pub use source_asset_diagnostics::{
 /// the inverse of and checks every page against.
 #[doc(hidden)]
 pub use source_assets::{
-    help_link_marker_is_anchor, help_standard_picture_negative_index, normalize_help_html,
-    rewrite_help_links,
+    help_link_marker_is_anchor, help_standard_picture_negative_index,
+    multiple_parent_configurations, normalize_help_html, rewrite_help_links,
 };
 
 pub(crate) use form_body::FormItemTraceSink;

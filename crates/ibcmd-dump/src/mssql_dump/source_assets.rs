@@ -1538,7 +1538,7 @@ pub(super) fn insert_parent_configuration_assets(
             };
             vec![(body.to_string(), name)]
         } else if ibcmd_schema::configuration_root::has_multiple_suppliers(&fields) {
-            let Some(bodies) = parent_configuration_bodies(&fields, file_names, metadata) else {
+            let Some(bodies) = parent_configuration_bodies(text, file_names, metadata) else {
                 list.kind = SourceAssetKind::UnresolvedParentList;
                 continue;
             };
@@ -1560,11 +1560,11 @@ pub(super) fn insert_parent_configuration_assets(
 }
 
 fn parent_configuration_bodies(
-    fields: &[&str],
+    text: &str,
     file_names: &BTreeSet<&str>,
     metadata: &[MetadataTextRow],
 ) -> Option<Vec<(String, String)>> {
-    let suppliers = ibcmd_schema::configuration_root::distribution_suppliers(fields)?;
+    let suppliers = multiple_parent_configurations(text)?;
     let mut roots = metadata
         .iter()
         .filter(|row| super::is_configuration_metadata_row(row));
@@ -1572,21 +1572,41 @@ fn parent_configuration_bodies(
     if roots.next().is_some() {
         return None;
     }
+    suppliers
+        .into_iter()
+        .map(|(id, name)| {
+            let key = format!("{root}.{id}");
+            file_names.contains(key.as_str()).then_some((key, name))
+        })
+        .collect()
+}
+
+/// A complete distribution record with a unique, portable filename per ID.
+/// The caller joins these names to the stored bodies or the source files.
+#[doc(hidden)]
+pub fn multiple_parent_configurations(text: &str) -> Option<Vec<(String, String)>> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if scan_1c_braced_value(text, 0)? != text.len() {
+        return None;
+    }
+    let fields = split_1c_braced_fields(text, 0)?;
+    let suppliers = ibcmd_schema::configuration_root::distribution_suppliers(&fields)?;
+    if suppliers.len() < 2 {
+        return None;
+    }
     let mut ids = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut bodies = Vec::new();
     for (id, quoted) in suppliers {
         let (name, used) = parse_1c_quoted_string_with_len(quoted)?;
-        let key = format!("{root}.{id}");
         if used != quoted.len()
             || !ibcmd_1c_text::is_source_path_segment(&name)
-            || !file_names.contains(key.as_str())
             || !ids.insert(id.to_ascii_lowercase())
             || !names.insert(name.to_lowercase())
         {
             return None;
         }
-        bodies.push((key, name));
+        bodies.push((id.to_owned(), name));
     }
     Some(bodies)
 }

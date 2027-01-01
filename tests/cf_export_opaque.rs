@@ -676,6 +676,45 @@ fn vendor_names_follow_supplier_ids_across_counted_items() {
 }
 
 #[test]
+fn exported_suppliers_round_trip_through_base_free_import() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("suppliers.cf");
+    let tree = temp.0.join("tree");
+    fs::write(
+        &input,
+        vendor_archive("Second", &format!("1,-1,{CONFIG},{CONFIG}")),
+    )
+    .unwrap();
+    success(run(&input, &tree, "2.20", &[]));
+    let rebuilt = temp.0.join("rebuilt.cf");
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "bootstrap", "--base-free", "--platform", "8.3.27"])
+        .arg(&tree)
+        .arg(&rebuilt)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let second = temp.0.join("second");
+    let report = success(run(&rebuilt, &second, "2.20", &[]));
+    let rows = report["export"]["storage"]["entries"].as_array().unwrap();
+    for (id, name) in [(FIRST_VERSION, "First"), (NEXT_VERSION, "Second")] {
+        let key = format!("{CONFIG}.{id}");
+        let row = rows.iter().find(|row| row["logical_name"] == key).unwrap();
+        let path = format!("Ext/ParentConfigurations/{name}.cf");
+        assert_eq!(row["outputs"][0], path);
+        assert_eq!(
+            fs::read(tree.join(&path)).unwrap(),
+            fs::read(second.join(&path)).unwrap()
+        );
+    }
+    let list = "Ext/ParentConfigurations.bin";
+    assert_eq!(
+        fs::read(tree.join(list)).unwrap(),
+        fs::read(second.join(list)).unwrap()
+    );
+}
+
+#[test]
 fn unresolved_supplier_lists_warn_and_leave_the_other_files_available() {
     let temp = TempDirectory::new();
     let input = temp.0.join("vendors.cf");
