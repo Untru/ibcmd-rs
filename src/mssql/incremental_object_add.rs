@@ -614,7 +614,12 @@ pub(super) fn try_stage_new_objects(
             checked_files += 1;
         }
 
-        let compat = compat_from_packed(cfg_facts.compatibility);
+        let (major, minor, patch) =
+            ibcmd_restructure::configuration_service::CompatibilityMode::from_stored(
+                cfg_facts.compatibility,
+            )?
+            .components();
+        let compat = Compat(major, minor, patch);
         let shared_names = NameIndex::from_config_index(&context.descriptors.index);
         for (candidate, plain, bsl_bodies) in &verify_descriptors {
             if !plain.is_empty() {
@@ -1216,14 +1221,6 @@ fn find_header_name(node: &Brace) -> Option<String> {
         return Some(name.to_owned());
     }
     members.iter().find_map(find_header_name)
-}
-
-fn compat_from_packed(packed: u32) -> Compat {
-    if packed >= 80_000 {
-        Compat(packed / 10_000, (packed / 100) % 100, packed % 100)
-    } else {
-        Compat(8, 3, 27)
-    }
 }
 
 fn verify_object_descriptor(

@@ -121,13 +121,15 @@ macro_rules! held_file_read {
 held_file_read!(FileDb);
 held_file_read!(WriteSession);
 
-pub(in crate::dropin) fn require_settled(db: &mut impl HeldFileRead) -> Result<()> {
+pub(in crate::dropin) fn require_settled(db: &mut WriteSession) -> Result<()> {
+    db.configuration_storage()?
+        .require_classic_operation("Изменение расширения")?;
     require_settled_with_stage(db, false, false)
 }
 
-pub(in crate::dropin) fn require_settled_for_extension_delete(
-    db: &mut impl HeldFileRead,
-) -> Result<()> {
+pub(in crate::dropin) fn require_settled_for_extension_delete(db: &mut WriteSession) -> Result<()> {
+    db.configuration_storage()?
+        .require_classic_operation("Удаление расширения")?;
     require_settled_with_stage(db, true, false)
 }
 

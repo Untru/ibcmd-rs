@@ -9,6 +9,7 @@
 use crate::brace::{Brace, parse_row, parse_row_strict};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Decompress, FlushDecompress, Status};
+use ibcmd_format_schema::ProfileId;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Native configuration root-v2 envelope. Its supplier signature is opaque
@@ -89,6 +90,268 @@ pub struct ConfigurationVersion {
     pub format: ConfigurationVersionFormat,
     pub compatibility: u32,
     pub features: Vec<String>,
+}
+
+/// Compatibility of a configuration on a current platform. This is not a
+/// platform profile. Native ibcmd 8.5.4.2145 (#1649, modes-854.md) measured
+/// all 27 8.3 modes, unlisted 8.3.28-30 and 8.4.1, and the 80502/80503
+/// boundary. 80505 was imported but could not be applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompatibilityMode(u32);
+
+impl CompatibilityMode {
+    pub const ORDINARY_ONLY: Self = Self(1);
+    pub const PLATFORM_854: Self = Self(80504);
+    pub const OBJECT_FEATURE: &str = "3b294bed-fed0-4338-ba85-4a9e4d03f4ed";
+
+    // XML exceptions and the release exported for each. Version8_2_14
+    // and Version8_3_8 also pack by the ordinary rule.
+    const EXCEPTIONS: [(&'static str, Self, (u32, u32)); 4] = [
+        ("Version8_1", Self::ORDINARY_ONLY, (1, 0)),
+        ("Version8_2_13", Self(2), (2, 13)),
+        ("Version8_2_16", Self(80214), (2, 16)),
+        ("DontUse", Self(80308), (3, 8)),
+    ];
+
+    pub fn from_xml(name: &str) -> Option<Self> {
+        Self::from_xml_for(name, ProfileId::V8_5_4)
+    }
+
+    pub fn from_xml_for(name: &str, profile: ProfileId) -> Option<Self> {
+        if let Some(&(_, mode, (minor, _))) = Self::EXCEPTIONS.iter().find(|entry| entry.0 == name)
+            && (minor != 2 || profile == ProfileId::V8_5_4)
+        {
+            return Some(mode);
+        }
+        let (minor, patch) = name.strip_prefix("Version8_")?.split_once('_')?;
+        let part = |text: &str| {
+            if text.len() > 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            text.parse::<u32>().ok()
+        };
+        let value = 80000 + part(minor)? * 100 + part(patch)?;
+        if profile == ProfileId::V8_5_4 {
+            Self::from_packed(value).ok()
+        } else {
+            Self::from_stored(value).ok()
+        }
+    }
+
+    /// Profile-independent descriptor and archive inspection.
+    pub fn from_stored(value: u32) -> Result<Self> {
+        if (80000..=89999).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Self::from_packed(value)
+        }
+    }
+
+    pub fn stored_xml_name(value: u32, profile: ProfileId) -> Result<String> {
+        if profile == ProfileId::V8_5_4 {
+            return Self::from_packed(value).map(Self::xml_name);
+        }
+        // 8.3.27 and 8.5.1 retain ordinary release numbers for 8.2.
+        if value == Self::ORDINARY_ONLY.packed() {
+            return Ok(Self::ORDINARY_ONLY.xml_name());
+        }
+        ensure!(
+            (80000..=89999).contains(&value),
+            "unsupported packed compatibility mode {value} for {profile:?}"
+        );
+        Ok(format!("Version8_{}_{}", value / 100 % 100, value % 100))
+    }
+
+    pub fn from_packed(value: u32) -> Result<Self> {
+        // The two three-part exceptional releases cannot also occur as
+        // ordinary numeric encodings. The two-part sentinel has no patch.
+        let exceptional = Self::EXCEPTIONS
+            .iter()
+            .any(|entry| entry.1.packed() == value);
+        let reserved = Self::EXCEPTIONS.iter().any(|&(_, mode, (minor, patch))| {
+            mode != Self::ORDINARY_ONLY && value == 80000 + minor * 100 + patch
+        });
+        ensure!(
+            exceptional || ((80000..=89999).contains(&value) && !reserved),
+            "unsupported packed compatibility mode {value}"
+        );
+        Ok(Self(value))
+    }
+
+    pub const fn packed(self) -> u32 {
+        self.0
+    }
+
+    pub fn components(self) -> (u32, u32, u32) {
+        let (minor, patch) = Self::EXCEPTIONS
+            .iter()
+            .find(|entry| entry.1 == self)
+            .map_or((self.0 / 100 % 100, self.0 % 100), |entry| entry.2);
+        (8, minor, patch)
+    }
+
+    pub fn xml_name(self) -> String {
+        if self == Self::ORDINARY_ONLY {
+            return "Version8_1".into();
+        }
+        let (_, minor, patch) = self.components();
+        format!("Version8_{minor}_{patch}")
+    }
+
+    pub fn uses_objects(self) -> bool {
+        self.0 >= 80503
+    }
+
+    pub fn is_future(self) -> bool {
+        self.0 > Self::PLATFORM_854.0
+    }
+
+    /// The separate 7-create-load capture in #1649 has a CF at 8.3.27
+    /// and a marker at the empty template's mode. The XML measurements
+    /// do not establish which marker a different initial CF load creates.
+    pub fn initial_cf_marker(self) -> Option<Self> {
+        (self.0 == 80327).then_some(Self::PLATFORM_854)
+    }
+
+    /// Only these 8.5.4 transitions have a measured classic schema.
+    /// Format 216 alone is insufficient: DontUse drops 21 service tables.
+    pub fn can_apply_classic(self) -> bool {
+        matches!(self.0, 80327 | 80501)
+    }
+
+    pub fn file_format(self) -> ConfigurationVersionFormat {
+        self.file_layout(false).0
+    }
+
+    /// The 8.5.1 archive writer uses 217 even without palette features.
+    pub fn archive_format(self) -> ConfigurationVersionFormat {
+        if self.0 == 80501 {
+            ConfigurationVersionFormat::V217
+        } else {
+            self.file_format()
+        }
+    }
+
+    fn version_bytes(self, format: ConfigurationVersionFormat, features: &[&str]) -> Vec<u8> {
+        use crate::brace::serialize_row;
+        use crate::brace_list;
+
+        let mut record = vec![
+            Brace::num(i64::from(self.0)),
+            Brace::num(features.len() as i64),
+        ];
+        record.extend(features.iter().map(|uuid| brace_list![Brace::uuid(uuid)]));
+        serialize_row(&brace_list![brace_list![
+            Brace::num(i64::from(format.code())),
+            Brace::num(0),
+            Brace::list(record),
+        ]])
+    }
+
+    pub fn archive_version(self, features: &[&str]) -> Result<Vec<u8>> {
+        let format = self.archive_format();
+        ensure!(
+            (format != ConfigurationVersionFormat::V216 || features.is_empty())
+                && self.uses_objects() == features.contains(&Self::OBJECT_FEATURE),
+            "unsupported archive features for compatibility {}",
+            self.0
+        );
+        Ok(self.version_bytes(format, features))
+    }
+
+    fn file_layout(
+        self,
+        object_marker: bool,
+    ) -> (ConfigurationVersionFormat, &'static [&'static str]) {
+        if object_marker || self.uses_objects() {
+            (ConfigurationVersionFormat::V217, &[Self::OBJECT_FEATURE])
+        } else {
+            (ConfigurationVersionFormat::V216, &[])
+        }
+    }
+
+    /// The configuration blob and classic table row follow the mode.
+    /// The separate object-store CONFIGSAVE marker always carries the feature.
+    pub fn file_version(self, object_marker: bool) -> Vec<u8> {
+        let (format, features) = self.file_layout(object_marker);
+        self.version_bytes(format, features)
+    }
+}
+
+impl ConfigurationVersion {
+    fn validate_features(&self, platform: &ibcmd_platform::Platform) -> Result<()> {
+        for feature in &self.features {
+            ensure!(
+                platform
+                    .features()
+                    .iter()
+                    .any(|known| known.uuid().eq_ignore_ascii_case(feature)),
+                "configuration version has an unknown platform feature {feature}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Shared by the archive checker and the 8.5.4 configuration blobs.
+    pub fn validate_layout(&self, platform: &ibcmd_platform::Platform) -> Result<()> {
+        self.validate_features(platform)?;
+        let compatibility = self.compatibility;
+        let mode = if platform.xml_format() == ibcmd_platform::XmlFormat::V2_22 {
+            CompatibilityMode::from_packed(compatibility)?
+        } else {
+            CompatibilityMode::from_stored(compatibility)?
+        };
+        ensure!(
+            self.format == mode.archive_format()
+                || (self.format == mode.file_format() && self.features.is_empty()),
+            "configuration version format differs from its compatibility {compatibility}"
+        );
+        ensure!(
+            mode.uses_objects()
+                == self
+                    .features
+                    .iter()
+                    .any(|id| id == CompatibilityMode::OBJECT_FEATURE),
+            "configuration object feature differs from compatibility {compatibility}"
+        );
+        Ok(())
+    }
+
+    /// A storage selector can predate both heads. Check its registry
+    /// independently of the applied mode and the marker layout.
+    pub fn validate_file_features(&self) -> Result<()> {
+        self.validate_features(&ibcmd_platform::for_xml_format(
+            ibcmd_platform::XmlFormat::V2_22,
+        )?)
+    }
+
+    pub fn file_mode(&self, object_marker: bool) -> Result<CompatibilityMode> {
+        let mode = CompatibilityMode::from_packed(self.compatibility)?;
+        ensure!(
+            self.compatibility <= 80505,
+            "unmeasured file import mode {} on 8.5.4",
+            self.compatibility
+        );
+        let platform = ibcmd_platform::for_xml_format(ibcmd_platform::XmlFormat::V2_22)?;
+        if object_marker {
+            self.validate_features(&platform)?;
+            let (format, features) = mode.file_layout(true);
+            ensure!(
+                self.format == format
+                    && self
+                        .features
+                        .iter()
+                        .map(String::as_str)
+                        .eq(features.iter().copied()),
+                "unsupported marker format {} or features for mode {}",
+                self.format.code(),
+                self.compatibility
+            );
+        } else {
+            self.validate_layout(&platform)?;
+        }
+        Ok(mode)
+    }
 }
 
 fn number<T: std::str::FromStr>(node: &Brace, label: &str) -> Result<T> {
@@ -547,8 +810,64 @@ pub fn inflate_complete_row_bounded(bytes: &[u8], planned_len: usize) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::names::deflate;
     const ID: &str = "11111111-1111-4111-8111-111111111111";
+    #[test]
+    fn file_modes_match_native_854_rows() {
+        for (name, expected, exported) in [
+            ("Version8_1", 1, "Version8_1"),
+            ("Version8_2_13", 2, "Version8_2_13"),
+            ("Version8_2_14", 80214, "Version8_2_16"),
+            ("Version8_2_16", 80214, "Version8_2_16"),
+            ("DontUse", 80308, "Version8_3_8"),
+            ("Version8_3_24", 80324, "Version8_3_24"),
+            ("Version8_3_27", 80327, "Version8_3_27"),
+            ("Version8_5_1", 80501, "Version8_5_1"),
+            ("Version8_3_30", 80330, "Version8_3_30"),
+            ("Version8_4_1", 80401, "Version8_4_1"),
+            ("Version8_5_2", 80502, "Version8_5_2"),
+            ("Version8_5_3", 80503, "Version8_5_3"),
+            ("Version8_5_4", 80504, "Version8_5_4"),
+            ("Version8_5_5", 80505, "Version8_5_5"),
+        ] {
+            let mode = CompatibilityMode::from_xml(name).unwrap();
+            assert_eq!(mode.packed(), expected);
+            assert_eq!(mode.xml_name(), exported);
+            let classic = "\u{feff}{\r\n{216,0,\r\n{80324,0}\r\n}\r\n}"
+                .replace("80324", &expected.to_string());
+            let marker = "\u{feff}{\r\n{217,0,\r\n{80324,1,\r\n{3b294bed-fed0-4338-ba85-4a9e4d03f4ed}\r\n}\r\n}\r\n}"
+                .replace("80324", &expected.to_string());
+            let blob = if expected < 80503 { &classic } else { &marker };
+            for (saved, text) in [(true, &marker), (false, blob)] {
+                assert_eq!(mode.file_version(saved), text.as_bytes());
+                let row = parse_version_plain(text.as_bytes()).unwrap();
+                assert_eq!(row.file_mode(saved).unwrap(), mode);
+            }
+            assert_eq!(mode.can_apply_classic(), matches!(expected, 80327 | 80501));
+        }
+        for patch in 1..=27 {
+            let name = format!("Version8_3_{patch}");
+            assert_eq!(
+                CompatibilityMode::from_xml(&name).unwrap().packed(),
+                80300 + patch
+            );
+        }
+        for name in [
+            "Version8_2",
+            "Garbage",
+            "Version8_3_100",
+            "Version9_3_1",
+            "Version8_3_+1",
+        ] {
+            assert!(CompatibilityMode::from_xml(name).is_none(), "{name}");
+        }
+        for number in [0, 3, 79999, 80213, 80216, 90000, u32::MAX] {
+            let err = CompatibilityMode::from_packed(number).unwrap_err();
+            assert!(err.to_string().contains(&number.to_string()));
+        }
+    }
+
     #[test]
     fn root_envelope_is_complete_and_keeps_its_signature_field() {
         let row = format!("{{2,{ID},}}");

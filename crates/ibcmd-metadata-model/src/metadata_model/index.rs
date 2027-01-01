@@ -431,19 +431,11 @@ impl ConfigIndex {
             .or_else(|| self.external_types.get(name).map(String::as_str))
     }
 
-    /// The configuration's compatibility mode as `(major, minor, release)`
-    /// (`Version8_3_24` -> `(8, 3, 24)`); `None` when absent or `DontUse`.
+    /// The canonical compatibility of the stored configuration.
     pub fn compatibility_version(&self) -> Option<(u32, u32, u32)> {
-        let mode = self
-            .compatibility_mode
-            .as_deref()?
-            .strip_prefix("Version")?;
-        let mut parts = mode.split('_').map(|part| part.parse::<u32>().ok());
-        Some((
-            parts.next()??,
-            parts.next()??,
-            parts.next().flatten().unwrap_or(0),
-        ))
+        use ibcmd_restructure::configuration_service::CompatibilityMode;
+        CompatibilityMode::from_xml(self.compatibility_mode.as_deref()?)
+            .map(CompatibilityMode::components)
     }
 }
 

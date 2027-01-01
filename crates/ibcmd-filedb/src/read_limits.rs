@@ -57,6 +57,12 @@ impl ReadBudget {
     pub(crate) fn check(&self) -> Result<()> {
         (self.check)()
     }
+    pub(crate) fn remaining_object_bytes(&self) -> Result<u64> {
+        self.state
+            .lock()
+            .map(|state| state.object_bytes)
+            .map_err(|_| Error::Refused("read budget lock poisoned".into()))
+    }
     pub(crate) fn object(&mut self, bytes: u64) -> Result<()> {
         self.check()?;
         let mut state = self
