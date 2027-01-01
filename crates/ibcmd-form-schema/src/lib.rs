@@ -1803,7 +1803,11 @@ impl FormGroupAssociatedTableElementSchema {
 
     pub fn item_id<'a>(self, options: &'a [&'a str]) -> Option<&'a str> {
         let value = options.get(self.option_slot)?.trim();
-        (value != "0" && value.parse::<u64>().is_ok()).then_some(value)
+        match value {
+            "-1" => Some(""),
+            "0" => None,
+            _ => value.parse::<u64>().ok().map(|_| value),
+        }
     }
 }
 

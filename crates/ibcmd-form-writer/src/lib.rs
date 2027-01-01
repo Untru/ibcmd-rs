@@ -5341,6 +5341,7 @@ fn native_container_payload(
             })?;
             // Payload member 26 is the id of the item the element names.
             let associated = match item.associated_table_element_id.as_deref().map(str::trim) {
+                Some("") => "-1".to_owned(),
                 Some(name) => match items.get(name) {
                     Some(target) => target.id.clone(),
                     None => name
@@ -5401,6 +5402,7 @@ fn native_container_payload(
         }
         "Pages" => {
             let associated = match item.associated_table_element_id.as_deref().map(str::trim) {
+                Some("") => "-1".to_owned(),
                 Some(name) => items
                     .get(name)
                     .map(|target| target.id.clone())
@@ -11182,6 +11184,24 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
                             );
                         }
                         _ => item.collapsed_representation_title_present = true,
+                    }
+                }
+                if matches!(
+                    local.as_str(),
+                    "AssociatedTableElementId" | "MinValue" | "MaxValue"
+                ) && let Some(item) = current_child_items.last_mut()
+                    && path.last() == Some(&item.tag)
+                    && xml_attribute_value(&event, "type")?.as_deref() == Some("xs:string")
+                {
+                    match (item.tag.as_str(), local.as_str()) {
+                        ("Pages" | "UsualGroup", "AssociatedTableElementId") => {
+                            item.associated_table_element_id = Some(String::new());
+                        }
+                        ("InputField", "MinValue" | "MaxValue") => {
+                            item.scalars
+                                .insert(format!("{local}@type"), "xs:string".to_owned());
+                        }
+                        _ => {}
                     }
                 }
                 if local.ends_with("Font")

@@ -14626,6 +14626,9 @@ fn parse_form_child_item_with_metadata_owners(
             }
             let options = split_1c_braced_fields(options_text, 0)?;
             let item_id = schema.item_id(&options)?;
+            if item_id.is_empty() {
+                return Some(String::new());
+            }
             Some(
                 item_name_by_id
                     .get(item_id)
@@ -36076,19 +36079,13 @@ pub(super) fn format_form_child_item_xml(
     // `ChoiceButtonPicture` never share a field anywhere in the stand, so
     // nothing constrains that pair and the range stays whole: `MinValue` leads
     // `MaxValue` on all 231 fields that carry both.
-    if let Some(value) = &item.input_min_value {
-        xml.push_str(&format!(
-            "{tab}\t<MinValue xsi:type=\"{}\">{}</MinValue>\r\n",
-            value.xsi_type,
-            escape_xml_text(&value.text)
-        ));
-    }
-    if let Some(value) = &item.input_max_value {
-        xml.push_str(&format!(
-            "{tab}\t<MaxValue xsi:type=\"{}\">{}</MaxValue>\r\n",
-            value.xsi_type,
-            escape_xml_text(&value.text)
-        ));
+    for (name, value) in [
+        ("MinValue", &item.input_min_value),
+        ("MaxValue", &item.input_max_value),
+    ] {
+        if let Some(value) = value {
+            push_typed_value(&mut xml, &tab, name, value.xsi_type, &value.text);
+        }
     }
     if item.choice_button_picture_ref.is_some() || item.choice_button_picture_file_name.is_some() {
         xml.push_str(&format_form_picture_element(
@@ -37375,11 +37372,14 @@ pub(super) fn format_form_child_item_xml(
     // `PagesRepresentation` and ahead of `ExtendedTooltip` and `ChildItems`.
     // No pair is counted both ways, so the site immediately ahead of the
     // extended tooltip satisfies every observation on both kinds.
-    if let Some(associated_table_element_id) = &item.associated_table_element_id {
-        xml.push_str(&format!(
-            "{tab}\t<AssociatedTableElementId xsi:type=\"xs:string\">{}</AssociatedTableElementId>\r\n",
-            escape_xml_text(associated_table_element_id)
-        ));
+    if let Some(value) = &item.associated_table_element_id {
+        push_typed_value(
+            &mut xml,
+            &tab,
+            "AssociatedTableElementId",
+            "xs:string",
+            value,
+        );
     }
     if item.tag != "Table"
         && let Some(extended_tooltip) = &item.extended_tooltip
@@ -38746,6 +38746,17 @@ pub(super) fn should_emit_explicit_table_skip_on_input(item: &FormChildItem) -> 
         && (item.strict_table_schema
             || (!form_table_has_hierarchical_navigation(item)
                 && (item.row_picture_data_path.is_some() || item.rows_picture_ref.is_some())))
+}
+
+fn push_typed_value(xml: &mut String, tab: &str, tag: &str, ty: &str, text: &str) {
+    if ty == "xs:string" && text.is_empty() {
+        xml.push_str(&format!("{tab}\t<{tag} xsi:type=\"xs:string\"/>\r\n"));
+    } else {
+        xml.push_str(&format!(
+            "{tab}\t<{tag} xsi:type=\"{ty}\">{}</{tag}>\r\n",
+            escape_xml_text(text)
+        ));
+    }
 }
 
 fn empty_form_service_item_xml(item: &FormChildItem, tab: &str, importance: &str) -> String {

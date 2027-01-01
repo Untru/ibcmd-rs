@@ -1335,3 +1335,18 @@ fn modern_table_color_settings_use_separate_tail_members() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn empty_typed_strings_are_distinct_from_absent_properties() -> Result<()> {
+    for (tag, name) in [
+        ("InputField", "MinValue"),
+        ("InputField", "MaxValue"),
+        ("Pages", "AssociatedTableElementId"),
+        ("UsualGroup", "AssociatedTableElementId"),
+    ] {
+        let property = format!(r#"<{name} xsi:type="xs:string"/>"#);
+        let source = form(tag, name, &property);
+        assert!(round_trip_control(&source, "2.20")?.contains(&property));
+    }
+    Ok(())
+}
