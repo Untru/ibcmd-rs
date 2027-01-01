@@ -144,14 +144,9 @@ pub(super) struct ConfigDumpInfoInventory<'a> {
 /// How [`write_config_dump_info`] responds when the decoded inventory cannot
 /// canonically route every versioned entry.
 ///
-/// A full MSSQL `Config`-table dump decodes every metadata text, so a route
-/// that fails to resolve there is an internal inconsistency and must fail
-/// the export ([`Self::Fail`]). A CF storage image, by contrast, is allowed
-/// to be only partially *recognized* by this exporter -- unrecognized
-/// records are already disclosed as `opaque` in the export report, and every
-/// unroutable entry stems from exactly such a record -- so a
-/// ConfigDumpInfo.xml that cannot be complete is skipped rather than
-/// half-written or turned into a whole-export failure ([`Self::Skip`]).
+/// Full configuration snapshots require every route. Detached projections
+/// and speculative child lookups may instead signal that a complete
+/// inventory is unavailable using [`Self::Skip`].
 /// Structural corruption (an undecodable/mismatched `versions` blob,
 /// duplicate metadata names) stays a hard error under both policies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -301,8 +296,7 @@ pub(super) fn canonical_reference_names(
 /// The parts of the rows (the nested `<Metadata>` of ConfigDumpInfo.xml:
 /// attributes, tabular sections, commands, ...), (owner id, part id) -> name, as
 /// [`write_config_dump_info`] lists them under the rows `version_ids`.
-/// `None` when a part cannot be named (the export of a partly recognized
-/// image skips ConfigDumpInfo.xml then).
+/// `None` when a part cannot be named.
 ///
 /// The incremental export (`super::incremental`) compares them with the
 /// base's: a part renamed is named in other objects' files whose rows keep
@@ -1260,12 +1254,6 @@ fn build_config_dump_children(
     }
 
     if !unresolved_child_roles.is_empty() {
-        // Same partial-inventory rule as the top-level routes: on a CF storage
-        // image an unresolved child role always traces back to a record this
-        // exporter did not recognize (already disclosed as `opaque` in the
-        // report), so the incomplete ConfigDumpInfo.xml is skipped rather than
-        // half-written; a full MSSQL Config-table dump decodes every text, so
-        // there the same condition stays a hard error.
         if partial_inventory_policy == ConfigDumpInfoPartialInventoryPolicy::Skip {
             return Ok(None);
         }

@@ -246,6 +246,72 @@ fn indexed(input: &Path, tree: &Path, profile: &str) {
     fs::write(tree.join(".user/notes.txt"), "retained unindexed user file").unwrap();
 }
 
+// An older exporter could index just Configuration.xml even with both
+// companions missing. Reproduce that index without asking the current
+// exporter to accept an incomplete snapshot.
+fn legacy_indexed(input: &Path, tree: &Path, profile: &str, versioned: bool) {
+    use sha2::{Digest, Sha256};
+
+    let seed = tree.with_extension("seed.cf");
+    fs::write(&seed, archive("OfflineDemo", false)).unwrap();
+    indexed(&seed, tree, profile);
+    let path = tree.join(".ibcmd/index.tsv");
+    let index = fs::read_to_string(&path).unwrap();
+    let digest = Sha256::digest(fs::read(input).unwrap());
+    let mut text = format!("# ibcmd-rs tree index 2\nbase\t{digest:x}\n");
+    for line in index.lines().skip(2) {
+        text.push_str(line);
+        text.push('\n');
+        if versioned && line.starts_with("written\t") {
+            let version = format!("{}00000000", FIRST_VERSION.replace('-', ""));
+            for id in [CONFIG, OPAQUE, SECOND_OPAQUE] {
+                text.push_str(&format!("version\t{id}\t{version}\n"));
+            }
+        }
+    }
+    fs::write(path, text).unwrap();
+}
+
+#[test]
+fn a_snapshot_requires_an_inventory_even_without_strict_mode() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("snapshot.cf");
+    let tree = temp.0.join("tree");
+    fs::write(&input, archive("OfflineDemo", false)).unwrap();
+    indexed(&input, &tree, "2.20");
+    let before = common::files(&tree);
+    let incomplete = Format15Document::new(7, canonical_configuration_entries("OfflineDemo"));
+    for (bytes, service, reason) in [
+        (
+            write_format15_to_vec(&incomplete).unwrap(),
+            "root",
+            "versions",
+        ),
+        (
+            versioned_archive("OfflineDemo", 1, FIRST_VERSION, FIRST_VERSION),
+            "versions",
+            OPAQUE,
+        ),
+    ] {
+        fs::write(&input, bytes).unwrap();
+        let output = run(&input, &tree, "2.20", &["--overwrite", "--index"]);
+        assert_eq!(output.status.code(), Some(2));
+        let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let entries = report["export"]["storage"]["entries"].as_array().unwrap();
+        let row = entries
+            .iter()
+            .find(|e| e["logical_name"] == service)
+            .unwrap();
+        assert_eq!(row["disposition"], "failed");
+        let message = row["message"].as_str().unwrap();
+        assert!(
+            message.contains("ConfigDumpInfo.xml") && message.contains(reason),
+            "{message}"
+        );
+        assert_eq!(common::files(&tree), before);
+    }
+}
+
 #[test]
 fn known_only_strict_export_publishes_an_index_in_both_profiles() {
     let temp = TempDirectory::new();
@@ -421,7 +487,7 @@ fn missing_listed_body_preserves_the_tree_and_index_on_overwrite_and_update() {
     .unwrap();
     for flag in ["--overwrite", "--update"] {
         let tree = temp.0.join(flag);
-        indexed(&base, &tree, "2.21");
+        legacy_indexed(&base, &tree, "2.21", true);
         let before = common::files(&tree);
         let output = run(&input, &tree, "2.21", &[flag]);
         assert!(!output.status.success(), "{flag}");
@@ -440,22 +506,10 @@ fn resaved_incremental_and_full_updates_all_check_the_complete_current_image() {
         versioned_archive("OfflineDemo", 1, FIRST_VERSION, FIRST_VERSION),
     )
     .unwrap();
-    for (scenario, expected_mode, name, config_version, body_version) in [
-        (
-            "resaved",
-            "unchanged",
-            "OfflineDemo",
-            FIRST_VERSION,
-            FIRST_VERSION,
-        ),
-        (
-            "incremental",
-            "incremental",
-            "OfflineDemo",
-            FIRST_VERSION,
-            NEXT_VERSION,
-        ),
-        ("full", "full", "NewName", NEXT_VERSION, FIRST_VERSION),
+    for (scenario, name, config_version, body_version) in [
+        ("resaved", "OfflineDemo", FIRST_VERSION, FIRST_VERSION),
+        ("incremental", "OfflineDemo", FIRST_VERSION, NEXT_VERSION),
+        ("full", "NewName", NEXT_VERSION, FIRST_VERSION),
     ] {
         let input = temp.0.join(format!("{scenario}.cf"));
         fs::write(
@@ -464,27 +518,8 @@ fn resaved_incremental_and_full_updates_all_check_the_complete_current_image() {
         )
         .unwrap();
         assert_ne!(fs::read(&base).unwrap(), fs::read(&input).unwrap());
-        let control = temp.0.join(format!("{scenario}-control"));
-        indexed(&base, &control, "2.21");
-        assert!(
-            fs::read_to_string(control.join("Configuration.xml"))
-                .unwrap()
-                .contains("<Name>OfflineDemo</Name>"),
-            "the clean-room base must expose its canonical Configuration owner"
-        );
-        let default = success(run(&input, &control, "2.21", &["--update"]));
-        assert_eq!(
-            default["update"]["mode"], expected_mode,
-            "{scenario}: {default}"
-        );
-        if scenario == "incremental" {
-            assert_eq!(
-                default["update"]["changed_entries"],
-                serde_json::json!([SECOND_OPAQUE])
-            );
-        }
         let tree = temp.0.join(format!("{scenario}-strict"));
-        indexed(&base, &tree, "2.21");
+        legacy_indexed(&base, &tree, "2.21", true);
         let before = common::files(&tree);
         let strict = refused(
             run(&input, &tree, "2.21", &["--update", "--fail-on-opaque"]),
@@ -492,7 +527,7 @@ fn resaved_incremental_and_full_updates_all_check_the_complete_current_image() {
         );
         assert_eq!(strict["update"]["mode"], "full");
         assert_eq!(strict["export"]["storage"]["physical_entries"], 6);
-        assert_eq!(strict["export"]["storage"]["failed"], 0);
+        assert_eq!(strict["export"]["storage"]["failed"], 1);
         assert!(
             strict["export"]["storage"]["entries"]
                 .as_array()

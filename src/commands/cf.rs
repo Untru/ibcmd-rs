@@ -1736,7 +1736,8 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     } else {
         export.missing_configuration_reason().map(str::to_owned)
     };
-    if (args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0))
+    if (args.fail_on_opaque && export.storage.opaque > 0)
+        || export.storage.failed > 0
         || missing_root.is_some()
     {
         // Full update exports are still isolated here: neither the original
@@ -1784,17 +1785,14 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         });
     }
     let index_root = if aside.is_some() {
-        replace_from_aside(&args.output_dir, &target, &export)
+        replace_from_aside(&args.output_dir, &target)
             .map_err(|message| export_failure(&args, profile.clone(), "update_failed", message))?;
         &args.output_dir
     } else {
         &target
     };
-    // An overwrite publishes its index with the staged data. A partial
-    // result accepted without --fail-on-opaque cannot certify a later no-op.
-    let failed = export.storage.failed;
+    // An overwrite publishes its index with the staged data.
     if write_index
-        && failed == 0
         && let Err(source) = crate::load::write_tree_index(
             index_root,
             &args.input,
@@ -1824,10 +1822,10 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("{source:#}"),
         ));
     }
-    let mut report = CfExportReport {
+    let report = CfExportReport {
         schema_version: REPORT_SCHEMA_VERSION,
         command: "export",
-        ok: failed == 0,
+        ok: true,
         input: display_path(&args.input),
         output_dir: display_path(&args.output_dir),
         source_version: args.source_version.as_str(),
@@ -1836,32 +1834,11 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         update,
         errors: Vec::new(),
     };
-    if failed > 0 {
-        report.errors.push(diagnostic(
-            "entry_export_failed",
-            format!("{failed} CF storage entries could not be exported"),
-        ));
-        return Err(CfCommandError {
-            report: Box::new(CfCommandReport::Export(report)),
-        });
-    }
     Ok(CfCommandReport::Export(report))
 }
 
-/// A full update's tree replaced by the export made aside; refused, the tree
-/// untouched, when any entry failed to export.
-fn replace_from_aside(
-    tree: &Path,
-    aside: &Path,
-    export: &crate::mssql_dump::StorageImageSourceExportReport,
-) -> std::result::Result<(), String> {
-    if export.storage.failed > 0 {
-        return Err(format!(
-            "{} entries of the new file failed to export. The tree is unchanged. \
-             To inspect the partial export, export into a separate empty directory",
-            export.storage.failed
-        ));
-    }
+/// Replace the indexed tree only after the full export passed its checks.
+fn replace_from_aside(tree: &Path, aside: &Path) -> std::result::Result<(), String> {
     let index = crate::load::index::read_tree_index(tree).ok_or("the tree index went away")?;
     crate::update::replace_tree(tree, aside, &index).map_err(|source| format!("{source:#}"))
 }

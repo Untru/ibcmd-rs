@@ -4252,17 +4252,23 @@ fn dump_table_rows_with_options_mode(
         source_assets.len() + source_asset_discovery_misses.len() + metadata_audit.misses.len(),
     );
 
-    if generate_config_dump_info {
-        // Every real compiler-produced full-snapshot CF carries a `versions`
-        // service record (confirmed across the T1/T2/T3 native-evidence
-        // corpora); a storage image without one is not presenting a
-        // versioned snapshot inventory at all, so ConfigDumpInfo.xml is
-        // simply not applicable rather than an error -- clean-room and
-        // partial images are first-class inputs for this offline exporter.
-        // A `versions` record that IS present but structurally corrupt
-        // (multipart, duplicated, undecodable) still fails the export:
-        // fail-closed applies to content we claim to decode.
-        // An extension keeps its versions in `configinfo` instead.
+    // Incremental renders omit retained bodies. Their caller updates the
+    // destination inventory instead of constructing one from the subset.
+    if generate_config_dump_info && !matches!(source, SourceOrigin::CfUpdate(_)) {
+        // Fragments without a snapshot envelope have no inventory. Once
+        // the archive supplies a root or version, require the versions map.
+        let snapshot = matches!(source, SourceOrigin::FullCf | SourceOrigin::VerifiedCf(_));
+        if snapshot
+            && versions_blob.is_none()
+            && let Some(service) = ["root", "version"]
+                .into_iter()
+                .find(|name| file_names_owned.contains(*name))
+        {
+            failed_rows.push(FailedDumpRow {
+                file_name: service.to_owned(),
+                message: "ConfigDumpInfo.xml not written: snapshot has no versions row".to_owned(),
+            });
+        }
         let mut versions_origin = VersionsBlobOrigin::CfStorageImage;
         if versions_blob.is_none()
             && !rows.iter().any(|row| row.file_name == "root")
@@ -4293,12 +4299,6 @@ fn dump_table_rows_with_options_mode(
                 );
             }
         }
-        // `dump_table_rows_with_options_mode`'s in-memory `Vec<ConfigRow>`
-        // callers are the CF export path (`export_storage_image_to_source`)
-        // and test helpers built the same way — never the streamed MSSQL SQL
-        // path (that one calls `write_config_dump_info` directly from
-        // `dump_table_rows_streamed` with `VersionsBlobOrigin::MssqlConfigTable`
-        // and the `Fail` partial-inventory policy).
         if let Some(versions_blob) = versions_blob {
             let written = write_config_dump_info(
                 &output,
@@ -4306,7 +4306,11 @@ fn dump_table_rows_with_options_mode(
                 source_version,
                 &versions_blob,
                 versions_origin,
-                ConfigDumpInfoPartialInventoryPolicy::Skip,
+                if snapshot {
+                    ConfigDumpInfoPartialInventoryPolicy::Fail
+                } else {
+                    ConfigDumpInfoPartialInventoryPolicy::Skip
+                },
                 ConfigDumpInfoInventory {
                     file_names: &file_names_owned,
                     metadata_texts: &metadata_audit.rows,
@@ -4321,37 +4325,34 @@ fn dump_table_rows_with_options_mode(
                     configuration_module_groups: &configuration_module_groups,
                 },
             );
-            match written {
-                // A versions record that does not describe its container
-                // costs ConfigDumpInfo.xml, reported on that entry, not the
-                // export (fixture `configinfo_mismatch`; 2.1.34.1.cf's
-                // versions failed the whole export once).
-                Err(error) => {
-                    let entry = if versions_origin == VersionsBlobOrigin::ExtensionConfigInfo {
-                        "configinfo"
-                    } else {
-                        "versions"
-                    };
-                    failed_rows.push(FailedDumpRow {
-                        file_name: entry.to_string(),
-                        message: format!("ConfigDumpInfo.xml not written: {error:#}"),
-                    });
-                }
-                written => {
-                    written?;
-                }
+            // A full snapshot must get a positive writer result. Keep the
+            // diagnostic on the service entry alongside all other row errors.
+            let result = written.and_then(|emitted| {
+                anyhow::ensure!(emitted || !snapshot, "incomplete snapshot inventory");
+                Ok(())
+            });
+            if let Err(error) = result {
+                let entry = if versions_origin == VersionsBlobOrigin::ExtensionConfigInfo {
+                    "configinfo"
+                } else {
+                    "versions"
+                };
+                failed_rows.push(FailedDumpRow {
+                    file_name: entry.to_string(),
+                    message: format!("ConfigDumpInfo.xml not written: {error:#}"),
+                });
             }
         } else if let Some(extension) = extension::active()
             && let Some(packed_sha1) = extension.packed_sha1()
         {
             // A configuration extension has no `versions` row: its CAS
             // manifest holds the digest of every row instead.
-            config_dump_info::write_extension_config_dump_info(
+            let written = config_dump_info::write_extension_config_dump_info(
                 &output,
                 output_dir,
                 source_version,
                 packed_sha1,
-                ConfigDumpInfoPartialInventoryPolicy::Skip,
+                ConfigDumpInfoPartialInventoryPolicy::Fail,
                 ConfigDumpInfoInventory {
                     file_names: &file_names_owned,
                     metadata_texts: &metadata_audit.rows,
@@ -4366,6 +4367,7 @@ fn dump_table_rows_with_options_mode(
                     configuration_module_groups: &configuration_module_groups,
                 },
             )?;
+            anyhow::ensure!(written, "ConfigDumpInfo.xml not written for extension");
         }
     }
 
