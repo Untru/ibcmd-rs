@@ -5,7 +5,7 @@ use crate::plan::parse_indexed_xml_values;
 
 #[derive(Default)]
 pub(in crate::mssql) struct Bindings {
-    forms: Mutex<BTreeMap<String, String>>,
+    forms: Mutex<BTreeMap<String, (String, bool)>>,
     owners: Mutex<BTreeMap<String, Owner>>,
 }
 
@@ -44,8 +44,14 @@ fn attributes(xml: &[u8], kind: &str) -> Option<(String, BTreeMap<String, String
 }
 
 impl Bindings {
-    pub(super) fn record_form(&self, path: &str, hash: String) {
-        self.forms.lock().unwrap().insert(path.to_owned(), hash);
+    pub(super) fn record_form(&self, path: &str, hash: String, plain: bool) {
+        self.forms
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), (hash, plain));
+    }
+    pub(in crate::mssql) fn matches_form(&self, path: &str, source: &[u8]) -> bool {
+        self.forms.lock().unwrap().get(path) == Some(&(sha256_hex(source), true))
     }
     pub(super) fn record_owner(&self, path: &str, active: &[u8], source: &[u8]) {
         let Some(owner) = path.strip_suffix(".xml") else {
@@ -86,7 +92,12 @@ impl Bindings {
             return false;
         };
         if !path.ends_with("/Ext/Form.xml")
-            || self.forms.lock().unwrap().get(path) != Some(&sha256_hex(source))
+            || self
+                .forms
+                .lock()
+                .unwrap()
+                .get(path)
+                .is_none_or(|(digest, _)| *digest != sha256_hex(source))
         {
             return false;
         }
@@ -229,7 +240,7 @@ mod tests {
     const ID: &str = "efb60da4-345e-4ccc-a3ee-5a8caf0e207e";
     fn proof(source: &str) -> Bindings {
         let p = Bindings::default();
-        p.record_form(FORM, sha256_hex(source.as_bytes()));
+        p.record_form(FORM, sha256_hex(source.as_bytes()), true);
         let active = format!(
             r#"<MetaDataObject>
             <Catalog uuid="a965b982-1ce6-4bad-83f4-70347cb12f4f">
@@ -280,7 +291,7 @@ mod tests {
             edited.as_bytes()
         ));
         let other = "Catalogs/Other/Forms/B/Ext/Form.xml";
-        p.record_form(other, sha256_hex(source.as_bytes()));
+        p.record_form(other, sha256_hex(source.as_bytes()), true);
         assert!(!p.allows(other, state.as_bytes(), source.as_bytes()));
     }
     #[test]

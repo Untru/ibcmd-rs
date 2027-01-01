@@ -929,10 +929,10 @@ pub trait RefResolver {
         None
     }
 
-    /// Names of both local identities in an explicit XML or EDT reference.
-    /// Missing base-configuration identities are resolved separately.
-    fn local_reference_names(&self, type_id: &str, value_id: &str) -> Option<(&str, &str)> {
-        Some((self.type_name_of(type_id)?, self.name_of(value_id)?))
+    /// Prefer the owner's enum value when a child UUID has multiple names.
+    /// Keep other local hits available to diagnose a wrong owner.
+    fn design_time_value_name(&self, _owner: &str, uuid: &str) -> Option<&str> {
+        self.name_of(uuid)
     }
 
     /// Explicit QName override for a type id (e.g. `cfg:AnyRef`).
@@ -951,6 +951,33 @@ pub trait RefResolver {
     /// other lists (for example Subsystem.Content) preserve missing UUIDs.
     fn allow_raw_unresolved_db_refs(&self) -> bool {
         self.allow_raw_unresolved_refs()
+    }
+
+    /// After a name lookup misses, can a full export prove the lowercase
+    /// UUID absent? None keeps the caller's existing reference policy.
+    fn absent_object(&self, _uuid: &str) -> Option<bool> {
+        None
+    }
+
+    /// Whether the configuration provably has no type with this type id. The
+    /// default resolver proves nothing, so an unknown type stays an error.
+    fn absent_type(&self, _type_id: &str) -> bool {
+        false
+    }
+
+    /// After an owner lookup misses, was this owner's list proven complete?
+    fn absent_value(&self, _owner: &str, _value: &str) -> bool {
+        false
+    }
+
+    /// Explain why a missing value cannot be treated as deleted.
+    fn value_diagnostic(&self, _owner: &str) -> String {
+        self.name_pass_diagnostic()
+    }
+
+    /// Extra context only for refusals under an incomplete full-export index.
+    fn name_pass_diagnostic(&self) -> String {
+        String::new()
     }
 
     /// Whether an adopted tabular section inherits `LineNumberLength` when stored as `0`.

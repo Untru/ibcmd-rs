@@ -17,7 +17,7 @@
 //! target, verification may preserve the active representation after comparing
 //! the source with the active export and again with the complete staged export.
 
-mod existing;
+pub(super) mod existing;
 mod neutral;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -101,6 +101,9 @@ pub(crate) struct EmptyStageObject {
 pub(crate) struct EmptyStageContext {
     pub extension: bool,
     patch: bool,
+    /// Existing descriptors the override may compile separately or as
+    /// part of a whole object. Incremental additions also use patch mode.
+    pub(super) existing_descriptors: HashSet<PathBuf>,
     pub root: PathBuf,
     pub version: String,
     pub facts: ConfigurationFacts,
@@ -194,6 +197,7 @@ impl EmptyStageContext {
         Ok(Self {
             extension: false,
             patch: true,
+            existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
             facts,
@@ -263,6 +267,7 @@ impl EmptyStageContext {
         Ok(Self {
             extension,
             patch: !initial,
+            existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
             facts,
@@ -294,7 +299,14 @@ impl EmptyStageContext {
                 dimension_ids,
             );
         }
-        if self.patch && !self.extension {
+        if !self.extension && self.existing_descriptors.contains(path) {
+            ibcmd_metadata_model::metadata_model::compile_changed_descriptor(
+                kind,
+                path,
+                xml,
+                &self.descriptors,
+            )
+        } else if self.patch && !self.extension {
             compile_patch_descriptor(kind, path, xml, &self.descriptors)
         } else {
             compile_descriptor(kind, path, xml, &self.descriptors)
@@ -516,14 +528,67 @@ pub(crate) fn prepare_empty_object(
     path: &Path,
     keep_plain: bool,
 ) -> EmptyStageObject {
-    prepare_object(context, path, keep_plain, false)
+    prepare_object(context, path, keep_plain, false, false)
 }
 
-fn prepare_object(
+// Scan borrowed tags only. The projection decides whether slots actually collide.
+fn multiple_form_handlers(xml: &[u8]) -> bool {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut action = false;
+    let mut event = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag) | Event::Empty(tag)) => match tag.name().as_ref() {
+                b"Command" => action = false,
+                b"Events" => event = false,
+                b"Action" if action => return true,
+                b"Event" if event => return true,
+                b"Action" => action = true,
+                b"Event" => event = true,
+                _ => {}
+            },
+            Ok(Event::Eof) => return false,
+            Err(_) => return true,
+            _ => {}
+        }
+    }
+}
+
+/// Bootstrap and incremental additions have no form readback. Inspect the
+/// writer input, including the dialect inherited from the descriptor.
+pub(super) struct BootstrapWarnings<'a> {
+    pub root: &'a Path,
+    pub issues: &'a mut Vec<crate::extension::build::BuildIssue>,
+}
+
+impl BootstrapWarnings<'_> {
+    pub(super) fn form(self, path: &Path, xml: &[u8], adopted: bool) {
+        if !multiple_form_handlers(xml) {
+            return;
+        }
+        let Some(projection) =
+            ibcmd_form_writer::project_form_handler_slots_with_losses(xml, adopted)
+        else {
+            return;
+        };
+        let element = relative_of(self.root, path);
+        if let Some(message) = super::stage_guard::handler_warning(&element, &projection.dropped) {
+            self.issues.push(crate::extension::build::BuildIssue {
+                code: "form_handler_dropped",
+                element,
+                message,
+            });
+        }
+    }
+}
+
+pub(super) fn prepare_object(
     context: &EmptyStageContext,
     path: &Path,
     keep_plain: bool,
     stream_template: bool,
+    collect_warnings: bool,
 ) -> EmptyStageObject {
     let relative = relative_of(&context.root, path);
     // The writers' existence probes answer from the tree's list.
@@ -682,6 +747,10 @@ fn prepare_object(
                     &properties,
                     source,
                     &axes,
+                    collect_warnings.then_some(super::FormWarnings::Bootstrap(BootstrapWarnings {
+                        root: &context.root,
+                        issues: &mut object.warnings,
+                    })),
                 )
             });
             stage_timing::record(started, family.label(), &kind, &relative);
@@ -964,7 +1033,13 @@ fn prepare_stage(
     // One task per source XML, each mostly waiting for its files: the
     // file-bound pool, heaviest first.
     let objects = map_heaviest_first(root, &paths, |path| {
-        prepare_object(&context, path, false, streams_body(path))
+        prepare_object(
+            &context,
+            path,
+            false,
+            streams_body(path),
+            bootstrap_templates.is_some(),
+        )
     })?;
     if stage_timing::enabled() {
         eprintln!(
@@ -1999,13 +2074,20 @@ fn stage_base_free(
     let mut stage = prepare_empty_stage(&args.source_root, version)?;
     let tail_started = std::time::Instant::now();
     let proof = std::sync::Arc::new(super::stage_guard::Bindings::default());
+    let mut slot_warnings = Vec::new();
     let changed = if retain_neutral
         && snapshot.is_some_and(|s| s.holds_configuration())
         && super::stage_guard::wanted(args.verify)
         && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_none()
         && let Some(sql) = &sql_override
     {
-        existing::retain(&mut stage, args, sql, proof.clone())?
+        existing::retain(
+            &mut stage,
+            args.source_version,
+            proof.clone(),
+            &mut slot_warnings,
+            || crate::mssql_dump::active_config_bodies(sql, &args.database),
+        )?
     } else {
         None
     };
@@ -2074,7 +2156,7 @@ fn stage_base_free(
     // The guard: the state this stage would leave, exported with the model and
     // compared with the tree, before anything is written.
     let verification = if super::stage_guard::wanted(args.verify) {
-        Some(super::timed_stage_step("verify the staged state", || {
+        let mut verified = super::timed_stage_step("verify the staged state", || {
             super::stage_guard::verify_base_free_stage(
                 args,
                 sql.as_ref(),
@@ -2082,7 +2164,9 @@ fn stage_base_free(
                 &stage.tree_files,
                 changed.as_ref().map(|_| proof),
             )
-        })?)
+        })?;
+        super::stage_guard::merge_form_warnings(&mut verified.warnings, slot_warnings);
+        Some(verified)
     } else {
         None
     };
@@ -2441,6 +2525,19 @@ fn measure_stub(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handler_scan_resets_for_each_command_and_event_list() {
+        assert!(!multiple_form_handlers(
+            b"<Form><Command><Action>A</Action></Command><Command><Action>B</Action></Command><Events><Event/></Events><Events><Event/></Events></Form>"
+        ));
+        assert!(multiple_form_handlers(
+            b"<Command><Action>A</Action><Action/></Command>"
+        ));
+        assert!(multiple_form_handlers(
+            b"<Events><Event/><Event>B</Event></Events>"
+        ));
+    }
 
     #[test]
     fn explicit_xml_selector_cannot_admit_an_unsupported_tree() {

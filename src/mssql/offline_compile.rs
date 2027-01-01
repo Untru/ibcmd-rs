@@ -23,6 +23,16 @@ pub(super) fn container(sql: &SqlExec) -> bool {
     sql.detached_reason() == Some(DETACHED)
 }
 
+/// Exercise the patch writers with stored rows and no process-wide SQL state.
+#[cfg(test)]
+pub(super) fn with_test_rows<T>(
+    root: &Path,
+    rows: std::collections::HashMap<String, Vec<u8>>,
+    work: impl FnOnce(&SqlExec) -> T,
+) -> T {
+    session::Session::new(root, rows).run(|| work(&SqlExec::detached(DETACHED)))
+}
+
 /// The name the container rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
 
@@ -102,7 +112,12 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_child_syncs =
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
+    let mut forms = None;
     let (main, mut register_descriptors, external_owner) = match context {
+        Some(crate::load::CompileContext::Configuration(imports)) => {
+            forms = Some(imports);
+            (None, Default::default(), None)
+        }
         Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
         Some(crate::load::CompileContext::External(owner)) => {
             (None, Default::default(), Some(owner))
@@ -235,7 +250,14 @@ pub(crate) fn compile_source_rows_offline_with_base(
             .par_iter()
             .map(|xml| {
                 session.run(|| {
-                    prepare_metadata_object_stage(sql, OFFLINE_DATABASE, xml.clone(), Some(&source))
+                    prepare_metadata_object_stage_for_files(
+                        sql,
+                        OFFLINE_DATABASE,
+                        xml.clone(),
+                        Some(&source),
+                        None,
+                        forms,
+                    )
                 })
             })
             .collect::<Result<Vec<_>>>()
@@ -855,6 +877,7 @@ mod tests {
                     &super::parse_simple_metadata_xml_properties(xml)?,
                     None,
                     &super::mssql_compile_axes_from_metadata_xml(xml)?,
+                    None,
                 )
             })?;
             crate::module_blob::inflate_raw(&rows[0].blob)
@@ -867,19 +890,45 @@ mod tests {
         assert_eq!(stage("2.22", first.blob.clone(), minimal)?, expected);
         assert!(stage("2.22", first.blob, source).is_err());
 
+        // Keep the command count explicit so the slot check can distinguish
+        // an empty command list from an unreadable envelope.
         let partial = |marker: &str| {
-            // A partial root exercises range dispatch without an export upgrade.
             let plain = format!(
-                r#"{{4,{{{marker},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}},"stored",{{0}},{{0}},{{0}},{{0}},{{0}},0,0}}"#
+                r#"{{4,{{{marker},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}},"stored",{{0}},{{0}},{{0,0}},{{0}},{{0}},0,0}}"#
             );
             crate::module_blob::deflate_raw(plain.as_bytes())
         };
+        let xml = ibcmd_form_writer::form::load_8_5_1::form_with_descriptor_version(
+            source.as_bytes(),
+            Some("2.21"),
+        )?;
         for marker in ["48", "59", "99"] {
-            let updated = stage("2.21", partial(marker)?, source)?;
+            let base = partial(marker)?;
+            let patched =
+                crate::module_blob::pack_form_body_blob_from_form_xml_with_source_and_assets(
+                    &base, &xml, None, None, None,
+                )?;
             let expected = format!(
-                r#"{{4,{{{marker},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}},"stored",{{0}},{{0}},{{0}},{{0}},{{0}},0,0}}"#
+                r#"{{4,{{{marker},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}},"stored",{{0}},{{0}},{{0,0}},{{0}},{{0}},0,0}}"#
             );
-            assert_eq!(updated.as_slice(), expected.as_bytes());
+            assert_eq!(
+                crate::module_blob::inflate_raw(&patched.blob)?.as_slice(),
+                expected.as_bytes()
+            );
+
+            // The range writer can edit ReadOnly in isolation. Staging also
+            // needs a recognized root to exclude hidden handler bindings.
+            let updated = stage("2.21", base, source);
+            if marker == "59" {
+                assert_eq!(updated?.as_slice(), expected.as_bytes());
+            } else {
+                let error = updated.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cannot compile implicit handler slots")
+                );
+            }
         }
         let error = stage("2.22", partial("48")?, source).unwrap_err();
         let reason = format!("{error:#}");

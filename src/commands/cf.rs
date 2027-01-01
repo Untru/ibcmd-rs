@@ -887,10 +887,12 @@ fn bootstrap(
     drop(tree);
     counts.asset_files += templates.len();
     counts.source_files += templates.len();
+    let mut warnings = Vec::new();
     let (patch, _, bodies) = crate::mssql::base_free_cf::bootstrap_patch(
         &args.source_dir,
         args.source_version,
         templates,
+        &mut warnings,
     )
     .map_err(|source| {
         bootstrap_failure(&args, "bootstrap_compile_failed", format!("{source:#}"))
@@ -947,7 +949,7 @@ fn bootstrap(
             entries_written: publication.write.entries_written,
             entries_validated: publication.validation.entries_validated,
         }),
-        warnings: Vec::new(),
+        warnings: bootstrap_warnings(warnings),
         errors: Vec::new(),
     }))
 }
@@ -1067,19 +1069,22 @@ fn bootstrap_extension(
             entries_written: publication.write.entries_written,
             entries_validated: publication.validation.entries_validated,
         }),
-        warnings: compilation
-            .warnings
-            .into_iter()
-            .map(|issue| CfDiagnostic {
-                code: issue.code,
-                message: issue.message,
-                element: Some(issue.element),
-                expected: None,
-                actual: None,
-            })
-            .collect(),
+        warnings: bootstrap_warnings(compilation.warnings),
         errors: Vec::new(),
     }))
+}
+
+fn bootstrap_warnings(issues: Vec<crate::extension::build::BuildIssue>) -> Vec<CfDiagnostic> {
+    issues
+        .into_iter()
+        .map(|issue| CfDiagnostic {
+            code: issue.code,
+            message: issue.message,
+            element: Some(issue.element),
+            expected: None,
+            actual: None,
+        })
+        .collect()
 }
 
 /// `cf bootstrap --base-free`: the tree's rows from the base-free stage, as
@@ -1088,10 +1093,12 @@ fn bootstrap_base_free(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
+    let mut warnings = Vec::new();
     let (patch, retained, _) = crate::mssql::base_free_cf::bootstrap_patch(
         &args.source_dir,
         args.source_version,
         Vec::new(),
+        &mut warnings,
     )
     .map_err(|source| {
         bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
@@ -1139,7 +1146,7 @@ fn bootstrap_base_free(
             entries_written: publication.write.entries_written,
             entries_validated: publication.validation.entries_validated,
         }),
-        warnings: Vec::new(),
+        warnings: bootstrap_warnings(warnings),
         errors: Vec::new(),
     }))
 }

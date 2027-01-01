@@ -584,6 +584,15 @@ fn form_222_bootstrap_exports_the_stored_group_in_each_dialect() {
         ]))
     };
     export(&common::fixture(CASE).join("input.cf"), &tree, "8.5.4");
+    // The 8.3.27 reader projects a V76 root at compatibility 8.3.27
+    // with Taxi (3, 3). The home-page fixture uses (2, 2).
+    let configuration = tree.join("Configuration.xml");
+    let xml = fs::read_to_string(&configuration).unwrap();
+    let original = "<InterfaceCompatibilityMode>TaxiEnableVersion8_2</InterfaceCompatibilityMode>";
+    let taxi = "<InterfaceCompatibilityMode>Taxi</InterfaceCompatibilityMode>";
+    assert!(xml.contains(original));
+    fs::write(configuration, xml.replace(original, taxi)).unwrap();
+
     let relative = "CommonForms/ФормаСлева/Ext/Form.xml";
     let group = "<Group>AutoScreenTypeSensitive</Group>";
     fs::write(
@@ -618,6 +627,8 @@ fn form_222_bootstrap_exports_the_stored_group_in_each_dialect() {
             export(&archive, &output, platform)["source_version"],
             version
         );
+        let configuration = fs::read_to_string(output.join("Configuration.xml")).unwrap();
+        assert!(configuration.contains(taxi), "{version}");
         let xml = fs::read_to_string(output.join(relative)).unwrap();
         assert!(xml.contains(&format!(r#"version="{version}""#)), "{xml}");
         for property in [

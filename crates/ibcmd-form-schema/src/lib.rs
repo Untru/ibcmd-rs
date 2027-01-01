@@ -256,6 +256,11 @@ pub fn form_attribute_column_builtin_type_reference(type_id: &str) -> Option<&'s
         })
 }
 
+/// Children of a StandardPeriod literal in a choice list or choice parameter.
+pub fn form_choice_period_member(name: &str) -> bool {
+    matches!(name, "variant" | "startDate" | "endDate")
+}
+
 // A `ChoiceList` item whose value is a design-time value of a platform-defined
 // type names the type by identifier and the member by ordinal, and the platform
 // writes both out: the type's QName as the `xsi:type` of the `<Value>` element
@@ -2146,8 +2151,10 @@ impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
     pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
+    const PRIMARY_ACTION_SLOT: usize = 8;
 
     pub const IDENTITY_SLOT: usize = 1;
+    pub const NAME_SLOT: usize = 2;
     pub const TITLE_SLOT: usize = 3;
     pub const TOOLTIP_SLOT: usize = 4;
     pub const USE_RIGHTS_SLOT: usize = 5;
@@ -2158,21 +2165,34 @@ impl<'a> FormCommandSchema<'a> {
         fields: &[&str],
         mut string: impl FnMut(&str, bool) -> bool,
     ) -> bool {
-        const NAME: usize = 2;
-        const PRIMARY: usize = 8;
         let Some(extra) = fields.get(Self::PRIMARY_ACTION_CALL_TYPE_SLOT + 1..) else {
             return false;
         };
         let [bindings @ .., _, _] = extra else {
             return false;
         };
-        string(fields[NAME], false)
-            && string(fields[PRIMARY], true)
+        string(fields[Self::NAME_SLOT], false)
+            && string(fields[Self::PRIMARY_ACTION_SLOT], true)
             && bindings.len().is_multiple_of(2)
             && bindings.chunks_exact(2).all(|binding| {
                 let cleared = bindings.len() == 2 && is_cleared_after(binding[0], binding[1]);
                 string(binding[0], cleared)
             })
+    }
+
+    /// Handler and call type tokens, including empty slots, in storage order.
+    pub fn initial_bindings(
+        fields: &'a [&'a str],
+    ) -> Option<impl Iterator<Item = (&'a str, &'a str)>> {
+        let members = Self::initial_members(fields)?;
+        let primary = (
+            members[Self::PRIMARY_ACTION_SLOT],
+            members[Self::PRIMARY_ACTION_CALL_TYPE_SLOT],
+        );
+        let [extra @ .., _, _] = members.get(Self::PRIMARY_ACTION_CALL_TYPE_SLOT + 1..)? else {
+            return None;
+        };
+        Some(std::iter::once(primary).chain(extra.chunks_exact(2).map(|pair| (pair[0], pair[1]))))
     }
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
@@ -2630,9 +2650,6 @@ pub const FORM_EXTENDED_TOOLTIP_XML_ORDER: &[FormExtendedTooltipXmlProperty] = &
     FormExtendedTooltipXmlProperty::TextColor,
     FormExtendedTooltipXmlProperty::Font,
     FormExtendedTooltipXmlProperty::Title,
-    // `TitleHeight` trails `Title` (2 of the 3 native tooltips that carry it)
-    // and `AutoMaxWidth` (1); nothing else shares a tooltip with it.
-    FormExtendedTooltipXmlProperty::TitleHeight,
     FormExtendedTooltipXmlProperty::Hyperlink,
     FormExtendedTooltipXmlProperty::GroupHorizontalAlign,
     // The alignment run of a tooltip is `GroupHorizontalAlign`,
@@ -2642,6 +2659,8 @@ pub const FORM_EXTENDED_TOOLTIP_XML_ORDER: &[FormExtendedTooltipXmlProperty] = &
     // three remaining pairs never share a tooltip, so their order is fixed by
     // the two that do rather than by the field family's opposite run.
     FormExtendedTooltipXmlProperty::GroupVerticalAlign,
+    // One measured form places TitleHeight after GroupVerticalAlign in a tooltip.
+    FormExtendedTooltipXmlProperty::TitleHeight,
     FormExtendedTooltipXmlProperty::HorizontalAlign,
     FormExtendedTooltipXmlProperty::VerticalAlign,
     // The sole native tooltip carrying `BorderColor` writes it after `Title`;
@@ -11302,6 +11321,127 @@ impl FormChartSelectionMode {
         Self::CODES
             .iter()
             .find_map(|&(name, value)| (code.trim() == value).then_some(Some(name)))
+    }
+}
+
+pub const EMPTY_CHART_SETTINGS: &str = "{0,0}";
+
+pub struct FormGanttTimeScale<'a> {
+    pub levels: &'a [&'a str],
+    pub back_color: &'a str,
+    pub text_color: &'a str,
+}
+
+impl<'a> FormGanttTimeScale<'a> {
+    pub fn read(fields: &'a [&'a str]) -> Option<Self> {
+        let [
+            rev,
+            placement,
+            count,
+            levels @ ..,
+            transparent,
+            back_color,
+            text_color,
+            current,
+        ] = fields
+        else {
+            return None;
+        };
+        if rev.trim() != "3"
+            || placement.trim() != "0"
+            || levels.is_empty()
+            || count.trim().parse::<usize>().ok()? != levels.len()
+            || transparent.trim() != "0"
+            || current.trim() != "0"
+        {
+            return None;
+        }
+        Some(Self {
+            levels,
+            back_color,
+            text_color,
+        })
+    }
+}
+
+/// Revision 8 of a Gantt time-scale level in a form attribute.
+pub struct FormGanttLevel<'a> {
+    pub measure: &'a str,
+    pub line: &'a str,
+    pub day_rule: &'static str,
+    pub format: &'a str,
+}
+
+impl<'a> FormGanttLevel<'a> {
+    pub const DAY_RULES: &'static [(&'static str, &'static str)] =
+        &[("MonthDay", "1"), ("MonthDayWeekDay", "3")];
+
+    pub fn emit(&self, xml: &mut String, inner: &str, measure: &str, line: &str, format: &str) {
+        let leaf = format!("{inner}\t");
+        let rule = self.day_rule;
+        xml.push_str(&format!(
+            "{inner}<d4p1:level>\r\n\
+{leaf}<d4p1:measure>{measure}</d4p1:measure>\r\n\
+{leaf}<d4p1:interval>1</d4p1:interval>\r\n\
+{leaf}<d4p1:show>true</d4p1:show>\r\n"
+        ));
+        xml.push_str(line);
+        xml.push_str(&format!(
+            "{leaf}<d4p1:scaleColor>#C0C0C0</d4p1:scaleColor>\r\n\
+{leaf}<d4p1:dayFormatRule>{rule}</d4p1:dayFormatRule>\r\n"
+        ));
+        if format.is_empty() {
+            xml.push_str(&format!("{leaf}<d4p1:format/>\r\n"));
+        } else {
+            xml.push_str(format);
+        }
+        xml.push_str(&format!(
+            "{leaf}<d4p1:labels>\r\n{leaf}\t<d4p1:ticks>0</d4p1:ticks>\r\n{leaf}</d4p1:labels>\r\n\
+{leaf}<d4p1:backColor>auto</d4p1:backColor>\r\n\
+{leaf}<d4p1:textColor>auto</d4p1:textColor>\r\n\
+{leaf}<d4p1:showPereodicalLabels>true</d4p1:showPereodicalLabels>\r\n\
+{inner}</d4p1:level>\r\n"
+        ));
+    }
+
+    pub fn read(fields: &[&'a str], compact: fn(&str) -> String) -> Option<Self> {
+        let [
+            revision,
+            measure,
+            interval,
+            show,
+            line,
+            color,
+            rule,
+            format,
+            labels,
+            back,
+            text,
+            periodic,
+        ] = fields
+        else {
+            return None;
+        };
+        if revision.trim() != "8"
+            || interval.trim() != "1"
+            || show.trim() != "1"
+            || compact(color) != "{3,0,{12632256}}"
+            || compact(labels) != "{0,{1,0,0}}"
+            || compact(back) != "{3,4,{0}}"
+            || compact(text) != "{3,4,{0}}"
+            || periodic.trim() != "1"
+        {
+            return None;
+        }
+        let day_rule = Self::DAY_RULES
+            .iter()
+            .find_map(|&(name, code)| (rule.trim() == code).then_some(name))?;
+        Some(Self {
+            measure,
+            line,
+            day_rule,
+            format,
+        })
     }
 }
 

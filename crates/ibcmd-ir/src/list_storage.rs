@@ -1,7 +1,7 @@
 //! Schema-bound list identities. Keep the original empty and versioned wrappers
 //! even when the normal writer would choose a different canonical form.
 use crate::ir::{IrObject, IrValue, RefResolver};
-use crate::typed_value::resolve_name_or_raw;
+use crate::typed_value::{common_attribute_target, resolve_name_or_raw};
 use crate::wire::{as_i64, as_list, is_uuid};
 use anyhow::{Result, bail};
 use ibcmd_format_schema::{FieldId, ObjectKind, ValueKind, common_attribute};
@@ -156,23 +156,56 @@ impl StoredList {
             }
             Ok(name)
         };
-        let mut value = self.identities().clone();
-        match &mut value {
-            IrValue::Ref(id) => *id = name(id)?,
+        match self.identities() {
+            IrValue::Ref(id) => Ok(IrValue::Ref(name(id)?)),
             IrValue::RefList(ids) => {
+                let mut projected = Vec::with_capacity(ids.len());
                 for id in ids {
-                    *id = name(id)?;
+                    if field == ibcmd_format_schema::subsystem::F_CONTENT {
+                        projected.push(subsystem_member(id, resolver, None)?);
+                    } else {
+                        projected.push(name(id)?);
+                    }
                 }
+                Ok(IrValue::RefList(projected))
             }
             IrValue::CommonAttributeContent(entries) => {
+                let mut projected = Vec::with_capacity(entries.len());
                 for entry in entries {
-                    entry.metadata = name(&entry.metadata)?;
-                    entry.conditional_separation = name(&entry.conditional_separation)?;
+                    if let Some(metadata) = common_attribute_target(&entry.metadata, resolver)? {
+                        projected.push(crate::ir::CommonAttributeContentItemIr {
+                            metadata,
+                            use_mode: entry.use_mode.clone(),
+                            conditional_separation: name(&entry.conditional_separation)?,
+                        });
+                    }
                 }
+                Ok(IrValue::CommonAttributeContent(projected))
             }
             _ => unreachable!("only reference fields are retained"),
         }
-        Ok(value)
+    }
+}
+
+/// Direct inspection and retained lists have different historical defaults.
+/// A full export applies the same inventory check to both.
+pub(crate) fn subsystem_member(
+    uuid: &str,
+    resolver: &dyn RefResolver,
+    direct_label: Option<&str>,
+) -> Result<String> {
+    if let Some(name) = resolver.name_of(uuid) {
+        return Ok(name.to_owned());
+    }
+    match resolver.absent_object(uuid) {
+        Some(true) if is_uuid(uuid) && uuid != NIL_UUID => Ok(uuid.to_owned()),
+        None => match direct_label {
+            Some(_) if resolver.allow_raw_unresolved_refs() => Ok(uuid.to_owned()),
+            Some(label) => bail!("{label}: unresolved object uuid `{uuid}`"),
+            None if resolver.allow_raw_unresolved_db_refs() => Ok(uuid.to_owned()),
+            None => bail!("no name for uuid {uuid}"),
+        },
+        _ => bail!("no name for uuid {uuid}{}", resolver.name_pass_diagnostic()),
     }
 }
 
@@ -187,4 +220,65 @@ pub(crate) fn child_names<'a>(
         return crate::brace_codec::subsystem_child_names(object, resolver).map(Cow::Owned);
     }
     Ok(Cow::Borrowed(&object.child_names))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::CommonAttributeContentItemIr;
+
+    const KEPT: &str = "11111111-1111-4111-8111-111111111111";
+    const GONE: &str = "22222222-2222-4222-8222-222222222222";
+
+    /// An index that knows `KEPT` and proves `GONE` absent.
+    struct Absent;
+
+    impl RefResolver for Absent {
+        fn name_of(&self, uuid: &str) -> Option<&str> {
+            (uuid == KEPT).then_some("Catalog.Kept")
+        }
+        fn uuid_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn absent_object(&self, uuid: &str) -> Option<bool> {
+            Some(uuid == GONE)
+        }
+    }
+
+    fn content(entries: Vec<CommonAttributeContentItemIr>) -> StoredList {
+        StoredList {
+            value: Box::new(IrValue::CommonAttributeContent(entries)),
+            wrapper: Wrapper::CommonAttribute(0),
+        }
+    }
+
+    fn item(metadata: &str) -> CommonAttributeContentItemIr {
+        CommonAttributeContentItemIr {
+            metadata: metadata.to_owned(),
+            use_mode: "Use".to_owned(),
+            conditional_separation: String::new(),
+        }
+    }
+
+    /// The platform drops an entry whose metadata object is absent and keeps
+    /// every other one; the entry's own conditional separation is not read
+    /// then. A kept entry whose separation is absent still refuses (#1646).
+    #[test]
+    fn common_attribute_content_drops_an_absent_entry() -> Result<()> {
+        let projected =
+            content(vec![item(KEPT), item(GONE)]).project(common_attribute::F_CONTENT, &Absent)?;
+        let IrValue::CommonAttributeContent(entries) = projected else {
+            bail!("expected the content list, got {projected:?}");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].metadata, "Catalog.Kept");
+
+        let mut separated = item(KEPT);
+        separated.conditional_separation = GONE.to_owned();
+        let error = content(vec![separated])
+            .project(common_attribute::F_CONTENT, &Absent)
+            .unwrap_err();
+        assert!(error.to_string().contains(GONE), "{error}");
+        Ok(())
+    }
 }
