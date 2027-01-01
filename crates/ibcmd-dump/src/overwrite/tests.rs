@@ -31,6 +31,58 @@ fn staged() -> Result<(TestScratch, Overwrite)> {
 // Mark, withdraw three entries, rename saving to old, install three, commit.
 const LAST: usize = 8;
 
+#[cfg(windows)]
+#[test]
+fn sharing_errors_are_retried_during_publication_and_rollback() -> Result<()> {
+    let (root, stage) = staged()?;
+    let output = fs::canonicalize(&*root)?;
+    let mut failures = [false; 3];
+    let mut stopped = false;
+    let result = stage.publish_with(|from, to| {
+        if from == output.join("before") && !failures[0] {
+            failures[0] = true;
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        if to == output.join("after") && !failures[1] {
+            failures[1] = true;
+            return Err(io::Error::from_raw_os_error(32));
+        }
+        if to == output.join("before") && !failures[2] {
+            failures[2] = true;
+            return Err(io::Error::from_raw_os_error(33));
+        }
+        if to.ends_with(RECEIPT) && !stopped {
+            stopped = true;
+            return Err(io::Error::other("stop before commit"));
+        }
+        rename_directory_new(from, to)
+    });
+    assert!(stopped && result.is_err());
+    assert_eq!(failures, [true; 3]);
+    assert!(whole(&root, "before"));
+    assert_eq!(fs::read_dir(&*root)?.count(), 3);
+    Ok(())
+}
+
+#[test]
+fn unsupported_exclusive_rename_refuses_before_rendering() -> Result<()> {
+    let root = TestScratch::new("overwrite-probe");
+    write_tree(&root, "before")?;
+    for directory in [true, false] {
+        let result = Overwrite::prepare_with(&root, BTreeSet::new(), true, |from, to| {
+            if from.is_dir() == directory {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            rename_directory_new(from, to)
+        });
+        let error = result.err().expect("must refuse before returning a stage");
+        assert!(format!("{error:#}").contains("exclusive rename"));
+        assert!(whole(&root, "before"));
+        assert_eq!(fs::read_dir(&*root)?.count(), 3);
+    }
+    Ok(())
+}
+
 #[test]
 fn each_failed_rename_restores_the_entire_old_tree() -> Result<()> {
     for stop in 0..=LAST {
@@ -68,6 +120,12 @@ fn stopping_after_each_move_keeps_a_whole_tree_and_fences_retries() -> Result<()
         }));
         assert!(stopped.is_err());
         assert!(root.join(OVERWRITE_PENDING).is_file());
+        let message = check_overwrite(&root).unwrap_err().to_string();
+        let instructions = fs::read_to_string(root.join(OVERWRITE_PENDING))?;
+        for text in [message, instructions] {
+            assert!(text.contains("Wait for the export"), "{text}");
+            assert!(text.contains("rename the original directory"), "{text}");
+        }
         assert!(Overwrite::prepare(&root).is_err());
         assert_eq!(scratch.join("old").exists(), stop > 4);
         let (dir, data) = if stop <= 4 {
@@ -151,6 +209,8 @@ fn only_an_abandoned_owned_stage_can_be_reaped() -> Result<()> {
     let scratch = stage.scratch.clone();
     assert!(Overwrite::prepare(&root).is_err());
     assert!(whole(&stage.tree(), "after"));
+    let name = scratch.file_name().unwrap().to_str().unwrap();
+    fs::write(scratch.join(RECEIPT), receipt(name, ""))?;
     stage.cleanup = false;
     drop(stage);
     drop(Overwrite::prepare(&root)?);
@@ -159,7 +219,10 @@ fn only_an_abandoned_owned_stage_can_be_reaped() -> Result<()> {
 
     fs::create_dir(&scratch)?;
     fs::write(scratch.join("personal"), "keep")?;
-    assert!(Overwrite::prepare(&root).is_err());
+    let stage = Overwrite::prepare(&root)?;
+    write_tree(&stage.tree(), "after")?;
+    stage.publish()?;
+    assert!(whole(&root, "after"));
     assert_eq!(fs::read_to_string(scratch.join("personal"))?, "keep");
     Ok(())
 }
@@ -172,7 +235,7 @@ fn foreign_entries_or_a_mismatched_receipt_prevent_cleanup() -> Result<()> {
         stage.cleanup = false;
         drop(stage);
         fs::write(scratch.join(file), "foreign")?;
-        assert!(Overwrite::prepare(&root).is_err());
+        drop(Overwrite::prepare(&root)?);
         assert!(whole(&scratch.join("tree"), "after"));
         assert_eq!(fs::read_to_string(scratch.join(file))?, "foreign");
     }
@@ -188,14 +251,64 @@ fn cleanup_refuses_a_link_to_an_owned_stage() -> Result<()> {
     drop(stage);
     let other = TestScratch::new("overwrite-link");
     std::os::unix::fs::symlink(&scratch, other.join(scratch.file_name().unwrap()))?;
-    assert!(Overwrite::prepare(&other).is_err());
+    drop(Overwrite::prepare(&other)?);
     assert!(whole(&scratch.join("tree"), "after"));
     assert!(whole(&root, "before"));
     // Even with the original receipt, an unexpected redirect inside the
     // stage prevents the removal of any of its contents.
     std::os::unix::fs::symlink(&*root, scratch.join("old"))?;
-    assert!(Overwrite::prepare(&root).is_err());
+    drop(Overwrite::prepare(&root)?);
     assert!(whole(&scratch.join("tree"), "after"));
     assert!(whole(&root, "before"));
+    Ok(())
+}
+
+#[test]
+fn failed_cleanup_after_commit_does_not_fail_this_or_the_next_export() -> Result<()> {
+    let (root, stage) = staged()?;
+    let scratch = stage.scratch.clone();
+    // A nonempty saving directory makes cleanup fail even as root.
+    let keep = scratch.join(SAVING).join("keep");
+    stage.publish_with(|from, to| {
+        rename_directory_new(from, to)?;
+        if to.ends_with(RECEIPT) {
+            fs::create_dir(scratch.join(SAVING))?;
+            fs::write(&keep, "keep")?;
+        }
+        Ok(())
+    })?;
+    assert!(whole(&root, "after"));
+    let next = Overwrite::prepare(&root)?;
+    write_tree(&next.tree(), "next")?;
+    next.publish()?;
+    assert!(whole(&root, "next"));
+    assert_eq!(fs::read_to_string(keep)?, "keep");
+    Ok(())
+}
+
+#[test]
+fn scratch_appearing_during_render_still_fences_publication() -> Result<()> {
+    let (root, stage) = staged()?;
+    let other = root.join(format!("{EXPORT_SCRATCH_PREFIX}{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&other)?;
+    assert!(stage.publish().is_err());
+    assert!(whole(&root, "before"));
+    assert!(other.exists());
+    Ok(())
+}
+
+#[test]
+fn plain_export_beside_leftovers_never_replaces_a_late_arrival() -> Result<()> {
+    let root = TestScratch::new("plain-export");
+    let other = root.join(format!("{EXPORT_SCRATCH_PREFIX}{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&other)?;
+    let skipped = Overwrite::clean_abandoned(&root)?;
+    let stage = Overwrite::prepare_empty(&root, skipped)?.expect("isolated export");
+    write_tree(&stage.tree(), "after")?;
+    fs::write(root.join("personal"), "keep")?;
+    assert!(stage.publish().is_err());
+    assert_eq!(fs::read_to_string(root.join("personal"))?, "keep");
+    assert!(other.exists());
+    assert!(!root.join("Configuration.xml").exists());
     Ok(())
 }

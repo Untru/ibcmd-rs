@@ -15614,7 +15614,7 @@ fn prepare_output_dir(path: &Path, overwrite: bool) -> Result<()> {
         }
         if fs::read_dir(path)?.next().is_some() && !overwrite {
             bail!(
-                "output directory is not empty: {}. Pass --overwrite to replace it",
+                "output directory is not empty: {}. Choose a separate empty directory",
                 path.display()
             );
         }

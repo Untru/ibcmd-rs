@@ -139,6 +139,28 @@ fn an_index_is_unreadable_during_either_kind_of_publication() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_missing_derived_inventory_allows_both_update_paths() -> Result<()> {
+    let root = crate::test_scratch::TestScratch::new("index-optional-inventory");
+    let input = root.join("base.cf");
+    let tree = root.join("tree");
+    fs::write(&input, b"base")?;
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let digest = file_sha256(&input)?;
+    fs::create_dir_all(tree.join(INDEX_DIR))?;
+    fs::write(tree.join("Configuration.xml"), b"base")?;
+    fs::write(
+        index_path(&tree),
+        format!(
+            "{HEADER}\nbase\t{digest}\ndialect\t2.20\nwritten\t1\n\
+             {digest}\t-\t4.1\tConfiguration.xml\n{digest}\t-\t4.1\tConfigDumpInfo.xml\n"
+        ),
+    )?;
+    assert!(crate::update::already_current(&tree, &input, version).is_some());
+    assert_eq!(crate::update::preflight(&tree), Ok(false));
+    Ok(())
+}
+
 /// SHA-256 of a file, streamed (a configuration runs to gigabytes).
 pub fn file_sha256(path: &Path) -> Result<String> {
     let mut file =

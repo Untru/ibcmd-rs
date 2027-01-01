@@ -303,7 +303,7 @@ fn visit(
         }
         if depth == 0 && n == OVERWRITE_PENDING {
             return Err(SourceTreeError::UnsafePath(format!(
-                "interrupted or active CF overwrite at {}",
+                "interrupted or active CF overwrite at {}. {OVERWRITE_RECOVERY}",
                 entry_path.display()
             )));
         }

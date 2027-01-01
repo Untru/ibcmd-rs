@@ -1508,16 +1508,18 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             crate::update::interrupted(&args.output_dir),
         ));
     }
-    if args.update
-        && let Err(error) = Overwrite::clean_abandoned(&args.output_dir)
-    {
-        return Err(export_failure(
-            &args,
-            profile.clone(),
-            "update_refused",
-            format!("{error:#}"),
-        ));
-    }
+    let skipped = if args.update {
+        Overwrite::clean_abandoned(&args.output_dir).map_err(|error| {
+            export_failure(
+                &args,
+                profile.clone(),
+                "update_refused",
+                format!("{error:#}"),
+            )
+        })?
+    } else {
+        BTreeSet::new()
+    };
     if args.update
         && !args.fail_on_opaque
         && let Some(summary) =
@@ -1661,14 +1663,18 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         crate::extension::base_context::require_separate_destination(base_source, &args.output_dir)
             .map_err(export_error)?;
     }
-    let overwrite = if args.update {
+    let overwrite = if aside.is_some() {
         None
-    } else if args.overwrite {
+    } else if !args.update && args.overwrite {
         fs::create_dir_all(&args.output_dir).map_err(|e| export_error(e.into()))?;
         Some(Overwrite::prepare(&args.output_dir).map_err(export_error)?)
     } else {
-        Overwrite::clean_abandoned(&args.output_dir).map_err(export_error)?;
-        None
+        let skipped = if args.update {
+            skipped
+        } else {
+            Overwrite::clean_abandoned(&args.output_dir).map_err(export_error)?
+        };
+        Overwrite::prepare_empty(&args.output_dir, skipped).map_err(export_error)?
     };
     // Render only into a new or empty directory. No adapter may clear the
     // live output, even if a previously empty destination has changed.
@@ -1836,8 +1842,8 @@ fn replace_from_aside(
 ) -> std::result::Result<(), String> {
     if export.storage.failed > 0 {
         return Err(format!(
-            "{} entries of the new file failed to export, the tree is unchanged; export it \
-             with --overwrite to take the partial export",
+            "{} entries of the new file failed to export. The tree is unchanged. \
+             To inspect the partial export, export into a separate empty directory",
             export.storage.failed
         ));
     }

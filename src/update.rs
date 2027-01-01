@@ -28,6 +28,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use ibcmd_xml::config_dump_info::FILE_NAME as CONFIG_DUMP_INFO;
 use serde::Serialize;
 
 use crate::{
@@ -54,8 +55,8 @@ pub struct UpdateSummary {
 
 /// Whether `tree` may be updated: `Ok(true)` when it holds nothing yet (a
 /// plain export into it), `Ok(false)` for an indexed tree without edits;
-/// `Err` says why not. The export owns `ConfigDumpInfo.xml` and some trees
-/// omit it, but a missing file that the index actually lists is a loss.
+/// `Err` says why not. The derived `ConfigDumpInfo.xml` is optional even
+/// when the index lists it.
 pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
     if index::update_interrupted(tree) {
         return Err(interrupted(tree));
@@ -65,19 +66,26 @@ pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
     }
     let mut entries = fs::read_dir(tree)
         .map_err(|source| format!("failed to read {}: {source}", tree.display()))?;
-    if entries.next().is_none() {
+    if entries.all(|entry| {
+        entry.is_ok_and(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(ibcmd_xml::source_tree::is_export_scratch)
+        })
+    }) {
         return Ok(true);
     }
     let index = index::read_tree_index(tree).ok_or(
-        "the tree has no index this version reads: export it with --index (or again with --overwrite)",
+        "the tree has no index this version reads. Export with --index into a separate empty directory",
     )?;
     let diff = index::diff_against_index(tree, &index).map_err(|source| format!("{source:#}"))?;
     let mut edits = diff
         .changed
         .iter()
         .chain(&diff.added)
-        .filter(|path| path.as_str() != "ConfigDumpInfo.xml")
         .chain(&diff.removed)
+        .filter(|path| path.as_str() != CONFIG_DUMP_INFO)
         .cloned()
         .collect::<Vec<_>>();
     if edits.is_empty() {
@@ -96,8 +104,8 @@ pub fn preflight(tree: &Path) -> std::result::Result<bool, String> {
         String::new()
     };
     Err(format!(
-        "the tree has edits not loaded yet ({shown}{more}): load them with `cf load`, or export \
-         again with --overwrite to drop them"
+        "the tree has edits not loaded yet ({shown}{more}). Load them with `cf load`, or export \
+         into a separate empty directory"
     ))
 }
 
@@ -106,8 +114,8 @@ pub fn interrupted(tree: &Path) -> String {
         return error.to_string();
     }
     format!(
-        "an earlier update of {} was interrupted: the tree mixes two files; export it again with \
-         --overwrite",
+        "an earlier update of {} was interrupted. Preserve the tree and export again with \
+         --index into a separate empty directory",
         tree.display()
     )
 }
@@ -144,16 +152,17 @@ fn remove_if_present(path: &Path) -> Result<()> {
 
 /// Removes the directories the old export left empty (never a dot directory).
 fn prune_empty_dirs(tree: &Path) {
+    // Filter before descent so even empty directories inside skipped scratch
+    // stay intact. Reverse the walk afterwards to remove children first.
     let dirs = walkdir::WalkDir::new(tree)
         .min_depth(1)
-        .contents_first(true)
         .into_iter()
         .filter_entry(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .filter_map(std::result::Result::ok)
         .filter(|entry| entry.file_type().is_dir())
         .map(|entry| entry.into_path())
         .collect::<Vec<_>>();
-    for dir in dirs {
+    for dir in dirs.into_iter().rev() {
         // Fails on a directory that still has files: that one stays.
         let _ = fs::remove_dir(dir);
     }
@@ -171,7 +180,11 @@ pub fn already_current(
         return None;
     }
     let present = load::relative_files(tree).ok()?;
-    if !index.paths().all(|path| present.contains(path)) || index::update_interrupted(tree) {
+    if !index
+        .paths()
+        .all(|path| path == CONFIG_DUMP_INFO || present.contains(path))
+        || index::update_interrupted(tree)
+    {
         return None;
     }
     Some(UpdateSummary {

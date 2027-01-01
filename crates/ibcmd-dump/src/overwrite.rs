@@ -3,6 +3,8 @@
 //! cleanup must preserve the recovery copies.
 
 use std::{
+    collections::BTreeSet,
+    ffi::OsString,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -11,8 +13,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_xml::config_dump_info::FILE_NAME as CONFIG_DUMP_INFO;
 use ibcmd_xml::source_tree::{
-    EXPORT_SCRATCH_PREFIX, INDEX_DIR, OVERWRITE_PENDING, check_overwrite, is_export_scratch,
-    rename_directory_new,
+    EXPORT_SCRATCH_PREFIX, INDEX_DIR, OVERWRITE_PENDING, OVERWRITE_RECOVERY, check_overwrite,
+    is_export_scratch, rename_directory_new,
 };
 
 const RECEIPT: &str = "owner";
@@ -21,17 +23,38 @@ const TREE: &str = "tree";
 const SAVING: &str = "saving";
 const OLD: &str = "old";
 
-fn receipt(name: &str) -> String {
+/// Windows scanners can briefly hold a directory after its files are written.
+/// Retry only access/sharing failures, keeping other errors immediate.
+pub fn retry_rename(mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for attempt in 0..10 {
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                    && attempt < 9 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
+fn receipt(name: &str, recovery: &str) -> String {
     format!(
         "ibcmd-rs cf export 1\n{name}\n\
          During publication, old holds the entire original if present.\n\
-         Otherwise tree holds the staged export and saving holds the entries moved so far.\n"
+         Otherwise tree holds the staged export and saving holds the entries moved so far.\n{recovery}"
     )
 }
 
 /// The open lock distinguishes an abandoned staging tree from a slow writer.
 pub struct Overwrite {
     scratch: PathBuf,
+    skipped: BTreeSet<OsString>,
+    replace: bool,
     lock: Option<File>,
     cleanup: bool,
 }
@@ -41,43 +64,89 @@ impl Overwrite {
     /// directory link. No write access to its parent is required.
     pub fn prepare(output: &Path) -> Result<Self> {
         let output = fs::canonicalize(output)?;
-        Self::clean_abandoned(&output)?;
+        let skipped = Self::clean_abandoned(&output)?;
+        Self::prepare_with(&output, skipped, true, rename_directory_new)
+    }
 
+    /// Keep an otherwise empty destination isolated from skipped scratch.
+    /// A plain export must never withdraw another entry, even one added later.
+    pub fn prepare_empty(output: &Path, skipped: BTreeSet<OsString>) -> Result<Option<Self>> {
+        if skipped.is_empty() {
+            return Ok(None);
+        }
+        let output = fs::canonicalize(output)?;
+        ensure!(
+            entries(&output, Some(&skipped))?.is_empty(),
+            "output directory is not empty: {}. Choose a separate empty directory",
+            output.display()
+        );
+        Self::prepare_with(&output, skipped, false, rename_directory_new).map(Some)
+    }
+
+    fn prepare_with(
+        output: &Path,
+        mut skipped: BTreeSet<OsString>,
+        replace: bool,
+        mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<Self> {
         let name = format!("{EXPORT_SCRATCH_PREFIX}{}", uuid::Uuid::new_v4());
         let scratch = output.join(&name);
         fs::create_dir(&scratch)?;
+        skipped.insert(OsString::from(&name));
         let mut stage = Self {
             scratch,
+            skipped,
+            replace,
             lock: None,
             cleanup: true,
         };
         let lock = File::create_new(stage.scratch.join(LOCK))?;
         lock.try_lock()?;
         stage.lock = Some(lock);
-        fs::write(stage.scratch.join(RECEIPT), receipt(&name))?;
+        // Exercise both exclusive moves on this filesystem before rendering.
+        // Neither probe touches the destination's marker or its old entries.
+        let saving = stage.scratch.join(SAVING);
+        let tree = stage.tree();
+        fs::create_dir(&saving)?;
+        retry_rename(|| rename(&saving, &tree))
+            .context("cannot stage export: exclusive rename of a directory failed")?;
+        let owner = tree.join(RECEIPT);
+        fs::write(&owner, receipt(&name, OVERWRITE_RECOVERY))?;
+        retry_rename(|| rename(&owner, &stage.scratch.join(RECEIPT)))
+            .context("cannot stage export: exclusive rename of a file failed")?;
         Ok(stage)
     }
 
-    /// Run before a possible no-op too. A live lock or missing receipt
-    /// leaves the directory intact for the writer or for manual recovery.
-    pub fn clean_abandoned(output: &Path) -> Result<()> {
+    /// A live writer blocks even a no-op. Preserve unverified or unremovable
+    /// scratch and remember exactly which names preceded this export.
+    pub fn clean_abandoned(output: &Path) -> Result<BTreeSet<OsString>> {
         check_overwrite(output)?;
+        let mut skipped = BTreeSet::new();
         if !output.try_exists()? {
-            return Ok(());
+            return Ok(skipped);
         }
         for entry in fs::read_dir(output)? {
             let entry = entry?;
             let name = entry.file_name();
-            if let Some(name) = name.to_str().filter(|name| is_export_scratch(name)) {
-                reap(&entry.path(), name).with_context(|| {
-                    format!(
-                        "cannot clean export scratch {}, preserve it for inspection",
-                        entry.path().display()
-                    )
-                })?;
+            if let Some(id) = name.to_str().filter(|name| is_export_scratch(name))
+                && let Err(error) = reap(&entry.path(), id)
+            {
+                if matches!(
+                    error.downcast_ref::<fs::TryLockError>(),
+                    Some(fs::TryLockError::WouldBlock)
+                ) {
+                    return Err(error)
+                        .with_context(|| format!("active export at {}", entry.path().display()));
+                }
+                eprintln!(
+                    "warning: skipping export scratch {}: {error:#}",
+                    entry.path().display()
+                );
+                skipped.insert(name);
             }
         }
-        Ok(())
+        check_overwrite(output)?;
+        Ok(skipped)
     }
 
     pub fn tree(&self) -> PathBuf {
@@ -102,7 +171,12 @@ impl Overwrite {
         let mut moves = vec![(owner.clone(), pending.clone())];
         // While old entries move, tree is whole. While new entries move, old
         // is whole. Walking the same list backwards preserves that invariant.
-        for name in entries(output, Some(&self.scratch))? {
+        for name in entries(output, Some(&self.skipped))? {
+            ensure!(
+                self.replace,
+                "output directory is no longer empty: {}",
+                output.display()
+            );
             moves.push((output.join(&name), saving.join(name)));
         }
         moves.push((saving, self.scratch.join(OLD)));
@@ -117,7 +191,7 @@ impl Overwrite {
         for (index, (from, to)) in moves.iter().enumerate() {
             let result = crate::cancel::check()
                 .map_err(anyhow::Error::from)
-                .and_then(|()| rename(from, to).map_err(anyhow::Error::from));
+                .and_then(|()| retry_rename(|| rename(from, to)).map_err(anyhow::Error::from));
             if let Err(error) = result {
                 let error = error.context(format!(
                     "cannot move {} to {}",
@@ -125,10 +199,10 @@ impl Overwrite {
                     to.display()
                 ));
                 for (original, moved) in moves[..index].iter().rev() {
-                    if let Err(reverse) = rename(moved, original) {
+                    if let Err(reverse) = retry_rename(|| rename(moved, original)) {
                         bail!(
                             "{error:#}. Rollback failed moving {} to {}: {reverse}. \
-                             Preserve {} and see {OVERWRITE_PENDING} for recovery",
+                             Preserve {} and see {OVERWRITE_PENDING}. {OVERWRITE_RECOVERY}",
                             moved.display(),
                             original.display(),
                             self.scratch.display()
@@ -139,12 +213,13 @@ impl Overwrite {
                 return Err(error);
             }
         }
-        self.remove().with_context(|| {
-            format!(
-                "export published, could not clean {}",
+        if let Err(error) = self.remove() {
+            eprintln!(
+                "warning: export published, could not clean {}: {error}",
                 self.scratch.display()
-            )
-        })
+            );
+        }
+        Ok(())
     }
 
     // Keep the receipt until both potentially large subtrees are gone.
@@ -188,14 +263,14 @@ impl Drop for Overwrite {
 
 // Withdraw the index and inventory first and publish them last. A second
 // scratch directory that appeared during conversion is never an old output.
-fn entries(dir: &Path, scratch: Option<&Path>) -> Result<Vec<std::ffi::OsString>> {
+fn entries(dir: &Path, skipped: Option<&BTreeSet<OsString>>) -> Result<Vec<OsString>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if scratch.is_some_and(|path| entry.path() == path) {
+        let name = entry.file_name();
+        if skipped.is_some_and(|names| names.contains(&name)) {
             continue;
         }
-        let name = entry.file_name();
         ensure!(
             name != OVERWRITE_PENDING && !name.to_string_lossy().starts_with(EXPORT_SCRATCH_PREFIX),
             "unexpected export entry {}, preserve it for inspection",
@@ -239,10 +314,16 @@ fn reap(path: &Path, name: &str) -> Result<()> {
     );
     let owner = path.join(RECEIPT);
     plain(&owner, false)?;
-    let expected = receipt(name);
+    // Accept only the two exact receipts, including the one written before
+    // the recovery instructions were appended.
+    let size = fs::metadata(&owner)?.len();
+    let expected = [OVERWRITE_RECOVERY, ""]
+        .map(|recovery| receipt(name, recovery))
+        .into_iter()
+        .find(|text| text.len() as u64 == size)
+        .context("invalid export receipt size")?;
     ensure!(
-        fs::metadata(&owner)?.len() == expected.len() as u64
-            && fs::read(&owner)? == expected.as_bytes(),
+        fs::read(&owner)? == expected.as_bytes(),
         "invalid export receipt"
     );
     for entry in fs::read_dir(path)? {
@@ -255,6 +336,8 @@ fn reap(path: &Path, name: &str) -> Result<()> {
     }
     Overwrite {
         scratch: path.to_owned(),
+        skipped: BTreeSet::new(),
+        replace: false,
         lock: Some(lock),
         cleanup: false,
     }

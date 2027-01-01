@@ -519,6 +519,8 @@ fn strict_successful_update_replaces_metadata_and_moves_the_index() {
     fs::write(&input, archive("NewName", false)).unwrap();
     indexed(&base, &tree, "2.21");
     let old_index = fs::read(tree.join(".ibcmd/index.tsv")).unwrap();
+    let keep = tree.join(format!(".ibcmd-export-{CONFIG}/personal/empty"));
+    fs::create_dir_all(&keep).unwrap();
     let report = success(run(
         &input,
         &tree,
@@ -533,6 +535,7 @@ fn strict_successful_update_replaces_metadata_and_moves_the_index() {
             .contains("<Name>NewName</Name>")
     );
     assert_ne!(fs::read(tree.join(".ibcmd/index.tsv")).unwrap(), old_index);
+    assert!(keep.is_dir());
     assert_eq!(
         fs::read_to_string(tree.join(".user/notes.txt")).unwrap(),
         "retained unindexed user file"
@@ -556,8 +559,48 @@ fn a_missing_indexed_file_cannot_be_unchanged_even_without_a_marker() {
     fs::rename(tree.join("Configuration.xml"), temp.0.join("aside")).unwrap();
     let output = run(&input, &tree, "2.20", &["--update"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Configuration.xml"));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("Configuration.xml"), "{error}");
+    assert!(
+        error.contains("empty directory") && !error.contains("--overwrite"),
+        "{error}"
+    );
     assert!(!tree.join("Configuration.xml").exists());
+}
+
+#[test]
+fn unowned_export_leftovers_warn_without_blocking_a_healthy_tree() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("base.cf");
+    fs::write(&input, archive("Example", false)).unwrap();
+    for first in ["--index", "--update"] {
+        let tree = temp.0.join(first);
+        let empty = tree.join(format!(".ibcmd-export-{CONFIG}"));
+        let unlocked = tree.join(format!(".ibcmd-export-{FIRST_VERSION}"));
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir(&unlocked).unwrap();
+        fs::write(unlocked.join("lock"), "").unwrap();
+        for flags in [
+            &[first][..],
+            &["--update"][..],
+            &["--overwrite", "--index"][..],
+        ] {
+            let output = run(&input, &tree, "2.20", flags);
+            let warnings = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                warnings.contains("warning") && warnings.contains(CONFIG),
+                "{warnings}"
+            );
+            assert!(warnings.contains(FIRST_VERSION), "{warnings}");
+            success(output);
+            assert!(tree.join("Configuration.xml").is_file());
+            assert!(tree.join(".ibcmd/index.tsv").is_file());
+            assert!(empty.is_dir() && unlocked.join("lock").is_file());
+        }
+        let output = run(&input, &tree, "2.20", &[]);
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("--overwrite"));
+    }
 }
 
 #[test]

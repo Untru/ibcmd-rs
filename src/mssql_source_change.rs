@@ -1520,8 +1520,12 @@ fn capture_inventory(
             })
         {
             return Err(SourceChangeError::Io(format!(
-                "active or interrupted CF export at {}",
-                entry.path().display()
+                "active or interrupted CF export at {}. Wait for the export to stop. \
+                 If {} remains, follow its recovery instructions. \
+                 Otherwise run cf export --update with the indexed base to clean owned scratch \
+                 or retry the import from a separate copy without export scratch.",
+                entry.path().display(),
+                ibcmd_xml::source_tree::OVERWRITE_PENDING,
             )));
         }
         entries = entries
@@ -1922,6 +1926,28 @@ impl Error for SourceChangeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_source_refusal_explains_how_to_handle_export_leftovers() {
+        for name in [
+            ".ibcmd-export-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            ".ibcmd-overwrite-pending",
+        ] {
+            let root = crate::test_scratch::TestScratch::new("held-export");
+            let root = fs::canonicalize(&*root).unwrap();
+            if name == ibcmd_xml::source_tree::OVERWRITE_PENDING {
+                fs::write(root.join(name), "pending").unwrap();
+            } else {
+                fs::create_dir(root.join(name)).unwrap();
+            }
+            let message = HeldSourceRoot::open(&root, SourceInventoryLimits::default())
+                .err()
+                .expect("must inventory the entire source")
+                .to_string();
+            assert!(message.contains(name) && message.contains("cf export --update"));
+            assert!(message.contains("separate") && !message.contains("--overwrite"));
+        }
+    }
 
     #[test]
     fn source_census_and_held_reads_preserve_typed_cancellation() {
