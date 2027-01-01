@@ -1288,8 +1288,8 @@ mod export_lock {
         if error.kind() == io::ErrorKind::WouldBlock {
             return Ok(Outcome::Held);
         }
-        // On NFS an exclusive flock may require a writable descriptor, which
-        // we cannot open for a directory. ENOTSUP may alias EOPNOTSUPP.
+        // Fallback for filesystems that refuse to lock a directory opened for
+        // reading. ENOTSUP may alias EOPNOTSUPP.
         #[cfg(unix)]
         if let Some(code) = error.raw_os_error()
             && [
