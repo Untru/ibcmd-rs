@@ -226,8 +226,12 @@ fn prefixed_table_restore_current_row_uses_the_shifted_bag() -> Result<()> {
 
 #[test]
 fn missing_or_invalid_restore_current_row_never_writes_allow_root_choice() -> Result<()> {
+    let missing = full_table(&[("12", r#"{"B",0}"#.to_owned())]);
+    assert_eq!(
+        overlay("Table", &missing, "RestoreCurrentRow", "true")?,
+        missing
+    );
     for mut bag in [
-        vec![],
         vec![("9", r#"{"N",0}"#.to_owned())],
         vec![("9", r#"{"B",0,1}"#.to_owned())],
         vec![
@@ -237,9 +241,12 @@ fn missing_or_invalid_restore_current_row_never_writes_allow_root_choice() -> Re
     ] {
         bag.push(("12", r#"{"B",0}"#.to_owned()));
         let record = full_table(&bag);
-        assert_eq!(
-            overlay("Table", &record, "RestoreCurrentRow", "true")?,
-            record
+        let error = overlay("Table", &record, "RestoreCurrentRow", "true").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("RestoreCurrentRow")
+                || message.contains("duplicate Table property key 9"),
+            "{message}"
         );
     }
     Ok(())
