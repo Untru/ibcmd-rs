@@ -82,6 +82,42 @@ fn a_supplier_list_rename_rebuilds_the_cf_tree() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn sync_removes_only_the_renamed_supplier_from_an_existing_tree() -> Result<()> {
+    let dir = common::temp_dir("sync-multi-vendor");
+    let mut rows = Rows::load(&dir);
+    let other = "22222222-2222-4222-8222-222222222222";
+    let vendors = vendor_rows(CONFIG, &rows.0[CONFIG], b"first")?;
+    let list = vendors[0].0.clone();
+    rows.0.extend(vendors);
+    rows.insert(&format!("{CONFIG}.{other}"), &deflate_raw(b"second")?)?;
+    let old = format!(
+        r#"{{6,0,2,{VENDOR},0,{CONFIG},"1","A","First",0,{other},0,{CONFIG},"1","B","Second",0,1,0}}"#
+    );
+    rows.insert(&list, old.as_bytes())?;
+    rows.pair(&dir, &list, old.replace("Second", "Renamed").as_bytes())?;
+    let synced = dir.join("synced");
+    let files = synced.join("Ext/ParentConfigurations");
+    let old_rows = dir.join("old");
+    let new_rows = dir.join("new");
+    rows_of(&dir.join("old.cf"), &old_rows);
+    rows_of(&dir.join("new.cf"), &new_rows);
+    dump(&old_rows, &synced, &[]);
+    assert_eq!(fs::read(files.join("Second.cf"))?, b"second");
+    fs::write(files.join("Local.cf"), b"unlisted")?;
+    let base = synced.join("ConfigDumpInfo.xml");
+    dump(
+        &new_rows,
+        &synced,
+        &["--base".as_ref(), base.as_os_str(), "--sync".as_ref()],
+    );
+    assert!(!files.join("Second.cf").exists());
+    assert_eq!(fs::read(files.join("First.cf"))?, b"first");
+    assert_eq!(fs::read(files.join("Renamed.cf"))?, b"second");
+    assert_eq!(fs::read(files.join("Local.cf"))?, b"unlisted");
+    Ok(())
+}
+
 fn add_interface(rows: &mut Rows, id: &str) -> Result<()> {
     let interface = r#"{7,1,1,{0,TARGET},{0,{0,{"B",1},0}},0,0,0,0,0}"#.replace("TARGET", id);
     rows.insert(
