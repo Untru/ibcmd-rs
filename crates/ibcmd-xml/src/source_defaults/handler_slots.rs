@@ -20,6 +20,30 @@ pub struct FormHandlerListRules {
 
 /// Return None for an unsupported or unchanged source.
 pub fn project_form_handler_slots(expected: &[u8], rules: FormHandlerListRules) -> Option<Vec<u8>> {
+    project_form_handler_slots_with_losses(expected, rules).map(|result| result.xml)
+}
+
+/// One named binding omitted from the exported list.
+pub enum DroppedHandler {
+    Command { command: String, handler: String },
+    Event { event: String, handler: String },
+}
+
+pub struct HandlerProjection {
+    pub xml: Vec<u8>,
+    pub dropped: Vec<DroppedHandler>,
+}
+
+#[derive(Default)]
+struct Changes {
+    changed: bool,
+    dropped: Vec<DroppedHandler>,
+}
+
+pub fn project_form_handler_slots_with_losses(
+    expected: &[u8],
+    rules: FormHandlerListRules,
+) -> Option<HandlerProjection> {
     let document = XmlReader::from_slice(expected).ok()?;
     let root = document.root();
     if root.name().raw() != "Form"
@@ -35,16 +59,20 @@ pub fn project_form_handler_slots(expected: &[u8], rules: FormHandlerListRules) 
     {
         return None;
     }
-    let mut changed = false;
-    let projected = project_element(root, "", rules, &mut changed)?;
-    if !changed {
+    let mut changes = Changes::default();
+    let projected = project_element(root, "", rules, &mut changes)?;
+    if !changes.changed {
         return None;
     }
-    crate::XmlWriter::to_vec(
+    let xml = crate::XmlWriter::to_vec(
         &document.with_root(projected),
         crate::LexicalPolicy::Preserve,
     )
-    .ok()
+    .ok()?;
+    Some(HandlerProjection {
+        xml,
+        dropped: changes.dropped,
+    })
 }
 
 /// The handler list an element holds.
@@ -112,22 +140,22 @@ fn project_element(
     node: &XmlElement,
     parent: &str,
     rules: FormHandlerListRules,
-    changed: &mut bool,
+    changes: &mut Changes,
 ) -> Option<XmlElement> {
     let tag = node.name().raw();
     let children = match HandlerList::of(tag, parent) {
-        Some(list) => project_handler_list(node, list, rules, changed)?,
+        Some(list) => project_handler_list(node, list, rules, changes)?,
         None => {
             let mut children = Vec::with_capacity(node.children().len());
             for child in node.children() {
                 children.push(match child {
                     XmlNode::Element(element) if form_child(tag, element) => {
-                        let projected = project_element(element, tag, rules, changed)?;
+                        let projected = project_element(element, tag, rules, changes)?;
                         if projected.name().raw() == "Events"
                             && projected.attributes().is_empty()
                             && projected.children().iter().all(blank)
                         {
-                            *changed = true;
+                            changes.changed = true;
                             continue;
                         }
                         XmlNode::Element(projected)
@@ -183,7 +211,7 @@ fn project_handler_list(
     node: &XmlElement,
     list: HandlerList,
     rules: FormHandlerListRules,
-    changed: &mut bool,
+    changes: &mut Changes,
 ) -> Option<Vec<XmlNode>> {
     let mut groups = std::collections::BTreeMap::<_, HandlerGroup>::new();
     let mut last = None;
@@ -221,7 +249,29 @@ fn project_handler_list(
         if !interleaved && exported == group.bindings {
             continue;
         }
-        *changed = true;
+        changes.changed = true;
+        // Subtract the exported names as a multiset within this command or
+        // event. Reordering and omitted callType attributes lose no handlers.
+        let mut kept: Vec<_> = exported.iter().map(|&(_, handler)| handler).collect();
+        for &(_, handler) in group.bindings.iter().rev() {
+            if handler.is_empty() {
+                continue;
+            }
+            if let Some(index) = kept.iter().position(|&value| value == handler) {
+                kept.swap_remove(index);
+                continue;
+            }
+            changes.dropped.push(match list {
+                HandlerList::Command => DroppedHandler::Command {
+                    command: attr(node, "name").unwrap_or_default().to_owned(),
+                    handler: handler.to_owned(),
+                },
+                HandlerList::Events => DroppedHandler::Event {
+                    event: name.to_owned(),
+                    handler: handler.to_owned(),
+                },
+            });
+        }
         let mut elements = Vec::new();
         for binding in exported {
             elements.push(handler_element(list, name, binding)?);
