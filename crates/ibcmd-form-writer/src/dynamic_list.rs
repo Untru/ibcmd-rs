@@ -168,7 +168,7 @@ impl FieldMap {
         fields: BTreeSet<String>,
         references: &[(bool, ListPath)],
     ) -> Option<Self> {
-        Self::from_search_fields(fields, references, None)
+        Self::from_search_fields(fields, references, None, &BTreeSet::new())
     }
 
     /// Only a fresh search with known parameter state can rank a miss.
@@ -176,21 +176,22 @@ impl FieldMap {
         fields: BTreeSet<String>,
         references: &[(bool, ListPath)],
         parameter_group: Option<bool>,
+        calculated: &BTreeSet<String>,
     ) -> Option<Self> {
-        if fields.iter().any(|name| {
-            !name
+        // Calculated fields are a separate, earlier search, regardless of
+        // declaration order. Both groups share the same name space.
+        let mut names = BTreeSet::new();
+        let mut available = BTreeMap::new();
+        for name in fields.into_iter().chain(calculated.iter().cloned()) {
+            let lower = name.to_lowercase();
+            if !name
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ('А'..='я').contains(&ch))
-        }) {
-            return None;
-        }
-        let field_count = fields.len();
-        let mut available = fields
-            .into_iter()
-            .map(|name| (name.to_lowercase(), name))
-            .collect::<BTreeMap<_, _>>();
-        if available.len() != field_count {
-            return None;
+                || !names.insert(lower.clone())
+            {
+                return None;
+            }
+            available.insert((!calculated.contains(&name), lower), name);
         }
         let mut map = Self::default();
         let mut next_id = 0;
@@ -206,7 +207,7 @@ impl FieldMap {
                 }
                 if !automatic::identifier(&path.rest)
                     || pseudo_id(&path.rest).is_some()
-                    || available.contains_key(&key)
+                    || names.contains(&key)
                     || map
                         .entries
                         .iter()
@@ -223,10 +224,11 @@ impl FieldMap {
             if pseudo_id(&path.rest).is_some() || map.id_of(&path.rest, &None).is_some() {
                 continue;
             }
+            let key = (!calculated.contains(&path.rest), key);
             if available.get(&key)? != &path.rest {
                 return None;
             }
-            next_id += available.range::<String, _>(..=&key).count();
+            next_id += available.range::<(bool, String), _>(..=&key).count();
             available.remove(&key);
             map.add(&path.rest, None, None);
             map.entries.last_mut()?.id = next_id;
@@ -1423,24 +1425,35 @@ pub(crate) mod available {
     };
 
     const FIELD: &str = "Field";
+    const CALCULATED: &str = "CalculatedField";
     const REFERENCE: &str = "Ref";
 
     #[derive(Default)]
     pub(super) struct Declarations {
         named: BTreeSet<String>,
         hidden: BTreeSet<String>,
+        pub(super) calculated: BTreeSet<String>,
     }
 
     impl Declarations {
         pub(super) fn read(settings: &XmlChildren) -> Option<Self> {
             let mut fields = Self::default();
             for (tag, raw) in settings {
-                if tag != FIELD {
+                if tag != FIELD && tag != CALCULATED {
                     continue;
                 }
                 let field = direct_children(inner_of(raw)?).ok()?;
                 let name = scalar(&field, "dcssch:dataPath")?;
-                if scalar(&field, "dcssch:field")? != name || !fields.named.insert(name.clone()) {
+                if tag == CALCULATED {
+                    if !identifier(&name)
+                        || pseudo_id(&name).is_some()
+                        || !fields.calculated.insert(name.clone())
+                    {
+                        return None;
+                    }
+                } else if scalar(&field, "dcssch:field")? != name
+                    || !fields.named.insert(name.clone())
+                {
                     return None;
                 }
                 if element(&field, "dcssch:useRestriction").is_some() {
@@ -1451,6 +1464,9 @@ pub(crate) mod available {
                         .ok()?
                         == Some(true)
                     {
+                        if tag == CALCULATED {
+                            return None;
+                        }
                         fields.hidden.insert(name);
                     }
                 }
@@ -1539,14 +1555,24 @@ pub(crate) mod available {
         let implicit = query.implicit_results()?;
         let mut fields = query.aliases().clone();
         let (alias, pairs) = if reference.is_empty() {
-            if fields.iter().any(|name| name.is_ascii()) {
+            if fields
+                .iter()
+                .chain(&decl.calculated)
+                .any(|name| name.is_ascii())
+            {
                 return None;
             }
             (None, &[][..])
         } else {
             let (kind, _) = reference.split_once('.')?;
+            if kind == schema::REGISTER && query.has_extensions() && !decl.calculated.is_empty() {
+                return None;
+            }
             let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
-            if pairs.iter().any(|(_, en)| fields.contains(*en)) {
+            if pairs
+                .iter()
+                .any(|(_, en)| fields.contains(*en) || decl.calculated.contains(*en))
+            {
                 return None;
             }
             (Some(main_alias(query, reference)?.to_lowercase()), pairs)
@@ -1603,9 +1629,8 @@ pub(crate) mod available {
     ) -> Option<FieldMap> {
         let settings = direct_children(settings_inner(form, attribute).ok()?).ok()?;
         let manual = scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?;
-        if element(&settings, "CalculatedField").is_some()
-            || scalar(&settings, "AutoFillAvailableFields")
-                .is_some_and(|flag| flag.parse::<bool>() != Ok(true))
+        if scalar(&settings, "AutoFillAvailableFields")
+            .is_some_and(|flag| flag.parse::<bool>() != Ok(true))
         {
             return None;
         }
@@ -1644,7 +1669,7 @@ pub(crate) mod available {
             extend_common_fields(source, &table, &mut fields)?;
             (fields, Some(false))
         };
-        FieldMap::from_search_fields(fields, references, group)
+        FieldMap::from_search_fields(fields, references, group, &decl.calculated)
     }
 }
 

@@ -207,7 +207,9 @@ fn marked_misses_revisit_unbound_names_but_reuse_their_own_ids() {
     .map(path);
     assert!(FieldMap::from_query_fields(fields.clone(), &paths).is_none());
     for (params, expected) in [(false, [5, 10, 12, 16]), (true, [6, 12, 14, 19])] {
-        let map = FieldMap::from_search_fields(fields.clone(), &paths, Some(params)).unwrap();
+        let map =
+            FieldMap::from_search_fields(fields.clone(), &paths, Some(params), &BTreeSet::new())
+                .unwrap();
         let ids = map.entries.iter().map(|e| e.id).collect::<Vec<_>>();
         assert_eq!(ids, expected);
         assert_eq!(map.required_id(&paths[5].1), Some(expected[0].to_string()));
@@ -222,7 +224,15 @@ fn marked_misses_revisit_unbound_names_but_reuse_their_own_ids() {
         "~Rows.A.B",
         "Rows.Missing",
     ] {
-        assert!(FieldMap::from_search_fields(fields.clone(), &[path(bad)], Some(false)).is_none());
+        assert!(
+            FieldMap::from_search_fields(
+                fields.clone(),
+                &[path(bad)],
+                Some(false),
+                &BTreeSet::new()
+            )
+            .is_none()
+        );
     }
 }
 
@@ -243,4 +253,49 @@ fn a_parameter_group_costs_one_step_even_for_multiple_parameters() {
         let query = parse(&format!("ВЫБРАТЬ {expr}")).unwrap();
         assert_eq!(query.parameter_group(), expected);
     }
+}
+
+#[test]
+fn calculated_fields_are_searched_before_physical_fields_in_both_orders() {
+    use super::available::Declarations;
+
+    let ordinary = [
+        "Code",
+        "DeletionMark",
+        "Description",
+        "Lines",
+        "Link",
+        "Predefined",
+        "PredefinedDataName",
+        "Ref",
+        "SortKey",
+    ];
+    let field = |name: &str| {
+        format!(
+            "<CalculatedField><dcssch:dataPath>{name}</dcssch:dataPath>\
+                 <dcssch:expression>1</dcssch:expression></CalculatedField>"
+        )
+    };
+    for (first, second, expected) in [("Z", "B", [3, 5, 6, 13]), ("B", "Z", [3, 4, 5, 12])] {
+        let settings = super::direct_children(&[field(first), field(second)].concat()).unwrap();
+        let decl = Declarations::read(&settings).unwrap();
+        let paths = ["Code", first, second, "Ref"].map(|n| {
+            (
+                false,
+                parse_list_path(&format!("Rows.{n}"), "Rows", &[]).unwrap(),
+            )
+        });
+        let search =
+            |fields| FieldMap::from_search_fields(fields, &paths, Some(false), &decl.calculated);
+        let map = search(BTreeSet::from(ordinary.map(String::from))).unwrap();
+        assert_eq!(
+            map.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            expected
+        );
+        let mut conflict = BTreeSet::from(ordinary.map(String::from));
+        conflict.insert("z".to_string());
+        assert!(search(conflict).is_none());
+    }
+    let duplicate = super::direct_children(&field("Z").repeat(2)).unwrap();
+    assert!(Declarations::read(&duplicate).is_none());
 }
