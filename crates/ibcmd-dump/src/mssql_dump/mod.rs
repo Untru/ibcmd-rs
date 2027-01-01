@@ -2193,6 +2193,8 @@ fn dump_config_inner(
     })
 }
 
+/// Each strict refusal leaves a separate manifest with server and database
+/// names. Operators keep these directories out of Git and remove them after review.
 struct CandidateDirectory(PathBuf);
 
 impl CandidateDirectory {
