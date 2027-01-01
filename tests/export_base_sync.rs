@@ -237,6 +237,35 @@ fn a_late_flowchart_failure_preserves_streamed_and_cf_overwrites() {
     let message = report["errors"][0]["message"].as_str().unwrap();
     assert!(message.contains(id), "{message}");
 
+    // A different set of object IDs forces a full update. Only the body
+    // fails, so the update must keep its own error code and the old index.
+    let scratch = common::Scratch::new("late-row-update");
+    let base = scratch.join("base.cf");
+    let tree = scratch.join("tree");
+    let bytes = decode_base64(&fs::read_to_string(fixture(COMMAND_FIXTURE)).unwrap());
+    fs::write(&base, bytes).unwrap();
+    let export = |source: &Path, flag: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(source)
+            .arg(&tree)
+            .args(["--source-version", "2.20", flag])
+            .output()
+            .unwrap()
+    };
+    let initial = export(&base, "--index");
+    assert!(initial.status.success(), "{initial:?}");
+    let indexed = common::files(&tree);
+    assert!(indexed.contains_key(".ibcmd/index.tsv"));
+    let refused = export(&input, "--update");
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let report: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(report["update"]["mode"], "full", "{report}");
+    assert_eq!(report["errors"][0]["code"], "update_failed", "{report}");
+    let reason = report["errors"][0]["message"].as_str().unwrap();
+    assert!(reason.contains(id), "{reason}");
+    assert_eq!(common::files(&tree), indexed);
+
     replace_in_row(&rows, id, r#"{"X","BAD"}"#, r#"{"S","CHECK_4827"}"#);
     dump(&rows, &full, &[OsStr::new("--overwrite")]);
     assert!(!full.join("notes.bin").exists());
