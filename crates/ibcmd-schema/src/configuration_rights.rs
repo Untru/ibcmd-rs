@@ -23,6 +23,7 @@ pub fn termination_right_name(uuid: &str) -> Option<&'static str> {
         .then_some(EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START)
 }
 
+pub const ADMINISTRATION: &str = "Administration";
 const ANALYTICS_CLIENT: &str = "AnalyticsSystemClient";
 
 pub const CONFIGURATION_MODE_RIGHT_NAMES: [&str; 6] = [
@@ -34,8 +35,18 @@ pub const CONFIGURATION_MODE_RIGHT_NAMES: [&str; 6] = [
     ANALYTICS_CLIENT,
 ];
 
-pub const CONFIGURATION_RIGHT_ORDER: [&str; 26] = [
-    "Administration",
+/// Native 8.5.4.2145 writes these five as 1 or -1 even when omitted in XML.
+/// Only reading a missing pair inherits Administration (8.3.27.2214 / 8.5.1.1621 bodies).
+pub const CONFIGURATION_RIGHTS_222: [&str; 5] = [
+    "MainConfigurationChange",
+    "MainConfigurationRead",
+    "ConfigurationExtensionsRead",
+    "UsersRead",
+    "Debug",
+];
+
+pub const CONFIGURATION_RIGHT_ORDER: [&str; 31] = [
+    ADMINISTRATION,
     "DataAdministration",
     "UpdateDataBaseConfiguration",
     "ExclusiveMode",
@@ -56,6 +67,11 @@ pub const CONFIGURATION_RIGHT_ORDER: [&str; 26] = [
     "MainWindowModeKiosk",
     ANALYTICS_CLIENT,
     EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START,
+    CONFIGURATION_RIGHTS_222[0],
+    CONFIGURATION_RIGHTS_222[1],
+    CONFIGURATION_RIGHTS_222[2],
+    CONFIGURATION_RIGHTS_222[3],
+    CONFIGURATION_RIGHTS_222[4],
     CONFIGURATION_MODE_GROUP_ANCHOR,
     "ConfigurationExtensionsAdministration",
     "InteractiveOpenExtDataProcessors",
