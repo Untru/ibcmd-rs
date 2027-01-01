@@ -1173,8 +1173,13 @@ mod export_lock {
             let root = fs::canonicalize(output)?;
             ensure!(
                 root.is_dir(),
-                "output path exists and is not a directory: {}",
-                output.display()
+                std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!(
+                        "output path exists and is not a directory: {}",
+                        output.display()
+                    ),
+                )
             );
             let handle = lock_directory(&root)
                 .with_context(|| format!("cannot lock export directory {}", output.display()))?

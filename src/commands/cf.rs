@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anyhow::Context;
 use ibcmd_cf::{
     archive::{decode_archive_uniform, decode_packed_archive},
     bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new},
@@ -30,7 +31,7 @@ use ibcmd_core::{
     },
     version::XmlDialect,
 };
-use ibcmd_dump::overwrite::Overwrite;
+use ibcmd_dump::{mssql_dump::ExportLock, overwrite::Overwrite};
 use ibcmd_v8::{
     format::Revision,
     reader::{ContainerIndex, EntryIndex, StreamingReader},
@@ -1499,13 +1500,17 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         )
     })?;
     let destination = if args.overwrite || args.update {
-        ibcmd_dump::mssql_dump::ExportLock::existing(&args.output_dir).map_err(|error| {
-            export_failure(
-                &args,
-                profile.clone(),
-                "export_failed",
-                format!("{error:#}"),
-            )
+        ExportLock::existing(&args.output_dir).map_err(|error| {
+            let code = if args.update
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotADirectory)
+            {
+                "update_refused"
+            } else {
+                "export_failed"
+            };
+            export_failure(&args, profile.clone(), code, format!("{error:#}"))
         })?
     } else {
         None
@@ -1694,18 +1699,31 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         crate::extension::base_context::require_separate_destination(base_source, &args.output_dir)
             .map_err(export_error)?;
     }
-    // A first update has no index to inspect. Wait for input validation before
-    // creating the directory, then hold it through the index write.
-    let _new_update = if args.update && !existing_update {
-        fs::create_dir_all(&args.output_dir).map_err(|e| export_error(e.into()))?;
-        Some(ibcmd_dump::mssql_dump::ExportLock::acquire(&args.output_dir).map_err(export_error)?)
-    } else {
-        None
+    let create_output = || {
+        fs::create_dir_all(&args.output_dir)
+            .with_context(|| format!("failed to create {}", args.output_dir.display()))
     };
+    // A first update holds the lock through the index write. For a CFE,
+    // defer creation until the adapter has checked the complete manifest.
+    let first_update = args.update && !existing_update;
+    let defer_extension = first_update
+        && crate::extension::is_extension(&archive)
+        && crate::external::export::detect_in_archive(&archive)
+            .map_err(export_error)?
+            .is_none();
+    let mut _new_update_lock = None;
+    let mut lock_new_output = || -> anyhow::Result<()> {
+        create_output()?;
+        _new_update_lock = Some(ExportLock::acquire(&args.output_dir)?);
+        Ok(())
+    };
+    if first_update && !defer_extension {
+        lock_new_output().map_err(export_error)?;
+    }
     let mut overwrite = if aside.is_some() {
         None
     } else if !args.update && args.overwrite {
-        fs::create_dir_all(&args.output_dir).map_err(|e| export_error(e.into()))?;
+        create_output().map_err(export_error)?;
         let stage = match destination {
             Some(lock) => Overwrite::prepare_with_lock(&args.output_dir, lock),
             None => Overwrite::prepare(&args.output_dir),
@@ -1757,6 +1775,12 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             false,
             args.source_version,
             args.base_source.as_deref(),
+            || {
+                if defer_extension {
+                    lock_new_output()?;
+                }
+                Ok(())
+            },
         )
         .map_err(|source| {
             export_failure(

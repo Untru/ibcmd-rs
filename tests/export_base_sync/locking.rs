@@ -37,6 +37,10 @@ fn competing_exports_refuse_before_sync_recovery() {
             .unwrap();
         assert!(!update.status.success(), "{update:?}");
         assert!(String::from_utf8_lossy(&update.stderr).contains("another export"));
+        for output in [&run, &update] {
+            let report: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(report["errors"][0]["code"], "export_failed", "{report}");
+        }
         assert_eq!(common::files(&out), before);
 
         for extension in [None, Some("--extension=Example")] {
