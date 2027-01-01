@@ -744,6 +744,46 @@ const WRITE_OBJECT: &str = "CommonModule.ФайловаяБазаПроверк�
 const WRITE_MODULE: &str = "CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl";
 
 #[tokio::test]
+async fn partial_import_refuses_a_prepared_object_generation() {
+    let (root, db, settings) = writable_corpus(Some(true));
+    crate::common::stage_tiny_854(&db);
+    let before = crate::common::files(&db);
+    let module = root.join("source").join(WRITE_MODULE);
+    fs::write(
+        &module,
+        fs::read_to_string(&module).unwrap() + "\r\n// edit\r\n",
+    )
+    .unwrap();
+    let client = start_client(&settings).await;
+    let result = call(&client, "import", json!({"objects":[WRITE_OBJECT]})).await;
+    assert_eq!(result.is_error, Some(true));
+    let message = &result.content[0].as_text().unwrap().text;
+    assert!(message.contains("operation_denied_or_failed"), "{message}");
+    assert!(crate::common::files(&db) == before);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn import_rejects_invisible_stage_without_exposing_target() {
+    let (_root, db, settings) = writable_corpus(Some(true));
+    crate::common::empty_854(&db, "ru");
+    let config = fs::read_to_string(&settings).unwrap();
+    fs::write(&settings, config.replace("8.5.1", "8.5.4.2145")).unwrap();
+    let before = crate::common::files(&db);
+    let client = start_client(&settings).await;
+    let result = call(&client, "import", json!({"objects":[WRITE_OBJECT]})).await;
+    assert_eq!(result.is_error, Some(true));
+    let message = &result.content[0].as_text().unwrap().text;
+    assert!(
+        message.contains("8.5.4.2145") && message.contains("не увидит"),
+        "{message}"
+    );
+    assert!(!message.contains(db.to_str().unwrap()));
+    assert!(crate::common::files(&db) == before);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn real_mcp_import_requires_fixed_explicit_opt_in_and_rechecks_policy() {
     for opt_in in [None, Some(false), Some(true)] {
         let (root, db, settings) = writable_corpus(opt_in);

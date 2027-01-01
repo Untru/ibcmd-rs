@@ -492,7 +492,7 @@ fn compare_state(
         TreeFiles::Unlisted => TreeComparer::hashing(
             &output_root,
             request.source_root,
-            source_listing::walk(request.source_root).files,
+            source_listing::walk(request.source_root)?.files,
             request.path_prefix,
         ),
     };
@@ -1034,7 +1034,7 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
     compare_import_content(relative, state, tree, &mut None)
 }
 
-pub(super) fn handler_warning(
+pub(crate) fn handler_warning(
     relative: &str,
     losses: &[ibcmd_xml::source_defaults::DroppedHandler],
 ) -> Option<String> {
@@ -1104,7 +1104,7 @@ fn compare_import_content(
     }
     match content_kind(relative) {
         ContentKind::Xml => {
-            compare_xml(state, tree)?;
+            compare_xml(relative, state, tree)?;
             if projected_form_matches(relative, state, tree, warning)
                 || template_scale_matches(relative, state, tree)
             {
@@ -1117,7 +1117,7 @@ fn compare_import_content(
             {
                 None
             } else {
-                compare_xml(state, &normalized)
+                compare_xml(relative, state, &normalized)
             };
             if difference.is_none() {
                 *warning = handler_warning(relative, &losses);
@@ -1138,6 +1138,16 @@ fn compare_import_content(
 /// equivalence contract for publishing a newly compiled artifact.
 pub(crate) fn strict_source_content_equal(relative: &str, state: &[u8], tree: &[u8]) -> bool {
     strict_content_equal(relative, state, tree, None)
+}
+
+/// External forms have a separate descriptor-aware slot check. Never collapse
+/// untyped events a second time after two distinct slots lost their call types.
+pub(crate) fn external_form_equal(relative: &str, state: &[u8], source: &[u8]) -> bool {
+    ibcmd_xml::equal_ignoring_source_formatting(state, source)
+        || ibcmd_xml::equal_ignoring_source_formatting(
+            state,
+            &normalize_import_xml(relative, source, None),
+        )
 }
 
 pub(crate) fn strict_import_content_equal(
@@ -1268,8 +1278,8 @@ fn host_form_shortcut(owner: &str, value: &str) -> Option<String> {
     parse_common_command_shortcut_value_with_style(&raw, host)
 }
 
-fn compare_xml(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
-    let tree_values = match parse_indexed_xml_values(tree) {
+fn compare_xml(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
+    let mut tree_values = match parse_indexed_xml_values(tree) {
         Ok(values) => values,
         Err(error) => return Some(vec![format!("XML дерева не разбирается: {error}")]),
     };
@@ -1281,6 +1291,19 @@ fn compare_xml(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
             )]);
         }
     };
+    // Native 8.5.4 exports canonical names for DontUse and Version8_2_14.
+    // Only the main configuration's mode has this spelling rule.
+    if relative == "Configuration.xml"
+        && tree_values
+            .get("MetaDataObject[1]/@version")
+            .is_some_and(|v| v == "2.22")
+        && let Some(name) = tree_values
+            .get_mut("MetaDataObject[1]/Configuration[1]/Properties[1]/CompatibilityMode[1]")
+        && let Some(mode) =
+            ibcmd_restructure::configuration_service::CompatibilityMode::from_xml(name)
+    {
+        *name = mode.xml_name();
+    }
     let differences = diff_indexed_xml_values(&tree_values, &state_values, &[]);
     if differences.is_empty() {
         return None;
@@ -1727,6 +1750,28 @@ mod tests {
 
     fn xml(body: &str) -> Vec<u8> {
         format!("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n{body}").into_bytes()
+    }
+
+    #[test]
+    fn file_854_aliases_only_normalize_the_main_mode() {
+        let source = |name: &str| {
+            format!(
+                r#"<MetaDataObject version="2.22"><Configuration><Properties><CompatibilityMode>{name}</CompatibilityMode><Comment>DontUse</Comment></Properties></Configuration></MetaDataObject>"#
+            )
+        };
+        for (input, native) in [
+            ("DontUse", "Version8_3_8"),
+            ("Version8_2_14", "Version8_2_16"),
+        ] {
+            let tree = source(input);
+            let state = source(native);
+            let compare = |state: &str| {
+                compare_content("Configuration.xml", state.as_bytes(), tree.as_bytes())
+            };
+            assert_eq!(compare(&state), None);
+            assert!(compare(&state.replace("DontUse", "changed")).is_some());
+            assert!(compare(&source("Version8_3_24")).is_some());
+        }
     }
 
     #[test]
@@ -2747,7 +2792,7 @@ mod tests {
             ],
             &[],
         );
-        let walked = source_listing::walk(&root);
+        let walked = source_listing::walk(&root).unwrap();
         let comparer = TreeComparer::hashing(&root.join("virtual"), &root, walked.files, &[]);
         produce(&comparer, "Configuration.xml", b"<a/>");
         produce(&comparer, "Catalogs/A.xml", b"<a><x>2</x></a>");
@@ -2777,7 +2822,7 @@ mod tests {
             ("Interfaces/OwnInterface.xml", b"<interface/>"),
         ];
         let (root, _) = comparer(files, &[]);
-        let walked = source_listing::walk(&root);
+        let walked = source_listing::walk(&root).unwrap();
         let comparer = TreeComparer::hashing(&root.join("virtual"), &root, walked.files, &[]);
         for (relative, bytes) in files {
             produce(&comparer, relative, bytes);
@@ -2801,7 +2846,7 @@ mod tests {
             let missing = format!("{folder}/Missing.xml");
             let extra = format!("{folder}/Extra.xml");
             let (root, _) = comparer(&[(&changed, b"<old/>"), (&missing, b"<missing/>")], &[]);
-            let walked = source_listing::walk(&root);
+            let walked = source_listing::walk(&root).unwrap();
             let comparer = TreeComparer::hashing(&root.join("virtual"), &root, walked.files, &[]);
             produce(&comparer, &changed, b"<new/>");
             produce(&comparer, &extra, b"<extra/>");
@@ -3306,6 +3351,42 @@ mod tests {
         assert!(!super::super::delta_stage::default_handler_slots(
             &rows[key]
         ));
+        // Even a partial load must not try to compile an unselected sibling.
+        let sibling = tree.join("Catalogs/CorpusList/Forms/Unselected.xml");
+        fs::write(&sibling, b"invalid descriptor")?;
+        let edit = crate::load::compiled::compile_edit(
+            &tree,
+            rows.clone().into_iter().collect(),
+            &crate::load::TreeDiff {
+                changed: vec![path.to_owned()],
+                ..Default::default()
+            },
+            &keys,
+            None,
+            &super::super::FormImports::new(&tree),
+        )
+        .map_err(|error| anyhow!("{error}"))?;
+        assert_eq!(edit.rows.len(), 1);
+        assert!(super::super::default_handler_slots(&edit.rows[key]));
+        let tree = work.join("clean-export");
+        crate::load::export_base(&base, &tree, version)?;
+        let module = tree.join(MODULE);
+        let source = fs::read_to_string(&module)?;
+        fs::write(&module, format!("{source}\r\n// edited\r\n"))?;
+        let info = tree.join("ConfigDumpInfo.xml");
+        let original = fs::read(&info)?;
+        fs::write(
+            &info,
+            format!(r#"<Metadata id="{}" configVersion="stale"/>"#, keys[MODULE]),
+        )?;
+        let report = crate::load::load_onto_base(&tree, &base, &work.join("module.cf"), version)
+            .map_err(|error| anyhow!("{error}"))?;
+        assert_eq!(report.modules, 1);
+        assert!(report.warnings.iter().any(|line| line.contains(MODULE)
+            && line.contains("base changed")
+            && line.contains("stale")));
+        fs::write(module, source)?;
+        fs::write(info, original)?;
         for indexed in [false, true] {
             let output = work.join(format!("reset-{indexed}.cf"));
             let report = if indexed {

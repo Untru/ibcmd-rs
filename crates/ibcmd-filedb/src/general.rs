@@ -1,6 +1,9 @@
 //! Physical records and table mutations, independent of configuration semantics.
 
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
+
+pub(crate) mod append;
+pub(crate) mod images;
 
 use crate::{
     Cell::*,
@@ -139,7 +142,7 @@ fn validate_index_length(field: &Field, component: &crate::IndexField) -> Result
 }
 
 /// RV columns precede the schema's remaining columns in physical records.
-fn layout(table: &Table) -> Vec<(usize, usize)> {
+pub(crate) fn layout(table: &Table) -> Vec<(usize, usize)> {
     let mut result = vec![(0, 0); table.fields.len()];
     let mut offset = 1;
     for versions in [true, false] {
@@ -264,7 +267,11 @@ fn valid_timestamp(bytes: &[u8; 7]) -> bool {
         && values[6] < 60
 }
 
-fn decode(field: &Field, bytes: &[u8], blobs: &[u8], pager: &mut Pager<'_>) -> Result<Cell> {
+fn decode(
+    field: &Field,
+    bytes: &[u8],
+    read_blob: impl FnOnce(u32, u64) -> Result<Vec<u8>>,
+) -> Result<Cell> {
     let bytes = if field.nullable {
         match bytes[0] {
             0 => return Ok(Null),
@@ -301,9 +308,7 @@ fn decode(field: &Field, bytes: &[u8], blobs: &[u8], pager: &mut Pager<'_>) -> R
         FieldKind::Image | FieldKind::Text => {
             let start = u32::from_le_bytes(bytes[..4].try_into().unwrap());
             let size = u32::from_le_bytes(bytes[4..].try_into().unwrap());
-            let bytes = blob::read_chain_checked(blobs, start, Some(u64::from(size)), &|| {
-                pager.check_read()
-            })?;
+            let bytes = read_blob(start, u64::from(size))?;
             if field.kind == FieldKind::Image {
                 Binary(bytes)
             } else {
@@ -311,6 +316,98 @@ fn decode(field: &Field, bytes: &[u8], blobs: &[u8], pager: &mut Pager<'_>) -> R
             }
         }
     })
+}
+
+fn record_binary_bytes(table: &Table, offsets: &[(usize, usize)], record: &[u8]) -> Result<u64> {
+    table
+        .fields
+        .iter()
+        .zip(offsets)
+        .filter(|(field, _)| matches!(field.kind, FieldKind::Image | FieldKind::Text))
+        .try_fold(0u64, |sum, (field, &(at, _))| {
+            if field.nullable && record[at] == 0 {
+                return Ok(sum);
+            }
+            let at = at + usize::from(field.nullable);
+            sum.checked_add(u64::from(u32::from_le_bytes(
+                record[at + 4..at + 8].try_into().unwrap(),
+            )))
+            .ok_or_else(|| corrupt("binary length overflow"))
+        })
+}
+
+/// An empty prefix probes for any live key without reading the record.
+pub(crate) fn indexed_number(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    columns: &[&str],
+    prefix: &[u8],
+) -> Result<Option<u32>> {
+    validate_table(table)?;
+    let (slot, definition) = table
+        .indexes
+        .iter()
+        .enumerate()
+        .find(|(_, index)| {
+            index
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .eq(columns.iter().copied())
+        })
+        .ok_or_else(|| corrupt(format!("{}: missing index on {columns:?}", table.name)))?;
+    let width = index_width(table, definition)?;
+    index::lookup(pager, table.index_page, slot, width, prefix)
+}
+
+/// Read one small service record and only its own blob chain. The caller
+/// checks the indexed fields against the decoded values before using them.
+pub(crate) fn indexed_record<'a>(
+    pager: &mut Pager<'_>,
+    table: &'a Table,
+    columns: &[&str],
+    prefix: &[u8],
+    max_bytes: u64,
+) -> Result<Option<std::collections::BTreeMap<&'a str, Cell>>> {
+    let Some(number) = indexed_number(pager, table, columns, prefix)? else {
+        return Ok(None);
+    };
+    record_at(pager, table, number, max_bytes).map(Some)
+}
+
+/// Read a bounded service record identified by an index or a header scan.
+pub(crate) fn record_at<'a>(
+    pager: &mut Pager<'_>,
+    table: &'a Table,
+    number: u32,
+    max_bytes: u64,
+) -> Result<std::collections::BTreeMap<&'a str, Cell>> {
+    let records = Object::open(pager, table.records_page)?;
+    let size = table.record_size();
+    if number == 0 || size as u64 > max_bytes || !records.len.is_multiple_of(size as u64) {
+        return Err(corrupt("invalid indexed record extent"));
+    }
+    pager.materialize_object(size as u64)?;
+    let mut record = vec![0; size];
+    records.read_at(pager, u64::from(number) * size as u64, &mut record)?;
+    if record[0] != 0 {
+        return Err(corrupt("index points at a free record"));
+    }
+    let offsets = layout(table);
+    let bytes = record_binary_bytes(table, &offsets, &record)?;
+    if bytes > max_bytes {
+        return Err(corrupt("oversized service row"));
+    }
+    pager.materialize_record(bytes)?;
+    let mut row = std::collections::BTreeMap::new();
+    for (field, (at, len)) in table.fields.iter().zip(offsets) {
+        let cell = decode(field, &record[at..at + len], |start, bytes| {
+            let object = Object::open(pager, table.blob_page)?;
+            blob::read_object_chain(&object, pager, start, bytes)
+        })?;
+        row.insert(field.name.as_str(), cell);
+    }
+    Ok(row)
 }
 
 pub(crate) fn read(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<Row>> {
@@ -322,6 +419,14 @@ pub(crate) fn read(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<Row>> {
 
 /// Counts records without materializing any blob values or decoded cells.
 pub(crate) fn count(pager: &mut Pager<'_>, table: &Table) -> Result<usize> {
+    count_checked(pager, table, |_| Ok(()))
+}
+
+pub(crate) fn count_checked(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    mut on_live: impl FnMut(u64) -> Result<()>,
+) -> Result<usize> {
     let object = Object::open(pager, table.records_page)?;
     let size = table.record_size();
     if !object.len.is_multiple_of(size as u64) {
@@ -333,6 +438,7 @@ pub(crate) fn count(pager: &mut Pager<'_>, table: &Table) -> Result<usize> {
         object.read_at(pager, offset, &mut flag)?;
         match flag[0] {
             0 => {
+                on_live(offset / size as u64)?;
                 pager.materialize_record(0)?;
                 count += 1;
             }
@@ -377,27 +483,16 @@ fn read_numbered(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<(u32, Row)>
             0 => {}
             _ => return Err(corrupt("invalid record free flag")),
         }
-        let binary_bytes = table
-            .fields
-            .iter()
-            .zip(&offsets)
-            .filter(|(field, _)| matches!(field.kind, FieldKind::Image | FieldKind::Text))
-            .try_fold(0u64, |sum, (field, &(at, _))| {
-                if field.nullable && record[at] == 0 {
-                    return Ok(sum);
-                }
-                let at = at + usize::from(field.nullable);
-                sum.checked_add(u64::from(u32::from_le_bytes(
-                    record[at + 4..at + 8].try_into().unwrap(),
-                )))
-                .ok_or_else(|| corrupt("binary length overflow"))
-            })?;
-        pager.materialize_record(binary_bytes)?;
+        pager.materialize_record(record_binary_bytes(table, &offsets, record)?)?;
         let row = table
             .fields
             .iter()
             .zip(&offsets)
-            .map(|(field, &(at, n))| decode(field, &record[at..at + n], &blobs, pager))
+            .map(|(field, &(at, n))| {
+                decode(field, &record[at..at + n], |start, size| {
+                    blob::read_chain_checked(&blobs, start, Some(size), &|| pager.check_read())
+                })
+            })
             .collect::<Result<_>>()?;
         rows.push((
             u32::try_from(number).map_err(|_| corrupt("record number exceeds native width"))?,
@@ -407,17 +502,11 @@ fn read_numbered(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<(u32, Row)>
     Ok(rows)
 }
 
-fn encode(
-    field: &Field,
-    cell: &Cell,
-    target: &mut [u8],
-    values: &mut Vec<Vec<u8>>,
-    refs: &mut Vec<usize>,
-) -> Result<()> {
+fn encode<'a>(field: &Field, cell: &'a Cell, target: &mut [u8]) -> Result<Option<Cow<'a, [u8]>>> {
     target.fill(0);
     let target = if field.nullable {
         if cell == &Null {
-            return Ok(());
+            return Ok(None);
         }
         target[0] = 1;
         &mut target[1..]
@@ -438,7 +527,8 @@ fn encode(
             target.copy_from_slice(&decimal_bytes(value, field)?)
         }
         (FieldKind::FixedString, String(value)) => {
-            let units: Vec<_> = value.encode_utf16().collect();
+            // Match canonical() even when append encodes a borrowed row.
+            let units: Vec<_> = value.trim_end_matches(' ').encode_utf16().collect();
             if units.len() > field.length as usize {
                 return Err(refused(format!("{}: string does not fit", field.name)));
             }
@@ -461,13 +551,11 @@ fn encode(
             }
             target.copy_from_slice(&value.0)
         }
-        (FieldKind::Image, Binary(value)) => {
-            refs.push(values.len());
-            values.push(value.clone());
-        }
+        (FieldKind::Image, Binary(value)) => return Ok(Some(Cow::Borrowed(value))),
         (FieldKind::Text, String(value)) => {
-            refs.push(values.len());
-            values.push(value.encode_utf16().flat_map(u16::to_le_bytes).collect());
+            return Ok(Some(Cow::Owned(
+                value.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            )));
         }
         _ => {
             return Err(refused(format!(
@@ -476,7 +564,19 @@ fn encode(
             )));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn canonical_cell(cell: &Cell, field: &Field) -> Result<Cell> {
+    Ok(match cell {
+        Number(value) if field.kind == FieldKind::Numeric => {
+            Number(decimal_text(&decimal_bytes(value, field)?, field)?)
+        }
+        String(value) if field.kind == FieldKind::FixedString => {
+            String(value.trim_end_matches(' ').to_owned())
+        }
+        other => other.clone(),
+    })
 }
 
 fn canonical(rows: &[Row], table: &Table) -> Result<Vec<Row>> {
@@ -490,17 +590,7 @@ fn canonical(rows: &[Row], table: &Table) -> Result<Vec<Row>> {
             }
             row.iter()
                 .zip(&table.fields)
-                .map(|(cell, field)| {
-                    Ok(match cell {
-                        Number(value) if field.kind == FieldKind::Numeric => {
-                            Number(decimal_text(&decimal_bytes(value, field)?, field)?)
-                        }
-                        String(value) if field.kind == FieldKind::FixedString => {
-                            String(value.trim_end_matches(' ').to_owned())
-                        }
-                        other => other.clone(),
-                    })
-                })
+                .map(|(cell, field)| canonical_cell(cell, field))
                 .collect()
         })
         .collect()
@@ -660,6 +750,17 @@ pub(crate) fn verify(pager: &mut Pager<'_>, table: &Table, collation: Collation)
         return Ok(0);
     }
     let rows = read_numbered(pager, table)?;
+    verify_numbered(pager, table, collation, &rows)
+}
+
+/// A projection suffices if it includes every indexed field at its schema
+/// position. In particular an image table need not load its DATA chains.
+pub(crate) fn verify_numbered(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    collation: Collation,
+    rows: &[(u32, Row)],
+) -> Result<usize> {
     let object = Object::open(pager, table.index_page)?.read_all(pager)?;
     let mut count = 0;
     let mut pages = BTreeSet::from([0]);
@@ -731,16 +832,9 @@ pub(crate) fn replace(
         for (i, (cell, field)) in row.iter().zip(&table.fields).enumerate() {
             let (offset, width) = offsets[i];
             let at = (n + 1) * size + offset;
-            let mut refs = Vec::new();
-            encode(
-                field,
-                cell,
-                &mut content[at..at + width],
-                &mut values,
-                &mut refs,
-            )?;
-            if let Some(value) = refs.first() {
-                pointers.push((at + usize::from(field.nullable), *value));
+            if let Some(value) = encode(field, cell, &mut content[at..at + width])? {
+                pointers.push((at + usize::from(field.nullable), values.len()));
+                values.push(value);
             }
         }
     }
@@ -769,7 +863,7 @@ pub(crate) fn replace(
     }
     let mut blob_content = None;
     if let Some(blobs) = &blobs {
-        let refs: Vec<_> = values.iter().map(Vec::as_slice).collect();
+        let refs: Vec<_> = values.iter().map(Cow::as_ref).collect();
         let (data, locations) = blob::build(&refs, blobs.len as usize / blob::BLOCK)?;
         for (at, value) in pointers {
             content[at..at + 4].copy_from_slice(&locations[value].0.to_le_bytes());
@@ -860,6 +954,9 @@ pub(crate) fn binary_bytes(rows: &[Row]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(unix, windows))]
+    mod append;
+
     use super::*;
     use crate::{FileDb, IndexField, Mutation, open_for_write, test_scratch::TestScratch};
     use std::{

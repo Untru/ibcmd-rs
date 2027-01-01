@@ -3,8 +3,9 @@ use ibcmd_format_schema::role_rights::{
     restriction_standard_attribute, restriction_standard_attribute_slot,
 };
 use ibcmd_schema::configuration_rights::{
-    CONFIGURATION_MODE_GROUP_ANCHOR, CONFIGURATION_RIGHT_ORDER,
-    EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START, EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START_UUID,
+    ADMINISTRATION, CONFIGURATION_MODE_GROUP_ANCHOR, CONFIGURATION_RIGHT_ORDER,
+    CONFIGURATION_RIGHTS_222, EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START,
+    EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START_UUID,
 };
 use ibcmd_schema::role_rights::{
     ADOPTED_OBJECT_MARKER, DECLARED_FIELD_MARKER, OWN_FIELD_REFERENCE_MARKER,
@@ -112,7 +113,23 @@ pub fn parse_role_rights_blob(
     object_refs: &BTreeMap<String, String>,
     field_refs: &BTreeMap<String, String>,
 ) -> Option<RoleRights> {
-    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |_| false)
+    // Asset discovery only needs the record shape. Publication also
+    // checks the inventory before dropping any unresolved grant.
+    parse_role_rights_for_export(
+        bytes,
+        object_refs,
+        field_refs,
+        &mut AssetReferences::new(None),
+    )
+}
+
+pub(super) fn parse_role_rights_for_export(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    field_refs: &BTreeMap<String, String>,
+    references: &mut AssetReferences<'_>,
+) -> Option<RoleRights> {
+    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, references, |_| false)
 }
 
 pub(super) fn ambiguous_adopted_field(
@@ -144,6 +161,7 @@ fn parse_role_rights_blob_with_owners(
     bytes: &[u8],
     object_refs: &BTreeMap<String, String>,
     field_refs: &BTreeMap<String, String>,
+    references: &mut AssetReferences<'_>,
     source_adopts_owner: impl Fn(&str) -> bool,
 ) -> Option<RoleRights> {
     let inflated = ibcmd_compiler::compiler::bodies::rights::decode_role_rights_for_export(
@@ -199,22 +217,28 @@ fn parse_role_rights_blob_with_owners(
         let adopted = object_ref
             .last()
             .is_some_and(|field| field.trim() == ADOPTED_OBJECT_MARKER);
-        let resolved = object_refs.get(object_uuid).or_else(|| {
-            if !adopted {
-                return None;
-            }
-            extension
-                .as_ref()?
-                .base_indexes()?
-                .object_refs
-                .get(object_uuid)
-        });
-        if configuration_only
-            && !resolved.is_some_and(|name| is_configuration_root_rights_object(name))
-        {
+        let resolved = references
+            .names
+            .and_then(|names| names.command_name(object_uuid))
+            .or_else(|| object_refs.get(object_uuid).map(String::as_str))
+            .or_else(|| {
+                if !adopted {
+                    return None;
+                }
+                extension
+                    .as_ref()?
+                    .base_indexes()?
+                    .object_refs
+                    .get(object_uuid)
+                    .map(String::as_str)
+            });
+        if configuration_only && !resolved.is_some_and(is_configuration_root_rights_object) {
             return None;
         }
         let Some(base_name) = resolved else {
+            if !references.omit(object_uuid) {
+                return None;
+            }
             // A reference to metadata that no longer exists. The platform
             // drops the whole `<object>` rather than printing the bare uuid:
             // measured on ERP УХ 3.2.12.6 (2026-08-25), 578 such uuids occur
@@ -324,7 +348,7 @@ fn role_object_ref_name(fields: &[&str], base_name: &str) -> String {
 
 /// The Rights.xml text the exporter writes for a stored Role rights row, or
 /// `None` where the exporter refuses the row: `parse_role_rights_blob` then
-/// `format_role_rights_xml`, for callers outside the exporter that need to
+/// `format_role_rights_xml_for_version`, for callers outside the exporter that need to
 /// read a row back the way the export does (the base-free writer's audit and
 /// its self-check).
 #[doc(hidden)]
@@ -333,8 +357,9 @@ pub fn role_rights_xml_from_blob(
     object_refs: &BTreeMap<String, String>,
     field_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
-    parse_role_rights_blob(bytes, object_refs, field_refs)
-        .map(|rights| format_role_rights_xml(&rights))
+    parse_role_rights_blob(bytes, object_refs, field_refs).and_then(|rights| {
+        format_role_rights_xml_for_version(&rights, InfobaseConfigSourceVersion::V2_20).ok()
+    })
 }
 
 /// Read a freshly written role against adoption information in the source tree.
@@ -345,10 +370,38 @@ pub fn role_rights_xml_from_blob_with_source(
     field_refs: &BTreeMap<String, String>,
     source: &dyn ibcmd_metadata_blob::role_rights_writer::RoleRightsSource,
 ) -> Option<String> {
-    parse_role_rights_blob_with_owners(bytes, object_refs, field_refs, |owner| {
-        source.is_adopted_object(owner).unwrap_or(false)
+    read_role_rights_for_profile(
+        bytes,
+        object_refs,
+        field_refs,
+        source,
+        ibcmd_format_schema::ProfileId::V8_3_27,
+    )
+}
+
+pub fn read_role_rights_for_profile(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    field_refs: &BTreeMap<String, String>,
+    source: &dyn ibcmd_metadata_blob::role_rights_writer::RoleRightsSource,
+    profile: ibcmd_format_schema::ProfileId,
+) -> Option<String> {
+    parse_role_rights_blob_with_owners(
+        bytes,
+        object_refs,
+        field_refs,
+        &mut AssetReferences::new(None),
+        |owner| source.is_adopted_object(owner).unwrap_or(false),
+    )
+    .and_then(|rights| {
+        let version = match profile {
+            ibcmd_format_schema::ProfileId::V8_3_27 => InfobaseConfigSourceVersion::V2_20,
+            ibcmd_format_schema::ProfileId::V8_5_1 => InfobaseConfigSourceVersion::V2_21,
+            ibcmd_format_schema::ProfileId::V8_5_4 => InfobaseConfigSourceVersion::V2_22,
+        };
+        let xml = format_role_rights_xml_for_version(&rights, version).ok()?;
+        String::from_utf8(super::source_assets::source_xml_file_bytes(xml, version)).ok()
     })
-    .map(|rights| format_role_rights_xml(&rights))
 }
 
 /// Name suffix (everything after `Kind.Name.`) and intra-owner print order of
@@ -997,7 +1050,23 @@ pub(super) fn parse_role_restriction_templates(
     Some(templates)
 }
 
+#[cfg(test)]
 pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
+    format_role_rights_xml_for_version(rights, InfobaseConfigSourceVersion::V2_20).unwrap()
+}
+
+pub(super) fn format_role_rights_xml_for_version(
+    rights: &RoleRights,
+    version: InfobaseConfigSourceVersion,
+) -> Result<String> {
+    format_role_rights_for_context(rights, version, super::extension::active().is_some())
+}
+
+fn format_role_rights_for_context(
+    rights: &RoleRights,
+    version: InfobaseConfigSourceVersion,
+    extension_active: bool,
+) -> Result<String> {
     let mut xml = format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <Rights xmlns=\"http://v8.1c.ru/8.2/roles\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"Rights\" version=\"2.20\">\r\n\
@@ -1009,7 +1078,54 @@ pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
         xml_bool(rights.independent_rights_of_child_objects)
     );
     for object in &rights.objects {
+        let root = is_configuration_root_rights_object(&object.name);
+        let extension =
+            extension_active || object.adopted || (root && object.has_conditionless_restrictions);
+        if extension
+            && let Some(right) = object
+                .rights
+                .iter()
+                .find(|right| CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()))
+        {
+            bail!(
+                "unsupported extension right {} on {}",
+                right.name,
+                object.name
+            );
+        }
         let mut object_rights = role_rights_for_xml(rights, object);
+        let mut inherited = Vec::new();
+        if version == InfobaseConfigSourceVersion::V2_22 && root && !extension {
+            if let Some(admin) = object
+                .rights
+                .iter()
+                .find(|right| right.name == ADMINISTRATION)
+                && admin.value != rights.set_for_new_objects
+            {
+                for name in CONFIGURATION_RIGHTS_222 {
+                    if !object.rights.iter().any(|right| right.name == name) {
+                        inherited.push(RoleRight {
+                            name: name.to_owned(),
+                            value: admin.value,
+                            restrictions: Vec::new(),
+                        });
+                    }
+                }
+                object_rights.extend(&inherited);
+            }
+            if object_rights
+                .iter()
+                .any(|right| CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()))
+            {
+                object_rights.sort_by_key(|right| {
+                    CONFIGURATION_RIGHT_ORDER
+                        .iter()
+                        .position(|name| *name == right.name)
+                });
+            }
+        } else {
+            object_rights.retain(|right| !CONFIGURATION_RIGHTS_222.contains(&right.name.as_str()));
+        }
         if object_rights.is_empty() {
             // The platform never prints an empty `<object>` block, for any
             // object kind or reason: 0/0 across a direct scan of every
@@ -1055,7 +1171,7 @@ pub(super) fn format_role_rights_xml(rights: &RoleRights) -> String {
         xml.push_str("\r\n\t</restrictionTemplate>\r\n");
     }
     xml.push_str("</Rights>");
-    xml
+    Ok(xml)
 }
 
 fn push_role_condition_xml(xml: &mut String, condition: &str) {

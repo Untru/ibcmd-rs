@@ -36,7 +36,7 @@ use ibcmd_ir::xml_codec::{decode_metadata_xml_with_resolver, encode_metadata_xml
 use ibcmd_restructure::brace::{Brace, parse_row, serialize_row};
 
 fn xml_header(version: &str) -> String {
-    let pal = if version == "2.21" {
+    let pal = if matches!(version, "2.21" | "2.22") {
         "xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" "
     } else {
         ""
@@ -1017,6 +1017,102 @@ fn catalog_scalar_presence_survives_designer_projection() {
 }
 
 #[test]
+fn catalog_attribute_binary_storage_tail_round_trips() -> anyhow::Result<()> {
+    for &profile in ProfileId::ALL {
+        check_catalog_storage_tail(profile)?;
+    }
+    Ok(())
+}
+
+fn check_catalog_storage_tail(profile: ProfileId) -> anyhow::Result<()> {
+    use ibcmd_format_schema::basic_register::F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD;
+    use ibcmd_ir::db_object_codec::{encode_attribute_item, resolve_indexed_fields};
+
+    let resolver = demo_resolver();
+    let history = "\t\t\t\t\t<DataHistory>Use</DataHistory>";
+    for (tag, value, mode, target) in [
+        (
+            "BinaryDataStorageLocationUse",
+            "DontUse",
+            1,
+            Brace::nil_uuid(),
+        ),
+        (
+            "BinaryDataStorageLocationUseField",
+            "Catalog.DemoGroups",
+            0,
+            Brace::uuid("10000000-0000-4000-8000-000000000099"),
+        ),
+    ] {
+        let xml = make_catalog_xml(profile.xml_version()).replacen(
+            history,
+            &format!("{history}\r\n\t\t\t\t\t<{tag}>{value}</{tag}>"),
+            1,
+        );
+        let object = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::Catalog,
+            profile,
+            true,
+            &resolver,
+        )?;
+        let mut row = encode_catalog_row(&object, profile, DbWriteCompat::Modern8_3_27, &resolver)?;
+        let mut decoded = decode_catalog_row(&row, profile, &BeforeFieldIndex)?;
+        let index = decoded
+            .children
+            .iter()
+            .position(|c| c.kind == ObjectKind::CatalogAttribute)
+            .unwrap();
+        let reference = decoded.children[index].get(F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD);
+        if target == Brace::nil_uuid() {
+            assert_eq!(reference, Some(&IrValue::Ref(String::new())));
+        } else {
+            assert!(matches!(reference, Some(IrValue::Pending(_))));
+        }
+        resolve_indexed_fields(&mut decoded, &resolver)?;
+        let mdo = ibcmd_ir::edt_codec::encode_edt_mdo_with_resolver(&decoded, profile, &resolver)?;
+        if mode == 0 {
+            assert!(!mdo.contains("<binaryDataStorageLocationUse>"));
+        } else {
+            assert!(
+                mdo.contains(
+                    "<binaryDataStorageLocationUse>DontUse</binaryDataStorageLocationUse>"
+                )
+            );
+        }
+        let error = encode_attribute_item(
+            &decoded.children[index],
+            profile,
+            DbWriteCompat::Legacy8_3_24,
+            &resolver,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("SkuCode: binary storage settings require a modern attribute wrapper")
+        );
+        assert_eq!(
+            encode_metadata_xml_with_resolver(&decoded, profile, &resolver)?,
+            xml
+        );
+        let collection = row
+            .as_list_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c.at(&[0]).and_then(Brace::as_atom) == Some(catalog::CATALOG_ATTRIBUTE_CLASS))
+            .unwrap();
+        let wrapper = &mut collection.as_list_mut().unwrap()[2].as_list_mut().unwrap()[0];
+        assert_eq!(wrapper.at(&[6]), Some(&Brace::num(mode)));
+        assert_eq!(wrapper.at(&[7, 0]), Some(&Brace::num(1)));
+        assert_eq!(wrapper.at(&[7, 1]), Some(&target));
+        wrapper.as_list_mut().unwrap()[7] = parse_row(b"{0,00000000-0000-0000-0000-000000000000}")?;
+        assert!(decode_catalog_row(&row, profile, &resolver).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn catalog_and_document_native_xml_brace_roundtrip_both_profiles() {
     let resolver = demo_resolver();
     for (profile, version) in [(ProfileId::V8_3_27, "2.20"), (ProfileId::V8_5_1, "2.21")] {
@@ -1924,6 +2020,40 @@ fn characteristic_fields_use_their_own_source_even_for_relative_markers() {
             })
         );
     }
+}
+
+#[test]
+fn absent_field_in_a_live_section_keeps_the_section_error() {
+    use ibcmd_ir::ir::RefResolver;
+    use ibcmd_ir::typed_value::{OwnerContext, decode_data_path, encode_data_path};
+    const SECTION: &str = "10000000-0000-4000-8000-000000000201";
+    const FIELD: &str = "10000000-0000-4000-8000-000000000221";
+    const NAME: &str = "Catalog.Items.TabularSection.Lines";
+    struct Names;
+    impl RefResolver for Names {
+        fn uuid_of(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn name_of(&self, uuid: &str) -> Option<&str> {
+            (uuid == SECTION).then_some(NAME)
+        }
+        fn absent_object(&self, uuid: &str) -> Option<bool> {
+            Some(uuid == FIELD)
+        }
+    }
+    let owner = OwnerContext {
+        kind: "Catalog",
+        full_name: "Catalog.Items",
+    };
+    let stored = encode_data_path(&format!("0:{SECTION}/0:{FIELD}"), &Names).unwrap();
+    let error = decode_data_path(&stored, owner, &Names).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<InvalidWireValue>(),
+        Some(&InvalidWireValue::FieldReference {
+            owner: NAME.into(),
+            target: FIELD.into(),
+        })
+    );
 }
 
 #[test]

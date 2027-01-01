@@ -82,6 +82,42 @@ fn read(db: &Path, path: &str) -> Vec<u8> {
     files.files[&path].clone()
 }
 #[test]
+fn cancellation_during_classic_and_object_reads_keeps_its_type() {
+    use ibcmd_rs::cancel;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _guard = serial();
+    let (root, classic, _) = setup();
+    let objects = root.join("objects");
+    fs::create_dir(&objects).unwrap();
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(
+        &include_bytes!("../src/resources/file-infobase/en-854-empty.1CD.gz")[..],
+    )
+    .read_to_end(&mut bytes)
+    .unwrap();
+    fs::write(objects.join("1Cv8.1CD"), bytes).unwrap();
+
+    for path in [classic, objects] {
+        let flag = Arc::new(AtomicBool::new(false));
+        let _scope = cancel::scope(flag.clone());
+        let armed = Arc::new(AtomicBool::new(false));
+        let trigger = armed.clone();
+        let mut db = ibcmd_filedb::FileDb::open_source(&path, move || {
+            if trigger.load(Ordering::Relaxed) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            cancel::check().map_err(|e| ibcmd_filedb::Error::Refused(e.to_string()))
+        })
+        .unwrap();
+        armed.store(true, Ordering::Relaxed);
+        let error = ibcmd_dump::mssql_dump::file_db_rows_from_reader(&mut db).unwrap_err();
+        assert!(cancel::is_cancelled(&error), "{path:?}: {error:#}");
+    }
+}
+
+#[test]
 fn selected_module_preserves_unselected_files_and_previous_staging() {
     let _serial = serial();
     let (_scratch, db, tree) = setup();

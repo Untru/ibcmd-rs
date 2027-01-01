@@ -18,13 +18,162 @@ use ibcmd_compiler::compiler::bodies::mxl_native::pack_moxel_spreadsheet_blob_fr
 use ibcmd_metadata_blob::parse_simple_metadata_xml_properties;
 use ibcmd_module_blob::pack_module_blob_bytes;
 
+fn index_test_header(tag: &str, id: &str) -> String {
+    use ibcmd_restructure::brace::NIL_UUID;
+
+    let tail = match tag {
+        "2" => "",
+        "3" => ",0",
+        _ => ",0,0,3",
+    };
+    format!(r#"{{{tag},{{1,0,{id}}},"Field",{{0}},"",0,0,{NIL_UUID}{tail}}}"#)
+}
+
 #[test]
-fn dimension_v1_keeps_the_master_flag() {
+fn innermost_walk_keeps_old_wrapper_rules_and_skips_only_direct_v4_headers() {
+    let id = "10000000-1111-4111-8111-111111111111";
+    let innermost = |text: &str| {
+        let marker = text.find(id).unwrap();
+        let (start, end, _) =
+            innermost_metadata_object_fields_around_header(text, marker, id).unwrap();
+        text[start..end].to_owned()
+    };
+    for tag in ["2", "3", "4"] {
+        let header = index_test_header(tag, id);
+        for wrapper in ["1", "3", "2"] {
+            let extra = if wrapper == "2" { ",0,0,0,0,0,0" } else { "" };
+            let text = format!("{{4,{{{wrapper},{header}{extra}}},0}}");
+            assert_eq!(innermost(&text), text);
+        }
+    }
+    for tag in ["0", "2", "4"] {
+        let record = format!("{{{tag},{{1,0,{id}}},0}}");
+        assert_eq!(innermost(&format!("{{27,{record}}}")), record);
+    }
+}
+
+#[test]
+fn unknown_header_tags_require_an_owned_slot() {
+    let id = "10000000-1111-4111-8111-111111111111";
+    let future = index_test_header("94", id);
+    let other = index_test_header("94", "20000000-1111-4111-8111-111111111111");
+    for tag in ["3", "4"] {
+        let header = index_test_header(tag, id);
+        let text = format!(r#"{{1,{{0,{header},"en"}},2,{{9,{future}}},{{27,{{2,{other},0}}}}}}"#);
+        let row = metadata_text_row_from_text(id, text).unwrap();
+        validate_index_header_revisions(&[row]).unwrap();
+    }
+    let text = format!(r#"{{1,{{0,{future},"en"}},0}}"#);
+    let row = metadata_text_row_from_text(id, text).unwrap();
+    assert!(validate_index_header_revisions(&[row]).is_err());
+}
+
+#[test]
+fn task_attribute_without_counted_header_still_reaches_attribute_lookup() {
+    let id = "10000000-1111-4111-8111-111111111111";
+    for tag in ["3", "4"] {
+        let header = index_test_header(tag, id);
+        let child = parse_metadata_header_from_text(&header, id).unwrap();
+        let lookup = |text: &str| {
+            standalone_child_reference(
+                "Task",
+                "Source",
+                text,
+                text.find(&format!("{{1,0,{id}}}")).unwrap(),
+                &child,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+        };
+        let partial = format!("{{27,{{2,{header},0}}}}");
+        // Space before the comma prevents a counted-prefix match.
+        let bare = partial.replace(&format!("{{{tag},"), &format!("{{{tag} ,"));
+        for text in [&partial, &bare] {
+            assert_eq!(lookup(text).as_deref(), Some("Task.Source.Attribute.Field"));
+            assert_eq!(
+                lookup(&format!("{{4,{text}}}")).as_deref(),
+                Some("Task.Source.AddressingAttribute.Field")
+            );
+        }
+    }
+}
+
+#[test]
+fn form_routing_retains_the_stored_header_revision() {
+    use ibcmd_format_schema::basic_form::USE_PURPOSE_CLASS;
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+
+    let id = "10000000-1111-4111-8111-111111111111";
+    let purposes = format!(r##"{{1,{{"#",{USE_PURPOSE_CLASS},1}}}}"##);
+    for (rev, tail, expected) in [
+        (14, ",1", MdHeaderRevision::V3),
+        (15, ",2,1", MdHeaderRevision::V4),
+    ] {
+        let header = index_test_header(expected.tag(), id);
+        let text = format!("{{1,{{{rev},{header},0,1,{purposes}{tail}}},0}}");
+        let offline = offline_context::OfflineFormContextFactory::from_plain_rows(
+            [(id.to_owned(), text.clone())],
+            None,
+        )
+        .unwrap();
+        assert_eq!(offline.form_header_revisions[id], expected);
+        let row = metadata_text_row_from_text(id, text).unwrap();
+        assert_eq!(
+            declared_form_types(&[row])[id],
+            (DeclaredFormType::Managed, Some(expected))
+        );
+    }
+}
+
+#[test]
+fn indexes_read_each_header_revision_in_a_mixed_descriptor() {
+    use ibcmd_restructure::brace::NIL_UUID;
+
+    let owner = "10000000-1111-4111-8111-111111111111";
+    let child = "20000000-1111-4111-8111-111111111111";
+    let header = |tag: &str, id: &str, name: &str, tail: &str| {
+        format!(r#"{{{tag},{{1,0,{id}}},"{name}",{{0}},"",0,0,{NIL_UUID}{tail}}}"#)
+    };
+    let old = header("3", owner, "Source", ",0");
+    let new = header("4", child, "Related", ",0,0,3");
+    let ty = "30000000-1111-4111-8111-111111111111";
+    let types = BTreeMap::from([(ty.to_owned(), "cfg:CatalogRef.Target".to_owned())]);
+    let row = |nested: &str| {
+        let pattern = format!(r##"{{"Pattern",{{"#",{ty}}}}}"##);
+        let body = format!("{{27,{{2,{nested},{pattern}}}}}");
+        let text = format!("{{1,{{33,{old}}},1,{{3,{body}}}}}");
+        metadata_text_row_from_text(owner, text).unwrap()
+    };
+    let rows = [row(&new)];
+    validate_index_header_revisions(&rows).unwrap();
+    let refs = build_metadata_object_reference_index_from_texts(&rows);
+    assert_eq!(refs[child], "Task.Source.Attribute.Related");
+    let fields =
+        build_metadata_field_type_reference_index_from_texts(&rows, &types, &BTreeMap::new());
+    assert_eq!(fields[child], "cfg:CatalogRef.Target");
+    let parsed = parse_information_register_owner_header(&new).unwrap();
+    assert_eq!(parsed.uuid, child);
+    assert!(parse_information_register_owner_header(&new.replace(",0,3}", ",0,9}")).is_none());
+    let future = header("94", child, "Related", ",0,0,3");
+    for nested in [future.clone(), future.replace("{1,0,", "{0,0,")] {
+        let error = validate_index_header_revisions(&[row(&nested)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("94") && error.contains(child), "{error}");
+    }
+    // A reference with no name, synonym and comment is not a header.
+    validate_index_header_revisions(&[row(&format!("{{94,{{1,0,{child}}},0}}"))]).unwrap();
+}
+
+#[test]
+fn dimension_v1_and_v4_keep_the_master_flag() {
     let uuid = "11111111-2222-4222-8222-111111111111";
     let row = r#"{10,{27,{2,{1,{0,0,UUID},"Product",{0},"",0,0},{"Pattern",{"S",100,1}}},0,{0},{0},0,"",0,{"U"},{"U"},0,00000000-0000-0000-0000-000000000000,2,0,{5006,0},{3,0,0},{0,0},0,{0},{"S",""},0,0,0},1,0,0,1,1,1,0}"#.replace("UUID",uuid);
     let master = |text: &str| {
         let child = parse_metadata_header_from_text(text, uuid).unwrap();
-        let marker = text.find("{0,0,").unwrap();
+        let marker = text
+            .find(&format!("{{1,0,{uuid}}}"))
+            .or_else(|| text.find("{0,0,"))?;
         parse_information_register_dimension_payload(
             text,
             marker,
@@ -36,6 +185,11 @@ fn dimension_v1_keeps_the_master_flag() {
             false,
         )
     };
+    let v4 = row.replace("{1,{0,0,", "{4,{1,0,").replace(
+        r#""",0,0},{"Pattern""#,
+        r#""",0,0,00000000-0000-0000-0000-000000000000,0,0,3},{"Pattern""#,
+    );
+    assert_eq!(master(&v4), Some(true));
     assert_eq!(master(&row), Some(true));
     assert_eq!(
         master(&row.replace("},1,0,0,1,1,1,0}", "},0,0,0,1,1,1,0}")),
@@ -4290,6 +4444,24 @@ fn keeps_form_module_but_suppresses_opaque_choice_list_asset() {
 }
 
 #[test]
+fn opaque_configuration_keeps_the_inventory_reason_of_its_own_row() {
+    let reason = "Configuration.xml not written (header)";
+    let entries = vec![
+        StorageExportEntryReport::opaque_packed("other", "other", 1, 1, "unrelated"),
+        StorageExportEntryReport::opaque_packed("descriptor", "descriptor", 1, 1, reason),
+    ];
+    let report = StorageImageSourceExportReport {
+        output_dir: "output".into(),
+        source_version: "2.20".to_owned(),
+        files_written: 0,
+        configuration_id: Some("descriptor".to_owned()),
+        storage: StorageExportReport::from_parts(None, 2, 2, entries),
+        source_receipt: None,
+    };
+    assert_eq!(report.missing_configuration_reason(), Some(reason));
+}
+
+#[test]
 fn protected_source_receipt_uses_typed_completeness_not_informational_messages() {
     let mut root = StorageExportEntryReport::supported_packed(
         "root",
@@ -4316,6 +4488,7 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         output_dir: "output".into(),
         source_version: "2.20".to_owned(),
         files_written: 1,
+        configuration_id: None,
         storage: StorageExportReport::from_parts(None, 2, 2, vec![root, omitted]),
         source_receipt: Some(StorageImageSourceReceipt {
             paths: BTreeSet::from([PathBuf::from("Configuration.xml")]),
@@ -15757,15 +15930,23 @@ fn writes_role_rights_to_source_layout() {
             )
             .as_bytes(),
         );
-    // Canonical root envelope: the declared section count matches the actual
-    // section slots and the evidenced CF root-control tail is present (see
-    // `parse_configuration_root_envelope`).
-    let configuration_metadata = deflate_for_test(
-            format!(
-                "{{2,\r\n{{{configuration_uuid}}},1,\r\n{{9cd510cd-abfc-11d4-9434-004095e12fc7,\r\n{{1,\r\n{{68,\r\n{{0,\r\n{{3,\r\n{{1,0,eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee}},\"DemoApp\",{{1,\"en\",\"Demo app\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}\r\n}}\r\n}}\r\n}}\r\n}},\r\n{{{{1,\"\",\"\"}},{{-1648891888}}}}\r\n}}"
-            )
-            .as_bytes(),
-        );
+    // Rights refer to the configuration by its envelope UUID. Exercise the
+    // full descriptor writer alongside the rights name lookup.
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+    let configuration_xml = format!(
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+        <Configuration uuid="{configuration_uuid}"><Properties><Name>DemoApp</Name>
+        <CompatibilityMode>Version8_3_27</CompatibilityMode></Properties>
+        <ChildObjects/></Configuration></MetaDataObject>"#
+    );
+    let configuration = compile_descriptor(
+        "Configuration",
+        Path::new("Configuration.xml"),
+        configuration_xml.as_bytes(),
+        &DescriptorContext::standalone("2.20"),
+    )
+    .unwrap();
+    let configuration_metadata = deflate_for_test(&configuration);
     let catalog_metadata = deflate_for_test(
             format!(
                 "{{1,\r\n{{57,\r\n{{0,\r\n{{3,\r\n{{1,0,{catalog_uuid}}},\"Products\",{{1,\"en\",\"Products\"}},\"\"}}\r\n}}\r\n}}\r\n}}"
@@ -15839,6 +16020,7 @@ fn writes_role_rights_to_source_layout() {
     ];
     let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
 
+    assert!(root.join("Configuration.xml").is_file());
     assert_eq!(dumped.source_asset_rows, 1);
     let xml = fs::read_to_string(root.join("Roles/Editor/Ext/Rights.xml")).unwrap();
     assert!(xml.starts_with('\u{feff}'));
@@ -17763,6 +17945,7 @@ fn extension_exchange_plan_resolves_base_metadata_content() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         Some(&indexes),
+        &mut AssetReferences::new(None),
     )
     .unwrap();
     assert_eq!(items.len(), 1);
@@ -17770,19 +17953,24 @@ fn extension_exchange_plan_resolves_base_metadata_content() {
 }
 
 #[test]
-fn exchange_plan_content_drops_unresolved_metadata_id() {
+fn exchange_plan_content_omits_unknown_ids_even_without_a_full_inventory() {
+    use ibcmd_metadata_model::metadata_model::export::NamePass;
     let missing_id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
     let content = deflate_for_test(format!("{{2,1,{missing_id},0}}").as_bytes());
-    let items = parse_exchange_plan_content_blob(
-        &content,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        None,
-    )
-    .expect("an unresolvable content slot is dropped, not fatal");
-
-    assert!(items.is_empty());
+    let parse = |names: &NameIndex| {
+        parse_exchange_plan_content_blob(
+            &content,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &mut AssetReferences::new(Some(names)),
+        )
+    };
+    let mut names = NameIndex::default();
+    assert!(parse(&names).unwrap().is_empty());
+    names.set_absent_targets(Default::default(), NamePass::Complete(Default::default()));
+    assert!(parse(&names).unwrap().is_empty());
 }
 
 /// Evidence: exchange plans stored by an older platform (1C:Документооборот
@@ -17803,6 +17991,7 @@ fn exchange_plan_content_reads_the_older_marker() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &mut AssetReferences::new(None),
     )
     .unwrap();
     assert_eq!(items.len(), 1);
@@ -17828,6 +18017,7 @@ fn exchange_plan_content_resolves_constant_metadata_refs() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        &mut AssetReferences::new(None),
     )
     .unwrap();
 
@@ -23972,6 +24162,36 @@ fn ws_definition_publishes_schema_local_qnames_with_the_later_prefix() {
 
     // A document that already spells it that way is left exactly as stored.
     assert!(normalize_ws_definition_own_namespace_prefixes(text.as_bytes()).is_none());
+}
+
+#[test]
+fn style_brand_and_palette_follow_the_xml_dialect() {
+    let body = deflate_for_test(b"{2,0,{1,{0,{4,0,{197121},0}}}}");
+    for (version, modern) in [
+        (InfobaseConfigSourceVersion::V2_20, false),
+        (InfobaseConfigSourceVersion::V2_21, true),
+        (InfobaseConfigSourceVersion::V2_22, true),
+    ] {
+        let xml =
+            extract_style_body_xml(&body, &BTreeMap::new(), &BTreeMap::new(), version).unwrap();
+        assert_eq!(xml.contains("FirstBrand"), modern);
+        assert_eq!(xml.contains("xmlns:pal="), modern);
+        let published = super::source_assets::source_xml_file_bytes(xml, version);
+        let text = std::str::from_utf8(&published).unwrap();
+        assert!(text.contains(&format!(r#"version="{}""#, version.as_str())));
+    }
+}
+
+#[test]
+fn only_220_omits_value_storage_from_use_always() {
+    for (version, modern) in [
+        (InfobaseConfigSourceVersion::V2_20, false),
+        (InfobaseConfigSourceVersion::V2_21, true),
+        (InfobaseConfigSourceVersion::V2_22, true),
+    ] {
+        let index = MetadataFieldDeclarationIndex::default().written_as(version);
+        assert_eq!(index.writes_value_storage_constants(), modern);
+    }
 }
 
 /// Platform 8.5 writes a style body one revision up (`{2,...}`, colours `{4,...}`,

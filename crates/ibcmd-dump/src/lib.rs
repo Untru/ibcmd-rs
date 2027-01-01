@@ -10,6 +10,7 @@
 // through Windows FFI.
 #[allow(unsafe_code)]
 pub mod mssql_dump;
+pub mod overwrite;
 
 // The modules the exporter names at the root's paths, each one crate's.
 use ibcmd_cancel as cancel;

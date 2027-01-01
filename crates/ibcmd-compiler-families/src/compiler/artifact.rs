@@ -34,6 +34,7 @@ pub fn discover_source_package_with_xml_limit(source: &Path, limit: u64) -> Resu
     let mut files = if metadata.is_file() {
         vec![source.to_path_buf()]
     } else if metadata.is_dir() {
+        ibcmd_xml::source_tree::check_overwrite(source)?;
         let mut files = Vec::new();
         for entry in fs::read_dir(source)? {
             let entry = entry?;

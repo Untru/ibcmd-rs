@@ -104,7 +104,9 @@ use crate::sql::{
 pub mod base_free_cf;
 pub mod cf_load_stage;
 mod delta_stage;
-pub(crate) use delta_stage::{FormImports, default_handler_slots, same_body};
+pub(crate) use delta_stage::{
+    FormImports, default_handler_slots, handler_slot_defaults, same_body,
+};
 mod import_guard;
 mod incremental_object_add;
 pub(crate) use import_guard::PreparedImport;
@@ -118,9 +120,9 @@ mod stage_guard;
 // For the import into a file infobase (`crate::file_infobase`).
 pub(crate) use override_stage::deleted_row as stage_deleted_row;
 pub(crate) use stage_guard::{
-    GuardRequest, StageKind, TreeFiles, merge_form_warnings, projected_form_matches,
-    strict_import_content_equal, strict_source_content_equal, verify_staged_state,
-    verify_staged_state_locked, wanted as stage_guard_wanted,
+    GuardRequest, StageKind, TreeFiles, external_form_equal, handler_warning, merge_form_warnings,
+    projected_form_matches, strict_import_content_equal, strict_source_content_equal,
+    verify_staged_state, verify_staged_state_locked, wanted as stage_guard_wanted,
 };
 mod stage_timing;
 
@@ -2411,7 +2413,7 @@ fn metadata_body_bootstrap_rows(
                 };
                 // A form the readiness model cannot read is a blocker of that
                 // form, not a reason to abandon the whole report.
-                let blockers = form_body_base_free_blockers_for_paths(&form_path, &module_path)
+                let blockers = form_body_base_free_blockers_for_paths(&form_path, &module_path, xml)
                     .unwrap_or_else(|error| {
                         vec![format!(
                             "Form body base-free blockers could not be audited: {error:#}"
@@ -2648,6 +2650,36 @@ pub(crate) fn compile_dcs_template_body(
     }
 }
 
+// 2.20 can store an ActiveDocument declaration without a body row. Any
+// companion file still needs a codec, including files with unknown names.
+fn is_bodyless_active_document(
+    xml_path: &Path,
+    xml: &[u8],
+    template_type: &str,
+    source: Option<&MetadataSourceContext>,
+) -> Result<bool> {
+    if template_type != "ActiveDocument"
+        || source_xml_version_from_bytes(xml)?.as_deref() != Some("2.20")
+    {
+        return Ok(false);
+    }
+    if let Some(tree) = source.and_then(MetadataSourceContext::original_source) {
+        let relative = xml_path.strip_prefix(tree.canonical_root())?;
+        let companions = relative.with_extension("");
+        let mut found = false;
+        for (path, _) in tree.original_digests().context("missing template census")? {
+            let path = Path::new(path);
+            if path.starts_with(&companions) {
+                return Ok(false);
+            }
+            found |= path == relative;
+        }
+        return Ok(found);
+    }
+    Ok(fs::symlink_metadata(xml_path.with_extension(""))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+}
+
 fn template_bootstrap_rows(
     source_root: &Path,
     source_context: &MetadataSourceContext,
@@ -2659,6 +2691,9 @@ fn template_bootstrap_rows(
     let Some(template_type) = parse_template_type_from_xml(xml)? else {
         return Ok(Vec::new());
     };
+    if is_bodyless_active_document(xml_path, xml, &template_type, Some(source_context))? {
+        return Ok(Vec::new());
+    }
     let mut rows = Vec::new();
     let kind = match TemplateKind::parse(&template_type) {
         Ok(kind) => kind,
@@ -2828,8 +2863,12 @@ fn command_interface_bootstrap_row(
     )]
 }
 
-fn form_body_base_free_blocker_reason(form_path: &Path, module_path: &Path) -> Result<String> {
-    let blockers = form_body_base_free_blockers_for_paths(form_path, module_path)?;
+fn form_body_base_free_blocker_reason(
+    form_path: &Path,
+    module_path: &Path,
+    descriptor: &[u8],
+) -> Result<String> {
+    let blockers = form_body_base_free_blockers_for_paths(form_path, module_path, descriptor)?;
     Ok(format!(
         "Form body requires active base blob: {}",
         blockers.join("; ")
@@ -2839,6 +2878,7 @@ fn form_body_base_free_blocker_reason(form_path: &Path, module_path: &Path) -> R
 fn form_body_base_free_blockers_for_paths(
     form_path: &Path,
     module_path: &Path,
+    descriptor: &[u8],
 ) -> Result<Vec<String>> {
     let form_xml = if form_path.exists() {
         fs::read(form_path)
@@ -2846,6 +2886,10 @@ fn form_body_base_free_blockers_for_paths(
     } else {
         Vec::new()
     };
+    let form_xml = ibcmd_form_writer::form::load_8_5_1::form_with_descriptor_version(
+        &form_xml,
+        source_xml_version_from_bytes(descriptor)?.as_deref(),
+    )?;
     let has_module_text = module_path.exists();
     let form_item_asset_files =
         count_form_item_asset_files(&form_path.with_extension("").join("Items"))?;
@@ -4304,15 +4348,17 @@ fn stage_source_objects_patch(
         && !plan.changed.is_empty()
         && !args.source_root.join("Configuration.xml").try_exists()?;
     let can_build = overriding && !verify_sparse_patch;
-    let leave_to_the_build =
-        |xml: &PathBuf| plan.is_added(&source_relative_path(&args.source_root, xml));
-    let metadata_xmls = metadata_xmls
-        .into_iter()
-        .filter(|xml| !leave_to_the_build(xml))
-        .collect::<Vec<_>>();
+    let metadata_xmls = metadata_patch_candidates(
+        &sql,
+        &args.database,
+        &args.source_root,
+        &source,
+        &plan,
+        metadata_xmls,
+    )?;
     let common_module_xmls = common_module_xmls
         .into_iter()
-        .filter(|xml| !leave_to_the_build(xml))
+        .filter(|xml| !plan.is_added(&source_relative_path(&args.source_root, xml)))
         .collect::<Vec<_>>();
     // A bulk stage reads the base rows it patches in one pass (in slices on
     // several connections; one bcp query with --sqlcmd) instead of one query
@@ -6187,6 +6233,66 @@ fn prepare_raw_deflated_body_row(
     Ok(vec![compiled_entry_body(entry, body_path, label)?])
 }
 
+// New descriptors bypass the patch loop and are compiled without target rows.
+// Existing templates get their body check only if the delta selects them.
+fn metadata_patch_candidates(
+    sql: &SqlExec,
+    database: &str,
+    root: &Path,
+    source: &MetadataSourceContext,
+    plan: &override_stage::Plan,
+    descriptors: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    let (added, candidates): (Vec<_>, Vec<_>) = descriptors
+        .into_iter()
+        .partition(|xml| plan.is_added(&source_relative_path(root, xml)));
+    check_active_document_targets(sql, database, &added, Some(source))?;
+    Ok(candidates)
+}
+
+fn check_active_document_targets(
+    sql: &SqlExec,
+    database: &str,
+    descriptors: &[PathBuf],
+    source: Option<&MetadataSourceContext>,
+) -> Result<()> {
+    for path in descriptors {
+        let folder = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str());
+        if !folder.is_some_and(|s| {
+            s.eq_ignore_ascii_case("Templates") || s.eq_ignore_ascii_case("CommonTemplates")
+        }) {
+            continue;
+        }
+        let xml = read_stage_source(source, path)?;
+        if parse_template_type_from_xml(&xml)?.as_deref() != Some("ActiveDocument") {
+            continue;
+        }
+        let properties = parse_simple_metadata_xml_properties(&xml)?;
+        if !is_bodyless_active_document(path, &xml, "ActiveDocument", source)? {
+            bail!(
+                "unsupported Template body: ActiveDocument {} requires a 2.20 declaration without companion files",
+                properties.uuid
+            );
+        }
+        ensure_active_document_target_empty(sql, database, &properties.uuid)?;
+    }
+    Ok(())
+}
+
+fn ensure_active_document_target_empty(sql: &SqlExec, database: &str, uuid: &str) -> Result<()> {
+    let body = format!("{uuid}.0");
+    if read_config_blob(sql, database, &body)
+        .with_context(|| format!("cannot check target ActiveDocument body {body}"))?
+        .is_some()
+    {
+        bail!("cannot import a declaration-only ActiveDocument over existing target body {body}");
+    }
+    Ok(())
+}
+
 fn prepare_template_body_row(
     sql: &SqlExec,
     database: &str,
@@ -6200,6 +6306,12 @@ fn prepare_template_body_row(
         return Ok(Vec::new());
     };
     ensure_template_axes(axes)?;
+    if is_bodyless_active_document(xml_path, xml, &template_type, source)? {
+        if !base_free(sql) {
+            ensure_active_document_target_empty(sql, database, &properties.uuid)?;
+        }
+        return Ok(Vec::new());
+    }
     let kind = TemplateKind::parse(&template_type)
         .map_err(|error| anyhow!("unsupported Template body: {error}"))?;
     match kind {
@@ -7342,13 +7454,6 @@ fn prepare_form_body_row(
             "Config row not found: {body_id}; the form has no valid inherited form reference"
         );
     }
-    // The native writer compiles a Form.xml from the source alone and is the
-    // first choice for every form: every verified load-and-export cycle
-    // (virtual and real, БСП and ERP УХ, 8.3.27 and 8.5) ran it that way, then
-    // behind the opt-in `IBCMD_RS_NATIVE_FORM_WRITER=always`. A form it refuses
-    // falls back to the older paths below. `IBCMD_RS_NATIVE_FORM_WRITER=never`
-    // restores the older order, in which a form with item assets first tries
-    // to keep the target's own row unchanged.
     let native_items_root = form_path.with_file_name("Form").join("Items");
     let edt_stage = source.is_some_and(MetadataSourceContext::uses_edt_form_projection);
     let (inherited_form, adopted_extended) = if let Some(source) =
@@ -7398,17 +7503,42 @@ fn prepare_form_body_row(
             )
         }
     };
-    // Ordinary readback omits callType. Only the source writer constructs
-    // commands and event blocks from FormHandlerSlots for this dialect.
-    // A template would also preserve a hidden After when the source resets
-    // it to the implicit Before. Neither case can use the fallback writers.
+    // Range patches lose 2.22 properties. Explicit handler slots and
+    // hidden stored bindings also require the source writer because
+    // ordinary readback omits callType.
+    let xml_2_22 = ibcmd_form_writer::form::load_8_5_1::is_xml_2_22_form(&form_xml);
     let explicit = explicit_handler_slots(&form_xml)?;
-    if explicit
+    if xml_2_22
+        || explicit
         || base
             .as_deref()
             .is_some_and(|blob| !delta_stage::default_handler_slots(blob))
     {
-        let packed = pack_from_source().with_context(|| {
+        // For a stored row the compact writer permits only byte-exact replay.
+        let packed = if xml_2_22
+            && !explicit
+            && inherited_form.is_none()
+            && !descriptor_adopted
+            && !source_listing::exists(&form_item_assets_root)
+        {
+            ibcmd_form_writer::pack_ordinary_form_2_22(
+                &form_xml,
+                module_text.as_deref(),
+                source.map(|source| source as &dyn MetadataSource),
+                Some(native_items_root.as_path()),
+                base.as_deref(),
+            )
+        } else {
+            pack_from_source()
+        }
+        .with_context(|| {
+            if xml_2_22 {
+                return format!(
+                    "failed to compile 2.22 form {} ({})",
+                    properties.name,
+                    form_path.display()
+                );
+            }
             let kind = if explicit { "explicit" } else { "implicit" };
             format!(
                 "cannot compile {kind} handler slots in {}",
@@ -7433,18 +7563,31 @@ fn prepare_form_body_row(
         }]);
     }
     let mut admission_refusal = None;
-    let mut native = || {
+    let mut native = || -> Result<Option<_>> {
         if form_xml.is_empty() || admission_refusal.is_some() {
-            return None;
+            return Ok(None);
         }
         match pack_from_source() {
-            Ok(packed) => Some(packed),
+            Ok(packed) => Ok(Some(packed)),
             Err(error) => {
                 if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
                     eprintln!(
                         "native form writer refused {}: {error:#}",
                         form_path.display()
                     );
+                }
+                if base.is_none()
+                    && ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml)
+                {
+                    let fallback = if descriptor_adopted || inherited_form.is_some() {
+                        Err(error)
+                    } else {
+                        ibcmd_form_writer::check_compact_form_fallback(&form_xml, error)
+                    };
+                    fallback.with_context(|| {
+                        format!("failed to compile 2.21 form {}", form_path.display())
+                    })?;
+                    return Ok(None);
                 }
                 if error
                     .downcast_ref::<ibcmd_form_writer::StoredFormRootAdmissionError>()
@@ -7455,13 +7598,13 @@ fn prepare_form_body_row(
                     // retain its original bytes.
                     admission_refusal = Some(error);
                 }
-                None
+                Ok(None)
             }
         }
     };
     let force_native =
         std::env::var("IBCMD_RS_NATIVE_FORM_WRITER").map_or(true, |value| value != "never");
-    if force_native && let Some(packed) = native() {
+    if force_native && let Some(packed) = native()? {
         return Ok(vec![PreparedMetadataBodyStage {
             body_id,
             path: form_path,
@@ -7470,7 +7613,7 @@ fn prepare_form_body_row(
         }]);
     }
     if !form_xml.is_empty() && !source_listing::exists(&form_item_assets_root) {
-        if let Some(packed) = native() {
+        if let Some(packed) = native()? {
             return Ok(vec![PreparedMetadataBodyStage {
                 body_id,
                 path: form_path,
@@ -7510,7 +7653,7 @@ fn prepare_form_body_row(
     // way left (a form with item assets reaches here without having tried
     // it), and its refusal is the reason the row fails.
     if base_free(sql) {
-        if let Some(packed) = native() {
+        if let Some(packed) = native()? {
             return Ok(vec![PreparedMetadataBodyStage {
                 body_id,
                 path: form_path,
@@ -7528,7 +7671,7 @@ fn prepare_form_body_row(
         };
         bail!("{BASE_FREE_MISSING_ROW} {body_id}: the native form writer refuses it: {refusal}");
     }
-    let reason = form_body_base_free_blocker_reason(&form_path, &module_path)?;
+    let reason = form_body_base_free_blocker_reason(&form_path, &module_path, descriptor)?;
     let provenance = if source_listing::exists(&form_path) {
         &form_path
     } else {
@@ -7563,7 +7706,7 @@ fn prepare_form_body_row(
             }]);
         }
     }
-    if let Some(packed) = native() {
+    if let Some(packed) = native()? {
         return Ok(vec![PreparedMetadataBodyStage {
             body_id,
             path: form_path,
@@ -12442,6 +12585,135 @@ mod tests {
     }
 
     #[test]
+    fn new_form_without_services_uses_the_source_template() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("form-without-services");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        fs::write(&form, r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"/>"#)?;
+        let mut original = None;
+        for version in ["2.20", "2.21", "2.22"] {
+            let descriptor = format!(
+                r#"<MetaDataObject version="{version}"><CommonForm uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
+            );
+            fs::write(&metadata, &descriptor)?;
+            let xml = descriptor.as_bytes();
+            let rows = super::prepare_form_body_row(
+                &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+                "",
+                &metadata,
+                xml,
+                &super::parse_simple_metadata_xml_properties(xml)?,
+                None,
+                &super::mssql_compile_axes_from_metadata_xml(xml)?,
+                None,
+            )?;
+            let body = crate::module_blob::parse_form_body_blob(&rows[0].blob)?;
+            assert!(body.layout.starts_with("{50,"), "{version}");
+            assert_eq!(body.trailing_fields, 4);
+            if let Some(expected) = &original {
+                assert_eq!(&rows[0].blob, expected, "{version}");
+            } else {
+                original = Some(rows[0].blob.clone());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_group_readiness_matches_staging() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("compact-group-readiness");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        let descriptor = br#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><CommonForm uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
+        fs::write(&metadata, descriptor)?;
+        let bar = r#"<AutoCommandBar name="Bar" id="-1"/>"#;
+        for (version, services, ready) in [
+            ("", "", false),
+            (r#" version="2.21""#, "", false),
+            (r#" version="2.20""#, "", true),
+            ("", bar, true),
+        ] {
+            fs::write(
+                &form,
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"{version}>{services}<ChildItems><UsualGroup name="Section" id="1"/></ChildItems></Form>"#
+                ),
+            )?;
+            let report = super::source_bootstrap_readiness_report(
+                &root,
+                std::slice::from_ref(&metadata),
+                &[],
+            )?;
+            let row = report
+                .rows
+                .iter()
+                .find(|r| r.row_kind == "form_body")
+                .unwrap();
+            let staged = super::prepare_form_body_row(
+                &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+                "",
+                &metadata,
+                descriptor,
+                &super::parse_simple_metadata_xml_properties(descriptor)?,
+                None,
+                &super::mssql_compile_axes_from_metadata_xml(descriptor)?,
+                None,
+            );
+            if ready {
+                assert_eq!(row.generation, "can_generate_without_base_blob");
+                assert!(!row.current_staging_fetches_base_blob);
+                assert_eq!(staged?.len(), 1);
+                continue;
+            }
+            assert_eq!(row.generation, "requires_base_blob");
+            assert!(row.current_staging_fetches_base_blob);
+            let reason = format!("{:#}", staged.unwrap_err());
+            assert!(reason.contains("no auto command bar"), "{reason}");
+            for detail in [
+                "UsualGroup",
+                "AutoCommandBar",
+                "ContextMenu",
+                "ExtendedTooltip",
+            ] {
+                assert!(reason.contains(detail), "{reason}");
+                assert!(row.reason.contains(detail), "{}", row.reason);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn main_form_refusal_names_the_form_and_the_unsupported_property() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("form-refusal");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        let descriptor = br#"<MetaDataObject version="2.22"><CommonForm uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
+        fs::write(&metadata, descriptor)?;
+        fs::write(
+            form,
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><FutureSetting/></Form>"#,
+        )?;
+        let error = super::prepare_form_body_row(
+            &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+            "",
+            &metadata,
+            descriptor,
+            &super::parse_simple_metadata_xml_properties(descriptor)?,
+            None,
+            &super::mssql_compile_axes_from_metadata_xml(descriptor)?,
+            None,
+        )
+        .unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("2.22 form Item"), "{reason}");
+        assert!(reason.contains("FutureSetting"), "{reason}");
+        Ok(())
+    }
+
+    #[test]
     fn versionless_form_uses_the_descriptors_command_layout() -> anyhow::Result<()> {
         let root =
             std::env::temp_dir().join(format!("ibcmd-form-version-{}", uuid::Uuid::new_v4()));
@@ -12455,8 +12727,8 @@ mod tests {
             "Item",
         );
         let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><AutoCommandBar name="FormCommandBar" id="-1"/><Commands><Command name="Run" id="1000001"><Action>Start</Action><Action callType="After">Finish</Action></Command></Commands></Form>"#;
-        fs::write(&form, source)?;
-        for version in ["2.20", "2.22"] {
+        let stage = |version: &str, source: &str| -> anyhow::Result<_> {
+            fs::write(&form, source)?;
             let descriptor = format!(
                 r#"<MetaDataObject version="{version}"><CommonForm><Properties><ObjectBelonging>Own</ObjectBelonging><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
             );
@@ -12485,15 +12757,35 @@ mod tests {
             } else {
                 assert!(issues.is_empty());
             }
+            Ok(rows)
+        };
+        for version in ["2.20", "2.21", "2.22"] {
+            let rows = stage(version, source)?;
             let body = crate::module_blob::parse_form_body_blob(&rows[0].blob)?;
+            assert_eq!(
+                ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(&body),
+                version != "2.20"
+            );
             let command = &body.trailing[2];
-            assert_eq!(command.contains(r#""Start",3,0,0,"#), version == "2.20");
+            assert_eq!(command.contains(r#""Start",3,0,0,"#), version != "2.22");
             assert_eq!(command.contains(r#""Finish",3,0,0,"#), version == "2.22");
             assert_eq!(
                 command.contains(r#",2,0,"Finish",1,0,2}"#),
                 version == "2.20"
             );
+            assert_eq!(
+                command.contains(r#",2,0,"Finish",1,0,2,0,0}"#),
+                version == "2.21"
+            );
         }
+        let unknown = source.replace(
+            "<Action>Start",
+            "<Shortcut>UnknownKey</Shortcut><Action>Start",
+        );
+        let error = stage("2.21", &unknown).unwrap_err();
+        assert!(format!("{error:#}").contains("UnknownKey"), "{error:#}");
+        let no_bar = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ShowCommandBar>false</ShowCommandBar></Form>"#;
+        assert!(stage("2.21", no_bar).is_err());
         Ok(())
     }
 
@@ -12538,7 +12830,7 @@ mod tests {
                 let plain = String::from_utf8(crate::module_blob::inflate_raw(&rows[0].blob)?)?;
                 assert!(plain.contains(r#""Start",3,0,0,"#));
                 assert_eq!(
-                    plain.contains(r#",2,0,"Finish",1,0,2}"#),
+                    plain.contains(r#",2,0,"Finish",1,0,2,0,0}"#),
                     status == "Adopted",
                     "{plain}"
                 );
@@ -15685,6 +15977,210 @@ mod tests {
         );
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+    }
+
+    #[test]
+    fn active_document_patch_preserves_unselected_rows_and_checks_writes() {
+        let root = std::env::temp_dir().join(format!("ibcmd-rs-active-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let relative = "CommonTemplates/Sample.xml";
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let id = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
+        let body = format!("{id}.0");
+        let database = "missing-database";
+        for (version, stored) in [
+            ("2.20", true),
+            ("2.20", false),
+            ("2.21", true),
+            ("2.21", false),
+        ] {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><CommonTemplate uuid="{id}"><Properties>
+                <Name>Sample</Name><TemplateType>ActiveDocument</TemplateType>
+                </Properties></CommonTemplate></MetaDataObject>"#
+            );
+            fs::write(&path, &xml).unwrap();
+            let source = MetadataSourceContext::new(root.clone());
+            let mut rows = std::collections::HashMap::new();
+            if stored {
+                rows.insert(body.clone(), vec![1, 2, 3]);
+            }
+            super::offline_compile::with_test_rows(&root, rows, |sql| {
+                let candidates = |plan: &super::override_stage::Plan| {
+                    super::metadata_patch_candidates(
+                        sql,
+                        database,
+                        &root,
+                        &source,
+                        plan,
+                        vec![path.clone()],
+                    )
+                };
+                let mut plan = super::override_stage::Plan::default();
+                let paths = candidates(&plan).unwrap();
+                assert_eq!(paths.as_slice(), std::slice::from_ref(&path));
+                let prepares = |difference: &str| {
+                    use super::stage_guard::{Difference, FileDifference, TargetComparison};
+                    let comparison = TargetComparison {
+                        differences: vec![FileDifference {
+                            path: difference.into(),
+                            difference: Difference::Changed { leaves: vec![] },
+                        }],
+                        compared: 3,
+                        identical: 2,
+                        seconds: 0.0,
+                    };
+                    let mut overrides = super::override_stage::Plan::default();
+                    overrides.changed.push((id.into(), relative.into()));
+                    let super::delta_stage::Outcome::Active(delta) =
+                        super::delta_stage::plan_for_comparison(
+                            &root,
+                            &[&paths[0], &root.join("CommonModules/Edit.xml")],
+                            &mut overrides,
+                            &Default::default(),
+                            comparison,
+                        )
+                        .unwrap()
+                    else {
+                        panic!("both files have an owner");
+                    };
+                    assert_eq!(overrides.changed.is_empty(), difference != relative);
+                    delta.prepares(&root, &paths[0])
+                };
+                assert!(!prepares("CommonModules/Edit/Ext/Module.bsl"));
+                assert_eq!(
+                    super::read_config_blob(sql, database, &body).unwrap(),
+                    stored.then(|| vec![1, 2, 3])
+                );
+
+                assert!(prepares(relative));
+                let patch = super::prepare_template_body_row(
+                    sql,
+                    database,
+                    &paths[0],
+                    xml.as_bytes(),
+                    &test_simple_metadata_properties("CommonTemplate", id, "Sample"),
+                    Some(&source),
+                    &super::mssql_compile_axes_from_metadata_xml(xml.as_bytes()).unwrap(),
+                );
+                // A new descriptor bypasses the patch loop, even with a stale body.
+                plan.added.push(relative.to_owned());
+                let addition = candidates(&plan);
+                if version == "2.20" && !stored {
+                    assert!(patch.unwrap().is_empty());
+                    assert!(addition.unwrap().is_empty());
+                } else {
+                    for error in [patch.unwrap_err(), addition.unwrap_err()] {
+                        let message = error.to_string();
+                        assert!(message.contains("ActiveDocument"), "{message}");
+                        if version == "2.20" {
+                            assert!(message.contains(&body));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn active_document_only_stages_the_declaration_when_no_body_exists() {
+        let root = std::env::temp_dir().join(format!("ibcmd-rs-active-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let context = MetadataSourceContext::new(root.clone());
+        let id = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
+        for (kind, folder) in [
+            ("CommonTemplate", "CommonTemplates"),
+            ("Template", "Catalogs/Items/Templates"),
+        ] {
+            let path = root.join(folder).join("Sample.xml");
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind} uuid="{id}"><Properties>
+                <Name>Sample</Name><TemplateType>ActiveDocument</TemplateType>
+                </Properties></{kind}></MetaDataObject>"#
+            );
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &xml).unwrap();
+            let properties = test_simple_metadata_properties(kind, id, "Sample");
+            let stage = |sql: &crate::sql::SqlExec| {
+                super::prepare_template_body_row(
+                    sql,
+                    "missing-database",
+                    &path,
+                    xml.as_bytes(),
+                    &properties,
+                    None,
+                    &test_compile_axes(),
+                )
+            };
+            let inspect = || {
+                super::template_bootstrap_rows(
+                    &root,
+                    &context,
+                    &path,
+                    xml.as_bytes(),
+                    &properties,
+                    &format!("{kind}.Sample"),
+                )
+                .unwrap()
+            };
+            let empty = crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW);
+            assert!(stage(&empty).unwrap().is_empty());
+            super::offline_compile::with_test_rows(&root, Default::default(), |sql| {
+                assert!(stage(sql).unwrap().is_empty());
+            });
+            let body = format!("{id}.0");
+            super::offline_compile::with_test_rows(
+                &root,
+                [(body.clone(), vec![1])].into(),
+                |sql| {
+                    let error = stage(sql).unwrap_err().to_string();
+                    assert!(error.contains("ActiveDocument") && error.contains(&body));
+                    let error = super::check_active_document_targets(
+                        sql,
+                        "missing-database",
+                        std::slice::from_ref(&path),
+                        Some(&context),
+                    )
+                    .unwrap_err();
+                    assert!(error.to_string().contains(&body));
+                },
+            );
+            assert!(inspect().is_empty());
+            let held = || {
+                let tree =
+                    crate::mssql_source_change::HeldSourceRoot::open_compiler_operation(&root)
+                        .unwrap();
+                let canonical = tree
+                    .canonical_root()
+                    .join(path.strip_prefix(&root).unwrap());
+                let source = MetadataSourceContext::with_original_source(std::sync::Arc::new(tree));
+                super::is_bodyless_active_document(
+                    &canonical,
+                    xml.as_bytes(),
+                    "ActiveDocument",
+                    Some(&source),
+                )
+                .unwrap()
+            };
+            assert!(held());
+            assert!(
+                !super::is_bodyless_active_document(
+                    &path,
+                    xml.replace("2.20", "2.21").as_bytes(),
+                    "ActiveDocument",
+                    None,
+                )
+                .unwrap()
+            );
+
+            let ext = path.with_extension("").join("Ext");
+            fs::create_dir_all(&ext).unwrap();
+            fs::write(ext.join("Template.bin"), b"opaque").unwrap();
+            assert!(!held());
+            assert!(stage(&empty).is_err());
+            assert_eq!(inspect()[0].generation, "requires_base_blob");
+        }
     }
 
     #[test]

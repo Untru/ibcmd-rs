@@ -1509,6 +1509,50 @@ fn agent_file_import_respects_opt_in_and_confirmation() {
 }
 #[cfg(unix)]
 #[test]
+fn file_storage_checked_at_prepare_publish_and_pending() {
+    let (corpus, db, tree) = file_import_corpus("file-storage-854");
+    let mut server = Server::start(&corpus);
+    server.ok("initialize", corpus.initialize_params());
+    let select =
+        json!({"infobase":"demo","sourceDir":tree,"objects":["CommonModule.ФайловаяБазаПроверка"]});
+    let plan = server.ok("objects/import/prepare", select.clone());
+    common::empty_854(&db, "ru");
+    ibcmd_filedb::open_for_write(&db)
+        .unwrap()
+        .replace("CONFIG", &[common::storage_version("{{217,0,{80505,0}}}")])
+        .unwrap();
+    let before = common::files(&db);
+    for (method, params) in [
+        ("config/pending", json!({"infobase":"demo"})),
+        (
+            "objects/import",
+            json!({"infobase":"demo","sourceDir":tree,"plan":plan["plan"],"confirm":true}),
+        ),
+        ("objects/import/prepare", select.clone()),
+    ] {
+        let error = server.call(method, params)["error"].clone();
+        assert!(
+            error["message"].as_str().unwrap().contains("80505"),
+            "{method}: {error}"
+        );
+        assert!(common::files(&db) == before);
+    }
+    common::stage_tiny_854(&db);
+    let before = common::files(&db);
+    let pending = server.ok("config/pending", json!({"infobase":"demo"}));
+    assert_eq!(pending["pending"], true);
+    let error = server.call("objects/import/prepare", select)["error"].clone();
+    assert!(
+        error["message"].as_str().unwrap().contains("штатный ibcmd"),
+        "{error}"
+    );
+    assert!(common::files(&db) == before);
+    server.ok("shutdown", json!({}));
+    assert_eq!(server.finish(true), 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn file_import_rpc_requires_confirmation_and_consumes_one_opaque_plan() {
     let (corpus, db, tree) = file_import_corpus("file-import-confirm");
     let before = fs::read(db.join("1Cv8.1CD")).unwrap();

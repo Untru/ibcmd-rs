@@ -856,6 +856,105 @@ pub(super) fn is_code21_accounting_register_fields(fields: &[&str], uuid: &str) 
         && field_starts_with(fields.get(header_index + 9), "{")
 }
 
+/// Tags 3 and 4 also occur on enclosing records. Only the header
+/// carries the current identity tuple directly in its own slot.
+pub(super) fn has_direct_index_identity(fields: &[&str], uuid: &str) -> bool {
+    use ibcmd_schema::common_attribute::HEADER_IDENTITY_SLOT;
+
+    fields.get(HEADER_IDENTITY_SLOT).is_some_and(|identity| {
+        identity
+            .trim()
+            .strip_prefix(ibcmd_1c_text::CURRENT_HEADER_PREFIX)
+            .and_then(|id| id.strip_suffix('}'))
+            == Some(uuid)
+    })
+}
+
+/// Check the exact slice, since a second record may repeat even the
+/// descriptor's own UUID. For a child, follow the attribute body's
+/// TypedHeader slot and then the typed record's Header slot.
+fn index_header_position(row: &MetadataTextRow, start: usize, uuid: &str) -> Option<()> {
+    use ibcmd_format_schema::{
+        ObjectKind, ProfileId, ResolvedSchema, SlotAccounting, basic_feature,
+    };
+
+    let text = &row.text;
+    let at_start = |field: &str| field.trim_start().as_ptr() == text[start..].as_ptr();
+    if uuid == row.file_name {
+        if let Some(form) = super::forms::row_form_declaration(text, uuid) {
+            return at_start(form.header).then_some(());
+        }
+        let fields = metadata_object_fields(text)?;
+        let kind = row.kind.as_deref()?;
+        let object = ObjectKind::ALL
+            .iter()
+            .find(|object| object.xml_name() == kind)?;
+        return ProfileId::ALL
+            .iter()
+            .any(|&profile| {
+                let layout = &ResolvedSchema::resolve_cached(*object, profile).revision;
+                fields
+                    .first()
+                    .is_some_and(|tag| tag.trim() == layout.revision_tag)
+                    && layout
+                        .slot(&fields, SlotAccounting::Header)
+                        .is_some_and(|field| at_start(field))
+            })
+            .then_some(());
+    }
+    let parent = enclosing_counted_block_start(text, start)?;
+    let fields = split_1c_braced_fields(text, parent)?;
+    let (header, pattern) = typed_header_and_pattern(&fields)?;
+    if !at_start(header) {
+        return None;
+    }
+    let body = enclosing_counted_block_start(text, parent)?;
+    let members = split_1c_braced_fields(text, body)?;
+    // A partial attribute lacks the arity check. Require its type
+    // pattern as independent evidence before rejecting the descriptor.
+    let tag = members.first()?.trim();
+    let layout = basic_feature::BODY_REVISIONS
+        .iter()
+        .find(|rev| rev.revision_tag == tag)?;
+    if members.len() != layout.arity {
+        parse_metadata_type_pattern(pattern, &BTreeMap::new())?;
+    }
+    let typed = layout.slot(&members, SlotAccounting::TypedHeader(basic_feature::F_TYPE))?;
+    (typed.trim_start().as_ptr() == text[parent..].as_ptr()).then_some(())
+}
+
+/// Reject a future header before the optional name and type lookups can
+/// mistake it for its enclosing record. A UUID tuple alone may also be an
+/// ordinary reference, so require the header's name, synonym and comment.
+pub(super) fn validate_index_header_revisions(rows: &[MetadataTextRow]) -> Result<()> {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+
+    for row in rows {
+        let text = &row.text;
+        for (identity, uuid) in metadata_identity_candidates(text) {
+            let Some(start) = enclosing_counted_block_start(text, identity.start) else {
+                continue;
+            };
+            let Some((tag, _)) = text[start..identity.start]
+                .strip_prefix('{')
+                .and_then(|s| s.split_once(','))
+            else {
+                continue;
+            };
+            if MdHeaderRevision::from_tag(tag).is_none()
+                && parse_metadata_header_after_identity(text, uuid, identity.end).is_some()
+                && index_header_position(row, start, uuid).is_some()
+            {
+                bail!(
+                    "{}: unsupported metadata header revision {tag} for {uuid}",
+                    row.file_name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn is_metadata_header_text(text: &str) -> bool {
     ibcmd_restructure::brace::parse_row(text.as_bytes())
         .ok()
@@ -865,6 +964,24 @@ pub(super) fn is_metadata_header_text(text: &str) -> bool {
 /// The identity range includes the comma before the name. Keep the match
 /// position: a bare UUID reference earlier in this record is not the header.
 pub(super) fn metadata_header_identities(
+    text: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    metadata_identity_candidates(text).filter(move |(identity, _)| {
+        // Ordinary references also use {0,0,uuid}. Only the header codec
+        // can admit this identity for the surrounding record revision.
+        if !text[identity.start..].starts_with(ibcmd_1c_text::LEGACY_HEADER_PREFIX) {
+            return true;
+        }
+        enclosing_counted_block_start(text, identity.start).is_some_and(|header| {
+            scan_1c_braced_value(text, header)
+                .is_some_and(|end| is_metadata_header_text(&text[header..end]))
+        })
+    })
+}
+
+// The unknown-revision check needs both spellings before the header
+// codec filters unrecognized legacy identities out of the index.
+fn metadata_identity_candidates(
     text: &str,
 ) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
     use ibcmd_1c_text::{CURRENT_HEADER_PREFIX, LEGACY_HEADER_PREFIX};
@@ -879,15 +996,6 @@ pub(super) fn metadata_header_identities(
         let uuid = text.get(uuid_start..uuid_end)?;
         if !is_metadata_header_marker(text, uuid_end) || !is_uuid_text(uuid) {
             return None;
-        }
-        // Ordinary references also use {0,0,uuid}. Only the header codec
-        // can admit this identity for the surrounding record revision.
-        if legacy {
-            let header = enclosing_counted_block_start(text, start)?;
-            let end = scan_1c_braced_value(text, header)?;
-            if !is_metadata_header_text(&text[header..end]) {
-                return None;
-            }
         }
         Some((start..uuid_end + "},".len(), uuid))
     })

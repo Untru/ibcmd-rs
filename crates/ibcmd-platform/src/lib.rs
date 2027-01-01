@@ -2,8 +2,9 @@
 //! and what its bundled profile declares for the XML it reads and writes and
 //! for the rows it stores.
 //!
-//! The builds and what they declare live in `profiles/platform/*.json`, the
-//! bundled profiles `ibcmd-compiler-families` compiles in. This crate reads
+//! Builds with only format evidence reuse the release entry and retain their
+//! exact number for admission checks. The `ibcmd-compiler-families` crate
+//! bundles the profiles in `profiles/platform/*.json`. This crate reads
 //! their constants -- `platform.xml_format`, `platform.form_layout`,
 //! `platform.feature.<name>` and `platform.form.default_button_importance` --
 //! instead of repeating them in code, and answers from them alone:
@@ -121,7 +122,7 @@ impl PlatformFeature {
 }
 
 /// One known build, or one release standing for its builds.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     /// `8.3.27.2214` or `8.3.27`.
     name: String,
@@ -131,7 +132,7 @@ struct Entry {
     xml: XmlFormat,
     form_layout: FormLayout,
     features: Vec<PlatformFeature>,
-    /// The bundled profile of an exact build; a release has none.
+    /// Only builds with independent declarations have a bundled profile.
     profile: Option<EffectiveProfile>,
     /// See [`CONSTANT_DEFAULT_BUTTON_IMPORTANCE`]. A release never has it: it
     /// stands for the builds that agree on the XML format, the form layout and
@@ -212,6 +213,27 @@ fn build_registry() -> Result<Registry> {
             readable_empty_dcs_picture: first.readable_empty_dcs_picture,
         });
     }
+    // Only the release format was verified for these builds. Keep the exact
+    // identity so native admission cannot fall back to a release default.
+    // Both spell an empty DCS picture in the readable form; the 8.5.1 release
+    // default comes from 8.5.1.1150, which does not.
+    for (release, number) in [([8, 5, 1], 1621), ([8, 5, 4], 2145)] {
+        let name = format!("{}.{number}", release_name(release));
+        if builds.iter().any(|entry| entry.name == name) || unsupported.contains(&name) {
+            bail!("platform {name} already has a bundled profile");
+        }
+        let defaults = releases
+            .iter()
+            .find(|entry| entry.release == release)
+            .with_context(|| format!("no unambiguous release profile for {name}"))?;
+        builds.push(Entry {
+            name,
+            build: Some(number),
+            readable_empty_dcs_picture: true,
+            ..defaults.clone()
+        });
+    }
+    builds.sort_by_key(|entry| (entry.release, entry.build));
     let mut entries = builds;
     entries.extend(releases);
     Ok(Registry {
@@ -345,8 +367,7 @@ impl Serialize for Platform {
 }
 
 impl Platform {
-    /// The XML format the platform reads and writes: 2.20 for 8.3.x, 2.21 for
-    /// 8.5.x.
+    /// The XML format the platform reads and writes.
     pub fn xml_format(&self) -> XmlFormat {
         self.entry.xml
     }
@@ -422,7 +443,7 @@ impl Platform {
         self.entry.readable_empty_dcs_picture
     }
 
-    /// The bundled profile of an exact build; `None` for a release.
+    /// The bundled profile, absent for releases and builds using release defaults.
     pub fn profile(&self) -> Option<&'static EffectiveProfile> {
         self.entry.profile.as_ref()
     }

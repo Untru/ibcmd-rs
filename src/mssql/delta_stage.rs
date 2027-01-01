@@ -487,7 +487,11 @@ pub(crate) fn same_body(stored: &[u8], compiled: &[u8]) -> bool {
 /// only for single default bindings, including those on nested controls.
 /// An unrecognized envelope or command cannot establish that shortcut.
 pub(crate) fn default_handler_slots(blob: &[u8]) -> bool {
-    visit_bindings(blob, |_, _, _| {}) == Some(true)
+    handler_slot_defaults(blob) == Some(true)
+}
+
+pub(crate) fn handler_slot_defaults(blob: &[u8]) -> Option<bool> {
+    visit_bindings(blob, |_, _, _| {})
 }
 
 /// Return whether all slots are default. Never infer a slot from a failed parse.
@@ -574,7 +578,11 @@ fn named_slots(blob: &[u8]) -> Option<SlotCounts> {
 }
 
 pub(super) fn slot_warning(path: &str, stored: &[u8], compiled: Option<&[u8]>) -> Option<String> {
-    let old = named_slots(stored)?;
+    let Some(old) = named_slots(stored) else {
+        return compiled.filter(|blob| !same_body(stored, blob)).map(|_| {
+            format!("{path}: тело формы заменено. Не удалось определить прежние типы вызова обработчиков")
+        });
+    };
     let new = match compiled {
         Some(blob) => Some(named_slots(blob)?),
         None => None,
@@ -604,12 +612,17 @@ pub(super) fn slot_warning(path: &str, stored: &[u8], compiled: Option<&[u8]>) -
     })
 }
 
+struct FormWarning {
+    message: String,
+    retained: bool,
+}
+
 /// Evidence from the export comparison, scoped to one compilation attempt.
 /// A rejected writer may retain a known binding only for this exact source.
 pub(crate) struct FormImports {
     root: std::path::PathBuf,
     matching: HashMap<String, (String, bool)>,
-    warnings: std::sync::Mutex<BTreeMap<String, String>>,
+    warnings: std::sync::Mutex<BTreeMap<String, FormWarning>>,
 }
 
 impl FormImports {
@@ -623,6 +636,22 @@ impl FormImports {
 
     pub(crate) fn record_match(&mut self, path: &str, digest: String, module_changed: bool) {
         self.matching.insert(path.into(), (digest, module_changed));
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Check the matched external source before translating its references.
+    pub(crate) fn matched_module_change(&self, path: &str, xml: &[u8]) -> Result<Option<bool>> {
+        let Some((digest, module_changed)) = self.matching.get(path) else {
+            return Ok(None);
+        };
+        ensure!(
+            digest.eq_ignore_ascii_case(&hex_sha256(xml)),
+            "{path} changed after comparison with the base"
+        );
+        Ok(Some(*module_changed))
     }
 
     pub(super) fn finish(
@@ -659,7 +688,13 @@ impl FormImports {
                 } else {
                     stored.to_vec()
                 };
-                self.warnings.lock().unwrap().insert(path, message);
+                self.warnings.lock().unwrap().insert(
+                    path,
+                    FormWarning {
+                        message,
+                        retained: true,
+                    },
+                );
                 Ok(blob)
             }
         }
@@ -670,11 +705,24 @@ impl FormImports {
             return;
         }
         if let Some(message) = slot_warning(path, stored, Some(compiled)) {
-            self.warnings
-                .lock()
-                .unwrap()
-                .insert(path.to_owned(), message);
+            self.warnings.lock().unwrap().insert(
+                path.to_owned(),
+                FormWarning {
+                    message,
+                    retained: false,
+                },
+            );
         }
+    }
+
+    pub(crate) fn retained_layouts(&self) -> std::collections::BTreeSet<String> {
+        self.warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, warning)| warning.retained)
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     pub(crate) fn warnings_for(&self, include: impl Fn(&str) -> bool) -> Vec<String> {
@@ -683,7 +731,7 @@ impl FormImports {
             .unwrap()
             .iter()
             .filter(|(path, _)| include(path))
-            .map(|(_, warning)| warning.clone())
+            .map(|(_, warning)| warning.message.clone())
             .collect()
     }
 }

@@ -177,36 +177,43 @@ impl BaseCensus {
             );
             rows.insert(name, body);
         }
-        let versions = rows
-            .get(service::VERSIONS)
-            .context("base Config has no versions row")?;
-        config_dump_info::validate_ordinary_inventory(versions, &names)?;
-        ensure!(
-            !config_dump_info::read_effective_generation(versions, &names)?.is_nil(),
-            "nil base Config generation"
-        );
-        parse_native_database_versions_plain(&inflate_complete_row(versions)?)?;
-        let (base_version, ids) = descriptor_graph(&rows)?;
-        let mut descriptors = Vec::new();
-        descriptors.try_reserve_exact(ids.len())?;
-        for id in ids {
-            let body = rows
-                .remove(&id)
-                .context("missing base descriptor from complete graph")?;
-            descriptors.push(config_row_from_binary(BinaryConfigRow {
-                file_name: id,
-                part_no: 0,
-                data_size: i64::try_from(body.len())?,
-                binary: body,
-            }));
-        }
-        ensure!(
-            !rows.keys().any(|name| uuid::Uuid::parse_str(name).is_ok()),
-            "base Config contains an unclassified standalone descriptor"
-        );
-        let indexes = base_indexes_from_rows_checked(&descriptors, base_version)?;
-        Ok(Arc::new(move || Some(indexes.clone())))
+        base_provider(rows, &names)
     }
+}
+
+fn base_provider(
+    mut rows: BTreeMap<String, Vec<u8>>,
+    names: &BTreeSet<String>,
+) -> Result<BaseIndexProvider> {
+    let versions = rows
+        .get(service::VERSIONS)
+        .context("base Config has no versions row")?;
+    config_dump_info::validate_ordinary_inventory(versions, names)?;
+    ensure!(
+        !config_dump_info::read_effective_generation(versions, names)?.is_nil(),
+        "nil base Config generation"
+    );
+    parse_native_database_versions_plain(&inflate_complete_row(versions)?)?;
+    let (base_version, ids) = descriptor_graph(&rows)?;
+    let mut descriptors = Vec::new();
+    descriptors.try_reserve_exact(ids.len())?;
+    for id in ids {
+        let body = rows
+            .remove(&id)
+            .context("missing base descriptor from complete graph")?;
+        descriptors.push(config_row_from_binary(BinaryConfigRow {
+            file_name: id,
+            part_no: 0,
+            data_size: i64::try_from(body.len())?,
+            binary: body,
+        }));
+    }
+    ensure!(
+        !rows.keys().any(|name| uuid::Uuid::parse_str(name).is_ok()),
+        "base Config contains an unclassified standalone descriptor"
+    );
+    let indexes = base_indexes_from_rows_checked(&descriptors, base_version)?;
+    Ok(Arc::new(move || Some(indexes.clone())))
 }
 
 /// Source descriptor graph from the same locked file used for registry/CAS.
@@ -214,6 +221,12 @@ impl BaseCensus {
 pub fn file_active_extension_base_provider(
     db: &mut ibcmd_filedb::FileDb,
 ) -> Result<BaseIndexProvider> {
+    if let Some(config) = db.object_base_descriptors()? {
+        if config.names.is_empty() {
+            return Ok(Arc::new(|| Some(ResolvedIndexes::default())));
+        }
+        return base_provider(config.rows, &config.names);
+    }
     file_active_base_from_headers(db.config_headers("CONFIG")?, |names| {
         Ok(db.config_rows_named("CONFIG", names)?)
     })
@@ -224,6 +237,7 @@ pub fn file_active_extension_base_provider(
 pub fn file_active_extension_base_provider_for_write(
     db: &mut ibcmd_filedb::WriteSession,
 ) -> Result<BaseIndexProvider> {
+    db.require_main_config()?;
     file_active_base_from_headers(db.config_headers("CONFIG")?, |names| {
         Ok(db.config_rows_named("CONFIG", names)?)
     })

@@ -1,5 +1,8 @@
 //! Declarative command-interface standard-command and HTTP-service method tables.
 
+/// A stored command UUID or the default standard command of its owner.
+pub const COMMAND_INTERFACE_UUID_CODE: &str = "0";
+
 /// Default standard command used to open a metadata object kind.
 pub fn command_interface_standard_command(kind: &str) -> Option<&'static str> {
     match kind {
@@ -31,9 +34,9 @@ pub fn command_interface_standard_command(kind: &str) -> Option<&'static str> {
 /// beside `OpenList`.
 pub fn command_interface_standard_command_for_code(kind: &str, code: &str) -> Option<&'static str> {
     match (code, kind) {
-        ("0" | "100", "Constant") => Some("Open"),
-        ("0" | "100", "CalculationRegister") => Some("OpenList"),
-        ("0" | "100", _) => command_interface_standard_command(kind),
+        (COMMAND_INTERFACE_UUID_CODE | "100", "Constant") => Some("Open"),
+        (COMMAND_INTERFACE_UUID_CODE | "100", "CalculationRegister") => Some("OpenList"),
+        (COMMAND_INTERFACE_UUID_CODE | "100", _) => command_interface_standard_command(kind),
         (
             "1",
             "BusinessProcess"

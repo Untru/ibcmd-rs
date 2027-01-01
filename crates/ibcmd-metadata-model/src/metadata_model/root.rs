@@ -33,6 +33,7 @@ use super::{ContextResolver, DescriptorContext, ObjectXml, localized, not_yet, p
 use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema, configuration as cfg};
 use ibcmd_ir::ir::IrValue;
 use ibcmd_restructure::brace_list;
+use ibcmd_restructure::configuration_service::CompatibilityMode;
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     match object.kind {
@@ -143,7 +144,7 @@ pub fn configuration_facts(xml: &[u8]) -> Result<ConfigurationFacts> {
         .child("ChildObjects")
         .is_some_and(|children| children.children_named("Queue").next().is_some());
     let mut features = Vec::new();
-    if compatibility == 80504 {
+    if CompatibilityMode::from_stored(compatibility)?.uses_objects() {
         features.push(ibcmd_platform::feature_uuid(
             ibcmd_platform::FEATURE_V853_BASE,
         )?);
@@ -179,35 +180,14 @@ pub fn root_row(facts: &ConfigurationFacts) -> Vec<u8> {
 }
 
 /// `version`: `{{<format>,0,{<compatibility>,<n>,{<feature uuid>}×n}}}`,
-/// format 216 for the 8.3 shapes and 217 for 8.5. The list is the
-/// restricted-compatibility features the configuration uses
-/// ([`ConfigurationFacts::features`]): fixed uuids from the platform's
-/// registry, not values generated on save. БСП 8.5 lists the palette colour
-/// feature and every measured 8.3 row lists none. Apply refused a generated
-/// uuid there as a feature of a newer platform. An 8.5 row without palette
-/// colours (`{80501,0}`) follows from the platform's code, not from a
-/// stored row; a compatibility other than 8.5.1 has no stored row at all and
-/// is refused rather than guessed.
+/// using the archive format and the configured restricted features.
+/// Featureless 8.5.1 archives may use 217 even though file import on
+/// 8.5.4 writes format 216 for this mode.
 pub fn version_row(facts: &ConfigurationFacts) -> Result<Vec<u8>> {
     // The format follows the compatibility, not the tuple: the configuration
     // 8.5.1.1529 saved in the `{76,...}` tuple at compatibility 8.3.27 stores
     // `{216,0,{80327,0}}` (`home_page/one_column_v85/input.cf`).
-    let format = version_storage_format(facts.compatibility)?;
-    let mut record = vec![
-        Brace::num(facts.compatibility as i64),
-        Brace::num(facts.features.len() as i64),
-    ];
-    record.extend(
-        facts
-            .features
-            .iter()
-            .map(|uuid| brace_list![Brace::uuid(uuid)]),
-    );
-    Ok(serialize_row(&brace_list![brace_list![
-        Brace::num(i64::from(format.code())),
-        Brace::num(0),
-        Brace::List(record),
-    ]]))
+    CompatibilityMode::from_stored(facts.compatibility)?.archive_version(&facts.features)
 }
 
 /// The measured native service format follows compatibility, independently
@@ -215,15 +195,7 @@ pub fn version_row(facts: &ConfigurationFacts) -> Result<Vec<u8>> {
 pub fn version_storage_format(
     compatibility: u32,
 ) -> Result<ibcmd_restructure::configuration_service::ConfigurationVersionFormat> {
-    use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
-    match compatibility {
-        compatibility if compatibility < 80500 => Ok(ConfigurationVersionFormat::V216),
-        80501 | 80504 => Ok(ConfigurationVersionFormat::V217),
-        _ => bail!(
-            "no stored `version` row of compatibility {} is measured (only 8.5.1, 8.5.4): its format number and feature list are unknown",
-            compatibility
-        ),
-    }
+    Ok(CompatibilityMode::from_stored(compatibility)?.archive_format())
 }
 
 /// Check the native service record against the same rule as its writer and
@@ -239,18 +211,6 @@ pub fn validate_service_version_plain(
         version.compatibility == compatibility,
         "configuration version compatibility differs from its descriptor"
     );
-    let written_format = version_storage_format(compatibility)?;
-    // The native Linux 8.5.1.1150 tiny.1CD fixture writes 216/80501 with
-    // no features. The writer's 217 choice is not an exclusive reader rule.
-    let native_legacy_85 = written_format
-        == ibcmd_restructure::configuration_service::ConfigurationVersionFormat::V217
-        && version.format
-            == ibcmd_restructure::configuration_service::ConfigurationVersionFormat::V216
-        && version.features.is_empty();
-    anyhow::ensure!(
-        version.format == written_format || native_legacy_85,
-        "configuration version format differs from its compatibility"
-    );
     let format = ibcmd_platform::XmlFormat::from_dialect(xml_version)
         .ok_or_else(|| anyhow!("unsupported configuration service XML profile {xml_version}"))?;
     let platform = ibcmd_platform::for_xml_format(format)?;
@@ -258,15 +218,7 @@ pub fn validate_service_version_plain(
         compatibility <= platform.compatibility_packed(),
         "configuration version requires a newer platform"
     );
-    for feature in &version.features {
-        anyhow::ensure!(
-            platform
-                .features()
-                .iter()
-                .any(|known| known.uuid().eq_ignore_ascii_case(feature)),
-            "configuration version has an unknown platform feature {feature}"
-        );
-    }
+    version.validate_layout(&platform)?;
     Ok(version)
 }
 
@@ -526,33 +478,27 @@ fn compatibility_of(properties: &Element, dialect: &str) -> Result<u32> {
         .child_text(cfg::F_COMPATIBILITY_MODE.0)
         .map(str::trim)
     {
-        Some(Layout::LEGACY_CONFIGURATION_MODE) => return Ok(VERSION_8_1_PACKED),
-        Some(Layout::DISABLED_CONFIGURATION_MODE) => bail!(
-            "Configuration.CompatibilityMode DontUse has unsupported storage in XML {dialect}: no packed version is defined for this mode"
-        ),
+        Some(Layout::DISABLED_CONFIGURATION_MODE) if dialect != ProfileId::V8_5_4.xml_version() => {
+            bail!(
+                "Configuration.CompatibilityMode DontUse has unsupported storage in XML {dialect}: no packed version is defined for this mode"
+            )
+        }
         Some(text) => text,
         None => properties
             .child_text(cfg::F_CONFIG_EXT_COMPAT_MODE.0)
             .ok_or_else(|| anyhow!("Configuration.CompatibilityMode is missing in XML {dialect}"))?
             .trim(),
     };
-    pack_version(text)
-        .ok_or_else(|| anyhow!("Configuration <CompatibilityMode> {text:?} is not VersionX_Y_Z"))
+    pack_version(text, dialect)
+        .ok_or_else(|| anyhow!("Configuration.CompatibilityMode {text:?} is not VersionX_Y_Z"))
 }
 
 /// Stored sentinel for Version8_1 compatibility on both 8.3.27 and 8.5.1.
-pub const VERSION_8_1_PACKED: u32 = 1;
+pub const VERSION_8_1_PACKED: u32 = CompatibilityMode::ORDINARY_ONLY.packed();
 
-fn pack_version(text: &str) -> Option<u32> {
-    let rest = text.strip_prefix("Version")?;
-    let mut parts = rest.split('_').map(|part| part.parse::<u32>().ok());
-    let major = parts.next()??;
-    let minor = parts.next()??;
-    let patch = parts.next()??;
-    if parts.next().is_some() || minor > 99 || patch > 99 {
-        return None;
-    }
-    Some(major * 10000 + minor * 100 + patch)
+fn pack_version(text: &str, dialect: &str) -> Option<u32> {
+    let profile = ProfileId::from_xml_version(dialect)?;
+    CompatibilityMode::from_xml_for(text, profile).map(CompatibilityMode::packed)
 }
 
 fn text_of<'a>(properties: &'a Element, name: &str) -> &'a str {
@@ -593,6 +539,9 @@ fn require_default(
 }
 
 fn resolve(text: &str, kind: &str, context: &DescriptorContext) -> Result<String> {
+    if ibcmd_ir::typed_value::explicit_unbound_uuid(text, &ContextResolver(context)) {
+        return Ok(text.to_ascii_lowercase());
+    }
     if !text.starts_with(&format!("{kind}.")) {
         bail!("{text} is not a {kind}");
     }
@@ -699,7 +648,6 @@ fn properties_tuple(
     // default block already have their own codecs (for example DefaultRoles).
     let defaults = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
     for name in [
-        "AdditionalFullTextSearchDictionaries",
         "DynamicListsUserSettingsStorage",
         "URLExternalDataStorage",
         "DefaultReportAppearanceTemplate",
@@ -712,7 +660,6 @@ fn properties_tuple(
         "StandaloneConfigurationRestrictionRoles",
         "MobileApplicationURLs",
         "MainClientApplicationWindowMode",
-        "DefaultInterface",
         "DatabaseTablespacesUseMode",
         "DefaultConstantsForm",
     ] {
@@ -844,20 +791,30 @@ fn properties_tuple(
     let extension = ir.is_adopted() || ir.get(cfg::F_EXTENSION_PURPOSE).is_some();
     validate_stored_controls(&ir, extension).map_err(unsupported)?;
     let extension_compatibility = if extension {
-        pack_version(text_of(p, cfg::F_CONFIG_EXT_COMPAT_MODE.0))
-            .context("extension compatibility must be VersionX_Y_Z")?
+        pack_version(
+            text_of(p, cfg::F_CONFIG_EXT_COMPAT_MODE.0),
+            &context.version,
+        )
+        .context("extension compatibility must be VersionX_Y_Z")?
     } else if compatibility == VERSION_8_1_PACKED {
         context.platform().compatibility_packed()
     } else {
         compatibility
     };
+    let writer = super::profile_for_version(&context.version)?;
     ir.set(
         cfg::F_COMPATIBILITY_MODE,
-        IrValue::Enum(Some(export::version_text(compatibility))),
+        IrValue::Enum(Some(CompatibilityMode::stored_xml_name(
+            compatibility,
+            writer,
+        )?)),
     );
     ir.set(
         cfg::F_CONFIG_EXT_COMPAT_MODE,
-        IrValue::Enum(Some(export::version_text(extension_compatibility))),
+        IrValue::Enum(Some(CompatibilityMode::stored_xml_name(
+            extension_compatibility,
+            writer,
+        )?)),
     );
     if ir.get(cfg::F_EXTENSION_PURPOSE).is_none() {
         // Sparse EDT extensions may omit Patch. Native root rows instead
@@ -926,6 +883,7 @@ fn properties_tuple(
         &ir,
         schema,
         &resolver,
+        writer,
         &mut extra.into_iter(),
     )?;
     if shape == ConfigurationShape::V67 {
@@ -1711,7 +1669,7 @@ fn permission_map(
     let mut order = ibcmd_schema::metadata_record_upgrades::configuration_permission_map_order(
         with_13, with_14, with_15,
     );
-    // Only the base V67 order was observed without the disabled Undefined entry.
+    // Only the base order was observed without the disabled Undefined entry.
     if numeric_only && !all_incoming_share_types && !with_13 && !with_14 && !with_15 {
         order.retain(Option::is_some);
     }
@@ -1846,6 +1804,26 @@ mod tests {
                 name: "Own".into(),
                 path: std::path::Path::new("unused.xml"),
             };
+            for (name, old, current) in [
+                ("Version8_2_13", "80213", "2"),
+                ("Version8_2_16", "80216", "80214"),
+            ] {
+                let input = xml.replace("Version8_3_27", name);
+                let document = MetadataXml::parse(input.as_bytes())?;
+                let changed = ObjectXml {
+                    element: document.object()?,
+                    kind: "Configuration",
+                    uuid: id.into(),
+                    name: "Own".into(),
+                    path: std::path::Path::new("unused.xml"),
+                };
+                let expected = if dialect == "2.22" { current } else { old };
+                let tuple = properties_tuple(&changed, &context, shape, expected.parse()?, module)?;
+                for field in [cfg::F_COMPATIBILITY_MODE, cfg::F_CONFIG_EXT_COMPAT_MODE] {
+                    let slot = cfg::property_slot(field).unwrap();
+                    assert_eq!(tuple.as_list().unwrap()[slot].as_atom(), Some(expected));
+                }
+            }
             let row = properties_tuple(&object, &context, shape, 80327, module)?;
             let fields = row.as_list().unwrap();
             assert_eq!(fields.len(), arity);
@@ -1926,13 +1904,17 @@ mod tests {
             compile(&object, &context)
         };
         compile_root("DefaultRunMode", "ManagedApplication").unwrap();
+        assert!(compile_root("DefaultInterface", "Interface.Unknown").is_err());
+        assert!(
+            compile_root(
+                "AdditionalFullTextSearchDictionaries",
+                "<Item>Constant.A</Item>"
+            )
+            .is_err()
+        );
         for (name, value) in [
             ("DefaultRunMode", "Auto"),
             ("UsePurposes", "<Value>MobilePlatformApplication</Value>"),
-            (
-                "AdditionalFullTextSearchDictionaries",
-                "<Item>Constant.A</Item>",
-            ),
             ("DynamicListsUserSettingsStorage", "SettingsStorage.A"),
             ("URLExternalDataStorage", "SettingsStorage.A"),
             ("DefaultDynamicListSettingsForm", "CommonForm.A"),
@@ -1956,7 +1938,6 @@ mod tests {
             ),
             ("ClientApplicationTheme", "Light"),
             ("MainClientApplicationWindowMode", "Workplace"),
-            ("DefaultInterface", "Interface.A"),
             ("CompatibilityMode", "DontUse"),
             ("DatabaseTablespacesUseMode", "Use"),
             (
@@ -2129,9 +2110,9 @@ mod tests {
 
     #[test]
     fn packs_compatibility_and_picks_the_shape() {
-        assert_eq!(pack_version("Version8_3_24"), Some(80324));
-        assert_eq!(pack_version("Version8_5_1"), Some(80501));
-        assert_eq!(pack_version("DontUse"), None);
+        assert_eq!(pack_version("Version8_3_24", "2.22"), Some(80324));
+        assert_eq!(pack_version("Version8_5_1", "2.22"), Some(80501));
+        assert_eq!(pack_version("DontUse", "2.22"), Some(80308));
         assert_eq!(
             ConfigurationShape::for_compatibility(80324),
             ConfigurationShape::V67
@@ -2161,6 +2142,54 @@ mod tests {
         assert_eq!(with.uuid, "66193438-abc5-410b-a1f1-a204102d1a62");
         let without = configuration_facts(xml("<Language>Русский</Language>").as_bytes()).unwrap();
         assert!(without.features.is_empty());
+    }
+
+    #[test]
+    fn earlier_profiles_keep_their_numeric_compatibility_rows() {
+        for dialect in ["2.20", "2.21"] {
+            for (name, number) in [("Version8_2_13", 80213), ("Version8_2_16", 80216)] {
+                let xml = format!(
+                    r#"<MetaDataObject version="{dialect}"><Configuration uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
+                    <Properties><CompatibilityMode>{name}</CompatibilityMode></Properties>
+                    </Configuration></MetaDataObject>"#
+                );
+                let facts = configuration_facts(xml.as_bytes()).unwrap();
+                assert_eq!(facts.compatibility, number);
+                let bytes = version_row(&facts).unwrap();
+                validate_service_version_plain(&bytes, number, dialect).unwrap();
+                assert_eq!(export::version_text(number), name);
+            }
+        }
+    }
+
+    #[test]
+    fn current_xml_uses_native_file_compatibility_numbers() {
+        for (name, number) in [
+            ("Version8_1", 1),
+            ("Version8_2_13", 2),
+            ("Version8_2_14", 80214),
+            ("Version8_2_16", 80214),
+            ("DontUse", 80308),
+            ("Version8_4_1", 80401),
+            ("Version8_5_2", 80502),
+            ("Version8_5_3", 80503),
+            ("Version8_5_5", 80505),
+        ] {
+            let xml = format!(
+                r#"<MetaDataObject version="2.22"><Configuration uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
+                <Properties><DefaultRunMode>OrdinaryApplication</DefaultRunMode>
+                <CompatibilityMode>{name}</CompatibilityMode></Properties></Configuration></MetaDataObject>"#
+            );
+            let facts = configuration_facts(xml.as_bytes()).unwrap();
+            assert_eq!(facts.compatibility, number);
+            let bytes = version_row(&facts).unwrap();
+            let mode = CompatibilityMode::from_packed(number).unwrap();
+            assert_eq!(bytes, mode.file_version(false));
+            assert_eq!(
+                validate_service_version_plain(&bytes, number, "2.22").is_ok(),
+                number <= 80504
+            );
+        }
     }
 
     #[test]

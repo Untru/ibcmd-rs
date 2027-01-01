@@ -33,6 +33,18 @@ pub(super) use ibcmd_form_writer::form::xml_2_21_writer;
 #[cfg(test)]
 pub(super) use ibcmd_form_writer::form::xml_2_21_order;
 
+/// Project an 8.3.27 body using the selected schema. XML 2.22 inherits
+/// the 2.21 form child order, but has its own representability checks.
+pub(super) fn upgrade_legacy_form(
+    xml: &str,
+    version: super::InfobaseConfigSourceVersion,
+) -> anyhow::Result<String> {
+    use ibcmd_format_schema::{ProfileId, form_xml_order::child_order_2_21};
+    let target = ProfileId::from_xml_version(version.as_str())
+        .ok_or_else(|| anyhow::anyhow!("unknown form XML version {}", version.as_str()))?;
+    ibcmd_ir::form_xml_codec::migrate_form_xml(xml, ProfileId::V8_3_27, target, child_order_2_21)
+}
+
 /// [`xml_2_21_writer::apply_form_facts_8_5_1`] for the platform the export
 /// runs for: whether the build writes `ButtonImportance` `Main` on a default
 /// button is the process-wide answer `platform::note_export_platform`
@@ -42,13 +54,15 @@ pub(super) fn apply_form_facts_8_5_1_for_export(
     facts: &layout_8_5_1::FormFactsV8_5_1,
     object_refs: &std::collections::BTreeMap<String, String>,
     adoption: Option<&ibcmd_form_body::FormAdoption>,
+    version: super::InfobaseConfigSourceVersion,
 ) -> anyhow::Result<(String, Vec<ibcmd_form_body::FormItemAsset>)> {
-    xml_2_21_writer::apply_form_facts_8_5_1(
+    xml_2_21_writer::apply_form_facts_for_dialect(
         xml,
         facts,
         object_refs,
         adoption,
         ibcmd_platform_spec::platform::export_writes_default_button_importance(),
+        version == super::InfobaseConfigSourceVersion::V2_21,
     )
 }
 
@@ -99,6 +113,7 @@ mod tests {
                         &facts,
                         &BTreeMap::new(),
                         None,
+                        super::super::InfobaseConfigSourceVersion::V2_21,
                     )
                 },
             )

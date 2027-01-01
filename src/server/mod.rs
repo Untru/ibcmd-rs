@@ -1051,10 +1051,17 @@ impl State {
                             "connection changed since preflight",
                         ));
                     };
+                    let warning = plan.summary().warning;
                     let report = plan.publish(target).map_err(failure)?;
-                    Ok(
-                        json!({"report": {"backend":"file-db-partial-configsave", "stagedRows":report.rows_after, "backup":report.backup}}),
-                    )
+                    let mut result = json!({
+                        "backend":"file-db-partial-configsave",
+                        "stagedRows":report.rows_after,
+                        "backup":report.backup,
+                    });
+                    if let Some(warning) = warning {
+                        result["warning"] = json!(warning);
+                    }
+                    Ok(json!({"report": result}))
                 }
                 PreparedImportPlan::Mssql(plan) => {
                     let ConfigSource::Database { .. } = session.configuration.source() else {
@@ -1126,13 +1133,17 @@ impl State {
         let session = self.session(&params.infobase)?;
         if let ConfigSource::FileDb(path) = session.configuration.source() {
             let mut db = ibcmd_filedb::FileDb::open(path).map_err(|e| failure(e.into()))?;
-            let rows = db
-                .config_headers("CONFIGSAVE")
-                .map_err(|e| failure(e.into()))?;
-            return Ok(
-                json!({"pending": !rows.is_empty(), "stagedRows": rows.len(),
-                "conclusive": true, "needsRestructuring": null}),
-            );
+            let (pending, count) = match db.object_pending().map_err(|e| failure(e.into()))? {
+                Some(status) => status,
+                None => {
+                    let rows = db
+                        .config_headers("CONFIGSAVE")
+                        .map_err(|e| failure(e.into()))?;
+                    (!rows.is_empty(), rows.len())
+                }
+            };
+            return Ok(json!({"pending": pending, "stagedRows": count,
+                "conclusive": true, "needsRestructuring": null}));
         }
         let ConfigSource::Database { sql, database } = session.configuration.source() else {
             return Err(offline("config/pending", session));

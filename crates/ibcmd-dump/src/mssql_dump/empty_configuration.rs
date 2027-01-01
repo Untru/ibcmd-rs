@@ -65,13 +65,13 @@ const ENGLISH: Language = Language {
     code: "en",
 };
 
-/// Writes the default configuration into `output_dir`.
+/// Queue the default files and return the inventory to publish after them.
 pub(super) fn write(
     output: &OutputWriter,
     output_dir: &Path,
     source_version: InfobaseConfigSourceVersion,
     language: &Language,
-) -> Result<()> {
+) -> Result<&'static str> {
     let templates = match source_version {
         InfobaseConfigSourceVersion::V2_20 => &V2_20,
         InfobaseConfigSourceVersion::V2_21 => &V2_21,
@@ -103,11 +103,7 @@ pub(super) fn write(
             .join(format!("{}.xml", language.name)),
         language_xml.into_bytes(),
     )?;
-    output.write(
-        output_dir.join("ConfigDumpInfo.xml"),
-        templates.config_dump_info.as_bytes().to_vec(),
-    )?;
-    Ok(())
+    Ok(templates.config_dump_info)
 }
 
 fn fresh_uuid() -> String {

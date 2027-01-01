@@ -279,7 +279,11 @@ fn capture_named_27(
     }
     // A pending main configuration can change the base-reference indexes.
     // Its interaction with extension preparation has not been measured.
-    if !read_rows(db, "CONFIGSAVE")?.is_empty() {
+    let pending = match db.object_pending()? {
+        Some((pending, _)) => pending,
+        None => !read_rows(db, "CONFIGSAVE")?.is_empty(),
+    };
+    if pending {
         bail!("prepared main configuration is not supported for file extension export");
     }
     ensure!(

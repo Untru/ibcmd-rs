@@ -45,22 +45,14 @@ impl Compat {
     /// `Version8_3_24` -> `Compat(8, 3, 24)`.
     #[doc(hidden)]
     pub fn parse(text: &str) -> Option<Self> {
-        let rest = text.trim().strip_prefix("Version")?;
-        let parts = rest
-            .split('_')
-            .map(|part| part.parse::<u32>().ok())
-            .collect::<Option<Vec<_>>>()?;
-        match parts.as_slice() {
-            [major, minor, build] => Some(Self(*major, *minor, *build)),
-            [major, minor] => Some(Self(*major, *minor, 0)),
-            _ => None,
-        }
+        use ibcmd_restructure::configuration_service::CompatibilityMode;
+        let (major, minor, patch) = CompatibilityMode::from_xml(text.trim())?.components();
+        Some(Self(major, minor, patch))
     }
 }
 
 /// The compatibility mode of the tree's `Configuration.xml`, read once per
-/// state of the file. `DontUse` (or no file) means the platform's own: the
-/// release the registry maps the XML dialect to.
+/// state of the file. Without a mode, use the platform's own release.
 #[doc(hidden)]
 pub fn compatibility(context: &DescriptorContext) -> Compat {
     // A reconstruction from a closed stored graph must not consult the host
@@ -217,7 +209,7 @@ mod tests {
     fn compatibility_modes_parse_as_versions() {
         assert_eq!(Compat::parse("Version8_3_24"), Some(Compat(8, 3, 24)));
         assert_eq!(Compat::parse("Version8_5_1"), Some(Compat(8, 5, 1)));
-        assert_eq!(Compat::parse("DontUse"), None);
+        assert_eq!(Compat::parse("DontUse"), Some(Compat(8, 3, 8)));
         assert!(Compat(8, 3, 24) < Compat(8, 3, 27));
     }
 

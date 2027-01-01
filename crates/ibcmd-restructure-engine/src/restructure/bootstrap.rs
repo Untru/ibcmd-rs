@@ -120,16 +120,12 @@ impl BootstrapProfile {
             compatibility <= newest,
             "configuration compatibility {compatibility} is newer than selected platform {newest}"
         );
-        let compat =
-            if compatibility == ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED {
-                Compat(8, 1, 0)
-            } else {
-                Compat(
-                    compatibility / 10000,
-                    (compatibility / 100) % 100,
-                    compatibility % 100,
-                )
-            };
+        let (major, minor, patch) =
+            ibcmd_restructure::configuration_service::CompatibilityMode::from_stored(
+                compatibility,
+            )?
+            .components();
+        let compat = Compat(major, minor, patch);
         Ok(ExportContext {
             names: NameIndex::default(),
             version: version.into(),
@@ -705,6 +701,9 @@ fn plan_with(
         "Несоответствие режима совместимости информационной базы. Для изменения режима совместимости используйте платформу 1С:Предприятие версии 8.2 или 8.3."
     );
     let file_854_compat_8327 = file_854 && root_facts.compatibility == 80327;
+    // The 80501 measurement covers the base schema, without the special
+    // 80327 catalog, spreadsheet or predefined account cases.
+    let file_854_compat_8501 = file_854 && root_facts.compatibility == 80501;
     let mut qualified_names = BTreeSet::new();
     let mut processor_attributes = BTreeMap::new();
     let mut staged_external_graphs = BTreeMap::new();
@@ -761,6 +760,10 @@ fn plan_with(
                 None
             };
             if let Some(forms) = forms {
+                ensure!(
+                    !file_854_compat_8501 || kind != CATALOG_KIND || forms.ids.is_empty(),
+                    "Для применения форм справочника в режиме 80501 используйте штатный ibcmd 8.5.4."
+                );
                 for id in &forms.ids {
                     ensure!(
                         identities.insert(wire_uuid(id)?),
@@ -1106,6 +1109,11 @@ fn plan_with(
                 COMMON_PICTURE_KIND | COMMON_TEMPLATE_KIND => {
                     let (header, body) =
                         resources::decode(&kind, blob, &context, graphical_layout)?;
+                    if file_854_compat_8501 && matches!(&body, resources::Body::Spreadsheet) {
+                        bail!(
+                            "Для применения общих макетов с табличными документами в режиме 80501 используйте штатный ibcmd 8.5.4."
+                        );
+                    }
                     ensure!(
                         common_resources.insert(object.clone(), body).is_none(),
                         "duplicate common resource owner"
@@ -1264,6 +1272,10 @@ fn plan_with(
                         continue;
                     }
                     if let Some(chart) = verified.account_chart {
+                        ensure!(
+                            !file_854_compat_8501 || !chart.has_predefined(),
+                            "Для применения предопределённых счетов в режиме 80501 используйте штатный ibcmd 8.5.4."
+                        );
                         ensure!(
                             chart.facts.uuid == object,
                             "account chart identity differs from staged owner"

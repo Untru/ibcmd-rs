@@ -1,8 +1,8 @@
-//! Loading a platform 8.5 (dialect 2.21) `Form.xml`: the inverse of
+//! Loading a platform 8.5 (dialects 2.21 and 2.22) `Form.xml`: the inverse of
 //! `layout_8_5_1` (the down-conversion of a stored 8.5 body) and of
 //! `xml_2_21_writer` (the 2.21 pass over the 8.3.27 reading).
 //!
-//! A 2.21 form loads in three steps:
+//! An 8.5 form loads in three steps:
 //!
 //! 1. [`down_convert_xml_2_21_form`] takes out of the XML what only the members
 //!    8.5 appends can hold, keeping it as facts by item id, and puts back the
@@ -13,7 +13,7 @@
 //!    appends the members the facts name (their defaults elsewhere), spells
 //!    colours and fonts the 8.5 way and lays the text out as the platform does.
 //!
-//! Every code and default below is read off the 1 120 forms of the 8.5.1.1150
+//! The original codes and defaults come from 1 120 forms of the 8.5.1.1150
 //! BSP 3.2.1.356 clone, whose bodies 8.5 re-saved: each rule pairs the native
 //! 2.21 element with the member the stored body holds and with what the
 //! 8.3.27 part of the same record reads (`F:/ibcmd/lab/v85/tools/jq.py` over
@@ -31,11 +31,13 @@ use ibcmd_form_body::FormLayout;
 use ibcmd_form_body::layout_8_5_1::{
     Node, is_height_only_auto_font_tuple, parse_raw_node as parse_raw, short_tuple_end as tuple_end,
 };
+use ibcmd_format_schema::ProfileId;
 use ibcmd_format_schema::form::{self as form_schema, is_canonical_uuid as is_uuid};
 use ibcmd_format_schema::form_commands;
 use ibcmd_format_schema::form_v85_rules::{
-    COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID, FACT_OBJECT_RULES, FACT_RULES, FactLoadBehavior,
-    FactObject, FactSource, is_bar_like_edit_mode_field_tag, is_checkbox_field_tag,
+    self as rules, COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID, FACT_OBJECT_RULES, FACT_RULES,
+    FactLoadBehavior, FactObject, FactSource, is_bar_like_edit_mode_field_tag,
+    is_checkbox_field_tag,
 };
 use ibcmd_metadata_source::MetadataSource;
 
@@ -53,6 +55,19 @@ const UNSET_COLOR: &str = form_schema::UNSET_COLOR_8_3_BRACE;
 /// The control border an HTML document field appends.
 const DEFAULT_BORDER: &str = form_schema::DEFAULT_BORDER_8_3_BRACE;
 
+/// The descriptor supplies a missing dialect before dispatch. On both
+/// 8.5.1.1621 and 8.5.4.2145 the import layout is independent of the
+/// existing row and of the configuration's compatibility mode.
+pub fn writes_8_5_layout(xml: &[u8]) -> bool {
+    form_root_version(xml).is_some_and(|(version, _)| profile_8_5(&version).is_some())
+}
+
+fn profile_8_5(version: &str) -> Option<ProfileId> {
+    ProfileId::from_xml_version(version).filter(|&profile| {
+        form_schema::written_root_revision(profile) == form_schema::FORM_ROOT_REVISION_8_5_1
+    })
+}
+
 /// Whether a `Form.xml` is written in dialect 2.21 (platform 8.5).
 pub fn is_xml_2_21_form(xml: &[u8]) -> bool {
     form_root_declares_version(xml, "2.21")
@@ -63,8 +78,82 @@ pub fn is_xml_2_22_form(xml: &[u8]) -> bool {
     form_root_declares_version(xml, "2.22")
 }
 
+// Check the original tree. The 8.5 projection removes explicit facts such
+// as ShowCommandBar and the BWA flags, and inserts defaults even on tables
+// with no services. Neither the projected tree nor a writer error proves
+// that the source fits the compact template.
+pub(crate) fn is_compact_source_form(xml: &[u8]) -> bool {
+    use ibcmd_xml::{AttributeKind, XmlNode, XmlReader};
+    use rules::CompactFormElement as Part;
+
+    let Ok(document) = XmlReader::from_slice(xml) else {
+        return false;
+    };
+    if !form_schema::FORM_ROOT_PATH.contains(&document.root().name().raw()) {
+        return false;
+    }
+    let mut pending = vec![(document.root(), Part::Root)];
+    let mut has_bar = false;
+    let mut needs_services = false;
+    while let Some((owner, part)) = pending.pop() {
+        let expected = part.required_attributes();
+        let mut count = 0;
+        for attribute in owner.attributes() {
+            match attribute.kind() {
+                AttributeKind::Ordinary(key) => {
+                    if !expected.contains(&key.raw()) || attribute.value().trim().is_empty() {
+                        return false;
+                    }
+                    count += 1;
+                }
+                AttributeKind::Namespace(None)
+                    if attribute.value() != form_schema::FORM_LOGFORM_NS =>
+                {
+                    return false;
+                }
+                AttributeKind::Namespace(_) => {}
+            }
+        }
+        if count != expected.len() {
+            return false;
+        }
+        if matches!(part, Part::Scalar | Part::TypeName | Part::Event) {
+            let [XmlNode::Text(text)] = owner.children() else {
+                return false;
+            };
+            if text.value().trim().is_empty() {
+                return false;
+            }
+            needs_services |= part == Part::TypeName
+                && text.value().trim() == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE;
+            continue;
+        }
+        for node in owner.children() {
+            match node {
+                XmlNode::Element(child) => {
+                    let Some(kind) = Part::child(owner.name().raw(), child.name().raw()) else {
+                        return false;
+                    };
+                    if kind == Part::RootBar {
+                        if has_bar {
+                            return false;
+                        }
+                        has_bar = true;
+                    }
+                    needs_services |= kind == Part::ServiceOwner;
+                    pending.push((child, kind));
+                }
+                XmlNode::Comment(_) => {}
+                XmlNode::Text(text) if text.value().trim().is_empty() => {}
+                _ => return false,
+            }
+        }
+    }
+    !has_bar || needs_services
+}
+
 /// Whether the `<Form>` root of `xml` declares the Designer XML `version`.
-fn form_root_declares_version(xml: &[u8], version: &str) -> bool {
+pub(crate) fn form_root_declares_version(xml: &[u8], version: &str) -> bool {
     form_root_version(xml).is_some_and(|(value, _)| value == version)
 }
 
@@ -153,7 +242,7 @@ pub(crate) fn has_supported_form_version(xml: &[u8]) -> bool {
         .is_some_and(|(version, _)| ibcmd_form_schema::supports_form_xml_version(&version))
 }
 
-/// What a 2.21 `Form.xml` says that only the members 8.5 appends hold.
+/// What an 8.5 `Form.xml` says that only the appended members hold.
 #[derive(Debug, Clone, Default)]
 pub struct FormLoadFactsV8_5_1 {
     /// Root trailer members by index.
@@ -218,8 +307,8 @@ fn code_of(
         .collect();
     match found.as_slice() {
         [code] => Ok((*code).to_owned()),
-        [] => bail!("{what}: the 2.21 value {value:?} has no 8.5 code"),
-        _ => bail!("{what}: the 2.21 value {value:?} maps to several 8.5 codes"),
+        [] => bail!("{what}: the value {value:?} has no 8.5 code"),
+        _ => bail!("{what}: the value {value:?} maps to several 8.5 codes"),
     }
 }
 
@@ -343,6 +432,14 @@ fn localized_member(edits: &XmlEdits<'_>, element: usize) -> Result<String> {
     Ok(out)
 }
 
+// A writer without an Items directory must still reject missing files.
+// A declaration lookup discards the storage facts and needs no image data.
+#[derive(Clone, Copy)]
+enum PictureAssets<'a> {
+    Write(Option<&'a Path>),
+    Lookup,
+}
+
 /// A `<Picture>` element as the picture member of a body.
 fn picture_member(
     edits: &XmlEdits<'_>,
@@ -350,8 +447,11 @@ fn picture_member(
     holder: &str,
     item_name: &str,
     source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
+    assets: PictureAssets<'_>,
 ) -> Result<String> {
+    let PictureAssets::Write(items_root) = assets else {
+        return Ok(EMPTY_PICTURE.to_owned());
+    };
     let mut abs = None;
     let mut reference = None;
     let mut load_transparent = None;
@@ -398,7 +498,42 @@ fn color_member(value: &str, what: &str, source: Option<&dyn MetadataSource>) ->
         .ok_or_else(|| anyhow!("{what}: the writer cannot place the colour {value}"))
 }
 
-/// Takes out of a 2.21 `Form.xml` what only the members 8.5 appends hold and
+// The legacy parser collects even unknown scalars. Validate the property
+// names before editing, including empty elements and the declarations whose
+// IDs are in separate spaces. Nested value formats have their own readers.
+pub(crate) fn validate_2_22_properties(edits: &XmlEdits<'_>) -> Result<()> {
+    let mut pending = vec![edits.root()?];
+    while let Some(index) = pending.pop() {
+        let owner = &edits.elements[index];
+        let tag = owner.tag.as_str();
+        for &child in &owner.children {
+            let name = edits.elements[child].tag.as_str();
+            let admitted = rules::admits_property(tag, name)
+                || (tag == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG
+                    && ibcmd_form_schema::FormPeriodFieldSchema::supports_xml_property(name));
+            if !admitted {
+                bail!("unsupported 2.22 <{tag}> property <{name}>");
+            }
+            if rules::is_property_container(name) {
+                pending.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+// The edit index recognizes the canonical id="..." spelling. Designer
+// input can also use single quotes or whitespace around the equals sign.
+fn item_attribute(edits: &XmlEdits<'_>, index: usize, name: &str) -> Result<Option<String>> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(&edits.xml[edits.elements[index].open_start..]);
+    match reader.read_event()? {
+        Event::Start(node) | Event::Empty(node) => crate::xml_attribute_value(&node, name),
+        _ => bail!("missing form item opening tag"),
+    }
+}
+
+/// Takes out of a 2.21 or 2.22 `Form.xml` what only the members 8.5 appends hold and
 /// returns the XML the 8.3.27 writer reads, with those members as facts.
 pub fn down_convert_xml_2_21_form(
     xml: &str,
@@ -408,36 +543,67 @@ pub fn down_convert_xml_2_21_form(
     down_convert_xml_2_21_form_as(xml, source, items_root, FormLayout::V8_5_1)
 }
 
-/// As [`down_convert_xml_2_21_form`], for a body stored in `layout`: 8.5.1's
-/// own, or -- for a configuration kept in an 8.3 compatibility mode under 8.5
-/// (ERP УХ 8.5) -- the 8.3 one, which has no 8.5.1 tail to hold a member's
-/// absence.
+/// The legacy projection is also exercised in isolation by storage tests.
 fn down_convert_xml_2_21_form_as(
     xml: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
     layout: FormLayout,
 ) -> Result<(String, FormLoadFactsV8_5_1)> {
+    project_form(xml, source, PictureAssets::Write(items_root), layout)
+}
+
+pub(crate) fn project_inherited_form(
+    xml: &str,
+    source: Option<&dyn MetadataSource>,
+) -> Result<String> {
+    let (projected, _) = project_form(xml, source, PictureAssets::Lookup, FormLayout::V8_5_1)?;
+    Ok(projected)
+}
+
+fn project_form(
+    xml: &str,
+    source: Option<&dyn MetadataSource>,
+    assets: PictureAssets<'_>,
+    layout: FormLayout,
+) -> Result<(String, FormLoadFactsV8_5_1)> {
+    let (version, span) =
+        form_root_version(xml.as_bytes()).context("missing version on the Form root")?;
+    let profile = profile_8_5(&version)
+        .with_context(|| format!("unsupported 8.5 Form XML dialect {version:?}"))?;
     validate_strict_scalar_elements(xml)?;
     // Check source facets before the projection can remove an unsupported one.
     crate::validate_form_xml_document(xml.as_bytes())?;
     let mut facts = FormLoadFactsV8_5_1::default();
     let mut edits = XmlEdits::new_lenient(xml)?;
-    let root = edits
-        .elements
-        .iter()
-        .position(|element| element.parent.is_none() && element.tag == "Form")
-        .ok_or_else(|| anyhow!("2.21 form XML has no <Form> root"))?;
-    facts.report_state = report_state_of(&edits, root, source, items_root)?;
-    load_root(&mut edits, root, &mut facts, layout)?;
+    let root = edits.root()?;
+    if profile == ProfileId::V8_5_4 {
+        validate_2_22_properties(&edits)?;
+    }
+    if let PictureAssets::Write(items_root) = assets {
+        facts.report_state = report_state_of(&edits, root, source, items_root)?;
+    }
+    load_root(&mut edits, root, &mut facts, layout, profile)?;
 
     // Items by id outside the attribute, command and parameter sections,
     // whose ids number different spaces; commands by id inside theirs.
     let mut items = Vec::new();
     let mut commands = Vec::new();
     for (index, element) in edits.elements.iter().enumerate() {
-        let Some(id) = element.id.clone() else {
-            continue;
+        let id = match &element.id {
+            Some(id) => id.clone(),
+            None if rules::has_item_or_command_facts(&element.tag) => {
+                let Some(id) = item_attribute(&edits, index, "id")? else {
+                    if element.parent.is_some_and(|parent| {
+                        rules::requires_child_identity(&edits.elements[parent].tag)
+                    }) {
+                        bail!("<{}> has no id for its 8.5 properties", element.tag);
+                    }
+                    continue;
+                };
+                id
+            }
+            None => continue,
         };
         let mut section = None;
         let mut parent = element.parent;
@@ -460,16 +626,31 @@ fn down_convert_xml_2_21_form_as(
     }
     for (element, id) in items {
         let tag = edits.elements[element].tag.clone();
-        let name = element_name(&edits, element).unwrap_or_default();
+        let name = match element_name(&edits, element) {
+            Some(name) => name,
+            None => item_attribute(&edits, element, "name")?.unwrap_or_default(),
+        };
         let mut item = ItemFacts {
             tag: tag.clone(),
             name: name.clone(),
             ..ItemFacts::default()
         };
         load_item(
-            &mut edits, element, &tag, &name, &mut item, source, items_root, layout,
+            &mut edits, element, &tag, &name, &mut item, source, assets, layout,
         )
-        .with_context(|| format!("2.21 form item <{tag}> {name} (id {id})"))?;
+        .with_context(|| format!("{version} form item <{tag}> {name} (id {id})"))?;
+        // Only the 8.5.1 bags 6/12 have complete measured layouts here.
+        // After dropping the 2.22 PictureColor input,
+        // fill the older alias from TextColor alone, or leave it unset.
+        if profile == ProfileId::V8_5_4
+            && let Some(rule) = FACT_OBJECT_RULES
+                .iter()
+                .find(|rule| rule.tags.contains(&tag.as_str()) && rule.object == FactObject::Color)
+            && let Some(text) = peek(&edits, element, "TextColor")?
+        {
+            let colour = color_member(&text, "TextColor", source)?;
+            store_fact_slot(rule.source, colour, None, Some(&mut item), None)?;
+        }
         facts.items.insert(id, item);
     }
     for (element, id) in commands {
@@ -483,19 +664,16 @@ fn down_convert_xml_2_21_form_as(
             None,
             Some(&mut tail),
             source,
-            items_root,
+            assets,
             layout,
         )?;
         facts.commands.insert(id, tail);
     }
-    load_choice_value_pictures(&mut edits, &mut facts, source, items_root)?;
-    // The reading is 8.3.27's: its root says 2.20, so nothing takes it for a
-    // 2.21 form again.
+    load_choice_value_pictures(&mut edits, &mut facts, source, assets)?;
+    // All edits start after the root opening tag. Only rewrite its version,
+    // after selecting command slots from the original document.
     let mut xml20 = super::xml_2_21_writer::finish_xml_2_21_edits(edits)?;
-    let (_, version) = form_root_version(xml20.as_bytes())
-        .filter(|(value, _)| value == "2.21")
-        .context("the 2.21 <Form> root does not declare version 2.21")?;
-    xml20.replace_range(version, "2.20");
+    xml20.replace_range(span, ProfileId::V8_3_27.xml_version());
     Ok((xml20, facts))
 }
 
@@ -629,7 +807,7 @@ fn apply_declarative_load_rules(
     mut item: Option<&mut ItemFacts>,
     mut command_tail: Option<&mut BTreeMap<usize, String>>,
     source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
+    assets: PictureAssets<'_>,
     layout: FormLayout,
 ) -> Result<()> {
     for rule in FACT_OBJECT_RULES {
@@ -642,13 +820,28 @@ fn apply_declarative_load_rules(
                 None => None,
             },
             FactObject::Picture => match take_subtree(edits, element, rule.element)? {
-                Some(sub) => Some(picture_member(edits, sub, tag, name, source, items_root)?),
+                Some(sub) => Some(picture_member(edits, sub, tag, name, source, assets)?),
                 None => None,
             },
-            FactObject::Color => match take(edits, element, rule.element)? {
-                Some(color) => Some(color_member(&color, rule.element, source)?),
-                None => None,
-            },
+            FactObject::Color => {
+                // Native 8.5.1.1621 reads PictureColor last into the same
+                // colour as TextColor. 8.5.4.2145 discards it entirely.
+                let picture = take(edits, element, rule.element)?;
+                if is_xml_2_22_form(edits.xml.as_bytes()) {
+                    None
+                } else {
+                    let text = peek(edits, element, "TextColor")?;
+                    if let Some(color) = &picture
+                        && text.as_ref() != Some(color)
+                    {
+                        put(edits, element, "TextColor", color)?;
+                    }
+                    picture
+                        .or(text)
+                        .map(|color| color_member(&color, rule.element, source))
+                        .transpose()?
+                }
+            }
         };
         if let Some(encoded) = encoded {
             store_fact_slot(
@@ -665,7 +858,7 @@ fn apply_declarative_load_rules(
             continue;
         }
         match rule.load {
-            FactLoadBehavior::Take => {
+            FactLoadBehavior::Take | FactLoadBehavior::TableFlag { .. } => {
                 let value = take(edits, element, rule.element)?;
                 let code = code_of(
                     rule.values_for(tag),
@@ -679,10 +872,38 @@ fn apply_declarative_load_rules(
                     item.as_deref_mut(),
                     command_tail.as_deref_mut(),
                 )?;
+                if let FactLoadBehavior::TableFlag {
+                    when_absent,
+                    legacy_default,
+                } = rule.load
+                {
+                    let &[old] = rule.replaces else {
+                        bail!("missing legacy name for {}", rule.element);
+                    };
+                    if let Some(stale) = take(edits, element, old)? {
+                        bail!(
+                            "Table uses 8.3.27 property {old}={stale} instead of {}",
+                            rule.element
+                        );
+                    }
+                    let flag = value
+                        .as_deref()
+                        .map(str::parse::<bool>)
+                        .transpose()?
+                        .unwrap_or(layout == FormLayout::V8_3 || when_absent);
+                    if flag != legacy_default {
+                        put(edits, element, old, if flag { "true" } else { "false" })?;
+                    }
+                }
             }
-            FactLoadBehavior::TakeDisallowV83 => {
-                let value = take(edits, element, rule.element)?;
-                if layout == FormLayout::V8_3 && value.is_some() {
+            FactLoadBehavior::TakeDisallowV83 | FactLoadBehavior::Keep => {
+                let keep = rule.load == FactLoadBehavior::Keep;
+                let value = if keep {
+                    peek(edits, element, rule.element)?
+                } else {
+                    take(edits, element, rule.element)?
+                };
+                if !keep && layout == FormLayout::V8_3 && value.is_some() {
                     bail!(
                         "{tag} {} cannot be stored losslessly in the 8.3 layout",
                         rule.element
@@ -724,6 +945,7 @@ fn load_root(
     root: usize,
     facts: &mut FormLoadFactsV8_5_1,
     layout: FormLayout,
+    profile: ProfileId,
 ) -> Result<()> {
     apply_declarative_load_rules(
         edits,
@@ -734,7 +956,7 @@ fn load_root(
         None,
         None,
         None,
-        None,
+        PictureAssets::Write(None),
         layout,
     )?;
     // WindowOpeningMode: 8.5 keeps `LockOwnerWindow` and `LockWholeInterface`
@@ -761,7 +983,10 @@ fn load_root(
         location
             .as_deref()
             .and_then(|value| {
-                ibcmd_schema::form_source_defaults::derived_show_command_bar("2.21", value)
+                ibcmd_schema::form_source_defaults::derived_show_command_bar(
+                    profile.xml_version(),
+                    value,
+                )
             })
             .map(str::to_owned)
     });
@@ -799,7 +1024,7 @@ fn load_item(
     name: &str,
     item: &mut ItemFacts,
     source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
+    assets: PictureAssets<'_>,
     layout: FormLayout,
 ) -> Result<()> {
     apply_declarative_load_rules(
@@ -811,7 +1036,7 @@ fn load_item(
         Some(item),
         None,
         source,
-        items_root,
+        assets,
         layout,
     )?;
     if FIELD_TAGS.contains(&tag) {
@@ -829,7 +1054,7 @@ fn load_item(
                 Some(other) => bail!("OnMainServerUnavalableBehavior {other} has no 8.5 code"),
             }
         }
-        "Table" => load_table(edits, element, item, layout)?,
+        ibcmd_form_schema::FormTableSchema::XML_TAG => load_table(edits, element, item)?,
         "UsualGroup" => load_usual_group(edits, element, item)?,
         "HTMLDocumentField" => {
             let borders = edits.direct_children(element, "Border");
@@ -947,7 +1172,14 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
     use quick_xml::events::Event;
     let rules = FACT_RULES
         .iter()
-        .filter(|rule| rule.load == FactLoadBehavior::TakeDisallowV83 && xml.contains(rule.element))
+        .filter(|rule| {
+            matches!(
+                rule.load,
+                FactLoadBehavior::TakeDisallowV83
+                    | FactLoadBehavior::Keep
+                    | FactLoadBehavior::TableFlag { .. }
+            ) && xml.contains(rule.element)
+        })
         .collect::<Vec<_>>();
     if rules.is_empty() {
         return Ok(());
@@ -993,46 +1225,7 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
     }
 }
 
-fn load_table(
-    edits: &mut XmlEdits<'_>,
-    element: usize,
-    item: &mut ItemFacts,
-    layout: FormLayout,
-) -> Result<()> {
-    // The line and alternation flags: 8.5 reads the `...BWA` members and keeps
-    // the 8.3.27 slot true only when the member says true. A body kept in the
-    // 8.3.27 layout has only the slot: its export writes a member for a false
-    // slot alone (`upgrade_table`), so there an absent member is a true slot,
-    // as ERP УХ 8.5 (compatibility 8.3.27 under 8.5.1) stores it.
-    for (index, bwa, old, old_when_not_true) in [
-        (0, "HorizontalLinesBWA", "HorizontalLines", Some("false")),
-        (1, "VerticalLinesBWA", "VerticalLines", Some("false")),
-        (
-            10,
-            "UseAlternationRowColorBWA",
-            "UseAlternationRowColor",
-            None,
-        ),
-    ] {
-        let value = take(edits, element, bwa)?;
-        item.tail.insert(
-            index,
-            code_of_map(&form_schema::TRI_STATE_VALUES, value.as_deref(), bwa)?,
-        );
-        if let Some(stale) = take(edits, element, old)? {
-            bail!("<Table> writes the 8.3.27 <{old}>{stale} under 2.21");
-        }
-        let value = match (layout, value.as_deref()) {
-            (FormLayout::V8_3, None) => Some("true"),
-            (_, value) => value,
-        };
-        match (value, old_when_not_true) {
-            (Some("true"), Some(_)) => {}
-            (Some("true"), None) => put(edits, element, old, "true")?,
-            (_, Some(spelling)) => put(edits, element, old, spelling)?,
-            (_, None) => {}
-        }
-    }
+fn load_table(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFacts) -> Result<()> {
     // Member 11 says whether the table sets its command bar visibility, 12
     // which: false 0, true 1, auto 2 -- or, unset, the bar location's own
     // reading (None 0, Top/Bottom 1, absent 2).
@@ -1133,6 +1326,11 @@ fn load_usual_group(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFac
     match peek(edits, element, "ControlRepresentation")?.as_deref() {
         None => {}
         Some("Button") => put(edits, element, "ControlRepresentation", "Picture")?,
+        // 8.5.1.1621 and 8.5.4.2145 also accept Picture and omit TitleHyperlink.
+        Some("Picture") => {}
+        Some("TitleHyperlink") => {
+            take(edits, element, "ControlRepresentation")?;
+        }
         Some("ButtonInParentElement") => {
             take(edits, element, "ControlRepresentation")?;
             item.bag.insert(11, "2".to_owned());
@@ -1147,7 +1345,7 @@ fn load_choice_value_pictures(
     edits: &mut XmlEdits<'_>,
     facts: &mut FormLoadFactsV8_5_1,
     source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
+    assets: PictureAssets<'_>,
 ) -> Result<()> {
     let values = edits
         .elements
@@ -1164,7 +1362,7 @@ fn load_choice_value_pictures(
         .collect::<Vec<_>>();
     for value in values {
         let picture = match take_subtree(edits, value, "Picture")? {
-            Some(picture) => picture_member(edits, picture, "ChoiceList", "", source, items_root)?,
+            Some(picture) => picture_member(edits, picture, "ChoiceList", "", source, assets)?,
             None => EMPTY_PICTURE.to_owned(),
         };
         facts.choice_value_pictures.push(picture);
@@ -1984,7 +2182,7 @@ fn command_identity(members: &[Node]) -> Option<String> {
     }
 }
 
-pub(crate) fn compile_xml_2_21_form_body_with_defaults(
+pub(crate) fn compile_form_8_5_with_defaults(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
@@ -1992,8 +2190,10 @@ pub(crate) fn compile_xml_2_21_form_body_with_defaults(
     layout: FormLayout,
     mut defaults: crate::RootPatchDefaults,
 ) -> Result<String> {
-    let xml = std::str::from_utf8(form_xml).context("2.21 Form.xml is not valid UTF-8")?;
+    let xml = std::str::from_utf8(form_xml).context("8.5 Form.xml is not valid UTF-8")?;
     let (xml20, facts) = down_convert_xml_2_21_form_as(xml, source, items_root, layout)?;
+    // The projected root says 2.20 even when Gantt settings use 2.22.
+    defaults.projected_from_xml_2_22 = is_xml_2_22_form(form_xml);
     defaults.native_8_5_layout = layout == FormLayout::V8_5_1;
     let body = crate::compile_native_form_body_8_3_inner(
         xml20.as_bytes(),
@@ -2088,7 +2288,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_table_line_member_is_a_true_slot_only_in_the_8_3_layout() {
+    fn unset_table_flags_use_the_measured_defaults_of_each_layout() {
         let form = |members: &str| {
             format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\">\r\n\t<ChildItems>\r\n\t\t<Table name=\"Список\" id=\"1\">\r\n\t\t\t<Representation>List</Representation>\r\n{members}\t\t\t<DataPath>Список</DataPath>\r\n\t\t</Table>\r\n\t</ChildItems>\r\n</Form>"
@@ -2100,19 +2300,18 @@ mod tests {
             let end = xml20.find("</Table>").unwrap();
             xml20[start..end].to_string()
         };
-        // Unset: 8.5 keeps false slots (its tail says unset); the 8.3.27 layout
-        // stores true ones, as its export (`upgrade_table`) reads them back.
+        // 8.5.1.1621 and 8.5.4.2145 clear only the old vertical flag on import.
         let unset = form("");
         let v8_5_1 = table(&unset, FormLayout::V8_5_1);
-        assert!(
-            v8_5_1.contains("<HorizontalLines>false</HorizontalLines>"),
-            "{v8_5_1}"
-        );
+        assert!(!v8_5_1.contains("HorizontalLines"), "{v8_5_1}");
         assert!(
             v8_5_1.contains("<VerticalLines>false</VerticalLines>"),
             "{v8_5_1}"
         );
-        assert!(!v8_5_1.contains("UseAlternationRowColor"), "{v8_5_1}");
+        assert!(
+            v8_5_1.contains("<UseAlternationRowColor>true</UseAlternationRowColor>"),
+            "{v8_5_1}"
+        );
         let v8_3 = table(&unset, FormLayout::V8_3);
         assert!(
             !v8_3.contains("HorizontalLines") && !v8_3.contains("VerticalLines"),
@@ -2314,6 +2513,65 @@ mod tests {
     }
 
     #[test]
+    fn picture_color_alias_in_221_and_direct_load_item_for_222_without_production_routing() {
+        for tag in ["PictureField", "PictureDecoration"] {
+            let xml = hierarchy_table("\t\t\t<TextColor>#112233</TextColor>\r\n\t\t\t<PictureColor>#445566</PictureColor>\r\n")
+                .replace("Table", tag);
+            let (projected, _) = down_convert_xml_2_21_form(&xml, None, None).unwrap();
+            assert!(projected.contains("<TextColor>#445566</TextColor>"));
+            assert!(!projected.contains("PictureColor"));
+            let xml = xml.replace("2.21", "2.22");
+            let mut edits = XmlEdits::new_lenient(&xml).unwrap();
+            let index = edits
+                .elements
+                .iter()
+                .position(|item| item.tag == tag)
+                .unwrap();
+            let mut item = ItemFacts::default();
+            load_item(
+                &mut edits,
+                index,
+                tag,
+                "Rows",
+                &mut item,
+                None,
+                PictureAssets::Write(None),
+                FormLayout::V8_5_1,
+            )
+            .unwrap();
+            let projected = super::super::xml_2_21_writer::finish_xml_2_21_edits(edits).unwrap();
+            assert!(projected.contains("<TextColor>#112233</TextColor>"));
+            assert!(!projected.contains("PictureColor"));
+            let rule = FACT_OBJECT_RULES
+                .iter()
+                .find(|rule| rule.tags.contains(&tag) && rule.object == FactObject::Color)
+                .unwrap();
+            let FactSource::Bag(_, slot) = rule.source else {
+                unreachable!()
+            };
+            assert!(!item.bag_tail.contains_key(&slot));
+        }
+    }
+
+    #[test]
+    fn label_password_mode_survives_both_layouts() {
+        for layout in [FormLayout::V8_3, FormLayout::V8_5_1] {
+            for value in ["false", "true"] {
+                let property = format!("<PasswordMode>{value}</PasswordMode>");
+                let xml = hierarchy_table(&format!("\t\t\t{property}\r\n"))
+                    .replace("Table", "LabelField");
+                let (projected, _) =
+                    down_convert_xml_2_21_form_as(&xml, None, None, layout).unwrap();
+                assert!(projected.contains(&property));
+                let invalid = xml.replace(&property, "<PasswordMode>bad</PasswordMode>");
+                let error =
+                    down_convert_xml_2_21_form_as(&invalid, None, None, layout).unwrap_err();
+                assert!(format!("{error:#}").contains("bad"));
+            }
+        }
+    }
+
+    #[test]
     fn extended_facts_cannot_disappear_in_legacy_storage() {
         for (tag, element, value) in [
             ("Button", "ShowAsCard", "true"),
@@ -2322,7 +2580,6 @@ mod tests {
             ("InputField", "CellMark", "IconCircle"),
             ("LabelField", "CellMark", "ShapeUnderTextOval"),
             ("InputField", "TimeChoiceMode", "Interval60Minutes"),
-            ("LabelField", "PasswordMode", "true"),
             ("PictureDecoration", "BackgroundShowMode", "DontShow"),
             ("PictureField", "BackgroundShowMode", "ShowAndIncreaseSize"),
             ("RadioButtonField", "HorizontalAlign", "Center"),

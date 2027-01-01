@@ -742,6 +742,7 @@ impl Bound {
 
     fn publish_import(&self, prepared: PreparedImport) -> Result<Value> {
         let PreparedImport { plan, source } = prepared;
+        let warning = plan.summary().warning;
         let warnings = plan.summary().warnings.clone();
         // The actual descriptor is checked before metadata parsing and again
         // INSIDE the atomic publication callback. Model parameters never enter
@@ -770,7 +771,7 @@ impl Bound {
             Err(error) => return Err(error),
         };
         self.invalidated.store(true, Ordering::SeqCst);
-        Ok(import_response(rows_staged, &warnings))
+        Ok(import_response(rows_staged, warning, &warnings))
     }
 
     #[cfg(any(unix, windows))]
@@ -1700,6 +1701,11 @@ impl ServerHandler for Adapter {
         }
         let result = match outcome {
             Ok(Ok(value)) => tool_result(value),
+            Ok(Err(error)) if error.is::<crate::file_infobase::InvisibleStage>() => {
+                CallToolResult::error(vec![ContentBlock::text(
+                    crate::file_infobase::InvisibleStage.to_string(),
+                )])
+            }
             // Never forward backend diagnostics (SQL/user paths/secrets) to a model.
             Ok(Err(_)) => CallToolResult::error(vec![ContentBlock::text(
                 "operation_denied_or_failed: policy, input, target stability or resource limit",
@@ -1710,7 +1716,11 @@ impl ServerHandler for Adapter {
     }
 }
 
-fn import_response(rows_staged: Option<usize>, warnings: &[String]) -> Value {
+fn import_response(
+    rows_staged: Option<usize>,
+    warning: Option<&str>,
+    warnings: &[String],
+) -> Value {
     let mut response = match rows_staged {
         Some(rows) => {
             json!({"status":"staged", "stagePublished":true, "restartRequired":true, "applied":false, "rowsStaged":rows})
@@ -1719,6 +1729,9 @@ fn import_response(rows_staged: Option<usize>, warnings: &[String]) -> Value {
             json!({"status":"published_recovery_required", "stagePublished":true, "restartRequired":true, "applied":false})
         }
     };
+    if let (Some(_), Some(warning)) = (rows_staged, warning) {
+        response["warning"] = json!(warning);
+    }
     if !warnings.is_empty() {
         response["warnings"] = json!(warnings);
     }
@@ -2245,27 +2258,35 @@ mod import_boundary_tests {
     #[test]
     fn staged_import_includes_only_nonempty_warnings() {
         let warnings = ["CommonForms/Item/Ext/Form.xml: Run, Old".to_owned()];
-        for messages in [warnings.as_slice(), &[]] {
-            let result = tool_result(import_response(Some(3), messages));
-            let value: Value =
-                serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
-            assert_eq!(value["status"], "staged");
-            assert_eq!(value["rowsStaged"], 3);
-            if messages.is_empty() {
-                assert!(value.get("warnings").is_none());
-            } else {
-                assert_eq!(value["warnings"], json!(warnings));
+        for warning in [None, Some("apply")] {
+            for messages in [warnings.as_slice(), &[]] {
+                let result = tool_result(import_response(Some(3), warning, messages));
+                let value: Value =
+                    serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+                assert_eq!(value["status"], "staged");
+                assert_eq!(value["rowsStaged"], 3);
+                if let Some(warning) = warning {
+                    assert_eq!(value["warning"], warning);
+                } else {
+                    assert!(value.get("warning").is_none());
+                }
+                if messages.is_empty() {
+                    assert!(value.get("warnings").is_none());
+                } else {
+                    assert_eq!(value["warnings"], json!(warnings));
+                }
             }
         }
     }
     #[test]
     fn published_recovery_is_an_execution_error_with_publication_information() {
         let warnings = ["CommonForms/Item/Ext/Form.xml: Run, Old".to_owned()];
-        let result = tool_result(import_response(None, &warnings));
+        let result = tool_result(import_response(None, Some("apply"), &warnings));
         assert_eq!(result.is_error, Some(true));
         let value: Value =
             serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(value["warnings"], json!(warnings));
+        assert!(value.get("warning").is_none());
         assert_eq!(value["stagePublished"], true);
         assert_eq!(value["restartRequired"], true);
         assert_eq!(value["applied"], false);
