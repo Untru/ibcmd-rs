@@ -573,6 +573,73 @@ fn a_removed_form_with_a_module_and_withheld_xml_writes_neither_file() {
 }
 
 #[test]
+fn a_removed_module_cannot_block_its_same_named_replacement() {
+    use ibcmd_rs::metadata_model::index::ObjectEntry;
+
+    let live = "20000000-0000-4000-8000-000000000001";
+    let stale = "10000000-0000-4000-8000-000000000002";
+    let name = "CommonModule.Portable";
+    let path = Path::new("CommonModules/Portable.xml");
+    let mut context = DescriptorContext::standalone("2.20");
+    context
+        .index
+        .objects_by_uuid
+        .insert(live.into(), name.into());
+    context.index.objects.insert(
+        name.into(),
+        ObjectEntry {
+            kind: "CommonModule".into(),
+            name: "Portable".into(),
+            uuid: live.into(),
+            full_name: name.into(),
+            path: path.into(),
+        },
+    );
+    let descriptor = compile_descriptor(
+        "CommonModule",
+        path,
+        include_bytes!(
+            "fixtures/bootstrap/8.3.27.1989/xcf-2.20/minimal/CommonModules/Portable.xml"
+        ),
+        &context,
+    )
+    .unwrap();
+    let descriptor = std::str::from_utf8(&descriptor).unwrap();
+    let root = crate::cf_ordinary_empty_families::configuration_record(
+        CONFIG,
+        "Demo",
+        "<CommonModule>Portable</CommonModule>",
+        context.index,
+    );
+    // A stale pair can also be inside the counted prefix of the inventory.
+    for count in [4, 6] {
+        let temp = TempDirectory::new();
+        let mut entries = configuration_entries_with("Demo", |_| root.clone());
+        entries.push(packed(live, descriptor));
+        entries.push(packed(&format!("{live}.0"), "\u{feff}// live\r\n"));
+        entries.push(packed(stale, &descriptor.replace(live, stale)));
+        let body = format!("{stale}.0");
+        entries.push(packed(&body, "\u{feff}// stale\r\n"));
+        entries.push(packed(
+            "versions",
+            &format!(
+                r#"{{1,{count},"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION},"{live}",{FIRST_VERSION},"{live}.0",{FIRST_VERSION},"{stale}",{FIRST_VERSION},"{body}",{FIRST_VERSION}}}"#
+            ),
+        ));
+        check_storage_warning(&temp.0, entries, &body, "orphan_descriptor");
+        for tree in ["cf", "streamed"] {
+            let tree = temp.0.join(tree);
+            assert!(tree.join(path).is_file());
+            let module =
+                fs::read_to_string(tree.join("CommonModules/Portable/Ext/Module.bsl")).unwrap();
+            assert!(module.contains("// live") && !module.contains("// stale"));
+            let inventory = fs::read_to_string(tree.join("ConfigDumpInfo.xml")).unwrap();
+            assert!(inventory.contains(live) && !inventory.contains(stale));
+        }
+    }
+}
+
+#[test]
 fn an_unreadable_interface_of_a_removed_subsystem_only_warns() {
     let temp = TempDirectory::new();
     let owner = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";

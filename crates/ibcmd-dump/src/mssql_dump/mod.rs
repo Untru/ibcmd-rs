@@ -3078,6 +3078,29 @@ impl OrphanDescriptors {
         self.0
             .contains(id.split_once('.').map_or(id, |(owner, _)| owner))
     }
+
+    fn retain_live<T>(&self, paths: &mut BTreeMap<String, T>) {
+        if !self.0.is_empty() {
+            paths.retain(|id, _| !self.contains_row(id));
+        }
+    }
+
+    // Drop detached claims before checking collisions. Preserve the explicit
+    // no-file classification for common templates in the accounting pass.
+    fn filter_references(
+        &self,
+        modules: &mut BTreeMap<String, PathBuf>,
+        forms: &mut BTreeMap<String, FormSourceReference>,
+        templates: &mut BTreeMap<String, TemplateSourceReference>,
+        subsystems: &mut BTreeMap<String, SubsystemSourceReference>,
+    ) {
+        self.retain_live(modules);
+        self.retain_live(forms);
+        self.retain_live(subsystems);
+        if !self.0.is_empty() {
+            templates.retain(|id, template| template.orphaned || !self.contains_row(id));
+        }
+    }
 }
 
 impl DumpRowContext<'_> {
@@ -4077,8 +4100,11 @@ fn dump_table_rows_with_options_mode(
         sources.prepare_owner_index(inputs);
     }
     let (
-        (module_text_paths, command_refs),
-        ((metadata_refs, metadata_type_indexes), (form_refs, (template_refs, subsystem_refs))),
+        (mut module_text_paths, command_refs),
+        (
+            (metadata_refs, metadata_type_indexes),
+            (mut form_refs, (mut template_refs, mut subsystem_refs)),
+        ),
     ) = parallel::install(|| {
         rayon::join(
             || {
@@ -4161,6 +4187,12 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    orphans.filter_references(
+        &mut module_text_paths,
+        &mut form_refs,
+        &mut template_refs,
+        &mut subsystem_refs,
+    );
     let mut metadata_type_indexes = metadata_type_indexes;
     if let Some(foreign) = foreign {
         merge_foreign_type_references(&mut metadata_type_indexes, foreign);
@@ -4219,7 +4251,7 @@ fn dump_table_rows_with_options_mode(
             (field_type_refs, type_set_leaves),
             (
                 (information_register_master_dimensions, metadata_field_declarations),
-                (help_refs, body_owners),
+                (help_refs, mut body_owners),
             ),
         ),
     ) = parallel::install(|| {
@@ -4362,6 +4394,7 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    orphans.retain_live(&mut body_owners);
     let mut help_refs = help_refs;
     if let Some(owner) = foreign.and_then(|refs| refs.external_help_owner.as_deref()) {
         externalize_help_references(&mut help_refs, owner);
@@ -4554,6 +4587,9 @@ fn dump_table_rows_with_options_mode(
     // not about the export: both are withheld and named, and everything that
     // claims its path alone is still produced.
     let mut source_asset_diagnostics = source_asset_diagnostics;
+    orphans.retain_live(&mut source_assets);
+    orphans.retain_live(&mut source_asset_diagnostics);
+    orphans.retain_live(&mut source_asset_discovery_misses);
     for (file_name, message) in
         colliding_source_asset_paths(&source_assets, &source_asset_diagnostics)
     {
@@ -4827,6 +4863,7 @@ fn dump_table_rows_with_options_mode(
             "source_asset_candidate_missing",
         ));
     }
+    orphans.retain_live(&mut metadata_audit.misses);
     for (source_row_id, reason) in &metadata_audit.misses {
         source_asset_completeness.record_affected_reason(source_asset_audit_entry(
             table,
@@ -4916,6 +4953,7 @@ fn dump_table_rows_with_options_mode(
                     ConfigDumpInfoPartialInventoryPolicy::Skip
                 },
                 ConfigDumpInfoInventory {
+                    orphans: &orphans,
                     file_names: &file_names_owned,
                     metadata_texts: &metadata_audit.rows,
                     object_refs: &object_refs,
@@ -4958,6 +4996,7 @@ fn dump_table_rows_with_options_mode(
                 packed_sha1,
                 ConfigDumpInfoPartialInventoryPolicy::Fail,
                 ConfigDumpInfoInventory {
+                    orphans: &orphans,
                     file_names: &file_names_owned,
                     metadata_texts: &metadata_audit.rows,
                     object_refs: &object_refs,
@@ -5061,6 +5100,13 @@ impl ConfigDumpInfoInventory<'_> {
                     .is_some_and(|template| template.orphaned)
                 || self.source_assets.contains_key(id)
             {
+                continue;
+            }
+            if self.orphans.contains_row(id) {
+                let name = names.get(owner).map_or("unknown", String::as_str);
+                warnings.push(format!(
+                    "{ORPHAN_DESCRIPTOR}: skipped by sync [id={id} name={name}]"
+                ));
                 continue;
             }
             if let Err(error) = config_dump_info::config_dump_top_name(
@@ -5773,7 +5819,8 @@ fn dump_table_rows_streamed(
     // a run that fetched part of it stays legacy.
     let plan_started = Instant::now();
     let plan_cpu = process_cpu_ms();
-    let build_plan = !inventory_only && extract_metadata_xml && broad_metadata_indexes;
+    // Inventory-only reads must resolve the same ownership as the writers.
+    let build_plan = extract_metadata_xml && broad_metadata_indexes;
     // Sync selects rows only after indexing the effective Current table.
     // A check or point read can also have that whole view. Selected headers
     // and a separate ConfigSave cannot rule out omitted rows.
@@ -5808,7 +5855,7 @@ fn dump_table_rows_streamed(
     let inputs = model_plan
         .as_ref()
         .map_or(&descriptor_inputs, |plan| &plan.inputs);
-    let mut eds_export = (extract_metadata_xml && !inventory_only)
+    let mut eds_export = extract_metadata_xml
         .then(|| eds_export::build(&index_metadata_texts, source_version.as_str(), inputs))
         .flatten();
     let configuration_module_groups =
@@ -5894,7 +5941,7 @@ fn dump_table_rows_streamed(
     if form_refs_complete || need_template_refs || need_object_refs || extract_module_text {
         sources.prepare_owner_index(inputs);
     }
-    let form_refs = if form_refs_complete {
+    let mut form_refs = if form_refs_complete {
         build_form_refs_for_rows(&sources)
     } else {
         BTreeMap::new()
@@ -5903,7 +5950,7 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.form_refs", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let module_text_paths = if extract_module_text {
+    let mut module_text_paths = if extract_module_text {
         module_body_paths_from_texts_with_forms(
             &write_index_rows,
             &sources,
@@ -5917,7 +5964,7 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.module_paths", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let template_refs = if need_template_refs {
+    let mut template_refs = if need_template_refs {
         build_template_refs_for_rows(&metadata_rows, &sources)
     } else {
         BTreeMap::new()
@@ -5926,7 +5973,7 @@ fn dump_table_rows_streamed(
     cpu_add(&mut timings, "prepare.template_refs", index_part_cpu);
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let subsystem_refs = if (extract_metadata_xml
+    let mut subsystem_refs = if (extract_metadata_xml
         && (source_reference_needs.subsystem_refs || build_selected_local_refs))
         || needs_standalone_refs
     {
@@ -5934,6 +5981,12 @@ fn dump_table_rows_streamed(
     } else {
         BTreeMap::new()
     };
+    orphans.filter_references(
+        &mut module_text_paths,
+        &mut form_refs,
+        &mut template_refs,
+        &mut subsystem_refs,
+    );
     timings.prepare_subsystem_refs_ms += elapsed_ms(index_part_started);
     cpu_add(&mut timings, "prepare.subsystem_refs", index_part_cpu);
     let index_part_started = Instant::now();
@@ -6284,6 +6337,9 @@ fn dump_table_rows_streamed(
     // claims its path alone is still produced.
     let mut source_assets = source_assets;
     let mut source_asset_diagnostics = source_asset_diagnostics;
+    orphans.retain_live(&mut source_assets);
+    orphans.retain_live(&mut source_asset_diagnostics);
+    orphans.retain_live(&mut source_asset_discovery_misses);
     if !selected_file_names.is_empty() {
         // Broad indexes supply references, not extra selected candidates.
         source_assets.retain(|name, _| file_names.contains(name));
@@ -6339,6 +6395,7 @@ fn dump_table_rows_streamed(
             VersionsBlobOrigin::MssqlConfigTable,
             ConfigDumpInfoPartialInventoryPolicy::Fail,
             ConfigDumpInfoInventory {
+                orphans: &orphans,
                 file_names: &file_names,
                 metadata_texts: &index_metadata_texts,
                 object_refs: &object_refs,
@@ -6376,7 +6433,7 @@ fn dump_table_rows_streamed(
     let body_indexes_cpu = process_cpu_ms();
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let body_owners = if (extract_metadata_xml
+    let mut body_owners = if (extract_metadata_xml
         && (source_reference_needs.body_owners || build_selected_local_refs))
         || needs_source_layout_refs
     {
@@ -6384,6 +6441,7 @@ fn dump_table_rows_streamed(
     } else {
         BTreeMap::new()
     };
+    orphans.retain_live(&mut body_owners);
     timings.prepare_body_owners_ms += elapsed_ms(index_part_started);
     cpu_add(&mut timings, "prepare.body_owners", index_part_cpu);
     let needs_predefined_item_refs =
@@ -6635,6 +6693,7 @@ fn dump_table_rows_streamed(
                 .context("incremental export requires a verified Config inventory")?;
             let no_emitted_paths = BTreeMap::new();
             let inventory = ConfigDumpInfoInventory {
+                orphans: &orphans,
                 file_names: &file_names,
                 metadata_texts: &index_metadata_texts,
                 object_refs: &object_refs,
@@ -6652,6 +6711,7 @@ fn dump_table_rows_streamed(
             let canonical = canonical_reference_names(&inventory).ok();
             let current = current_config_versions(
                 blob,
+                &orphans,
                 &file_names,
                 canonical.as_ref().unwrap_or(&BTreeMap::new()),
             )?;
@@ -7133,6 +7193,7 @@ fn dump_table_rows_streamed(
         );
     }
     let mut metadata_discovery_misses = selected_metadata_audit.misses.clone();
+    orphans.retain_live(&mut metadata_discovery_misses);
     let mut additional_help_assets = 0;
     if selected_object_export {
         // Streaming discovery has headers for bodies that will be fetched later.
@@ -7296,6 +7357,7 @@ fn dump_table_rows_streamed(
             VersionsBlobOrigin::MssqlConfigTable,
             ConfigDumpInfoPartialInventoryPolicy::Fail,
             ConfigDumpInfoInventory {
+                orphans: &orphans,
                 file_names: &file_names,
                 metadata_texts: &index_metadata_texts,
                 object_refs: &object_refs,
