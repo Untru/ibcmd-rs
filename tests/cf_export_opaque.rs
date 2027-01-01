@@ -443,6 +443,40 @@ fn deletion_history_is_a_service_row_even_with_multiple_entries() {
 }
 
 #[test]
+fn dynamic_aliases_are_counted_without_rendering_a_second_generation() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("history.cf");
+    let tree = temp.0.join("output");
+    let mut entries = canonical_configuration_entries("Demo");
+    entries.push(packed(
+        "versions",
+        &format!(r#"{{1,2,"",{FIRST_VERSION},"{CONFIG}",{NEXT_VERSION}}}"#),
+    ));
+    let alias = format!("{CONFIG}_dynupdate_{FIRST_VERSION}");
+    let body = format!("{alias}.4");
+    entries.push(packed(&alias, "old descriptor"));
+    entries.push(packed(&body, "old parent list"));
+    let bytes = write_format15_to_vec(&Format15Document::new(7, entries)).unwrap();
+    fs::write(&input, bytes).unwrap();
+    let report = success(run(&input, &tree, "2.20", &["--index"]));
+    let storage = &report["export"]["storage"];
+    assert_eq!(storage["logical_entries"], 6);
+    assert_eq!(storage["known_no_file"], 5);
+    for name in [alias, body] {
+        let row = storage["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["logical_name"] == name)
+            .unwrap();
+        assert_eq!(row["no_file_kind"], "DynamicUpdateAlias");
+        assert_eq!(row["outputs"], serde_json::json!([]));
+    }
+    assert!(tree.join("ConfigDumpInfo.xml").is_file());
+    assert!(!tree.join("Ext/ParentConfigurations.bin").exists());
+}
+
+#[test]
 fn a_service_name_does_not_excuse_a_malformed_deletion_list() {
     let temp = TempDirectory::new();
     let input = temp.0.join("service.cf");

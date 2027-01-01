@@ -2873,6 +2873,36 @@ enum SourceOrigin<'a> {
     External(&'a ForeignReferences),
 }
 
+/// A stamped descriptor and its bodies belong to another object space.
+/// A substring alone is insufficient to suppress a row from source discovery.
+fn cf_dynamic_alias(name: &str) -> bool {
+    use ibcmd_compiler_families::compiler::families::assets::ConfigRowId;
+    use ibcmd_restructure::service_cache::configuration_rows::DYNAMIC_ALIAS_INFIX;
+
+    let Some((base, tail)) = name.split_once(DYNAMIC_ALIAS_INFIX) else {
+        return false;
+    };
+    let generation = tail.split_once('.').map_or(tail, |(id, _)| id);
+    is_uuid_like_ascii(base.as_bytes())
+        && is_uuid_like_ascii(generation.as_bytes())
+        && (tail == generation || ConfigRowId::parse(name).is_ok())
+}
+
+#[cfg(test)]
+#[test]
+fn alias_accounting_requires_both_uuids_and_a_valid_suffix() {
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    assert!(cf_dynamic_alias(&format!("{id}_dynupdate_{id}.1c")));
+    for name in [
+        format!("other_dynupdate_{id}"),
+        format!("{id}_dynupdate_other"),
+        format!("{id}_dynupdate_{id}."),
+        format!("{id}_dynupdate_{id}.1.extra"),
+    ] {
+        assert!(!cf_dynamic_alias(&name));
+    }
+}
+
 /// Only archive service identities are structural. A suffix, a missing
 /// owner or a failed decoder never proves a native omission.
 fn cf_service_kind(name: &str, source: SourceOrigin<'_>) -> Option<&'static str> {
@@ -3126,7 +3156,7 @@ fn export_packed_rows(
     reason = "moved verbatim in #559; cleanup later"
 )]
 fn export_direct_storage_rows_to_source(
-    rows: Vec<ConfigRow>,
+    mut rows: Vec<ConfigRow>,
     records: Vec<DirectStorageExportRecord>,
     source_profile: Option<String>,
     physical_entries: usize,
@@ -3138,6 +3168,11 @@ fn export_direct_storage_rows_to_source(
 ) -> Result<StorageImageSourceExportReport> {
     if !overwrite {
         prepare_output_dir(output_dir, false)?;
+    }
+    // Keep aliases in the receipt, outside the live descriptor and asset indexes.
+    let ordinary_cf = matches!(source, SourceOrigin::FullCf | SourceOrigin::CfUpdate(_));
+    if ordinary_cf {
+        rows.retain(|row| !cf_dynamic_alias(&row.file_name));
     }
     // ConfigDumpInfo eligibility describes the requested outputs. Only the
     // source can tell us whether all unchanged bodies came with the rows.
@@ -3204,7 +3239,12 @@ fn export_direct_storage_rows_to_source(
             .cloned()
             .collect::<Vec<_>>();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
-        let no_file_kind = row.and_then(|row| row.no_file_kind);
+        let no_file_kind = if ordinary_cf && row.is_none() && cf_dynamic_alias(&record.logical_name)
+        {
+            Some("DynamicUpdateAlias")
+        } else {
+            row.and_then(|row| row.no_file_kind)
+        };
         let service = row.and_then(|_| cf_service_kind(&record.logical_name, source));
         let verified = matches!(source, SourceOrigin::VerifiedCf(proof)
             if proof.service_rows.contains(&record.logical_name));
