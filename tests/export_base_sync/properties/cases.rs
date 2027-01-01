@@ -48,6 +48,40 @@ fn vendor_body_is_exported_without_invalidating_listed_rows() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_supplier_list_rename_rebuilds_the_cf_tree() -> Result<()> {
+    let dir = common::temp_dir("cf-rename-vendor");
+    let mut rows = Rows::load(&dir);
+    let supplier = b"unchanged vendor";
+    let vendors = vendor_rows(CONFIG, &rows.0[CONFIG], supplier)?;
+    let list = vendors[0].0.clone();
+    rows.0.extend(vendors);
+    let renamed = rows.plain(&list)?.replace("Supplier", "Renamed");
+    rows.pair(&dir, &list, renamed.as_bytes())?;
+    let tree = dir.join("indexed");
+    for (name, flag) in [("old.cf", "--index"), ("new.cf", "--update")] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(dir.join(name))
+            .arg(&tree)
+            .arg(flag)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        if flag == "--update" {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(report["update"]["mode"], "full", "{report}");
+            assert_eq!(
+                report["update"]["reason"], "a supplier list changed",
+                "{report}"
+            );
+        }
+    }
+    let files = tree.join("Ext/ParentConfigurations");
+    assert!(!files.join("Supplier.cf").exists());
+    assert_eq!(fs::read(files.join("Renamed.cf"))?, supplier);
+    Ok(())
+}
+
 fn add_interface(rows: &mut Rows, id: &str) -> Result<()> {
     let interface = r#"{7,1,1,{0,TARGET},{0,{0,{"B",1},0}},0,0,0,0,0}"#.replace("TARGET", id);
     rows.insert(

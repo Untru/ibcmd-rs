@@ -3275,7 +3275,7 @@ pub fn export_cf_update_to_source(
 
     // Supplier files are named by a separate list. A subset can omit either
     // side of the join and cannot account for a rename or a changed body.
-    if entries.iter().any(|(name, _)| {
+    if changed.iter().any(|name| {
         name.split_once('.').is_some_and(|(owner, id)| {
             is_uuid_like_ascii(owner.as_bytes()) && is_uuid_like_ascii(id.as_bytes())
         })
@@ -4282,6 +4282,13 @@ fn dump_table_rows_with_options_mode(
         &template_refs,
         &subsystem_refs,
     );
+    // The reduced image contains only changed bodies. Resolve the list
+    // through its actual route, since unrelated objects can also own .4.
+    if matches!(source, SourceOrigin::CfUpdate(_))
+        && !source_assets::parent_configuration_list_ids(&source_assets).is_empty()
+    {
+        return Err(FullCfExportRequired("a supplier list changed").into());
+    }
     let source_asset_diagnostics = build_form_owner_resolution_diagnostics_from_texts(
         metadata_texts,
         verified_cf.map(|verified| &verified.common_forms),
