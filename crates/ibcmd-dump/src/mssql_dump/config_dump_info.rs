@@ -1324,6 +1324,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queue_children_take_their_native_roles_from_the_enclosing_collection() {
+        use ibcmd_format_schema::queue;
+
+        let owner = "10000000-0000-4000-8000-000000000001";
+        let attribute = "10000000-0000-4000-8000-000000000002";
+        let dimension = "10000000-0000-4000-8000-000000000003";
+        let header = |id: &str, name: &str| {
+            format!(
+                r#"{{4,{{1,0,{id}}},"{name}",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0,0,3}}"#
+            )
+        };
+        let collection = |class: &str, child: &str| {
+            format!(r#"{{{class},1,{{{{0,{{2,{child},{{"Pattern",{{"S"}}}}}}}},0}}}}"#)
+        };
+        let inventory = |dimensions: String| {
+            let attributes = collection(
+                queue::ATTRIBUTES_COLLECTION_CLASS,
+                &header(attribute, "Body"),
+            );
+            let rows = [MetadataTextRow {
+                file_name: owner.to_owned(),
+                text: format!("{{1,{{0}},2,{attributes},{dimensions}}}"),
+                object_code: None,
+                header: parse_metadata_header_from_text(&header(owner, "Orders"), owner),
+                kind: Some(queue::KIND.to_owned()),
+                folder: None,
+            }];
+            let refs = build_metadata_object_reference_index_from_texts(&rows);
+            build_config_dump_children(
+                &rows,
+                &refs,
+                &refs,
+                &BTreeSet::from([owner]),
+                &BTreeSet::new(),
+                None,
+                ConfigDumpInfoPartialInventoryPolicy::Fail,
+            )
+        };
+        let channel = header(dimension, "Channel");
+        let children = inventory(collection(queue::DIMENSIONS_COLLECTION_CLASS, &channel))
+            .unwrap()
+            .unwrap();
+        assert_eq!(children[owner][attribute], "Queue.Orders.Attribute.Body");
+        assert_eq!(children[owner][dimension], "Queue.Orders.Dimension.Channel");
+
+        // A command-like wrapper in an unknown collection is still unproved.
+        let error = inventory(format!(
+            "{{10000000-0000-4000-8000-000000000004,1,{{9,{channel}}}}}"
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains(dimension));
+    }
+
+    #[test]
     fn eds_dimension_inventory_reuses_only_the_current_tree_and_omits_builtin_fields() {
         const DIMENSION: &str = "79581bb0-b72d-43bb-b988-8f45c602139a";
         const FIELD: &str = "14f0fede-eb01-4d95-926e-81ae880d946d";

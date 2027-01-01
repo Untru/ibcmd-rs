@@ -11476,6 +11476,10 @@ fn nested_command_headers_for_owner_from_text(
     text: &str,
     owner_uuid: &str,
 ) -> Vec<MetadataHeader> {
+    // Queue has no commands. A revision alone cannot override its collection roles.
+    if owner_kind == ibcmd_format_schema::queue::KIND {
+        return Vec::new();
+    }
     nested_headers_with_offsets_from_text(text, owner_uuid, |marker_start| {
         // A command entry comes in two shapes. The long one wraps its payload
         // in `{9, …}` and its header in `{3, …}`; the short one uses `{8, …}`

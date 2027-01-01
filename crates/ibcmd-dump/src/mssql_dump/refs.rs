@@ -37,7 +37,7 @@ use super::{
 use ibcmd_format_schema::configuration_root::{
     ROOT_ENVELOPE_TAG, ROOT_NON_SECTION_FIELDS, ROOT_SECTIONS, root_class_kind,
 };
-use ibcmd_format_schema::{basic_db_object as db, catalog, constant, enum_object};
+use ibcmd_format_schema::{basic_db_object as db, catalog, constant, enum_object, queue};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 #[allow(dead_code)]
@@ -2037,6 +2037,21 @@ pub(super) fn standalone_child_reference(
     form_refs: &BTreeMap<String, FormSourceReference>,
     template_refs: &BTreeMap<String, TemplateSourceReference>,
 ) -> Option<String> {
+    if owner_kind == queue::KIND {
+        // Both inline kinds share the same wrapper. Only the collection
+        // identifies the role in native 2.22 ConfigDumpInfo.
+        let collection = queue::COLLECTIONS.iter().find(|collection| {
+            is_offset_inside_any_list_marker(
+                text,
+                marker_start,
+                &[&format!("{{{},", collection.class_uuid)],
+            )
+        })?;
+        return Some(format!(
+            "{owner_kind}.{owner_name}.{}.{}",
+            collection.xml_tag, child.name
+        ));
+    }
     if let Some(reference) = form_refs
         .get(&child.uuid)
         .and_then(form_source_reference_name)
