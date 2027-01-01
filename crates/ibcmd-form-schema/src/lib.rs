@@ -4992,7 +4992,11 @@ impl FormFieldSchema {
         match wrapper {
             "37" if Self::has_common_header(tag) => Some(Self::SHORTCUT + offset),
             "31" if tag == "Button" => Some(Self::BUTTON_SHORTCUT + offset),
-            "22" if Self::header_shortcut(tag) || tag == "ContextMenu" => {
+            // Page and UsualGroup order their XML through their own property
+            // lists. Neither should also emit the common header shortcut.
+            "22" if Self::header_shortcut(tag)
+                || matches!(tag, "ContextMenu" | "Page" | "UsualGroup") =>
+            {
                 Some(Self::GROUP_SHORTCUT)
             }
             _ => None,

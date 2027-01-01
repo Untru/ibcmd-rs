@@ -83,6 +83,14 @@ fn a_stored_code_requires_its_own_element_or_attribute() {
             ..
         })
     ));
+    let shortcut = vec![("Shortcut", measured_slots::Value::Required)];
+    assert!(matches!(
+        measured_slots::verify("<ContextMenu/>", "ContextMenu", &shortcut, 1),
+        Err(FormSchemaWriteError::UnwrittenControlProperty {
+            property: "Shortcut",
+            ..
+        })
+    ));
     fields[55] = "0";
     fields[39] = "{6,16,9,1,1,99}";
     checks.clear();

@@ -1264,7 +1264,9 @@ fn common_shortcut_survives_field_group_and_button_headers() -> Result<()> {
         "Popup",
         "ColumnGroup",
         "Button",
+        "Page",
         "Pages",
+        "UsualGroup",
     ] {
         let shortcut = "<Shortcut>F9</Shortcut>";
         let source = form(tag, "Shortcut", shortcut);

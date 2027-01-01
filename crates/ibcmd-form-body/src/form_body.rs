@@ -28,6 +28,7 @@ mod measured_order {
                 .read_event()
                 .map_err(|_| FormSchemaWriteError::InvalidControlXml)?;
             match &event {
+                Event::Empty(_) if depth == 0 => return Ok(children),
                 Event::Start(e) | Event::Empty(e) => {
                     if depth == 1 {
                         let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
