@@ -448,6 +448,7 @@ pub(crate) fn export_extension_incremental(
     config: &super::ConnectionConfig,
     args: &InfobaseConfigExportArgs,
     extension: &str,
+    lock: Option<&ibcmd_dump::mssql_dump::ExportLock>,
 ) -> Result<super::InfobaseConfigExportReport> {
     use crate::mssql_dump::incremental::{
         CONFIG_DUMP_INFO, IncrementalExportSummary, NativeFullExportRequired, SyncPublication,
@@ -460,6 +461,12 @@ pub(crate) fn export_extension_incremental(
         std::env::current_dir()?.join(&args.output_dir)
     };
     validate_unlinked_path(&root)?;
+    let _acquired = if let Some(lock) = lock {
+        lock.check(&root)?;
+        None
+    } else {
+        ibcmd_dump::mssql_dump::ExportLock::existing(&root)?
+    };
     let base_path = if args.sync {
         SyncPublication::recover_completed(&root)?;
         root.join(CONFIG_DUMP_INFO)

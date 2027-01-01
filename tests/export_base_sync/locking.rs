@@ -1,0 +1,65 @@
+//! Hold the destination in another process through an interrupted publication.
+use super::{base_arg, common, dump, fixture, rows_of, run_dump};
+use std::{ffi::OsStr, fs, path::PathBuf, process::Command};
+
+#[test]
+fn competing_exports_refuse_before_sync_recovery() {
+    const CHILD: &str = "IBCMD_TEST_EXPORT_LOCK_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(path);
+        let out = root.join("tree");
+        let rows = root.join("rows");
+        let before = common::files(&out);
+        let _lock = ibcmd_dump::mssql_dump::ExportLock::acquire(&out).unwrap();
+        let info = out.join("ConfigDumpInfo.xml");
+        for flags in [
+            vec![OsStr::new("--sync")],
+            vec![OsStr::new("--overwrite")],
+            base_arg(&info),
+        ] {
+            let run = run_dump(&rows, &out.join("."), &flags);
+            let error = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success(), "{flags:?}");
+            assert!(error.contains("another export"), "{error}");
+            assert_eq!(common::files(&out), before);
+        }
+        let cf = fixture("eds-matrix/configuration.cf");
+        let run = common::export(&cf, &out);
+        assert!(!run.status.success(), "{run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("another export"));
+        assert_eq!(common::files(&out), before);
+        // Bypass Drop to exercise process-exit release.
+        std::process::exit(73);
+    }
+
+    let root = common::Scratch::new("sync-writers");
+    let rows = root.join("rows");
+    let out = root.join("tree");
+    rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
+    dump(&rows, &out, &[]);
+    let pending = out.join(".ibcmd-sync-pending.json");
+    let inventory = fs::read_to_string(out.join("ConfigDumpInfo.xml")).unwrap();
+    let backup = serde_json::json!({"inventory": inventory, "variants": {}});
+    fs::write(&pending, backup.to_string()).unwrap();
+    let before = common::files(&out);
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "export_base_sync::locking::competing_exports_refuse_before_sync_recovery",
+            "--nocapture",
+        ])
+        .env(CHILD, &*root)
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(73), "{child:?}");
+    assert_eq!(common::files(&out), before);
+
+    let stage = ibcmd_dump::overwrite::Overwrite::prepare(&out).unwrap();
+    let run = run_dump(&rows, &out, &["--sync".as_ref()]);
+    assert!(!run.status.success(), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("another export"));
+    drop(stage);
+    assert_eq!(common::files(&out), before);
+    dump(&rows, &out, &["--sync".as_ref()]);
+    assert!(!pending.exists());
+}

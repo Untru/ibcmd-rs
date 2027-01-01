@@ -51,6 +51,11 @@ pub struct MssqlExtensionDumpEntry {
 }
 
 pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDumpReport> {
+    let _lock = if args.overwrite {
+        ibcmd_dump::mssql_dump::ExportLock::existing(&args.output_dir)?
+    } else {
+        None
+    };
     let registry = list_extensions(&MssqlExtensionListArgs {
         sqlcmd: args.sqlcmd.clone(),
         server: args.server.clone(),

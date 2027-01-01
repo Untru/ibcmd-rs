@@ -9,6 +9,7 @@
 
 use crate::common;
 
+mod locking;
 pub(super) mod properties;
 
 use std::{

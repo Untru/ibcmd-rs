@@ -437,18 +437,20 @@ pub fn save_config(args: &InfobaseConfigSaveArgs) -> Result<InfobaseConfigSaveRe
 }
 
 pub fn export_config(args: &InfobaseConfigExportArgs) -> Result<InfobaseConfigExportReport> {
-    export_config_policy(args, false)
+    export_config_policy(args, false, None)
 }
 
 pub(crate) fn export_config_native(
     args: &InfobaseConfigExportArgs,
+    lock: Option<&ibcmd_dump::mssql_dump::ExportLock>,
 ) -> Result<InfobaseConfigExportReport> {
-    export_config_policy(args, true)
+    export_config_policy(args, true, lock)
 }
 
 fn export_config_policy(
     args: &InfobaseConfigExportArgs,
     native_versions: bool,
+    lock: Option<&ibcmd_dump::mssql_dump::ExportLock>,
 ) -> Result<InfobaseConfigExportReport> {
     if args.chart_series_names != crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored
         && (args.base.is_some() || args.sync || args.extension.is_some())
@@ -457,13 +459,22 @@ fn export_config_policy(
             "--chart-series-names=russian|english requires a full configuration export without --base, --sync or --extension"
         );
     }
+    // Exclude a competing writer before platform probing can read a snapshot.
+    let needs_lock =
+        args.sync || args.base.is_some() || (args.overwrite && args.extension.is_none());
+    let acquired = if needs_lock && lock.is_none() {
+        ibcmd_dump::mssql_dump::ExportLock::existing(&args.output_dir)?
+    } else {
+        None
+    };
+    let lock = lock.or(acquired.as_ref());
     let config = resolve_connection(args.connection())?;
     if config.postgres()?.is_none() && config.file_infobase.is_none() {
         ensure_mssql(&config.dbms)?;
     }
     if let Some(extension) = args.extension.as_deref() {
         if args.base.is_some() || args.sync {
-            return export_commands::export_extension_incremental(&config, args, extension);
+            return export_commands::export_extension_incremental(&config, args, extension, lock);
         }
         return export_extension_report(
             &config,
@@ -487,6 +498,7 @@ fn export_config_policy(
         args.sync,
         native_versions,
         args.chart_series_names,
+        lock,
     )
 }
 
@@ -518,6 +530,7 @@ pub(crate) fn export_config_report(
         sync,
         false,
         crate::mssql_dump::MoxelChartSeriesAutomaticName::Stored,
+        None,
     )
 }
 
@@ -535,6 +548,7 @@ fn export_config_report_policy(
     sync: bool,
     native_versions: bool,
     chart_series_names: crate::mssql_dump::MoxelChartSeriesAutomaticName,
+    lock: Option<&ibcmd_dump::mssql_dump::ExportLock>,
 ) -> Result<InfobaseConfigExportReport> {
     let postgres_snapshot = config
         .postgres_snapshot
@@ -578,12 +592,13 @@ fn export_config_report_policy(
     // The offline rows and storage views used by the dump are process-wide.
     // Use the same owner as stored_objects and standalone CF operations.
     let dump = ibcmd_cancel::exclusive(|| {
-        crate::mssql_dump::dump_config_with(
+        crate::mssql_dump::dump_config_with_lock(
             &dump_args,
             crate::mssql_dump::DumpHooks {
                 native_versions,
                 ..Default::default()
             },
+            lock,
         )
     })?;
 
@@ -2230,6 +2245,22 @@ mod tests {
     }
 
     #[test]
+    fn busy_sync_refuses_main_and_extension_before_connection_resolution() {
+        let out = crate::test_scratch::TestScratch::new("busy-sync");
+        let _lock = ibcmd_dump::mssql_dump::ExportLock::acquire(&out).unwrap();
+        let mut args = export_args("unused");
+        args.output_dir = out.to_path_buf();
+        args.dbms = Some("unreachable-invalid-dbms".into());
+        args.sync = true;
+        for extension in [None, Some("Example".to_owned())] {
+            args.extension = extension;
+            let error = export_config_native(&args, None).unwrap_err();
+            assert!(format!("{error:#}").contains("another export"), "{error:#}");
+            assert_eq!(fs::read_dir(&args.output_dir).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn platform_probe_preserves_output_until_the_file_inventory_is_checked() {
         let scratch = crate::test_scratch::TestScratch::new("file-export-inventory");
         let mut args = tiny_export_args(&scratch);
@@ -2288,7 +2319,7 @@ mod tests {
         let worker = thread::spawn(move || {
             started_tx.send(()).unwrap();
             let result = match action_owned.as_str() {
-                "export" => super::export_config_native(&args).map(|_| ()),
+                "export" => super::export_config_native(&args, None).map(|_| ()),
                 "info" => super::export_commands::info(&args).map(|_| ()),
                 "objects" => {
                     super::export_commands::objects(&args, &["Configuration".to_owned()], false)
@@ -2421,7 +2452,7 @@ mod tests {
             fs::write(args.output_dir.join("README.md"), b"keep user bytes").unwrap();
         }
         let before = tree(&args.output_dir);
-        let result = super::export_config_native(&args);
+        let result = super::export_config_native(&args, None);
         let error = result.expect_err("native export must refuse a stale-preflight selection");
         assert!(
             error

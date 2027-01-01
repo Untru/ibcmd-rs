@@ -1144,6 +1144,103 @@ struct MssqlDumpRowManifest {
     native_source_asset_omitted: bool,
 }
 
+#[doc(hidden)]
+pub use export_lock::ExportLock;
+
+mod export_lock {
+    //! One writer per destination, including the inventory recovery before selection.
+    //! The scratch lock belongs to a single stage and cannot serialize two scans.
+
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result, ensure};
+
+    #[cfg(not(windows))]
+    type Handle = fs::File;
+    #[cfg(windows)]
+    type Handle = std::os::windows::io::OwnedHandle;
+
+    /// The OS releases the handle on process exit. No entry in the tree or write
+    /// permission on its parent is needed.
+    pub struct ExportLock {
+        pub(crate) root: PathBuf,
+        _handle: Handle,
+    }
+
+    impl ExportLock {
+        pub fn acquire(output: &Path) -> Result<Self> {
+            let root = fs::canonicalize(output)?;
+            ensure!(
+                root.is_dir(),
+                "output path exists and is not a directory: {}",
+                output.display()
+            );
+            let handle = lock_directory(&root)
+                .with_context(|| format!("cannot lock export directory {}", output.display()))?
+                .with_context(|| {
+                    format!("another export is already running in {}", output.display())
+                })?;
+            Ok(Self {
+                root,
+                _handle: handle,
+            })
+        }
+
+        /// Do not create an output just to probe the platform or validate a base.
+        pub fn existing(output: &Path) -> Result<Option<Self>> {
+            if output.try_exists()? {
+                Self::acquire(output).map(Some)
+            } else {
+                Ok(None)
+            }
+        }
+
+        pub fn check(&self, output: &Path) -> Result<()> {
+            ensure!(
+                fs::canonicalize(output)? == self.root,
+                "export destination changed while locked: {}",
+                output.display()
+            );
+            Ok(())
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn lock_directory(root: &Path) -> std::io::Result<Option<Handle>> {
+        let file = fs::File::open(root)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    // LockFileEx cannot lock a directory. Atomically create a named kernel object
+    // and hold its handle for the run. No thread ownership or wait is involved.
+    #[cfg(windows)]
+    fn lock_directory(root: &Path) -> std::io::Result<Option<Handle>> {
+        use sha2::{Digest, Sha256};
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
+        let name: Vec<_> = format!("Global\\ibcmd-export-{key:x}\0")
+            .encode_utf16()
+            .collect();
+        // SAFETY: the name is NUL-terminated, attributes are default and the
+        // non-inheritable handle is transferred exactly once to OwnedHandle.
+        let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let status = unsafe { GetLastError() };
+        let handle = unsafe { Handle::from_raw_handle(raw) };
+        Ok((status != ERROR_ALREADY_EXISTS).then_some(handle))
+    }
+}
+
 /// The export with no hooks. It has no reader of the stored objects, so it
 /// refuses `--object`; the command line runs `crate::stored_objects`'
 /// `dump_config`, which gives the export that reader.
@@ -1638,7 +1735,17 @@ pub fn dump_config_with(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, DescriptorScope::Export)
+    dump_config_with_lock(args, hooks, None)
+}
+
+/// Carry a destination lock taken before platform probing into the exporter.
+#[doc(hidden)]
+pub fn dump_config_with_lock(
+    args: &MssqlDumpConfigArgs,
+    hooks: DumpHooks,
+    lock: Option<&ExportLock>,
+) -> Result<MssqlDumpConfigReport> {
+    dump_config_with_options(args, hooks, DescriptorScope::Export, lock)
 }
 
 /// Validate an editor's selected map using the model exporter.
@@ -1647,7 +1754,7 @@ pub fn dump_config_with_selected_validation(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, DescriptorScope::Validate(None))
+    dump_config_with_options(args, hooks, DescriptorScope::Validate(None), None)
 }
 
 /// Point reads validate only the descriptor actually returned, on the same raw
@@ -1658,7 +1765,7 @@ pub fn dump_config_with_descriptor_validation(
     hooks: DumpHooks,
     path: &str,
 ) -> Result<MssqlDumpConfigReport> {
-    dump_config_with_options(args, hooks, DescriptorScope::Validate(Some(path)))
+    dump_config_with_options(args, hooks, DescriptorScope::Validate(Some(path)), None)
 }
 
 #[derive(Clone, Copy)]
@@ -1671,6 +1778,7 @@ fn dump_config_with_options(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
     scope: DescriptorScope<'_>,
+    lock: Option<&ExportLock>,
 ) -> Result<MssqlDumpConfigReport> {
     if args.chart_series_names != MoxelChartSeriesAutomaticName::Stored
         && (args.base.is_some() || args.sync)
@@ -1697,6 +1805,18 @@ fn dump_config_with_options(
             args.output_dir.display()
         );
     }
+    // Recovery may remove a completed sync marker, even for a --base patch.
+    // Exclude other writers before opening the journal or reading any rows.
+    let needs_lock = hooks.sink.is_none() && (args.sync || args.overwrite || args.base.is_some());
+    let acquired = if needs_lock && lock.is_none() {
+        ExportLock::existing(&args.output_dir)?
+    } else {
+        None
+    };
+    let destination = lock.or(acquired.as_ref());
+    if let Some(lock) = destination {
+        lock.check(&args.output_dir)?;
+    }
     if args.overwrite && hooks.sink.is_none() {
         ibcmd_xml::source_tree::check_overwrite(&args.output_dir)?;
     }
@@ -1713,7 +1833,7 @@ fn dump_config_with_options(
         &args.database,
         args.runtime_journal.as_deref(),
     )?;
-    match dump_config_inner(args, hooks, scope) {
+    match dump_config_inner(args, hooks, scope, destination) {
         Ok(report) => {
             subprocess_journal.finish_passed()?;
             Ok(report)
@@ -1831,6 +1951,7 @@ fn dump_config_inner(
     args: &MssqlDumpConfigArgs,
     hooks: DumpHooks,
     scope: DescriptorScope<'_>,
+    destination: Option<&ExportLock>,
 ) -> Result<MssqlDumpConfigReport> {
     let needs_stage = || -> Result<bool> {
         Ok(hooks.sink.is_none()
@@ -1934,6 +2055,15 @@ fn dump_config_inner(
     // Into a sink nothing is written: the output folder only names the files.
     let to_disk = hooks.sink.is_none();
     let write_binary_rows = to_disk && args.write_binary_rows && !args.no_binary_rows;
+    // For a new tree, wait until the source is readable. Take the lock
+    // before the first inventory lookup, including a concurrently created tree.
+    let created = if to_disk && destination.is_none() && (args.sync || args.overwrite) {
+        incremental::prepare_output_dir(&args.output_dir)?;
+        Some(ExportLock::acquire(&args.output_dir)?)
+    } else {
+        None
+    };
+    let destination = destination.or(created.as_ref());
     // `--base`/`--sync` (#362), read before anything is written: the base may
     // be the folder's own ConfigDumpInfo.xml.
     let incremental =
@@ -2028,7 +2158,9 @@ fn dump_config_inner(
         if collect_manifest && diagnostics.is_none() {
             diagnostics = Some(CandidateDirectory::reserve(&args.output_dir)?);
         }
-        Some(crate::overwrite::Overwrite::prepare(&args.output_dir)?)
+        Some(crate::overwrite::Overwrite::prepare_locked(
+            destination.context("missing overwrite lock")?,
+        )?)
     } else {
         None
     };

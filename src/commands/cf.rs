@@ -1498,6 +1498,18 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("invalid storage profile `{}`: {source}", args.profile),
         )
     })?;
+    let destination = if args.overwrite && !args.update {
+        ibcmd_dump::mssql_dump::ExportLock::existing(&args.output_dir).map_err(|error| {
+            export_failure(
+                &args,
+                profile.clone(),
+                "export_failed",
+                format!("{error:#}"),
+            )
+        })?
+    } else {
+        None
+    };
     let limits = input_limits(&args.input)
         .map_err(|message| export_failure(&args, profile.clone(), "open_failed", message))?;
     let source = File::open(&args.input).map_err(|source| {
@@ -1683,7 +1695,11 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         None
     } else if !args.update && args.overwrite {
         fs::create_dir_all(&args.output_dir).map_err(|e| export_error(e.into()))?;
-        Some(Overwrite::prepare(&args.output_dir).map_err(export_error)?)
+        let stage = match destination {
+            Some(lock) => Overwrite::prepare_with_lock(&args.output_dir, lock),
+            None => Overwrite::prepare(&args.output_dir),
+        };
+        Some(stage.map_err(export_error)?)
     } else {
         let skipped = if args.update {
             skipped

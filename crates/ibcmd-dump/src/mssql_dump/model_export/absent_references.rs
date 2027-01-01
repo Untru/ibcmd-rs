@@ -3306,7 +3306,12 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
         let missing = format!("{OTHER}.1c");
         let partial = with_nil_tail(&rows, &missing)?;
         let error = dump_config_with(&sync, stream_hooks(partial)).expect_err("incomplete sync");
-        assert!(format!("{error:#}").contains(&missing), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains(&missing), "{message}");
+        assert!(
+            message.contains("full export into an empty directory"),
+            "{message}"
+        );
         assert_eq!(std::fs::read(&index)?, before);
         assert_eq!(std::fs::read_to_string(sync.output_dir.join(path))?, xml);
 

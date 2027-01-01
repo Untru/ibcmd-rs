@@ -882,6 +882,20 @@ fn run_export(mut request: ExportRequest) -> i32 {
     } else {
         EXPORT
     };
+    // An ordinary failure report can itself target the busy export. Take
+    // the lock before any report and keep it through the last report write.
+    let output = Path::new(&request.path);
+    let lock = if (request.sync || request.base.is_some()) && output.is_dir() {
+        match ibcmd_dump::mssql_dump::ExportLock::acquire(output) {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                operation.start();
+                return operation.fail_with(&format!("{error:#}"), None);
+            }
+        }
+    } else {
+        None
+    };
     // Report custody is admitted before password handling, DB access or any
     // failure report can materialize/overwrite an extension source tree.
     let report = match OutputReport::prepare(
@@ -977,7 +991,7 @@ fn run_export(mut request: ExportRequest) -> i32 {
             Err(error) => return report.fail(operation, &format!("{error:#}")),
         }
     }
-    match crate::infobase::export_config_native(&args) {
+    match crate::infobase::export_config_native(&args, lock.as_ref()) {
         Ok(value) => {
             if let Some(summary) = &value.incremental {
                 if let Some(reason) = &summary.reason {
