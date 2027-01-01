@@ -4674,6 +4674,7 @@ fn dump_table_rows_with_options_mode(
                 .cloned()
                 .collect();
             let legacy = model_export::LegacyNames {
+                include_config_save: false,
                 orphans: &orphans,
                 object_refs: &object_refs,
                 type_index: &type_index,
@@ -6658,6 +6659,7 @@ fn dump_table_rows_streamed(
         // The legacy indexes fill in only while some kind's rows cannot
         // name themselves yet.
         let legacy = model_export::LegacyNames {
+            include_config_save,
             orphans: &orphans,
             object_refs: &object_refs,
             type_index: &type_index,

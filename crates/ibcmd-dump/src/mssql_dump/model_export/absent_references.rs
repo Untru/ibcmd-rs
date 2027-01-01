@@ -3016,6 +3016,149 @@ fn saved_reference_to_a_removed_current_descriptor_uses_its_uuid() -> Result<()>
     Ok(())
 }
 
+fn detached_catalog(profile: ProfileId) -> Result<ConfigRow> {
+    let mut owner = object(Kind::Catalog, profile, OTHER, "Targets")?;
+    owner.set_generated_type("Ref", TYPE, LIVE);
+    let mut attribute = object(Kind::CatalogAttribute, profile, GONE, "OldField")?;
+    attribute.set(
+        basic_feature::F_TYPE,
+        IrValue::TypePattern(parse_row(br#"{"Pattern",{"N",10,0,0}}"#)?),
+    );
+    owner.children.push(attribute);
+    let tree = encode_db_object_row(
+        &owner,
+        db_wire_spec(Kind::Catalog).unwrap(),
+        profile,
+        DbWriteCompat::Modern8_3_27,
+        &MapResolver::default(),
+    )?;
+    Ok(descriptor_row(OTHER.into(), &tree))
+}
+
+#[test]
+fn saved_filter_and_subsystem_keep_detached_type_and_attribute_ids() -> Result<()> {
+    use ibcmd_format_schema::filter_criterion;
+    use ibcmd_ir::brace_codec::encode_filter_criterion_row;
+
+    let _engine = ibcmd_cancel::engine();
+    let (version, profile) = DIALECTS[0];
+    let current = snapshot(&[
+        configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?,
+        subsystem(profile, &[])?,
+        detached_catalog(profile)?,
+    ])?;
+    let mut filter = object(Kind::FilterCriterion, profile, COMMON, "Search")?;
+    let pattern = format!(r##"{{"Pattern",{{"#",{TYPE}}}}}"##);
+    filter.set(
+        filter_criterion::F_TYPE,
+        IrValue::TypePattern(parse_row(pattern.as_bytes())?),
+    );
+    let tree = encode_filter_criterion_row(&filter, profile, &MapResolver::default())?;
+    let saved = snapshot(&[
+        configuration(
+            version,
+            &[
+                ("Subsystem", "Root", SUBSYSTEM),
+                ("FilterCriterion", "Search", COMMON),
+            ],
+        )?,
+        subsystem(profile, &[GONE])?,
+        descriptor_row(COMMON.into(), &tree),
+    ])?;
+    let out = TestScratch::new("saved-member-ids");
+    export_with_saved_descriptors(&out, version, &current, &saved)?;
+    let xml = std::fs::read_to_string(out.join("FilterCriteria/Search.xml"))?;
+    assert!(
+        xml.contains(&format!("<v8:TypeId>{TYPE}</v8:TypeId>")),
+        "{xml}"
+    );
+    let xml = std::fs::read_to_string(out.join("Subsystems/Root.xml"))?;
+    assert!(xml.contains(&raw_member(GONE)), "{xml}");
+    Ok(())
+}
+
+fn merged_catalog_model(
+    version: InfobaseConfigSourceVersion,
+    rows: &[ConfigRow],
+) -> Result<ModelExport> {
+    let (audit, inputs) = audit_for_model(rows, true);
+    let plan = ModelPlan::from_inputs(rows, &audit.rows, version, false, inputs);
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    assert!(orphans.contains_row(OTHER));
+    let legacy = LegacyNames {
+        include_config_save: true,
+        orphans: &orphans,
+        object_refs: &BTreeMap::new(),
+        type_index: &BTreeMap::new(),
+        form_refs: &BTreeMap::new(),
+        template_refs: &BTreeMap::new(),
+    };
+    ModelExport::build(plan, rows, &audit.rows, &[], Some(&legacy), None, None)
+}
+
+#[test]
+fn incomplete_live_name_pass_cannot_prove_detached_members_absent() -> Result<()> {
+    let (version, profile) = DIALECTS[0];
+    // A missing leaf does not invalidate ownership of the stored descriptors.
+    let rows = [
+        configuration(version, &[("Role", "Missing", COMMON)])?,
+        detached_catalog(profile)?,
+    ];
+    let model = merged_catalog_model(version, &rows)?;
+    let names = model.names();
+    assert_eq!(names.absent_object(OTHER), Some(true));
+    assert_eq!(names.absent_object(GONE), None);
+    assert!(!names.absent_type(TYPE));
+    Ok(())
+}
+
+#[test]
+fn merged_roster_proves_only_decoded_detached_members() -> Result<()> {
+    let (version, profile) = DIALECTS[0];
+    let items = catalog(profile, TYPE, NIL)?;
+    let current = vec![
+        configuration(version, &[("Catalog", "Targets", OTHER)])?,
+        detached_catalog(profile)?,
+    ];
+    let saved = vec![
+        configuration(version, &[("Catalog", "Items", CATALOG)])?,
+        items.clone(),
+    ];
+    let rows = saved_index_rows(current, saved);
+    let model = merged_catalog_model(version, &rows)?;
+    let names = model.names();
+    assert!(names.absent_type(TYPE));
+    assert_eq!(names.absent_object(GONE), Some(true));
+    assert!(!names.absent_type(OTHER));
+    assert!(!names.absent_type(GONE));
+    assert!(!names.absent_type(LIVE));
+    assert!(names.known_object(ATTRIBUTE));
+    let mut shared = names.clone();
+    shared.insert_name(GONE, "Catalog.Items.Attribute.Shared");
+    shared.insert_type(TYPE, "CatalogRef.Items");
+    assert_eq!(shared.absent_object(GONE), Some(false));
+    assert!(!shared.absent_type(TYPE));
+
+    let texts = build_metadata_text_rows(&rows);
+    let row = texts.iter().find(|row| row.file_name == CATALOG).unwrap();
+    let exported = model.export_row(row, &items.binary_bytes()?).unwrap()?;
+    let xml = String::from_utf8(exported.xml)?;
+    assert_catalog_pairs(
+        &xml,
+        profile,
+        &DescriptorContext::standalone(version.as_str()),
+        TYPE,
+        NIL,
+    )?;
+    let out = TestScratch::new("full-member-ids");
+    dump_full_rows(&out, rows, version)?;
+    assert_eq!(
+        xml,
+        std::fs::read_to_string(out.join("Catalogs/Items.xml"))?
+    );
+    Ok(())
+}
+
 #[test]
 fn include_config_save_warns_for_each_skipped_descriptor_without_a_checkpoint() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
