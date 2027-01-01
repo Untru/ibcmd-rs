@@ -4192,17 +4192,7 @@ fn dump_table_rows_with_options_mode(
         }
         manifests.push(dumped.manifest);
     }
-    if !model_fallbacks.is_empty() {
-        let failures = model_fallbacks
-            .into_iter()
-            .map(|(name, reason)| format!("{name}: {reason}"))
-            .collect::<Vec<_>>();
-        bail!(
-            "metadata model refused {} descriptor rows:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
+    model_export::check_fallbacks(model_fallbacks)?;
     if let Some(extension) = extension::active() {
         for (file_name, diagnostic) in &metadata_extraction_diagnostics {
             extension.note_diagnostic(file_name, extension::describe_diagnostic(diagnostic));
@@ -6093,6 +6083,7 @@ fn dump_table_rows_streamed(
         convert_file_names.remove(configuration_rows::ROOT);
         convert_file_names.remove(configuration_rows::VERSION);
     }
+    let fail_on_model_fallback = model_writer_enabled && model_export::fail_on_fallback();
     if model_writer_enabled && let Some(model) = &mut model {
         if inventory_scope == RootMetadataInventoryScope::Scoped && extension::active().is_none() {
             model.validate_references_with(&convert_file_names, |error| {
@@ -6104,13 +6095,20 @@ fn dump_table_rows_streamed(
             model.validate_reference_publication(&convert_file_names)?;
         }
         validate_selected_fields(model, &field_rows, &convert_file_names)?;
-        model
-            .prepare_configuration(
-                &convert_file_names,
-                &metadata_rows,
-                &metadata_texts_by_file_name,
-            )
-            .context(CONFIGURATION_NOT_WRITTEN)?;
+        if let Err(error) = model.prepare_configuration(
+            &convert_file_names,
+            &metadata_rows,
+            &metadata_texts_by_file_name,
+        ) {
+            let error = error.context(CONFIGURATION_NOT_WRITTEN);
+            if fail_on_model_fallback
+                && let Err(refusal) =
+                    model_export::check_fallbacks(model.invalid_values(&convert_file_names))
+            {
+                return Err(error.context(refusal));
+            }
+            return Err(error);
+        }
     }
     let publication = incremental
         .zip(selection.as_ref())
@@ -6150,7 +6148,7 @@ fn dump_table_rows_streamed(
     let context = DumpRowContext {
         asset_names: &asset_names,
         output: &output,
-        fail_on_model_fallback: model_writer_enabled && model_export::fail_on_fallback(),
+        fail_on_model_fallback,
         model_export: model.as_ref().filter(|_| model_writer_enabled),
         eds_export: eds_export.as_ref(),
         output_dir,
@@ -6364,17 +6362,7 @@ fn dump_table_rows_streamed(
         }
         Ok(())
     })?;
-    if !model_fallbacks.is_empty() {
-        let failures = model_fallbacks
-            .into_iter()
-            .map(|(name, reason)| format!("{name}: {reason}"))
-            .collect::<Vec<_>>();
-        bail!(
-            "metadata model refused {} descriptor rows:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
+    model_export::check_fallbacks(model_fallbacks)?;
     // Check this writer's receipt before advancing ConfigDumpInfo or pruning
     // the tree. An unchanged root or an index-only dependency is not an output.
     if let Some(id) = context
