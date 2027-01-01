@@ -1,4 +1,4 @@
-//! One isolated round trip per code, inactive default or structured property.
+//! One isolated probe per code, inactive default or structured property.
 //! Compare the measured element with its native siblings. Generated service
 //! names and the enclosing form's namespace declarations are outside the probe.
 use super::slot_tests::at;
@@ -421,9 +421,31 @@ fn export(parsed: &ParsedFormBodyBlob) -> Result<String> {
     .context("reader refused generated form")
 }
 
-fn round_trip(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -> Result<()> {
+fn check_probe(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -> Result<()> {
     let source = form(tag, name, &element(name, value));
     let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    if tag == "PeriodField" && name == "MinWidth" && value != "0" {
+        // The field codec knows this slot, but the stored body requires zero.
+        // Check the writer before admission and the refusal on both edit paths.
+        check_storage(at(&body, &[1])?, tag, name, value, spec)?;
+        let reason = "PeriodField has an unmeasured property bag";
+        let error = parse_form_body_plain(&body).unwrap_err();
+        anyhow::ensure!(error.to_string().contains(reason), "{error:#}");
+        let base = deflate_raw(body.as_bytes())?;
+        let edit = format!("{FORM}<ReadOnly>true</ReadOnly></Form>");
+        for xml in [edit.as_bytes(), &[]] {
+            let error = pack_form_body_blob_from_form_xml_through(
+                &base,
+                xml,
+                Some(b"// module"),
+                None,
+                None,
+            )
+            .unwrap_err();
+            anyhow::ensure!(error.to_string().contains(reason), "{error:#}");
+        }
+        return Ok(());
+    }
     let parsed = parse_form_body_plain(&body)?;
     let storage = check_storage(&parsed.layout, tag, name, value, spec);
     let xml = export(&parsed)?;
@@ -451,7 +473,7 @@ fn round_trip(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -
 }
 
 #[test]
-fn every_measured_form_slot_round_trips_in_native_order() -> Result<()> {
+fn measured_form_slots_check_storage_and_native_readback() -> Result<()> {
     let data: serde_json::Value = serde_json::from_str(include_str!(
         "../../ibcmd-schema/data/form-oracle-slots-8.3.27.2214.json"
     ))?;
@@ -464,7 +486,7 @@ fn every_measured_form_slot_round_trips_in_native_order() -> Result<()> {
             let spec = form_slots::property(tag, name).unwrap();
             for value in probes(name, spec, raw) {
                 cases += 1;
-                if let Err(error) = round_trip(tag, name, value, spec) {
+                if let Err(error) = check_probe(tag, name, value, spec) {
                     failures.push(format!("{tag}.{name}={value}: {error:#}"));
                 }
             }
@@ -502,7 +524,7 @@ fn bound_group_header_and_period_footer_use_the_declared_attribute() -> Result<(
             wire_mappings: BTreeMap::from([("Rows".to_owned(), vec!["{1,{1}}".to_owned()])]),
             replacement: BTreeMap::new(),
         };
-        round_trip(tag, name, "Rows", &spec)?;
+        check_probe(tag, name, "Rows", &spec)?;
         for bad in [
             element(name, "Missing"),
             element(name, "Rows.Icon"),

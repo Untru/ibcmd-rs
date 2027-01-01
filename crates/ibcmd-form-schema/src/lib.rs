@@ -4804,7 +4804,7 @@ impl FormPeriodFieldSchema {
             && compact(options[Self::EVENTS]) == "{0,1,0}"
             && (compact(options[Self::BORDER]).starts_with("{3,0,")
                 || compact(options[Self::BORDER]).starts_with("{4,0,"))
-            && options[Self::MIN_WIDTH].parse::<u32>().is_ok()
+            && options[Self::MIN_WIDTH] == "0"
     }
 }
 
