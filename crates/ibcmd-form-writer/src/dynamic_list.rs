@@ -1452,7 +1452,7 @@ pub(crate) mod available {
     use ibcmd_metadata_source::MetadataSource;
 
     use super::automatic::{
-        children, extend_common_fields, identifier, object, table_fields_for_search,
+        children, extend_common_fields, identifier, object, table_fields, table_fields_for_search,
     };
     use super::{
         CATALOG, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, FieldMap, ListPath, XmlChildren,
@@ -1626,6 +1626,26 @@ pub(crate) mod available {
         {
             return None;
         }
+        if query.star_with_parameter() {
+            let (kind, name) = reference.split_once('.')?;
+            let [Some(owner)] = query.stars().as_slice() else {
+                return None;
+            };
+            if kind != schema::REGISTER
+                || query.sources().len() != 1
+                || owner != main_alias(query, reference)?
+                || !decl.named.is_empty()
+                || !decl.calculated.is_empty()
+            {
+                return None;
+            }
+            let mut fields = table_fields(xml, kind, name)?;
+            let parameter = query.aliases().first()?;
+            if pseudo_id(parameter).is_some() || !fields.insert(parameter.clone()) {
+                return None;
+            }
+            return Some(fields);
+        }
         if !query.stars().is_empty() {
             return None;
         }
@@ -1737,7 +1757,9 @@ pub(crate) mod available {
         let (fields, group) = if manual {
             let text = scalar(&settings, "QueryText")?;
             let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
-            if query.has_union() && references.iter().any(|(_, path)| path.marker) {
+            if (query.has_union() && references.iter().any(|(_, path)| path.marker))
+                || (query.star_with_parameter() && parameter)
+            {
                 return None;
             }
             let group = if parameter {

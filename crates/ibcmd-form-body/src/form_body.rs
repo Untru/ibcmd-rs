@@ -9664,9 +9664,15 @@ pub struct FormDynamicListQuerySelection {
     has_union: bool,
     parameter_group: Option<bool>,
     section_stars: Vec<(String, String)>,
+    star_with_parameter: bool,
 }
 
 impl FormDynamicListQuerySelection {
+    #[doc(hidden)]
+    pub fn star_with_parameter(&self) -> bool {
+        self.star_with_parameter
+    }
+
     #[doc(hidden)]
     pub fn section_stars(&self) -> &[(String, String)] {
         &self.section_stars
@@ -10336,7 +10342,22 @@ fn parse_form_dynamic_list_query_selection_projected(
         extension,
         ..FormDynamicListQuerySelection::default()
     };
-    for item in split_1c_query_items(&selection_tokens) {
+    let items = split_1c_query_items(&selection_tokens);
+    if selection.named_projection
+        && let [star, parameter] = items.as_slice()
+    {
+        selection.star_with_parameter = matches!(
+            star.as_slice(),
+            [owner, dot, last] if is_1c_query_ident(owner)
+                && FormQueryLexeme::classify(dot).is_member_separator()
+                && last == automatic_list::STAR
+        ) && matches!(
+            parameter.as_slice(),
+            [param, keyword, name] if param.starts_with('&')
+                && is_1c_query_keyword(keyword, Q_AS) && is_1c_query_ident(name)
+        );
+    }
+    for item in items {
         let result = form_query_selection_item_alias(&item);
         let explicit = matches!(
             item.as_slice(),

@@ -403,3 +403,40 @@ fn automatic_search_accounts_for_number_length_and_recorder_fields() {
     assert!(search(&xml.replace("Second", "RecorderPosition")).is_none());
     assert!(search(&xml.replace("RecorderSubordinate", "Unknown")).is_none());
 }
+
+#[test]
+fn independent_register_star_searches_declared_fields_and_a_parameter() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let xml = "<MetaDataObject><InformationRegister><Properties><Name>Rates</Name>\
+               <WriteMode>Independent</WriteMode>\
+               <InformationRegisterPeriodicity>Second</InformationRegisterPeriodicity>\
+               </Properties><ChildObjects><Resource><Properties><Name>Price</Name></Properties>\
+               </Resource></ChildObjects></InformationRegister></MetaDataObject>";
+    let select = |items: &str| {
+        let query = parse(&format!("ВЫБРАТЬ {items} ИЗ РегистрСведений.Rates КАК T"))?;
+        projection(
+            &query,
+            "InformationRegister.Rates",
+            xml,
+            &Declarations::default(),
+        )
+    };
+    let fields = select("T.*, &Flag КАК A").unwrap();
+    assert_eq!(
+        fields,
+        BTreeSet::from(["A", "Period", "Price"].map(String::from))
+    );
+    let paths = ["Rows.Price", "Rows.A"].map(|s| (false, parse_list_path(s, "Rows", &[]).unwrap()));
+    let map = FieldMap::from_query_fields(fields, &paths).unwrap();
+    assert_eq!(map.required_id(&paths[1].1).as_deref(), Some("4"));
+    for other in [
+        "U.*, &Flag КАК A",
+        "T.*, &Flag КАК Price",
+        "T.*, 1 КАК A",
+        "T.*",
+    ] {
+        assert!(select(other).is_none());
+    }
+}
