@@ -43,14 +43,21 @@ fn standard_attribute(name: &str) -> String {
     // The export writes these three differently from the rest, and the
     // 8.3.24 record cannot hold the difference: a row made from a uniform
     // template would read back changed.
-    let (checking, filling, reduction) = match name {
-        "Owner" => ("ShowError", "true", "Deny"),
-        "Parent" => ("DontCheck", "true", "TransformValues"),
-        "Description" => ("ShowError", "false", "TransformValues"),
-        _ => ("DontCheck", "false", "TransformValues"),
+    let (checking, filling) = match name {
+        "Owner" => ("ShowError", "true"),
+        "Parent" => ("DontCheck", "true"),
+        "Description" => ("ShowError", "false"),
+        _ => ("DontCheck", "false"),
+    };
+    // Keep Owner.Deny implicit so the compatibility writer can still
+    // produce revision 56. Native import writes an explicit Deny in 57.
+    let reduction = if name == "Owner" {
+        ""
+    } else {
+        "<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>"
     };
     format!(
-        "<xr:StandardAttribute name=\"{name}\"><xr:LinkByType/><xr:FillChecking>{checking}</xr:FillChecking>         <xr:MultiLine>false</xr:MultiLine><xr:FillFromFillingValue>{filling}</xr:FillFromFillingValue>         <xr:CreateOnInput>Auto</xr:CreateOnInput><xr:TypeReductionMode>{reduction}</xr:TypeReductionMode>         <xr:MaxValue xsi:nil=\"true\"/><xr:ToolTip/><xr:ExtendedEdit>false</xr:ExtendedEdit><xr:Format/>         <xr:ChoiceForm/><xr:QuickChoice>Auto</xr:QuickChoice><xr:ChoiceHistoryOnInput>Auto</xr:ChoiceHistoryOnInput>         <xr:EditFormat/><xr:PasswordMode>false</xr:PasswordMode><xr:DataHistory>Use</xr:DataHistory>         <xr:MarkNegatives>false</xr:MarkNegatives><xr:MinValue xsi:nil=\"true\"/><xr:Synonym/><xr:Comment/>         <xr:FullTextSearch>Use</xr:FullTextSearch><xr:ChoiceParameterLinks/><xr:FillValue xsi:nil=\"true\"/>         <xr:Mask/><xr:ChoiceParameters/></xr:StandardAttribute>"
+        "<xr:StandardAttribute name=\"{name}\"><xr:LinkByType/><xr:FillChecking>{checking}</xr:FillChecking>         <xr:MultiLine>false</xr:MultiLine><xr:FillFromFillingValue>{filling}</xr:FillFromFillingValue>         <xr:CreateOnInput>Auto</xr:CreateOnInput>{reduction}         <xr:MaxValue xsi:nil=\"true\"/><xr:ToolTip/><xr:ExtendedEdit>false</xr:ExtendedEdit><xr:Format/>         <xr:ChoiceForm/><xr:QuickChoice>Auto</xr:QuickChoice><xr:ChoiceHistoryOnInput>Auto</xr:ChoiceHistoryOnInput>         <xr:EditFormat/><xr:PasswordMode>false</xr:PasswordMode><xr:DataHistory>Use</xr:DataHistory>         <xr:MarkNegatives>false</xr:MarkNegatives><xr:MinValue xsi:nil=\"true\"/><xr:Synonym/><xr:Comment/>         <xr:FullTextSearch>Use</xr:FullTextSearch><xr:ChoiceParameterLinks/><xr:FillValue xsi:nil=\"true\"/>         <xr:Mask/><xr:ChoiceParameters/></xr:StandardAttribute>"
     )
 }
 
