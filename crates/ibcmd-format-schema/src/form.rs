@@ -20,6 +20,15 @@ pub const FORM_LOGFORM_NS: &str = "http://v8.1c.ru/8.3/xcf/logform";
 pub const FORM_ROOT_REVISION_8_3: &str = "50";
 pub const FORM_ROOT_REVISION_8_5_1: &str = "59";
 
+/// Imports on 8.5.1.1621 and 8.5.4.2145 wrote revision 59 even in
+/// Version8_3_27. Compatibility can describe an existing row, not a new one.
+pub const fn written_root_revision(profile: ProfileId) -> &'static str {
+    match profile {
+        ProfileId::V8_3_27 => FORM_ROOT_REVISION_8_3,
+        ProfileId::V8_5_1 | ProfileId::V8_5_4 => FORM_ROOT_REVISION_8_5_1,
+    }
+}
+
 /// Canonical class & event UUIDs inside native managed-form bodies.
 pub const FORM_ITEM_CLASS_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
 

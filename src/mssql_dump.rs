@@ -53,7 +53,7 @@ pub(crate) use ibcmd_form_body::form_body::{
 };
 pub(crate) use ibcmd_form_body::normalize_data_composition_schema_template_documents_with_profiles;
 pub(crate) use ibcmd_form_writer::form::load_8_5_1::{
-    down_convert_xml_2_21_form, is_xml_2_21_form, up_convert_primitives_8_5_1_in_place,
+    down_convert_xml_2_21_form, up_convert_primitives_8_5_1_in_place, writes_8_5_layout,
 };
 pub(crate) use ibcmd_moxel::{
     MoxelLineTraceEvent, MoxelLineTraceSink, up_convert_chart_records_8_5_1,

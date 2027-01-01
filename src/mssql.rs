@@ -2413,7 +2413,7 @@ fn metadata_body_bootstrap_rows(
                 };
                 // A form the readiness model cannot read is a blocker of that
                 // form, not a reason to abandon the whole report.
-                let blockers = form_body_base_free_blockers_for_paths(&form_path, &module_path)
+                let blockers = form_body_base_free_blockers_for_paths(&form_path, &module_path, xml)
                     .unwrap_or_else(|error| {
                         vec![format!(
                             "Form body base-free blockers could not be audited: {error:#}"
@@ -2830,8 +2830,12 @@ fn command_interface_bootstrap_row(
     )]
 }
 
-fn form_body_base_free_blocker_reason(form_path: &Path, module_path: &Path) -> Result<String> {
-    let blockers = form_body_base_free_blockers_for_paths(form_path, module_path)?;
+fn form_body_base_free_blocker_reason(
+    form_path: &Path,
+    module_path: &Path,
+    descriptor: &[u8],
+) -> Result<String> {
+    let blockers = form_body_base_free_blockers_for_paths(form_path, module_path, descriptor)?;
     Ok(format!(
         "Form body requires active base blob: {}",
         blockers.join("; ")
@@ -2841,6 +2845,7 @@ fn form_body_base_free_blocker_reason(form_path: &Path, module_path: &Path) -> R
 fn form_body_base_free_blockers_for_paths(
     form_path: &Path,
     module_path: &Path,
+    descriptor: &[u8],
 ) -> Result<Vec<String>> {
     let form_xml = if form_path.exists() {
         fs::read(form_path)
@@ -2848,6 +2853,10 @@ fn form_body_base_free_blockers_for_paths(
     } else {
         Vec::new()
     };
+    let form_xml = ibcmd_form_writer::form::load_8_5_1::form_with_descriptor_version(
+        &form_xml,
+        source_xml_version_from_bytes(descriptor)?.as_deref(),
+    )?;
     let has_module_text = module_path.exists();
     let form_item_asset_files =
         count_form_item_asset_files(&form_path.with_extension("").join("Items"))?;
@@ -7344,13 +7353,6 @@ fn prepare_form_body_row(
             "Config row not found: {body_id}; the form has no valid inherited form reference"
         );
     }
-    // The native writer compiles a Form.xml from the source alone and is the
-    // first choice for every form: every verified load-and-export cycle
-    // (virtual and real, БСП and ERP УХ, 8.3.27 and 8.5) ran it that way, then
-    // behind the opt-in `IBCMD_RS_NATIVE_FORM_WRITER=always`. A form it refuses
-    // falls back to the older paths below. `IBCMD_RS_NATIVE_FORM_WRITER=never`
-    // restores the older order, in which a form with item assets first tries
-    // to keep the target's own row unchanged.
     let native_items_root = form_path.with_file_name("Form").join("Items");
     let edt_stage = source.is_some_and(MetadataSourceContext::uses_edt_form_projection);
     let (inherited_form, adopted_extended) = if let Some(source) =
@@ -7400,17 +7402,42 @@ fn prepare_form_body_row(
             )
         }
     };
-    // Ordinary readback omits callType. Only the source writer constructs
-    // commands and event blocks from FormHandlerSlots for this dialect.
-    // A template would also preserve a hidden After when the source resets
-    // it to the implicit Before. Neither case can use the fallback writers.
+    // Range patches lose 2.22 properties. Explicit handler slots and
+    // hidden stored bindings also require the source writer because
+    // ordinary readback omits callType.
+    let xml_2_22 = ibcmd_form_writer::form::load_8_5_1::is_xml_2_22_form(&form_xml);
     let explicit = explicit_handler_slots(&form_xml)?;
-    if explicit
+    if xml_2_22
+        || explicit
         || base
             .as_deref()
             .is_some_and(|blob| !delta_stage::default_handler_slots(blob))
     {
-        let packed = pack_from_source().with_context(|| {
+        // For a stored row the compact writer permits only byte-exact replay.
+        let packed = if xml_2_22
+            && !explicit
+            && inherited_form.is_none()
+            && !descriptor_adopted
+            && !source_listing::exists(&form_item_assets_root)
+        {
+            ibcmd_form_writer::pack_ordinary_form_2_22(
+                &form_xml,
+                module_text.as_deref(),
+                source.map(|source| source as &dyn MetadataSource),
+                Some(native_items_root.as_path()),
+                base.as_deref(),
+            )
+        } else {
+            pack_from_source()
+        }
+        .with_context(|| {
+            if xml_2_22 {
+                return format!(
+                    "failed to compile 2.22 form {} ({})",
+                    properties.name,
+                    form_path.display()
+                );
+            }
             let kind = if explicit { "explicit" } else { "implicit" };
             format!(
                 "cannot compile {kind} handler slots in {}",
@@ -7435,18 +7462,31 @@ fn prepare_form_body_row(
         }]);
     }
     let mut admission_refusal = None;
-    let mut native = || {
+    let mut native = || -> Result<Option<_>> {
         if form_xml.is_empty() || admission_refusal.is_some() {
-            return None;
+            return Ok(None);
         }
         match pack_from_source() {
-            Ok(packed) => Some(packed),
+            Ok(packed) => Ok(Some(packed)),
             Err(error) => {
                 if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
                     eprintln!(
                         "native form writer refused {}: {error:#}",
                         form_path.display()
                     );
+                }
+                if base.is_none()
+                    && ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml)
+                {
+                    let fallback = if descriptor_adopted || inherited_form.is_some() {
+                        Err(error)
+                    } else {
+                        ibcmd_form_writer::check_compact_form_fallback(&form_xml, error)
+                    };
+                    fallback.with_context(|| {
+                        format!("failed to compile 2.21 form {}", form_path.display())
+                    })?;
+                    return Ok(None);
                 }
                 if error
                     .downcast_ref::<ibcmd_form_writer::StoredFormRootAdmissionError>()
@@ -7457,13 +7497,13 @@ fn prepare_form_body_row(
                     // retain its original bytes.
                     admission_refusal = Some(error);
                 }
-                None
+                Ok(None)
             }
         }
     };
     let force_native =
         std::env::var("IBCMD_RS_NATIVE_FORM_WRITER").map_or(true, |value| value != "never");
-    if force_native && let Some(packed) = native() {
+    if force_native && let Some(packed) = native()? {
         return Ok(vec![PreparedMetadataBodyStage {
             body_id,
             path: form_path,
@@ -7472,7 +7512,7 @@ fn prepare_form_body_row(
         }]);
     }
     if !form_xml.is_empty() && !source_listing::exists(&form_item_assets_root) {
-        if let Some(packed) = native() {
+        if let Some(packed) = native()? {
             return Ok(vec![PreparedMetadataBodyStage {
                 body_id,
                 path: form_path,
@@ -7512,7 +7552,7 @@ fn prepare_form_body_row(
     // way left (a form with item assets reaches here without having tried
     // it), and its refusal is the reason the row fails.
     if base_free(sql) {
-        if let Some(packed) = native() {
+        if let Some(packed) = native()? {
             return Ok(vec![PreparedMetadataBodyStage {
                 body_id,
                 path: form_path,
@@ -7530,7 +7570,7 @@ fn prepare_form_body_row(
         };
         bail!("{BASE_FREE_MISSING_ROW} {body_id}: the native form writer refuses it: {refusal}");
     }
-    let reason = form_body_base_free_blocker_reason(&form_path, &module_path)?;
+    let reason = form_body_base_free_blocker_reason(&form_path, &module_path, descriptor)?;
     let provenance = if source_listing::exists(&form_path) {
         &form_path
     } else {
@@ -7565,7 +7605,7 @@ fn prepare_form_body_row(
             }]);
         }
     }
-    if let Some(packed) = native() {
+    if let Some(packed) = native()? {
         return Ok(vec![PreparedMetadataBodyStage {
             body_id,
             path: form_path,
@@ -12444,6 +12484,135 @@ mod tests {
     }
 
     #[test]
+    fn new_form_without_services_uses_the_source_template() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("form-without-services");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        fs::write(&form, r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"/>"#)?;
+        let mut original = None;
+        for version in ["2.20", "2.21", "2.22"] {
+            let descriptor = format!(
+                r#"<MetaDataObject version="{version}"><CommonForm uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
+            );
+            fs::write(&metadata, &descriptor)?;
+            let xml = descriptor.as_bytes();
+            let rows = super::prepare_form_body_row(
+                &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+                "",
+                &metadata,
+                xml,
+                &super::parse_simple_metadata_xml_properties(xml)?,
+                None,
+                &super::mssql_compile_axes_from_metadata_xml(xml)?,
+                None,
+            )?;
+            let body = crate::module_blob::parse_form_body_blob(&rows[0].blob)?;
+            assert!(body.layout.starts_with("{50,"), "{version}");
+            assert_eq!(body.trailing_fields, 4);
+            if let Some(expected) = &original {
+                assert_eq!(&rows[0].blob, expected, "{version}");
+            } else {
+                original = Some(rows[0].blob.clone());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_group_readiness_matches_staging() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("compact-group-readiness");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        let descriptor = br#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><CommonForm uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
+        fs::write(&metadata, descriptor)?;
+        let bar = r#"<AutoCommandBar name="Bar" id="-1"/>"#;
+        for (version, services, ready) in [
+            ("", "", false),
+            (r#" version="2.21""#, "", false),
+            (r#" version="2.20""#, "", true),
+            ("", bar, true),
+        ] {
+            fs::write(
+                &form,
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"{version}>{services}<ChildItems><UsualGroup name="Section" id="1"/></ChildItems></Form>"#
+                ),
+            )?;
+            let report = super::source_bootstrap_readiness_report(
+                &root,
+                std::slice::from_ref(&metadata),
+                &[],
+            )?;
+            let row = report
+                .rows
+                .iter()
+                .find(|r| r.row_kind == "form_body")
+                .unwrap();
+            let staged = super::prepare_form_body_row(
+                &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+                "",
+                &metadata,
+                descriptor,
+                &super::parse_simple_metadata_xml_properties(descriptor)?,
+                None,
+                &super::mssql_compile_axes_from_metadata_xml(descriptor)?,
+                None,
+            );
+            if ready {
+                assert_eq!(row.generation, "can_generate_without_base_blob");
+                assert!(!row.current_staging_fetches_base_blob);
+                assert_eq!(staged?.len(), 1);
+                continue;
+            }
+            assert_eq!(row.generation, "requires_base_blob");
+            assert!(row.current_staging_fetches_base_blob);
+            let reason = format!("{:#}", staged.unwrap_err());
+            assert!(reason.contains("no auto command bar"), "{reason}");
+            for detail in [
+                "UsualGroup",
+                "AutoCommandBar",
+                "ContextMenu",
+                "ExtendedTooltip",
+            ] {
+                assert!(reason.contains(detail), "{reason}");
+                assert!(row.reason.contains(detail), "{}", row.reason);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn main_form_refusal_names_the_form_and_the_unsupported_property() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("form-refusal");
+        let metadata = root.join("CommonForms/Item.xml");
+        let form = root.join("CommonForms/Item/Ext/Form.xml");
+        fs::create_dir_all(form.parent().unwrap())?;
+        let descriptor = br#"<MetaDataObject version="2.22"><CommonForm uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
+        fs::write(&metadata, descriptor)?;
+        fs::write(
+            form,
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><FutureSetting/></Form>"#,
+        )?;
+        let error = super::prepare_form_body_row(
+            &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+            "",
+            &metadata,
+            descriptor,
+            &super::parse_simple_metadata_xml_properties(descriptor)?,
+            None,
+            &super::mssql_compile_axes_from_metadata_xml(descriptor)?,
+            None,
+        )
+        .unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("2.22 form Item"), "{reason}");
+        assert!(reason.contains("FutureSetting"), "{reason}");
+        Ok(())
+    }
+
+    #[test]
     fn versionless_form_uses_the_descriptors_command_layout() -> anyhow::Result<()> {
         let root =
             std::env::temp_dir().join(format!("ibcmd-form-version-{}", uuid::Uuid::new_v4()));
@@ -12457,8 +12626,8 @@ mod tests {
             "Item",
         );
         let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><AutoCommandBar name="FormCommandBar" id="-1"/><Commands><Command name="Run" id="1000001"><Action>Start</Action><Action callType="After">Finish</Action></Command></Commands></Form>"#;
-        fs::write(&form, source)?;
-        for version in ["2.20", "2.22"] {
+        let stage = |version: &str, source: &str| -> anyhow::Result<_> {
+            fs::write(&form, source)?;
             let descriptor = format!(
                 r#"<MetaDataObject version="{version}"><CommonForm><Properties><ObjectBelonging>Own</ObjectBelonging><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
             );
@@ -12487,15 +12656,35 @@ mod tests {
             } else {
                 assert!(issues.is_empty());
             }
+            Ok(rows)
+        };
+        for version in ["2.20", "2.21", "2.22"] {
+            let rows = stage(version, source)?;
             let body = crate::module_blob::parse_form_body_blob(&rows[0].blob)?;
+            assert_eq!(
+                ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(&body),
+                version != "2.20"
+            );
             let command = &body.trailing[2];
-            assert_eq!(command.contains(r#""Start",3,0,0,"#), version == "2.20");
+            assert_eq!(command.contains(r#""Start",3,0,0,"#), version != "2.22");
             assert_eq!(command.contains(r#""Finish",3,0,0,"#), version == "2.22");
             assert_eq!(
                 command.contains(r#",2,0,"Finish",1,0,2}"#),
                 version == "2.20"
             );
+            assert_eq!(
+                command.contains(r#",2,0,"Finish",1,0,2,0,0}"#),
+                version == "2.21"
+            );
         }
+        let unknown = source.replace(
+            "<Action>Start",
+            "<Shortcut>UnknownKey</Shortcut><Action>Start",
+        );
+        let error = stage("2.21", &unknown).unwrap_err();
+        assert!(format!("{error:#}").contains("UnknownKey"), "{error:#}");
+        let no_bar = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ShowCommandBar>false</ShowCommandBar></Form>"#;
+        assert!(stage("2.21", no_bar).is_err());
         Ok(())
     }
 
@@ -12540,7 +12729,7 @@ mod tests {
                 let plain = String::from_utf8(crate::module_blob::inflate_raw(&rows[0].blob)?)?;
                 assert!(plain.contains(r#""Start",3,0,0,"#));
                 assert_eq!(
-                    plain.contains(r#",2,0,"Finish",1,0,2}"#),
+                    plain.contains(r#",2,0,"Finish",1,0,2,0,0}"#),
                     status == "Adopted",
                     "{plain}"
                 );
