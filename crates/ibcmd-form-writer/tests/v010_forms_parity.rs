@@ -1351,13 +1351,33 @@ mod compact_forms {
     }
 
     #[test]
-    fn compact_222_group_cannot_default_to_vertical() {
+    fn compact_group_uses_the_measured_220_default() -> Result<()> {
+        for extra in ["", "<Behavior>Usual</Behavior>"] {
+            let section = |group: &str| {
+                format!(
+                    r#"<ChildItems><UsualGroup name="Section" id="1">{group}{extra}</UsualGroup></ChildItems>"#
+                )
+            };
+            let omitted = pack("2.20", &section(""))?;
+            assert_eq!(
+                omitted,
+                pack("2.20", &section("<Group>HorizontalIfPossible</Group>"))?
+            );
+            assert_ne!(omitted, pack("2.20", &section("<Group>Vertical</Group>"))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_group_cannot_default_to_vertical_on_85() {
         for content in [
             r#"<ChildItems><UsualGroup name="Section" id="1"/></ChildItems>"#,
             r#"<ChildItems><UsualGroup name="Section" id="1"><Behavior>Usual</Behavior></UsualGroup></ChildItems>"#,
         ] {
-            let error = pack("2.22", content).unwrap_err();
-            assert!(format!("{error:#}").contains("UsualGroup"), "{error:#}");
+            for version in ["2.21", "2.22"] {
+                let error = pack(version, content).unwrap_err();
+                assert!(format!("{error:#}").contains("UsualGroup"), "{error:#}");
+            }
         }
     }
 

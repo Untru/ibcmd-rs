@@ -8374,21 +8374,33 @@ pub fn pack_ordinary_form_2_22(
     Ok(packed)
 }
 
+// The form oracle's UsualGroup control matches HorizontalIfPossible in
+// 2.20 and Auto in 2.21/2.22. The compact group field has no Auto code.
+fn set_compact_group_defaults(items: &mut [FormXmlChildItem], xml_2_20: bool) -> Result<()> {
+    for item in items {
+        if ibcmd_form_schema::is_form_usual_group(&item.tag) && item.group.is_none() {
+            anyhow::ensure!(
+                xml_2_20,
+                "the compact writer can encode UsualGroup without Group only in XML 2.20"
+            );
+            item.group = Some(FormXmlGroup::HorizontalIfPossible);
+        }
+        set_compact_group_defaults(&mut item.child_items, xml_2_20)?;
+    }
+    Ok(())
+}
+
 fn pack_compact_form(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
 ) -> Result<PackedRawDeflatedBlob> {
     validate_form_xml_document(form_xml)?;
-    let properties = adopted_form::parse_template_form(form_xml)?;
-    // The compact group code for Vertical cannot represent an omitted Group.
-    if form::load_8_5_1::is_xml_2_22_form(form_xml)
-        && properties
-            .child_items
-            .iter()
-            .any(|item| ibcmd_form_schema::is_form_usual_group(&item.tag) && item.group.is_none())
-    {
-        anyhow::bail!("the compact 2.22 default for UsualGroup without Group is not measured");
+    let mut properties = adopted_form::parse_template_form(form_xml)?;
+    let xml_2_20 = form::load_8_5_1::form_root_declares_version(form_xml, "2.20");
+    set_compact_group_defaults(&mut properties.child_items, xml_2_20)?;
+    if let Some(bar) = &mut properties.auto_command_bar {
+        set_compact_group_defaults(&mut bar.child_items, xml_2_20)?;
     }
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
     if !blockers.is_empty() {

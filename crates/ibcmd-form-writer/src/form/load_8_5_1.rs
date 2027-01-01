@@ -153,7 +153,7 @@ pub(crate) fn is_compact_source_form(xml: &[u8]) -> bool {
 }
 
 /// Whether the `<Form>` root of `xml` declares the Designer XML `version`.
-fn form_root_declares_version(xml: &[u8], version: &str) -> bool {
+pub(crate) fn form_root_declares_version(xml: &[u8], version: &str) -> bool {
     form_root_version(xml).is_some_and(|(value, _)| value == version)
 }
 
