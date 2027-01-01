@@ -24,6 +24,10 @@ fn stored_group_uses_three_group_codes_and_keeps_the_tooltip() -> Result<()> {
     }
     let invalid = record.replacen("{29,", "{99,", 1);
     assert!(overlay_field(&invalid, tag, "<Group>Vertical</Group>", false).is_err());
+    let mut malformed = record;
+    replace_braced_field(&mut malformed, 8, "0")?;
+    replace_braced_field(&mut malformed, 10, "0")?;
+    assert!(overlay_field(&malformed, tag, "<Group>Horizontal</Group>", false).is_err());
     Ok(())
 }
 
@@ -58,7 +62,7 @@ fn shifted_field_keeps_its_name_and_tooltip_when_rebinding() -> Result<()> {
     let props = adopted_form::parse_template_form(xml.as_bytes())?;
     let mut layout = record.clone();
     patch_form_layout_child_items(&mut layout, &props, &BTreeMap::new(), None, false)?;
-    measured_slots::overlay(&mut layout, &props, None, None)?;
+    measured_slots::overlay(&mut layout, &props, None, None, true)?;
     replace_braced_field(&mut record, 8, "4")?;
     replace_braced_field(&mut record, 12, "{1,{8}}")?;
     assert_eq!(layout, record);
@@ -175,5 +179,87 @@ fn readback_rejects_collateral_changes_before_packing() -> Result<()> {
     assert!(check(&body(&damaged)).is_err());
     assert!(check(&valid.replace("Module", "Other")).is_err());
     assert!(check(&valid.replace(r#""Module",{0}"#, r#""Module",{1}"#)).is_err());
+    Ok(())
+}
+
+#[test]
+fn absent_compact_members_are_not_successful_no_ops() {
+    for (tag, record, property) in [
+        (
+            "UsualGroup",
+            r#"{22,{1,11111111-1111-4111-8111-111111111111},0,0,0,5,"Control",{1,0},0,1,0}"#,
+            "<Behavior>PopUp</Behavior>",
+        ),
+        (
+            "InputField",
+            r#"{48,{1,11111111-1111-4111-8111-111111111111},0,0,0,2,"Control",1,0,{1,0}}"#,
+            "<Width>42</Width>",
+        ),
+        (
+            "LabelField",
+            r#"{48,{1,11111111-1111-4111-8111-111111111111},0,0,0,1,"Control",1,0,{1,0}}"#,
+            "<TitleLocation>Right</TitleLocation>",
+        ),
+        (
+            "Button",
+            r#"{34,{1,11111111-1111-4111-8111-111111111111},0,0,0,"Control",{1,0},0,{0},{0}}"#,
+            "<ShowTitle>false</ShowTitle>",
+        ),
+        (
+            "Table",
+            r#"{73,{1,11111111-1111-4111-8111-111111111111},0,1,0,"Control",0,0,0,{1,0},0}"#,
+            "<Width>42</Width>",
+        ),
+    ] {
+        for nested in [false, true] {
+            assert!(
+                overlay_field(record, tag, property, nested).is_err(),
+                "{tag} {property}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_short_input_option_tuple_cannot_store_a_maximum_height() -> Result<()> {
+    let item = xml_item("InputField", "Width", "42")?;
+    let field = format_form_layout_new_input_field_item(
+        &item,
+        "11111111-1111-4111-8111-111111111111",
+        &BTreeMap::new(),
+    );
+    let options = patch_slots::values(at(&field, &[39])?)?;
+    assert_eq!(options.len(), 54);
+    let unknown = field.replacen("{38,", "{99,", 1);
+    let location = "<TitleLocation>Right</TitleLocation>";
+    assert!(overlay_field(&unknown, "InputField", location, false).is_err());
+    for count in [51, 53] {
+        let mut short = field.clone();
+        let truncated = format!("{{{}}}", options[..count].join(","));
+        replace_braced_field(&mut short, 39, &truncated)?;
+        assert_eq!(
+            overlay_field(&short, "InputField", "<Width>42</Width>", false)?,
+            short
+        );
+        assert!(overlay_field(&short, "InputField", "<MaxHeight>91</MaxHeight>", false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn unrecognized_xml_is_checked_even_if_the_model_skips_it() -> Result<()> {
+    let body = r#"{4,{59,0},"Module",{0}}"#;
+    let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Unmeasured>1</Unmeasured></Form>"#;
+    assert!(patch_guard::verify(body, body, xml, None).is_err());
+    let unknown = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><UnknownControl name="Control"/></ChildItems></Form>"#;
+    assert!(patch_guard::verify(body, body, unknown, None).is_err());
+    let tag = "InputField";
+    let record = write_record(&xml_item(tag, "Width", "42")?)?;
+    for property in [
+        "<Unmeasured>1</Unmeasured>",
+        "<Width>43</Width><Unmeasured/>",
+    ] {
+        assert!(overlay_field(&record, tag, property, false).is_err());
+    }
     Ok(())
 }

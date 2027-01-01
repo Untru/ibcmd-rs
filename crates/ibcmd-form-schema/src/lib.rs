@@ -9823,6 +9823,14 @@ pub fn group_child_pairs(wrapper: &str, fields: &[&str]) -> Option<(usize, usize
     let pairs = fields.get(count)?.trim().parse::<usize>().ok()?;
     let start = count + 1;
     let end = start.checked_add(pairs.checked_mul(2)?)?;
+    if count == 10 {
+        let events = fields.get(end..)?;
+        if !events.len().is_multiple_of(2)
+            || !events.iter().all(|value| value.trim().starts_with('"'))
+        {
+            return None;
+        }
+    }
     fields
         .get(start..end)?
         .chunks_exact(2)
@@ -10823,6 +10831,21 @@ pub enum FormTablePropertyBagKey {
 }
 
 impl FormTablePropertyBagKey {
+    /// These encoders replace existing values only. Other keys may have a
+    /// separate insertion rule or an implicit value supplied by the reader.
+    pub fn required_patch_key(property: &str) -> Option<Self> {
+        match property {
+            "AutoRefresh" => Some(Self::AutoRefresh),
+            "AutoRefreshPeriod" => Some(Self::AutoRefreshPeriod),
+            "Period" => Some(Self::Period),
+            "ChoiceFoldersAndItems" => Some(Self::ChoiceFoldersAndItems),
+            "RowFilter" => Some(Self::RowFilter),
+            "UpdateOnDataChange" => Some(Self::UpdateOnDataChange),
+            "UserSettingsGroup" => Some(Self::UserSettingsGroup),
+            _ => None,
+        }
+    }
+
     /// The no-period representation written by native_table_property_bag.
     /// The explicit Custom period carries a separate type and date pair.
     pub const EMPTY_PERIOD: &'static str = r##"{"#",2fdc88ec-7c9b-43cd-8b0d-7d4dbbd0d1b3}"##;
@@ -10929,6 +10952,15 @@ pub enum FormInputFieldExtendedOptionSlot {
 }
 
 impl FormInputFieldExtendedOptionSlot {
+    /// The last two dimensions are absent in some compact option revisions.
+    pub fn optional_dimension(property: &str) -> Option<Self> {
+        match property {
+            "AutoMaxHeight" => Some(Self::AutoMaxHeight),
+            "MaxHeight" => Some(Self::MaxHeight),
+            _ => None,
+        }
+    }
+
     pub const fn index(self) -> usize {
         match self {
             Self::ChoiceList => 1,

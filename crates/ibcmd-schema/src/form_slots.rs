@@ -327,6 +327,186 @@ pub mod patch_xml {
     pub const CHILDREN: &str = "ChildItems";
     pub const ID: &str = "id";
     pub const NAME: &str = "name";
+    pub const EVENTS: &str = "Events";
+
+    pub const COLUMN: &str = "Column";
+    pub const COLUMNS: &str = "Columns";
+    pub const TYPE: &str = "Type";
+    pub const TABLE: &str = "Table";
+    pub const PICTURE: &str = "Picture";
+    pub const MASK: &str = "Mask";
+    pub const VISIBLE: &str = "Visible";
+
+    pub fn column_tag(kind: Option<&str>) -> &'static str {
+        match kind {
+            Some("LabelField") => "LabelField",
+            Some("CheckBoxField") => "CheckBoxField",
+            _ => "InputField",
+        }
+    }
+
+    pub fn auxiliary(tag: &str) -> bool {
+        matches!(tag, "ExtendedTooltip" | "ContextMenu" | "AutoCommandBar")
+    }
+
+    pub fn content(name: &str) -> bool {
+        matches!(name, CHILDREN | COLUMNS | EVENTS)
+    }
+
+    /// These members have dedicated encoders outside the oracle overlay.
+    pub fn table_member(name: &str, short: bool) -> bool {
+        matches!(
+            name,
+            "DataPath"
+                | "Title"
+                | "Representation"
+                | "CommandBarLocation"
+                | "HeightInTableRows"
+                | "SkipOnInput"
+                | "DefaultItem"
+                | "UseAlternationRowColor"
+                | "RestoreCurrentRow"
+                | "RowPictureDataPath"
+                | "AllowGettingCurrentRowURL"
+                | "InitialTreeView"
+                | "RowSelectionMode"
+                | "EnableStartDrag"
+                | "EnableDrag"
+                | "FileDragMode"
+        ) || (!short
+            && matches!(
+                name,
+                VISIBLE
+                    | "ToolTipRepresentation"
+                    | "RefreshRequest"
+                    | "MinWidth"
+                    | "OnMainServerUnavalableBehavior"
+                    | "CurrentRowUse"
+                    | "SearchOnInput"
+                    | "InitialListView"
+                    | "HorizontalScrollBar"
+                    | "MultipleChoice"
+            ))
+    }
+
+    pub fn table73_member(name: &str, bound: bool) -> bool {
+        matches!(name, "Title" | "Representation")
+            || (bound
+                && matches!(
+                    name,
+                    "DataPath"
+                        | "HeightInTableRows"
+                        | "SkipOnInput"
+                        | "RowSelectionMode"
+                        | "EnableStartDrag"
+                        | "EnableDrag"
+                        | "FileDragMode"
+                ))
+    }
+
+    /// Compact controls have their own writer. A property of a native
+    /// control with the same XML tag does not establish a compact slot.
+    pub fn template_member(tag: &str, fields: &[&str], name: &str) -> bool {
+        let Some(&wrapper) = fields.first() else {
+            return false;
+        };
+        let offset = usize::from(super::template_field_prefix(fields).is_some());
+        let present = |slot: usize| {
+            fields
+                .get(slot + offset)
+                .is_some_and(|v| !v.starts_with('"'))
+        };
+        let extended = fields.get(8).is_some_and(|v| v.starts_with('{'));
+        match (wrapper, tag, name) {
+            ("22", _, "Title") => present(7),
+            ("22", _, "ToolTip") => extended,
+            ("22", "ColumnGroup", "Group" | "ShowInHeader" | "FixingInTable") => {
+                extended && fields.get(20).is_some_and(|v| v.starts_with("{5,"))
+            }
+            ("22", "UsualGroup", "Group" | "Representation" | "Behavior") if extended => {
+                fields.get(20).is_some_and(|v| v.starts_with("{38,"))
+            }
+            ("22", "UsualGroup", "TitleTextColor" | "TitleFont") => extended && present(17),
+            ("22", "AutoCommandBar", "Autofill" | "HorizontalAlign") => extended && present(20),
+            ("22", "Pages", "Height") => extended && present(13),
+            ("22", "Page", "ScrollOnCompress") => extended && present(11),
+            ("22", "AutoCommandBar" | "Page" | "Pages", "Group") if extended => present(9),
+            ("22", "AutoCommandBar" | "Page" | "Pages" | "UsualGroup", "ShowTitle") if extended => {
+                present(10)
+            }
+            ("22", _, "Group") => !extended && present(8),
+            ("22", _, "ShowTitle") => !extended && present(9),
+            ("34", _, "Title" | "Type" | "CommandName" | "DataPath") => present(9),
+            ("34", _, "Representation") => present(10),
+            ("34", _, "DefaultButton") => present(11),
+            ("34", _, "ShowTitle" | "SkipOnInput") => present(29),
+            ("34", _, "LocationInCommandBar") => present(49),
+            ("48", _, "Title") => present(9),
+            ("48", "InputField" | "TextDocumentField", "TitleLocation") => present(7),
+            ("48", "InputField" | "TextDocumentField", "DataPath") => present(11),
+            ("48", "TextDocumentField", "Width" | "Height") => present(23),
+            (
+                "48",
+                "InputField",
+                "Width"
+                | "Height"
+                | "AutoMaxWidth"
+                | "AutoMaxHeight"
+                | "MaxWidth"
+                | "MaxHeight"
+                | "HorizontalStretch"
+                | "VerticalStretch"
+                | "PasswordMode"
+                | "MultiLine"
+                | "Wrap"
+                | "TextEdit"
+                | "DropListButton"
+                | "ClearButton"
+                | "OpenButton"
+                | "CreateButton"
+                | "ChoiceButton"
+                | "ChoiceListButton"
+                | "SpinButton"
+                | "ListChoiceMode"
+                | "QuickChoice"
+                | "ChooseType"
+                | "AutoMarkIncomplete"
+                | "MarkRequiredComplete"
+                | "ChoiceButtonRepresentation",
+            ) => input_options_slot(fields).is_some(),
+            ("48", "InputField", "AutoEditMode") => present(20),
+            ("48", _, _) => super::overlay_property(tag, name, false),
+            ("12", "PictureDecoration", "Title" | PICTURE) => present(9),
+            ("6", _, "AdditionSource") => present(19),
+            ("6", _, "Title") => present(8),
+            _ => false,
+        }
+    }
+
+    pub fn input_options_slot(fields: &[&str]) -> Option<usize> {
+        let base = 39 + usize::from(super::template_field_prefix(fields).is_some());
+        let slot = base + usize::from(*fields.get(base)? == "1");
+        fields.get(slot)?.starts_with("{38,").then_some(slot)
+    }
+
+    pub fn input_options(options: &[&str]) -> bool {
+        matches!(options.len(), 51 | 53 | 54) && options.first() == Some(&"38")
+    }
+
+    pub fn root_member(name: &str) -> bool {
+        match name {
+            "Attributes" | "Parameters" | "Commands" | "CommandInterface" | "ReportResult"
+            | "DetailsData" | "CommandSet" | "AutoCommandBar" | CHILDREN | "Events" => true,
+            "Scale"
+            | "Enabled"
+            | "ChildItemsWidth"
+            | "ChildrenAlign"
+            | "VerticalSpacing"
+            | "HorizontalSpacing"
+            | "CollapseItemsByImportanceVariant" => false,
+            _ => super::property("Form", name).is_some(),
+        }
+    }
 
     pub fn collection(tag: &str) -> bool {
         matches!(
@@ -381,6 +561,57 @@ pub fn activates_editor(old: &[&str], new: &[&str], paths: &[&[usize]]) -> bool 
         })
 }
 
+pub fn numeric_group(fields: &[&str]) -> bool {
+    matches!(fields.first(), Some(&"22"))
+        && fields
+            .get(8)
+            .is_some_and(|v| matches!(*v, "0" | "1" | "2" | "3" | "4"))
+        && fields.get(5).is_some_and(|v| !v.starts_with('{'))
+}
+
+/// The compact writers append pairs of event strings. Neither a truncated
+/// property frame nor a longer unknown revision is an event suffix.
+pub fn template_layout(tag: &str, fields: &[&str]) -> bool {
+    let events = |start: usize| {
+        fields.get(start..).is_some_and(|tail| {
+            tail.len().is_multiple_of(2) && tail.iter().all(|v| v.starts_with('"'))
+        })
+    };
+    match fields.first().copied() {
+        // The table writer separately validates the counted bag or the
+        // complete 73 child, bound or extended template before any edit.
+        Some("54" | "55" | "73") => tag == "Table",
+        Some("22") => {
+            numeric_group(fields)
+                || (fields.get(8).is_some_and(|v| v.starts_with('{'))
+                    && (template_group_options(tag, fields).is_some()
+                        || (matches!(tag, "Page" | "ContextMenu" | "AutoCommandBar")
+                            && events(12))))
+        }
+        Some("34") => tag == "Button" && (events(10) || events(40) || events(59)),
+        Some("6") => tag.ends_with("Addition") && events(20),
+        Some("12") => tag == "PictureDecoration" && events(10),
+        Some("48") => match tag {
+            "InputField" => {
+                if let Some(slot) = patch_xml::input_options_slot(fields) {
+                    events(slot + 1)
+                        || (template_field_prefix(fields).is_some() && fields.len() == 75)
+                } else {
+                    // The retained editor and embedded-menu layouts carry
+                    // two additional mode flags or a menu after the header.
+                    template_field_prefix(fields).is_none()
+                        && (events(10) || events(25) || events(27) || events(43))
+                }
+            }
+            "CheckBoxField" => events(11) || events(26) || events(44),
+            "LabelField" => events(10) || events(25) || events(43),
+            "TextDocumentField" => events(43),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Compact records have their own grammar. In particular a compact group
 /// with many children is still compact, irrespective of its total length.
 pub fn native_candidate(wrapper: &str, fields: &[&str]) -> bool {
@@ -389,10 +620,7 @@ pub fn native_candidate(wrapper: &str, fields: &[&str]) -> bool {
         "12" => fields.len() >= 36,
         "22" => {
             let offset = usize::from(fields.get(5).is_some_and(|v| v.starts_with('{')));
-            if fields
-                .get(8 + offset)
-                .is_some_and(|v| matches!(*v, "0" | "1" | "2" | "3" | "4"))
-            {
+            if numeric_group(fields) {
                 return false;
             }
             let kind = fields.get(5 + offset).copied();
@@ -426,6 +654,30 @@ pub fn native_candidate(wrapper: &str, fields: &[&str]) -> bool {
         }
         _ => false,
     }
+}
+
+/// The compact writers' group options have different revisions from the
+/// native sweep. The retained extended usual group has a shorter option tail.
+pub fn template_group_options(tag: &str, fields: &[&str]) -> Option<usize> {
+    if fields.first().copied()? != "22" || !fields.get(8)?.starts_with('{') {
+        return None;
+    }
+    matches!(
+        tag,
+        "UsualGroup" | "AutoCommandBar" | "ColumnGroup" | "Pages" | "Page"
+    )
+    .then_some(20)
+    .filter(|slot| fields.get(*slot).is_some())
+}
+
+pub fn template_group_revision(tag: &str, options: &[&str]) -> bool {
+    matches!(
+        (tag, options.first().copied(), options.len()),
+        ("UsualGroup", Some("38"), 42 | 49)
+            | ("ColumnGroup", Some("5"), 16)
+            | ("AutoCommandBar", Some("1"), 4)
+            | ("Pages" | "Page", Some("4"), 6)
+    )
 }
 
 pub fn template_field_prefix(fields: &[&str]) -> Option<usize> {
@@ -470,6 +722,17 @@ fn group_slot(tag: &str, fields: &[&str], index: usize) -> Option<usize> {
     (slot < fields.len()).then_some(slot)
 }
 
+pub const GROUP_NAME_SLOT: usize = 6;
+pub const GROUP_OPTIONS_SLOT: usize = 20;
+pub const COMPACT_GROUP_COUNT_SLOT: usize = 10;
+pub fn compact_group_property(slot: usize) -> Option<&'static str> {
+    match slot {
+        7 => Some("Title"),
+        8 => Some("Group"),
+        9 => Some("ShowTitle"),
+        _ => None,
+    }
+}
 pub const BUTTON_COMMAND_SLOT: usize = 8;
 pub const BUTTON_DATA_PATH_SLOT: usize = 9;
 
@@ -497,6 +760,7 @@ pub fn overlay_slot(tag: &str, fields: &[&str], name: &str, index: usize) -> Opt
         {
             Some(index)
         }
+        ("22", _, _) if numeric_group(fields) => None,
         ("22", "ButtonGroup", "TitleTextColor") => {
             let offset = usize::from(fields.get(5)?.trim().starts_with('{'));
             (fields.len() >= 29 + offset).then_some(index + offset)

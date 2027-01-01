@@ -436,7 +436,8 @@ fn service_properties_on_both_sides_of_children_remain_on_the_bar() -> Result<()
     </Form>"#,
     )?;
     let bar = form.auto_command_bar.as_ref().unwrap();
-    let error = measured_slots::overlay(&mut "{59,0}".to_string(), &form, None, None).unwrap_err();
+    let error =
+        measured_slots::overlay(&mut "{59,0}".to_string(), &form, None, None, true).unwrap_err();
     assert!(
         error.to_string().contains("cannot patch AutoCommandBar."),
         "{error}"
@@ -537,8 +538,8 @@ fn refused_overlays_report_the_unapplied_property() -> Result<()> {
             child_items: vec![item],
             ..Default::default()
         };
-        let error =
-            measured_slots::overlay(&mut "{59,0}".to_string(), &form, None, None).unwrap_err();
+        let error = measured_slots::overlay(&mut "{59,0}".to_string(), &form, None, None, true)
+            .unwrap_err();
         assert!(error.to_string().contains(name), "{error}");
     }
     Ok(())
@@ -615,6 +616,7 @@ fn nested_table_templates_use_only_their_own_slots() -> Result<()> {
     fields[5] = r#""Rows""#;
     fields[49..].copy_from_slice(&["1", "20", r#"{"B",1}"#]);
     let record = format!("{{{}}}", fields.join(","));
+    assert!(overlay_group_table(&record, "<AutoRefreshPeriod>97</AutoRefreshPeriod>").is_err());
     let patched = overlay_group_table(
         &record,
         "<AllowGettingCurrentRowURL>false</AllowGettingCurrentRowURL>",

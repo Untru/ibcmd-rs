@@ -724,7 +724,7 @@ fn overlay_refuses_a_foreign_owner_or_service_payload_before_editing() -> Result
         replace_braced_field(&mut record, slot, invalid)?;
         let original = record.clone();
         let props = adopted_form::parse_template_form(xml.as_bytes())?;
-        assert!(measured_slots::overlay(&mut record, &props, None, None).is_err());
+        assert!(measured_slots::overlay(&mut record, &props, None, None, true).is_err());
         assert_eq!(record, original);
     }
     Ok(())
