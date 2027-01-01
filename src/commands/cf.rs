@@ -1751,13 +1751,16 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     } else {
         export.missing_configuration_reason().map(str::to_owned)
     };
-    if keep_existing
-        || (args.fail_on_opaque && (export.storage.opaque > 0 || partial))
-        || missing_root.is_some()
-    {
-        // Full update exports are still isolated here: neither the original
-        // tree nor its index has changed. Keep every per-entry reason in the
-        // report even when the rejected temporary export is removed.
+    if partial || (args.fail_on_opaque && export.storage.opaque > 0) || missing_root.is_some() {
+        // Only a non-strict diagnostic render with a root may populate an
+        // empty destination. The restricted stage rechecks it at publication.
+        if !keep_existing
+            && !args.fail_on_opaque
+            && missing_root.is_none()
+            && let Some(stage) = overwrite
+        {
+            stage.publish().map_err(export_error)?;
+        }
         export.output_dir = args.output_dir.clone();
         let mut errors = Vec::new();
         if let Some(message) = missing_root {
@@ -1767,13 +1770,23 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             ));
         }
         if (args.fail_on_opaque && export.storage.opaque > 0) || unaccounted {
-            errors.push(diagnostic(
-                "opaque_export_refused",
-                format!(
-                    "{} opaque CF storage entries. See export.storage.entries for names and reasons. No index was published{recovery}",
-                    export.storage.opaque
-                ),
-            ));
+            let mut message = format!("{} opaque CF storage entries", export.storage.opaque);
+            if unaccounted {
+                let names = export
+                    .storage
+                    .entries
+                    .iter()
+                    .filter(|row| row.unaccounted())
+                    .map(|row| row.logical_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                message.push_str(&format!(". Missing source files for {names}"));
+            }
+            message.push_str(". See export.storage.entries for reasons. No index was published");
+            if keep_existing {
+                message.push_str(&format!(". {}", crate::update::KEPT_EXPORT));
+            }
+            errors.push(diagnostic("opaque_export_refused", message));
         }
         if export.storage.failed > 0 {
             let message = if keep_existing {
@@ -1828,12 +1841,8 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     } else {
         &target
     };
-    // An overwrite publishes its index with the staged data. A partial
-    // result accepted without --fail-on-opaque cannot certify a later no-op.
-    let failed = export.storage.failed;
-    let opaque = export.storage.opaque;
+    // Only a successful export publishes its index with the staged data.
     if write_index
-        && !partial
         && let Err(source) = crate::load::write_tree_index(
             index_root,
             &args.input,
@@ -1863,10 +1872,10 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("{source:#}"),
         ));
     }
-    let mut report = CfExportReport {
+    let report = CfExportReport {
         schema_version: REPORT_SCHEMA_VERSION,
         command: "export",
-        ok: !partial,
+        ok: true,
         input: display_path(&args.input),
         output_dir: display_path(&args.output_dir),
         source_version: args.source_version.as_str(),
@@ -1875,25 +1884,6 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         update,
         errors: Vec::new(),
     };
-    if failed > 0 {
-        report.errors.push(diagnostic(
-            "entry_export_failed",
-            format!("{failed} CF storage entries could not be exported"),
-        ));
-    }
-    if unaccounted {
-        report.errors.push(diagnostic(
-            "opaque_export_refused",
-            format!(
-                "{opaque} opaque CF storage entries. See export.storage.entries for missing files and reasons. No index was published"
-            ),
-        ));
-    }
-    if partial {
-        return Err(CfCommandError {
-            report: Box::new(CfCommandReport::Export(report)),
-        });
-    }
     Ok(CfCommandReport::Export(report))
 }
 

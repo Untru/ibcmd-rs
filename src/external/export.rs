@@ -343,6 +343,7 @@ fn rewrite_report(
             disposition: StorageExportDisposition::Supported,
             outputs: Vec::new(),
             no_file_kind: Some("ExternalReferences"),
+            warning: None,
             message: Some("configuration references, used to resolve types".into()),
         });
     }

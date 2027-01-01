@@ -73,7 +73,7 @@ pub(super) fn build_body_owner_source_index_for_rows(
     let eds_dirs = sources.owner_dirs();
     // A common template the configuration root does not name is a stale store
     // record; neither its descriptor nor its own body and help are exported.
-    let root_order = super::build_configuration_root_child_order_from_texts(rows);
+    let roots = super::configuration_root_metadata_file_names_from_texts(rows);
     for row in rows {
         let (Some(kind), Some(folder), Some(header)) =
             (row.kind.as_deref(), row.folder, row.header.as_ref())
@@ -81,8 +81,9 @@ pub(super) fn build_body_owner_source_index_for_rows(
             continue;
         };
         if ibcmd_schema::metadata_kind::is_common_template_kind(kind)
-            && !root_order.is_empty()
-            && !root_order.contains_key(&row.file_name)
+            && roots
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&row.file_name))
         {
             continue;
         }

@@ -1145,6 +1145,8 @@ struct MssqlDumpRowManifest {
     no_file_kind: Option<&'static str>,
     #[serde(skip)]
     omission_identity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
 }
 
 /// The export with no hooks. It has no reader of the stored objects, so it
@@ -2966,6 +2968,46 @@ fn validate_cf_service(row: &ConfigRow, source: SourceOrigin<'_>) -> Result<()> 
 }
 
 impl DumpRowContext<'_> {
+    /// A recognized descriptor or routed companion owes a file. An unknown
+    /// suffix alone cannot establish that obligation, even on a known owner.
+    fn omission_warning(&self, id: &str) -> Option<&'static str> {
+        use ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry;
+
+        let (owner, suffix) = id
+            .split_once('.')
+            .map_or((id, None), |(base, suffix)| (base, Some(suffix)));
+        let model = self.model_export?;
+        // Without the root graph the missing row can be the root itself.
+        model.configuration_id()?;
+        let declared = model.declared_kind(owner);
+        let eds = self
+            .eds_export
+            .and_then(|index| index.reference_name(owner));
+        if declared.is_none()
+            && eds.is_none()
+            && self
+                .metadata_texts_by_file_name
+                .get(owner)
+                .is_some_and(|row| row.header.is_some())
+        {
+            return Some("orphan_descriptor");
+        }
+        let routed = match suffix {
+            None => declared.is_some() || eds.is_some(),
+            Some(suffix) => declared
+                .is_some_and(|kind| SourceAssetRegistry.route_by_suffix(kind, suffix).is_some()),
+        };
+        if routed
+            || self.module_text_paths.contains_key(id)
+            || self.source_assets.contains_key(id)
+            || self.refused_output_paths.metadata_xml.contains_key(id)
+            || self.refused_output_paths.module_text.contains_key(id)
+        {
+            return None;
+        }
+        Some("unknown_storage_row")
+    }
+
     /// Preserve the graph's declared kind even if the descriptor reader
     /// failed. For a companion, identify its owner and retain the full row id.
     fn row_identity(&self, id: &str) -> String {
@@ -3268,6 +3310,9 @@ fn export_direct_storage_rows_to_source(
                 message,
             );
             entry.no_file_kind = service;
+            if note.is_none() {
+                entry.warning = row.and_then(|row| row.warning);
+            }
             entries.push(entry);
         } else {
             let mut entry = StorageExportEntryReport::supported_packed(
@@ -4454,10 +4499,22 @@ fn dump_table_rows_with_options_mode(
             && dumped.manifest.source_asset_path.is_none()
             && dumped.manifest.no_file_kind.is_none()
         {
+            let id = row.file_name.as_str();
+            if dumped.manifest.module_text_path.is_none() && cf_service_kind(id, source).is_none() {
+                let owner = id.split_once('.').map_or(id, |(base, _)| base);
+                if template_refs
+                    .get(owner)
+                    .is_some_and(|template| template.orphaned)
+                {
+                    dumped.manifest.no_file_kind = Some("OrphanCommonTemplate");
+                } else if !source_asset_diagnostics.contains_key(id) {
+                    dumped.manifest.warning = context.omission_warning(id);
+                }
+            }
             if dumped.manifest.module_text_path.is_none()
                 || !dumped.source_assets.affected_assets.is_empty()
             {
-                dumped.manifest.omission_identity = Some(context.row_identity(&row.file_name));
+                dumped.manifest.omission_identity = Some(context.row_identity(id));
             }
             if let Err(error) = validate_cf_service(row, source) {
                 failed_rows.push(FailedDumpRow {
@@ -8060,6 +8117,7 @@ fn dump_table_row_bytes(
             emitted_help,
             no_file_kind,
             omission_identity: None,
+            warning: None,
         },
         binary_bytes: bytes.len(),
         inflated_rows,

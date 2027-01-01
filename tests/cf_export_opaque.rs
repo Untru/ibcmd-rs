@@ -338,13 +338,16 @@ fn known_only_strict_export_publishes_an_index_in_both_profiles() {
 }
 
 #[test]
-fn unrecognized_body_is_an_error_even_without_strict_mode() {
+fn unrecognized_body_warns_by_default_and_fails_in_strict_mode() {
     let temp = TempDirectory::new();
     let input = temp.0.join("opaque.cf");
     fs::write(&input, archive("OfflineDemo", true)).unwrap();
     for profile in ["2.20", "2.21", "2.22"] {
         let tree = temp.0.join(profile);
-        let report = refused(run(&input, &tree, profile, &["--index"]), OPAQUE);
+        let output = run(&input, &tree, profile, &["--index"]);
+        let warning = String::from_utf8_lossy(&output.stderr);
+        assert!(warning.contains("warning") && warning.contains(OPAQUE));
+        let report = success(output);
         let storage = &report["export"]["storage"];
         assert_eq!(storage["known_no_file"], 0);
         let row = &storage["entries"][1];
@@ -352,7 +355,8 @@ fn unrecognized_body_is_an_error_even_without_strict_mode() {
         for token in [OPAQUE, "kind=unknown", "name=unknown"] {
             assert!(message.contains(token), "{message}");
         }
-        assert!(!tree.join(".ibcmd/index.tsv").exists());
+        assert_eq!(row["warning"], "unknown_storage_row");
+        assert!(tree.join(".ibcmd/index.tsv").is_file());
     }
     let strict = refused(
         run(
@@ -375,12 +379,106 @@ fn an_unrouted_companion_names_its_declared_owner() {
     let elements = vec![configuration("Demo"), packed(&id, "unknown")];
     let bytes = write_format15_to_vec(&Format15Document::new(7, elements)).unwrap();
     fs::write(&input, bytes).unwrap();
-    let report = refused(run(&input, &temp.0.join("tree"), "2.20", &[]), &id);
+    let report = success(run(&input, &temp.0.join("tree"), "2.20", &[]));
+    assert_eq!(
+        report["export"]["storage"]["entries"][1]["warning"],
+        "unknown_storage_row"
+    );
     let message = report["export"]["storage"]["entries"][1]["message"]
         .as_str()
         .unwrap();
     assert!(message.contains("kind=Configuration"), "{message}");
     assert!(message.contains("name=Configuration.Demo"), "{message}");
+}
+
+#[test]
+fn an_empty_root_roster_omits_common_templates_and_warns_about_other_orphans() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("orphan.cf");
+    let tree = temp.0.join("tree");
+    let template = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let module = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    let header = |id: &str| {
+        format!(
+            r#"{{3,{{1,0,{id}}},"Detached",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}"#
+        )
+    };
+    let elements = vec![
+        configuration("Demo"),
+        packed(template, &format!("{{1,{{4,{},4}},0}}", header(template))),
+        packed(&format!("{template}.0"), "unused"),
+        packed(&format!("{template}.1"), "unused"),
+        packed(
+            module,
+            &format!("{{1,{{12,{},1,1,1,0,0,1,0,0}},0}}", header(module)),
+        ),
+    ];
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, elements)).unwrap(),
+    )
+    .unwrap();
+    let output = run(&input, &tree, "2.20", &[]);
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains(module) && warning.contains("CommonModule"),
+        "{warning}"
+    );
+    let report = success(output);
+    let storage = &report["export"]["storage"];
+    assert_eq!(storage["known_no_file"], 3);
+    for row in &storage["entries"].as_array().unwrap()[1..4] {
+        assert_eq!(row["no_file_kind"], "OrphanCommonTemplate");
+        assert_eq!(row["outputs"], serde_json::json!([]));
+    }
+    assert_eq!(storage["entries"][4]["warning"], "orphan_descriptor");
+    assert!(!tree.join("CommonTemplates").exists());
+    assert!(tree.join("Configuration.xml").is_file());
+}
+
+#[test]
+fn a_declared_descriptor_with_no_file_blocks_overwrite() {
+    use ibcmd_rs::metadata_model::index::ObjectEntry;
+
+    let temp = TempDirectory::new();
+    let input = temp.0.join("declared.cf");
+    let tree = temp.0.join("tree");
+    let id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let name = "CommonModule.Required";
+    let mut index = ConfigIndex::default();
+    index.objects_by_uuid.insert(id.into(), name.into());
+    index.objects.insert(
+        name.into(),
+        ObjectEntry {
+            kind: "CommonModule".into(),
+            name: "Required".into(),
+            uuid: id.into(),
+            full_name: name.into(),
+            path: "CommonModules/Required.xml".into(),
+        },
+    );
+    let root = crate::cf_ordinary_empty_families::configuration_record(
+        CONFIG,
+        "Demo",
+        "<CommonModule>Required</CommonModule>",
+        index,
+    );
+    let elements = vec![
+        packed(CONFIG, std::str::from_utf8(&root).unwrap()),
+        packed(id, "malformed"),
+    ];
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, elements)).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("keep"), "original").unwrap();
+    let output = run(&input, &tree, "2.20", &["--overwrite", "--index"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(id));
+    assert_eq!(fs::read_to_string(tree.join("keep")).unwrap(), "original");
+    assert!(!tree.join(".ibcmd/index.tsv").exists());
 }
 
 #[test]
@@ -404,10 +502,13 @@ fn same_file_update_cannot_skip_strict_accounting_or_change_the_existing_tree() 
     let tree = temp.0.join("tree");
     fs::write(&input, archive("OfflineDemo", true)).unwrap();
     legacy_indexed(&input, &tree, "2.20", false);
-    let before = common::files(&tree);
-    let default = refused(run(&input, &tree, "2.20", &["--update"]), OPAQUE);
+    let default = success(run(&input, &tree, "2.20", &["--update"]));
     assert_eq!(default["update"]["mode"], "full");
-    assert_eq!(common::files(&tree), before);
+    assert_eq!(
+        default["export"]["storage"]["entries"][1]["warning"],
+        "unknown_storage_row"
+    );
+    let before = common::files(&tree);
     let strict = refused(
         run(&input, &tree, "2.20", &["--update", "--fail-on-opaque"]),
         OPAQUE,
@@ -638,8 +739,17 @@ fn resaved_incremental_and_full_updates_all_check_the_complete_current_image() {
         let tree = temp.0.join(format!("{scenario}-strict"));
         legacy_indexed(&base, &tree, "2.21", true);
         let before = common::files(&tree);
-        let default = refused(run(&input, &tree, "2.21", &["--update"]), OPAQUE);
+        let output = run(&input, &tree, "2.21", &["--update"]);
+        assert_eq!(output.status.code(), Some(2));
+        let default: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(default["update"]["mode"], "full");
+        assert_eq!(default["errors"][0]["code"], "update_failed");
+        assert!(
+            default["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ConfigDumpInfo.xml")
+        );
         assert_eq!(common::files(&tree), before);
         let strict = refused(
             run(&input, &tree, "2.21", &["--update", "--fail-on-opaque"]),

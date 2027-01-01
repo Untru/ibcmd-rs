@@ -161,6 +161,9 @@ pub struct StorageExportEntryReport {
     /// Why native export writes no individual source file for this entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_file_kind: Option<&'static str>,
+    /// A row with no proven source obligation. The message gives its identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -173,6 +176,7 @@ impl StorageExportEntryReport {
         self.disposition != StorageExportDisposition::Failed
             && self.outputs.is_empty()
             && self.no_file_kind.is_none()
+            && self.warning.is_none()
     }
 
     #[must_use]
@@ -312,6 +316,7 @@ impl StorageExportEntryReport {
             disposition,
             outputs,
             no_file_kind: None,
+            warning: None,
             message,
         }
     }

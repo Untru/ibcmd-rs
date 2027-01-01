@@ -2,15 +2,22 @@
 
 ### Requirement: Account for stored rows before publication
 
-The default CF export SHALL refuse unclassified omissions on every profile
+The default CF export SHALL refuse missing required outputs on every profile
 and report the row id, kind and name, marking unavailable facts as unknown.
 
-#### Scenario: Unknown descriptor or companion
+#### Scenario: Missing required descriptor or companion
 
-- **GIVEN** a row with no source output and no known native omission
+- **GIVEN** a declared descriptor or routed companion with no output or known omission
 - **WHEN** the user exports without extra flags
 - **THEN** the command exits nonzero and identifies the row
 - **AND** it publishes no index and replaces no existing tree
+
+#### Scenario: Unknown storage row
+
+- **GIVEN** a row with no established output requirement
+- **WHEN** the rest of the export and its required inventory succeed
+- **THEN** the command warns by row in the report and on stderr and exits zero
+- **AND** `--fail-on-opaque` refuses the same row
 
 #### Scenario: Known absence
 

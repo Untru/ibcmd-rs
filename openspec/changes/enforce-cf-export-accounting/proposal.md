@@ -9,5 +9,5 @@ writer silently skipped an incomplete ConfigDumpInfo.xml.
 ## What changes
 
 Require an output, a specific reason why native export produces no file, or
-a reported failure for each storage entry. Require a complete inventory for
+a reported failure for each declared source. Warn about unknown rows. Require a complete inventory for
 ordinary configuration snapshots. Keep the stricter opaque policy available.
