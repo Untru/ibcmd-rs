@@ -1346,6 +1346,13 @@ fn maps_additional_object_family_module_suffixes_to_source_layout() {
             PathBuf::from("Enums/Status/Ext/ManagerModule.bsl"),
         ),
         (
+            "Queue",
+            "Queues",
+            "Events",
+            "1",
+            PathBuf::from("Queues/Events/Ext/ManagerModule.bsl"),
+        ),
+        (
             "Task",
             "Tasks",
             "PerformerTask",
