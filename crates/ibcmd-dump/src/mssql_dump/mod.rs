@@ -3398,54 +3398,57 @@ impl OrphanDescriptors {
         }
     }
 
-    // A full 2.22 archive can retain a managed form body after both
-    // its declaration and descriptor disappear. Native export omits it
-    // even when the versions inventory still counts the body.
-    fn record_detached_forms(
-        &mut self,
+    // A verified 2.22 inventory can retain a managed form body after both
+    // its declaration and descriptor disappear. Check ownership before
+    // fetching any candidate payloads from a streamed source.
+    fn detached_form_candidates<'a>(
+        &self,
         plan: &model_export::ModelPlan,
         metadata: &[MetadataTextRow],
-        rows: &[ConfigRow],
-        names: &BTreeSet<String>,
-        claimed: impl Fn(&str) -> bool,
-    ) {
-        if self.uncertainty.is_some() || !plan.has_root() || rows.len() != names.len() {
-            return;
-        }
+        names: &'a BTreeSet<String>,
+        claimed: impl Fn(&str, &str) -> bool,
+    ) -> BTreeMap<&'a str, &'a str> {
         use ibcmd_compiler_families::compiler::families::assets::{
             SourceAssetRegistry, SourceAssetRole,
         };
+        let mut candidates = BTreeMap::new();
+        if self.uncertainty.is_some() || !plan.has_root() {
+            return candidates;
+        }
         let Some(route) = SourceAssetRegistry.route("Form", SourceAssetRole::FormModule) else {
-            return;
+            return candidates;
         };
-        let mut checked = false;
-        for row in rows {
-            let Some(owner) = row.file_name.strip_suffix(route.suffix()) else {
+        for name in names {
+            let Some(owner) = name.strip_suffix(route.suffix()) else {
                 continue;
             };
-            if row.part_no != 0
-                || !is_uuid_like_ascii(owner.as_bytes())
+            if !is_uuid_like_ascii(owner.as_bytes())
                 || names.contains(owner)
                 || plan.kind_of(owner).is_some()
-                || claimed(owner)
+                || claimed(owner, name)
                 || names
                     .range(format!("{owner}.")..)
                     .take_while(|name| name.starts_with(owner))
                     .nth(1)
                     .is_some()
-                || !is_detached_form_body(row)
             {
                 continue;
             }
-            if !checked {
-                if plan.verify_ownership(metadata).is_err() {
-                    return;
-                }
-                checked = true;
-            }
-            self.unclaimed
-                .insert(owner.into(), "detached form body".into());
+            candidates.insert(name.as_str(), owner);
         }
+        if !candidates.is_empty() && plan.verify_ownership(metadata).is_err() {
+            candidates.clear();
+        }
+        candidates
+    }
+
+    fn record_detached_form(&mut self, owner: &str, bytes: &[u8]) -> bool {
+        if !is_detached_form_body(bytes) {
+            return false;
+        }
+        self.unclaimed
+            .insert(owner.into(), "detached form body".into());
+        true
     }
 
     fn unclaimed_row(&self, id: &str) -> bool {
@@ -3487,13 +3490,10 @@ impl OrphanDescriptors {
     }
 }
 
-fn is_detached_form_body(row: &ConfigRow) -> bool {
+fn is_detached_form_body(bytes: &[u8]) -> bool {
     use ibcmd_compiler::compiler::bodies::form::decode_compatible_managed_form;
 
-    let Ok(bytes) = row.binary_bytes() else {
-        return false;
-    };
-    let Ok(body) = decode_compatible_managed_form(&bytes) else {
+    let Ok(body) = decode_compatible_managed_form(bytes) else {
         return false;
     };
     let parsed = body.parsed();
@@ -5020,19 +5020,35 @@ fn dump_table_rows_with_options_mode(
     if inventory_verified
         && source_version == InfobaseConfigSourceVersion::V2_22
         && active_extension.is_none()
+        && rows.len() == file_names_owned.len()
         && let Some(plan) = model_plan.as_ref()
     {
-        orphans.record_detached_forms(plan, metadata_texts, &rows, &file_names_owned, |owner| {
-            configuration_module_groups.contains(owner)
-                || config_dump_info::is_configuration_alias(owner, &object_refs)
-                || metadata_object_refs.contains_key(owner)
-                || form_refs.contains_key(owner)
-                || body_owners.contains_key(owner)
-                || eds_export
-                    .as_ref()
-                    .and_then(|eds| eds.reference_name(owner))
-                    .is_some()
-        });
+        let candidates = orphans.detached_form_candidates(
+            plan,
+            metadata_texts,
+            &file_names_owned,
+            |owner, name| {
+                configuration_module_groups.contains(owner)
+                    || config_dump_info::is_configuration_alias(owner, &object_refs)
+                    || metadata_object_refs.contains_key(owner)
+                    || form_refs.contains_key(owner)
+                    || body_owners.contains_key(owner)
+                    || source_assets.contains_key(name)
+                    || module_text_paths.contains_key(name)
+                    || eds_export
+                        .as_ref()
+                        .and_then(|eds| eds.reference_name(owner))
+                        .is_some()
+            },
+        );
+        for row in &rows {
+            if row.part_no == 0
+                && let Some(owner) = candidates.get(row.file_name.as_str())
+                && let Ok(bytes) = row.binary_bytes()
+            {
+                orphans.record_detached_form(owner, &bytes);
+            }
+        }
     }
     orphans.retain_live(&mut source_assets);
     orphans.retain_live(&mut source_asset_diagnostics);
@@ -5270,7 +5286,7 @@ fn dump_table_rows_with_options_mode(
         dumped
             .manifest
             .reconcile_empty_body(&mut source_asset_discovery_misses);
-        if continue_on_row_error {
+        if continue_on_row_error || orphans.contains_row(&dumped.manifest.file_name) {
             context.account_source_row(
                 &mut dumped,
                 source,
@@ -5278,12 +5294,12 @@ fn dump_table_rows_with_options_mode(
                 &source_asset_diagnostics,
                 &source_asset_discovery_misses,
             );
-            if let Err(error) = validate_cf_service(row, source) {
-                failed_rows.push(FailedDumpRow {
-                    file_name: row.file_name.clone(),
-                    message: format!("{error:#}"),
-                });
-            }
+        }
+        if continue_on_row_error && let Err(error) = validate_cf_service(row, source) {
+            failed_rows.push(FailedDumpRow {
+                file_name: row.file_name.clone(),
+                message: format!("{error:#}"),
+            });
         }
         binary_bytes += dumped.binary_bytes;
         inflated_rows += dumped.inflated_rows;
@@ -6326,7 +6342,7 @@ fn dump_table_rows_streamed(
         .flatten();
     let configuration_module_groups =
         configuration_module_groups(&file_names, &index_metadata_texts);
-    let orphans = OrphanDescriptors::from_plan(
+    let mut orphans = OrphanDescriptors::from_plan(
         model_plan.as_ref().filter(|_| complete_ownership),
         &index_metadata_texts,
         eds_export.as_ref(),
@@ -7049,6 +7065,50 @@ fn dump_table_rows_streamed(
         &mut metadata_object_refs,
         &metadata_value_predefined_item_refs,
     )?;
+    // Incremental selection and ConfigDumpInfo need the same answer as
+    // conversion. Retain the checked bytes so conversion cannot read a
+    // different generation of a body we agreed to omit.
+    let mut checked = BTreeMap::new();
+    if matches!(source, SourceOrigin::FullInfobase)
+        && source_version == InfobaseConfigSourceVersion::V2_22
+        && headers.len() == file_names.len()
+        && let Some(plan) = model_plan.as_ref()
+    {
+        let candidates = orphans.detached_form_candidates(
+            plan,
+            &index_metadata_texts,
+            &file_names,
+            |owner, name| {
+                configuration_module_groups.contains(owner)
+                    || config_dump_info::is_configuration_alias(owner, &object_refs)
+                    || metadata_object_refs.contains_key(owner)
+                    || form_refs.contains_key(owner)
+                    || body_owners.contains_key(owner)
+                    || source_assets.contains_key(name)
+                    || module_text_paths.contains_key(name)
+                    || eds_export
+                        .as_ref()
+                        .and_then(|eds| eds.reference_name(owner))
+                        .is_some()
+            },
+        );
+        if !candidates.is_empty() {
+            let files = candidates.keys().map(|name| (*name).to_owned()).collect();
+            for batch in build_dump_file_name_batches(&headers, &files) {
+                let selected = batch.into_iter().collect();
+                for row in fetch_binary_rows(sql, database, table, &selected, false)? {
+                    if row.part_no == 0
+                        && let Some(owner) = candidates.get(row.file_name.as_str())
+                        && orphans.record_detached_form(owner, &row.binary)
+                    {
+                        checked.insert(row.file_name.clone(), row);
+                    }
+                }
+            }
+            orphans.retain_live(&mut source_asset_diagnostics);
+            orphans.retain_live(&mut source_asset_discovery_misses);
+        }
+    }
     timings.prepare_reference_indexes_ms += elapsed_ms(body_indexes_started);
     cpu_add(&mut timings, "prepare.reference_indexes", body_indexes_cpu);
 
@@ -7498,7 +7558,6 @@ fn dump_table_rows_streamed(
     };
     // Read just the reference-bearing assets before overwrite. Keep their
     // compressed bytes so a second database read cannot change the decision.
-    let mut checked = BTreeMap::new();
     for batch in build_dump_file_name_batches(&headers, &asset_files) {
         for row in read_batch(&batch, false, &mut timings)? {
             context
@@ -7591,6 +7650,7 @@ fn dump_table_rows_streamed(
                 // Both tables report skipped descriptors even when the combined
                 // export has no checkpoint. Keep failure gates checkpoint-only.
                 if generate_config_dump_info
+                    || orphans.contains_row(&dumped.manifest.file_name)
                     || (include_config_save && orphans.unclaimed_row(&dumped.manifest.file_name))
                 {
                     context.account_source_row(

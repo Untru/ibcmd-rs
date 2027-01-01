@@ -126,6 +126,12 @@ pub const ATTRIBUTE_USE_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
+pub const TYPE_REDUCTION_DENY: EnumEntry = EnumEntry {
+    brace: "2",
+    xml: Some("Deny"),
+    edt: Some("Deny"),
+};
+
 /// `TypeReductionMode` (`TransformValues` 0, `DeleteData` 1, `Deny` 2).
 pub const TYPE_REDUCTION_MODE_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
@@ -138,11 +144,7 @@ pub const TYPE_REDUCTION_MODE_VALUES: ValueMap = ValueMap::new(&[
         xml: Some("DeleteData"),
         edt: Some("DeleteData"),
     },
-    EnumEntry {
-        brace: "2",
-        xml: Some("Deny"),
-        edt: Some("Deny"),
-    },
+    TYPE_REDUCTION_DENY,
 ]);
 
 // ---------------------------------------------------------------------------

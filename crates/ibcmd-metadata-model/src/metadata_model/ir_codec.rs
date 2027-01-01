@@ -330,16 +330,17 @@ fn encode_db_row(
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
     let spec = db_wire_spec(codec.object_kind()).expect("registered DB descriptor");
-    // Revision 56 omits TypeReductionMode. Native imports use revision 57
-    // with revision-14 bags even at lower logical compatibility when a
-    // standard attribute carries a value the old default cannot reproduce.
-    let compat = if !compat.is_modern()
+    // Revision 56 omits TypeReductionMode. The measured legacy catalogs
+    // with Owner.TransformValues use revision 57 and revision-14 bags.
+    let mut storage = compat;
+    if !compat.is_modern()
         && object.kind == ObjectKind::Catalog
         && let Some(ibcmd_ir::IrValue::StandardAttributes(attributes)) =
             object.get(ibcmd_format_schema::basic_db_object::F_STANDARD_ATTRIBUTES)
-        && attributes.iter().any(|attribute| {
+    {
+        for attribute in attributes {
             let Some(mode) = attribute.type_reduction_mode.as_deref() else {
-                return false;
+                continue;
             };
             let default = ibcmd_schema::legacy_standard_attribute_property_default(
                 object.kind.xml_name(),
@@ -349,13 +350,20 @@ fn encode_db_row(
             let code = ibcmd_format_schema::basic_feature::TYPE_REDUCTION_MODE_VALUES
                 .from_xml(Some(mode))
                 .and_then(|entry| entry.brace.parse::<i64>().ok());
-            code.is_none() || code != default
-        }) {
-        DbWriteCompat::Modern8_3_27
-    } else {
-        compat
-    };
-    db_object_codec::encode_db_object_row(object, spec, profile, compat, resolver)
+            if Some(mode) == ibcmd_format_schema::basic_feature::TYPE_REDUCTION_DENY.xml
+                && code == default
+            {
+                bail!(
+                    "Catalog.StandardAttribute.{}.TypeReductionMode Deny: unverified legacy storage revision",
+                    attribute.name
+                );
+            }
+            if code.is_none() || code != default {
+                storage = DbWriteCompat::Modern8_3_27;
+            }
+        }
+    }
+    db_object_codec::encode_db_object_row(object, spec, profile, storage, resolver)
 }
 
 fn decode_constant_row_for_export(
@@ -1418,7 +1426,7 @@ mod tests {
                 let id = |n: usize| format!("33333333-0000-4000-8000-{n:012}");
                 object.set_generated_type(ty.category, id(2 * i), id(2 * i + 1));
             }
-            for (mode, revision) in [("TransformValues", "57"), ("Deny", "56")] {
+            for mode in ["TransformValues", "Deny"] {
                 let node = XmlNode {
                     local: "StandardAttributes".into(),
                     children: vec![XmlNode {
@@ -1454,8 +1462,17 @@ mod tests {
                     profile,
                     DbWriteCompat::Legacy8_3_24,
                     &resolver,
-                )?;
-                assert_eq!(row.at(&[1, 0]).and_then(Brace::as_atom), Some(revision));
+                );
+                if mode == "Deny" {
+                    let message = row.unwrap_err().to_string();
+                    assert!(
+                        message.contains("Catalog.StandardAttribute.Owner.TypeReductionMode Deny"),
+                        "{message}"
+                    );
+                    continue;
+                }
+                let row = row?;
+                assert_eq!(row.at(&[1, 0]).and_then(Brace::as_atom), Some("57"));
                 let decoded = decode_row_ir(codec, &row, profile, &resolver)?;
                 let Some(IrValue::StandardAttributes(attrs)) = decoded.get(field) else {
                     panic!("missing standard attributes");
