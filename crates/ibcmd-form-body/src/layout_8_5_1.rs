@@ -748,6 +748,53 @@ fn default_action_panel_slots(owner: &[Node]) -> impl Iterator<Item = usize> + '
     })
 }
 
+// A PDF field can store both services. Native 8.5 publishes the table
+// alone. Prove that the suppressed view and its services are defaults.
+fn default_pdf_view(view: &Node, owner: &str, facts: &FormFactsV8_5_1) -> Option<bool> {
+    use ibcmd_form_native as native;
+    use ibcmd_form_schema::{FormFieldSchema, FormSearchStringAdditionSchema as Addition};
+    fn identity(node: &Node) -> Option<(&str, String)> {
+        let fields = node.list()?;
+        let name = fields.get(FormFieldSchema::SERVICE_NAME)?.leaf()?;
+        Some((
+            item_identity(fields)?,
+            name.strip_prefix('"')?
+                .strip_suffix('"')?
+                .replace("\"\"", "\""),
+        ))
+    }
+    let (id, name) = identity(view)?;
+    let [tail] = facts.items.get(id)?.tail.as_slice() else {
+        return None;
+    };
+    if tail.leaf()? != "\"\"" {
+        return None;
+    }
+    let fields = view.list()?;
+    let (menu, menu_name) = identity(fields.get(Addition::MENU_SLOT)?)?;
+    let (tip, tip_name) = identity(fields.get(Addition::TIP_SLOT)?)?;
+    let expected = native::format_table_addition(&native::NativeTableAddition {
+        id,
+        name: &name,
+        user_visible: None,
+        kind: 1,
+        visible: true,
+        enabled: true,
+        title: "{1,0}",
+        tooltip_title: "{1,0}",
+        tooltip_representation: None,
+        payload: &native::format_view_status_addition_payload(None, true, None)?,
+        context_menu: &native::format_field_context_menu(menu, &menu_name, None, &[]),
+        extended_tooltip: &native::format_extended_tooltip(tip, &tip_name, "0"),
+        source_item: owner,
+        source_kind: 1,
+        children: "0",
+        group_horizontal_align: None,
+        display_importance: None,
+    })?;
+    Some(view.to_text() == expected)
+}
+
 fn convert_items(
     node: Node,
     facts: &mut FormFactsV8_5_1,
@@ -815,6 +862,26 @@ fn convert_items_checked(
     // The optional common prefix is a tuple ahead of the kind code and shifts
     // every later member, the bag with them.
     let has_prefix = matches!(members.get(5), Some(Node::List(_)));
+    if item_facts.revision == "48" {
+        use ibcmd_form_schema::FormFieldSchema as Field;
+        let offset = usize::from(has_prefix);
+        let count = Field::PDF_VIEW_COUNT + offset;
+        if members.get(Field::KIND + offset).and_then(Node::leaf) == Some("20")
+            && let Some([views, view, tables, table]) = members.get(count..)
+            && views.leaf() == Some("1")
+            && tables.leaf() == Some("1")
+            && table.list().and_then(|v| v.first()).and_then(Node::leaf) == Some("55")
+        {
+            if default_pdf_view(view, &id, facts) != Some(true) {
+                bail!(
+                    "8.5 PDFDocumentField {id} has a non-default ViewStatusAddition beside Table"
+                );
+            }
+            members.remove(count + 1);
+            members[count] = Node::Leaf("0".to_owned());
+        }
+    }
+    let kept = members.len();
     item_facts.prefix_offset =
         form_schema::modern_item_prefix(&item_facts.revision, kept, has_prefix).ok_or_else(
             || {

@@ -1381,3 +1381,31 @@ fn isolated_empty_table_values_are_strings_not_undefined() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn fields_keep_their_counted_table_as_a_direct_service() -> Result<()> {
+    let services = table_services()
+        .replace(r#"name="Menu""#, r#"name="TableMenu""#)
+        .replace(r#"name="Tip""#, r#"name="TableTip""#)
+        .replace(r#"id="2""#, r#"id="21""#)
+        .replace(r#"id="3""#, r#"id="22""#)
+        .replace("<Item>Probe</Item>", "<Item>Nested</Item>");
+    for tag in [
+        "CalendarField",
+        "PeriodField",
+        "TrackBarField",
+        "PDFDocumentField",
+    ] {
+        let table = format!(r#"<Table name="Nested" id="20">{PATH}{services}</Table>"#);
+        let source = form(tag, "", "")
+            .replace(&view_status(), "")
+            .replace(TIP, &format!("{TIP}{table}"));
+        let xml = round_trip_control(&source, "2.20")?;
+        assert!(
+            xml.contains("\t\t\t<Table name=\"Nested\" id=\"20\">"),
+            "{xml}"
+        );
+        assert_eq!(xml.matches("<Item>Nested</Item>").count(), 3, "{xml}");
+    }
+    Ok(())
+}

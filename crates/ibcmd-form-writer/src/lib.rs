@@ -3417,64 +3417,44 @@ fn format_native_child_item(
         // A PDF document field keeps its one `<ViewStatusAddition>` in the
         // record's tail, as a table keeps its additions; no other field
         // carries one.
-        let additions = if item.tag == "PDFDocumentField" {
-            let mut records = Vec::new();
-            for child in &children {
-                if child.tag != "ViewStatusAddition" {
-                    return Err(anyhow!(
-                        "a <PDFDocumentField> holds a <{}>, which is not measured",
-                        child.tag
-                    ));
-                }
-                records.push(native_table_addition(
-                    child,
-                    1,
+        let table = match children.as_slice() {
+            [child] if child.tag == "Table" => Some(*child),
+            [] => None,
+            [child] if item.tag == "PDFDocumentField" && child.tag == "ViewStatusAddition" => None,
+            _ => anyhow::bail!("unsupported nested services on <{}>", item.tag),
+        };
+        let additions = if let [child] = children.as_slice()
+            && table.is_none()
+        {
+            let view = native_table_addition(
+                child,
+                1,
+                data_paths,
+                command_ids,
+                items,
+                main_attribute_class,
+                source,
+                items_root,
+                None,
+            )?;
+            format!("1,{view}")
+        } else {
+            "0".to_string()
+        };
+        let nested_items = if let Some(table) = table {
+            format!(
+                "1,{}",
+                format_native_table_record(
+                    table,
                     data_paths,
                     command_ids,
                     items,
                     main_attribute_class,
                     source,
                     items_root,
-                    None,
-                )?);
-            }
-            if records.len() > 1 {
-                return Err(anyhow!(
-                    "PDFDocumentField with multiple ViewStatusAddition children is not measured"
-                ));
-            }
-            if let Some(first) = records.first() {
-                format!("1,{first}")
-            } else {
-                "0".to_string()
-            }
-        } else {
-            "0".to_string()
-        };
-        // A Gantt chart field nests the table it edits its rows in behind
-        // the shared layout, counted by member 58; no other field nests one.
-        let nested_items = if item.tag == "GanttChartField" {
-            match children.as_slice() {
-                [] => "0".to_string(),
-                [table] if table.tag == "Table" => format!(
-                    "1,{}",
-                    format_native_table_record(
-                        table,
-                        data_paths,
-                        command_ids,
-                        items,
-                        main_attribute_class,
-                        source,
-                        items_root,
-                        true,
-                    )?
-                ),
-                _ => {
-                    return Err(anyhow!(
-                        "a <GanttChartField> nests items other than one <Table>, which is not measured"
-                    ));
-                }
-            }
+                    true,
+                )?
+            )
         } else {
             "0".to_string()
         };
@@ -3966,7 +3946,7 @@ fn format_native_table_record(
     main_attribute_class: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
-    nested_in_gantt_chart: bool,
+    nested_in_field: bool,
 ) -> Result<String> {
     use ibcmd_form_native as native;
 
@@ -4072,7 +4052,7 @@ fn format_native_table_record(
         data_paths.anonymous_skeleton_services,
     )?;
     let implicit_services = if own_tooltip.is_none()
-        && !nested_in_gantt_chart
+        && !nested_in_field
         && item.id.parse::<u64>().is_ok_and(|id| id > 0)
         && item.data_path.is_some()
         && additions.iter().all(Option::is_none)
@@ -4093,7 +4073,7 @@ fn format_native_table_record(
     let extended_tooltip = own_tooltip
         .or_else(|| implicit_services.as_ref().map(|(tip, _)| tip.clone()))
         .or_else(|| {
-            (!nested_in_gantt_chart && item.id.parse::<u64>().is_ok_and(|id| id > 0))
+            (!nested_in_field && item.id.parse::<u64>().is_ok_and(|id| id > 0))
                 .then(|| native::format_implicit_extended_tooltip(&item.name))
         })
         .ok_or_else(|| missing_service("a table with no extended tooltip"))?;
@@ -4266,7 +4246,7 @@ fn format_native_table_record(
     .ok_or_else(|| anyhow!("<Table> names a spelling the tail writer cannot place"))?;
 
     let mut bag = native_table_property_bag(item, items, data_paths.attributes)?;
-    if nested_in_gantt_chart {
+    if nested_in_field {
         bag.retain(|(key, value)| !(*key == "19" && value == "{\"S\",\"\"}"));
     }
     let events = native_item_events(item, main_attribute_class)

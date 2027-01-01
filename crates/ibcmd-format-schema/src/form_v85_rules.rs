@@ -137,6 +137,9 @@ fn stored_property(tag: &str, property: &str) -> bool {
     {
         return true;
     }
+    if property == "Table" && FORM_FIELD_TAGS.contains(&tag) {
+        return true;
+    }
     if tag != "PeriodField"
         && FORM_FIELD_TAGS.contains(&tag)
         && matches!(

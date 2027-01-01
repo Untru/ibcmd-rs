@@ -14437,7 +14437,8 @@ fn parse_form_child_item_with_metadata_owners(
             .filter_map(|(index, field)| (index != prefix_slot).then_some(*field))
             .collect::<Vec<_>>()
     });
-    let fields = normalized_fields.as_deref().unwrap_or(raw_fields);
+    let service_fields = normalized_fields.as_deref().unwrap_or(raw_fields);
+    let fields = FormFieldSchema::header_without_table(service_fields);
     let identity = split_1c_braced_fields(fields.get(1)?.trim(), 0)?;
     let id = identity.first()?.trim();
     // A Gantt chart's own nested table may carry id `0`: 1C:Документооборот
@@ -14878,18 +14879,10 @@ fn parse_form_child_item_with_metadata_owners(
     {
         append_form_child_items_by_tag(
             &mut child_items,
-            fields,
-            // The PDF viewer field owns a view-status addition of its own next
-            // to its context menu: each of the five `PDFDocumentField` records
-            // of UT 11.5.27.75 carries exactly one wrapper-`22` context menu
-            // and exactly one wrapper-`5` view-status addition, and the
-            // platform writes both, name for name and id for id.
-            if tag == "PDFDocumentField" {
+            service_fields,
+            if tag == "PDFDocumentField" && fields.last().is_some_and(|v| v.trim() != "1") {
                 &["ContextMenu", "ViewStatusAddition"]
-            } else if tag == "GanttChartField" {
-                // The Gantt chart owns its own nested `Table`, in the trailing
-                // record member its slot 58 declares. See
-                // `FormSpecialFieldSchema::from_raw_layout` for the census.
+            } else if fields.len() != service_fields.len() || tag == "GanttChartField" {
                 &["ContextMenu", "Table"]
             } else {
                 &["ContextMenu"]
@@ -23717,7 +23710,7 @@ pub(super) fn parse_form_special_field_layout<'a>(
     }
     let schema = FormSpecialFieldSchema::from_raw_layout(
         wrapper,
-        fields.len(),
+        FormFieldSchema::header_without_table(fields).len(),
         fields.get(5 + top_level_offset).map(|field| field.trim()),
         top_level_offset,
         &options,
@@ -37415,14 +37408,15 @@ pub(super) fn format_form_child_item_xml(
             indent + 1,
         ));
     }
-    // A `GanttChartField` owns its nested `Table` as a direct element between
-    // `ExtendedTooltip` and `Events`, not inside a `<ChildItems>` group: all 17
-    // Gantt charts of the eight stand corpora that carry one write it bare
-    // there, and none of the 20 writes a `<ChildItems>` element at all.
-    if item.tag == "GanttChartField" {
-        for child in &direct_regular_children {
+    // Fields write a counted table directly between the tooltip and events.
+    if FormFieldSchema::has_common_header(item.tag) {
+        for child in direct_regular_children
+            .iter()
+            .filter(|child| child.tag == "Table")
+        {
             xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
         }
+        direct_regular_children.retain(|child| child.tag != "Table");
     }
     if item.tag != "Table" && !item.events.is_empty() {
         xml.push_str(&format!("{tab}\t<Events>\r\n"));
@@ -37527,8 +37521,6 @@ pub(super) fn format_form_child_item_xml(
                 for child in &direct_regular_children {
                     xml.push_str(&format_form_child_item_xml(child, indent + 1, false)?);
                 }
-            } else if item.tag == "GanttChartField" {
-                // Already written above, ahead of `<Events>`.
             } else {
                 xml.push_str(&format_form_child_items_xml(
                     &direct_regular_children,

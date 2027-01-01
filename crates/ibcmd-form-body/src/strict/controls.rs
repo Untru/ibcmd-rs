@@ -217,7 +217,7 @@ pub(super) fn validate(
             ensure!(
                 FormFieldSchema::from_raw_layout(
                     wrapper,
-                    view.len(),
+                    FormFieldSchema::header_without_table(view).len(),
                     tag,
                     schema.offset(),
                     view.get(schema.discriminator_slot()).copied(),

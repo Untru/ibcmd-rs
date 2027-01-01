@@ -4550,6 +4550,7 @@ impl FormPeriodFieldSchema {
         matches!(
             name,
             "Shortcut"
+                | "Table"
                 | "UserVisible"
                 | "Title"
                 | "ToolTip"
@@ -4630,6 +4631,7 @@ impl FormPeriodFieldSchema {
         matches!(
             name,
             "ContextMenu"
+                | "Table"
                 | "UserVisible"
                 | "ExtendedTooltip"
                 | "Font"
@@ -4731,10 +4733,17 @@ impl FormPeriodFieldSchema {
                 .get(6 + offset)
                 .and_then(|name| name.strip_prefix('"')?.strip_suffix('"'))
                 .is_some_and(|name| !name.is_empty())
-            && matches!(
-                (fields.first().copied(), fields.len().saturating_sub(offset)),
-                (Some("37"), 59) | (Some("48"), 74)
-            )
+            && match fields.first().copied() {
+                Some("37") => FormFieldSchema::header_without_table(fields).len() == 59 + offset,
+                Some("48") => {
+                    fields.len() == 74 + offset
+                        || (fields.len() == 75 + offset
+                            && fields[57 + offset] == "0"
+                            && fields[58 + offset] == "1"
+                            && fields[59 + offset].starts_with("{73,"))
+                }
+                _ => false,
+            }
     }
 
     pub fn options_slot_for_record(fields: &[&str]) -> Option<usize> {
@@ -4835,6 +4844,40 @@ impl FormFieldSchema {
             )
     }
 
+    /// A single counted table follows the addition list. Gantt has a
+    /// dedicated schema that checks the count against the complete record.
+    pub fn header_without_table<'a>(fields: &'a [&'a str]) -> &'a [&'a str] {
+        if fields.first().copied() != Some("37") {
+            return fields;
+        }
+        let offset = usize::from(fields.get(5).is_some_and(|s| s.trim().starts_with('{')));
+        let count = FormSpecialFieldSchema::NESTED_ITEM_COUNT_SLOT + offset;
+        // With both services present 8.3.27 publishes only the view.
+        // The modern adapter selects the table before reading this header.
+        if fields.len() == count + 3
+            && fields[5 + offset].trim() == "20"
+            && fields[count - 1].trim() == "1"
+            && fields[count].trim().starts_with("{5,")
+            && fields[count + 1].trim() == "1"
+            && fields[count + 2].trim().starts_with("{55,")
+        {
+            return &fields[..=count + 1];
+        }
+        if fields.len() == count + 2
+            && fields[5 + offset].trim() != "12"
+            && fields[count - 1].trim() == "0"
+            && fields[count].trim() == "1"
+            && fields[count + 1].trim().starts_with("{55,")
+        {
+            &fields[..=count]
+        } else {
+            fields
+        }
+    }
+
+    pub const SERVICE_NAME: usize = 6;
+    pub const KIND: usize = 5;
+    pub const PDF_VIEW_COUNT: usize = 57;
     pub const SHORTCUT: usize = 37;
     pub const GROUP_SHORTCUT: usize = 18;
     pub const BUTTON_SHORTCUT: usize = 23;
@@ -6103,6 +6146,8 @@ pub struct FormSearchStringAdditionSchema {
 }
 
 impl FormSearchStringAdditionSchema {
+    pub const MENU_SLOT: usize = 15;
+    pub const TIP_SLOT: usize = 17;
     pub const SOURCE_SLOT: usize = 19;
     pub const OPTIONS_SLOT: usize = 13;
     const FIELD_COUNT: usize = 24;
