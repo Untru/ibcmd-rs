@@ -98,10 +98,13 @@ def derive(source, case, rewrite, out_name='input.cf', post=None):
     entries[cfg] = ('﻿' + text).encode('utf-8')
     dst = os.path.join(FIXTURES, 'old_roots', case)
     os.makedirs(dst, exist_ok=True)
-    container = v8c.write15(entries, storage_version)
-    if 'configinfo' in entries and 'root' not in entries:
+    # CFE module bodies are themselves V8 containers. Keep the outer DEFLATE
+    # layer on both passes so configinfo describes the bytes actually stored.
+    extension = 'configinfo' in entries and 'root' not in entries
+    container = v8c.write15(entries, storage_version, deflate_all=extension)
+    if extension:
         entries['configinfo'] = refresh_manifest(entries, container)
-        container = v8c.write15(entries, storage_version)
+        container = v8c.write15(entries, storage_version, deflate_all=True)
         assert refresh_manifest(entries, container) == entries['configinfo']
     open(os.path.join(dst, out_name), 'wb').write(container)
     print('ok', case, len(fields), 'fields')
