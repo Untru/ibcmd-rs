@@ -1516,9 +1516,8 @@ fn settle_platform(
                     // the effective inventory and descriptor references.
                     if !incremental {
                         let path = absolute_path(output_dir)?;
-                        // A file base is checked for its active storage first,
-                        // so a refusal does not create the directory.
-                        if known.file_infobase.is_none() || (!overwrite && path.exists()) {
+                        // Defer creation until the File snapshot is readable.
+                        if known.file_infobase.is_none() || path.exists() {
                             if overwrite {
                                 crate::mssql_dump::incremental::prepare_output_dir(&path)?;
                             } else {
@@ -1867,7 +1866,14 @@ fn is_internal_dump_path(relative: &Path) -> bool {
 
 fn count_files(root: &Path) -> Result<usize> {
     let mut count = 0;
-    for entry in WalkDir::new(root) {
+    for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
+        !(entry.depth() == 1
+            && entry.file_type().is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(ibcmd_xml::source_tree::is_export_scratch))
+    }) {
         let entry = entry?;
         if entry.file_type().is_file() {
             count += 1;
@@ -2195,10 +2201,13 @@ mod tests {
         let missing = rows.remove(body).file_name;
         ibcmd_filedb::replace_config_table(db, "CONFIG", &rows).unwrap();
 
+        let load = settings_in(&scratch, &[]);
+        resolve_connection_with(args.connection(), &load).unwrap();
+        assert!(!args.output_dir.exists());
+
         fs::create_dir(&args.output_dir).unwrap();
         let previous = args.output_dir.join("previous.xml");
         fs::write(&previous, b"<previous/>").unwrap();
-        let load = settings_in(&scratch, &[]);
         let config = resolve_connection_with(args.connection(), &load).unwrap();
         assert_eq!(fs::read(&previous).unwrap(), b"<previous/>");
         let error = export_config_report(
