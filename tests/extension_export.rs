@@ -192,7 +192,7 @@ fn a_degraded_root_skips_the_index_and_strict_overwrite_preserves_edits() {
 }
 
 #[test]
-fn a_configinfo_that_does_not_match_the_entries_refuses_publication() {
+fn a_storage_row_missing_from_configinfo_refuses_publication() {
     // This deliberately corrupt fixture is not a root-degradation case:
     // integrity failure must reject the whole file before publishing XML.
     let input = common::fixture("configinfo_mismatch/input.cfe");
@@ -205,7 +205,12 @@ fn a_configinfo_that_does_not_match_the_entries_refuses_publication() {
     );
     assert_eq!(run.status.code(), Some(2), "{report}");
     assert!(report.contains("\"export_failed\""), "{report}");
-    assert!(report.contains("CFE manifest"), "{report}");
+    assert!(
+        report.contains(
+            "CFE storage row 11111111-1111-4111-8111-111111111111 is absent from configinfo"
+        ),
+        "{report}"
+    );
     assert!(
         common::files(&out).is_empty(),
         "corrupt CFE published files"
