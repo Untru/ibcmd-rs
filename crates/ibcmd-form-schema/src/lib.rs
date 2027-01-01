@@ -81,6 +81,27 @@ pub mod appearance {
     }
 }
 
+/// In a column or parameter, the general reference set precedes these
+/// builtins. Other metadata references do not have this ordering.
+pub const ANY_IB_REF: &str = "cfg:AnyIBRef";
+
+pub fn is_any_ref_set(part: &str, value: &str) -> bool {
+    part == "TypeSet" && value == ANY_IB_REF
+}
+
+pub fn any_ref_position(types: &[String]) -> Option<usize> {
+    let mut position = None;
+    for (index, ty) in types.iter().enumerate() {
+        match ty.as_str() {
+            ANY_IB_REF if position.is_none() => position = Some(index),
+            "xs:boolean" | "xs:string" | "xs:dateTime" | "xs:decimal" | "v8:ValueListType"
+            | "v8:TypeDescription" => {}
+            _ => return None,
+        }
+    }
+    position
+}
+
 /// Whether the authored type declares its own form columns.
 pub fn is_declared_form_column_collection_type(name: &str) -> bool {
     matches!(name, "v8:ValueTable" | "v8:ValueTree")

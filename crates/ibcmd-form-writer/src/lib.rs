@@ -1028,6 +1028,7 @@ pub struct FormXmlAttribute {
 /// the one grammar in `format_form_type_spec_pattern`.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 struct FormXmlTypeSpec {
+    any_ref_set: bool,
     types: Vec<String>,
     string_length: Option<String>,
     string_allowed_length: Option<String>,
@@ -1074,6 +1075,7 @@ struct FormXmlAdditionalColumns {
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 struct FormXmlParameter {
     name: String,
+    any_ref_set: bool,
     types: Vec<String>,
     string_length: Option<String>,
     string_allowed_length: Option<String>,
@@ -6452,9 +6454,12 @@ fn native_field_payload(
                 choice_list: &native_choice_list(item, source)?,
                 choice_parameters: &native_choice_parameters(item, source)?,
                 available_types: &match item.available_types.as_ref() {
-                    Some(spec) => {
-                        format_form_type_spec_pattern("InputField AvailableTypes", spec, source)?
-                    }
+                    Some(spec) => format_form_type_spec_pattern(
+                        "InputField AvailableTypes",
+                        spec,
+                        source,
+                        false,
+                    )?,
                     None => "{\"Pattern\"}".to_string(),
                 },
                 text_input_tail: native_text_input_tail(item)?,
@@ -8846,7 +8851,7 @@ fn format_native_form_body_with_bindings(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
-    let bind_appearance = defaults.new_2_20;
+    let fresh_layout = defaults.new_2_20;
     let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
     let one_slot_commands = defaults.one_slot_commands;
     if defaults.new_2_20
@@ -8924,8 +8929,12 @@ fn format_native_form_body_with_bindings(
         let mut columns = Vec::with_capacity(attribute.columns.len());
         for column in &attribute.columns {
             let column_title = format_form_title_value(&column.title);
-            let column_pattern =
-                format_form_type_spec_pattern("Form Attribute Column", &column.spec, source)?;
+            let column_pattern = format_form_type_spec_pattern(
+                "Form Attribute Column",
+                &column.spec,
+                source,
+                fresh_layout,
+            )?;
             let column_options = functional_options(&column.functional_options)?;
             let (column_view, column_edit) = native_column_rights(column, source)?;
             columns.push(ibcmd_form_native::format_form_attribute_column(
@@ -8946,8 +8955,12 @@ fn format_native_form_body_with_bindings(
             let mut records = String::new();
             for column in &block.columns {
                 let column_title = format_form_title_value(&column.title);
-                let column_pattern =
-                    format_form_type_spec_pattern("Form Additional Column", &column.spec, source)?;
+                let column_pattern = format_form_type_spec_pattern(
+                    "Form Additional Column",
+                    &column.spec,
+                    source,
+                    false,
+                )?;
                 let column_options = functional_options(&column.functional_options)?;
                 let (column_view, column_edit) = native_column_rights(column, source)?;
                 records.push(',');
@@ -8977,7 +8990,7 @@ fn format_native_form_body_with_bindings(
             .element_type
             .as_ref()
             .map(|spec| {
-                format_form_type_spec_pattern("Form Attribute ElementType", spec, source)
+                format_form_type_spec_pattern("Form Attribute ElementType", spec, source, false)
                     .map(|pattern| ibcmd_form_native::format_form_value_list_element_type(&pattern))
             })
             .transpose()?;
@@ -9074,7 +9087,7 @@ fn format_native_form_body_with_bindings(
     // section of its own.
     let mut parameters = String::new();
     for parameter in &properties.parameters {
-        let pattern = format_form_parameter_type_pattern(parameter, source)?;
+        let pattern = format_form_parameter_type_pattern(parameter, source, fresh_layout)?;
         parameters.push(',');
         parameters.push_str(&ibcmd_form_native::format_form_parameter(
             &parameter.name,
@@ -9201,7 +9214,7 @@ fn format_native_form_body_with_bindings(
             .as_deref()
         {
             Some(subtree) => {
-                if bind_appearance
+                if fresh_layout
                     && let Some(section) =
                         declared_appearance_bindings(subtree, &properties.attributes)?
                 {
@@ -9560,8 +9573,12 @@ fn inherited_attribute_record(
         .columns
         .iter()
         .map(|column| {
-            let pattern =
-                format_form_type_spec_pattern("inherited form column", &column.spec, Some(source))?;
+            let pattern = format_form_type_spec_pattern(
+                "inherited form column",
+                &column.spec,
+                Some(source),
+                false,
+            )?;
             Ok(ibcmd_form_native::format_form_attribute_column(
                 &ibcmd_form_native::NativeFormAttributeColumn {
                     id: &column.id,
@@ -13163,6 +13180,7 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
                             let value = text_value.trim();
                             if local == "TypeSet" {
                                 if !value.is_empty() {
+                                    parameter.any_ref_set |= value == ibcmd_form_schema::ANY_IB_REF;
                                     parameter.types.push(value.to_string());
                                 }
                             } else {
@@ -25175,7 +25193,7 @@ fn patch_form_body_parameter_entry(
     if !parameter.types.is_empty()
         && let Some(type_range) = fields.get(2)
     {
-        let type_pattern = format_form_parameter_type_pattern(parameter, source)?;
+        let type_pattern = format_form_parameter_type_pattern(parameter, source, false)?;
         if !one_c_values_equal_ignoring_ws(&text[type_range.clone()], &type_pattern) {
             replacements.push((type_range.clone(), type_pattern));
         }
@@ -25231,7 +25249,7 @@ fn format_form_body_new_parameter(
     Ok(format!(
         "{{0,{},{},{}}}",
         format_1c_string(&parameter.name),
-        format_form_parameter_type_pattern(parameter, source)?,
+        format_form_parameter_type_pattern(parameter, source, false)?,
         if parameter.key_parameter == Some(true) {
             "1"
         } else {
@@ -25240,13 +25258,26 @@ fn format_form_body_new_parameter(
     ))
 }
 
+fn ordered_pattern_types(types: &[String], any_ref_set: bool) -> std::borrow::Cow<'_, [String]> {
+    if any_ref_set
+        && let Some(position) = ibcmd_form_schema::any_ref_position(types)
+        && position > 0
+    {
+        let mut ordered = types.to_vec();
+        ordered[..=position].rotate_right(1);
+        return std::borrow::Cow::Owned(ordered);
+    }
+    std::borrow::Cow::Borrowed(types)
+}
+
 fn format_form_parameter_type_pattern(
     parameter: &FormXmlParameter,
     source: Option<&dyn MetadataSource>,
+    fresh: bool,
 ) -> Result<String> {
     let value_types = parse_metadata_type_pattern_elements(
         "Form Parameter",
-        &parameter.types,
+        &ordered_pattern_types(&parameter.types, fresh && parameter.any_ref_set),
         parameter.string_length.clone(),
         parameter.string_allowed_length.clone(),
         parameter.number_digits.clone(),
@@ -25649,10 +25680,11 @@ fn format_form_type_spec_pattern(
     kind: &str,
     spec: &FormXmlTypeSpec,
     source: Option<&dyn MetadataSource>,
+    fresh: bool,
 ) -> Result<String> {
     let value_types = parse_metadata_type_pattern_elements(
         kind,
-        &spec.types,
+        &ordered_pattern_types(&spec.types, fresh && spec.any_ref_set),
         spec.string_length.clone(),
         spec.string_allowed_length.clone(),
         spec.number_digits.clone(),
@@ -27468,9 +27500,9 @@ fn path_ends_with_for_form_type_text(path: &[String]) -> bool {
 /// One text node of a `<Type>` block, stored where it belongs.
 fn apply_form_type_spec_part(spec: &mut FormXmlTypeSpec, part: &str, value: &str) {
     match part {
-        // A type set is one entry of the pattern like any other, and pushing
-        // it here is what keeps the list in XML order.
+        // Preserve XML order for data paths and edits to existing forms.
         "Type" | "TypeSet" if !value.is_empty() => {
+            spec.any_ref_set |= ibcmd_form_schema::is_any_ref_set(part, value);
             spec.types.push(value.to_string());
         }
         "TypeId" if !value.is_empty() => spec.types.push(format!("{RAW_TYPE_ID_PREFIX}{value}")),
@@ -28243,6 +28275,40 @@ mod tests {
         )
         .unwrap_err();
         assert!(refusal.to_string().contains("ResultSheet"));
+        Ok(())
+    }
+
+    #[test]
+    fn reference_set_precedes_builtins_only_in_measured_patterns() -> anyhow::Result<()> {
+        let types = "<Type><v8:Type>xs:string</v8:Type><v8:Type>xs:decimal</v8:Type>\
+                     <v8:TypeSet>cfg:AnyIBRef</v8:TypeSet></Type>";
+        let xml = format!(
+            "{FORM_XML_HEAD}<Attributes><Attribute name='Rows' id='1'>\
+             <Type><v8:Type>v8:ValueTable</v8:Type></Type><Columns>\
+             <Column name='Value' id='2'>{types}</Column></Columns></Attribute></Attributes>\
+             <Parameters><Parameter name='Value'>{types}</Parameter></Parameters></Form>"
+        );
+        let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let spec = &props.attributes[0].columns[0].spec;
+        let param = &props.parameters[0];
+        for (types, set) in [
+            (&spec.types, spec.any_ref_set),
+            (&param.types, param.any_ref_set),
+        ] {
+            assert_eq!(
+                super::ordered_pattern_types(types, set).as_ref(),
+                ["cfg:AnyIBRef", "xs:string", "xs:decimal"]
+            );
+            assert_eq!(
+                super::ordered_pattern_types(types, false).as_ref(),
+                types.as_slice()
+            );
+        }
+        let mixed = ["cfg:CatalogRef.Probe", "cfg:AnyIBRef"].map(String::from);
+        assert_eq!(
+            super::ordered_pattern_types(&mixed, true).as_ref(),
+            mixed.as_slice()
+        );
         Ok(())
     }
 
