@@ -22641,6 +22641,9 @@ pub(super) fn initial_table_properties(wrapper: &str, tag: &str, fields: &[&str]
         if key == TableBagKey::PicturePathString.key() {
             return matches!(variant, FormRootVariant::String(raw) if crate::record_text::parse_1c_quoted_string(raw).is_ok());
         }
+        if key == TableBagKey::RowFilter.key() && value == TableBagKey::EMPTY_STRING {
+            return true;
+        }
         if [TableBagKey::TopLevelParent.key(), TableBagKey::RowFilter.key()].contains(&key) {
             return variant == FormRootVariant::Undefined;
         }
@@ -22706,6 +22709,9 @@ fn parse_form_table_root_property_bool(value: &str) -> Option<bool> {
 }
 
 fn parse_form_table_root_property_undefined(value: &str) -> Option<bool> {
+    if value.trim() == TableBagKey::EMPTY_STRING {
+        return Some(false);
+    }
     let fields = split_1c_braced_fields(value, 0)?;
     matches!(fields.as_slice(), [marker] if marker.trim() == "\"U\"").then_some(true)
 }
@@ -22779,6 +22785,12 @@ pub(super) fn form_table_counted_bag_undefined(
         }
     }
     match value {
+        Some(marker)
+            if key == TableBagKey::RowFilter.key()
+                && marker.trim() == TableBagKey::EMPTY_STRING =>
+        {
+            Some(false)
+        }
         Some(marker) => parse_form_standalone_undefined_marker(marker),
         None => implicit_undefined.then_some(true),
     }
@@ -34308,6 +34320,7 @@ fn format_form_table_property_xml(
             })
             .unwrap_or_default(),
         FormTableXmlProperty::TopLevelParent => match item.top_level_parent_nil {
+            Some(false) => format!("{tab}<TopLevelParent/>\r\n"),
             Some(true) => format!("{tab}<TopLevelParent xsi:nil=\"true\"/>\r\n"),
             _ => String::new(),
         },
@@ -34884,6 +34897,9 @@ pub(super) fn format_form_child_item_xml(
         && item.row_filter_nil == Some(true)
         && (item.table_settings_view_mode.is_some()
             || item.settings_named_item_detailed_representation.is_some());
+    if item.tag == "Table" && item.row_filter_nil == Some(false) {
+        xml.push_str(&format!("{tab}\t<RowFilter/>\r\n"));
+    }
     if item.tag == "Table" && item.row_filter_nil == Some(true) && !settings_table_row_filter {
         xml.push_str(&format!("{tab}\t<RowFilter xsi:nil=\"true\"/>\r\n"));
     }

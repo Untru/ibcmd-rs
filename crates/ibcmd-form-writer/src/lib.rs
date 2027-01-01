@@ -1201,6 +1201,7 @@ pub struct FormXmlChildItem {
     pub restore_current_row: Option<bool>,
     #[doc(hidden)]
     pub row_filter_nil: Option<bool>,
+    empty_table_value: Option<&'static str>,
     #[doc(hidden)]
     pub row_picture_data_path: Option<String>,
     resolved_row_picture: Option<String>,
@@ -5173,6 +5174,17 @@ fn native_table_property_bag(
         || ["AutoRefresh", "UpdateOnDataChange"]
             .iter()
             .any(|name| item.scalars.contains_key(*name));
+    if item.empty_table_value.is_some()
+        && (!plain_attribute
+            || dynamic_list
+            || item.row_filter_nil.is_some()
+            || item.top_level_parent_nil.is_some())
+    {
+        anyhow::bail!(
+            "unsupported empty RowFilter or TopLevelParent on table {}",
+            item.name
+        );
+    }
     if item.row_filter_nil == Some(false) {
         anyhow::bail!("unsupported RowFilter on table {}", item.name);
     }
@@ -5300,7 +5312,18 @@ fn native_table_property_bag(
         if item.row_filter_nil == Some(true) {
             bag.push(("13", "{\"U\"}".to_string()));
         }
-        if item.allow_getting_current_row_url.is_some() {
+        if let Some(key) = item.empty_table_value {
+            if !bag.is_empty()
+                || item.allow_getting_current_row_url.is_some()
+                || item.row_picture_data_path.is_some()
+            {
+                anyhow::bail!(
+                    "unsupported mixed RowFilter or TopLevelParent on table {}",
+                    item.name
+                );
+            }
+            bag.push((key, TableBagKey::EMPTY_STRING.to_owned()));
+        } else if item.allow_getting_current_row_url.is_some() {
             if !plain_attribute || !bag.is_empty() || item.row_picture_data_path.is_some() {
                 return Err(anyhow!(
                     "unsupported Table.AllowGettingCurrentRowURL binding or mixed bag"
@@ -11176,6 +11199,18 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
                             item.choice_list_present = true;
                             item.choice_list = Some(Vec::new());
                         }
+                        "TopLevelParent" | "RowFilter"
+                            if event.attributes().next().is_none()
+                                && item.row_filter_nil.is_none()
+                                && item.top_level_parent_nil.is_none()
+                                && item.empty_table_value.is_none() =>
+                        {
+                            item.empty_table_value = Some(if local == "RowFilter" {
+                                TableBagKey::RowFilter.key()
+                            } else {
+                                ibcmd_form_schema::FormTableRootPropertyBagKey::EMPTY_PARENT_KEY
+                            });
+                        }
                         "RowFilter" => {
                             item.row_filter_nil = Some(
                                 item.row_filter_nil.is_none()
@@ -15860,6 +15895,7 @@ fn parse_form_child_item_xml(
         choice_folders_and_items: None,
         restore_current_row: None,
         row_filter_nil: None,
+        empty_table_value: None,
         row_picture_data_path: None,
         resolved_row_picture: None,
         update_on_data_change: None,

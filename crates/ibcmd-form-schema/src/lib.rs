@@ -11074,6 +11074,8 @@ pub enum FormTableRootPropertyBagKey {
 }
 
 impl FormTableRootPropertyBagKey {
+    pub const EMPTY_PARENT_KEY: &'static str = "10";
+
     pub const fn key(self) -> usize {
         match self {
             Self::RestoreCurrentRow => 9,
@@ -11100,6 +11102,7 @@ pub enum FormTablePropertyBagKey {
 }
 
 impl FormTablePropertyBagKey {
+    pub const EMPTY_STRING: &'static str = r#"{"S",""}"#;
     /// The no-period representation written by native_table_property_bag.
     /// The explicit Custom period carries a separate type and date pair.
     pub const EMPTY_PERIOD: &'static str = r##"{"#",2fdc88ec-7c9b-43cd-8b0d-7d4dbbd0d1b3}"##;

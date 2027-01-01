@@ -1367,3 +1367,17 @@ fn addition_source_kind_is_independent_of_control_kind() -> Result<()> {
     assert!(xml.contains("<SearchControlAddition "));
     Ok(())
 }
+
+#[test]
+fn isolated_empty_table_values_are_strings_not_undefined() -> Result<()> {
+    for (name, key) in [("TopLevelParent", "10"), ("RowFilter", "13")] {
+        let property = format!("<{name}/>");
+        let source = form("Table", name, &property);
+        let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        let record = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+        assert!(record.contains(&format!(r#",1,{key},{{"S",""}},"#)));
+        assert!(export(&parsed)?.contains(&property));
+    }
+    Ok(())
+}
