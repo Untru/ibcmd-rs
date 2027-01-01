@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_restructure::configuration_service::CompatibilityMode;
 
 use super::{
@@ -925,6 +925,45 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     decode_parts(&read_descriptor(row, true)?, context)
 }
 
+fn mobile_urls(node: &Brace) -> Result<Element> {
+    let [count, entries @ ..] = list(node)? else {
+        bail!("missing URL count");
+    };
+    if usize::try_from(number(count)?)? != entries.len() {
+        bail!("mobile URL count mismatch");
+    }
+    let mut urls = el("MobileApplicationURLs");
+    for entry in entries {
+        let [marker, class, payload] = list(entry)? else {
+            bail!("expected a typed mobile URL");
+        };
+        if string(marker)? != cfg::MOBILE_URL_MARKER || atom(class)? != cfg::MOBILE_URL_CLASS_ID {
+            bail!("unknown mobile URL class");
+        }
+        let [version, url, android, ios, windows] = list(payload)? else {
+            bail!("unknown mobile URL shape");
+        };
+        if atom(version)? != cfg::MOBILE_URL_REVISION {
+            bail!("unknown mobile URL revision");
+        }
+        let boolean = |node: &Brace| {
+            let value = atom(node)?;
+            ibcmd_1c_text::parse_1c_bool_flag(value)
+                .map(ibcmd_1c_text::xml_bool)
+                .ok_or_else(|| anyhow!("invalid mobile URL flag {value}"))
+        };
+        urls.children.push(
+            el("v8:Value")
+                .attr("type", cfg::MOBILE_URL_TYPE)
+                .child(leaf("app:baseUrl", string(url)?))
+                .child(leaf("app:useAndroid", boolean(android)?))
+                .child(leaf("app:useIOS", boolean(ios)?))
+                .child(leaf("app:useWindows", boolean(windows)?)),
+        );
+    }
+    Ok(urls)
+}
+
 fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) -> Result<Element> {
     let tuple = parsed.tuple.as_ref();
     let promoted = super::complete_export_prefix(tuple)?;
@@ -999,14 +1038,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
             }
         }
     }
-    for (index, expected) in [
-        (20, "{0,0}"),
-        (42, "\"\""),
-        (44, "1"),
-        (49, "1"),
-        (54, "{0}"),
-        (58, "1"),
-    ] {
+    for (index, expected) in [(20, "{0,0}"), (42, "\"\""), (44, "1"), (49, "1"), (58, "1")] {
         expect(t, index, expected)?;
     }
     match shape {
@@ -1455,7 +1487,10 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
                 .map(|role| leaf("xr:Item", role).attr("type", "xr:MDObjectRef")),
         ),
     );
-    push(el("MobileApplicationURLs"));
+    push(
+        mobile_urls(item(t, cfg::MOBILE_URLS_SLOT)?)
+            .context("Configuration.MobileApplicationURLs")?,
+    );
     push(share_types);
     // A tuple older than 8.5 read by 8.5 gets the defaults 8.5 gives such a
     // configuration (ERP УХ); the 8.5 tuple stores either БСП's set or those
@@ -2164,6 +2199,24 @@ mod tests {
             } else {
                 assert!(render(&row).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn mobile_url_payload_keeps_platform_flags_and_checks_count() {
+        let raw =
+            r##"{1,{"#",75978d46-0060-4051-9c7e-ee13dd829d2b,{0,"https://example.org",0,1,0}}}"##;
+        let row = parse_row(raw.as_bytes()).unwrap();
+        let urls = super::mobile_urls(&row).unwrap();
+        let value = urls.child("Value").unwrap();
+        assert_eq!(value.child_text("useIOS"), Some("true"));
+        assert_eq!(value.child_text("useAndroid"), Some("false"));
+        assert_eq!(value.child_text("useWindows"), Some("false"));
+        let mut props = super::el("Properties");
+        props.children.push(urls);
+        assert_eq!(super::super::mobile_urls(&props).unwrap(), row);
+        for bad in [raw.replacen("{1,", "{2,", 1), raw.replace(",1,0}", ",3,0}")] {
+            assert!(super::mobile_urls(&parse_row(bad.as_bytes()).unwrap()).is_err());
         }
     }
 

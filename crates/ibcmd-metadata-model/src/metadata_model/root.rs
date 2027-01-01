@@ -666,7 +666,6 @@ fn properties_tuple(
     let defaults = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
     for name in [
         "RequiredMobileApplicationPermissions",
-        "MobileApplicationURLs",
         "DatabaseTablespacesUseMode",
     ] {
         use ibcmd_schema::ConfigurationPropertyEvidencedDefault::{Empty, Text};
@@ -863,6 +862,7 @@ fn properties_tuple(
         }),
         permission_flags(&legacy_permissions, &legacy_messages),
         functionality_table(&functionalities, shape, &messages),
+        mobile_urls(p).context("Configuration.MobileApplicationURLs")?,
         share_request_types(p)?,
     ];
     if !v79 {
@@ -1695,6 +1695,50 @@ fn permission_map(
     Brace::List(items)
 }
 
+fn mobile_urls(p: &Element) -> Result<Brace> {
+    let mut lists = p.children_named("MobileApplicationURLs");
+    let Some(urls) = lists.next() else {
+        return Ok(brace_list![Brace::num(0)]);
+    };
+    if lists.next().is_some() || !urls.text.trim().is_empty() || !urls.attrs.is_empty() {
+        bail!("expected one MobileApplicationURLs list");
+    }
+    let mut entries = vec![Brace::num(urls.children.len() as i64)];
+    for value in &urls.children {
+        if value.name != cfg::MOBILE_URL_ELEMENT
+            || value.attr("type") != Some(cfg::MOBILE_URL_TYPE)
+            || value.attrs.len() != 1
+            || !value.text.trim().is_empty()
+            || value.children.len() != 4
+        {
+            bail!("expected a typed MobileApplicationURL with four properties");
+        }
+        let field = |name: &str| -> Result<&str> {
+            let node = value
+                .child(name)
+                .with_context(|| format!("missing {name}"))?;
+            if !node.children.is_empty() || !node.attrs.is_empty() {
+                bail!("expected a scalar {name}");
+            }
+            Ok(node.text.as_str())
+        };
+        let flag =
+            |name: &str| -> Result<Brace> { Ok(Brace::flag(parse_bool(field(name)?.trim())?)) };
+        entries.push(brace_list![
+            Brace::str(cfg::MOBILE_URL_MARKER),
+            Brace::atom(cfg::MOBILE_URL_CLASS_ID),
+            brace_list![
+                Brace::atom(cfg::MOBILE_URL_REVISION),
+                Brace::str(field("baseUrl")?),
+                flag("useAndroid")?,
+                flag("useIOS")?,
+                flag("useWindows")?,
+            ],
+        ]);
+    }
+    Ok(Brace::List(entries))
+}
+
 /// Field 59: `{<n>,{"#",<type>,{0,"<mime>","<uti>","<ext>",<variant>,<custom>}}...}`.
 fn share_request_types(p: &Element) -> Result<Brace> {
     let values = p
@@ -1928,6 +1972,7 @@ mod tests {
             )
             .is_err()
         );
+        assert!(compile_root("MobileApplicationURLs", "<Value/>").is_err());
         assert!(compile_root("DefaultInterface", "Interface.Unknown").is_err());
         assert!(
             compile_root(
@@ -1941,10 +1986,6 @@ mod tests {
             (
                 "RequiredMobileApplicationPermissions",
                 "<Value>Camera</Value>",
-            ),
-            (
-                "MobileApplicationURLs",
-                "<Value><baseUrl>https://example.org</baseUrl></Value>",
             ),
             ("CompatibilityMode", "DontUse"),
             ("DatabaseTablespacesUseMode", "Use"),

@@ -24,6 +24,12 @@ pub const F_USE_PURPOSES: FieldId = FieldId("UsePurposes");
 pub use crate::basic_form::{USE_PURPOSE_VALUES, USE_PURPOSES_GUID};
 pub const F_SCRIPT_VARIANT: FieldId = FieldId("ScriptVariant");
 pub const F_DEFAULT_INTERFACE: FieldId = FieldId("DefaultInterface");
+pub const MOBILE_URLS_SLOT: usize = 54;
+pub const MOBILE_URL_MARKER: &str = "#";
+pub const MOBILE_URL_REVISION: &str = "0";
+pub const MOBILE_URL_ELEMENT: &str = "Value";
+pub const MOBILE_URL_TYPE: &str = "app:MobileApplicationURL";
+pub const MOBILE_URL_CLASS_ID: &str = "75978d46-0060-4051-9c7e-ee13dd829d2b";
 pub const F_RESTRICTION_ROLES: FieldId = FieldId("StandaloneConfigurationRestrictionRoles");
 pub const F_APPEARANCE_TEMPLATE: FieldId = FieldId("DefaultReportAppearanceTemplate");
 pub const F_ADDITIONAL_DICTIONARIES: FieldId = FieldId("AdditionalFullTextSearchDictionaries");
@@ -508,7 +514,7 @@ const SLOTS_V68: &[SlotAccounting] = &[
     SlotAccounting::DeferredUnmodeled,                           // 51
     SlotAccounting::Field(F_RESTRICTION_ROLES),                  // 52
     SlotAccounting::DeferredUnmodeled, // 53: UsedMobileApplicationFunctionalities
-    SlotAccounting::IgnoredWithDefault("{0}"), // 54
+    SlotAccounting::DeferredUnmodeled, // 54: MobileApplicationURLs
     SlotAccounting::Field(F_URL_STORAGE), // 55
     SlotAccounting::Field(F_APPEARANCE_TEMPLATE), // 56
     SlotAccounting::Field(F_BINARY_DATA_STORAGE_MODE), // 57
@@ -662,7 +668,9 @@ pub fn historical_prefix_tail(tag: &str, arity: usize) -> Option<Vec<HistoricalP
             (53, SlotAccounting::DeferredUnmodeled) => {
                 HistoricalPrefixTailValue::FunctionalityTable
             }
-            (59, SlotAccounting::DeferredUnmodeled) => HistoricalPrefixTailValue::Literal("{0}"),
+            (MOBILE_URLS_SLOT | 59, SlotAccounting::DeferredUnmodeled) => {
+                HistoricalPrefixTailValue::Literal("{0}")
+            }
             _ => return None,
         };
         tail.push(value);
