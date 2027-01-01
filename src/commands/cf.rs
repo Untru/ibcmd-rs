@@ -1712,10 +1712,15 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 )
             })?;
     let is_external = external.is_some();
-    let recovery = if aside.is_some() {
-        format!(". {}", crate::update::KEPT_EXPORT)
-    } else {
-        String::new()
+    let recovery = |stage: Option<&Overwrite>| {
+        if aside.is_some()
+            || (args.overwrite
+                && stage.is_some_and(|stage| matches!(stage.destination_is_empty(), Ok(false))))
+        {
+            format!(". {}", crate::update::KEPT_EXPORT)
+        } else {
+            String::new()
+        }
     };
     let export = match external {
         Some(report) => report,
@@ -1731,7 +1736,10 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 &args,
                 profile.clone(),
                 "export_failed",
-                format!("failed to export CF storage image: {source:#}{recovery}"),
+                format!(
+                    "failed to export CF storage image: {source:#}{}",
+                    recovery(overwrite.as_ref())
+                ),
             )
         })?,
     };
@@ -1759,6 +1767,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         export.output_dir = args.output_dir.clone();
         let mut errors = Vec::new();
         if let Some(message) = missing_root {
+            let recovery = recovery(overwrite.as_ref());
             errors.push(diagnostic(
                 "missing_root_descriptor",
                 format!("{message}{recovery}. See export.storage.entries for names and reasons"),

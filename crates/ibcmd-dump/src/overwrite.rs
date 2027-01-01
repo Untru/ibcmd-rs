@@ -173,13 +173,18 @@ impl Overwrite {
         self.scratch.join(TREE)
     }
 
+    /// Check for previous output without counting the staging tree itself.
+    pub fn destination_is_empty(&self) -> Result<bool> {
+        let output = self.scratch.parent().context("missing output directory")?;
+        Ok(entries(output, Some(&self.skipped))?.is_empty())
+    }
+
     /// A partial export may fill an empty destination. Check the same entries
     /// publication would withdraw, and forbid withdrawal even if files arrive
     /// between this check and publication.
     pub fn restrict_to_empty(&mut self) -> Result<bool> {
         self.replace = false;
-        let output = self.scratch.parent().context("missing output directory")?;
-        Ok(entries(output, Some(&self.skipped))?.is_empty())
+        self.destination_is_empty()
     }
 
     /// The caller applies the root, failed-row and opacity checks first.
