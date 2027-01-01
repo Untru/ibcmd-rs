@@ -1135,17 +1135,19 @@ fn decode_db_field_value(
     // Both owner fields and child wrapper fields can point to objects
     // whose names have not yet been indexed.
     if resolver.defer_indexed_fields()
-        && matches!(
-            spec.value_kind,
+        && match spec.value_kind {
+            ValueKind::WrappedDesignTimeRef { .. } => {
+                deferred::attribute_needs_index(spec.value_kind, node)
+            }
             ValueKind::TypedValue
-                | ValueKind::DesignTimeRef { .. }
-                | ValueKind::WrappedDesignTimeRef { .. }
-                | ValueKind::DesignTimeRefList { .. }
-                | ValueKind::FieldRefList
-                | ValueKind::StandardTabularSections
-                | ValueKind::StandardAttributes
-                | ValueKind::Characteristics
-        )
+            | ValueKind::DesignTimeRef { .. }
+            | ValueKind::DesignTimeRefList { .. }
+            | ValueKind::FieldRefList
+            | ValueKind::StandardTabularSections
+            | ValueKind::StandardAttributes
+            | ValueKind::Characteristics => true,
+            _ => false,
+        }
     {
         return deferred::Source::Db(profile).retain_field(spec, node);
     }
@@ -1372,6 +1374,31 @@ fn encode_db_field_value(
 // BasicFeature / Attribute Codec (CatalogAttribute, DocumentAttribute, TS Attribute)
 // ---------------------------------------------------------------------------
 
+// The measured wrappers carry either an explicit mode or a reference.
+fn validate_storage_tail(object: &IrObject, revision: &RevisionSpec) -> Result<()> {
+    let explicit = |id| object.get(id).is_some_and(|v| !v.matches_default(Some("")));
+    let mode = explicit(F_BINARY_DATA_STORAGE_LOCATION_USE);
+    let reference = explicit(F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD);
+    if mode && reference {
+        bail!(
+            "{:?} {}: unmeasured binary storage mode and reference together",
+            object.kind,
+            object.name()
+        );
+    }
+    let stores = |id| revision.slots.contains(&SlotAccounting::Field(id));
+    if (mode && !stores(F_BINARY_DATA_STORAGE_LOCATION_USE))
+        || (reference && !stores(F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD))
+    {
+        bail!(
+            "{:?} {}: binary storage settings require a modern attribute wrapper",
+            object.kind,
+            object.name()
+        );
+    }
+    Ok(())
+}
+
 pub fn decode_attribute_item(
     stored: &Brace,
     kind: ObjectKind,
@@ -1440,6 +1467,7 @@ pub fn decode_attribute_item(
         }
     }
 
+    validate_storage_tail(&object, wrapper_rev)?;
     // Historical attribute wrappers (`3` for Catalog/Document, `6` for TS) omit `DataHistory` -> `Use`.
     if object.get(F_DATA_HISTORY).is_none() && schema.field(F_DATA_HISTORY).is_some() {
         object.set(F_DATA_HISTORY, IrValue::Enum(Some("Use".to_owned())));
@@ -1777,34 +1805,24 @@ pub fn encode_attribute_item(
     let revisions = basic_feature::attribute_wrapper_revisions(object.kind)
         .ok_or_else(|| anyhow!("unsupported attribute kind {:?}", object.kind))?;
     // A register dimension gained TypeReductionMode without a binary-storage tail.
-    // A measured storage reference replaces the constant nil UUID in some wrappers.
-    let storage_ref = revisions[0].slots.contains(&SlotAccounting::Field(
-        F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
-    ));
+    // Storage tails can have either a field or a reserved nil reference.
+    let storage = revisions[0]
+        .slots
+        .contains(&SlotAccounting::Field(F_BINARY_DATA_STORAGE_LOCATION_USE));
     let revision = if !compat.is_modern()
         && revisions.len() > 1
         && (object.kind == ObjectKind::InformationRegisterDimension
-            || storage_ref
+            || storage
             || revisions[0]
                 .slots
                 .iter()
                 .any(|s| matches!(s, SlotAccounting::ConstDefault(_))))
     {
-        if storage_ref
-            && [
-                F_BINARY_DATA_STORAGE_LOCATION_USE,
-                F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
-            ]
-            .into_iter()
-            .filter_map(|id| object.get(id))
-            .any(|value| !value.matches_default(Some("")))
-        {
-            bail!("binary storage settings require a modern attribute wrapper");
-        }
         &revisions[1]
     } else {
         &revisions[0]
     };
+    validate_storage_tail(object, revision)?;
     let mut record = vec![Brace::atom(revision.revision_tag), body];
     for slot in &revision.slots[record.len()..] {
         record.push(match slot {

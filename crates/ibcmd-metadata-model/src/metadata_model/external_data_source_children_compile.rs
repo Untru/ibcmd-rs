@@ -43,18 +43,6 @@ fn validate_column_names<'a>(kind: &str, names: impl Iterator<Item = &'a str>) -
     Ok(())
 }
 
-#[test]
-fn projected_columns_have_one_namespace_per_virtual_relation() {
-    let duplicate = ["Cube.Dimension.Amount", "Cube.Resource.amount"];
-    assert!(validate_column_names(schema::CUBE_KIND, duplicate.into_iter()).is_err());
-    for name in ["Field.member_unique_name", "Field.PARENT_UNIQUE_NAME"] {
-        assert!(
-            validate_column_names(schema::DIMENSION_TABLE_KIND, std::iter::once(name)).is_err()
-        );
-        assert!(validate_column_names(schema::TABLE_KIND, std::iter::once(name)).is_ok());
-    }
-}
-
 fn identity(raw: &str) -> Result<String> {
     let id = uuid::Uuid::parse_str(raw)?;
     ensure!(!id.is_nil(), "nil EDS child identity");
@@ -93,8 +81,9 @@ fn named_member(context: &DescriptorContext, full: &str, kind: &str, name: &str)
     identity(&entry.uuid)
 }
 
-/// Both choice and default form slots can name an owned or a common form.
-fn form_reference(context: &DescriptorContext, text: &str) -> Result<Brace> {
+/// Inline ChoiceForm already accepts CommonForm. For default slots this
+/// target was measured only in the 2.20 layout.
+fn form_reference(context: &DescriptorContext, text: &str, allow_common: bool) -> Result<Brace> {
     if text.is_empty() {
         return Ok(Brace::nil_uuid());
     }
@@ -103,41 +92,24 @@ fn form_reference(context: &DescriptorContext, text: &str) -> Result<Brace> {
         .objects
         .get(text)
         .ok_or_else(|| anyhow!("missing EDS form {text}"))?;
-    ensure!(
-        object.kind == schema::FORM_KIND
-            || object.kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND,
-        "EDS form slot names a non-form object: {text}"
-    );
+    if object.kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND {
+        ensure!(
+            allow_common,
+            "unmeasured EDS default CommonForm in Designer {}: {text}",
+            context.version
+        );
+    } else {
+        ensure!(
+            object.kind == schema::FORM_KIND,
+            "EDS form slot names a non-form object: {text}"
+        );
+    }
     Ok(Brace::uuid(&identity(&object.uuid)?))
 }
 
-#[test]
-fn default_form_reference_checks_the_indexed_kind() -> Result<()> {
-    let mut cx = DescriptorContext::standalone("2.20");
-    let id = uuid::Uuid::from_u128(1).to_string();
-    for (kind, accepted) in [
-        (ibcmd_schema::configuration_root::COMMON_FORM_KIND, true),
-        (schema::FORM_KIND, true),
-        (ibcmd_schema::metadata_kind::CATALOG_KIND, false),
-    ] {
-        let full_name = format!("{kind}.Example");
-        cx.index.objects.insert(
-            full_name.clone(),
-            super::index::ObjectEntry {
-                kind: kind.into(),
-                name: "Example".into(),
-                uuid: id.clone(),
-                full_name: full_name.clone(),
-                path: Default::default(),
-            },
-        );
-        if accepted {
-            assert_eq!(form_reference(&cx, &full_name)?, Brace::uuid(&id));
-        } else {
-            assert!(form_reference(&cx, &full_name).is_err());
-        }
-    }
-    Ok(())
+fn default_form_reference(context: &DescriptorContext, text: &str) -> Result<Brace> {
+    let measured = context.version == ibcmd_platform::XmlFormat::V2_20.as_str();
+    form_reference(context, text, measured)
 }
 
 fn field_id(context: &DescriptorContext, full: &str, text: &str) -> Result<String> {
@@ -197,7 +169,11 @@ fn validate_members(obj: &Obj<'_>, full: &str, kind: &str) -> Result<()> {
             let props = child
                 .child(schema::XML_PROPERTIES)
                 .ok_or_else(|| anyhow!("EDS inline member has no Properties"))?;
-            form_reference(obj.cx, props.child_text("ChoiceForm").unwrap_or_default())?;
+            form_reference(
+                obj.cx,
+                props.child_text("ChoiceForm").unwrap_or_default(),
+                true,
+            )?;
             id
         } else {
             bail!("unrepresented EDS {kind} child {tag}")
@@ -488,7 +464,7 @@ fn finish_descriptor(
         "DefaultListForm",
         "DefaultChoiceForm",
     ] {
-        form_reference(obj.cx, obj.text(name))?;
+        default_form_reference(obj.cx, obj.text(name))?;
     }
     let mut ir = super::decode_metadata_element(obj.xml.element, object_kind, obj.cx)?;
     let mut data_type_normalized = false;
@@ -745,4 +721,59 @@ fn verify_roundtrip(original: &[u8], rendered: &[u8], data_type_normalized: bool
         "EDS child source contains a property, identity, or child not represented by the native descriptor"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata_model::index::ObjectEntry;
+
+    #[test]
+    fn projected_columns_have_one_namespace_per_virtual_relation() {
+        let duplicate = ["Cube.Dimension.Amount", "Cube.Resource.amount"];
+        assert!(validate_column_names(schema::CUBE_KIND, duplicate.into_iter()).is_err());
+        for name in ["Field.member_unique_name", "Field.PARENT_UNIQUE_NAME"] {
+            assert!(
+                validate_column_names(schema::DIMENSION_TABLE_KIND, std::iter::once(name)).is_err()
+            );
+            assert!(validate_column_names(schema::TABLE_KIND, std::iter::once(name)).is_ok());
+        }
+    }
+
+    #[test]
+    fn default_form_reference_checks_the_indexed_kind_and_dialect() -> Result<()> {
+        let id = uuid::Uuid::from_u128(1).to_string();
+        for version in ["2.20", "2.21", "2.22"] {
+            let mut cx = DescriptorContext::standalone(version);
+            for (kind, accepted) in [
+                (
+                    ibcmd_schema::configuration_root::COMMON_FORM_KIND,
+                    version == "2.20",
+                ),
+                (schema::FORM_KIND, true),
+                (ibcmd_schema::metadata_kind::CATALOG_KIND, false),
+            ] {
+                let full_name = format!("{kind}.Example");
+                cx.index.objects.insert(
+                    full_name.clone(),
+                    ObjectEntry {
+                        kind: kind.into(),
+                        name: "Example".into(),
+                        uuid: id.clone(),
+                        full_name: full_name.clone(),
+                        path: Default::default(),
+                    },
+                );
+                if accepted {
+                    assert_eq!(default_form_reference(&cx, &full_name)?, Brace::uuid(&id));
+                } else {
+                    assert!(default_form_reference(&cx, &full_name).is_err());
+                }
+                if kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND {
+                    assert_eq!(form_reference(&cx, &full_name, true)?, Brace::uuid(&id));
+                }
+            }
+        }
+        Ok(())
+    }
 }

@@ -4302,6 +4302,11 @@ fn stage_source_objects_patch(
         source_stage_sql(args)?
     };
     install_always_used_constants_source(&sql, &args.database, Some(&args.source_root));
+    // A bulk import can skip a matching XML or compile it without a base
+    // during an incremental addition. Neither proves the body row absent.
+    if !args.per_row && !offline {
+        check_active_document_targets(&sql, &args.database, &metadata_xmls, Some(&source))?;
+    }
     if !offline
         && exact_stage_guard.is_none()
         && let Some(report) = incremental_object_add::try_stage_new_objects(
@@ -6220,6 +6225,49 @@ fn prepare_raw_deflated_body_row(
     Ok(vec![compiled_entry_body(entry, body_path, label)?])
 }
 
+fn check_active_document_targets(
+    sql: &SqlExec,
+    database: &str,
+    descriptors: &[PathBuf],
+    source: Option<&MetadataSourceContext>,
+) -> Result<()> {
+    for path in descriptors {
+        let folder = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str());
+        if !folder.is_some_and(|s| {
+            s.eq_ignore_ascii_case("Templates") || s.eq_ignore_ascii_case("CommonTemplates")
+        }) {
+            continue;
+        }
+        let xml = read_stage_source(source, path)?;
+        if parse_template_type_from_xml(&xml)?.as_deref() != Some("ActiveDocument") {
+            continue;
+        }
+        let properties = parse_simple_metadata_xml_properties(&xml)?;
+        if !is_bodyless_active_document(path, &xml, "ActiveDocument", source)? {
+            bail!(
+                "unsupported Template body: ActiveDocument {} requires a 2.20 declaration without companion files",
+                properties.uuid
+            );
+        }
+        ensure_active_document_target_empty(sql, database, &properties.uuid)?;
+    }
+    Ok(())
+}
+
+fn ensure_active_document_target_empty(sql: &SqlExec, database: &str, uuid: &str) -> Result<()> {
+    let body = format!("{uuid}.0");
+    if read_config_blob(sql, database, &body)
+        .with_context(|| format!("cannot check target ActiveDocument body {body}"))?
+        .is_some()
+    {
+        bail!("cannot import a declaration-only ActiveDocument over existing target body {body}");
+    }
+    Ok(())
+}
+
 fn prepare_template_body_row(
     sql: &SqlExec,
     database: &str,
@@ -6234,6 +6282,9 @@ fn prepare_template_body_row(
     };
     ensure_template_axes(axes)?;
     if is_bodyless_active_document(xml_path, xml, &template_type, source)? {
+        if !base_free(sql) {
+            ensure_active_document_target_empty(sql, database, &properties.uuid)?;
+        }
         return Ok(Vec::new());
     }
     let kind = TemplateKind::parse(&template_type)
@@ -15742,9 +15793,9 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, &xml).unwrap();
             let properties = test_simple_metadata_properties(kind, id, "Sample");
-            let stage = || {
+            let stage = |sql: &crate::sql::SqlExec| {
                 super::prepare_template_body_row(
-                    &test_sql(),
+                    sql,
                     "missing-database",
                     &path,
                     xml.as_bytes(),
@@ -15764,7 +15815,28 @@ mod tests {
                 )
                 .unwrap()
             };
-            assert!(stage().unwrap().is_empty());
+            let empty = crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW);
+            assert!(stage(&empty).unwrap().is_empty());
+            super::offline_compile::with_test_rows(&root, Default::default(), |sql| {
+                assert!(stage(sql).unwrap().is_empty());
+            });
+            let body = format!("{id}.0");
+            super::offline_compile::with_test_rows(
+                &root,
+                [(body.clone(), vec![1])].into(),
+                |sql| {
+                    let error = stage(sql).unwrap_err().to_string();
+                    assert!(error.contains("ActiveDocument") && error.contains(&body));
+                    let error = super::check_active_document_targets(
+                        sql,
+                        "missing-database",
+                        std::slice::from_ref(&path),
+                        Some(&context),
+                    )
+                    .unwrap_err();
+                    assert!(error.to_string().contains(&body));
+                },
+            );
             assert!(inspect().is_empty());
             let held = || {
                 let tree =
@@ -15797,7 +15869,7 @@ mod tests {
             fs::create_dir_all(&ext).unwrap();
             fs::write(ext.join("Template.bin"), b"opaque").unwrap();
             assert!(!held());
-            assert!(stage().is_err());
+            assert!(stage(&empty).is_err());
             assert_eq!(inspect()[0].generation, "requires_base_blob");
         }
     }

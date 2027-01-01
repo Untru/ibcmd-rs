@@ -1267,13 +1267,25 @@ pub const PLAIN_ATTR_3_2_REVISIONS: &[RevisionSpec] = &[
     },
 ];
 
+// Chart attributes share the catalog prefix, but both tail slots are reserved.
+const CCT_ATTR_REV_3_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::IgnoredWithoutOutput,
+    SlotAccounting::Field(F_INDEXING),
+    SlotAccounting::Field(F_USE),
+    SlotAccounting::Field(F_FULL_TEXT_SEARCH),
+    SlotAccounting::Field(F_DATA_HISTORY),
+    SlotAccounting::ConstDefault("0"),
+    SlotAccounting::ConstDefault("{1,00000000-0000-0000-0000-000000000000}"),
+];
+
 /// Hierarchical DB attribute wrapper with modern tag `"3"`, legacy `"2"`, historical `"1"`
 /// (`ChartOfCharacteristicTypesAttribute`).
 pub const HIERARCHICAL_ATTR_3_2_REVISIONS: &[RevisionSpec] = &[
     RevisionSpec {
         revision_tag: "3",
         arity: 8,
-        slots: CATALOG_ATTR_REV_6_SLOTS,
+        slots: CCT_ATTR_REV_3_SLOTS,
     },
     RevisionSpec {
         revision_tag: "2",

@@ -92,6 +92,16 @@ pub(crate) fn compile_source_rows_offline_with_base(
         source_root,
         prefixes,
     );
+    // A skipped body writer normally leaves the container's entry intact.
+    // Refuse stale bodies before that fallback or a base-free rebuild.
+    session.run(|| {
+        check_active_document_targets(
+            &SqlExec::detached(DETACHED),
+            OFFLINE_DATABASE,
+            &metadata_xmls,
+            None,
+        )
+    })?;
     let common_module_xmls = filter_source_paths_by_prefix(
         source_common_module_xmls(&manifest, source_root),
         source_root,
