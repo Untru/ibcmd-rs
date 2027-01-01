@@ -194,6 +194,8 @@ impl StoredCommandGroup {
             NIL_UUID
         } else if let Some(uuid) = form_commands::common_command_group_uuid(reference) {
             uuid
+        } else if crate::typed_value::explicit_unbound_uuid(reference, resolver) {
+            reference
         } else if let Some(uuid) = reference.strip_prefix(cmd::EXPLICIT_UUID_REFERENCE_PREFIX) {
             uuid
         } else {
@@ -220,6 +222,9 @@ impl StoredCommandGroup {
         {
             return Ok((*name).to_owned());
         }
+        if resolver.absent_object(&uuid) == Some(true) {
+            return Ok(uuid);
+        }
         named_reference(
             &uuid,
             resolver.name_of(&uuid),
@@ -235,7 +240,7 @@ fn top_level_target(name: &str, prefix: &str) -> bool {
     })
 }
 
-fn named_reference(
+pub(crate) fn named_reference(
     uuid: &str,
     name: Option<&str>,
     prefix: &str,
@@ -317,7 +322,9 @@ impl StoredPicture {
                             &uuid,
                             resolver.picture_name_of(&uuid),
                             pictures::COMMON_PICTURE_PREFIX,
-                            resolver.allow_raw_unresolved_refs(),
+                            resolver
+                                .absent_object(&uuid)
+                                .unwrap_or_else(|| resolver.allow_raw_unresolved_refs()),
                         )?
                     }
                 } else {

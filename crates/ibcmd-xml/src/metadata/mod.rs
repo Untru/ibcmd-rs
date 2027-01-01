@@ -30,6 +30,7 @@ pub use business_objects::{register_catalog_codec, register_document_codec};
 pub use characteristics::{
     CharacteristicsXmlError, render_cct_characteristics_xml, render_characteristics_xml,
     render_metadata_characteristics_xml, validate_characteristics_document,
+    validate_characteristics_document_with_sources,
 };
 pub use children::{
     CctTemplateChildrenError, append_cct_template_children, order_configuration_children,

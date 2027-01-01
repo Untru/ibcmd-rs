@@ -38,6 +38,9 @@ pub struct NameIndex {
     /// Objects and child objects: uuid -> full name (`Catalog.X`,
     /// `Catalog.X.Form.F`, `Catalog.X.TabularSection.T.Attribute.A`).
     names: HashMap<String, String>,
+    /// Child names shadowed by another name in the UUID index.
+    /// A copied enum can retain the original's child IDs.
+    child_aliases: HashMap<String, Vec<String>>,
     /// Generated types: type id -> name (`CatalogRef.X`, `DefinedType.Y`).
     types: HashMap<String, String>,
     /// Explicit foreign TypeSet overrides (e.g., `AnyIBRef` -> `cfg:AnyRef`)
@@ -71,6 +74,32 @@ pub struct NameIndex {
     /// Any object or type UUID known to the extended configuration, used to
     /// refuse cross-owner base enum values instead of printing raw pairs.
     base_known_ids: HashSet<String>,
+    /// Declarations without a resolved name, including hidden inline fields.
+    unnamed_objects: HashSet<String>,
+    /// Command identities supplied by the decoded owner schema.
+    command_ids: HashSet<String>,
+    /// Present only for a full main-configuration export.
+    absent_targets: Option<std::sync::Arc<AbsentTargets>>,
+}
+
+#[derive(Debug)]
+struct AbsentTargets {
+    /// Stored filenames, including unreadable rows.
+    inventory: HashSet<String>,
+    pass: NamePass,
+}
+
+/// Evidence collected while decoding the full configuration's declared rows.
+#[derive(Debug)]
+pub enum NamePass {
+    /// Each row supplied its own identity and generated types. The set
+    /// contains owners whose lists were read in full or proven empty.
+    Complete(HashSet<String>),
+    Incomplete {
+        first_kind: &'static str,
+        first_uuid: String,
+        count: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -96,29 +125,28 @@ impl NameIndex {
     /// Only use names and type identities held by this inventory. Descriptor
     /// verification must not open host files outside the supplied graph.
     pub(super) fn from_bindings(index: &ConfigIndex) -> Self {
-        let mut names = HashMap::with_capacity(index.objects.len() + index.children.len());
-        for (full_name, entry) in &index.objects {
-            names.insert(entry.uuid.clone(), full_name.clone());
-        }
-        for (full_name, uuid) in &index.children {
-            names
-                .entry(uuid.clone())
-                .or_insert_with(|| full_name.clone());
-        }
-        let mut types = HashMap::with_capacity(index.generated_types.len());
-        for generated in index.generated_types.values() {
-            types.insert(generated.type_id.clone(), generated.name.clone());
-        }
-        Self {
-            names,
-            types,
+        let mut result = Self {
+            names: HashMap::with_capacity(index.objects.len() + index.children.len()),
+            types: HashMap::with_capacity(index.generated_types.len()),
             type_definitions: index
                 .type_definitions
                 .iter()
                 .map(|(name, definition)| (name.clone(), TypeDefinition::Xml(definition.clone())))
                 .collect(),
             ..Self::default()
+        };
+        for (full_name, entry) in &index.objects {
+            result.names.insert(entry.uuid.clone(), full_name.clone());
         }
+        for (full_name, uuid) in &index.children {
+            result.add_named_child(full_name, uuid);
+        }
+        for generated in index.generated_types.values() {
+            result
+                .types
+                .insert(generated.type_id.clone(), generated.name.clone());
+        }
+        result
     }
 
     /// The reverse of the load direction's index, plus the predefined items
@@ -191,6 +219,99 @@ impl NameIndex {
         self.raw_unresolved_refs
     }
 
+    /// Take ownership of the full export's lowercase filename inventory.
+    /// Missing owners can hide both child identities and generated types.
+    pub fn set_absent_targets(&mut self, inventory: HashSet<String>, pass: NamePass) {
+        self.absent_targets = Some(std::sync::Arc::new(AbsentTargets { inventory, pass }));
+    }
+
+    /// A positive observation is useful even when the inventory is partial.
+    pub fn note_object(&mut self, uuid: &str) {
+        if !self.has_name(uuid) {
+            self.unnamed_objects.insert(uuid.to_ascii_lowercase());
+        }
+    }
+
+    /// A declared or stored object, or a child read from its owner. Unlike
+    /// absence, this does not require a complete pass over all descriptors.
+    pub fn known_object(&self, uuid: &str) -> bool {
+        !is_nil(uuid) && self.contains_object(&uuid.to_ascii_lowercase())
+    }
+
+    fn contains_object(&self, id: &str) -> bool {
+        self.has_name(id)
+            || self.unnamed_objects.contains(id)
+            || self
+                .absent_targets
+                .as_ref()
+                .is_some_and(|targets| targets.inventory.contains(id))
+    }
+
+    pub fn name_pass_diagnostic(&self) -> String {
+        if let Some(NamePass::Incomplete {
+            first_kind,
+            first_uuid,
+            count,
+        }) = self.absent_targets.as_ref().map(|targets| &targets.pass)
+        {
+            let rows = if *count == 1 { "row" } else { "rows" };
+            return format!(
+                " (incomplete name pass, failed to decode {count} declared {rows}, first {first_kind} {first_uuid})"
+            );
+        }
+        String::new()
+    }
+
+    pub(super) fn full_reference_export(&self) -> bool {
+        self.absent_targets.is_some()
+    }
+
+    /// Only a complete inventory can prove a non-nil identity absent.
+    /// Returns None outside full exports so existing readers keep their policy.
+    pub fn absent_object(&self, uuid: &str) -> Option<bool> {
+        let targets = self.absent_targets.as_ref()?;
+        let id = uuid.to_ascii_lowercase();
+        Some(
+            matches!(targets.pass, NamePass::Complete(_))
+                && super::types::is_uuid(&id)
+                && !is_nil(&id)
+                && !self.contains_object(&id)
+                && !self.known_reference_id(&id),
+        )
+    }
+
+    pub fn absent_type(&self, type_id: &str) -> bool {
+        self.absent_object(type_id) == Some(true)
+    }
+
+    pub(crate) fn absent_value(&self, owner: &str) -> bool {
+        matches!(
+            self.absent_targets.as_ref().map(|targets| &targets.pass),
+            Some(NamePass::Complete(owners)) if owners.contains(owner)
+        )
+    }
+
+    pub(crate) fn value_diagnostic(&self, owner: &str) -> String {
+        if let Some(NamePass::Complete(owners)) =
+            self.absent_targets.as_ref().map(|targets| &targets.pass)
+            && !owners.contains(owner)
+        {
+            return " (owner's value list is missing or was not read in full)".into();
+        }
+        self.name_pass_diagnostic()
+    }
+
+    fn known_reference_id(&self, id: &str) -> bool {
+        self.has_type(id)
+            || self.type_overrides.contains_key(id)
+            || self.string_types.contains(id)
+            || self.predefined.contains_key(id)
+            || self.base_known_ids.contains(id)
+            || self.base_design_time_owners.contains_key(id)
+            || self.base_enum_types.contains_key(id)
+            || self.base_enum_values.contains_key(id)
+    }
+
     #[doc(hidden)]
     pub fn insert_inherited_tabular_line_length(&mut self, uuid: &str) {
         self.inherited_tabular_line_lengths
@@ -213,9 +334,7 @@ impl NameIndex {
     }
 
     pub(crate) fn base_design_time_owner(&self, uuid: &str) -> Option<&str> {
-        self.base_design_time_owners
-            .get(&uuid.to_ascii_lowercase())
-            .map(String::as_str)
+        self.base_design_time_owners.get(uuid).map(String::as_str)
     }
 
     /// Registers an extended-configuration enum ref type id (`Enum.<Name>`).
@@ -282,6 +401,34 @@ impl NameIndex {
         self.names.get(uuid).map(String::as_str)
     }
 
+    /// A command's path includes the entire chain of owners. A logical
+    /// name may contain dots, so the display path cannot establish the kind.
+    pub fn command_name(&self, uuid: &str) -> Option<&str> {
+        if self.command_ids.contains(uuid) {
+            return self.name(uuid);
+        }
+        if uuid.bytes().any(|b| b.is_ascii_uppercase()) {
+            let key = uuid.to_ascii_lowercase();
+            if self.command_ids.contains(&key) {
+                return self.name(&key);
+            }
+        }
+        None
+    }
+
+    pub(super) fn design_time_value_name(&self, owner: &str, uuid: &str) -> Option<&str> {
+        let first = self.name(uuid);
+        let Some(aliases) = self.child_aliases.get(uuid) else {
+            return first;
+        };
+        let prefix = format!("{owner}.EnumValue.");
+        first
+            .into_iter()
+            .chain(aliases.iter().map(String::as_str))
+            .find(|name| name.starts_with(&prefix))
+            .or(first)
+    }
+
     /// Name of a generated type (`CatalogRef.X`) by its type id.
     pub fn type_name(&self, type_id: &str) -> Option<&str> {
         self.types.get(type_id).map(String::as_str)
@@ -345,9 +492,11 @@ impl NameIndex {
         self.names
             .insert(names.uuid.clone(), names.full_name.clone());
         for (full_name, uuid) in &names.children {
-            self.names
-                .entry(uuid.clone())
-                .or_insert_with(|| full_name.clone());
+            self.add_named_child(full_name, uuid);
+        }
+        self.command_ids.extend(names.command_ids.iter().cloned());
+        for id in &names.unnamed_children {
+            self.note_object(id);
         }
         for generated in &names.types {
             self.types
@@ -372,9 +521,20 @@ impl NameIndex {
     /// A row whose collection names a child the platform writes as its own
     /// descriptor needs this without a second `ObjectNames`.
     pub fn add_named_child(&mut self, full_name: impl Into<String>, uuid: impl Into<String>) {
-        self.names
-            .entry(uuid.into())
-            .or_insert_with(|| full_name.into());
+        use std::collections::hash_map::Entry;
+        let full_name = full_name.into();
+        match self.names.entry(uuid.into()) {
+            Entry::Vacant(entry) => {
+                entry.insert(full_name);
+            }
+            Entry::Occupied(entry) if entry.get() != &full_name => {
+                let aliases = self.child_aliases.entry(entry.key().clone()).or_default();
+                if !aliases.contains(&full_name) {
+                    aliases.push(full_name);
+                }
+            }
+            Entry::Occupied(_) => {}
+        }
     }
 }
 
@@ -430,6 +590,10 @@ pub struct ObjectNames {
     /// Child objects inside the row (attributes, tabular sections and their
     /// attributes, commands, enum values...): (full name, uuid).
     pub children: Vec<(String, String)>,
+    /// Stored child identities with no public XML name.
+    pub unnamed_children: Vec<String>,
+    /// The row itself for a common command, or its inline commands.
+    pub command_ids: Vec<String>,
     pub types: Vec<GeneratedTypeName>,
     /// Generated types of a defined type whose members include a string
     /// (`{"S",...}`): an attribute typed by such a set writes an empty string
@@ -437,6 +601,43 @@ pub struct ObjectNames {
     pub string_types: Vec<String>,
     /// Declared pattern for a DefinedType or Characteristic generated type.
     pub type_definition: Option<Brace>,
+}
+
+impl ObjectNames {
+    pub(super) fn command_ids(object: &ibcmd_ir::ir::IrObject) -> Vec<String> {
+        use ibcmd_schema::metadata_kind::{COMMAND_KIND, COMMON_COMMAND_KIND};
+        std::iter::once(object)
+            .chain(&object.children)
+            .filter(|item| matches!(item.kind.xml_name(), COMMAND_KIND | COMMON_COMMAND_KIND))
+            .filter(|item| !item.name().is_empty())
+            .map(|item| item.uuid.clone())
+            .collect()
+    }
+
+    /// IR name extraction can return a partial set of generated types.
+    /// Other readers (configuration, forms and external source members)
+    /// either produce no types or require every type during decoding.
+    pub fn has_generated_types_for(&self, kind: &str) -> bool {
+        if !self
+            .types
+            .iter()
+            .all(|ty| ty.type_id != NIL_UUID && ibcmd_ir::typed_value::is_uuid(&ty.type_id))
+        {
+            return false;
+        }
+        let Some(codec) = super::ir_codec::for_kind(kind) else {
+            return true;
+        };
+        // Use the same schema as ModelNames::names.
+        let schema = ibcmd_format_schema::ResolvedSchema::resolve_cached(
+            codec.object_kind(),
+            ibcmd_format_schema::ProfileId::V8_3_27,
+        );
+        schema
+            .produced_types
+            .iter()
+            .all(|expected| self.types.iter().any(|ty| ty.category == expected.category))
+    }
 }
 
 /// Names a canonical model contributes to a [`NameIndex`].
@@ -542,6 +743,8 @@ impl ModelNames for ibcmd_ir::ir::IrObject {
             uuid: self.uuid.clone(),
             full_name,
             children,
+            unnamed_children: Vec::new(),
+            command_ids: ObjectNames::command_ids(self),
             types,
             string_types,
             type_definition,
@@ -718,9 +921,7 @@ pub fn owned_object_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
                 type_definition: None,
                 full_name: format!("{owner}.{kind}.{}", head.1),
                 uuid: head.0,
-                children: Vec::new(),
-                types: Vec::new(),
-                string_types: Vec::new(),
+                ..ObjectNames::default()
             })
         }
         other => bail!("not yet: no owned-row names for {other}"),

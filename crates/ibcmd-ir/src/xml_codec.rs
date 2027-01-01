@@ -1068,6 +1068,14 @@ fn decode_xml_field(
 ) -> Result<IrValue> {
     match kind {
         ValueKind::Localized => Ok(IrValue::Localized(decode_localized_xml(node)?)),
+        ValueKind::DesignTimeRef {
+            expected_kind: Some(_),
+        }
+        | ValueKind::WrappedDesignTimeRef {
+            expected_kind: Some(_),
+        } if crate::typed_value::explicit_unbound_uuid(node.text.trim(), resolver) => {
+            Ok(IrValue::Ref(node.text.trim().to_ascii_lowercase()))
+        }
         ValueKind::DesignTimeRefList { expected_kind }
         | ValueKind::CompactDesignTimeRefList { expected_kind } => {
             if !node.text.trim().is_empty() {
@@ -1080,6 +1088,7 @@ fn decode_xml_field(
                 }
                 let text = item.text.trim();
                 if let Some(expected) = expected_kind
+                    && !crate::typed_value::explicit_unbound_uuid(text, resolver)
                     && !text.starts_with(&format!("{expected}."))
                 {
                     bail!("<{}> expected `{expected}.*`, got `{text}`", node.local);
@@ -1101,9 +1110,21 @@ fn decode_xml_field(
             }
             Ok(IrValue::RefList(refs))
         }
-        ValueKind::CommonAttributeContent => Ok(IrValue::CommonAttributeContent(
-            crate::typed_value::decode_common_attribute_content_xml(node)?,
-        )),
+        ValueKind::CommonAttributeContent => {
+            let mut items = crate::typed_value::decode_common_attribute_content_xml(node)?;
+            for item in &mut items {
+                // Designer clears a missing condition only on a content item
+                // when binding XML to the target configuration.
+                let condition = &mut item.conditional_separation;
+                if is_uuid(condition)
+                    && resolver.configuration_contains_uuid(&condition.to_ascii_lowercase())
+                        == Some(false)
+                {
+                    condition.clear();
+                }
+            }
+            Ok(IrValue::CommonAttributeContent(items))
+        }
         ValueKind::XdtoQName { .. } => decode_xml_xdto_qname(node, ancestor_namespaces),
         ValueKind::XdtoPackageList => decode_xml_xdto_packages(node),
         ValueKind::KeyValueStringList => decode_xml_key_value_strings(node, ancestor_namespaces),
@@ -1492,7 +1513,10 @@ fn encode_xml_object_node(
             && let IrValue::TypePattern(pattern) = value
         {
             let nodes = crate::type_pattern::encode_designer(pattern, resolver)?;
-            if nodes.iter().any(|n| n.tag == "TypeId") {
+            if nodes
+                .iter()
+                .any(|n| n.tag == "TypeId" && !resolver.absent_type(&n.text))
+            {
                 bail!("FilterCriterion type contains an unresolved type id");
             }
         }

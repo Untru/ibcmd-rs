@@ -20,6 +20,10 @@ pub use control_frame::{
 };
 mod event_collection;
 pub use event_collection::{FormEventCollectionSchema, FormEventHandlerSlots};
+mod handler_slots;
+pub use handler_slots::{
+    AfterSlot, CHANGE_AND_VALIDATE_ACTION_CODE, FormCommandActionCallType, FormHandlerSlots,
+};
 mod body_envelope;
 pub mod embedded_spreadsheet;
 mod root_records;
@@ -46,6 +50,11 @@ pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 /// revision does not reach is *absent*, which is a different answer from
 /// *malformed*.
 pub const FORM_ABSENT_MEMBER: &str = "\u{1}absent";
+
+/// Designer dialects with a supported managed-form writer.
+pub fn supports_form_xml_version(version: &str) -> bool {
+    matches!(version, "2.20" | "2.21" | "2.22")
+}
 
 /// Managed-form XML event element and its extension interceptor attribute.
 pub const FORM_EVENT_ELEMENT: &str = "Event";
@@ -117,6 +126,10 @@ impl FormChildItemKind {
             _ => Self::Other,
         }
     }
+}
+
+pub fn is_form_usual_group(tag: &str) -> bool {
+    FormChildItemKind::from_xml_tag(tag) == FormChildItemKind::UsualGroup
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -241,6 +254,11 @@ pub fn form_attribute_column_builtin_type_reference(type_id: &str) -> Option<&'s
                 .eq_ignore_ascii_case(candidate)
                 .then_some(*reference)
         })
+}
+
+/// Children of a StandardPeriod literal in a choice list or choice parameter.
+pub fn form_choice_period_member(name: &str) -> bool {
+    matches!(name, "variant" | "startDate" | "endDate")
 }
 
 // A `ChoiceList` item whose value is a design-time value of a platform-defined
@@ -2124,12 +2142,19 @@ pub struct FormCommandSchema<'a> {
     extra_action_slots: (usize, usize),
 }
 
+/// The exact empty later binding in a command or event trailer.
+pub fn is_cleared_after(handler: &str, code: &str) -> bool {
+    handler.trim() == r#""""# && code.trim() == "0"
+}
+
 impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
     pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
+    const PRIMARY_ACTION_SLOT: usize = 8;
 
     pub const IDENTITY_SLOT: usize = 1;
+    pub const NAME_SLOT: usize = 2;
     pub const TITLE_SLOT: usize = 3;
     pub const TOOLTIP_SLOT: usize = 4;
     pub const USE_RIGHTS_SLOT: usize = 5;
@@ -2140,20 +2165,34 @@ impl<'a> FormCommandSchema<'a> {
         fields: &[&str],
         mut string: impl FnMut(&str, bool) -> bool,
     ) -> bool {
-        const NAME: usize = 2;
-        const PRIMARY: usize = 8;
         let Some(extra) = fields.get(Self::PRIMARY_ACTION_CALL_TYPE_SLOT + 1..) else {
             return false;
         };
         let [bindings @ .., _, _] = extra else {
             return false;
         };
-        string(fields[NAME], false)
-            && string(fields[PRIMARY], true)
+        string(fields[Self::NAME_SLOT], false)
+            && string(fields[Self::PRIMARY_ACTION_SLOT], true)
             && bindings.len().is_multiple_of(2)
-            && bindings
-                .chunks_exact(2)
-                .all(|binding| string(binding[0], false))
+            && bindings.chunks_exact(2).all(|binding| {
+                let cleared = bindings.len() == 2 && is_cleared_after(binding[0], binding[1]);
+                string(binding[0], cleared)
+            })
+    }
+
+    /// Handler and call type tokens, including empty slots, in storage order.
+    pub fn initial_bindings(
+        fields: &'a [&'a str],
+    ) -> Option<impl Iterator<Item = (&'a str, &'a str)>> {
+        let members = Self::initial_members(fields)?;
+        let primary = (
+            members[Self::PRIMARY_ACTION_SLOT],
+            members[Self::PRIMARY_ACTION_CALL_TYPE_SLOT],
+        );
+        let [extra @ .., _, _] = members.get(Self::PRIMARY_ACTION_CALL_TYPE_SLOT + 1..)? else {
+            return None;
+        };
+        Some(std::iter::once(primary).chain(extra.chunks_exact(2).map(|pair| (pair[0], pair[1]))))
     }
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
@@ -2217,11 +2256,12 @@ impl<'a> FormCommandSchema<'a> {
         }
         for index in 0..bindings.checked_sub(1)? {
             let handler = fields.get(17 + index * 2)?.trim();
-            if !handler.starts_with('"')
-                || !handler.ends_with('"')
-                || handler.len() < 3
-                || fields.get(18 + index * 2).map(|field| field.trim()) != Some("1")
-            {
+            let code = fields.get(18 + index * 2).map(|field| field.trim());
+            // A named handler with code 1, or the `"",0` pair an empty
+            // `<Action callType="After"/>` leaves behind a named one
+            // (`handler-slots` row `[["After","First"],["After",""]]`).
+            let named = handler.starts_with('"') && handler.ends_with('"') && handler.len() >= 3;
+            if !(named && code == Some("1") || handler == r#""""# && code == Some("0")) {
                 return None;
             }
         }
@@ -2610,9 +2650,6 @@ pub const FORM_EXTENDED_TOOLTIP_XML_ORDER: &[FormExtendedTooltipXmlProperty] = &
     FormExtendedTooltipXmlProperty::TextColor,
     FormExtendedTooltipXmlProperty::Font,
     FormExtendedTooltipXmlProperty::Title,
-    // `TitleHeight` trails `Title` (2 of the 3 native tooltips that carry it)
-    // and `AutoMaxWidth` (1); nothing else shares a tooltip with it.
-    FormExtendedTooltipXmlProperty::TitleHeight,
     FormExtendedTooltipXmlProperty::Hyperlink,
     FormExtendedTooltipXmlProperty::GroupHorizontalAlign,
     // The alignment run of a tooltip is `GroupHorizontalAlign`,
@@ -2622,6 +2659,8 @@ pub const FORM_EXTENDED_TOOLTIP_XML_ORDER: &[FormExtendedTooltipXmlProperty] = &
     // three remaining pairs never share a tooltip, so their order is fixed by
     // the two that do rather than by the field family's opposite run.
     FormExtendedTooltipXmlProperty::GroupVerticalAlign,
+    // One measured form places TitleHeight after GroupVerticalAlign in a tooltip.
+    FormExtendedTooltipXmlProperty::TitleHeight,
     FormExtendedTooltipXmlProperty::HorizontalAlign,
     FormExtendedTooltipXmlProperty::VerticalAlign,
     // The sole native tooltip carrying `BorderColor` writes it after `Title`;
@@ -2693,6 +2732,30 @@ impl FormExtendedTooltipSchema {
         title: &[&str],
         event_fields: &[&str],
     ) -> Option<Self> {
+        FormEventCollectionSchema::native(event_fields, 4)?;
+        Self::from_frame(wrapper, field_count, direct_discriminator, options, title)
+    }
+
+    /// Read a stored tooltip without imposing initial-publication rules.
+    pub fn from_stored_layout(
+        wrapper: &str,
+        field_count: usize,
+        direct_discriminator: Option<&str>,
+        options: &[&str],
+        title: &[&str],
+        event_fields: &[&str],
+    ) -> Option<Self> {
+        FormEventCollectionSchema::stored(event_fields, 4)?;
+        Self::from_frame(wrapper, field_count, direct_discriminator, options, title)
+    }
+
+    fn from_frame(
+        wrapper: &str,
+        field_count: usize,
+        direct_discriminator: Option<&str>,
+        options: &[&str],
+        title: &[&str],
+    ) -> Option<Self> {
         if !matches!(
             (
                 wrapper,
@@ -2714,8 +2777,7 @@ impl FormExtendedTooltipSchema {
                 Some("1"),
                 Some("0" | "1")
             )
-        ) || !Self::event_fields_are_exact(event_fields)
-        {
+        ) {
             return None;
         }
         Some(Self {
@@ -2765,21 +2827,6 @@ impl FormExtendedTooltipSchema {
             title_values_slot: 1,
             title_formatted_slot: 2,
         })
-    }
-
-    fn event_fields_are_exact(fields: &[&str]) -> bool {
-        (fields.len() == 3
-            && fields.first().map(|field| field.trim()) == Some("0")
-            && fields.get(1).map(|field| field.trim()) == Some("1")
-            && fields.get(2).map(|field| field.trim()) == Some("0"))
-            || (fields.len() == 8
-                && fields.first().map(|field| field.trim()) == Some("1")
-                && fields.get(3).map(|field| field.trim()) == Some("1")
-                && fields.get(4).map(|field| field.trim()) == Some("0")
-                && fields.get(6).map(|field| field.trim()) == Some("0")
-                && fields.get(7).map(|field| field.trim()) == Some("1")
-                && fields.get(1).map(|field| field.trim())
-                    == fields.get(5).map(|field| field.trim()))
     }
 
     pub const fn width_slot(self) -> usize {
@@ -10603,11 +10650,8 @@ impl FormLabelFieldOptionSlot {
             Self::Hiperlink => 7,
             Self::TextColor => 8,
             Self::Font => 10,
-            // Of the 25 156 traced `LabelField` option tuples of UT
-            // 11.5.27.75, slot 11 reads `2` on the 25 154 that carry no
-            // `<PasswordMode>` and `0` on the one the platform writes
-            // `<PasswordMode>false</PasswordMode>` on.  No other code occurs,
-            // so the raised state stays unread rather than guessed.
+            // 8.3.27.2214, 8.5.1.1621 and 8.5.4.2145: both bag revisions
+            // encode false/true/absent as 0/1/2 (true measured synthetically).
             Self::PasswordMode => 11,
             Self::AutoMaxWidth => 15,
             Self::MaxWidth => 16,
@@ -11274,6 +11318,127 @@ impl FormChartSelectionMode {
         Self::CODES
             .iter()
             .find_map(|&(name, value)| (code.trim() == value).then_some(Some(name)))
+    }
+}
+
+pub const EMPTY_CHART_SETTINGS: &str = "{0,0}";
+
+pub struct FormGanttTimeScale<'a> {
+    pub levels: &'a [&'a str],
+    pub back_color: &'a str,
+    pub text_color: &'a str,
+}
+
+impl<'a> FormGanttTimeScale<'a> {
+    pub fn read(fields: &'a [&'a str]) -> Option<Self> {
+        let [
+            rev,
+            placement,
+            count,
+            levels @ ..,
+            transparent,
+            back_color,
+            text_color,
+            current,
+        ] = fields
+        else {
+            return None;
+        };
+        if rev.trim() != "3"
+            || placement.trim() != "0"
+            || levels.is_empty()
+            || count.trim().parse::<usize>().ok()? != levels.len()
+            || transparent.trim() != "0"
+            || current.trim() != "0"
+        {
+            return None;
+        }
+        Some(Self {
+            levels,
+            back_color,
+            text_color,
+        })
+    }
+}
+
+/// Revision 8 of a Gantt time-scale level in a form attribute.
+pub struct FormGanttLevel<'a> {
+    pub measure: &'a str,
+    pub line: &'a str,
+    pub day_rule: &'static str,
+    pub format: &'a str,
+}
+
+impl<'a> FormGanttLevel<'a> {
+    pub const DAY_RULES: &'static [(&'static str, &'static str)] =
+        &[("MonthDay", "1"), ("MonthDayWeekDay", "3")];
+
+    pub fn emit(&self, xml: &mut String, inner: &str, measure: &str, line: &str, format: &str) {
+        let leaf = format!("{inner}\t");
+        let rule = self.day_rule;
+        xml.push_str(&format!(
+            "{inner}<d4p1:level>\r\n\
+{leaf}<d4p1:measure>{measure}</d4p1:measure>\r\n\
+{leaf}<d4p1:interval>1</d4p1:interval>\r\n\
+{leaf}<d4p1:show>true</d4p1:show>\r\n"
+        ));
+        xml.push_str(line);
+        xml.push_str(&format!(
+            "{leaf}<d4p1:scaleColor>#C0C0C0</d4p1:scaleColor>\r\n\
+{leaf}<d4p1:dayFormatRule>{rule}</d4p1:dayFormatRule>\r\n"
+        ));
+        if format.is_empty() {
+            xml.push_str(&format!("{leaf}<d4p1:format/>\r\n"));
+        } else {
+            xml.push_str(format);
+        }
+        xml.push_str(&format!(
+            "{leaf}<d4p1:labels>\r\n{leaf}\t<d4p1:ticks>0</d4p1:ticks>\r\n{leaf}</d4p1:labels>\r\n\
+{leaf}<d4p1:backColor>auto</d4p1:backColor>\r\n\
+{leaf}<d4p1:textColor>auto</d4p1:textColor>\r\n\
+{leaf}<d4p1:showPereodicalLabels>true</d4p1:showPereodicalLabels>\r\n\
+{inner}</d4p1:level>\r\n"
+        ));
+    }
+
+    pub fn read(fields: &[&'a str], compact: fn(&str) -> String) -> Option<Self> {
+        let [
+            revision,
+            measure,
+            interval,
+            show,
+            line,
+            color,
+            rule,
+            format,
+            labels,
+            back,
+            text,
+            periodic,
+        ] = fields
+        else {
+            return None;
+        };
+        if revision.trim() != "8"
+            || interval.trim() != "1"
+            || show.trim() != "1"
+            || compact(color) != "{3,0,{12632256}}"
+            || compact(labels) != "{0,{1,0,0}}"
+            || compact(back) != "{3,4,{0}}"
+            || compact(text) != "{3,4,{0}}"
+            || periodic.trim() != "1"
+        {
+            return None;
+        }
+        let day_rule = Self::DAY_RULES
+            .iter()
+            .find_map(|&(name, code)| (rule.trim() == code).then_some(name))?;
+        Some(Self {
+            measure,
+            line,
+            day_rule,
+            format,
+        })
     }
 }
 

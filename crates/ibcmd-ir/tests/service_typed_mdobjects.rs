@@ -1613,7 +1613,7 @@ fn constant_choice_parameter_keeps_metadata_identity_until_projection() -> anyho
 }
 
 #[test]
-fn constant_choice_parameter_rejects_foreign_enum_value() -> anyhow::Result<()> {
+fn constant_import_keeps_foreign_pair_and_export_requires_proof() -> anyhow::Result<()> {
     let (object, mut index) = constant_with_state_filter(OPEN_VALUE_NAME);
     for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
         let row = encode_constant_row(&object, profile, &index)?;
@@ -1623,23 +1623,16 @@ fn constant_choice_parameter_rejects_foreign_enum_value() -> anyhow::Result<()> 
             .replace(OPEN_VALUE_NAME, &pair);
         let edt = encode_edt_mdo_with_resolver(&decoded, profile, &index)?
             .replace(OPEN_VALUE_NAME, &pair);
-        let wrong_kind = xml.replace(&pair, &format!("{U_CAT_REF_T}.{OPEN_VALUE_ID}"));
-        let error = decode_metadata_xml_with_resolver(
-            wrong_kind.as_bytes(),
-            ObjectKind::Constant,
-            profile,
-            true,
-            &index,
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("does not belong to Catalog.SyntheticItems"));
         index.insert_type("EnumRef.Other", "33333333-3333-4333-8333-000000000003");
         index.insert("Enum.Other.EnumValue.Open", OPEN_VALUE_ID);
         let kind = ObjectKind::Constant;
+        for imported in [
+            decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &index)?,
+            decode_edt_mdo_with_resolver(edt.as_bytes(), kind, profile, &index)?,
+        ] {
+            assert_eq!(encode_constant_row(&imported, profile, &index)?, row);
+        }
         for error in [
-            decode_metadata_xml_with_resolver(xml.as_bytes(), kind, profile, true, &index)
-                .unwrap_err(),
-            decode_edt_mdo_with_resolver(edt.as_bytes(), kind, profile, &index).unwrap_err(),
             encode_metadata_xml_with_resolver(&decoded, profile, &index).unwrap_err(),
             encode_edt_mdo_with_resolver(&decoded, profile, &index).unwrap_err(),
         ] {

@@ -64,6 +64,12 @@ pub(crate) struct TreeEdit {
     pub replaced_rows: usize,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct TreeCompilation {
+    pub edit: Option<TreeEdit>,
+    pub warnings: Vec<String>,
+}
+
 /// A directory removed when dropped, on a panic too.
 struct Scratch(PathBuf, std::cell::Cell<bool>);
 
@@ -116,7 +122,7 @@ pub(crate) fn compile_tree_edit_for_restructure(
     input_dir: &Path,
     active: &StorageImage,
     prefixes: &[String],
-) -> Result<Option<TreeEdit>> {
+) -> Result<TreeCompilation> {
     let base_export = Scratch::new("base");
     let report = crate::mssql_dump::extension::export_extension_image_to_source(
         active,
@@ -171,21 +177,31 @@ fn compile_tree_edit_from_export(
         &crate::mssql_dump::extension::ResolvedIndexes,
         InfobaseConfigSourceVersion,
     )>,
-    verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<()>,
-) -> Result<Option<TreeEdit>> {
+    verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<Vec<String>>,
+) -> Result<TreeCompilation> {
     let mut full_diff = diff_trees_normalized(base_export, input_dir)?;
     let compile_context = context.map(|(main, version)| {
         let mut ctx = crate::load::ExtensionCompileContext::new(main);
         full_diff.omit_restored_register_types(base_export, input_dir, &mut ctx, version);
         ctx
     });
-    let (diff, prefixes) = select_diff_for_prefixes(full_diff, prefixes, input_dir);
+    let (mut diff, prefixes) = select_diff_for_prefixes(full_diff, prefixes, input_dir);
+    let hidden = crate::load::hidden_form_rows(
+        &keys,
+        active
+            .entries()
+            .iter()
+            .map(|entry| (entry.logical_key().as_str(), entry.packed_payload())),
+        true,
+        |path| prefixes.is_empty() || under_prefixes(path, &prefixes),
+    )?;
+    let forms = crate::load::include_hidden_forms(input_dir, &mut diff, hidden)?;
     add_side_file_keys(
         &mut keys,
         diff.changed.iter().chain(&diff.added).chain(&diff.removed),
     );
     if diff.changed.is_empty() && diff.added.is_empty() && diff.removed.is_empty() {
-        return Ok(None);
+        return Ok(TreeCompilation::default());
     }
     let root_edit = compilation_root_edit(base_export, input_dir, &diff, &prefixes)?;
     let default_roles_uuids = match &root_edit.default_roles {
@@ -259,6 +275,7 @@ fn compile_tree_edit_from_export(
         &compile_diff,
         &keys,
         compile_context,
+        &forms,
     )
     .map_err(|error| {
         let text = error.to_string();
@@ -316,7 +333,14 @@ fn compile_tree_edit_from_export(
     }
 
     let image = proposed_image(active, &edit.rows, &edit.dropped)?;
-    verify(&image, &expected)?;
+    let mut warnings = verify(&image, &expected)?;
+    crate::mssql::merge_form_warnings(&mut warnings, edit.warnings);
+    if edit.rows.is_empty() && edit.dropped.is_empty() {
+        return Ok(TreeCompilation {
+            edit: None,
+            warnings,
+        });
+    }
 
     let rows = image
         .entries()
@@ -333,15 +357,19 @@ fn compile_tree_edit_from_export(
         .iter()
         .chain(&diff.added)
         .chain(&diff.removed)
+        .filter(|path| !edit.retained.contains(*path))
         .cloned()
         .collect::<Vec<_>>();
     changed_files.sort();
-    Ok(Some(TreeEdit {
-        rows,
-        changed_files,
-        compiled_objects: edit.prefixes.into_iter().collect(),
-        replaced_rows: edit.rows.len(),
-    }))
+    Ok(TreeCompilation {
+        edit: Some(TreeEdit {
+            rows,
+            changed_files,
+            compiled_objects: edit.prefixes.into_iter().collect(),
+            replaced_rows: edit.rows.len(),
+        }),
+        warnings,
+    })
 }
 
 /// A module's text as the platform stores it: no byte order mark of its own
@@ -839,9 +867,13 @@ impl RegisterUpdate {
 }
 
 impl Expected<'_> {
+    fn submitted(&self, path: &str) -> bool {
+        self.prefixes.is_empty() || under_prefixes(path, self.prefixes)
+    }
+
     /// The directory holding the expected file of `path`.
     fn root_of(&self, path: &str) -> &Path {
-        if self.prefixes.is_empty() || under_prefixes(path, self.prefixes) {
+        if self.submitted(path) {
             self.tree
         } else {
             self.active_export
@@ -1025,6 +1057,41 @@ fn descriptor_readback(
     ibcmd_xml::source_defaults::extension_readback_equal(source, output, verified)
 }
 
+/// Whether the exported form is the source one: as it stands, or with the
+/// handler lists projected onto the shape the platform writes back (the
+/// primary slot and then `After`, each with its own call type). Only the
+/// source side is projected, and only after the plain comparison failed.
+fn exported_form_matches(
+    source: &[u8],
+    output: &[u8],
+    files: &Expected<'_>,
+    relative: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let document = relative.starts_with("Documents/");
+    let active = files.active_export.join(relative);
+    let equal = |expected: &[u8]| {
+        ibcmd_xml::source_defaults::extension_form_equal(expected, output, document)
+            || std::fs::read(&active).is_ok_and(|active| {
+                ibcmd_xml::source_defaults::extension_form_with_active_equal(
+                    expected, output, document, &active,
+                )
+            })
+    };
+    equal(source)
+        || (files.submitted(relative)
+            && crate::extension::build::project_extension_handler_slots(
+                files.tree, relative, source,
+            )
+            .is_some_and(|projected| {
+                if !equal(&projected.xml) {
+                    return false;
+                }
+                warnings.extend(crate::mssql::handler_warning(relative, &projected.dropped));
+                true
+            }))
+}
+
 /// The proposed image exported back must be the tree, file for file.
 fn verify_export(
     image: &StorageImage,
@@ -1032,7 +1099,7 @@ fn verify_export(
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<crate::mssql_dump::extension::BaseIndexProvider>,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let scratch = Scratch::new("proposed");
     crate::mssql_dump::extension::export_extension_image_to_source(
         image,
@@ -1048,6 +1115,7 @@ fn verify_export(
         paths.extend(relative_files(expected.active_export)?);
     }
     let mut differ = Vec::new();
+    let mut warnings = Vec::new();
     let mut source_context = None;
     let mut rights_source = None;
     for path in &paths {
@@ -1070,6 +1138,8 @@ fn verify_export(
                     )?;
                     true
                 } else if same_content(path, &left, &right)
+                    || (path.ends_with("/Ext/Template.xml")
+                        && ibcmd_xml::source_defaults::spreadsheet_font_scale_equal(&left, &right))
                     || crate::extension::adopted_type_witness::matches_sparse_register(
                         path,
                         &left,
@@ -1078,20 +1148,7 @@ fn verify_export(
                         source_version,
                     )
                     || (path.ends_with("/Ext/Form.xml")
-                        && (ibcmd_xml::source_defaults::extension_form_equal(
-                            &left,
-                            &right,
-                            path.starts_with("Documents/"),
-                        ) || std::fs::read(expected.active_export.join(path)).is_ok_and(
-                            |active| {
-                                ibcmd_xml::source_defaults::extension_form_with_active_equal(
-                                    &left,
-                                    &right,
-                                    path.starts_with("Documents/"),
-                                    &active,
-                                )
-                            },
-                        )))
+                        && exported_form_matches(&left, &right, expected, path, &mut warnings))
                     || expected.preserves_common_form_state(path, &left, &right, &back)
                     || (path.ends_with(".xml")
                         && descriptor_readback(path, &left, &right, expected, &back))
@@ -1171,7 +1228,7 @@ fn verify_export(
         }
     }
     if differ.is_empty() {
-        return Ok(());
+        return Ok(warnings);
     }
     let kept = if scratch.keep_if_asked() {
         format!(" (the export is kept in {})", scratch.0.display())
@@ -1679,6 +1736,249 @@ mod versioned;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_selected_own_form_resets_the_active_after_slot() -> Result<()> {
+        let _export = crate::test_scratch::extension_export_lock();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/external/form_events/input.cfe");
+        let version = InfobaseConfigSourceVersion::V2_20;
+        let tree = Scratch::new("own-after");
+        let report = crate::load::export_base(&base, &tree.0, version)?;
+        let path = "CommonForms/ТестРасширение_ФормаСобытий/Ext/Form.xml";
+        let key = keys_by_output(&report)[path].clone();
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="FormCommandBar" id="-1"/><Events><Event name="OnOpen" callType="After">Finish</Event></Events></Form>"#;
+        let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+            xml.as_bytes(),
+            Some(b"// original\r\n"),
+            None,
+            None,
+        )?;
+        let (archive, limits) = crate::load::compiled::decode_base(&base)?;
+        let unwritable = crate::load::with_unwritable_root(&stored.blob)?;
+        let active = proposed_image(
+            archive.image(),
+            &BTreeMap::from([(key.clone(), stored.blob)]),
+            &BTreeSet::from(["configinfo".to_owned()]),
+        )?;
+        let export = Scratch::new("active-after");
+        let report = crate::mssql_dump::extension::export_extension_image_to_source(
+            &active, &export.0, version, None,
+        )?;
+        let load = |prefix: &str| {
+            compile_tree_edit_from_export(
+                &export.0,
+                &active,
+                &[prefix.to_owned()],
+                &export.0,
+                keys_by_output(&report),
+                None,
+                |image, expected| {
+                    let row = image
+                        .entries()
+                        .iter()
+                        .find(|row| row.logical_key().as_str() == key)
+                        .context("missing proposed form")?;
+                    assert!(crate::mssql::default_handler_slots(row.packed_payload()));
+                    verify_export(image, expected, version, None, None)
+                },
+            )
+        };
+        assert!(load("Configuration.xml")?.edit.is_none());
+        let edit = load(path)?;
+        let proposal = edit.edit.context("missing hidden slot edit")?;
+        assert_eq!(proposal.replaced_rows, 1);
+        assert_eq!(proposal.changed_files, [path]);
+        assert_eq!(edit.warnings.len(), 1);
+        assert!(
+            edit.warnings[0].contains(path)
+                && edit.warnings[0].contains("After")
+                && edit.warnings[0].contains("Before")
+        );
+
+        let replacement = BTreeMap::from([(key, unwritable)]);
+        let retained = proposed_image(&active, &replacement, &BTreeSet::new())?;
+        let unchanged = Scratch::new("retained-after");
+        let report = crate::mssql_dump::extension::export_extension_image_to_source(
+            &retained,
+            &unchanged.0,
+            version,
+            None,
+        )?;
+        let edit = compile_tree_edit_from_export(
+            &unchanged.0,
+            &retained,
+            &[],
+            &unchanged.0,
+            keys_by_output(&report),
+            None,
+            |image, expected| verify_export(image, expected, version, None, None),
+        )?;
+        assert!(edit.edit.is_none());
+        assert_eq!(edit.warnings.len(), 1);
+        assert!(edit.warnings[0].starts_with(path));
+        assert!(edit.warnings[0].contains("Сохранён тип вызова After"));
+
+        // A module edit shares the retained layout's row.
+        let changed = Scratch::new("retained-module");
+        crate::mssql_dump::extension::export_extension_image_to_source(
+            &retained, &changed.0, version, None,
+        )?;
+        let module = path.replace("/Ext/Form.xml", "/Ext/Form/Module.bsl");
+        let file = changed.0.join(&module);
+        let source = std::fs::read_to_string(&file)?;
+        std::fs::write(file, format!("{source}// edited\r\n"))?;
+        let mixed = compile_tree_edit_from_export(
+            &changed.0,
+            &retained,
+            &[],
+            &unchanged.0,
+            keys_by_output(&report),
+            None,
+            |image, expected| verify_export(image, expected, version, None, None),
+        )?;
+        assert_eq!(mixed.warnings, edit.warnings);
+        let proposal = mixed.edit.context("missing module edit")?;
+        assert_eq!(proposal.changed_files, [module]);
+
+        let dir = crate::test_scratch::TestScratch::new("retained-cfe");
+        let input = dir.join("base.cfe");
+        crate::load::compiled::write_edit(&archive, replacement, &BTreeSet::new(), &input, limits)?;
+        let source_dir = dir.join("source");
+        crate::load::export_base(&input, &source_dir, version)?;
+        // An infobase export can include this derived file even when the CFE omits it.
+        std::fs::write(source_dir.join(CONFIG_DUMP_INFO), "<ConfigDumpInfo/>")?;
+        let output = dir.join("output.cfe");
+        let error = crate::commands::cf::run(crate::cli::CfArgs {
+            command: crate::cli::CfCommands::Load(crate::cli::CfLoadArgs {
+                source_dir,
+                output: output.clone(),
+                base: input,
+                base_source: None,
+                platform: None,
+                source_version: version,
+            }),
+        })
+        .unwrap_err();
+        let crate::commands::cf::CfCommandReport::Load(report) = error.report() else {
+            panic!("expected a load report");
+        };
+        assert_eq!(report.errors[0].code, "no_changes");
+        assert_eq!(report.warnings, edit.warnings);
+        assert!(report.applied.is_empty());
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn only_submitted_forms_can_collapse_untyped_actions() -> Result<()> {
+        let scratch = Scratch::new("unselected-handlers");
+        let root = &scratch.0;
+        std::fs::create_dir_all(root.join("CommonForms"))?;
+        std::fs::write(
+            root.join("CommonForms/F.xml"),
+            "<MetaDataObject><CommonForm><Properties/></CommonForm></MetaDataObject>",
+        )?;
+        let path = "CommonForms/F/Ext/Form.xml";
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Commands><Command name="Run" id="1"><Action>First</Action><Action>Second</Action></Command></Commands></Form>"#;
+        let lost = source.replace("<Action>First</Action>", "");
+        for (prefix, submitted) in [("CommonForms/Other", false), ("CommonForms/F", true)] {
+            let expected = Expected {
+                tree: root,
+                active_export: root,
+                prefixes: &[prefix.to_owned()],
+                preserved_common_forms: BTreeMap::new(),
+                register_updates: BTreeMap::new(),
+            };
+            let mut warnings = Vec::new();
+            assert_eq!(
+                exported_form_matches(
+                    source.as_bytes(),
+                    lost.as_bytes(),
+                    &expected,
+                    path,
+                    &mut warnings,
+                ),
+                submitted
+            );
+            assert_eq!(warnings.len(), usize::from(submitted));
+            if submitted {
+                assert!(warnings[0].contains(path));
+                assert!(warnings[0].contains("First"));
+            }
+            let mut rejected = Vec::new();
+            assert!(!exported_form_matches(
+                source.as_bytes(),
+                lost.replace("Second", "Other").as_bytes(),
+                &expected,
+                path,
+                &mut rejected,
+            ));
+            assert!(rejected.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn active_form_comparison_checks_projected_handlers_and_service_ids() -> Result<()> {
+        let scratch = Scratch::new("handler-slots");
+        std::fs::create_dir_all(&scratch.0)?;
+        let path = "Example/Ext/Form.xml";
+        let active = scratch.0.join(path);
+        std::fs::create_dir_all(active.parent().unwrap())?;
+        let files = Expected {
+            tree: &scratch.0,
+            active_export: &scratch.0,
+            prefixes: &[],
+            preserved_common_forms: BTreeMap::new(),
+            register_updates: BTreeMap::new(),
+        };
+        let descriptor = scratch.0.join("Example.xml");
+        let form = |handlers: &str, tip: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><Events>{handlers}</Events><ChildItems><Table name="T" id="1">{tip}</Table></ChildItems></Form>"#
+            )
+        };
+        let before = r#"<Event name="OnOpen" callType="Before">Start</Event>"#;
+        let after = r#"<Event name="OnOpen" callType="After">Finish</Event>"#;
+        let tip = r#"<ExtendedTooltip name="TExtendedTooltip" id="15"/>"#;
+        let source = form(&format!("{after}{before}"), "");
+        let actual = form(&format!("{before}{after}"), tip);
+        std::fs::write(
+            &descriptor,
+            "<MetaDataObject><CommonForm><Properties><ObjectBelonging>Adopted</ObjectBelonging></Properties></CommonForm></MetaDataObject>",
+        )?;
+        let compare = |input: &str, output: &str| {
+            let mut warnings = Vec::new();
+            let same = exported_form_matches(
+                input.as_bytes(),
+                output.as_bytes(),
+                &files,
+                path,
+                &mut warnings,
+            );
+            assert!(warnings.is_empty());
+            same
+        };
+        assert!(!compare(&source, &actual));
+        std::fs::write(
+            &active,
+            form(
+                before,
+                &tip.replace("TExtendedTooltip", "TРасширеннаяПодсказка"),
+            ),
+        )?;
+        assert!(compare(&source, &actual));
+        assert!(compare(&form(&format!("{before}{after}"), ""), &actual));
+        for bad in [
+            actual.replace("After", "Override"),
+            actual.replace("Finish", "Other"),
+            actual.replace("15", "16"),
+        ] {
+            assert!(!compare(&source, &bad));
+        }
+        Ok(())
+    }
 
     #[test]
     fn readback_reports_every_rejected_file() {
@@ -2426,6 +2726,7 @@ mod tests {
                 verify_export(image, expected, version, None, Some(&main))
             },
         )?
+        .edit
         .context("missing register edit")?;
         assert_eq!(edit.changed_files, ["Configuration.xml", register]);
         assert_eq!(edit.replaced_rows, 2);
@@ -2594,7 +2895,7 @@ mod tests {
             keys_by_output(&report),
             None,
             |image, expected| {
-                verify_export(image, expected, version, None, None)?;
+                let warnings = verify_export(image, expected, version, None, None)?;
                 let native_check = Scratch::new("dialog-native-compare");
                 let report = crate::mssql_dump::extension::export_extension_image_to_source(
                     image,
@@ -2622,10 +2923,11 @@ mod tests {
                     differ.is_empty(),
                     "{platform}/{case} native source differences: {differ:?}"
                 );
-                Ok(())
+                Ok(warnings)
             },
         )
         .unwrap()
+        .edit
         .unwrap();
         assert!(
             edit.changed_files

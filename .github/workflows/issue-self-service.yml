@@ -42,7 +42,7 @@ jobs:
   command:
     name: Issue command
     if: >-
-      github.repository == 'Untru/ibcmd-rs' &&
+      github.repository == '1c-neurofish/ibcmd-rs' &&
       !github.event.issue.pull_request &&
       (github.event_name == 'issues' ||
        (github.event_name == 'issue_comment' &&
@@ -78,8 +78,8 @@ jobs:
     name: Project configuration (read only)
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      github.repository == 'Untru/ibcmd-rs' &&
-      github.actor == github.repository_owner &&
+      github.repository == '1c-neurofish/ibcmd-rs' &&
+      github.actor == 'Untru' &&
       github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 3

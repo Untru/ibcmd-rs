@@ -226,12 +226,17 @@ fn descriptor_profiles(
     })
 }
 
-pub(crate) fn compile_row_from_xml(
+pub(super) fn compile_row_from_xml(
     codec: IrCodec,
     xml: &[u8],
     context: &DescriptorContext,
-    writer_layout: bool,
+    layout: &super::Layout,
 ) -> Result<Brace> {
+    use super::Layout;
+    use ibcmd_format_schema::basic_db_object::F_STANDARD_TABULAR_SECTIONS;
+    use ibcmd_ir::ir::IrValue;
+
+    let writer_layout = matches!(layout, Layout::Writer);
     if codec == IrCodec::WebSocketClient {
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;
         ibcmd_xml::metadata::validate_websocket_client_headers_namespaces(&document)?;
@@ -242,13 +247,35 @@ pub(crate) fn compile_row_from_xml(
     let (read_profile, profile) = descriptor_profiles(codec, context, writer_layout)?;
     let kind = codec.object_kind();
     let resolver = ContextResolver(context);
-    let object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
+    let mut object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
         xml,
         kind,
         read_profile,
         true,
         &resolver,
     )?;
+    // Ordinary conversion preserves these entries (v010_std_ts_synonym).
+    // On import the typed values must agree with the complete XML items.
+    if matches!(layout, Layout::ImportChart)
+        && let Some(IrValue::StandardTabularSections(sections)) =
+            object.fields.get_mut(&F_STANDARD_TABULAR_SECTIONS)
+    {
+        let empty = sections
+            .iter()
+            .flat_map(|section| &section.synonym)
+            .map(|(lang, _)| lang.trim().is_empty())
+            .collect::<Vec<_>>();
+        if empty.contains(&true) {
+            anyhow::ensure!(
+                ibcmd_xml::import_synonyms::unlocalized_standard_synonyms(xml, kind.xml_name())
+                    .is_some_and(|items| items == empty),
+                "unrecognized unlocalized standard tabular section synonym"
+            );
+            for section in sections {
+                section.synonym.retain(|(lang, _)| !lang.trim().is_empty());
+            }
+        }
+    }
     let mut row = match codec {
         IrCodec::Db(_) => {
             let compat = db_write_compat(kind.xml_name(), context, writer_layout);
@@ -826,6 +853,10 @@ impl RefResolver for CommandNames<'_> {
         self.0.raw_unresolved_refs()
     }
 
+    fn absent_object(&self, uuid: &str) -> Option<bool> {
+        self.0.absent_object(uuid)
+    }
+
     fn type_name_of(&self, id: &str) -> Option<&str> {
         self.0.type_name(id)
     }
@@ -843,6 +874,38 @@ pub struct IndexedDescriptor {
 }
 
 impl IndexedDescriptor {
+    /// The indexed DB decoder already required the enum collection and
+    /// checked its count and child headers. Every child must resolve to its
+    /// own name before a lookup miss can prove deletion. A failed deferred
+    /// color stays pending for normal reporting.
+    pub fn finish_enum_values(&mut self, names: &export::NameIndex) -> bool {
+        if self.object.kind != ObjectKind::Enum {
+            return false;
+        }
+        let Some(owner) = names.name(&self.object.uuid) else {
+            return false;
+        };
+        if owner.strip_prefix("Enum.") != Some(self.object.name()) {
+            return false;
+        }
+        let prefix = format!("{owner}.EnumValue.");
+        let resolver = super::ExportResolver(names);
+        self.object
+            .children
+            .iter_mut()
+            .filter(|child| child.kind == ObjectKind::EnumValue)
+            .all(|child| {
+                child.uuid != super::brace::NIL_UUID
+                    && ibcmd_ir::typed_value::is_uuid(&child.uuid)
+                    && !child.name().trim().is_empty()
+                    && resolver
+                        .design_time_value_name(owner, &child.uuid.to_ascii_lowercase())
+                        .and_then(|name| name.strip_prefix(&prefix))
+                        == Some(child.name())
+                    && db_object_codec::resolve_indexed_fields(child, &resolver).is_ok()
+            })
+    }
+
     #[cfg(feature = "test-fixtures")]
     pub fn pending_count(&self) -> usize {
         fn count(object: &IrObject) -> usize {
@@ -1014,10 +1077,11 @@ impl DeferredDescriptor {
                     pixel,
                 }) if self.picture_lookup => reference
                     .strip_prefix(EXPLICIT_UUID_REFERENCE_PREFIX)
-                    .and_then(|uuid| names.name(uuid))
-                    .map(|name| {
+                    .map(|uuid| ibcmd_ir::picture_codec::resolve_reference(uuid, &resolver))
+                    .transpose()?
+                    .map(|reference| {
                         IrValue::Picture(PictureIr::Ref {
-                            reference: name.to_owned(),
+                            reference,
                             load_transparent: *load_transparent,
                             pixel: *pixel,
                         })
@@ -1090,7 +1154,9 @@ mod tests {
             .uuid_of("Catalog.CovOwnedProductsAlt.Attribute.UnitOfMeasure")
             .unwrap();
         assert!(compile(&format!("0:{other}")).is_err());
-        assert!(compile("0:30000000-0000-4000-8000-000000000999").is_err());
+        let missing = "30000000-0000-4000-8000-000000000999";
+        assert!(compile(missing).is_err());
+        compile(&format!("0:{missing}"))?;
         assert!(
             compile(
                 "Catalog.CovOwnedProducts.TabularSection.Missing.StandardAttribute.Description"

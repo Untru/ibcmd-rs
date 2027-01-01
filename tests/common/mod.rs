@@ -9,6 +9,52 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+pub fn empty_854(db: &Path, language: &str) {
+    use std::io::Read;
+    fs::create_dir_all(db).unwrap();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "src/resources/file-infobase/{language}-854-empty.1CD.gz"
+    ));
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(path).unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    fs::write(db.join("1Cv8.1CD"), bytes).unwrap();
+}
+
+/// A pending main generation with no applied configuration.
+pub fn stage_tiny_854(db: &Path) {
+    empty_854(db, "ru");
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["infobase", "config", "import", "--platform=8.5.1"])
+        .arg(format!("--db-path={}", db.display()))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny-xml"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+pub fn storage_version(text: &str) -> ibcmd_filedb::ConfigRow {
+    use std::io::Write;
+
+    use flate2::{Compression, write::DeflateEncoder};
+    use ibcmd_filedb::{ConfigRow, Timestamp};
+
+    let mut writer = DeflateEncoder::new(Vec::new(), Compression::default());
+    writer.write_all(text.as_bytes()).unwrap();
+    let binary = writer.finish().unwrap();
+    let now = Timestamp::new(2026, 12, 31, 12, 0, 0).unwrap();
+    ConfigRow {
+        file_name: "version".into(),
+        part_no: 0,
+        creation: now,
+        modified: now,
+        attributes: 0,
+        data_size: binary.len() as u64,
+        binary,
+    }
+}
+
 pub fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/external")

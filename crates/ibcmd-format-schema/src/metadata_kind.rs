@@ -414,6 +414,14 @@ pub fn form_wrapper_for_owner_folder(owner_folder: &str) -> Option<OwnerFormWrap
     })
 }
 
+/// External-source forms have a measured bare envelope only in Designer 2.20.
+pub fn form_wrapper_for_dialect(owner_folder: &str, version: &str) -> Option<OwnerFormWrapper> {
+    match (owner_folder, version) {
+        ("ExternalDataSources", "2.20") => Some(OwnerFormWrapper::Bare),
+        _ => form_wrapper_for_owner_folder(owner_folder),
+    }
+}
+
 pub fn metadata_kind_can_own_commands(kind: &str) -> bool {
     !matches!(
         kind,

@@ -17,7 +17,7 @@
 //! target, verification may preserve the active representation after comparing
 //! the source with the active export and again with the complete staged export.
 
-mod existing;
+pub(super) mod existing;
 mod neutral;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -101,6 +101,9 @@ pub(crate) struct EmptyStageObject {
 pub(crate) struct EmptyStageContext {
     pub extension: bool,
     patch: bool,
+    /// Existing descriptors the override may compile separately or as
+    /// part of a whole object. Incremental additions also use patch mode.
+    pub(super) existing_descriptors: HashSet<PathBuf>,
     pub root: PathBuf,
     pub version: String,
     pub facts: ConfigurationFacts,
@@ -194,6 +197,7 @@ impl EmptyStageContext {
         Ok(Self {
             extension: false,
             patch: true,
+            existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
             facts,
@@ -233,12 +237,9 @@ impl EmptyStageContext {
             crate::metadata_model::xml::MetadataXml::parse(&configuration)?.object()?,
         );
         let mut facts = configuration_facts(&configuration)?;
-        // Body layouts follow the configuration, not the XML dialect: a 2.21
-        // tree of an 8.3-compatible configuration stores 8.3 bodies (the
-        // layout the registry's `FormLayout::stored` gives it) unless its
-        // forms show it is stored the 8.5 way
-        // (`metadata_model::common::tree_stores_layout_8_5_1`); the
-        // Configuration tuple takes the same layout.
+        // Existing tree layout still selects the Configuration tuple and
+        // templates. Imports on 8.5.1.1621 and 8.5.4.2145 write revision 59
+        // for managed forms independently of that choice.
         let platform = crate::platform::of_xml_dialect(&version);
         let xml_2_21 = platform.xml_version() == crate::cli::InfobaseConfigSourceVersion::V2_21;
         let layout_8_5_1 = if super::offline_compile::active() {
@@ -266,6 +267,7 @@ impl EmptyStageContext {
         Ok(Self {
             extension,
             patch: !initial,
+            existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
             facts,
@@ -297,7 +299,14 @@ impl EmptyStageContext {
                 dimension_ids,
             );
         }
-        if self.patch && !self.extension {
+        if !self.extension && self.existing_descriptors.contains(path) {
+            ibcmd_metadata_model::metadata_model::compile_changed_descriptor(
+                kind,
+                path,
+                xml,
+                &self.descriptors,
+            )
+        } else if self.patch && !self.extension {
             compile_patch_descriptor(kind, path, xml, &self.descriptors)
         } else {
             compile_descriptor(kind, path, xml, &self.descriptors)
@@ -519,14 +528,67 @@ pub(crate) fn prepare_empty_object(
     path: &Path,
     keep_plain: bool,
 ) -> EmptyStageObject {
-    prepare_object(context, path, keep_plain, false)
+    prepare_object(context, path, keep_plain, false, false)
 }
 
-fn prepare_object(
+// Scan borrowed tags only. The projection decides whether slots actually collide.
+fn multiple_form_handlers(xml: &[u8]) -> bool {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut action = false;
+    let mut event = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag) | Event::Empty(tag)) => match tag.name().as_ref() {
+                b"Command" => action = false,
+                b"Events" => event = false,
+                b"Action" if action => return true,
+                b"Event" if event => return true,
+                b"Action" => action = true,
+                b"Event" => event = true,
+                _ => {}
+            },
+            Ok(Event::Eof) => return false,
+            Err(_) => return true,
+            _ => {}
+        }
+    }
+}
+
+/// Bootstrap and incremental additions have no form readback. Inspect the
+/// writer input, including the dialect inherited from the descriptor.
+pub(super) struct BootstrapWarnings<'a> {
+    pub root: &'a Path,
+    pub issues: &'a mut Vec<crate::extension::build::BuildIssue>,
+}
+
+impl BootstrapWarnings<'_> {
+    pub(super) fn form(self, path: &Path, xml: &[u8], adopted: bool) {
+        if !multiple_form_handlers(xml) {
+            return;
+        }
+        let Some(projection) =
+            ibcmd_form_writer::project_form_handler_slots_with_losses(xml, adopted)
+        else {
+            return;
+        };
+        let element = relative_of(self.root, path);
+        if let Some(message) = super::stage_guard::handler_warning(&element, &projection.dropped) {
+            self.issues.push(crate::extension::build::BuildIssue {
+                code: "form_handler_dropped",
+                element,
+                message,
+            });
+        }
+    }
+}
+
+pub(super) fn prepare_object(
     context: &EmptyStageContext,
     path: &Path,
     keep_plain: bool,
     stream_template: bool,
+    collect_warnings: bool,
 ) -> EmptyStageObject {
     let relative = relative_of(&context.root, path);
     // The writers' existence probes answer from the tree's list.
@@ -685,6 +747,10 @@ fn prepare_object(
                     &properties,
                     source,
                     &axes,
+                    collect_warnings.then_some(super::FormWarnings::Bootstrap(BootstrapWarnings {
+                        root: &context.root,
+                        issues: &mut object.warnings,
+                    })),
                 )
             });
             stage_timing::record(started, family.label(), &kind, &relative);
@@ -832,7 +898,7 @@ pub(crate) fn prepare_empty_objects_with_base(
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     register_descriptors: &crate::extension::adopted_type_witness::DescriptorOverrides,
 ) -> Result<Vec<EmptyStageObject>> {
-    let walked = source_listing::walk(root);
+    let walked = source_listing::walk(root)?;
     let paths = descriptor_xmls_of(root, &walked.files);
     let mut files = read_descriptor_xmls(&paths)?;
     for (path, bytes) in &mut files {
@@ -914,9 +980,9 @@ fn prepare_stage(
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
     let walked = if bootstrap_templates.is_some() {
-        source_listing::walk_cf_bootstrap(root)
+        source_listing::walk_cf_bootstrap(root)?
     } else {
-        source_listing::walk(root)
+        source_listing::walk(root)?
     };
     let streams_body = |path: &Path| bootstrap_templates.is_some_and(|m| m.contains_key(path));
     let paths = descriptor_xmls_of(root, &walked.files);
@@ -967,7 +1033,13 @@ fn prepare_stage(
     // One task per source XML, each mostly waiting for its files: the
     // file-bound pool, heaviest first.
     let objects = map_heaviest_first(root, &paths, |path| {
-        prepare_object(&context, path, false, streams_body(path))
+        prepare_object(
+            &context,
+            path,
+            false,
+            streams_body(path),
+            bootstrap_templates.is_some() || context.extension,
+        )
     })?;
     if stage_timing::enabled() {
         eprintln!(
@@ -1414,7 +1486,7 @@ pub fn audit_empty_stage(
     let stored = StoredRows::scan(rows)?;
     stage_timing::record(setup, "setup: stored row list", "", "");
     let setup = stage_timing::start();
-    let walked = source_listing::walk(root);
+    let walked = source_listing::walk(root)?;
     let paths = descriptor_xmls_of(root, &walked.files);
     stage_timing::record(setup, "setup: tree walk", "", "");
     let setup = stage_timing::start();
@@ -1940,6 +2012,43 @@ pub(crate) fn stage_existing_base_free(
     stage_base_free(args, true, Some(sql), Some(&snapshot))
 }
 
+fn import_failure_details(failures: &[&EmptyStageFailure]) -> String {
+    const LIMIT: usize = 25;
+    let mut reasons = BTreeMap::<String, usize>::new();
+    let mut listed = Vec::new();
+    let mut forms = 0;
+    for failure in failures {
+        // A path or the summary limit can hide the rejected property.
+        // Keep the owner and complete writer diagnostic together.
+        if matches!(failure.kind.as_str(), "Form" | "CommonForm")
+            && failure.family == MetadataBodyFamily::KindBody.label()
+        {
+            forms += 1;
+            if forms <= LIMIT {
+                listed.push(format!("  {}: {}", failure.source, failure.error));
+            }
+        } else {
+            *reasons
+                .entry(format!(
+                    "{} | {} | {}",
+                    failure.kind,
+                    failure.family,
+                    reason_of(&failure.error)
+                ))
+                .or_default() += 1;
+        }
+    }
+    if forms > LIMIT {
+        listed.push(format!("  showing {LIMIT} of {forms} refused forms"));
+    }
+    let mut reasons = reasons.into_iter().collect::<Vec<_>>();
+    reasons.sort_by(|left, right| right.1.cmp(&left.1));
+    for (reason, count) in reasons.into_iter().take(LIMIT) {
+        listed.push(format!("  {count:>6}  {reason}"));
+    }
+    listed.join("\n")
+}
+
 fn stage_base_free(
     args: &MssqlStageSourceObjectsArgs,
     retain_neutral: bool,
@@ -1965,13 +2074,20 @@ fn stage_base_free(
     let mut stage = prepare_empty_stage(&args.source_root, version)?;
     let tail_started = std::time::Instant::now();
     let proof = std::sync::Arc::new(super::stage_guard::Bindings::default());
+    let mut slot_warnings = Vec::new();
     let changed = if retain_neutral
         && snapshot.is_some_and(|s| s.holds_configuration())
         && super::stage_guard::wanted(args.verify)
         && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_none()
         && let Some(sql) = &sql_override
     {
-        existing::retain(&mut stage, args, sql, proof.clone())?
+        existing::retain(
+            &mut stage,
+            args.source_version,
+            proof.clone(),
+            &mut slot_warnings,
+            || crate::mssql_dump::active_config_bodies(sql, &args.database),
+        )?
     } else {
         None
     };
@@ -1988,25 +2104,7 @@ fn stage_base_free(
         );
     }
     if !failures.is_empty() && !partial {
-        let mut reasons = BTreeMap::<String, usize>::new();
-        for failure in &failures {
-            *reasons
-                .entry(format!(
-                    "{} | {} | {}",
-                    failure.kind,
-                    failure.family,
-                    reason_of(&failure.error)
-                ))
-                .or_default() += 1;
-        }
-        let mut reasons = reasons.into_iter().collect::<Vec<_>>();
-        reasons.sort_by(|left, right| right.1.cmp(&left.1));
-        let listed = reasons
-            .iter()
-            .take(25)
-            .map(|(reason, count)| format!("  {count:>6}  {reason}"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let listed = import_failure_details(&failures);
         bail!(
             "a base-free stage needs every row, and {} could not be produced (audit-empty-stage lists them all):\n{listed}",
             failures.len()
@@ -2058,7 +2156,7 @@ fn stage_base_free(
     // The guard: the state this stage would leave, exported with the model and
     // compared with the tree, before anything is written.
     let verification = if super::stage_guard::wanted(args.verify) {
-        Some(super::timed_stage_step("verify the staged state", || {
+        let mut verified = super::timed_stage_step("verify the staged state", || {
             super::stage_guard::verify_base_free_stage(
                 args,
                 sql.as_ref(),
@@ -2066,7 +2164,9 @@ fn stage_base_free(
                 &stage.tree_files,
                 changed.as_ref().map(|_| proof),
             )
-        })?)
+        })?;
+        super::stage_guard::merge_form_warnings(&mut verified.warnings, slot_warnings);
+        Some(verified)
     } else {
         None
     };
@@ -2427,6 +2527,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn handler_scan_resets_for_each_command_and_event_list() {
+        assert!(!multiple_form_handlers(
+            b"<Form><Command><Action>A</Action></Command><Command><Action>B</Action></Command><Events><Event/></Events><Events><Event/></Events></Form>"
+        ));
+        assert!(multiple_form_handlers(
+            b"<Command><Action>A</Action><Action/></Command>"
+        ));
+        assert!(multiple_form_handlers(
+            b"<Events><Event/><Event>B</Event></Events>"
+        ));
+    }
+
+    #[test]
     fn explicit_xml_selector_cannot_admit_an_unsupported_tree() {
         let root =
             std::env::temp_dir().join(format!("ibcmd-rs-legacy-stage-{}", uuid::Uuid::new_v4()));
@@ -2457,6 +2570,27 @@ mod tests {
             result.err().unwrap().to_string(),
             "SQL staging does not support XML dialect 2.19"
         );
+    }
+
+    #[test]
+    fn import_caps_form_refusals_and_reports_the_total() {
+        let failures = (0..27)
+            .map(|index| EmptyStageFailure {
+                file_name: None,
+                kind: "CommonForm".into(),
+                family: MetadataBodyFamily::KindBody.label().into(),
+                source: format!("CommonForms/Item{index}.xml"),
+                error: format!(
+                    "failed to compile 2.22 form Item{index}: unsupported 2.22 <Form> property <Future{index}>"
+                ),
+            })
+            .collect::<Vec<_>>();
+        let listed = import_failure_details(&failures.iter().collect::<Vec<_>>());
+        assert!(listed.contains("showing 25 of 27 refused forms"));
+        for (index, failure) in failures.iter().enumerate() {
+            assert_eq!(listed.contains(&failure.source), index < 25);
+            assert_eq!(listed.contains(&failure.error), index < 25);
+        }
     }
 
     #[test]
@@ -2511,7 +2645,7 @@ mod tests {
             fs::write(&path, b"x").unwrap();
         }
         let serial = crate::metadata_model::audit::descriptor_xmls(&root);
-        let parallel = descriptor_xmls_of(&root, &source_listing::walk(&root).files);
+        let parallel = descriptor_xmls_of(&root, &source_listing::walk(&root).unwrap().files);
         let _ = fs::remove_dir_all(&root);
         assert_eq!(serial.len(), 7, "{serial:?}");
         assert_eq!(parallel, serial);

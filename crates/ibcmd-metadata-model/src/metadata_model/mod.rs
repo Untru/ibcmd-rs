@@ -588,67 +588,47 @@ pub fn validate_orphan_characteristics_source(
 ) -> Result<()> {
     use ibcmd_schema::characteristics as schema;
     let (roots, observed_marker) = orphan_characteristics_admission_source(xml)?;
-    let mut fields = Vec::new();
-    // Detection precedes owner/Properties selection: compact accessors select
-    // the first matching wrapper and would otherwise hide an orphan profile.
-    let mut candidates = roots.iter().map(|root| (root, false)).collect::<Vec<_>>();
-    while let Some((element, in_characteristics)) = candidates.pop() {
-        let in_characteristics = in_characteristics || element.name == schema::PROPERTY;
-        if in_characteristics && schema::is_identity_field(&element.name) {
-            fields.push(element);
-        }
-        candidates.extend(
-            element
-                .children
-                .iter()
-                .map(|child| (child, in_characteristics)),
-        );
-    }
     if !observed_marker {
         return Ok(());
     }
-    ibcmd_xml::metadata::validate_characteristics_document(
+    let resolver = ContextResolver(context);
+    let unbound = |id: &str| ibcmd_ir::typed_value::explicit_unbound_uuid(id, &resolver);
+    let marker: fn(&str) -> Option<i32> = ibcmd_ir::typed_value::detached_characteristic_marker;
+    ibcmd_xml::metadata::validate_characteristics_document_with_sources(
         &ibcmd_xml::XmlReader::from_slice(xml)?,
         kind,
+        &|source| unbound(source).then_some(marker),
     )?;
-    for field in fields {
-        if field.text != field.text.trim() {
-            bail!("Characteristic field identity is not canonical");
+    // Only after validating the entire envelope (including duplicate blocks)
+    // can the compact tree safely select the one block the compiler will read.
+    let [root] = roots.as_slice() else {
+        bail!("expected one Characteristics owner");
+    };
+    let block = root
+        .path(&[kind, "Properties", schema::PROPERTY])
+        .context("missing validated Characteristics")?;
+    for group in block.children.iter().flat_map(|item| &item.children) {
+        let from = group
+            .attr(schema::SOURCE_ATTRIBUTE)
+            .context("missing Characteristic source")?;
+        if from != from.trim() {
+            bail!("Characteristic source is not canonical");
         }
-        if let Some(raw) = schema::detached_uuid(&field.text) {
-            let uuid = ibcmd_core::identity::ObjectUuid::parse(raw)?.to_string();
-            if uuid == uuid::Uuid::nil().to_string()
-                || context.index.objects_by_uuid.contains_key(&uuid)
-                || context
-                    .index
-                    .children
-                    .values()
-                    .any(|known| known.eq_ignore_ascii_case(&uuid))
-                || context
-                    .index
-                    .configuration_uuid
-                    .as_ref()
-                    .is_some_and(|known| known.eq_ignore_ascii_case(&uuid))
-            {
-                bail!("detached characteristic UUID is nil or already has a metadata identity");
+        let detached = unbound(from);
+        for field in &group.children {
+            if !schema::is_identity_field(&field.name) {
+                continue;
             }
-        }
-    }
-    // Source whitespace is never an empty source in the new profile.
-    let mut pending = roots.iter().collect::<Vec<_>>();
-    while let Some(element) = pending.pop() {
-        if element.name == schema::PROPERTY {
-            let mut groups = element.children.iter().collect::<Vec<_>>();
-            while let Some(child) = groups.pop() {
-                if let Some(from) = child.attr(schema::SOURCE_ATTRIBUTE)
-                    && from != from.trim()
-                {
-                    bail!("Characteristic source is not canonical");
+            if field.text != field.text.trim() {
+                bail!("Characteristic field identity is not canonical");
+            }
+            if let Some(raw) = schema::detached_uuid(&field.text) {
+                let uuid = ibcmd_core::identity::ObjectUuid::parse(raw)?.to_string();
+                if uuid == brace::NIL_UUID || (!detached && !unbound(&uuid)) {
+                    bail!("detached characteristic UUID is nil or already has a metadata identity");
                 }
-                groups.extend(&child.children);
             }
         }
-        pending.extend(&element.children);
     }
     Ok(())
 }
@@ -679,23 +659,21 @@ impl ibcmd_ir::RefResolver for ContextResolver<'_> {
             .map(String::as_str)
     }
 
-    fn type_id_of(&self, full_name: &str) -> Option<&str> {
-        self.0.index.generated_type_id(full_name)
+    fn configuration_contains_uuid(&self, uuid: &str) -> Option<bool> {
+        let index = &self.0.index;
+        Some(
+            self.name_of(uuid).is_some()
+                || index
+                    .children
+                    .values()
+                    .chain(index.external_objects.values())
+                    .chain(index.configuration_uuid.iter())
+                    .any(|known| known.eq_ignore_ascii_case(uuid)),
+        )
     }
 
-    fn local_reference_names(&self, type_id: &str, value_id: &str) -> Option<(&str, &str)> {
-        let index = &self.0.index;
-        let ty = index
-            .generated_types
-            .values()
-            .find(|ty| ty.type_id == type_id)?;
-        let value = self.name_of(value_id).or_else(|| {
-            index
-                .children
-                .iter()
-                .find_map(|(name, id)| (id == value_id).then_some(name.as_str()))
-        })?;
-        Some((&ty.name, value))
+    fn type_id_of(&self, full_name: &str) -> Option<&str> {
+        self.0.index.generated_type_id(full_name)
     }
 
     fn predefined_item_id(&self, kind: &str, name: &str, item: &str) -> Result<Option<String>> {
@@ -727,6 +705,10 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
         self.0.name(uuid)
     }
 
+    fn design_time_value_name(&self, owner: &str, uuid: &str) -> Option<&str> {
+        self.0.design_time_value_name(owner, uuid)
+    }
+
     fn type_name_of(&self, type_id: &str) -> Option<&str> {
         self.0.type_name(type_id)
     }
@@ -740,6 +722,26 @@ impl ibcmd_ir::RefResolver for ExportResolver<'_> {
 
     fn allow_raw_unresolved_db_refs(&self) -> bool {
         self.0.raw_unresolved_refs()
+    }
+
+    fn absent_object(&self, uuid: &str) -> Option<bool> {
+        self.0.absent_object(uuid)
+    }
+
+    fn absent_type(&self, type_id: &str) -> bool {
+        self.0.absent_type(type_id)
+    }
+
+    fn absent_value(&self, owner: &str, _value: &str) -> bool {
+        self.0.absent_value(owner)
+    }
+
+    fn value_diagnostic(&self, owner: &str) -> String {
+        self.0.value_diagnostic(owner)
+    }
+
+    fn name_pass_diagnostic(&self) -> String {
+        self.0.name_pass_diagnostic()
     }
 
     fn inherits_tabular_line_length(&self, ts_uuid: &str) -> bool {
@@ -902,6 +904,25 @@ pub fn compile_patch_descriptor(
     )
 }
 
+/// Recompile an existing main-configuration row for XML import. New objects
+/// and standalone conversions keep the original localized entries.
+pub fn compile_changed_descriptor(
+    kind: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    context: &DescriptorContext,
+) -> Result<Vec<u8>> {
+    use ibcmd_schema::metadata_kind::{CHART_OF_ACCOUNTS_KIND, CHART_OF_CALCULATION_TYPES_KIND};
+    if matches!(
+        kind,
+        CHART_OF_ACCOUNTS_KIND | CHART_OF_CALCULATION_TYPES_KIND
+    ) {
+        compile_descriptor_with_layout(kind, xml_path, xml, context, Layout::ImportChart)
+    } else {
+        compile_patch_descriptor(kind, xml_path, xml, context)
+    }
+}
+
 /// A 2.21 CF can keep a writer-layout Report even under Version8_3_27.
 /// Reconstruct that exact revision with the regular writer. All fields and
 /// child collections must still match, including AuxiliaryVariantForm.
@@ -929,6 +950,7 @@ pub fn matches_report_writer_layout(
 enum Layout {
     Normal,
     Writer,
+    ImportChart,
     InitialExternalSource { dimension_ids: Option<[String; 2]> },
 }
 
@@ -965,8 +987,7 @@ fn compile_descriptor_with_layout(
 ) -> Result<Vec<u8>> {
     validate_orphan_characteristics_source(kind, xml, context)?;
     if let Some(codec) = ir_codec::for_kind(kind) {
-        let tree =
-            ir_codec::compile_row_from_xml(codec, xml, context, matches!(layout, Layout::Writer))?;
+        let tree = ir_codec::compile_row_from_xml(codec, xml, context, &layout)?;
         return Ok(serialize_row(&descriptor_for_dialect(
             tree,
             &context.version,

@@ -1,7 +1,7 @@
 //! The native form body writer: a managed form's `Form.xml` (with its
 //! module text and the configuration's source tree read through
 //! [`MetadataSource`]) compiled into the stored form body, as the platform
-//! writes it -- the 8.3.27 (dialect 2.20) writer, its 2.21 (platform 8.5)
+//! writes it -- the 8.3.27 (dialect 2.20) writer, its 2.21/2.22 (platform 8.5)
 //! route in [`form`], an extension's adopted form in [`adopted_form`], and
 //! the dynamic-list, chart and planner writers it calls: [`dynamic_list`],
 //! [`form_chart`], [`form_planner`].
@@ -24,14 +24,21 @@ mod embedded_spreadsheet;
 pub mod form_chart;
 pub mod form_planner;
 
-/// The 2.21 (platform 8.5) route of the writer.
+/// The 2.21/2.22 (platform 8.5) route of the writer.
 pub mod form {
     pub mod load_8_5_1;
     pub mod xml_2_21_order;
     pub mod xml_2_21_writer;
 }
 
+use form::load_8_5_1::writes_8_5_layout;
+
 pub mod adopted_form;
+mod source_handler_slots;
+pub use source_handler_slots::{
+    project_form_handler_slots, project_form_handler_slots_with_adoption,
+    project_form_handler_slots_with_losses,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -273,9 +280,8 @@ struct FormXmlCommand {
     name: String,
     title: Vec<LocalizedString>,
     tooltip: Vec<LocalizedString>,
-    action: Option<String>,
-    extra_actions: Vec<String>,
-    action_call_type: FormCommandActionCallType,
+    /// Resolve these actions once the dialect and adoption are known.
+    actions: Vec<(Option<FormCommandActionCallType>, String)>,
     functional_options: Vec<String>,
     modifies_saved_data: Option<bool>,
     /// `<Representation>`, member 10. Absent stores 3 and the three words 0,
@@ -1188,24 +1194,48 @@ pub fn pack_form_body_blob_from_form_xml_through(
     source: Option<&dyn MetadataSource>,
     form_item_assets_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
+    // An overlay edits the stored ranges. A full import would reset omitted
+    // properties, opaque members and the module when no BSL was supplied.
+    if form::load_8_5_1::is_xml_2_22_form(form_xml) {
+        anyhow::bail!(
+            "2.22 Form overlay cannot safely patch the stored layout and its 8.5 properties"
+        );
+    }
     let inflated = inflate_raw(base_blob).context("failed to inflate base Form body blob")?;
-    let mut plain =
-        String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
-    if !form_xml.is_empty() {
-        let properties = parse_writable_form(form_xml)?;
+    let plain = String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
+    let properties = (!form_xml.is_empty())
+        .then(|| adopted_form::parse_template_form(form_xml))
+        .transpose()?;
+    pack_form_template(
+        plain,
+        properties.as_ref(),
+        module_text,
+        source,
+        form_item_assets_root,
+    )
+}
+
+fn pack_form_template(
+    mut plain: String,
+    properties: Option<&FormXmlBodyProperties>,
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    form_item_assets_root: Option<&Path>,
+) -> Result<PackedRawDeflatedBlob> {
+    if let Some(properties) = properties {
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
         // returned a refusal. Raw older layouts keep their measured path.
         let container = FormBodyContainer::parse(&plain)?;
         let layout = plain[container.layout_range].trim();
         if let Some(defaults) = RootPatchDefaults::read_known_layout(layout)? {
-            let declared = form_main_attribute_class(&properties);
-            let class = effective_form_attribute_class(&properties, &declared);
+            let declared = form_main_attribute_class(properties);
+            let class = effective_form_attribute_class(properties, &declared);
             if !class.is_empty() || properties.attributes_present {
                 defaults.validate_destination(class)?;
             }
             // This writer can replace the field directly on either dialect.
-            defaults.validate_explicit_autofill(&properties)?;
+            defaults.validate_explicit_autofill(properties)?;
         }
         let form_command_uuids = form_command_uuids_for_pack(&plain, &properties.commands)?;
         if properties.window_opening_mode.is_some()
@@ -1250,7 +1280,7 @@ pub fn pack_form_body_blob_from_form_xml_through(
         {
             let container = FormBodyContainer::parse(&plain)?;
             let mut layout = plain[container.layout_range.clone()].trim().to_string();
-            patch_form_layout_properties(&mut layout, &properties)
+            patch_form_layout_properties(&mut layout, properties)
                 .context("failed to patch Form layout properties")?;
             if let Some(auto_command_bar) = &properties.auto_command_bar {
                 let _ = patch_form_layout_auto_command_bar(
@@ -1262,8 +1292,14 @@ pub fn pack_form_body_blob_from_form_xml_through(
                 )
                 .context("failed to patch Form layout AutoCommandBar")?;
             }
-            patch_form_layout_events(&mut layout, &properties.events, properties.events_present)
-                .context("failed to patch Form layout events")?;
+            patch_form_layout_events(
+                &mut layout,
+                &properties.events,
+                properties.events_present,
+                "Form",
+                &form_main_attribute_class(properties),
+            )
+            .context("failed to patch Form layout events")?;
             patch_form_layout_child_items(
                 &mut layout,
                 &properties.child_items,
@@ -2570,11 +2606,11 @@ fn format_native_child_item(
             None => implicit_services
                 .as_ref()
                 .map(|(menu, _)| menu.clone())
-                .context("a field with no context menu is not measured")?,
+                .ok_or_else(|| missing_service("a field with no context menu"))?,
         };
         let tooltip = extended_tooltip
             .or_else(|| implicit_services.map(|(_, tooltip)| tooltip))
-            .ok_or_else(|| anyhow!("a field with no extended tooltip is not measured"))?;
+            .ok_or_else(|| missing_service("a field with no extended tooltip"))?;
         let events =
             native_item_events_where(item, main_attribute_class, |name| name == "OnChange")?;
         // The members the agent's measurement named (rt-field.md): 12 the
@@ -2715,7 +2751,7 @@ fn format_native_child_item(
                 (in_auto_command_bar && item.item_type.as_deref() == Some("CommandBarButton"))
                     .then(|| native::format_implicit_extended_tooltip(&item.name))
             })
-            .ok_or_else(|| anyhow!("a button with no extended tooltip is not measured"))?;
+            .ok_or_else(|| missing_service("a button with no extended tooltip"))?;
         let command =
             native_button_command(item, command_ids, items, main_attribute_class, source)?;
         // Presence is pure: 85 254 buttons with no `<Picture>` store the empty
@@ -2825,10 +2861,10 @@ fn format_native_child_item(
                 source,
                 items_root,
             )?,
-            None => return Err(anyhow!("a decoration with no context menu is not measured")),
+            None => return Err(missing_service("a decoration with no context menu")),
         };
         let tooltip = extended_tooltip
-            .ok_or_else(|| anyhow!("a decoration with no extended tooltip is not measured"))?;
+            .ok_or_else(|| missing_service("a decoration with no extended tooltip"))?;
         let text_color = native_scalar_color(item, "TextColor", source)?;
         // Member 14 is `<TextColor>` and member 15 is `<Font>`; the payload at
         // member 18 carries neither. Both were measured on the two corpora --
@@ -3039,7 +3075,7 @@ fn format_native_table_record(
             source,
             items_root,
         )?,
-        None => return Err(anyhow!("a table with no context menu is not measured")),
+        None => return Err(missing_service("a table with no context menu")),
     };
     let command_bar = match command_bar {
         Some(bar) => {
@@ -3071,7 +3107,7 @@ fn format_native_table_record(
             })
             .ok_or_else(|| anyhow!("a table's command bar names something unplaceable"))?
         }
-        None => return Err(anyhow!("a table with no command bar is not measured")),
+        None => return Err(missing_service("a table with no command bar")),
     };
     let mut column_records = Vec::new();
     for column in columns {
@@ -3125,7 +3161,7 @@ fn format_native_table_record(
             (!nested_in_gantt_chart && item.id.parse::<u64>().is_ok_and(|id| id > 0))
                 .then(|| native::format_implicit_extended_tooltip(&item.name))
         })
-        .ok_or_else(|| anyhow!("a table with no extended tooltip is not measured"))?;
+        .ok_or_else(|| missing_service("a table with no extended tooltip"))?;
     let table_rows_picture = native_extra_picture(item, "RowsPicture", source, items_root)?;
     let table_appearance = [
         native_scalar_color(item, "BackColor", source)?,
@@ -3388,6 +3424,16 @@ fn format_native_table_record(
     ))
 }
 
+/// Whether a command of this form keeps a single `<Action>` slot.
+///
+/// An 8.5.4 (Designer XML 2.22) ordinary form does: the last element wins
+/// whatever its call type says, with code 0 and one binding. Every other form
+/// keeps the two slots the platform stores, the extension's adopted form
+/// included. Adoption can come from the descriptor or the base snapshot.
+pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
+    !adopted && crate::form::load_8_5_1::is_xml_2_22_form(form_xml)
+}
+
 /// The keyed property bag of the form's `{50,…}` root record.
 ///
 /// Which keys a form carries is decided by the class of its main attribute,
@@ -3401,8 +3447,10 @@ fn format_native_table_record(
 #[derive(Default)]
 pub(crate) struct RootPatchDefaults {
     adopted_form: bool,
+    one_slot_commands: bool,
     anonymous_skeleton_services: bool,
     native_8_5_layout: bool,
+    projected_from_xml_2_22: bool,
     empty_group_list: bool,
     empty_custom_settings_folder: bool,
     empty_report_references: BTreeSet<&'static str>,
@@ -3424,6 +3472,23 @@ impl std::fmt::Display for StoredFormRootAdmissionError {
 
 impl std::error::Error for StoredFormRootAdmissionError {}
 
+/// A historical root with an existing range patcher but no native defaults.
+/// Malformed modern roots and unknown revisions are reported separately.
+#[derive(Debug)]
+pub struct LegacyFormRoot(String);
+
+impl std::fmt::Display for LegacyFormRoot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "cannot upgrade stored Form root {}. Rebuild the form from complete XML with a base-free import",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for LegacyFormRoot {}
+
 impl RootPatchDefaults {
     fn for_adopted_form() -> Self {
         Self {
@@ -3435,14 +3500,36 @@ impl RootPatchDefaults {
         }
     }
 
-    #[cfg(test)]
-    fn from_base(blob: &[u8]) -> Option<Self> {
-        Self::read_base(blob).ok().flatten()
+    fn with_command_slots(mut self, form_xml: &[u8], adopted: bool) -> Self {
+        self.one_slot_commands = commands_keep_one_slot(form_xml, adopted);
+        self
     }
 
-    fn read_base(blob: &[u8]) -> Result<Option<Self>> {
+    #[cfg(test)]
+    fn from_base(blob: &[u8]) -> Option<Self> {
+        Self::read_base(blob, false).ok()
+    }
+
+    fn read_base(blob: &[u8], xml_2_22: bool) -> Result<Self> {
         let body = parse_form_body_blob(blob).context("cannot read stored Form root defaults")?;
-        Self::read_known_layout(&body.layout)
+        if let Some(defaults) = Self::read_known_layout(&body.layout)? {
+            return Ok(defaults);
+        }
+        let fields = scan_braced_fields(&body.layout, 0)?;
+        if let Some(tag) = fields
+            .first()
+            .map(|range| body.layout[range.clone()].trim())
+            && ibcmd_form_schema::HistoricalForm::is_legacy_root_tag(tag)
+        {
+            anyhow::bail!(LegacyFormRoot(tag.to_owned()));
+        }
+        // Only 2.22 forbids a range patch on an unrecognized layout.
+        if xml_2_22 {
+            anyhow::bail!(StoredFormRootAdmissionError(
+                "cannot read stored Form root defaults"
+            ));
+        }
+        anyhow::bail!("cannot read stored Form root defaults")
     }
 
     fn read_known_layout(layout: &str) -> Result<Option<Self>> {
@@ -6627,6 +6714,7 @@ fn native_embedded_chart(
     form_text: &str,
     attribute: &str,
     gantt: bool,
+    projected_from_xml_2_22: bool,
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
     let missing =
@@ -6643,47 +6731,12 @@ fn native_embedded_chart(
     if close <= open {
         return Err(missing());
     }
-    let settings = native_chart_style_colours(&block[open..close], source);
-    let settings = settings.as_str();
-    if gantt {
-        crate::form_chart::format_form_embedded_gantt_chart(settings)
-    } else {
-        crate::form_chart::format_form_embedded_chart(settings)
-    }
-}
-
-/// The chart's `style:<name>` colours that name a style item of the
-/// configuration, spelled `0:<uuid>` the way the chart record stores them
-/// (`{3,3,{0,<uuid>}}`) and the exporter prints one it cannot name
-/// (Документооборот 3.0 `DataProcessors/ПротоколРаботыСотрудников`,
-/// `style:ПользовательВыбранный`). The platform's own styles stay as they are.
-fn native_chart_style_colours(settings: &str, source: Option<&dyn MetadataSource>) -> String {
-    let Some(source) = source else {
-        return settings.to_string();
-    };
-    let mut out = String::with_capacity(settings.len());
-    let mut rest = settings;
-    while let Some(at) = rest.find(">style:") {
-        let name_start = at + ">style:".len();
-        let Some(end) = rest[name_start..].find('<') else {
-            break;
-        };
-        let name = &rest[name_start..name_start + end];
-        out.push_str(&rest[..at + 1]);
-        match source.resolve_style_item_uuid(&format!("StyleItem.{name}")) {
-            Ok(uuid) => {
-                out.push_str("0:");
-                out.push_str(&uuid);
-            }
-            Err(_) => {
-                out.push_str("style:");
-                out.push_str(name);
-            }
-        }
-        rest = &rest[name_start + end..];
-    }
-    out.push_str(rest);
-    out
+    let xml_2_22 = gantt
+        && (projected_from_xml_2_22
+            || crate::form::load_8_5_1::is_xml_2_22_form(form_text.as_bytes()));
+    crate::form_chart::encode_form_chart(&block[open..close], gantt, xml_2_22, |name| {
+        source?.resolve_style_item_uuid(name).ok()
+    })
 }
 
 /// A column's `<View>` and `<Edit>`, each the default tuple when absent.
@@ -7434,7 +7487,7 @@ fn format_native_form_body_with_bindings(
             })
             .ok_or_else(|| anyhow!("the auto command bar names something unplaceable"))?
         }
-        None => return Err(anyhow!("a form with no auto command bar is not measured")),
+        None => return Err(missing_service("a form with no auto command bar")),
     };
 
     let mobile_device_command_bar_content =
@@ -7513,6 +7566,8 @@ fn format_native_form_body_with_bindings(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
+    let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
+    let one_slot_commands = defaults.one_slot_commands;
     let root_bag = native_root_property_bag(
         properties,
         &bindings.attributes,
@@ -7659,7 +7714,13 @@ fn format_native_form_body_with_bindings(
         {
             let text =
                 form_text.ok_or_else(|| anyhow!("an embedded chart needs the Form.xml text"))?;
-            Some(native_embedded_chart(text, &attribute.name, gantt, source)?)
+            Some(native_embedded_chart(
+                text,
+                &attribute.name,
+                gantt,
+                projected_from_xml_2_22,
+                source,
+            )?)
         } else if attribute.settings.is_some() && native_embedded_planner(attribute) {
             let text =
                 form_text.ok_or_else(|| anyhow!("an embedded planner needs the Form.xml text"))?;
@@ -7789,15 +7850,22 @@ fn format_native_form_body_with_bindings(
             items_root,
         )?;
         commands.push(',');
+        let actions = command
+            .actions
+            .iter()
+            .map(|(call_type, handler)| (*call_type, handler.as_str()));
+        let actions = if one_slot_commands {
+            ibcmd_form_schema::FormHandlerSlots::from_last_action(actions)
+        } else {
+            ibcmd_form_schema::FormHandlerSlots::from_command_actions(actions)
+        };
         commands.push_str(
             &ibcmd_form_native::format_form_command(&ibcmd_form_native::NativeFormCommand {
                 id: &command.id,
                 name: &command.name,
                 title: &title,
                 tooltip: &tooltip,
-                action: command.action.as_deref().unwrap_or(""),
-                extra_actions: &command.extra_actions,
-                action_call_type: command.action_call_type,
+                actions,
                 representation: command.representation.as_deref(),
                 picture: &command_picture,
                 functional_options: &command_options,
@@ -7860,36 +7928,10 @@ fn format_native_form_body_with_bindings(
     ))
 }
 
-/// Builds the body text of one Form.xml in the shape the platform stores it.
-/// Set by a base-free stage whose tree is dialect 2.21 while its
-/// configuration keeps an 8.3 compatibility mode: the bodies are then stored
-/// in the 8.3.27 layouts, as every form and spreadsheet of the ERP УХ 8.5
-/// clone (`Version8_3_27`) is. The layouts follow `CompatibilityMode`, not
-/// the XML dialect; a load onto a database leaves this off.
+/// Layout hint for configuration and template rows. Managed form imports
+/// on 8.5.1.1621 and 8.5.4.2145 always write the platform's own layout.
 pub static XML_2_21_TREE_IN_LAYOUT_8_3: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-fn compile_native_form_body_8_3_with_bindings(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-    inherited_form: Option<&FormXmlBodyProperties>,
-    anonymous_skeleton_services: bool,
-) -> Result<String> {
-    let defaults = RootPatchDefaults {
-        anonymous_skeleton_services,
-        ..RootPatchDefaults::for_adopted_form()
-    };
-    compile_native_form_body_8_3_inner(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        inherited_form,
-        defaults,
-    )
-}
 
 fn compile_native_form_body_8_3_inner(
     form_xml: &[u8],
@@ -7999,14 +8041,31 @@ fn inherited_form_bindings(
     bindings
 }
 
+// Lookup alone does not need the main form's item assets. When its
+// presentation uses 8.5-only spellings, project those before parsing the
+// declarations. Never resolve pictures against the extension's Items path.
+fn parse_inherited_form(
+    xml: &[u8],
+    source: Option<&dyn MetadataSource>,
+) -> Result<FormXmlBodyProperties> {
+    validate_form_xml_document(xml)?;
+    match parse_form_xml_body_properties(xml) {
+        Err(_) if writes_8_5_layout(xml) => {
+            let projected =
+                form::load_8_5_1::project_inherited_form(std::str::from_utf8(xml)?, source)?;
+            parse_form_xml_body_properties(projected.as_bytes())
+        }
+        result => result,
+    }
+}
+
 /// The symbol tables needed to name stored references to inherited form
 /// declarations. Only identity, type and list-layout facts are carried here.
 pub fn inherited_form_binding_records(
     form_xml: &[u8],
     source: &dyn MetadataSource,
 ) -> Result<ibcmd_form_body::form_body::InheritedFormBindingRecords> {
-    validate_form_xml_document(form_xml)?;
-    let properties = parse_form_xml_body_properties(form_xml)?;
+    let properties = parse_inherited_form(form_xml, Some(source))?;
     let form_text = std::str::from_utf8(form_xml)?;
     let lists = native_dynamic_list_field_maps(None, &properties, None).unwrap_or_default();
     let declarations = properties
@@ -8047,9 +8106,8 @@ pub fn inherited_form_binding_records(
 pub fn inherited_form_table_bindings(
     form_xml: &[u8],
 ) -> Result<BTreeMap<String, ibcmd_form_body::form_body::InheritedFormTable>> {
-    validate_form_xml_document(form_xml)?;
-    Ok(inherited_form_tables(&parse_form_xml_body_properties(
-        form_xml,
+    Ok(inherited_form_tables(&parse_inherited_form(
+        form_xml, None,
     )?))
 }
 
@@ -8261,8 +8319,118 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
 ) -> Result<PackedRawDeflatedBlob> {
+    // The 2.20 and 2.21 source codec promises marker 50 and four sections.
+    // Full native imports select their own layout before calling this codec.
+    if form::load_8_5_1::is_xml_2_22_form(form_xml) {
+        return pack_new_form_2_22(form_xml, module_text, source, None);
+    }
+    pack_compact_form(form_xml, module_text, source)
+}
+
+#[derive(Debug)]
+struct MissingFormService(String);
+
+impl std::fmt::Display for MissingFormService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn missing_service(reason: &str) -> anyhow::Error {
+    anyhow::Error::msg(MissingFormService(format!("{reason} is not measured")))
+}
+
+/// Only missing services on the original compact source permit a fallback attempt.
+pub fn permits_compact_form_fallback(xml: &[u8], refusal: &anyhow::Error) -> bool {
+    refusal.is::<MissingFormService>() && form::load_8_5_1::is_compact_source_form(xml)
+}
+
+/// Keep the native refusal if the compact writer cannot supply the defaults.
+pub fn check_compact_form_fallback(xml: &[u8], refusal: anyhow::Error) -> Result<()> {
+    if !permits_compact_form_fallback(xml, &refusal) {
+        return Err(refusal);
+    }
+    parse_compact_form(xml)
+        .map(|_| ())
+        .with_context(|| format!("native form writer refused the form: {refusal:#}"))
+}
+
+/// Create an ordinary 2.22 form with no stored row or inherited bindings.
+/// Native defaults for omitted service controls have not been measured on
+/// 8.5.4. Retain the source template only for shapes it can represent.
+pub fn pack_new_form_2_22(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+) -> Result<PackedRawDeflatedBlob> {
+    pack_ordinary_form_2_22(form_xml, module_text, source, items_root, None)
+}
+
+/// A stored row can use the compact template only for an exact replay.
+pub fn pack_ordinary_form_2_22(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    base: Option<&[u8]>,
+) -> Result<PackedRawDeflatedBlob> {
+    anyhow::ensure!(
+        form::load_8_5_1::is_xml_2_22_form(form_xml),
+        "expected a 2.22 managed form"
+    );
+    let native =
+        pack_native_form_body_blob_for_patch(form_xml, module_text, source, items_root, base);
+    let refusal = match native {
+        Ok(packed) => return Ok(packed),
+        Err(error) => error,
+    };
+    if !form::load_8_5_1::is_compact_source_form(form_xml) {
+        return Err(refusal);
+    }
+    let packed = pack_compact_form(form_xml, module_text, source)
+        .with_context(|| format!("native form writer refused the form: {refusal:#}"))?;
+    if base.is_some_and(|stored| stored != packed.blob.as_slice()) {
+        return Err(refusal);
+    }
+    Ok(packed)
+}
+
+// The form oracle's UsualGroup control matches HorizontalIfPossible in
+// 2.20 and Auto in 2.21/2.22. The compact group field has no Auto code.
+fn set_compact_group_defaults(items: &mut [FormXmlChildItem], xml_2_20: bool) -> Result<()> {
+    for item in items {
+        if ibcmd_form_schema::is_form_usual_group(&item.tag) && item.group.is_none() {
+            anyhow::ensure!(
+                xml_2_20,
+                "the compact writer supports the default UsualGroup layout only in XML 2.20. \
+                 For XML 2.21 or 2.22, restore the form's AutoCommandBar and each field's \
+                 ContextMenu and ExtendedTooltip so the native writer can store the Auto layout"
+            );
+            item.group = Some(FormXmlGroup::HorizontalIfPossible);
+        }
+        set_compact_group_defaults(&mut item.child_items, xml_2_20)?;
+    }
+    Ok(())
+}
+
+fn parse_compact_form(form_xml: &[u8]) -> Result<FormXmlBodyProperties> {
     validate_form_xml_document(form_xml)?;
-    let properties = parse_writable_form(form_xml)?;
+    let mut properties = adopted_form::parse_template_form(form_xml)?;
+    let xml_2_20 = form::load_8_5_1::form_root_declares_version(form_xml, "2.20");
+    set_compact_group_defaults(&mut properties.child_items, xml_2_20)?;
+    if let Some(bar) = &mut properties.auto_command_bar {
+        set_compact_group_defaults(&mut bar.child_items, xml_2_20)?;
+    }
+    Ok(properties)
+}
+
+fn pack_compact_form(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+) -> Result<PackedRawDeflatedBlob> {
+    let properties = parse_compact_form(form_xml)?;
     let blockers = form_base_free_model_blockers(&properties, source.is_some());
     if !blockers.is_empty() {
         return Err(anyhow!(
@@ -8272,14 +8440,7 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
     }
 
     let template = format_form_base_free_template(&properties)?;
-    let template_blob = deflate_raw(template.as_bytes())?;
-    let packed = pack_form_body_blob_from_form_xml_through(
-        &template_blob,
-        form_xml,
-        module_text,
-        source,
-        None,
-    )?;
+    let packed = pack_form_template(template, Some(&properties), module_text, source, None)?;
     validate_base_free_form_output(&packed.blob, &properties)?;
     Ok(packed)
 }
@@ -8607,8 +8768,11 @@ pub fn form_base_free_model_blockers(
         }
     }
 
+    let event_class = form_main_attribute_class(properties);
     for event in &properties.events {
-        if form_root_event_uuid(&event.name).is_err() {
+        if ibcmd_format_schema::form_events::form_event_uuid("Form", &event_class, &event.name)
+            .is_none()
+        {
             blockers.push(format!(
                 "Form root event `{}` has no unambiguous platform event UUID",
                 event.name
@@ -8694,10 +8858,11 @@ fn collect_form_item_blockers(
 }
 
 fn format_form_base_free_template(properties: &FormXmlBodyProperties) -> Result<String> {
-    let events = format_form_root_events(&properties.events)?;
+    let class = form_main_attribute_class(properties);
+    let events = format_form_root_events(&properties.events, &class)?;
     let command_set = format_form_command_set(
         &properties.command_set_excluded_commands,
-        &form_main_attribute_class(properties),
+        &class,
         form_main_table_kind(properties).as_deref(),
     )?;
     let mut fields = vec![
@@ -8752,43 +8917,19 @@ fn format_form_base_free_auto_command_bar(command_bar: &FormXmlAutoCommandBar) -
     )
 }
 
-fn format_form_root_events(events: &[FormXmlEvent]) -> Result<String> {
+fn format_form_root_events(events: &[FormXmlEvent], class: &str) -> Result<String> {
     if events.is_empty() {
         return Ok("{0}".to_string());
     }
-    let mut uuids = Vec::with_capacity(events.len());
-    let mut fields = vec![events.len().to_string()];
-    for event in events {
-        let uuid = form_root_event_uuid(&event.name)?;
-        fields.push(uuid.clone());
-        fields.push(format_1c_string(&event.handler));
-        uuids.push(uuid);
-    }
-    fields.push("1".to_string());
-    for uuid in uuids {
-        fields.push("0".to_string());
-        fields.push(uuid);
-        fields.push("0".to_string());
-        fields.push("1".to_string());
-    }
-    Ok(format!("{{{}}}", fields.join(",")))
-}
-
-fn form_root_event_uuid(name: &str) -> Result<String> {
-    let mut uuids = form_event_layout_identifiers(name)
-        .into_iter()
-        .filter(|value| Uuid::parse_str(value).is_ok())
-        .map(str::to_string)
+    let bindings = events
+        .iter()
+        .map(|event| ibcmd_form_native::NativeEvent {
+            name: &event.name,
+            handler: &event.handler,
+        })
         .collect::<Vec<_>>();
-    uuids.sort();
-    uuids.dedup();
-    if uuids.len() != 1 {
-        return Err(anyhow!(
-            "Form root event {name} has {} candidate UUIDs",
-            uuids.len()
-        ));
-    }
-    Ok(uuids.remove(0))
+    ibcmd_form_native::format_native_events("Form", class, &bindings)
+        .ok_or_else(|| anyhow!("Form root event has no UUID for {class}"))
 }
 
 fn validate_base_free_form_output(blob: &[u8], properties: &FormXmlBodyProperties) -> Result<()> {
@@ -9036,6 +9177,8 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
     properties.dcs_error = dcs_error;
     let mut current_event_name = None::<String>;
     let mut current_command = None::<FormXmlCommand>;
+    // Inner None means an action without an explicit call type.
+    let mut current_command_action = None::<Option<FormCommandActionCallType>>;
     let mut current_localized_section = None::<String>;
     let mut current_localized_lang = None::<String>;
     let mut current_localized_content = None::<String>;
@@ -9462,17 +9605,9 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     current_command = parse_form_command_xml(&event)?;
                 } else if local == ibcmd_form_schema::FormCommandSchema::ACTION_XML_NAME
                     && path_ends_with(&path, &["Form", "Commands", "Command"])
-                    && let Some(command) = current_command.as_mut()
-                    && let Some(call_type) = command_action_call_type(&event)?
-                    && call_type != FormCommandActionCallType::Before
+                    && current_command.is_some()
                 {
-                    if command.action.is_some() {
-                        anyhow::bail!(
-                            "only the first action of {} can have a non-default callType",
-                            command.name
-                        );
-                    }
-                    command.action_call_type = call_type;
+                    current_command_action = Some(command_action_call_type(&event)?);
                 } else if local == "Attribute" && path_ends_with(&path, &["Form", "Attributes"]) {
                     current_attribute = parse_form_attribute_xml(&event)?;
                 // At `Event::Start` the path does not yet carry the element
@@ -9691,16 +9826,9 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     && path_ends_with(&path, &["Form", "Commands", "Command"])
                     && let Some(command) = current_command.as_mut()
                 {
-                    if command_action_call_type(&event)?
-                        .is_some_and(|ty| ty != FormCommandActionCallType::Before)
-                    {
-                        anyhow::bail!("command interceptor of {} has no handler", command.name);
-                    }
-                    if command.action.is_some() {
-                        command.extra_actions.push(String::new());
-                    } else {
-                        command.action = Some(String::new());
-                    }
+                    command
+                        .actions
+                        .push((command_action_call_type(&event)?, String::new()));
                 }
                 start_form_attribute_binary_qualifier(
                     &path,
@@ -10163,7 +10291,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     slot.get_or_insert_with(String::new)
                         .push_str(chunk.as_ref());
                 }
-                if form_nested_text_element(&path) {
+                if form_nested_text_element(&path, &current_child_items) {
                     nested_text.push_str(&form_text_chunk(&text, &path)?);
                 }
                 // A scalar child of a child item -- `<LabelDecoration><TextColor>`
@@ -10727,7 +10855,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     slot.get_or_insert_with(String::new)
                         .push_str(chunk.as_ref());
                 }
-                if form_nested_text_element(&path) {
+                if form_nested_text_element(&path, &current_child_items) {
                     let text = quick_xml::events::BytesText::from_escaped(text.decode()?);
                     nested_text.push_str(&form_text_chunk(&text, &path)?);
                 }
@@ -11141,7 +11269,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         &path,
                         &["Form", "Attributes", "Attribute", "Settings", "QueryText"],
                     )
-                    || form_nested_text_element(&path)
+                    || form_nested_text_element(&path, &current_child_items)
                 {
                     let value = if let Some(ch) = reference.resolve_char_ref()? {
                         ch.to_string()
@@ -11151,7 +11279,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                             .ok_or_else(|| anyhow!("unrecognized XML entity: {entity}"))?
                             .to_string()
                     };
-                    if form_nested_text_element(&path) {
+                    if form_nested_text_element(&path, &current_child_items) {
                         nested_text.push_str(&value);
                     } else {
                         text_value.push_str(&value);
@@ -11430,8 +11558,16 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                                 FormChoiceListPart::Literal => {
                                     choice.literal = Some(nested_text.to_string());
                                 }
-                                FormChoiceListPart::PeriodMember => {
-                                    if choice
+                                FormChoiceListPart::PeriodMember
+                                | FormChoiceListPart::ArrayPeriodMember => {
+                                    let period = if part == FormChoiceListPart::ArrayPeriodMember {
+                                        choice.array.last_mut().ok_or_else(|| {
+                                            anyhow!("a period has no array member")
+                                        })?
+                                    } else {
+                                        &mut *choice
+                                    };
+                                    if period
                                         .period_members
                                         .insert(local.clone(), nested_text.trim().to_owned())
                                         .is_some()
@@ -12064,12 +12200,10 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         if path_ends_with(&path, &["Form", "Commands", "Command", "Action"]) =>
                     {
                         if let Some(command) = current_command.as_mut() {
-                            let handler = text_value.trim().to_string();
-                            if command.action.is_some() {
-                                command.extra_actions.push(handler);
-                            } else {
-                                command.action = Some(handler);
-                            }
+                            command.actions.push((
+                                current_command_action.take().unwrap_or_default(),
+                                text_value.trim().to_string(),
+                            ));
                         }
                     }
                     "ModifiesSavedData"
@@ -12218,6 +12352,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         if let Some(command) = current_command.take() {
                             properties.commands.push(command);
                         }
+                        current_command_action = None;
                     }
                     "Type"
                         if path_ends_with(
@@ -14319,9 +14454,7 @@ fn parse_form_command_xml(event: &BytesStart<'_>) -> Result<Option<FormXmlComman
         name,
         title: Vec::new(),
         tooltip: Vec::new(),
-        action: None,
-        extra_actions: Vec::new(),
-        action_call_type: FormCommandActionCallType::Before,
+        actions: Vec::new(),
         representation: None,
         functional_options: Vec::new(),
         picture: None,
@@ -14746,10 +14879,10 @@ fn path_ends_with_for_choice_list(path: &[String], items: &[FormXmlChildItem]) -
 /// these two, the navigation panel's `<Item>` and a command's
 /// `<FunctionalOptions><Item>`. Neither of the last two carries a
 /// `<Presentation>`, a `<CheckState>` or a `<Value>`.
-fn form_nested_text_element(path: &[String]) -> bool {
-    if ["variant", "startDate", "endDate"]
-        .into_iter()
-        .any(|member| path_ends_with(path, &["ChoiceList", "Item", "Value", "Value", member]))
+fn form_nested_text_element(path: &[String], items: &[FormXmlChildItem]) -> bool {
+    if let Some(local) = path.last()
+        && ibcmd_form_schema::form_choice_period_member(local)
+        && form_choice_list_part(path, items, local).is_some()
     {
         return true;
     }
@@ -14841,6 +14974,7 @@ enum FormChoiceListPart {
     PeriodMember,
     /// The literal and the title of a value inside a `v8:FixedArray`.
     ArrayLiteral,
+    ArrayPeriodMember,
     ArrayTitleLang,
     ArrayTitleContent,
     ArrayTitleItem,
@@ -14879,8 +15013,14 @@ fn form_choice_list_part(
             }
             "CheckState" if list && ends(&["CheckState"]) => Some(FormChoiceListPart::CheckState),
             "Value" if ends(&[outer, "Value"]) => Some(FormChoiceListPart::Literal),
-            "variant" | "startDate" | "endDate" if list && ends(&[outer, "Value", local]) => {
-                Some(FormChoiceListPart::PeriodMember)
+            _ if ibcmd_form_schema::form_choice_period_member(local) => {
+                if ends(&[outer, "Value", local]) {
+                    Some(FormChoiceListPart::PeriodMember)
+                } else if ends(&[outer, "Value", "Value", "Value", local]) {
+                    Some(FormChoiceListPart::ArrayPeriodMember)
+                } else {
+                    None
+                }
             }
             "lang" if ends(&[outer, "Presentation", "item", "lang"]) => {
                 Some(FormChoiceListPart::TitleLang)
@@ -14956,10 +15096,15 @@ fn apply_form_choice_list_part(
         {
             return Ok(());
         }
-        if outer == "Value"
-            && choice.literal_type.as_deref() == Some("v8:StandardPeriod")
-            && opens(&[outer, "Value"])
-            && matches!(local, "variant" | "startDate" | "endDate")
+        let literal = if opens(&[outer, "Value"]) {
+            Some(&*choice)
+        } else if opens(&[outer, "Value", "Value", "Value"]) {
+            choice.array.last()
+        } else {
+            None
+        };
+        if literal.and_then(|item| item.literal_type.as_deref()) == Some("v8:StandardPeriod")
+            && ibcmd_form_schema::form_choice_period_member(local)
         {
             if local == "variant"
                 && xml_attribute_value(event, "type")?.as_deref()
@@ -17918,13 +18063,15 @@ fn patch_form_layout_events(
     layout: &mut String,
     events: &[FormXmlEvent],
     retain_missing: bool,
+    owner: &str,
+    class: &str,
 ) -> Result<()> {
     if retain_missing {
-        retain_form_layout_events(layout, events)?;
+        retain_form_layout_events(layout, events, class)?;
     }
     let mut occurrence_by_name = BTreeMap::<String, usize>::new();
     for event in events {
-        let identifiers = form_event_layout_identifiers(&event.name);
+        let identifiers = form_event_layout_identifiers(owner, class, &event.name);
         let occurrence = occurrence_by_name.entry(event.name.clone()).or_default();
         let _ = patch_form_layout_event(layout, &identifiers, &event.handler, *occurrence)?;
         *occurrence += 1;
@@ -17932,10 +18079,14 @@ fn patch_form_layout_events(
     Ok(())
 }
 
-fn retain_form_layout_events(text: &mut String, events: &[FormXmlEvent]) -> Result<()> {
+fn retain_form_layout_events(
+    text: &mut String,
+    events: &[FormXmlEvent],
+    class: &str,
+) -> Result<()> {
     let keep_identifiers = events
         .iter()
-        .map(|event| form_event_layout_identifiers(&event.name))
+        .map(|event| form_event_layout_identifiers("Form", class, &event.name))
         .collect::<Vec<_>>();
     let fields = scan_braced_fields(text, 0)?;
     if fields.is_empty() {
@@ -20917,7 +21068,7 @@ fn patch_form_layout_child_item_entry(
     for (range, replacement) in replacements.into_iter().rev() {
         text.replace_range(range, &replacement);
     }
-    patch_form_layout_events(text, &item.events, false)
+    patch_form_layout_events(text, &item.events, false, &item.tag, "")
         .with_context(|| format!("failed to patch Form layout events for {}", item.name))?;
     patch_form_layout_direct_child_items(
         text,
@@ -22538,7 +22689,12 @@ fn form_event_field_matches(field: &str, identifiers: &[&str]) -> bool {
         .any(|identifier| value.eq_ignore_ascii_case(identifier))
 }
 
-fn form_event_layout_identifiers(name: &str) -> Vec<&str> {
+fn form_event_layout_identifiers<'a>(owner: &str, class: &str, name: &'a str) -> Vec<&'a str> {
+    // Resolve repeated names in the owner's namespace before searching the
+    // nested layout. Preserve the old aliases for template-only spellings.
+    if let Some(uuid) = ibcmd_format_schema::form_events::form_event_uuid(owner, class, name) {
+        return vec![name, uuid];
+    }
     ibcmd_format_schema::form_events::form_event_layout_identifiers(name)
 }
 
@@ -24110,12 +24266,18 @@ fn patch_form_body_command_entry(
     if !matches_command {
         return Ok(false);
     }
-    if !command.extra_actions.is_empty() {
+    // Only the native writer can merge several actions.
+    if command.actions.len() > 1 {
         anyhow::bail!(
             "the form template patcher cannot replace multiple actions for command {}",
             command.name
         );
     }
+    let action = command.actions.first();
+    let action_call_type = action
+        .and_then(|(call_type, _)| *call_type)
+        .unwrap_or_default();
+    let action = action.map(|(_, handler)| handler.as_str());
 
     let mut replacements = Vec::<(Range<usize>, String)>::new();
 
@@ -24138,7 +24300,7 @@ fn patch_form_body_command_entry(
     {
         replacements.push((tooltip_range.clone(), replacement));
     }
-    if let Some(action) = &command.action
+    if let Some(action) = action
         && let Some(action_range) = fields.get(8)
         && parse_1c_quoted_string(&text[action_range.clone()]).is_ok()
     {
@@ -24150,9 +24312,9 @@ fn patch_form_body_command_entry(
     let call_type = fields.get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT);
     let stored_call_type = call_type.map(|range| text[range.clone()].trim());
     if matches!(
-        command.action_call_type,
+        action_call_type,
         FormCommandActionCallType::After | FormCommandActionCallType::Override
-    ) || command.action.is_some()
+    ) || action.is_some()
         && text[fields[0].clone()].trim().parse::<u8>() == Ok(9)
         && (stored_call_type == Some(FormCommandActionCallType::Override.primary_code())
             || fields
@@ -24168,8 +24330,8 @@ fn patch_form_body_command_entry(
             command.name
         );
     }
-    if command.action_call_type == FormCommandActionCallType::ChangeAndValidate
-        || (command.action.is_some() && stored_call_type == Some(CHANGE_AND_VALIDATE_ACTION_CODE))
+    if action_call_type == FormCommandActionCallType::ChangeAndValidate
+        || (action.is_some() && stored_call_type == Some(CHANGE_AND_VALIDATE_ACTION_CODE))
     {
         let supported = Some(fields.len()) == FormCommandSchema::member_count_8_3_27(1)
             && fields
@@ -24178,10 +24340,7 @@ fn patch_form_body_command_entry(
             && fields
                 .get(8)
                 .is_some_and(|range| parse_1c_quoted_string(&text[range.clone()]).is_ok())
-            && command
-                .action
-                .as_deref()
-                .is_some_and(|action| !action.is_empty());
+            && action.is_some_and(|action| !action.is_empty());
         let Some(call_type) = call_type.filter(|_| {
             supported
                 && matches!(
@@ -24196,7 +24355,7 @@ fn patch_form_body_command_entry(
         };
         replacements.push((
             call_type.clone(),
-            command.action_call_type.primary_code().to_owned(),
+            action_call_type.primary_code().to_owned(),
         ));
     }
     if let Some(current_row_use) = command.current_row_use
@@ -24448,15 +24607,19 @@ fn format_form_body_new_command(
     uuid: &str,
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
-    if !command.extra_actions.is_empty() {
+    if command.actions.len() > 1 {
         anyhow::bail!(
             "the form template patcher cannot add multiple actions for command {}",
             command.name
         );
     }
-    let action = command.action.as_deref().unwrap_or("");
+    let action = command.actions.first();
+    let action_call_type = action
+        .and_then(|(call_type, _)| *call_type)
+        .unwrap_or_default();
+    let action = action.map_or("", |(_, handler)| handler.as_str());
     if matches!(
-        command.action_call_type,
+        action_call_type,
         FormCommandActionCallType::After | FormCommandActionCallType::Override
     ) {
         anyhow::bail!(
@@ -24464,14 +24627,13 @@ fn format_form_body_new_command(
             command.name
         );
     }
-    if action.is_empty() && command.action_call_type == FormCommandActionCallType::ChangeAndValidate
-    {
+    if action.is_empty() && action_call_type == FormCommandActionCallType::ChangeAndValidate {
         anyhow::bail!(
             "ChangeAndValidate action of {} has no handler",
             command.name
         );
     }
-    let primary_action_call_type = command.action_call_type.primary_code();
+    let primary_action_call_type = action_call_type.primary_code();
     let current_row_use = if command.current_row_use == Some(FormXmlCommandCurrentRowUse::DontUse) {
         "1"
     } else {
@@ -25295,23 +25457,9 @@ pub fn compile_native_form_body_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
-    compile_native_form_body_with_defaults(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        RootPatchDefaults::default(),
-    )
-}
-
-fn compile_native_form_body_with_defaults(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-    defaults: RootPatchDefaults,
-) -> Result<String> {
-    if let Some(body) = compile_adopted_form_if_needed(form_xml, module_text, source, items_root)? {
+    if let Some(body) =
+        compile_adopted_form_if_needed(form_xml, module_text, source, items_root, false)?
+    {
         return Ok(body);
     }
     compile_native_form_body_ordinary_with_defaults(
@@ -25319,7 +25467,7 @@ fn compile_native_form_body_with_defaults(
         module_text,
         source,
         items_root,
-        defaults,
+        RootPatchDefaults::default().with_command_slots(form_xml, false),
     )
 }
 
@@ -25328,39 +25476,29 @@ fn compile_adopted_form_if_needed(
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
+    descriptor_adopted: bool,
 ) -> Result<Option<String>> {
     // The adapter verifies the adoption markers after the cheap token prefilter.
     if [b"BaseForm".as_slice(), b"callType".as_slice()]
         .into_iter()
         .any(|token| form_xml.windows(token.len()).any(|window| window == token))
     {
-        return crate::adopted_form::compile_adopted_form_body_base_free(
+        return crate::adopted_form::compile_adopted_form_body_with_inherited(
             form_xml,
             module_text,
             source,
             items_root,
+            None,
+            false,
+            descriptor_adopted,
         );
     }
     Ok(None)
 }
 
 // The adopted-form adapter compiles its local and inherited component bodies
-// without re-entering the adoption dispatcher.
-fn compile_native_form_body_ordinary(
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&dyn MetadataSource>,
-    items_root: Option<&Path>,
-) -> Result<String> {
-    compile_native_form_body_ordinary_with_defaults(
-        form_xml,
-        module_text,
-        source,
-        items_root,
-        RootPatchDefaults::for_adopted_form(),
-    )
-}
-
+// without re-entering the adoption dispatcher. An ordinary form with
+// event interceptors still follows the ordinary command rule.
 fn compile_native_form_body_ordinary_with_defaults(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
@@ -25368,22 +25506,13 @@ fn compile_native_form_body_ordinary_with_defaults(
     items_root: Option<&Path>,
     defaults: RootPatchDefaults,
 ) -> Result<String> {
-    // A 2.21 Form.xml is a platform 8.5 form: it is compiled through its
-    // 8.3.27 reading and stored in the 8.5 layout -- or in the 8.3.27 one,
-    // for a configuration kept in an 8.3 compatibility mode.
-    if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
-        use ibcmd_form_body::FormLayout;
-        let layout = if xml_2_21_in_layout_8_3() {
-            FormLayout::V8_3
-        } else {
-            FormLayout::V8_5_1
-        };
-        return crate::form::load_8_5_1::compile_xml_2_21_form_body_with_defaults(
+    if writes_8_5_layout(form_xml) {
+        return form::load_8_5_1::compile_form_8_5_with_defaults(
             form_xml,
             module_text,
             source,
             items_root,
-            layout,
+            ibcmd_form_body::FormLayout::V8_5_1,
             defaults,
         );
     }
@@ -25410,20 +25539,44 @@ pub fn pack_native_form_body_blob_for_patch(
     items_root: Option<&Path>,
     base: Option<&[u8]>,
 ) -> Result<PackedRawDeflatedBlob> {
-    if let Some(body) = compile_adopted_form_if_needed(form_xml, module_text, source, items_root)? {
+    pack_native_form_body_blob_options(form_xml, module_text, source, items_root, base, false)
+}
+
+/// Keep adoption after extracting BaseForm from the source.
+pub(crate) fn pack_native_adopted_part_blob(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+) -> Result<PackedRawDeflatedBlob> {
+    pack_native_form_body_blob_options(form_xml, module_text, source, items_root, None, true)
+}
+
+/// Patch a form with adoption known from its descriptor or snapshot.
+pub fn pack_native_form_body_blob_options(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    base: Option<&[u8]>,
+    adopted: bool,
+) -> Result<PackedRawDeflatedBlob> {
+    if let Some(body) =
+        compile_adopted_form_if_needed(form_xml, module_text, source, items_root, adopted)?
+    {
         return pack_native_compiled_form_body(&body);
     }
-    let xml_2_21 = form::load_8_5_1::is_xml_2_21_form(form_xml);
-    let mut defaults = match base {
+    let modern = writes_8_5_layout(form_xml);
+    let defaults = match base {
         Some(base) => {
-            RootPatchDefaults::read_base(base)?.context("cannot read stored Form root defaults")?
+            RootPatchDefaults::read_base(base, form::load_8_5_1::is_xml_2_22_form(form_xml))?
         }
-        _ => RootPatchDefaults::default(),
+        None => RootPatchDefaults::default(),
     };
     // Admit the destination before any unrelated compilation error could
     // choose a legacy path. The writer repeats this check with its bindings.
-    if !defaults.stored_keys.is_empty() {
-        defaults.native_8_5_layout = xml_2_21;
+    // Validate known 8.5 layouts after projecting Group and the other 8.5 facts.
+    if !modern && !defaults.stored_keys.is_empty() {
         let properties = parse_writable_form(form_xml)?;
         let declared = form_main_attribute_class(&properties);
         let class = effective_form_attribute_class(&properties, &declared);
@@ -25434,9 +25587,9 @@ pub fn pack_native_form_body_blob_for_patch(
         module_text,
         source,
         items_root,
-        defaults,
+        defaults.with_command_slots(form_xml, adopted),
     )?;
-    let body = if xml_2_21 {
+    let body = if modern {
         body
     } else {
         form::load_8_5_1::format_8_3_form_storage(&body)?
@@ -25444,9 +25597,8 @@ pub fn pack_native_form_body_blob_for_patch(
     pack_native_compiled_form_body(&body)
 }
 
-/// Compile an adopted form using the declarations of its matching main form.
-/// Source 2.21 continues to use its native writer until that layout supports
-/// separate declaration tables.
+/// Compile an adopted form. The 8.5 writer resolves bindings locally and
+/// names unresolved references. Only 8.3.27 imports external declarations.
 pub fn pack_native_adopted_form_with_bindings(
     form_xml: &[u8],
     module_text: Option<&[u8]>,
@@ -25476,11 +25628,10 @@ pub fn pack_native_adopted_form_with_bindings_options(
     edt_stage: bool,
     adopted_extended: bool,
 ) -> Result<PackedRawDeflatedBlob> {
-    if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
-        return pack_native_form_body_blob_through(form_xml, module_text, source, items_root);
+    if writes_8_5_layout(form_xml) {
+        return pack_native_adopted_part_blob(form_xml, module_text, source, items_root);
     }
-    validate_form_xml_document(inherited_xml)?;
-    let inherited = parse_form_xml_body_properties(inherited_xml)?;
+    let inherited = parse_inherited_form(inherited_xml, source)?;
     // Zero XML IDs in this skeleton stand for the native anonymous identity
     // `{0}`. A normal item identity with ID zero is omitted on export.
     let anonymous_skeleton_services = edt_stage
@@ -25501,6 +25652,7 @@ pub fn pack_native_adopted_form_with_bindings_options(
         items_root,
         Some(&inherited),
         anonymous_skeleton_services,
+        true,
     )?
     .context("an adopted form with inherited declarations was not compiled")?;
     pack_native_compiled_form_body(&body)
@@ -25533,24 +25685,40 @@ pub fn form_body_base_free_blockers_with_resolver(
                 .to_string(),
         ]);
     }
-    if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
-        let xml = std::str::from_utf8(form_xml).context("2.21 Form.xml is not valid UTF-8")?;
+    if writes_8_5_layout(form_xml) {
+        let xml = std::str::from_utf8(form_xml).context("8.5 Form.xml is not valid UTF-8")?;
+        // Projection changes the dialect and therefore the omitted Group default.
+        // Some service elements can be implicit, so let the native writer decide
+        // whether this form actually needs the compact fallback.
+        let compact = form::load_8_5_1::is_compact_source_form(form_xml);
+        if compact
+            && let Err(reason) = parse_compact_form(form_xml)
+            && let Err(native) = compile_native_form_body_through(form_xml, None, None, None)
+        {
+            return Ok(vec![format!(
+                "native form writer refused the form: {native:#}. {reason:#}"
+            )]);
+        }
         // Read without a configuration: what needs one (a style colour, a
         // common picture) is a blocker of this model, not an error.
-        let xml20 = match crate::form::load_8_5_1::down_convert_xml_2_21_form(xml, None, None) {
-            Ok((xml20, _)) => xml20,
+        match form::load_8_5_1::down_convert_xml_2_21_form(xml, None, None) {
+            Ok((xml20, _)) => {
+                return form_body_base_free_blockers_with_resolver(
+                    xml20.as_bytes(),
+                    has_module_text,
+                    form_item_asset_files,
+                    has_source_resolver,
+                );
+            }
+            // A self-closing table cannot receive projected child elements.
+            // Check its original source against the template below.
+            Err(_) if compact => {}
             Err(error) => {
                 return Ok(vec![format!(
-                    "the 2.21 form reads into 8.3.27 terms only with the configuration at hand: {error:#}"
+                    "cannot project the 8.5 form to 8.3.27: {error:#}"
                 )]);
             }
-        };
-        return form_body_base_free_blockers_with_resolver(
-            xml20.as_bytes(),
-            has_module_text,
-            form_item_asset_files,
-            has_source_resolver,
-        );
+        }
     }
     validate_form_xml_document(form_xml)?;
     let properties = parse_writable_form(form_xml)?;
@@ -25569,6 +25737,26 @@ pub fn form_body_base_free_blockers_with_resolver(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inherited_lookup_does_not_resolve_main_form_item_files() -> anyhow::Result<()> {
+        for version in ["2.21", "2.22"] {
+            let xml = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="{version}">
+                <Group>AutoScreenTypeSensitive</Group>
+                <ChildItems>
+                    <InputField id="1" name="Search"><Picture><xr:Abs>Picture.bmp</xr:Abs></Picture></InputField>
+                    <Table id="2" name="Rows"><DataPath>List</DataPath></Table>
+                </ChildItems></Form>"#
+            );
+            let tables = super::inherited_form_table_bindings(xml.as_bytes())?;
+            assert_eq!(tables["2"].data_path.as_deref(), Some("List"));
+            let error = super::compile_native_form_body_through(xml.as_bytes(), None, None, None)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("item files"), "{error:#}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn inherited_tables_visit_nested_controls_once() -> anyhow::Result<()> {
         let xml = concat!(
@@ -25716,10 +25904,12 @@ mod tests {
         let (own_xml, _) = super::adopted_form::without_adoption(xml)?;
         let properties = super::parse_form_xml_body_properties(own_xml.as_bytes())?;
         assert_eq!(
-            properties.commands[0].action_call_type,
-            super::FormCommandActionCallType::ChangeAndValidate,
+            properties.commands[0].actions,
+            vec![(
+                Some(super::FormCommandActionCallType::ChangeAndValidate),
+                "RunHandler".to_owned()
+            )]
         );
-        assert_eq!(properties.commands[0].action.as_deref(), Some("RunHandler"));
         Ok(())
     }
 
@@ -25741,23 +25931,28 @@ mod tests {
                 r#","RunHandler",3,0,0,"#,
                 ",1,2,0,2}",
             ),
+            (
+                r#"<Action callType="After"/>"#,
+                r#","",3,0,0,"#,
+                ",1,0,0,2}",
+            ),
+            (
+                r#"<Action callType="Override">RunHandler</Action><Action>Second</Action>"#,
+                r#","Second",3,0,0,"#,
+                ",1,0,0,2}",
+            ),
+            (
+                r#"<Action>RunHandler</Action><Action callType="After">Second</Action>"#,
+                r#","RunHandler",3,0,0,"#,
+                r#",2,0,"Second",1,0,2}"#,
+            ),
         ] {
             let body =
                 super::compile_native_form_body_through(source(xml).as_bytes(), None, None, None)?;
             let parsed = ibcmd_form_body::parse_form_body_plain(&body)?;
             let commands = &parsed.trailing[2];
-            assert!(commands.contains(slot), "{commands}");
-            assert!(commands.contains(bindings), "{commands}");
-        }
-        for xml in [
-            r#"<Action callType="After"/>"#,
-            r#"<Action callType="Override">RunHandler</Action><Action>Second</Action>"#,
-            r#"<Action>RunHandler</Action><Action callType="After">Second</Action>"#,
-        ] {
-            assert!(
-                super::compile_native_form_body_through(source(xml).as_bytes(), None, None, None)
-                    .is_err()
-            );
+            assert!(commands.contains(slot), "{xml}: {commands}");
+            assert!(commands.contains(bindings), "{xml}: {commands}");
         }
         Ok(())
     }
@@ -25775,7 +25970,7 @@ mod tests {
             );
             let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
             let command = &properties.commands[0];
-            assert_eq!(command.extra_actions.len(), 1, "{actions}");
+            assert_eq!(command.actions.len(), 2, "{actions}");
             let mut record = r#"{9,{1,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run"}"#.to_owned();
             let before = record.clone();
             assert!(super::patch_form_body_command_entry(&mut record, command, None).is_err());
@@ -26150,6 +26345,152 @@ mod tests {
             )?,
             r#"{"Pattern",{"R"}}"#
         );
+        Ok(())
+    }
+
+    #[test]
+    fn form_event_layouts_use_the_declaring_owner() -> anyhow::Result<()> {
+        let xml = format!(
+            r#"{FORM_XML_HEAD}<Events>
+                <Event name="BeforeReopenFromOtherServer">Prepare</Event>
+                <Event name="OnReopenFromOtherServer">Resume</Event>
+            </Events></Form>"#
+        );
+        let properties = super::parse_writable_form(xml.as_bytes())?;
+        let block = super::format_form_root_events(&properties.events, "")?;
+        let before = "07884f97-281c-45ed-bb58-b1df2529c968";
+        let after = "14e2ecfe-38f1-402c-8107-44c13851e739";
+        assert_eq!(
+            block,
+            format!(r#"{{2,{before},"Prepare",{after},"Resume",1,0,{before},0,1,{after},0,1}}"#)
+        );
+        let table = "7c39b7bc-db0f-4410-9d98-8e5b7896995e";
+        let chart = "ebd6ed3f-b3f2-4918-aad3-56bddfc7aa40";
+        let mut layout = format!(r#"{{{{1,{table},"Keep"}},{{1,{chart},"Old"}}}}"#);
+        super::patch_form_layout_events(
+            &mut layout,
+            &[super::FormXmlEvent {
+                name: "BeforeExpand".to_string(),
+                handler: "New".to_string(),
+            }],
+            false,
+            "GanttChartField",
+            "",
+        )?;
+        assert_eq!(
+            layout,
+            format!(r#"{{{{1,{table},"Keep"}},{{1,{chart},"New"}}}}"#)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_choice_array_round_trips_through_native_values() -> anyhow::Result<()> {
+        let parameters = r#"<ChoiceParameters>
+            <app:item name="Filter.Flag">
+                <app:value xsi:type="FormChoiceListDesTimeValue">
+                    <Presentation/>
+                    <Value xsi:type="v8:FixedArray">
+                        <v8:Value xsi:type="FormChoiceListDesTimeValue">
+                            <Presentation/>
+                            <Value xsi:type="xs:boolean">false</Value>
+                        </v8:Value>
+                    </Value>
+                </app:value>
+            </app:item>
+        </ChoiceParameters>"#;
+        let xml = format!(
+            r#"{FORM_XML_HEAD}<ChildItems><InputField name="Probe" id="1" xmlns:app="http://v8.1c.ru/8.2/managed-application/core">{parameters}</InputField></ChildItems></Form>"#
+        );
+        let properties = super::parse_writable_form(xml.as_bytes())?;
+        let stored = super::native_choice_parameters(&properties.child_items[0], None)?;
+        assert!(stored.contains(r#"{"B",0}"#));
+        let parsed = ibcmd_schema::parse_form_choice_parameters(&stored, |_, _| None).unwrap();
+        let emitted = ibcmd_xml::emit_form_choice_parameters(&parsed, 0).unwrap();
+        let lines = |text: &str| text.lines().map(str::trim).collect::<String>();
+        assert_eq!(lines(&emitted), lines(parameters));
+        Ok(())
+    }
+
+    #[test]
+    fn choice_parameter_literals_round_trip_alone_and_in_arrays() -> anyhow::Result<()> {
+        let mut literals = vec![
+            r#"<Value xsi:type="xs:boolean">true</Value>"#.to_owned(),
+            r#"<Value xsi:type="xs:decimal">-12.75</Value>"#.to_owned(),
+            r#"<Value xsi:type="xs:string">A &amp; B</Value>"#.to_owned(),
+            r#"<Value xsi:type="xs:dateTime">2025-03-04T05:06:07</Value>"#.to_owned(),
+            r#"<Value xsi:nil="true"/>"#.to_owned(),
+            r#"<Value xsi:type="xr:DesignTimeRef"/>"#.to_owned(),
+            r#"<Value xsi:type="xr:DesignTimeRef">11111111-1111-4111-8111-111111111111.22222222-2222-4222-8222-222222222222</Value>"#.to_owned(),
+            r#"<Value xsi:type="xr:ValueList"/>"#.to_owned(),
+            r#"<Value xsi:type="v8:FixedArray"/>"#.to_owned(),
+            r#"<Value xsi:type="v8:StandardPeriod"><v8:variant xsi:type="v8:StandardPeriodVariant">Custom</v8:variant><v8:startDate>0001-01-01T00:00:00</v8:startDate><v8:endDate>0001-01-01T00:00:00</v8:endDate></Value>"#.to_owned(),
+        ];
+        for (kind, members) in [
+            (
+                "ent:AccountType",
+                &["Active", "Passive", "ActivePassive"][..],
+            ),
+            (
+                "dcsset:DataCompositionComparisonType",
+                &[
+                    "Equal",
+                    "NotEqual",
+                    "InList",
+                    "InListByHierarchy",
+                    "InHierarchy",
+                    "NotInList",
+                    "Filled",
+                    "NotFilled",
+                ][..],
+            ),
+        ] {
+            for member in members {
+                literals.push(format!(r#"<Value xsi:type="{kind}">{member}</Value>"#));
+            }
+        }
+        let mut parameters = String::from(
+            r#"<ChoiceParameters><app:item name="Missing"><app:value xsi:nil="true"/></app:item>"#,
+        );
+        for (index, value) in literals.iter().enumerate() {
+            parameters.push_str(&format!(
+                r#"<app:item name="Single{index}"><app:value xsi:type="FormChoiceListDesTimeValue"><Presentation/>{value}</app:value></app:item>"#
+            ));
+            parameters.push_str(&format!(
+                r#"<app:item name="Array{index}"><app:value xsi:type="FormChoiceListDesTimeValue"><Presentation/><Value xsi:type="v8:FixedArray"><v8:Value xsi:type="FormChoiceListDesTimeValue"><Presentation/>{value}</v8:Value></Value></app:value></app:item>"#
+            ));
+        }
+        parameters.push_str("</ChoiceParameters>");
+        let xml = format!(
+            r#"{FORM_XML_HEAD}<ChildItems><InputField name="Probe" id="1" xmlns:app="http://v8.1c.ru/8.2/managed-application/core">{parameters}</InputField></ChildItems></Form>"#
+        );
+        let properties = super::parse_writable_form(xml.as_bytes())?;
+        let stored = super::native_choice_parameters(&properties.child_items[0], None)?;
+        let parse = |raw: &str| {
+            ibcmd_schema::parse_form_choice_parameters_with_platform_values(
+                raw,
+                |owner, value| Some(format!("{owner}.{value}")),
+                ibcmd_form_schema::form_choice_list_design_time_platform_value,
+            )
+        };
+        let parsed = parse(&stored).unwrap();
+        let emitted = ibcmd_xml::emit_form_choice_parameters(&parsed, 0).unwrap();
+        assert_eq!(
+            emitted.lines().map(str::trim).collect::<String>(),
+            parameters
+        );
+        for bad in [
+            stored.replace(
+                "dcbf2698-3c1f-4a22-997f-48070ae9bd64,",
+                "dcbf2698-3c1f-4a22-997f-48070ae9bd64,99",
+            ),
+            stored.replace(
+                "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88",
+                "33333333-3333-4333-8333-333333333333",
+            ),
+        ] {
+            assert!(parse(&bad).is_none());
+        }
         Ok(())
     }
 
@@ -27888,9 +28229,7 @@ mod tests {
     #[test]
     fn incomplete_auto_fill_check_is_never_overwritten_when_editing_catalog() -> anyhow::Result<()>
     {
-        use super::{
-            RootPatchDefaults, form::load_8_5_1::compile_xml_2_21_form_body_with_defaults,
-        };
+        use super::{RootPatchDefaults, form::load_8_5_1::compile_form_8_5_with_defaults};
         use ibcmd_form_body::FormLayout;
 
         let head = FORM_XML_HEAD.replace("2.20", "2.21");
@@ -27900,14 +28239,7 @@ mod tests {
         let edited = xml.replace("</Form>", "<AutoFillCheck>false</AutoFillCheck></Form>");
         for layout in [FormLayout::V8_3, FormLayout::V8_5_1] {
             let compile = |xml: &str, defaults| {
-                compile_xml_2_21_form_body_with_defaults(
-                    xml.as_bytes(),
-                    None,
-                    None,
-                    None,
-                    layout,
-                    defaults,
-                )
+                compile_form_8_5_with_defaults(xml.as_bytes(), None, None, None, layout, defaults)
             };
             let body = compile(
                 &xml,
@@ -27974,9 +28306,7 @@ mod tests {
 
     #[test]
     fn two_twenty_one_keeps_defaults_in_both_storage_layouts() -> anyhow::Result<()> {
-        use super::{
-            RootPatchDefaults, form::load_8_5_1::compile_xml_2_21_form_body_with_defaults,
-        };
+        use super::{RootPatchDefaults, form::load_8_5_1::compile_form_8_5_with_defaults};
         use ibcmd_form_body::FormLayout;
 
         let head = FORM_XML_HEAD.replace("2.20", "2.21");
@@ -27985,14 +28315,7 @@ mod tests {
         );
         let patched = xml.replace("</Form>", "<AutoFillCheck>false</AutoFillCheck></Form>");
         let compile = |xml: &str, layout, defaults| {
-            compile_xml_2_21_form_body_with_defaults(
-                xml.as_bytes(),
-                None,
-                None,
-                None,
-                layout,
-                defaults,
-            )
+            compile_form_8_5_with_defaults(xml.as_bytes(), None, None, None, layout, defaults)
         };
         let values = |body: &str| {
             Ok::<_, anyhow::Error>(

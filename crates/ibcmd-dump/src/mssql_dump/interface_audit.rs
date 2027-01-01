@@ -127,6 +127,7 @@ impl OfflineInterfaceContext {
                     &self.command_refs,
                     &self.metadata_refs,
                     &self.subsystem_refs,
+                    None,
                 )
                 .context("the exporter cannot read the command interface")?;
                 format_command_interface_xml(&interface).into_bytes()

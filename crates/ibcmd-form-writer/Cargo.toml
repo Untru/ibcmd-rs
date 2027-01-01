@@ -30,6 +30,8 @@ uuid = "1.19"
 [dev-dependencies]
 # Fresh item uuids in a form test, as in the root.
 uuid = { version = "1.19", features = ["v4"] }
+# The `handler-slots` table the writer and the reader are held to.
+serde_json = "1.0"
 
 [lints.rust]
 unsafe_code = "forbid"

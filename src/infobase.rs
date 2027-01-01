@@ -93,6 +93,9 @@ pub struct InfobaseConfigImportReport {
     /// from a possibly replaced ConfigSave for combined creation/application.
     #[serde(skip)]
     pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
+    /// Advice about visibility or application of the staged configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
     pub scripts: Vec<PathBuf>,
     /// What the guard compared with the tree before the stage was written
     /// (absent when it did not run: a stage compiled from the tree, or
@@ -130,6 +133,8 @@ pub(crate) enum PlatformNeed<'a> {
     Given,
     /// Create or stage a CF without inferring the platform from an existing database.
     Publish,
+    /// Own SQL apply must check the build before the release-wide storage guard.
+    Apply,
     /// Explicit or configured export platform, otherwise infer from the
     /// same held extension snapshot (no independent database probe).
     HeldExtensionExport,
@@ -147,9 +152,8 @@ pub(crate) enum PlatformNeed<'a> {
         /// active CAS snapshot, not through a separate main-tree probe.
         named_extension: bool,
     },
-    /// An import of `source_dir`: the settings, then the tree's own
-    /// `Configuration.xml`; a platform named for the database must be the
-    /// tree's.
+    /// Import uses the selected platform or the tree's own Configuration.xml.
+    /// The 8.5.4 file writer also accepts supported earlier XML dialects.
     Import { source_dir: &'a Path },
 }
 
@@ -190,6 +194,8 @@ pub(crate) struct ConnectionConfig {
     pub xml_version_given: bool,
     /// The data file of a file infobase (`--db-path`); `None` for a DBMS.
     pub file_infobase: Option<PathBuf>,
+    /// Keep the exact staging target independently of the writer's XML dialect.
+    pub file_platform: Option<PlatformSpec>,
     /// Retained only for this resolve/export operation; clones share one-use state.
     pub postgres_snapshot: Option<crate::mssql_dump::PostgresExportSnapshot>,
     /// SQL Server TLS certificate trust resolved from settings (`ibcmd-rs.toml` / env).
@@ -233,6 +239,30 @@ impl ConnectionConfig {
                 self.legacy_adapter.xml_dialect()
             )
         })
+    }
+
+    /// A legacy JSON build can accompany an independent XML selector.
+    /// Keep existing profile selection for all other builds.
+    pub(crate) fn check_apply_build(&self, flag: Option<PlatformSpec>) -> Result<()> {
+        if let Some(platform) = flag.or_else(|| {
+            let build = self.legacy_adapter.version_axes().platform_build()?;
+            crate::platform::parse(&build.to_string()).ok()
+        }) {
+            crate::platform::require_apply_profile(platform)?;
+        }
+        Ok(())
+    }
+
+    /// A source dialect override cannot downgrade the 8.5.4 descriptor.
+    pub(crate) fn import_writer_version(
+        &self,
+        selected: InfobaseConfigSourceVersion,
+    ) -> Result<InfobaseConfigSourceVersion> {
+        if self.file_infobase.is_some() && self.targets_file_854()? {
+            Ok(InfobaseConfigSourceVersion::V2_22)
+        } else {
+            Ok(selected)
+        }
     }
 
     /// A JSON profile may select an older XML dialect for a newer database.
@@ -514,12 +544,16 @@ fn export_config_report_policy(
         .flatten();
     let source_version = config.legacy_source_version()?;
     let output_dir = absolute_path(output_dir_arg)?;
-    if base.is_some() || sync {
-        if !native_versions {
-            crate::mssql_dump::incremental::prepare_output_dir(&output_dir)?;
+    // The dump prepares its destination after loading the File snapshot.
+    // Keep the typed nonempty-directory refusal without creating a directory here.
+    if config.file_infobase.is_none() || output_dir.exists() {
+        if base.is_some() || sync {
+            if !native_versions {
+                crate::mssql_dump::incremental::prepare_output_dir(&output_dir)?;
+            }
+        } else if !overwrite {
+            prepare_output_dir(&output_dir, false)?;
         }
-    } else if !overwrite {
-        prepare_output_dir(&output_dir, false)?;
     }
     let mut dump_args = dump_args(
         config,
@@ -531,7 +565,13 @@ fn export_config_report_policy(
         file_names,
         source_version,
     );
-    dump_args.base = base.map(Path::to_path_buf);
+    // Use the resolved output path for both reads. After an interrupted
+    // sync the local inventory is missing, even through a directory alias.
+    dump_args.base = if native_versions && sync {
+        Some(output_dir.join(crate::mssql_dump::incremental::CONFIG_DUMP_INFO))
+    } else {
+        base.map(Path::to_path_buf)
+    };
     dump_args.sync = sync;
     dump_args.overwrite = overwrite;
     dump_args.chart_series_names = chart_series_names;
@@ -829,10 +869,17 @@ fn load_sql(
 /// `ConfigSave` for `config apply`, in a file infobase or on PostgreSQL. On
 /// SQL Server `mssql-load-config --script-only` writes the stage's scripts.
 pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImportReport> {
+    load_config_for(args, crate::file_infobase::StagePurpose::Command)
+}
+
+pub(crate) fn load_config_for(
+    args: &InfobaseConfigLoadArgs,
+    purpose: crate::file_infobase::StagePurpose,
+) -> Result<InfobaseConfigImportReport> {
     let config = resolve_connection(args.connection())?;
     let input = absolute_path(&args.input)?;
     if config.file_infobase.is_some() {
-        return crate::file_infobase::load_cf(&config, &input);
+        return crate::file_infobase::load_cf(&config, &input, purpose);
     }
     if config.postgres()?.is_some() {
         return crate::postgres_infobase::load_cf(&config, &input);
@@ -861,6 +908,7 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         staged_rows_before: loaded.config_save_rows_before,
         staged_rows_after: loaded.config_save_rows_after,
         expected_stage: Some(loaded.expected_stage),
+        warning: None,
         scripts: Vec::new(),
         verification: None,
         overrides: None,
@@ -869,6 +917,13 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
 }
 
 pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigImportReport> {
+    import_config_for(args, crate::file_infobase::StagePurpose::Command)
+}
+
+pub(crate) fn import_config_for(
+    args: &InfobaseConfigImportArgs,
+    purpose: crate::file_infobase::StagePurpose,
+) -> Result<InfobaseConfigImportReport> {
     let original_source_dir = args.source_dir.clone();
     let is_edt = args.edt_source_profile.is_some();
     let (_edt_stage, staged_args) = if let Some(profile) = args.edt_source_profile.as_deref() {
@@ -884,6 +939,11 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     let args = staged_args.as_ref().unwrap_or(args);
 
     let finish_report = |mut report: InfobaseConfigImportReport| -> InfobaseConfigImportReport {
+        if let Some(verification) = &report.verification {
+            for warning in &verification.warnings {
+                eprintln!("[WARN] {warning}");
+            }
+        }
         if is_edt {
             report.format = "edt";
             report.source_dir =
@@ -894,7 +954,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
 
     let config = resolve_connection(args.connection())?;
     if config.file_infobase.is_some() {
-        return crate::file_infobase::import(&config, args).map(finish_report);
+        return crate::file_infobase::import(&config, args, purpose).map(finish_report);
     }
     if config.postgres()?.is_some() {
         return crate::postgres_infobase::import(&config, args).map(finish_report);
@@ -999,6 +1059,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         staged_rows_before: report.before.row_count,
         staged_rows_after: report.after.row_count,
         expected_stage: report.expected_stage,
+        warning: None,
         scripts: report.scripts,
         verification: report.verification,
         overrides: report.overrides,
@@ -1278,6 +1339,7 @@ fn resolve_connection_with_guard(
         legacy_adapter,
         xml_version_given,
         file_infobase: None,
+        file_platform: None,
         postgres_snapshot: None,
         trust_server_certificate,
     };
@@ -1288,20 +1350,25 @@ fn resolve_connection_with_guard(
     settle_platform(&mut config, &request, &mut defaults)?;
     if matches!(
         request.need,
-        PlatformNeed::Publish | PlatformNeed::Import { .. }
+        PlatformNeed::Publish | PlatformNeed::Apply | PlatformNeed::Import { .. }
     ) {
         let file_only = if config.xml_version_given {
+            if matches!(request.need, PlatformNeed::Apply) {
+                config.check_apply_build(request.platform)?;
+            }
             config.targets_file_854()?
         } else {
-            crate::settings::resolve_platform_with_source(
+            let platform = crate::settings::resolve_platform_with_source(
                 None,
                 defaults.get()?,
                 DatabaseTarget::new(Some(&config.db_server), &config.db_name),
                 PlatformHint::None,
             )?
-            .value
-            .xml_version()
-                == InfobaseConfigSourceVersion::V2_22
+            .value;
+            if matches!(request.need, PlatformNeed::Apply) {
+                crate::platform::require_apply_profile(platform)?;
+            }
+            platform.xml_version() == InfobaseConfigSourceVersion::V2_22
         };
         if file_only {
             bail!("8.5.4 publication requires a file database (--db-path)");
@@ -1357,19 +1424,32 @@ fn resolve_file_infobase(
         legacy_adapter,
         xml_version_given,
         file_infobase: Some(data_file),
+        file_platform: request.platform,
         postgres_snapshot: None,
         trust_server_certificate: false,
     };
-    if matches!(request.need, PlatformNeed::Publish)
-        && !config.xml_version_given
-        && let Some(platform) = crate::dropin::configured_file_platform(
-            db_path,
-            request.settings,
-            request.native_config,
-        )?
+    if matches!(
+        request.need,
+        PlatformNeed::Publish | PlatformNeed::Import { .. }
+    ) && config.file_platform.is_none()
     {
-        config.legacy_adapter = adapter_for(platform.xml_version())?;
-        config.xml_version_given = true;
+        let legacy = config
+            .legacy_adapter
+            .version_axes()
+            .platform_build()
+            .map(|build| crate::platform::parse(&build.to_string()))
+            .transpose()?;
+        config.file_platform =
+            crate::dropin::named_file_platform(None, legacy, &config.db_name, || {
+                defaults.get().cloned()
+            })?;
+        if matches!(request.need, PlatformNeed::Publish)
+            && !config.xml_version_given
+            && let Some(platform) = config.file_platform
+        {
+            config.legacy_adapter = adapter_for(platform.xml_version())?;
+            config.xml_version_given = true;
+        }
     }
     settle_platform(&mut config, request, defaults)?;
     Ok(config)
@@ -1421,6 +1501,27 @@ fn settle_held_extension_platform(
     Ok(())
 }
 
+// A newer file writer says nothing about the source's spelling. Whole-tree
+// import resolves that separately before compiling or comparing the base.
+fn settle_import_tree(
+    config: &ConnectionConfig,
+    platform: PlatformSpec,
+    source_root: &Path,
+) -> Result<()> {
+    if config.file_infobase.is_some()
+        && platform.xml_version() == InfobaseConfigSourceVersion::V2_22
+        && matches!(
+            crate::metadata_model::export::tree_version(source_root).as_deref(),
+            Some("2.20" | "2.21")
+        )
+    {
+        return Ok(());
+    }
+    crate::settings::commands::check_tree(platform, source_root, &config.db_name)?;
+    crate::platform::note_export_platform(platform);
+    Ok(())
+}
+
 /// The XML version the command line and `--settings` left open, from the
 /// platform the settings give the database (`crate::settings`), and the
 /// check of an import's tree against a platform named for it.
@@ -1431,7 +1532,7 @@ fn settle_platform(
 ) -> Result<()> {
     config.postgres_snapshot = None;
     match request.need {
-        PlatformNeed::Given | PlatformNeed::Publish => Ok(()),
+        PlatformNeed::Given | PlatformNeed::Publish | PlatformNeed::Apply => Ok(()),
         PlatformNeed::HeldExtensionExport => {
             settle_held_extension_platform(config, request, defaults)
         }
@@ -1456,11 +1557,19 @@ fn settle_platform(
             let platform = {
                 let known: &ConnectionConfig = config;
                 let probe = || {
-                    // The probe reads the database: a directory that holds
-                    // files is refused first, as the export always did
-                    // before reading it (`--base`/`--sync` update one).
+                    // Check the destination before reading the database.
+                    // Only the exporter can replace it, after validating
+                    // the effective inventory and descriptor references.
                     if !incremental {
-                        prepare_output_dir(&absolute_path(output_dir)?, overwrite)?;
+                        let path = absolute_path(output_dir)?;
+                        // Defer creation until the File snapshot is readable.
+                        if known.file_infobase.is_none() || path.exists() {
+                            if overwrite {
+                                crate::mssql_dump::incremental::prepare_output_dir(&path)?;
+                            } else {
+                                prepare_output_dir(&path, false)?;
+                            }
+                        }
                     }
                     let (compatible, snapshot) = ibcmd_cancel::exclusive(|| {
                         crate::mssql_dump::model_export::configuration_compatibility_with_snapshot(
@@ -1499,23 +1608,21 @@ fn settle_platform(
             crate::platform::clear_export_platform();
             if let Some(platform) = request.platform {
                 let source_root = absolute_path(source_dir)?;
-                // Native 8.5.4 can import the older 2.20 file tree. Keep the
-                // selected writer dialect when compiling its descriptors.
-                let older_file_tree = config.file_infobase.is_some()
-                    && platform.xml_version() == InfobaseConfigSourceVersion::V2_22
-                    && crate::metadata_model::export::tree_version(&source_root).as_deref()
-                        == Some(InfobaseConfigSourceVersion::V2_20.as_str());
-                if !older_file_tree {
-                    crate::settings::commands::check_tree(platform, &source_root, &config.db_name)?;
-                }
-                crate::platform::note_export_platform(platform);
-                return Ok(());
+                return settle_import_tree(config, platform, &source_root);
             }
             if config.xml_version_given {
                 if let Some(build) = config.legacy_adapter.version_axes().platform_build() {
-                    crate::platform::note_export_platform(crate::platform::parse(
-                        &build.to_string(),
-                    )?);
+                    let platform = crate::platform::parse(&build.to_string())?;
+                    if config.file_infobase.is_some()
+                        && platform.xml_version() == InfobaseConfigSourceVersion::V2_22
+                    {
+                        if config.legacy_source_version()? != platform.xml_version() {
+                            return Ok(());
+                        }
+                        let source_root = absolute_path(source_dir)?;
+                        return settle_import_tree(config, platform, &source_root);
+                    }
+                    crate::platform::note_export_platform(platform);
                 }
                 return Ok(());
             }
@@ -1532,13 +1639,14 @@ fn settle_platform(
             // Configuration.xml to say it: each file is read in the format
             // it declares, as before the settings existed.
             if resolved.source != SettingSource::Default {
-                crate::settings::commands::check_tree(
-                    resolved.value,
-                    &source_root,
-                    &config.db_name,
-                )?;
-                if !matches!(resolved.source, SettingSource::SourceTree { .. }) {
-                    crate::platform::note_export_platform(resolved.value);
+                if matches!(resolved.source, SettingSource::SourceTree { .. }) {
+                    crate::settings::commands::check_tree(
+                        resolved.value,
+                        &source_root,
+                        &config.db_name,
+                    )?;
+                } else {
+                    settle_import_tree(config, resolved.value, &source_root)?;
                 }
                 config.legacy_adapter = adapter_for(resolved.value.xml_version())?;
                 config.xml_version_given = true;
@@ -1803,7 +1911,14 @@ fn is_internal_dump_path(relative: &Path) -> bool {
 
 fn count_files(root: &Path) -> Result<usize> {
     let mut count = 0;
-    for entry in WalkDir::new(root) {
+    for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
+        !(entry.depth() == 1
+            && entry.file_type().is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(ibcmd_xml::source_tree::is_export_scratch))
+    }) {
         let entry = entry?;
         if entry.file_type().is_file() {
             count += 1;
@@ -1864,9 +1979,12 @@ mod tests {
         assert_eq!(default.xml_dialect().to_string(), "2.20");
         assert_eq!(default.version_axes().platform_build(), None);
 
-        // The explicit mapping of the platform registry: 8.3.x -> 2.20,
-        // 8.5.x -> 2.21.
-        for (build, xml) in [("8.5.1.1150", "2.21"), ("8.3.27.2214", "2.20")] {
+        for (build, xml) in [
+            ("8.3.27.2214", "2.20"),
+            ("8.5.1.1150", "2.21"),
+            ("8.5.1.1621", "2.21"),
+            ("8.5.4.2145", "2.22"),
+        ] {
             let platform_only = Some(serde_json::json!({
                 "ibcmd-rs": { "platform-version": build }
             }));
@@ -2090,13 +2208,9 @@ mod tests {
         }
     }
 
-    // The low-level exporter shares process-wide offline rows with editor
-    // operations. An ordinary command must wait for an existing owner,
-    // including inventory-only and selected-object reads.
-    fn assert_ordinary_export_waits_for_engine(action: &str) {
-        use std::{io::Read, sync::mpsc, thread, time::Duration};
+    fn tiny_export_args(scratch: &Path) -> InfobaseConfigExportArgs {
+        use std::io::Read;
 
-        let scratch = crate::test_scratch::TestScratch::new("main-export-engine");
         let db = scratch.join("db");
         fs::create_dir(&db).unwrap();
         let fixture =
@@ -2111,8 +2225,61 @@ mod tests {
         args.dbms = None;
         args.db_server = None;
         args.db_name = None;
-        args.source_version = Some(InfobaseConfigSourceVersion::V2_21);
         args.output_dir = scratch.join("out");
+        args
+    }
+
+    #[test]
+    fn platform_probe_preserves_output_until_the_file_inventory_is_checked() {
+        let scratch = crate::test_scratch::TestScratch::new("file-export-inventory");
+        let mut args = tiny_export_args(&scratch);
+        args.overwrite = true;
+        let db = args.db_path.as_deref().unwrap();
+        let mut rows = ibcmd_filedb::FileDb::open(db)
+            .unwrap()
+            .config_rows("CONFIG")
+            .unwrap();
+        let body = rows
+            .iter()
+            .position(|row| row.file_name.ends_with(".0"))
+            .unwrap();
+        let missing = rows.remove(body).file_name;
+        ibcmd_filedb::replace_config_table(db, "CONFIG", &rows).unwrap();
+
+        let load = settings_in(&scratch, &[]);
+        resolve_connection_with(args.connection(), &load).unwrap();
+        assert!(!args.output_dir.exists());
+
+        fs::create_dir(&args.output_dir).unwrap();
+        let previous = args.output_dir.join("previous.xml");
+        fs::write(&previous, b"<previous/>").unwrap();
+        let config = resolve_connection_with(args.connection(), &load).unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), b"<previous/>");
+        let error = export_config_report(
+            &config,
+            None,
+            &args.db_pwd_env,
+            &args.output_dir,
+            true,
+            false,
+            Vec::new(),
+            None,
+            false,
+        )
+        .expect_err("missing module body");
+        assert!(format!("{error:#}").contains(&missing), "{error:#}");
+        assert_eq!(fs::read(previous).unwrap(), b"<previous/>");
+    }
+
+    // The low-level exporter shares process-wide offline rows with editor
+    // operations. An ordinary command must wait for an existing owner,
+    // including inventory-only and selected-object reads.
+    fn assert_ordinary_export_waits_for_engine(action: &str) {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let scratch = crate::test_scratch::TestScratch::new("main-export-engine");
+        let mut args = tiny_export_args(&scratch);
+        args.source_version = Some(InfobaseConfigSourceVersion::V2_21);
 
         let owner = ibcmd_cancel::engine();
         let (started_tx, started_rx) = mpsc::channel();
@@ -2577,6 +2744,27 @@ mod tests {
     }
 
     #[test]
+    fn sql_apply_checks_database_bindings_but_accepts_a_release_override() {
+        let scratch = Scratch::new("apply-binding");
+        fs::write(
+            scratch.0.join("ibcmd-rs.toml"),
+            "[[database]]\nname = \"app\"\nplatform = \"8.5.1.1621\"\n",
+        )
+        .unwrap();
+        let load = settings_in(&scratch.0, &[]);
+        for dbms in ["MSSQLServer", "PostgreSQL"] {
+            let mut args = export_args("app");
+            args.dbms = Some(dbms.to_string());
+            let mut request = args.connection();
+            request.need = PlatformNeed::Apply;
+            let error = resolve_connection_with(request, &load).unwrap_err();
+            assert!(error.to_string().contains("8.5.1.1621"), "{error}");
+            request.platform = Some(crate::platform::parse("8.5.1").unwrap());
+            resolve_connection_with(request, &load).unwrap();
+        }
+    }
+
+    #[test]
     fn the_connection_takes_what_its_flags_leave_open_from_the_settings() {
         let scratch = Scratch::new("connection");
         fs::write(
@@ -2601,6 +2789,58 @@ mod tests {
         assert_eq!(config.db_server, "sql01");
         assert_eq!(config.db_user.as_deref(), Some("sa"));
         assert_eq!(config.db_pwd.as_deref(), Some("flag"));
+    }
+
+    #[test]
+    fn file_854_accepts_supported_input_dialects_and_keeps_its_writer() {
+        let scratch = crate::test_scratch::TestScratch::new("file-import-dialects");
+        let tree = scratch.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let args = tiny_export_args(&scratch);
+        let mut request = args.connection();
+        request.need = PlatformNeed::Import { source_dir: &tree };
+        let write_tree = |version: &str| {
+            fs::write(
+                tree.join("Configuration.xml"),
+                format!(r#"<MetaDataObject version="{version}"><Configuration/></MetaDataObject>"#),
+            )
+            .unwrap();
+        };
+        let load = settings_in(&scratch, &[("IBCMD_RS_PLATFORM", "8.5.4")]);
+        for platform in [Some(crate::platform::parse("8.5.4").unwrap()), None] {
+            request.platform = platform;
+            for version in ["2.20", "2.21", "2.22"] {
+                write_tree(version);
+                let config = resolve_connection_with(request, &load).unwrap();
+                assert_eq!(
+                    config.legacy_source_version().unwrap(),
+                    InfobaseConfigSourceVersion::V2_22
+                );
+            }
+            for version in ["2.19", "2.23"] {
+                write_tree(version);
+                assert!(resolve_connection_with(request, &load).is_err());
+            }
+        }
+        let settings = scratch.join("settings.json");
+        fs::write(
+            &settings,
+            r#"{"platform-version":"8.5.4.2072","source-version":"2.21"}"#,
+        )
+        .unwrap();
+        request.settings = Some(&settings);
+        write_tree("2.21");
+        let config = resolve_connection_with(request, &load).unwrap();
+        let selected = config.legacy_source_version().unwrap();
+        assert_eq!(selected, InfobaseConfigSourceVersion::V2_21);
+        assert_eq!(
+            config.import_writer_version(selected).unwrap(),
+            InfobaseConfigSourceVersion::V2_22
+        );
+        request.settings = None;
+        request.platform = Some(crate::platform::parse("8.5.1").unwrap());
+        write_tree("2.22");
+        assert!(resolve_connection_with(request, &load).is_err());
     }
 
     #[test]

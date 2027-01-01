@@ -1,6 +1,7 @@
 pub(crate) use super::additional_indexes::AdditionalIndexesOwner;
 mod help_html;
 use super::eds_export::SourceRows;
+use super::moxel_entry::AbsoluteFontScale;
 use super::{
     BTreeMap, BTreeSet, BusinessProcessFlowchart, ConfigRow, ConstantValueType, DeclaredFormType,
     DetailedFormBodyExtraction, DumpRowContext, FamilyId, FormParseContext,
@@ -12,23 +13,22 @@ use super::{
     build_role_rights_object_reference_index, decode_base64_mime, dedup_form_item_assets,
     elapsed_ms, escape_xml_element_text, escape_xml_text, ext_picture_file_name,
     extract_base64_payload, extract_form_body_xml_from_body_detailed_timed,
-    extract_form_item_assets, extract_form_item_assets_from_text, extract_style_body_xml,
+    extract_form_item_assets, extract_form_item_assets_from_text, extract_style_body_with_model,
     form_help_asset_paths, form_owner_reference_name, format_business_process_flowchart_xml,
     format_client_application_interface_xml, format_command_interface_xml,
     format_exchange_plan_content_xml_with_extension, format_home_page_work_area_xml,
-    format_role_rights_xml, fs, inflate_raw_deflate, is_configuration_module_group,
-    is_direct_code14_form_metadata_text, is_form_metadata_text, is_uuid_text,
-    looks_like_graphical_scheme_blob_text, metadata_owner_value_reference_key,
+    format_role_rights_xml_for_version, fs, inflate_raw_deflate, is_configuration_module_group,
+    is_uuid_text, looks_like_graphical_scheme_blob_text, metadata_owner_value_reference_key,
     metadata_owner_value_reference_key_parts, metadata_text_row_from_blob, metadata_type_xml_name,
     module_owner_route, number_allowed_sign_xml, parallel, parse_1c_bool_flag,
     parse_1c_quoted_string, parse_1c_quoted_string_with_len, parse_business_process_flowchart_blob,
     parse_business_process_flowchart_text_with_types, parse_client_application_interface_blob,
     parse_command_interface_blob, parse_command_interface_blob_with_subsystem_refs,
-    parse_declared_form_type, parse_exchange_plan_content_blob,
-    parse_exchange_plan_content_extension, parse_form_body_blob, parse_home_page_work_area_blob,
-    parse_metadata_type_pattern, parse_non_zero_uuid, parse_role_rights_blob, parse_uuid_field,
-    sanitize_source_path_segment, scan_1c_braced_value, skip_ascii_ws_at, split_1c_braced_fields,
-    standard_picture_name, unpack_module_blob_text, xml_bool,
+    parse_exchange_plan_content_blob, parse_exchange_plan_content_extension, parse_form_body_blob,
+    parse_home_page_work_area_blob, parse_metadata_type_pattern, parse_non_zero_uuid,
+    parse_role_rights_blob, parse_uuid_field, sanitize_source_path_segment, scan_1c_braced_value,
+    skip_ascii_ws_at, split_1c_braced_fields, standard_picture_name, unpack_module_blob_text,
+    xml_bool,
 };
 #[cfg(test)]
 use super::{MxlDiagnostic, MxlDiagnosticStage};
@@ -36,6 +36,7 @@ use anyhow::Context;
 use ibcmd_compiler_families::compiler::families::assets::{
     ConfigRowId, SourceAssetRelationError, SourceAssetRole, SourceAssetRoute,
 };
+use ibcmd_metadata_model::metadata_model::export::NameIndex;
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 
 #[derive(Debug, Clone)]
@@ -771,6 +772,7 @@ pub(crate) enum SourceAssetKind {
     ExtPicture,
     Form {
         owner_reference: Option<String>,
+        header_revision: Option<ibcmd_format_schema::md_object::MdHeaderRevision>,
     },
     Help,
     HomePageWorkArea,
@@ -1418,20 +1420,24 @@ pub(super) fn template_body_source_asset(
     }
 }
 
+type StoredFormType = (
+    DeclaredFormType,
+    Option<ibcmd_format_schema::md_object::MdHeaderRevision>,
+);
+
 /// Every form uuid these metadata rows declare, mapped to the form type the
 /// record itself declares. A uuid absent from this map declared nothing this
 /// reader can name; the body routing below turns that into a typed refusal.
 pub(super) fn declared_form_types(
     metadata_texts: &[MetadataTextRow],
-) -> BTreeMap<String, DeclaredFormType> {
+) -> BTreeMap<String, StoredFormType> {
     let extension = super::extension::active();
     let mut types = BTreeMap::new();
     for row in metadata_texts {
-        if !is_form_metadata_text(&row.text, &row.file_name)
-            && !is_direct_code14_form_metadata_text(&row.text, &row.file_name)
-        {
+        let Some(declaration) = super::forms::row_form_declaration(&row.text, &row.file_name)
+        else {
             continue;
-        }
+        };
         let inherited = extension.as_ref().and_then(|extension| {
             if row.kind.as_deref() == Some(ibcmd_schema::metadata_kind::COMMON_FORM_KIND) {
                 extension.inherited_common_form_type(&row.file_name)
@@ -1439,10 +1445,13 @@ pub(super) fn declared_form_types(
                 None
             }
         });
-        if let Some(form_type) =
-            inherited.or_else(|| parse_declared_form_type(&row.text, &row.file_name))
-        {
-            types.insert(row.file_name.clone(), form_type);
+        if let Some(form_type) = inherited.or(declaration.kind) {
+            // Both 8.5 profiles share the form body layout. Read the
+            // descriptor's own header before down-converting the body.
+            let revision = split_1c_braced_fields(declaration.header, 0).and_then(|parts| {
+                ibcmd_format_schema::md_object::MdHeaderRevision::from_tag(parts.first()?.trim())
+            });
+            types.insert(row.file_name.clone(), (form_type, revision));
         }
     }
     types
@@ -1451,7 +1460,7 @@ pub(super) fn declared_form_types(
 pub(super) fn form_body_asset_paths(
     form_refs: &BTreeMap<String, FormSourceReference>,
     file_names: &BTreeSet<&str>,
-    form_types: &BTreeMap<String, DeclaredFormType>,
+    form_types: &BTreeMap<String, StoredFormType>,
 ) -> BTreeMap<String, SourceAsset> {
     let mut paths = BTreeMap::new();
     for (form_uuid, form_ref) in form_refs {
@@ -1467,14 +1476,15 @@ pub(super) fn form_body_asset_paths(
         // Confirmed byte-for-byte on all nine ordinary ERP УХ 3.2.12.6 forms
         // (`docs/evidence/uh-ordinary-form-body-20260826.md`).
         let asset = match form_types.get(form_uuid) {
-            Some(DeclaredFormType::Ordinary) => SourceAsset {
+            Some((DeclaredFormType::Ordinary, _)) => SourceAsset {
                 primary_path: form_dir.join("Ext").join("Form.bin"),
                 kind: SourceAssetKind::InflatedBinary,
             },
-            Some(DeclaredFormType::Managed) => SourceAsset {
+            Some((DeclaredFormType::Managed, header_revision)) => SourceAsset {
                 primary_path: form_dir.join("Ext").join("Form.xml"),
                 kind: SourceAssetKind::Form {
                     owner_reference: form_owner_reference_name(form_ref),
+                    header_revision: *header_revision,
                 },
             },
             None => SourceAsset {
@@ -1510,28 +1520,9 @@ pub(super) fn insert_parent_configuration_assets(
         {
             continue;
         }
-        let text = text.trim_start_matches('\u{feff}');
-        let Some(fields) = split_1c_braced_fields(text, 0) else {
+        let Some((uuid, name)) = parent_configuration_entry(text) else {
             continue;
         };
-        if fields.first().map(|field| field.trim()) != Some("6")
-            || fields.get(2).map(|field| field.trim()) != Some("1")
-        {
-            continue;
-        }
-        let (Some(uuid), Some(name)) = (
-            fields
-                .get(3)
-                .and_then(|field| parse_uuid_field(field.trim())),
-            fields
-                .get(8)
-                .and_then(|field| parse_1c_quoted_string(field.trim())),
-        ) else {
-            continue;
-        };
-        if name.is_empty() || name.contains(['/', '\\']) {
-            continue;
-        }
         let suffix = format!(".{uuid}");
         let bodies = file_names
             .iter()
@@ -1548,6 +1539,23 @@ pub(super) fn insert_parent_configuration_assets(
             },
         );
     }
+}
+
+/// The single-parent layout supported by both export and sync cleanup.
+pub(super) fn parent_configuration_entry(text: &str) -> Option<(String, String)> {
+    let text = text.trim_start_matches('\u{feff}');
+    let fields = split_1c_braced_fields(text, 0)?;
+    if fields.first().map(|field| field.trim()) != Some("6")
+        || fields.get(2).map(|field| field.trim()) != Some("1")
+    {
+        return None;
+    }
+    let uuid = parse_uuid_field(fields.get(3)?.trim())?;
+    let name = parse_1c_quoted_string(fields.get(8)?.trim())?;
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return None;
+    }
+    Some((uuid, name))
 }
 
 /// The rows that hold a configuration's `Ext/ParentConfigurations.bin`.
@@ -2385,6 +2393,165 @@ pub(super) fn is_xml_path(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()) == Some("xml")
 }
 
+// Streamed discovery can have only a header, especially for role rights.
+// Use the registry to narrow the read, then let normal discovery decide.
+pub(super) fn reference_asset_files(
+    files: &BTreeSet<String>,
+    assets: &BTreeMap<String, SourceAsset>,
+    owners: &BTreeMap<String, BodyOwnerSourceReference>,
+    configuration_groups: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let registry = ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry;
+    let candidate = |name: &str| {
+        if let Some(asset) = assets.get(name) {
+            return matches!(
+                asset.kind,
+                SourceAssetKind::RoleRights
+                    | SourceAssetKind::CommandInterface
+                    | SourceAssetKind::ExchangePlanContent
+            );
+        }
+        let Ok(row) = ConfigRowId::parse(name) else {
+            return false;
+        };
+        let has_references = |kind: &str| {
+            registry
+                .route_by_suffix(kind, row.suffix_component())
+                .is_some_and(|route| {
+                    matches!(
+                        route.role(),
+                        SourceAssetRole::Rights
+                            | SourceAssetRole::CommandInterface
+                            | SourceAssetRole::MainSectionCommandInterface
+                    )
+                })
+        };
+        (configuration_groups.contains(row.owner()) && has_references("Configuration"))
+            || owners
+                .get(row.owner())
+                .is_some_and(|owner| has_references(&owner.kind))
+    };
+    files
+        .iter()
+        .filter(|name| candidate(name))
+        .cloned()
+        .collect()
+}
+
+impl DumpRowContext<'_> {
+    pub(super) fn validate_asset_references(
+        &self,
+        file_name: &str,
+        bytes: &[u8],
+        continue_on_row_error: bool,
+    ) -> Result<()> {
+        let dynamic;
+        let asset = match self.source_assets.get(file_name) {
+            Some(asset) => asset,
+            None => {
+                dynamic = dynamic_source_asset(self, file_name, bytes);
+                let Some(asset) = dynamic.as_ref() else {
+                    return Ok(());
+                };
+                asset
+            }
+        };
+        let check = |names| -> Result<()> {
+            let mut references = super::AssetReferences::new(names);
+            match asset.kind {
+                SourceAssetKind::RoleRights => {
+                    asset.role_rights(self, bytes, &mut references)?;
+                }
+                SourceAssetKind::CommandInterface => {
+                    asset.command_interface(self, bytes, names)?;
+                }
+                SourceAssetKind::ExchangePlanContent => {
+                    asset.exchange_content(self, bytes, &mut references)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        // A best-effort export reports malformed rows individually. Keep
+        // that policy only when the same parser fails without a name index.
+        if let Err(error) = check(Some(self.asset_names))
+            && (!continue_on_row_error || check(None).is_ok())
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl SourceAsset {
+    fn role_rights(
+        &self,
+        context: &DumpRowContext<'_>,
+        bytes: &[u8],
+        references: &mut super::AssetReferences<'_>,
+    ) -> Result<super::RoleRights> {
+        super::parse_role_rights_for_export(
+            bytes,
+            context.role_rights_object_refs,
+            context.field_refs,
+            references,
+        )
+        .with_context(|| {
+            format!(
+                "failed to extract role rights from source asset {}",
+                self.primary_path.display()
+            )
+        })
+    }
+
+    fn command_interface(
+        &self,
+        context: &DumpRowContext<'_>,
+        bytes: &[u8],
+        names: Option<&NameIndex>,
+    ) -> Result<super::CommandInterface> {
+        parse_command_interface_blob_with_subsystem_refs(
+            bytes,
+            context.command_refs,
+            context.metadata_refs,
+            context.subsystem_refs,
+            names,
+        )
+        .with_context(|| {
+            format!(
+                "failed to extract command interface from source asset {}",
+                self.primary_path.display()
+            )
+        })
+    }
+
+    fn exchange_content(
+        &self,
+        context: &DumpRowContext<'_>,
+        bytes: &[u8],
+        references: &mut super::AssetReferences<'_>,
+    ) -> Result<Vec<super::ExchangePlanContentItem>> {
+        let extension_context = super::extension::active();
+        let base = extension_context
+            .as_ref()
+            .and_then(|context| context.base_indexes());
+        parse_exchange_plan_content_blob(
+            bytes,
+            context.object_refs,
+            context.type_index,
+            context.metadata_order,
+            base,
+            references,
+        )
+        .with_context(|| {
+            format!(
+                "failed to extract exchange plan content from source asset {}",
+                self.primary_path.display()
+            )
+        })
+    }
+}
+
 pub(super) fn write_source_asset(
     context: &DumpRowContext<'_>,
     file_name: &str,
@@ -2435,6 +2602,7 @@ fn write_source_asset_inner(
     let output_dir = context.output_dir;
     let mut diagnostics = Vec::new();
     let mut opaque_not_emitted = false;
+    let mut references = super::AssetReferences::new(Some(context.asset_names));
     match &asset.kind {
         SourceAssetKind::ExtPicture => {
             let picture = extract_ext_picture(bytes).with_context(|| {
@@ -2511,11 +2679,12 @@ fn write_source_asset_inner(
                 .write_xml(&path, xml, context.source_version)?;
         }
         SourceAssetKind::StyleBody => {
-            let xml = extract_style_body_xml(
+            let xml = extract_style_body_with_model(
                 bytes,
                 context.object_refs,
                 context.configuration_root_child_order,
                 context.source_version,
+                context.model_export,
             )
             .with_context(|| {
                 format!(
@@ -2534,7 +2703,10 @@ fn write_source_asset_inner(
                 .output
                 .write_xml(&path, xml, context.source_version)?;
         }
-        SourceAssetKind::Form { owner_reference } => {
+        SourceAssetKind::Form {
+            owner_reference,
+            header_revision,
+        } => {
             let form_xml_started = Instant::now();
             let owned_body;
             let body = if let Some(body) = parsed_form_body {
@@ -2613,6 +2785,7 @@ fn write_source_asset_inner(
                 owner_reference.as_deref(),
                 super::form_body_entry::active_form_extension_export(),
             )
+            .with_stored_header_revision(*header_revision)
             .with_form_reference_index(context.role_rights_object_refs)
             .with_foreign_types(context.foreign_type_ids)
             .with_metadata_command_refs(context.metadata_refs)
@@ -2631,8 +2804,13 @@ fn write_source_asset_inner(
             // the same writer in the same dialect.
             // An extension's form of an adopted object (`<uuid>.0`) is
             // adopted whether or not it keeps a base form record.
-            let adoption = super::form_extension::form_adoption(
+            let (adoption_body, export_8_5) = super::form_extension::form_export_layout(
+                context.source_version,
                 original_body,
+                body,
+            );
+            let adoption = super::form_extension::form_adoption(
+                adoption_body,
                 &form_context,
                 context.source_version,
                 context.object_refs,
@@ -2661,25 +2839,14 @@ fn write_source_asset_inner(
                     xml,
                     diagnostics: extraction_diagnostics,
                 } => {
-                    // Diagnostic: `IBCMD_RS_XML_2_21_FORM_PASS=off` writes what the 8.3.27
-                    // codec reads from the (down-converted) body, without the 2.21
-                    // pass -- the XML a 2.21 load hands the 8.3.27 form writer.
-                    let xml_2_21_pass_off = std::env::var("IBCMD_RS_XML_2_21_FORM_PASS")
-                        .is_ok_and(|value| value == "off");
-                    // The 2.20 dialect is 8.3.27's reading of an 8.5 body: the
-                    // down-conversion alone, without the members only 8.5 has
-                    // (ИТК `_open`, saved by 8.5 and dumped by 8.3.27.2214:
-                    // no `ShowCommandBar`, `ButtonImportance`, and
-                    // `WindowOpeningMode LockOwnerWindow`; fixture `v85_form`).
-                    let xml_2_21_pass_off = xml_2_21_pass_off
-                        || context.source_version == InfobaseConfigSourceVersion::V2_20;
                     let (xml, item_assets_8_5_1) = match &facts_8_5_1 {
-                        _ if xml_2_21_pass_off => (xml, Vec::new()),
+                        _ if !export_8_5 => (xml, Vec::new()),
                         Some(facts) => super::form::apply_form_facts_8_5_1_for_export(
                             xml,
                             facts,
                             context.object_refs,
                             adoption.as_ref(),
+                            context.source_version,
                         )
                             .map_err(|error| {
                                 anyhow::Error::new(SourceAssetRefusal::new(
@@ -2713,6 +2880,14 @@ fn write_source_asset_inner(
                         ),
                         None => (xml, Vec::new()),
                     };
+                    if let (Some(adoption), Some(extension)) = (&adoption, &extension)
+                        && adoption.base_form.is_none()
+                        && let Err(error) = super::extension::form::check_call_types(&xml, adoption)
+                    {
+                        // Check while the model is available. The extension pass
+                        // fails the entry and removes all its recorded outputs.
+                        extension.note_form_event_error(file_name, format!("{error:#}"));
+                    }
                     diagnostics = extraction_diagnostics;
                     let form_write_started = Instant::now();
                     let path = output_dir.join(&asset.primary_path);
@@ -2778,6 +2953,16 @@ fn write_source_asset_inner(
                             primary_path: asset.primary_path.clone(),
                             diagnostics: extraction_diagnostics,
                         });
+                    }
+                    if let super::FormSchemaWriteError::UnsupportedChartSettings {
+                        attribute,
+                        reason,
+                    } = &error
+                    {
+                        bail!(
+                            "form source asset {} was rejected: attribute {attribute}, {reason}",
+                            asset.primary_path.display()
+                        );
                     }
                     let diagnostic_codes = extraction_diagnostics
                         .iter()
@@ -3265,7 +3450,9 @@ fn write_source_asset_inner(
             let xml = format_predefined_data_xml(
                 *model,
                 &items,
-                context.object_refs,
+                context
+                    .model_export
+                    .map(super::model_export::ModelExport::names),
                 context.predefined_item_refs,
                 chart_names.as_ref(),
             )
@@ -3287,14 +3474,7 @@ fn write_source_asset_inner(
                 .write_xml(&path, xml, context.source_version)?;
         }
         SourceAssetKind::RoleRights => {
-            let rights =
-                parse_role_rights_blob(bytes, context.role_rights_object_refs, context.field_refs)
-                    .with_context(|| {
-                        format!(
-                            "failed to extract role rights from source asset {}",
-                            asset.primary_path.display()
-                        )
-                    })?;
+            let rights = asset.role_rights(context, bytes, &mut references)?;
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {
                 context
@@ -3304,23 +3484,14 @@ fn write_source_asset_inner(
             }
             context.output.write_xml(
                 &path,
-                format_role_rights_xml(&rights),
+                format_role_rights_xml_for_version(&rights, context.source_version).with_context(
+                    || format!("failed to export {}", asset.primary_path.display()),
+                )?,
                 context.source_version,
             )?;
         }
         SourceAssetKind::CommandInterface => {
-            let entries = parse_command_interface_blob_with_subsystem_refs(
-                bytes,
-                context.command_refs,
-                context.metadata_refs,
-                context.subsystem_refs,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to extract command interface from source asset {}",
-                    asset.primary_path.display()
-                )
-            })?;
+            let entries = asset.command_interface(context, bytes, Some(context.asset_names))?;
             // The platform keeps the row identity without creating an XML file.
             if entries.is_empty() {
                 return Ok(WrittenSourceAsset::NativeOmission);
@@ -3339,23 +3510,7 @@ fn write_source_asset_inner(
             )?;
         }
         SourceAssetKind::ExchangePlanContent => {
-            let extension_context = super::extension::active();
-            let base = extension_context
-                .as_ref()
-                .and_then(|context| context.base_indexes());
-            let items = parse_exchange_plan_content_blob(
-                bytes,
-                context.object_refs,
-                context.type_index,
-                context.metadata_order,
-                base,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to extract exchange plan content from source asset {}",
-                    asset.primary_path.display()
-                )
-            })?;
+            let items = asset.exchange_content(context, bytes, &mut references)?;
             let extension = parse_exchange_plan_content_extension(
                 bytes,
                 context.object_refs,
@@ -3546,7 +3701,8 @@ fn write_source_asset_inner(
                 context.object_refs,
                 context.moxel_generated_types,
                 context.chart_series_names,
-                context.source_version == InfobaseConfigSourceVersion::V2_22,
+                context.template_font_scale,
+                context.source_version,
                 &asset.primary_path,
             )?;
             let xml = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
@@ -3569,6 +3725,9 @@ fn write_source_asset_inner(
         }
     }
 
+    if let Some(warning) = references.warning(&asset.primary_path) {
+        eprintln!("{warning}");
+    }
     if opaque_not_emitted {
         Ok(WrittenSourceAsset::OpaqueNotEmitted {
             primary_path: asset.primary_path.clone(),
@@ -3622,7 +3781,8 @@ fn extract_moxel_source_asset_xml(
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     chart_series_names: MoxelChartSeriesAutomaticName,
-    explicit_absolute_scale: bool,
+    font_scale: AbsoluteFontScale,
+    source_version: InfobaseConfigSourceVersion,
     source_path: &Path,
 ) -> Result<String> {
     super::moxel_entry::extract_for_source_layout(
@@ -3630,7 +3790,8 @@ fn extract_moxel_source_asset_xml(
         object_refs,
         generated_types,
         chart_series_names,
-        explicit_absolute_scale,
+        font_scale,
+        source_version == InfobaseConfigSourceVersion::V2_22,
     )
     .with_context(|| {
         format!(
@@ -3645,13 +3806,169 @@ mod mxl_source_asset_tests {
     use super::*;
 
     #[test]
+    fn gantt_step_follows_template_version_independently_of_font_scale() {
+        use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+        use ibcmd_compiler_families::compiler::families::native::deflate_bytes;
+
+        let drawing = include_str!(
+            "../../../../tests/fixtures/native-evidence/8.3.27.2214/moxel-ganttchart-remainder/raw/dlitelnost-otlozhennogo-obnovleniya-full-drawing-field.txt"
+        );
+        let header = concat!(
+            r#"{8,1,12,{"ru","ru",0,1,"ru","Русский","Русский",0},{128,72},{0},"#,
+            r#"1,2,1,0,0,1,0,{16,1,{1,1,{"","Name"}},0},"#,
+            "{1,0,00000000-0000-0000-0000-000000000000,1,0,1},2,{512,48},{1,0},"
+        );
+        let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{header}{drawing}}}");
+        let blob = deflate_bytes(plain.as_bytes()).unwrap();
+        for version in [V2_20, V2_21, V2_22] {
+            for scale in [
+                AbsoluteFontScale::Stored,
+                AbsoluteFontScale::PreserveMask,
+                AbsoluteFontScale::OmitDefault,
+            ] {
+                let xml = extract_moxel_source_asset_xml(
+                    &blob,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    MoxelChartSeriesAutomaticName::Stored,
+                    scale,
+                    version,
+                    Path::new("Templates/Example/Ext/Template.xml"),
+                )
+                .unwrap();
+                assert!(xml.contains("GanttChart"));
+                if version == V2_22 {
+                    assert!(xml.contains("<d3p1:intervalEditStep>Auto</d3p1:intervalEditStep>"));
+                } else {
+                    assert!(!xml.contains("intervalEditStep"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_template_font_scale_follows_origin_and_configuration_mode() {
+        use super::super::SourceOrigin::{FullCf, FullInfobase, Infobase, Standalone};
+        use super::super::template_font_scale;
+        use super::super::tests::configuration_properties_row;
+        use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+        use ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body;
+        use ibcmd_compiler_families::compiler::families::native::deflate_bytes;
+
+        let source = r#"<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet">
+            <columns><size>1</size></columns>
+            <rowsItem><index>0</index><row><c><c><f>1</f></c></c></row></rowsItem>
+            <font faceName="Arial" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute"/>
+            <format><font>0</font></format>
+        </document>"#;
+        let body = write_native_moxel_body(source.as_bytes(), None).unwrap();
+        let record = r#"{7,0,63,90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100}"#;
+        assert!(body.contains(record), "{body}");
+        for mask in [63, 127, 575] {
+            for scale in [100, 110] {
+                let replacement =
+                    format!(r#"{{7,0,{mask},90,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,{scale}}}"#);
+                let body = body.replace(record, &replacement);
+                let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
+                let blob = deflate_bytes(plain.as_bytes()).unwrap();
+                for (origin, version, stored, omit) in [
+                    (FullInfobase, V2_22, "80306", scale == 100),
+                    (FullCf, V2_22, "80306", mask == 63),
+                    (Infobase, V2_20, "1", scale == 100),
+                    (Infobase, V2_21, "1", scale == 100),
+                    (Infobase, V2_22, "80306", scale == 100),
+                    (Standalone, V2_20, "1", mask == 63),
+                    (Standalone, V2_21, "1", mask == 63),
+                    (Standalone, V2_22, "80306", mask == 63),
+                    (Infobase, V2_20, "80307", false),
+                    (Infobase, V2_21, "80307", false),
+                    (Infobase, V2_22, "80307", false),
+                    (Standalone, V2_20, "80307", false),
+                    (Infobase, V2_20, "80316", false),
+                    (Infobase, V2_20, "0", false),
+                    (Standalone, V2_20, "0", false),
+                ] {
+                    let root = configuration_properties_row(68, 61, &[(26, stored)]);
+                    let xml = extract_moxel_source_asset_xml(
+                        &blob,
+                        &BTreeMap::new(),
+                        &BTreeMap::new(),
+                        MoxelChartSeriesAutomaticName::Stored,
+                        template_font_scale(origin, &[root], version),
+                        version,
+                        Path::new("Templates/Example/Ext/Template.xml"),
+                    )
+                    .unwrap();
+                    let suffix = if omit {
+                        String::new()
+                    } else {
+                        format!(r#" scale="{scale}""#)
+                    };
+                    assert!(
+                        xml.contains(&format!(r#"kind="Absolute"{suffix}/>"#)),
+                        "mode {stored} mask {mask} scale {scale}: {xml}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn template_scale_preserves_mixed_font_order_and_format_references() {
+        use ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body;
+        use ibcmd_compiler_families::compiler::families::native::deflate_bytes;
+
+        let source = r#"<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet">
+            <columns><size>4</size></columns>
+            <rowsItem><index>0</index><row>
+                <c><c><f>1</f></c></c><c><c><f>2</f></c></c>
+                <c><c><f>3</f></c></c><c><c><f>4</f></c></c>
+            </row></rowsItem>
+            <font faceName="Arial" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>
+            <font faceName="Tahoma" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>
+            <font faceName="Verdana" height="9" bold="false" italic="false" underline="false" strikeout="false" kind="Absolute"/>
+            <font ref="style:TextFont" kind="StyleItem"/>
+            <format><font>0</font></format><format><font>1</font></format>
+            <format><font>2</font></format><format><font>3</font></format>
+        </document>"#;
+        let body = write_native_moxel_body(source.as_bytes(), None).unwrap();
+        assert_eq!(body.matches("{7,0,575,").count(), 2);
+        assert_eq!(body.matches("{7,0,63,").count(), 1);
+        let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
+        let blob = deflate_bytes(plain.as_bytes()).unwrap();
+        let export = |policy| {
+            extract_moxel_source_asset_xml(
+                &blob,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                MoxelChartSeriesAutomaticName::Stored,
+                policy,
+                InfobaseConfigSourceVersion::V2_20,
+                Path::new("Templates/Example/Ext/Template.xml"),
+            )
+            .unwrap()
+        };
+        let original = export(AbsoluteFontScale::PreserveMask);
+        for name in ["Arial", "Tahoma", "Verdana", "style:TextFont"] {
+            assert!(original.contains(name), "{original}");
+        }
+        let implicit = original.replace(r#" scale="100""#, "");
+        assert_eq!(export(AbsoluteFontScale::OmitDefault), implicit);
+        assert_eq!(
+            export(AbsoluteFontScale::Stored),
+            implicit.replace(r#"kind="Absolute""#, r#"kind="Absolute" scale="100""#)
+        );
+    }
+
+    #[test]
     fn typed_mxl_diagnostic_survives_source_asset_context() {
         let error = extract_moxel_source_asset_xml(
             &[0],
             &BTreeMap::new(),
             &BTreeMap::new(),
             MoxelChartSeriesAutomaticName::Stored,
-            false,
+            AbsoluteFontScale::Stored,
+            InfobaseConfigSourceVersion::V2_20,
             Path::new("Templates/Example/Ext/Template.xml"),
         )
         .unwrap_err();
@@ -5107,6 +5424,86 @@ fn is_xml_schema_decimal(value: &str) -> bool {
 mod predefined_code_tests {
     use super::*;
 
+    #[test]
+    fn predefined_characteristic_preserves_absent_type_id() -> Result<()> {
+        use ibcmd_metadata_model::metadata_model::{
+            DescriptorContext, bodies_predefined, export::NamePass, xml::parse_element_tree,
+        };
+
+        let id = "30000000-0000-4000-8000-000000000009";
+        let pattern = format!(r##"{{"Pattern",{{"#",{id}}}}}"##);
+        let kind = "ChartOfCharacteristicTypes";
+        let item = PredefinedItem {
+            id: "20000000-0000-4000-8000-000000000004".into(),
+            name: "State".into(),
+            code: PredefinedItemCode::Text(String::new()),
+            description: String::new(),
+            data: PredefinedItemData::Generic {
+                value_types: parse_metadata_type_pattern(&pattern, &BTreeMap::new()).unwrap(),
+                is_folder: false,
+            },
+            children: Vec::new(),
+        };
+        let render = |names: Option<&NameIndex>| {
+            format_predefined_data_xml(
+                predefined_data_source_model(kind).unwrap(),
+                std::slice::from_ref(&item),
+                names,
+                &BTreeMap::new(),
+                None,
+            )
+        };
+        let mut names = NameIndex::default();
+        assert!(render(None).is_err());
+        assert!(render(Some(&names)).is_err());
+        names.set_absent_targets(
+            Default::default(),
+            NamePass::Incomplete {
+                first_kind: kind,
+                first_uuid: id.to_owned(),
+                count: 1,
+            },
+        );
+        assert!(render(Some(&names)).is_err());
+        names.set_absent_targets(
+            [id.to_owned()].into(),
+            NamePass::Complete(Default::default()),
+        );
+        let error = render(Some(&names)).unwrap_err();
+        assert!(error.to_string().contains(id));
+        names.set_absent_targets(Default::default(), NamePass::Complete(Default::default()));
+        let xml = render(Some(&names))?;
+        let document = parse_element_tree(xml.as_bytes())?;
+        let ty = document.path(&["Item", "Type"]).unwrap();
+        assert_eq!(ty.children.len(), 1);
+        let leaf = ty.child("TypeId").unwrap();
+        assert_eq!(leaf.prefix, "v8");
+        assert_eq!(leaf.text, id);
+        let dir = crate::test_scratch::TestScratch::new("predefined-type-id");
+        let path = dir.join("Example.xml");
+        let body = bodies_predefined::predefined_path(&path);
+        std::fs::create_dir_all(body.parent().unwrap())?;
+        std::fs::write(body, xml)?;
+        let owner = parse_element_tree(b"<ChartOfCharacteristicTypes><Properties><Name>Example</Name></Properties></ChartOfCharacteristicTypes>")?;
+        let row = bodies_predefined::predefined_row(
+            kind,
+            &owner,
+            &path,
+            &DescriptorContext::standalone("2.20"),
+        )?
+        .unwrap();
+        let stored = bodies_predefined::verified_characteristics(&owner, &row)?;
+        let [leaf] = stored.as_slice() else {
+            panic!("expected the single predefined characteristic");
+        };
+        assert_eq!(leaf.id, item.id);
+        assert_eq!(
+            leaf.pattern,
+            ibcmd_metadata_model::metadata_model::brace::parse_row(pattern.as_bytes())?
+        );
+        Ok(())
+    }
+
     fn format_item_code(kind: &str, code: PredefinedItemCode) -> String {
         let data = match kind {
             "Catalog" => PredefinedItemData::Generic {
@@ -5144,7 +5541,7 @@ mod predefined_code_tests {
         format_predefined_data_xml(
             predefined_data_source_model(kind).unwrap(),
             &[item],
-            &BTreeMap::new(),
+            None,
             &BTreeMap::new(),
             Some(&chart_names),
         )
@@ -5164,7 +5561,7 @@ mod predefined_code_tests {
         let xml = format_predefined_data_xml(
             predefined_data_source_model("Catalog").unwrap(),
             &[item],
-            &BTreeMap::new(),
+            None,
             &BTreeMap::new(),
             None,
         )
@@ -5353,7 +5750,7 @@ fn truncate_predefined_text_codes(items: &mut [PredefinedItem], length: usize) {
 pub(super) fn format_predefined_data_xml(
     model: PredefinedDataSourceModel,
     items: &[PredefinedItem],
-    object_refs: &BTreeMap<String, String>,
+    names: Option<&NameIndex>,
     predefined_item_refs: &BTreeMap<String, String>,
     chart_names: Option<&ChartOfAccountsPredefinedNames>,
 ) -> Result<String> {
@@ -5370,7 +5767,7 @@ pub(super) fn format_predefined_data_xml(
             &mut xml,
             item,
             model.item_layout,
-            object_refs,
+            names,
             predefined_item_refs,
             chart_names,
             1,
@@ -5380,15 +5777,11 @@ pub(super) fn format_predefined_data_xml(
     Ok(xml)
 }
 
-#[expect(
-    clippy::only_used_in_recursion,
-    reason = "moved verbatim in #559; cleanup later"
-)]
 pub(super) fn push_predefined_item_xml(
     xml: &mut String,
     item: &PredefinedItem,
     layout: PredefinedItemLayout,
-    object_refs: &BTreeMap<String, String>,
+    names: Option<&NameIndex>,
     predefined_item_refs: &BTreeMap<String, String>,
     chart_names: Option<&ChartOfAccountsPredefinedNames>,
     indent: usize,
@@ -5421,7 +5814,7 @@ pub(super) fn push_predefined_item_xml(
             },
             PredefinedItemLayout::Generic | PredefinedItemLayout::Characteristic,
         ) => {
-            let type_xml = format_predefined_type_xml(value_types, indent + 1);
+            let type_xml = format_predefined_type_xml(value_types, indent + 1, names)?;
             if type_xml.is_empty() && matches!(layout, PredefinedItemLayout::Characteristic) {
                 xml.push_str(&format!("{tab}\t<Type/>\r\n"));
             } else {
@@ -5521,7 +5914,7 @@ pub(super) fn push_predefined_item_xml(
                 xml,
                 child,
                 layout,
-                object_refs,
+                names,
                 predefined_item_refs,
                 chart_names,
                 indent + 2,
@@ -5769,7 +6162,7 @@ mod chart_of_accounts_predefined_tests {
         format_predefined_data_xml(
             predefined_data_source_model("ChartOfAccounts").unwrap(),
             &items,
-            &BTreeMap::new(),
+            None,
             &BTreeMap::new(),
             Some(&names(declared)),
         )
@@ -5895,7 +6288,7 @@ mod chart_of_accounts_predefined_tests {
         let xml = format_predefined_data_xml(
             predefined_data_source_model("ChartOfAccounts").unwrap(),
             &items,
-            &BTreeMap::new(),
+            None,
             &BTreeMap::new(),
             Some(&chart_names),
         )
@@ -5934,7 +6327,7 @@ mod chart_of_accounts_predefined_tests {
         let error = format_predefined_data_xml(
             predefined_data_source_model("ChartOfAccounts").unwrap(),
             &[item],
-            &BTreeMap::new(),
+            None,
             &BTreeMap::new(),
             Some(&chart_names),
         )
@@ -5976,9 +6369,10 @@ fn push_predefined_calculation_type_refs_xml(
 pub(super) fn format_predefined_type_xml(
     value_types: &[ConstantValueType],
     indent: usize,
-) -> String {
+    names: Option<&NameIndex>,
+) -> Result<String> {
     if value_types.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let tab = "\t".repeat(indent);
     // The current-config prefix is numbered by the absolute element depth of the
@@ -5990,6 +6384,15 @@ pub(super) fn format_predefined_type_xml(
     let mut xml = format!("{tab}<Type>\r\n");
     for value_type in value_types {
         match value_type {
+            ConstantValueType::TypeId { type_id } => {
+                if !names.is_some_and(|index| index.absent_type(type_id)) {
+                    bail!("Predefined.xml contains an unresolved type id {type_id}");
+                }
+                xml.push_str(&ibcmd_1c_vocab::format_type_description_value_types_xml(
+                    std::slice::from_ref(value_type),
+                    &format!("{tab}\t"),
+                ));
+            }
             ConstantValueType::Reference { reference } if reference.starts_with("cfg:") => {
                 xml.push_str(&format!(
                     "{tab}\t<v8:Type xmlns:{prefix}=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">{prefix}:{}</v8:Type>\r\n",
@@ -6072,7 +6475,7 @@ pub(super) fn format_predefined_type_xml(
         xml.push_str(&format!("{tab}\t</v8:DateQualifiers>\r\n"));
     }
     xml.push_str(&format!("{tab}</Type>\r\n"));
-    xml
+    Ok(xml)
 }
 
 pub(super) fn predefined_string_allowed_length_xml(value: u8) -> &'static str {

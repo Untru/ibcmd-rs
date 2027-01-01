@@ -1272,7 +1272,7 @@ pub(crate) fn verify_source(
     let complete_export = issues.is_empty();
     fn files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut files = BTreeMap::new();
-        for p in crate::source_listing::walk(root).files {
+        for p in crate::source_listing::walk(root)?.files {
             let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
             if rel == "ConfigDumpInfo.xml" || rel.starts_with(".ibcmd/") {
                 continue;
@@ -1416,6 +1416,88 @@ pub(crate) fn verify_source(
     Ok(())
 }
 
+/// A form can be adopted without an inherited layout in Form.xml.
+pub(crate) fn form_descriptor_adopted(descriptor: &[u8]) -> Result<bool> {
+    descriptor_is_adopted(&MetadataXml::parse(descriptor)?)
+}
+
+fn descriptor_is_adopted(metadata: &MetadataXml) -> Result<bool> {
+    let object = metadata.object()?;
+    anyhow::ensure!(
+        matches!(object.name.as_str(), "CommonForm" | "Form"),
+        "expected a form descriptor"
+    );
+    let mut properties = object.children_named("Properties");
+    let status = properties
+        .next()
+        .context("form lacks Properties")?
+        .explicit_scalar("ObjectBelonging")?;
+    anyhow::ensure!(properties.next().is_none(), "ambiguous form descriptor");
+    match status.map(str::trim) {
+        Some("Adopted") => Ok(true),
+        None | Some("Own") => Ok(false),
+        Some(_) => bail!("unknown form ObjectBelonging"),
+    }
+}
+
+fn versioned_form<'a>(
+    root: &Path,
+    relative: &str,
+    source: &'a [u8],
+) -> Option<(std::borrow::Cow<'a, [u8]>, bool)> {
+    let owner = relative.strip_suffix("/Ext/Form.xml")?;
+    let descriptor = std::fs::read(root.join(format!("{owner}.xml"))).ok()?;
+    let metadata = MetadataXml::parse(&descriptor).ok()?;
+    let adopted = descriptor_is_adopted(&metadata).ok()?;
+    let source = ibcmd_form_writer::form::load_8_5_1::form_with_descriptor_version(
+        source,
+        metadata.version(),
+    )
+    .ok()?;
+    Some((source, adopted))
+}
+
+/// A standalone archive must match the complete projected source. A descriptor
+/// may supply the dialect, but adding a version alone is not a handler change.
+pub(crate) fn projected_handlers_match(
+    root: &Path,
+    relative: &str,
+    source: &[u8],
+    matches: impl FnOnce(&[u8]) -> bool,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let Some((source, adopted)) = versioned_form(root, relative, source) else {
+        return false;
+    };
+    let Some(projection) =
+        ibcmd_form_writer::project_form_handler_slots_with_losses(&source, adopted)
+    else {
+        return false;
+    };
+    if !matches(&projection.xml) {
+        return false;
+    }
+    warnings.extend(crate::mssql::handler_warning(relative, &projection.dropped));
+    true
+}
+
+pub(crate) fn project_extension_handler_slots(
+    root: &Path,
+    relative: &str,
+    source: &[u8],
+) -> Option<ibcmd_xml::source_defaults::HandlerProjection> {
+    let (source, adopted) = versioned_form(root, relative, source)?;
+    ibcmd_form_writer::project_form_handler_slots_with_losses(&source, adopted).or_else(|| {
+        match source {
+            std::borrow::Cow::Owned(xml) => Some(ibcmd_xml::source_defaults::HandlerProjection {
+                xml,
+                dropped: Vec::new(),
+            }),
+            std::borrow::Cow::Borrowed(_) => None,
+        }
+    })
+}
+
 fn form_source_roundtrip_matches(
     root: &Path,
     relative: &str,
@@ -1435,7 +1517,16 @@ fn form_source_roundtrip_matches(
     };
     Ok(exact_form(&expected)
         || source_defaults::project_implicit_form_control_services(&expected)
-            .is_some_and(|projected| exact_form(&projected)))
+            .is_some_and(|projected| exact_form(&projected))
+        // The platform writes a handler list back in its stored shape: the
+        // primary slot and then `After`, each with its own call type. Only the
+        // expected side is projected, and only now, after the plain comparison
+        // has failed.
+        || project_extension_handler_slots(root, relative, &expected).is_some_and(|projected| {
+            exact_form(&projected.xml)
+                || source_defaults::project_implicit_form_control_services(&projected.xml)
+                    .is_some_and(|services| exact_form(&services))
+        }))
 }
 
 fn form_readback_diagnostic(
@@ -1446,6 +1537,9 @@ fn form_readback_diagnostic(
     descriptors: &DescriptorContext,
 ) -> Option<String> {
     let projected = project_form_readback(root, relative, expected, actual, descriptors).ok()?;
+    let projected = project_extension_handler_slots(root, relative, &projected)
+        .map(|projection| std::borrow::Cow::Owned(projection.xml))
+        .unwrap_or(projected);
     let projected = ibcmd_xml::source_defaults::project_implicit_form_control_services(&projected)
         .map(std::borrow::Cow::Owned)
         .unwrap_or(projected);
@@ -1738,6 +1832,140 @@ mod tests {
         assert!(!compare(&native.replace("HandleWrite", "DifferentHandler")));
         assert!(!compare(&native.replace(">0<", ">1<")));
         assert!(!compare(&native.replace("name='Confirm'", "name='Wrong'")));
+    }
+
+    #[test]
+    fn cfe_readback_projects_a_command_handler_list_onto_the_exported_shape() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.20").unwrap();
+        std::fs::create_dir_all(root.0.join("CommonForms")).unwrap();
+        std::fs::write(
+            root.0.join("CommonForms/Example.xml"),
+            "<MetaDataObject><CommonForm><Properties/></CommonForm></MetaDataObject>",
+        )
+        .unwrap();
+        let form = |actions: &str| {
+            format!(
+                concat!(
+                    "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' version='2.20'>",
+                    "<Commands><Command name='Run' id='1000001'>{}</Command></Commands>",
+                    "</Form>"
+                ),
+                actions
+            )
+        };
+        // The source names the primary handler second. The platform stores it
+        // in the primary slot and writes that slot first and then `After`; this
+        // form belongs to the extension itself, so it spells no call type.
+        let source = form(
+            "<Action callType='After'>HandleRun</Action>\
+             <Action callType='Override'>CheckRun</Action>",
+        );
+        let exported = form("<Action>CheckRun</Action><Action>HandleRun</Action>");
+        let compare = |actual: &str| {
+            form_source_roundtrip_matches(
+                &root.0,
+                "CommonForms/Example/Ext/Form.xml",
+                source.as_bytes(),
+                actual.as_bytes(),
+                &context,
+            )
+            .unwrap()
+        };
+        assert!(compare(&exported));
+        assert!(!compare(&exported.replace("HandleRun", "OtherRun")));
+        // A call type this form does not spell is another document.
+        assert!(!compare(&exported.replace(
+            "<Action>HandleRun</Action>",
+            "<Action callType='After'>HandleRun</Action>"
+        )));
+        assert!(!compare(
+            &exported.replace("<Action>HandleRun</Action>", "")
+        ));
+        assert!(!compare(&exported.replace(
+            "<Action>HandleRun</Action>",
+            "<Action>HandleRun</Action><Action>Extra</Action>"
+        )));
+        assert!(!compare(&exported.replace("name='Run'", "name='Other'")));
+    }
+
+    #[test]
+    fn versionless_source_projects_with_its_descriptor_dialect() -> Result<()> {
+        let root = source_fixture();
+        let relative = "CommonForms/Example/Ext/Form.xml";
+        std::fs::create_dir_all(root.0.join("CommonForms"))?;
+        std::fs::write(
+            root.0.join("CommonForms/Example.xml"),
+            r#"<MetaDataObject version="2.22"><CommonForm><Properties/></CommonForm></MetaDataObject>"#,
+        )?;
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><Commands><Command name="Run" id="1"><Action>Start</Action><Action callType="After">Finish</Action></Command></Commands></Form>"#;
+        let projected =
+            super::project_extension_handler_slots(&root.0, relative, source.as_bytes()).unwrap();
+        let projected = std::str::from_utf8(&projected.xml)?;
+        assert!(projected.contains(r#"version="2.22""#));
+        assert!(projected.contains("<Action>Finish</Action>"));
+        assert!(!projected.contains("Start"));
+        Ok(())
+    }
+
+    #[test]
+    fn descriptor_adoption_keeps_both_slots_without_a_snapshot() -> Result<()> {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.22")?;
+        let relative = "CommonForms/Example/Ext/Form.xml";
+        std::fs::create_dir_all(root.0.join("CommonForms"))?;
+        let descriptor = root.0.join("CommonForms/Example.xml");
+        let form = |actions: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"><Commands><Command name="Run" id="1">{actions}</Command></Commands></Form>"#
+            )
+        };
+        let source = form(r#"<Action callType="After">Finish</Action><Action>Start</Action>"#);
+        let adopted = form(
+            r#"<Action callType="Before">Start</Action><Action callType="After">Finish</Action>"#,
+        );
+        let own = form("<Action>Start</Action>");
+        let compare = |source: &str, actual: &str| {
+            form_source_roundtrip_matches(
+                &root.0,
+                relative,
+                source.as_bytes(),
+                actual.as_bytes(),
+                &context,
+            )
+        };
+        assert!(!compare(&source, &own)?);
+        for status in ["Adopted", "Own"] {
+            std::fs::write(
+                &descriptor,
+                format!(
+                    "<MetaDataObject><CommonForm><Properties><ObjectBelonging>{status}</ObjectBelonging></Properties></CommonForm></MetaDataObject>"
+                ),
+            )?;
+            assert_eq!(compare(&source, &adopted)?, status == "Adopted");
+            assert_eq!(compare(&source, &own)?, status == "Own");
+        }
+        let with_base = |xml: &str, events: &str, actions: &str| {
+            let base = format!(
+                r#"<BaseForm version="2.22"><Events>{events}</Events><Commands><Command name="BaseRun" id="2">{actions}</Command></Commands></BaseForm>"#
+            );
+            xml.replace("</Form>", &format!("{base}</Form>"))
+        };
+        let source = with_base(
+            &source,
+            r#"<Event name="OnOpen">Old</Event><Event name="OnOpen">BaseOpen</Event>"#,
+            "<Action>Old</Action><Action>Keep</Action>",
+        );
+        let expected = with_base(
+            &adopted,
+            r#"<Event name="OnOpen" callType="Before">BaseOpen</Event>"#,
+            r#"<Action callType="Before">Keep</Action>"#,
+        );
+        assert!(compare(&source, &expected)?);
+        for handler in ["BaseOpen", "Keep"] {
+            assert!(!compare(&source, &expected.replace(handler, "Other"))?);
+        }
+        Ok(())
     }
 
     #[test]

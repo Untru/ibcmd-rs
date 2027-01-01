@@ -211,6 +211,57 @@ fn wants_file_854(args: &InfobaseCreateArgs) -> bool {
             == Some(InfobaseConfigSourceVersion::V2_22)
 }
 
+fn creation_storage_error(error: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        error.downcast_ref::<ibcmd_filedb::Error>(),
+        Some(ibcmd_filedb::Error::Refused(_))
+    ) {
+        error.context(
+            "Создание файловой базы с конфигурацией в хранилище 8.5.4 пока не поддерживается.",
+        )
+    } else {
+        error
+    }
+}
+
+/// Read just the service element before creating a database from the 8.5.4
+/// template. The ordinary load still validates the complete archive and
+/// checks the actual stage under the database lock.
+fn require_classic_cf(path: &Path, apply: bool) -> Result<()> {
+    use ibcmd_core::limits::ResourceLimits;
+    use ibcmd_core::source_policy::SourceOperationPolicy;
+    use ibcmd_core::storage::StorageBuildError;
+    use ibcmd_v8::reader::StreamingReader;
+
+    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let limits = ResourceLimits::for_input_bytes(file.metadata()?.len());
+    let mut check = || {
+        crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+    };
+    let mut reader =
+        StreamingReader::open_with_policy(file, limits, SourceOperationPolicy::Source, &mut check)?;
+    let (index, entry) = reader
+        .index()
+        .entry("version")
+        .context("missing CF version")?;
+    ensure!(
+        entry
+            .data
+            .as_ref()
+            .is_some_and(|data| data.data_size <= ibcmd_filedb::ConfigStorage::MAX_VERSION_BYTES),
+        "invalid CF version extent"
+    );
+    let version = reader
+        .read_entry_data_checked(index, &mut check)?
+        .context("empty CF version")?;
+    if apply {
+        ibcmd_filedb::ConfigStorage::require_classic_apply(&version)?;
+    } else {
+        ibcmd_filedb::ConfigStorage::require_classic_version(&version)?;
+    }
+    Ok(())
+}
+
 fn wants_platform_8_5(args: &InfobaseCreateArgs) -> bool {
     if let Some(platform) = args.platform {
         return platform.xml_version() != InfobaseConfigSourceVersion::V2_20;
@@ -223,6 +274,15 @@ fn wants_platform_8_5(args: &InfobaseCreateArgs) -> bool {
 
 /// Executes `infobase create` on File (`.1CD`), MSSQLServer, or PostgreSQL.
 pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport> {
+    create_with_apply_preflight(args, false)
+}
+
+/// Reject unsupported combined File transitions before creating the target.
+/// The executor independently checks the staged bytes under the write lock.
+pub(crate) fn create_with_apply_preflight(
+    args: &InfobaseCreateArgs,
+    apply: bool,
+) -> Result<InfobaseCreateReport> {
     if args.import_dir.is_some() && args.load_cf.is_some() {
         bail!("Параметры --import и --load нельзя указывать вместе");
     }
@@ -238,17 +298,23 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
         ),
         _ => None,
     };
-    let mut configured;
-    let args = if let Some(path) = args.db_path.as_deref()
-        && args.platform.is_none()
-        && args.source_version.is_none()
+    let staging = args.import_dir.is_some() || args.load_cf.is_some();
+    let mut target = args.platform;
+    if let Some(path) = args.db_path.as_deref()
+        && target.is_none()
+        && (args.source_version.is_none() || (staging && wants_file_854(args)))
     {
-        configured = args.clone();
-        configured.platform = crate::dropin::configured_file_platform(
+        target = crate::dropin::configured_file_platform(
             path,
             args.settings.as_deref(),
             args.native_config.as_deref(),
         )?;
+    }
+    let mut configured;
+    let args = if args.db_path.is_some() && args.platform.is_none() && args.source_version.is_none()
+    {
+        configured = args.clone();
+        configured.platform = target;
         // The 8.5.4 empty schema must already be present before import.
         // Keep the existing 2.20/2.21 creation defaults and named targets.
         if let Some(root) = prepared_edt
@@ -286,6 +352,22 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             ));
     let mut initial = InitialRows::generate(locale, platform_8_5)?;
     if wants_file_854(args) {
+        if staging {
+            crate::file_infobase::require_visible_stage(target)?;
+        }
+        if let Some(root) = prepared_edt
+            .as_ref()
+            .map(|stage| stage.stage_root())
+            .or(args.import_dir.as_deref())
+        {
+            let mode =
+                crate::file_infobase::require_classic_xml(root).map_err(creation_storage_error)?;
+            if apply {
+                ibcmd_filedb::ConfigStorage::require_measured_apply(mode)?;
+            }
+        } else if let Some(path) = args.load_cf.as_deref() {
+            require_classic_cf(path, apply).map_err(creation_storage_error)?;
+        }
         initial.ibparams_profile = "8.5.4";
         for (name, value) in &mut initial.params {
             match *name {
@@ -381,7 +463,10 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             edt_source_profile: None,
             source_dir: effective_source_dir,
         };
-        let mut import_report = crate::infobase::import_config(&import_args)?;
+        let mut import_report = crate::infobase::import_config_for(
+            &import_args,
+            crate::file_infobase::StagePurpose::Creation,
+        )?;
         if prepared_edt.is_some() {
             import_report.format = "edt";
             import_report.source_dir =
@@ -405,7 +490,10 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
             trust_server_certificate: args.trust_server_certificate,
             input: load_cf.clone(),
         };
-        report.import = Some(crate::infobase::load_config(&load_args)?);
+        report.import = Some(crate::infobase::load_config_for(
+            &load_args,
+            crate::file_infobase::StagePurpose::Creation,
+        )?);
     }
 
     Ok(report)

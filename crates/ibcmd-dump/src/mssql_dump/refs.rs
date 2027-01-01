@@ -326,7 +326,12 @@ pub(super) trait MetadataFieldDeclarationIndexExt {
 
 impl MetadataFieldDeclarationIndexExt for MetadataFieldDeclarationIndex {
     fn written_as(mut self, source_version: InfobaseConfigSourceVersion) -> Self {
-        self.writes_value_storage_constants = source_version == InfobaseConfigSourceVersion::V2_21;
+        // Native 8.5.1.1621 and 8.5.4.2145 include ValueStorage in the
+        // ConstantsSet delta. Only 8.3.27.2214 omits it (145 forms per build).
+        self.writes_value_storage_constants = matches!(
+            source_version,
+            InfobaseConfigSourceVersion::V2_21 | InfobaseConfigSourceVersion::V2_22
+        );
         self
     }
 }
@@ -2173,10 +2178,22 @@ pub(super) fn standalone_child_reference(
         // The historical wrapper shares its revision with ordinary task
         // attributes. The parent collection identifies it without rewriting
         // the stored record. Detached current items still have a unique tag.
-        let collection = ibcmd_format_schema::task::ADDRESSING_ATTRIBUTES_COLLECTION_CLASS;
-        if is_offset_inside_metadata_object_code(text, marker_start, 4)
-            || is_offset_inside_any_list_marker(text, marker_start, &[&format!("{{{collection},")])
-        {
+        use ibcmd_format_schema::{basic_feature, task};
+        let collection = task::ADDRESSING_ATTRIBUTES_COLLECTION_CLASS;
+        // Start outside the child's own header. V4 has the same tag as
+        // the addressing wrapper, including on ordinary task attributes.
+        // Without a counted prefix the marker itself remains the old
+        // search boundary, including for a detached addressing wrapper.
+        let header_start =
+            super::enclosing_counted_block_start(text, marker_start).unwrap_or(marker_start);
+        let wrapper = basic_feature::ADDRESSING_ATTRIBUTE_BASE
+            .revision
+            .revision_tag;
+        if is_offset_inside_any_list_marker(
+            text,
+            header_start,
+            &[&format!("{{{collection},"), &format!("{{{wrapper},")],
+        ) {
             return Some(format!(
                 "{owner_kind}.{owner_name}.{}.{}",
                 ibcmd_format_schema::ObjectKind::AddressingAttribute.xml_name(),
@@ -3656,6 +3673,7 @@ pub(super) fn extension_root_parts(
 /// extension mode used when the root carries only that second setting.
 pub(super) struct ConfigurationModes {
     pub(super) own: Option<String>,
+    own_is_version81: bool,
     extension: Option<String>,
 }
 
@@ -3668,10 +3686,12 @@ pub(super) fn configuration_modes(
     let header_uuid = parse_configuration_header_uuid(text)?;
     let fields = configuration_root_fields(text)?;
     let platform = ibcmd_platform_spec::platform::for_xml_version(source_version).ok()?;
-    let mode = |id| {
-        let field = fields.get(cfg::property_slot(id)?)?;
-        configuration_compatibility_mode_xml_under(field.trim(), platform.compatibility_packed())
+    let stored = |id| {
+        fields
+            .get(cfg::property_slot(id)?)
+            .map(|field| field.trim())
     };
+    let mode = |id| configuration_compatibility_mode_xml_for(stored(id)?, source_version);
     // Native configurations export the reader's own extension mode, even
     // when the two stored settings differ (config_compat). An adopted root
     // instead carries the extension's setting (extension_roots).
@@ -3682,6 +3702,9 @@ pub(super) fn configuration_modes(
     };
     Some(ConfigurationModes {
         own: mode(cfg::F_COMPATIBILITY_MODE),
+        own_is_version81: stored(cfg::F_COMPATIBILITY_MODE)
+            .and_then(|value| value.parse::<u32>().ok())
+            == Some(ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED),
         extension,
     })
 }
@@ -4239,23 +4262,16 @@ pub(super) fn configuration_compatibility_mode_xml_for(
     let ceiling = ibcmd_platform_spec::platform::for_xml_version(source_version)
         .ok()?
         .compatibility_packed();
-    configuration_compatibility_mode_xml_under(value, ceiling)
-}
-
-fn configuration_compatibility_mode_xml_under(value: &str, ceiling: u32) -> Option<String> {
     if let Some(value) = parse_1c_quoted_string(value) {
         return if value.is_empty() { None } else { Some(value) };
     }
     let version = value.parse::<u32>().ok()?;
-    if version < 80000 || version > ceiling {
+    if version > ceiling {
         return None;
     }
-    Some(format!(
-        "Version{}_{}_{}",
-        version / 10000,
-        (version / 100) % 100,
-        version % 100
-    ))
+    let profile = ibcmd_format_schema::ProfileId::from_xml_version(source_version.as_str())?;
+    ibcmd_restructure::configuration_service::CompatibilityMode::stored_xml_name(version, profile)
+        .ok()
 }
 
 /// The first compatibility mode whose forms declare the data-composition
@@ -4293,6 +4309,24 @@ pub(super) use ibcmd_form_body::{
     FormCompatibility, compatibility_mode_spells_any_ref, forms_mark_no_main_table_default_picture,
     forms_write_usual_group_behavior,
 };
+
+// Only spreadsheet templates interpret the stored sentinel before the
+// platform fallback. Forms and reference indexes keep their existing modes.
+pub(super) fn template_compatibility_mode_from_texts(
+    rows: &[MetadataTextRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> Option<String> {
+    use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
+
+    rows.iter().find_map(|row| {
+        let modes = configuration_modes(&row.text, source_version)?;
+        if modes.own_is_version81 {
+            Some(ConfigurationRecordLayout::LEGACY_CONFIGURATION_MODE.to_owned())
+        } else {
+            modes.own.or(modes.extension)
+        }
+    })
+}
 
 /// The compatibility mode the configuration (or extension) among `rows` runs
 /// in: its `CompatibilityMode`, or the extension compatibility where that is

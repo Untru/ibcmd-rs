@@ -52,6 +52,8 @@ struct Report {
     elements: usize,
     bytes_written: u64,
     cleanup_warning: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 fn require_environment() -> Result<()> {
@@ -85,7 +87,11 @@ fn protected_paths(source: &SourceTree, request: &ImportOutRequest) -> Result<Ve
     Ok(paths)
 }
 
-fn compare_tree(source: &SourceTree, copy: &Path, rendered: &Path) -> Result<(usize, usize)> {
+fn compare_tree(
+    source: &SourceTree,
+    copy: &Path,
+    rendered: &Path,
+) -> Result<(usize, usize, Vec<String>)> {
     let expected = source.witness.file_digests();
     let witness = seal_tree(rendered, None, true)?;
     witness.require_complete_source_paths()?;
@@ -95,6 +101,7 @@ fn compare_tree(source: &SourceTree, copy: &Path, rendered: &Path) -> Result<(us
         "compiled external package source paths differ from complete selected input"
     );
     let mut identical = 0;
+    let mut warnings = Vec::new();
     for (path, digest) in &expected {
         crate::cancel::check()?;
         if actual.get(path) == Some(digest) {
@@ -109,12 +116,24 @@ fn compare_tree(source: &SourceTree, copy: &Path, rendered: &Path) -> Result<(us
             hash(&before) == *digest && actual.get(path) == Some(&hash(&after)),
             "external comparison bytes changed: {relative}"
         );
-        ensure!(
-            strict_source_content_equal(relative, &after, &before),
-            "compiled external package differs at {relative}"
-        );
+        let relative = relative.replace('\\', "/");
+        let same = if relative.ends_with("/Ext/Form.xml") {
+            let equal =
+                |source: &[u8]| crate::mssql::external_form_equal(&relative, &after, source);
+            equal(&before)
+                || crate::extension::build::projected_handlers_match(
+                    copy,
+                    &relative,
+                    &before,
+                    equal,
+                    &mut warnings,
+                )
+        } else {
+            strict_source_content_equal(&relative, &after, &before)
+        };
+        ensure!(same, "compiled external package differs at {relative}");
     }
-    Ok((expected.len(), identical))
+    Ok((expected.len(), identical, warnings))
 }
 
 /// The builder owns its generated service envelopes. Verify their complete
@@ -384,7 +403,7 @@ fn build(request: &ImportOutRequest, source: &SourceTree, report: &OutputReport)
         .file_stem()
         .and_then(|name| name.to_str())
         .context("external root name")?;
-    let (bytes, kind, version, files, identical, elements) =
+    let (bytes, kind, version, files, identical, elements, warnings) =
         with_private_payload(request.common.temp.as_deref(), |scratch| {
             let copy = scratch.join("source");
             source.copy(&copy)?;
@@ -440,10 +459,18 @@ fn build(request: &ImportOutRequest, source: &SourceTree, report: &OutputReport)
                 crate::external::export::export_if_external(&archive, &rendered, false, version)?
                     .context("compiled package reader refused the external kind")?;
             verify_reader_report(&reader, &names)?;
-            let (files, identical) = compare_tree(source, &copy, &rendered)?;
+            let (files, identical, warnings) = compare_tree(source, &copy, &rendered)?;
             let bytes = package_source.read_bound_bytes()?;
             package_source.verify()?;
-            Ok((bytes, kind, version, files, identical, names.len()))
+            Ok((
+                bytes,
+                kind,
+                version,
+                files,
+                identical,
+                names.len(),
+                warnings,
+            ))
         })?;
     let cleanup_warning = publish_verified_bytes(&bytes, &destination, custody, || {
         source.verify()?;
@@ -469,6 +496,7 @@ fn build(request: &ImportOutRequest, source: &SourceTree, report: &OutputReport)
         elements,
         bytes_written: bytes.len() as u64,
         cleanup_warning,
+        warnings,
     })
 }
 
@@ -505,6 +533,9 @@ pub(super) fn run(request: ImportOutRequest) -> i32 {
     };
     match build(&request, &source, &report) {
         Ok(receipt) => {
+            for warning in &receipt.warnings {
+                eprintln!("[WARN] {warning}");
+            }
             if let Err(error) = report.write(&receipt) {
                 eprintln!(
                     "[WARN] external package published: {}; supplemental report failed: {error:#}",
@@ -521,6 +552,50 @@ pub(super) fn run(request: ImportOutRequest) -> i32 {
 mod tests {
     use super::*;
     use crate::test_scratch::TestScratch;
+
+    #[test]
+    fn external_readback_checks_every_slot_and_reports_only_discarded_names() -> Result<()> {
+        let _engine = ibcmd_cancel::engine();
+        let scratch = TestScratch::new("external-handler-slots");
+        let copy = scratch.join("source");
+        let rendered = scratch.join("rendered");
+        let path = "Example/Forms/F/Ext/Form.xml";
+        for root in [&copy, &rendered] {
+            fs::create_dir_all(root.join("Example/Forms/F/Ext"))?;
+            fs::write(root.join("Example.xml"), "<MetaDataObject/>")?;
+            fs::write(
+                root.join("Example/Forms/F.xml"),
+                r#"<MetaDataObject version="2.20"><Form><Properties/></Form></MetaDataObject>"#,
+            )?;
+        }
+        let form = |events: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Events>{events}</Events><AutoTitle>true</AutoTitle></Form>"#
+            )
+        };
+        let compare = |input: &str, output: &str| {
+            fs::write(copy.join(path), input)?;
+            fs::write(rendered.join(path), output)?;
+            let source = SourceTree::open_external(&copy.join("Example.xml"))?;
+            compare_tree(&source, &copy, &rendered)
+        };
+        let first = r#"<Event name="OnOpen">Start</Event>"#;
+        let last = r#"<Event name="OnOpen">Finish</Event>"#;
+        let duplicate = form(&format!("{first}{last}"));
+        let kept = form(last);
+        let (_, _, warnings) = compare(&duplicate, &kept)?;
+        assert_eq!(warnings.len(), 1);
+        for part in [path, "OnOpen", "Start"] {
+            assert!(warnings[0].contains(part));
+        }
+        assert!(compare(&duplicate, &kept.replace("true", "false")).is_err());
+        let both = form(
+            r#"<Event name="OnOpen" callType="Before">Start</Event><Event name="OnOpen" callType="After">Finish</Event>"#,
+        );
+        assert!(compare(&both, &duplicate)?.2.is_empty());
+        assert!(compare(&both, &kept).is_err());
+        Ok(())
+    }
 
     #[test]
     fn selected_companion_case_alias_is_not_an_unrelated_sibling() {

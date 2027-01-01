@@ -115,6 +115,82 @@ fn assert_like_full_export(tree: &Path, input: &Path, tag: &str) {
 }
 
 #[test]
+fn deleted_members_survive_descriptor_and_body_updates() -> anyhow::Result<()> {
+    let dir = common::temp_dir("cf-update-deleted-references");
+    crate::export_base_sync::reference_archives(&dir)?;
+    let tree = dir.join("tree");
+    export_indexed(&dir.join("initial.cf"), &tree);
+    for step in ["descriptor", "body", "deletion"] {
+        let cf = dir.join(format!("{step}.cf"));
+        let (ok, report) = update_status(&cf, &tree);
+        assert!(ok, "{step}: {report}");
+        if step == "body" {
+            // Only the module version moved. The partial render cannot
+            // prove the subsystem member absent from the full archive.
+            assert_eq!(report["update"]["mode"], "full", "{report}");
+            assert!(
+                report["update"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("inventory")
+            );
+        }
+        assert_like_full_export(&tree, &cf, &format!("update-deleted-{step}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_renamed_extension_item_rewrites_the_retained_catalog_and_its_index() -> anyhow::Result<()> {
+    const CATALOG: &str = "Catalogs/CorpusList.xml";
+    let dir = common::temp_dir("update-cfe-predefined");
+    let list = crate::export_base_sync::properties::extension_with_renamed_item(&dir)?;
+    let tree = dir.join("tree");
+    export_indexed(&dir.join("old.cfe"), &tree);
+    assert!(
+        fs::read_to_string(tree.join(CATALOG))?.contains(">Catalog.CorpusList.First</FillValue>")
+    );
+    let new = dir.join("new.cfe");
+    let (ok, report) = update_status(&new, &tree);
+    assert!(ok, "{report}");
+    let summary = &report["update"];
+    assert_eq!(summary["mode"], "incremental", "{report}");
+    assert_eq!(summary["changed_entries"], serde_json::json!([list]));
+    assert_eq!(
+        summary["rewritten"],
+        serde_json::json!([CATALOG, "Catalogs/CorpusList/Ext/Predefined.xml"])
+    );
+    assert!(
+        fs::read_to_string(tree.join(CATALOG))?.contains(">Catalog.CorpusList.Renamed</FillValue>")
+    );
+    assert_like_full_export(&tree, &new, "update-cfe-predefined");
+    assert_eq!(update(&new, &tree)["update"]["mode"], "unchanged");
+    // A different input forces preflight to check both refreshed digests.
+    let (ok, reversed) = update_status(&dir.join("old.cfe"), &tree);
+    assert!(ok, "{reversed}");
+    assert_eq!(reversed["update"]["rewritten"], summary["rewritten"]);
+    Ok(())
+}
+
+#[test]
+fn an_unknown_extension_property_is_named_before_replacing_the_indexed_tree() {
+    let tree = common::temp_dir("update-unknown-property");
+    export_indexed(&common::fixture("test_extension/input.cfe"), &tree);
+    let before = common::files(&tree);
+    let input = common::fixture("extension_roots/unknown_property/input.cfe");
+    let (ok, report) = update_status(&input, &tree);
+    assert!(!ok, "{report}");
+    assert_eq!(common::files(&tree), before);
+    let message = report["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("previous export was kept"), "{message}");
+    assert!(message.contains("empty directory"), "{message}");
+    assert!(
+        message.contains("ffffffff-0000-4000-8000-000000000001"),
+        "{message}"
+    );
+}
+
+#[test]
 fn an_extension_module_changed_is_rewritten_alone() {
     let base = common::fixture("test_extension").join("input.cfe");
     let newer = newer(&base, "update-cfe", |tree| {
@@ -135,6 +211,28 @@ fn an_extension_module_changed_is_rewritten_alone() {
     // The index now names the newer file: a load onto it takes the index.
     let again = update(&newer, &tree);
     assert_eq!(again["update"]["mode"], "unchanged", "{again}");
+}
+
+#[test]
+fn a_changed_form_resolves_an_unchanged_predefined_list() -> anyhow::Result<()> {
+    use crate::export_base_sync::properties::{FORM_XML, form_with_predefined_choice};
+
+    let dir = common::temp_dir("cf-update-predefined");
+    form_with_predefined_choice(&dir)?;
+    let tree = dir.join("tree");
+    export_indexed(&dir.join("old.cf"), &tree);
+    let new = dir.join("new.cf");
+    let (ok, report) = update_status(&new, &tree);
+    assert!(ok, "{report}");
+    let update = &report["update"];
+    assert_eq!(update["mode"], "incremental", "{report}");
+    assert_eq!(
+        update["rewritten"],
+        serde_json::json!([FORM_XML, "ConfigDumpInfo.xml"])
+    );
+    assert!(fs::read_to_string(tree.join(FORM_XML))?.contains(">Catalog.CorpusList.First</Value>"));
+    assert_like_full_export(&tree, &new, "cf-update-predefined");
+    Ok(())
 }
 
 #[test]

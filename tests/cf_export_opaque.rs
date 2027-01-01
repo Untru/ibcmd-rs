@@ -64,6 +64,13 @@ fn packed(name: &str, text: &str) -> Format15Element {
 /// Use the production metadata-model compiler's complete seven-section root, not
 /// a permissive fallback header that cannot own a ConfigDumpInfo inventory.
 fn canonical_configuration_entries(name: &str) -> Vec<Format15Element> {
+    configuration_entries_with(name, std::convert::identity)
+}
+
+fn configuration_entries_with(
+    name: &str,
+    edit: impl FnOnce(Vec<u8>) -> Vec<u8>,
+) -> Vec<Format15Element> {
     let mut internal = String::new();
     for (i, class) in section_class_ids().into_iter().enumerate() {
         internal.push_str(&format!(
@@ -113,7 +120,7 @@ fn canonical_configuration_entries(name: &str) -> Vec<Format15Element> {
     [
         ("root", root_row(&facts)),
         ("version", version_row(&facts).unwrap()),
-        (CONFIG, config_plain),
+        (CONFIG, edit(config_plain)),
     ]
     .into_iter()
     .map(|(entry_name, plain)| {
@@ -146,19 +153,29 @@ fn versioned_archive(
     config_version: &str,
     body_version: &str,
 ) -> Vec<u8> {
+    let mut elements = versioned_entries(name, generation, config_version, body_version);
+    elements.push(packed(
+        SECOND_OPAQUE,
+        &format!("unrecognized clean-room body {body_version}"),
+    ));
+    write_format15_to_vec(&Format15Document::new(7, elements)).unwrap()
+}
+
+fn versioned_entries(
+    name: &str,
+    generation: u32,
+    config_version: &str,
+    body_version: &str,
+) -> Vec<Format15Element> {
     let versions = format!(
         "{{1,4,\"\",00000000-0000-0000-0000-{generation:012},\"{CONFIG}\",{config_version},\"{OPAQUE}\",{FIRST_VERSION},\"{SECOND_OPAQUE}\",{body_version}}}"
     );
     let mut elements = canonical_configuration_entries(name);
     elements.extend([
         packed(OPAQUE, "unrecognized unchanged clean-room body"),
-        packed(
-            SECOND_OPAQUE,
-            &format!("unrecognized clean-room body {body_version}"),
-        ),
         packed("versions", &versions),
     ]);
-    write_format15_to_vec(&Format15Document::new(7, elements)).unwrap()
+    elements
 }
 
 fn run(input: &Path, tree: &Path, profile: &str, flags: &[&str]) -> Output {
@@ -313,6 +330,108 @@ fn same_file_update_cannot_skip_strict_accounting_or_change_the_existing_tree() 
 }
 
 #[test]
+fn unstored_nil_body_allows_full_export_and_overwrite() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("nil.cf");
+    let rows = temp.0.join("rows");
+    fs::create_dir(&rows).unwrap();
+    let mut entries = canonical_configuration_entries("OfflineDemo");
+    let versions = format!(
+        r#"{{1,3,"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION},"{OPAQUE}",00000000-0000-0000-0000-000000000000}}"#
+    );
+    entries.push(packed("versions", &versions));
+    for (name, entry) in ["root", "version", CONFIG, "versions"].iter().zip(&entries) {
+        fs::write(
+            rows.join(format!("{name}__part0.bin")),
+            entry.data.as_ref().unwrap(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let cf = temp.0.join("cf");
+    let db = temp.0.join("db");
+    for flags in [&[][..], &["--overwrite"][..]] {
+        success(run(&input, &cf, "2.20", flags));
+        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["mssql-dump-config", "--rows-dir"])
+            .arg(&rows)
+            .args([
+                "--extract-metadata-xml",
+                "--extract-module-text",
+                "--no-binary-rows",
+                "--platform",
+                "8.3.27",
+                "-o",
+            ])
+            .arg(&db)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for tree in [&cf, &db] {
+            assert!(tree.join("Configuration.xml").is_file());
+            let info = fs::read_to_string(tree.join("ConfigDumpInfo.xml")).unwrap();
+            assert!(info.contains(CONFIG) && !info.contains(OPAQUE), "{info}");
+        }
+    }
+
+    // Same stored versions, different inventory. Reusing the old tree
+    // would also reuse any absence proofs made before the nil entry.
+    let base = temp.0.join("base.cf");
+    let mut entries = canonical_configuration_entries("OfflineDemo");
+    entries.push(packed(
+        "versions",
+        &format!(r#"{{1,2,"",{FIRST_VERSION},"{CONFIG}",{FIRST_VERSION}}}"#),
+    ));
+    fs::write(
+        &base,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let tree = temp.0.join("indexed");
+    indexed(&base, &tree, "2.20");
+    let report = success(run(&input, &tree, "2.20", &["--update"]));
+    assert_eq!(report["update"]["mode"], "full", "{report}");
+}
+
+#[test]
+fn missing_listed_body_preserves_the_tree_and_index_on_overwrite_and_update() {
+    let temp = TempDirectory::new();
+    let base = temp.0.join("base.cf");
+    fs::write(
+        &base,
+        versioned_archive("OfflineDemo", 1, FIRST_VERSION, FIRST_VERSION),
+    )
+    .unwrap();
+    let input = temp.0.join("incomplete.cf");
+    let entries = versioned_entries("OfflineDemo", 2, FIRST_VERSION, NEXT_VERSION);
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    for flag in ["--overwrite", "--update"] {
+        let tree = temp.0.join(flag);
+        indexed(&base, &tree, "2.21");
+        let before = common::files(&tree);
+        let output = run(&input, &tree, "2.21", &[flag]);
+        assert!(!output.status.success(), "{flag}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(SECOND_OPAQUE), "{flag} {error}");
+        assert_eq!(common::files(&tree), before, "{flag}");
+    }
+}
+
+#[test]
 fn resaved_incremental_and_full_updates_all_check_the_complete_current_image() {
     let temp = TempDirectory::new();
     let base = temp.0.join("base.cf");
@@ -400,6 +519,8 @@ fn strict_successful_update_replaces_metadata_and_moves_the_index() {
     fs::write(&input, archive("NewName", false)).unwrap();
     indexed(&base, &tree, "2.21");
     let old_index = fs::read(tree.join(".ibcmd/index.tsv")).unwrap();
+    let keep = tree.join(format!(".ibcmd-export-{CONFIG}/personal/empty"));
+    fs::create_dir_all(&keep).unwrap();
     let report = success(run(
         &input,
         &tree,
@@ -414,6 +535,7 @@ fn strict_successful_update_replaces_metadata_and_moves_the_index() {
             .contains("<Name>NewName</Name>")
     );
     assert_ne!(fs::read(tree.join(".ibcmd/index.tsv")).unwrap(), old_index);
+    assert!(keep.is_dir());
     assert_eq!(
         fs::read_to_string(tree.join(".user/notes.txt")).unwrap(),
         "retained unindexed user file"
@@ -425,6 +547,266 @@ fn strict_successful_update_replaces_metadata_and_moves_the_index() {
     let again = success(run(&input, &tree, "2.21", &["--update"]));
     assert_eq!(again["update"]["mode"], "unchanged");
     assert!(again["export"].is_null());
+}
+
+#[test]
+fn a_missing_indexed_file_cannot_be_unchanged_even_without_a_marker() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("base.cf");
+    let tree = temp.0.join("out");
+    fs::write(&input, archive("Example", false)).unwrap();
+    indexed(&input, &tree, "2.20");
+    fs::rename(tree.join("Configuration.xml"), temp.0.join("aside")).unwrap();
+    let output = run(&input, &tree, "2.20", &["--update"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("Configuration.xml"), "{error}");
+    assert!(
+        error.contains("empty directory") && !error.contains("--overwrite"),
+        "{error}"
+    );
+    assert!(!tree.join("Configuration.xml").exists());
+}
+
+#[test]
+fn unowned_export_leftovers_warn_without_blocking_a_healthy_tree() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("base.cf");
+    fs::write(&input, archive("Example", false)).unwrap();
+    for first in ["--index", "--update"] {
+        let tree = temp.0.join(first);
+        let empty = tree.join(format!(".ibcmd-export-{CONFIG}"));
+        let unlocked = tree.join(format!(".ibcmd-export-{FIRST_VERSION}"));
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir(&unlocked).unwrap();
+        fs::write(unlocked.join("lock"), "").unwrap();
+        for flags in [
+            &[first][..],
+            &["--update"][..],
+            &["--overwrite", "--index"][..],
+        ] {
+            let output = run(&input, &tree, "2.20", flags);
+            let warnings = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                warnings.contains("warning") && warnings.contains(CONFIG),
+                "{warnings}"
+            );
+            assert!(warnings.contains(FIRST_VERSION), "{warnings}");
+            success(output);
+            assert!(tree.join("Configuration.xml").is_file());
+            assert!(tree.join(".ibcmd/index.tsv").is_file());
+            assert!(empty.is_dir() && unlocked.join("lock").is_file());
+        }
+        let output = run(&input, &tree, "2.20", &[]);
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("--overwrite"));
+    }
+}
+
+#[test]
+fn overwrite_warns_and_preserves_an_unverified_export_temporary_file() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("base.cf");
+    let tree = temp.0.join("out");
+    fs::write(&input, archive("Example", false)).unwrap();
+    fs::create_dir(&tree).unwrap();
+    let name = format!(".ibcmd-export-{CONFIG}.tmp");
+    let leftover = tree.join(&name);
+    fs::write(&leftover, b"unknown owner").unwrap();
+    assert!(!run(&input, &tree, "2.20", &[]).status.success());
+
+    for _ in 0..2 {
+        fs::write(tree.join("stale"), b"old").unwrap();
+        let output = run(&input, &tree, "2.20", &["--overwrite"]);
+        let warning = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            warning.contains("warning") && warning.contains(&name),
+            "{warning}"
+        );
+        success(output);
+        assert_eq!(fs::read(&leftover).unwrap(), b"unknown owner");
+        assert!(tree.join("Configuration.xml").is_file());
+        assert!(!tree.join("stale").exists());
+    }
+}
+
+#[test]
+fn overwrite_still_refuses_unexpected_entries_with_the_export_prefix() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("base.cf");
+    fs::write(&input, archive("Example", false)).unwrap();
+    for directory in [false, true] {
+        let tree = temp.0.join(format!("out-{directory}"));
+        fs::create_dir(&tree).unwrap();
+        if directory {
+            let path = tree.join(format!(".ibcmd-export-{CONFIG}.tmp"));
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("personal"), b"keep").unwrap();
+        } else {
+            fs::write(tree.join(".ibcmd-export-personal.tmp"), b"keep").unwrap();
+        }
+        let before = common::files(&tree);
+        let output = run(&input, &tree, "2.20", &["--overwrite"]);
+        assert!(!output.status.success());
+        assert_eq!(common::files(&tree), before);
+    }
+}
+
+#[test]
+fn interrupted_overwrite_blocks_the_same_input_fast_path_and_preserves_recovery_data() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("base.cf");
+    let tree = temp.0.join("out");
+    fs::write(&input, archive("Example", false)).unwrap();
+    indexed(&input, &tree, "2.20");
+    let scratch = ".ibcmd-export-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let old = tree.join(scratch).join("old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(tree.join(".ibcmd-overwrite-pending"), scratch).unwrap();
+    fs::rename(
+        tree.join("Configuration.xml"),
+        old.join("Configuration.xml"),
+    )
+    .unwrap();
+    let before = common::files(&tree);
+    for flag in ["--update", "--overwrite"] {
+        let output = run(&input, &tree, "2.20", &[flag]);
+        assert!(!output.status.success(), "{flag}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(".ibcmd-overwrite-pending"), "{error}");
+        assert_eq!(common::files(&tree), before);
+    }
+    for command in ["load", "bootstrap"] {
+        let destination = temp.0.join(format!("{command}.cf"));
+        let mut reader = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        reader.args(["cf", command]).arg(&tree).arg(&destination);
+        if command == "load" {
+            reader.arg("--base").arg(&input);
+        }
+        let result = reader.output().unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(".ibcmd-overwrite-pending"), "{error}");
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
+fn overwrite_replaces_the_contents_of_the_current_directory() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("input.cf");
+    fs::write(&input, archive("OfflineDemo", false)).unwrap();
+    let tree = temp.0.join("out");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("stale"), "old").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .current_dir(&tree)
+        .args(["cf", "export"])
+        .arg(input.canonicalize().unwrap())
+        .args([".", "--overwrite"])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    success(output);
+    assert!(tree.join("Configuration.xml").is_file());
+    assert!(!tree.join("stale").exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn overwrite_keeps_the_directory_link_and_replaces_its_contents() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("input.cf");
+    fs::write(&input, archive("OfflineDemo", false)).unwrap();
+    let tree = temp.0.join("out");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("stale"), "old").unwrap();
+    let link = temp.0.join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("out", &link).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_dir("out", &link) {
+        if error.raw_os_error() == Some(1314) {
+            return; // ERROR_PRIVILEGE_NOT_HELD
+        }
+        panic!("failed to create directory link: {error}");
+    }
+
+    success(run(&input, &link, "2.20", &["--overwrite"]));
+    assert!(link.is_symlink());
+    assert!(tree.join("Configuration.xml").is_file());
+    assert!(!tree.join("stale").exists());
+}
+
+#[test]
+fn missing_root_reports_the_decoder_error_even_after_other_opaque_entries() {
+    use ibcmd_rs::metadata_model::brace::{Brace, parse_row, serialize_row};
+
+    let temp = TempDirectory::new();
+    let input = temp.0.join("refused-root.cf");
+    let tree = temp.0.join("out");
+    let mut elements = configuration_entries_with("OfflineDemo", |plain| {
+        let mut row = parse_row(&plain).unwrap();
+        let fields = row.as_list_mut().unwrap()[3].as_list_mut().unwrap()[1]
+            .as_list_mut()
+            .unwrap()[1]
+            .as_list_mut()
+            .unwrap();
+        fields[40].as_list_mut().unwrap()[0] = Brace::num(0);
+        serialize_row(&row)
+    });
+    elements.insert(2, packed(OPAQUE, "unrelated body"));
+    let bytes = write_format15_to_vec(&Format15Document::new(7, elements)).unwrap();
+    fs::write(&input, bytes).unwrap();
+
+    let output = run(&input, &tree, "2.20", &["--index"]);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let error = &report["errors"][0];
+    assert_eq!(error["code"], "missing_root_descriptor");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("Configuration.xml"), "{message}");
+    assert!(message.contains("field 40"), "{message}");
+    assert!(!tree.join(".ibcmd/index.tsv").exists());
+
+    let base = temp.0.join("base.cf");
+    fs::write(&base, archive("Example", false)).unwrap();
+    let existing = temp.0.join("existing");
+    indexed(&base, &existing, "2.20");
+    let before = common::files(&existing);
+    let output = run(&input, &existing, "2.20", &["--overwrite", "--index"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(common::files(&existing), before);
+    success(run(&base, &existing, "2.20", &["--overwrite", "--index"]));
+    assert!(existing.join(".ibcmd/index.tsv").is_file());
+    assert!(!existing.join(".user").exists());
+    let again = success(run(&base, &existing, "2.20", &["--update"]));
+    assert_eq!(again["update"]["mode"], "unchanged");
+
+    let converted = temp.0.join("converted");
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .arg("convert")
+        .arg(&input)
+        .arg(&converted)
+        .args([
+            "--source-format",
+            "cf",
+            "--target-format",
+            "xml",
+            "--source-profile",
+            "platform-8.3.27.1989",
+            "--target-profile",
+            "xml-2.20",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let error = &report["errors"][0];
+    assert_eq!(error["path"], "Configuration.xml", "{report}");
+    assert!(error["message"].as_str().unwrap().contains("field 40"));
+    assert!(!converted.exists());
 }
 
 #[test]

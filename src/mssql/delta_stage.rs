@@ -6,34 +6,26 @@
 //! writer. The platform's own partial import stages what changed and nothing else; the
 //! rows that stay are the target's own, to the byte.
 //!
-//! What changed is decided by the target's own export. The rows the stage has read are
-//! exported with the model exactly as the guard exports a staged state (nothing staged),
-//! and every file is compared with the tree (`stage_guard::compare_tree_with_target`). A
-//! file the export reproduces is a file the tree has not changed; the rows it comes from
-//! stay the target's and are not staged. An object is left out entirely when no file of
-//! its own -- its metadata file and the files of its folder, but not the folders of the
-//! objects it owns -- differs, so its descriptor is not compiled either; of an object that
-//! is prepared, a row is staged when its own source differs: the descriptor when the
-//! metadata file does, a body when a file of the `Ext` folder it comes from does.
-//!
-//! What this leaves to the guard: the export of the state the stage leaves (the target's
-//! rows with the few staged ones) is compared with the tree as before, so a row left out
-//! that should have gone in refuses the import instead of being lost.
+//! The target's export narrows the set of rows to compile. A matching Form.xml
+//! still needs compilation if the stored handler slots can be lost in export.
+//! Compare each candidate with the complete inflated target row, including
+//! descriptors compiled by the override and siblings in a shared Ext folder.
+//! Only the guard checks the projected import result.
 //!
 //! Left in whatever the comparison says:
 //! * the rows an online update the target has pending publishes under another name
 //!   (`BASE_ROW_ALIASES`): the apply replaces them with the plain rows, so they are staged
 //!   from the published ones as before;
-//! * the objects the override builds (`override_stage`). Its replacement descriptors are
-//!   compiled only when the target's export differs at the descriptor's XML file.
+//! * new objects and objects the guard requires us to stage whole.
 //!
 //! When a file that differs belongs to no object the stage prepares, nothing is left out
 //! (the reason is in the report) and the stage stages everything, as it did.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -84,6 +76,8 @@ pub(super) struct Delta {
     /// The tree's paths (relative, `/`, lower case) that differ, sorted.
     differing: Vec<String>,
     differing_set: HashSet<String>,
+    /// Layouts that match the export but whose stored bindings need compilation.
+    check_layouts: HashSet<String>,
     /// Metadata files (same spelling) whose own files differ.
     dirty_units: HashSet<String>,
     /// Metadata files of the objects the override compiles.
@@ -337,10 +331,20 @@ pub(super) fn plan(
     if std::env::var(ALL_ROWS_ENV).is_ok_and(|value| value.trim() == "1") {
         return Ok(Outcome::Off(format!("{ALL_ROWS_ENV}=1")));
     }
-    plan_for_comparison(&args.source_root, xmls, overrides, aliases, comparison)
+    let mut outcome = plan_for_comparison(&args.source_root, xmls, overrides, aliases, comparison)?;
+    if let Outcome::Active(delta) = &mut outcome {
+        delta.check_form_slots(
+            &args.source_root,
+            manifest.files.iter().map(|file| file.path.as_str()),
+            original,
+            aliases,
+            super::prefetched_base_rows(&args.database),
+        )?;
+    }
+    Ok(outcome)
 }
 
-fn plan_for_comparison(
+pub(super) fn plan_for_comparison(
     root: &Path,
     xmls: &[&Path],
     overrides: &mut Plan,
@@ -444,6 +448,7 @@ fn plan_for_comparison(
         },
         differing,
         differing_set,
+        check_layouts: HashSet::new(),
         dirty_units,
         forced_units,
         forced_ids,
@@ -466,7 +471,358 @@ fn ext_folder(path: &str) -> Option<&str> {
     None
 }
 
+/// Compare complete records, including slots omitted in XML. Deflate streams
+/// can differ. A truncated stream or trailing data cannot prove a match.
+pub(crate) fn same_body(stored: &[u8], compiled: &[u8]) -> bool {
+    use ibcmd_restructure::configuration_service::{
+        inflate_complete_row, inflate_complete_row_bounded,
+    };
+    let Ok(plain) = inflate_complete_row(compiled) else {
+        return false;
+    };
+    inflate_complete_row_bounded(stored, plain.len()).is_ok_and(|base| base == plain)
+}
+
+/// Ordinary XML omits the call type. Its implicit Before is unambiguous
+/// only for single default bindings, including those on nested controls.
+/// An unrecognized envelope or command cannot establish that shortcut.
+pub(crate) fn default_handler_slots(blob: &[u8]) -> bool {
+    handler_slot_defaults(blob) == Some(true)
+}
+
+pub(crate) fn handler_slot_defaults(blob: &[u8]) -> Option<bool> {
+    visit_bindings(blob, |_, _, _| {})
+}
+
+/// Return whether all slots are default. Never infer a slot from a failed parse.
+fn visit_bindings(blob: &[u8], mut visit: impl FnMut(&str, &str, &'static str)) -> Option<bool> {
+    use ibcmd_1c_text::{
+        register_brace_jumps, scan_1c_braced_value, split_1c_braced_fields as fields,
+    };
+    use ibcmd_form_schema::{
+        FormBodyEnvelopeSchema, FormBodyFieldRole, FormCommandActionCallType, FormCommandSchema,
+        FormEventCollectionSchema, form_body_section_records,
+    };
+    let bytes = ibcmd_restructure::configuration_service::inflate_complete_row(blob).ok()?;
+    let plain = std::str::from_utf8(&bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    let _jumps = register_brace_jumps([plain]);
+    if scan_1c_braced_value(plain, 0)? != plain.len() {
+        return None;
+    }
+    let envelope = fields(plain, 0)?;
+    let schema = FormBodyEnvelopeSchema::from_raw(envelope.first()?, envelope.len())?;
+    let section = |role| {
+        let index = schema.roles().iter().position(|&r| r == role)?;
+        envelope.get(index).copied()
+    };
+    let mut defaults = true;
+    let mut binding = |owner: &str, handler: &str, code: &str, first: bool| {
+        let mode = FormCommandActionCallType::from_slot_code(code.trim())?;
+        defaults &= first && mode == FormCommandActionCallType::Before;
+        if handler.trim() != r#""""# {
+            visit(owner.trim(), handler.trim(), mode.xml_name());
+        }
+        Some(())
+    };
+    let commands = fields(section(FormBodyFieldRole::Commands)?, 0)?;
+    let span = form_body_section_records(FormBodyFieldRole::Commands, &commands)?;
+    for command in &commands[span] {
+        let record = fields(command, 0)?;
+        for (index, (handler, code)) in FormCommandSchema::initial_bindings(&record)?.enumerate() {
+            binding(
+                record[FormCommandSchema::NAME_SLOT],
+                handler,
+                code,
+                index == 0,
+            )?;
+        }
+    }
+    let root = fields(section(FormBodyFieldRole::Layout)?, 0)?;
+    schema.root_kind(root.first()?)?;
+    let mut layouts = vec![root];
+    while let Some(members) = layouts.pop() {
+        if let Some(events) =
+            FormEventCollectionSchema::stored(&members, ibcmd_form_body::CALL_TYPES.len())
+        {
+            for slot in events.bindings() {
+                binding(
+                    members[slot.event],
+                    members[slot.handler],
+                    members[slot.code],
+                    slot.first,
+                )?;
+            }
+        }
+        for member in members.into_iter().filter(|s| s.starts_with('{')) {
+            layouts.push(fields(member, 0)?);
+        }
+    }
+    Some(defaults)
+}
+
+/// Count by command name or event identifier and handler. A single handler
+/// can serve multiple commands, or the same event on multiple controls.
+type SlotCounts = BTreeMap<(String, String, &'static str), usize>;
+
+fn named_slots(blob: &[u8]) -> Option<SlotCounts> {
+    let mut slots = BTreeMap::new();
+    visit_bindings(blob, |owner, handler, mode| {
+        *slots
+            .entry((owner.to_owned(), handler.to_owned(), mode))
+            .or_default() += 1;
+    })?;
+    Some(slots)
+}
+
+pub(super) fn slot_warning(path: &str, stored: &[u8], compiled: Option<&[u8]>) -> Option<String> {
+    let Some(old) = named_slots(stored) else {
+        return compiled.filter(|blob| !same_body(stored, blob)).map(|_| {
+            format!("{path}: тело формы заменено. Не удалось определить прежние типы вызова обработчиков")
+        });
+    };
+    let new = match compiled {
+        Some(blob) => Some(named_slots(blob)?),
+        None => None,
+    };
+    let mut modes = std::collections::BTreeSet::new();
+    for (key, count) in &old {
+        let (owner, name, mode) = key;
+        if *mode == "Before" {
+            continue;
+        }
+        if let Some(new) = &new {
+            let before = (owner.clone(), name.clone(), "Before");
+            if new.get(key) >= Some(count) || new.get(&before) <= old.get(&before) {
+                continue;
+            }
+        }
+        modes.insert(*mode);
+    }
+    if modes.is_empty() {
+        return None;
+    }
+    let modes = modes.into_iter().collect::<Vec<_>>().join(", ");
+    Some(if compiled.is_some() {
+        format!("{path}: тип вызова обработчиков изменён с {modes} на Before")
+    } else {
+        format!("{path}: не удалось собрать форму. Сохранён тип вызова {modes}")
+    })
+}
+
+struct FormWarning {
+    message: String,
+    retained: bool,
+}
+
+/// Evidence from the export comparison, scoped to one compilation attempt.
+/// A rejected writer may retain a known binding only for this exact source.
+pub(crate) struct FormImports {
+    root: std::path::PathBuf,
+    matching: HashMap<String, (String, bool)>,
+    warnings: std::sync::Mutex<BTreeMap<String, FormWarning>>,
+}
+
+impl FormImports {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            root: root.into(),
+            matching: HashMap::new(),
+            warnings: Default::default(),
+        }
+    }
+
+    pub(crate) fn record_match(&mut self, path: &str, digest: String, module_changed: bool) {
+        self.matching.insert(path.into(), (digest, module_changed));
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Check the matched external source before translating its references.
+    pub(crate) fn matched_module_change(&self, path: &str, xml: &[u8]) -> Result<Option<bool>> {
+        let Some((digest, module_changed)) = self.matching.get(path) else {
+            return Ok(None);
+        };
+        ensure!(
+            digest.eq_ignore_ascii_case(&hex_sha256(xml)),
+            "{path} changed after comparison with the base"
+        );
+        Ok(Some(*module_changed))
+    }
+
+    pub(super) fn finish(
+        &self,
+        path: &Path,
+        xml: &[u8],
+        stored: &[u8],
+        module: Option<&[u8]>,
+        compiled: Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let path = super::source_relative_path(&self.root, path);
+        match compiled {
+            Ok(blob) => {
+                self.record_reset(&path, stored, &blob);
+                Ok(blob)
+            }
+            Err(error) => {
+                let Some((digest, module_changed)) = self.matching.get(&path) else {
+                    return Err(error);
+                };
+                if !digest.eq_ignore_ascii_case(&hex_sha256(xml))
+                    || super::explicit_handler_slots(xml)?
+                {
+                    return Err(error);
+                }
+                let Some(message) = slot_warning(&path, stored, None) else {
+                    return Err(error);
+                };
+                let blob = if *module_changed {
+                    let text = module.context("missing changed form module")?;
+                    let text = crate::load::module_text_from_bytes(text, &path)
+                        .map_err(anyhow::Error::msg)?;
+                    crate::module_blob::pack_form_body_blob_from_module_text(stored, &text)?.blob
+                } else {
+                    stored.to_vec()
+                };
+                self.warnings.lock().unwrap().insert(
+                    path,
+                    FormWarning {
+                        message,
+                        retained: true,
+                    },
+                );
+                Ok(blob)
+            }
+        }
+    }
+
+    pub(crate) fn record_reset(&self, path: &str, stored: &[u8], compiled: &[u8]) {
+        if self.warnings.lock().unwrap().contains_key(path) {
+            return;
+        }
+        if let Some(message) = slot_warning(path, stored, Some(compiled)) {
+            self.warnings.lock().unwrap().insert(
+                path.to_owned(),
+                FormWarning {
+                    message,
+                    retained: false,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn retained_layouts(&self) -> std::collections::BTreeSet<String> {
+        self.warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, warning)| warning.retained)
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    pub(crate) fn warnings_for(&self, include: impl Fn(&str) -> bool) -> Vec<String> {
+        self.warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| include(path))
+            .map(|(_, warning)| warning.message.clone())
+            .collect()
+    }
+}
+
 impl Delta {
+    pub(super) fn form_imports(&self, root: &Path, manifest: &SourceManifest) -> FormImports {
+        let mut forms = FormImports::new(root);
+        if !self.check_layouts.is_empty() {
+            for file in &manifest.files {
+                let Some(folder) = file.path.strip_suffix("/Ext/Form.xml") else {
+                    continue;
+                };
+                let ext = format!("{}/ext/form", lower(folder));
+                if self.check_layouts.contains(&lower(&file.path))
+                    && !self.differs_under(&format!("{ext}/items"))
+                {
+                    forms.record_match(
+                        &file.path,
+                        file.sha256.clone(),
+                        self.differing_set.contains(&format!("{ext}/module.bsl")),
+                    );
+                }
+            }
+        }
+        forms
+    }
+
+    /// Check matching layouts independently of the XML digest shortcut. A
+    /// hidden slot concerns only the layout row, not the rest of its Ext.
+    pub(super) fn check_form_slots<'a>(
+        &mut self,
+        root: &Path,
+        paths: impl IntoIterator<Item = &'a str>,
+        original: Option<&super::MetadataSourceContext>,
+        aliases: &BTreeMap<String, String>,
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) -> Result<()> {
+        let layouts = paths
+            .into_iter()
+            .filter_map(|path| {
+                let folder = path.strip_suffix("/Ext/Form.xml")?;
+                let descriptor = format!("{folder}.xml");
+                let unit = lower(&descriptor);
+                let file = lower(path);
+                (self.units.contains(&unit) && !self.differing_set.contains(&file))
+                    .then_some((descriptor, unit, file))
+            })
+            .collect::<Vec<_>>();
+        if layouts.is_empty() {
+            return Ok(());
+        }
+        let check = crate::parallel::install(|| {
+            layouts
+                .into_par_iter()
+                .map(|(descriptor, unit, file)| {
+                    let xml = super::read_stage_source(original, &root.join(descriptor))?;
+                    let owner = super::parse_simple_metadata_xml_properties(&xml)?;
+                    let name = format!("{}.0", owner.uuid);
+                    let published = aliases.get(&name).unwrap_or(&name);
+                    let defaults =
+                        stored
+                            .and_then(|rows| rows.get(published))
+                            .is_some_and(|blob| {
+                                blob.len() < super::CONFIG_ROW_PART_BYTES
+                                    && default_handler_slots(blob)
+                            });
+                    Ok((!defaults).then_some((unit, file)))
+                })
+                .collect::<Result<Vec<_>>>()
+        })??;
+        for (unit, file) in check.into_iter().flatten() {
+            self.dirty_units.insert(unit);
+            self.check_layouts.insert(file);
+        }
+        Ok(())
+    }
+
+    /// The bulk prefetch only has part zero. Never infer equality across a
+    /// part boundary or compare against the plain row of a pending update.
+    fn matches_stored(
+        &self,
+        id: &str,
+        compiled: &[u8],
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) -> bool {
+        !self.aliased_rows.contains(&id.to_lowercase())
+            && stored.and_then(|rows| rows.get(id)).is_some_and(|base| {
+                base.len() < super::CONFIG_ROW_PART_BYTES && same_body(base, compiled)
+            })
+    }
+
     /// Whether the stage has to prepare the object whose metadata file this is.
     pub(super) fn prepares(&self, root: &Path, xml: &Path) -> bool {
         let unit = relative(root, xml);
@@ -570,6 +926,7 @@ impl Delta {
             return Fate::Staged;
         };
         if self.differing_set.contains(&file)
+            || self.check_layouts.contains(&file)
             || (module_only_ext != Some(ext) && self.differs_under(ext))
         {
             return Fate::Staged;
@@ -662,6 +1019,7 @@ impl Delta {
         object: &mut PreparedMetadataObjectStage,
         built: &HashSet<String>,
         pending: &dyn Fn(&str) -> Pending,
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
     ) -> bool {
         if self.widened_units.contains(&relative(root, &object.xml)) {
             return true;
@@ -699,6 +1057,40 @@ impl Delta {
                 }
             }
         }
+        self.trim_matching_rows(object, before, stored)
+    }
+
+    /// A rebuilt existing object bypasses the XML filter. It still has the
+    /// same row-level equality rule as an ordinary patch.
+    pub(super) fn trim_rebuilt(
+        &mut self,
+        root: &Path,
+        object: &mut PreparedMetadataObjectStage,
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) -> bool {
+        if self.widened_units.contains(&relative(root, &object.xml)) {
+            return true;
+        }
+        let before = usize::from(!object.metadata_blob.is_empty()) + object.body_rows.len();
+        self.trim_matching_rows(object, before, stored)
+    }
+
+    fn trim_matching_rows(
+        &mut self,
+        object: &mut PreparedMetadataObjectStage,
+        before: usize,
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
+    ) -> bool {
+        if !object.metadata_blob.is_empty()
+            && self.matches_stored(&object.object_id, &object.metadata_blob, stored)
+        {
+            object.metadata_blob.clear();
+            object.metadata_blob_sha256.clear();
+            object.metadata_plain_bytes = 0;
+        }
+        object
+            .body_rows
+            .retain(|body| !self.matches_stored(&body.body_id, &body.blob, stored));
         let left = usize::from(!object.metadata_blob.is_empty()) + object.body_rows.len();
         self.stats.rows_left_out += before - left;
         left > 0
@@ -711,6 +1103,7 @@ impl Delta {
         module: &mut PreparedCommonModuleObjectStage,
         built: &HashSet<String>,
         pending: &dyn Fn(&str) -> Pending,
+        stored: Option<&HashMap<String, Arc<Vec<u8>>>>,
     ) -> bool {
         if self.widened_units.contains(&relative(root, &module.xml)) {
             return true;
@@ -739,6 +1132,18 @@ impl Delta {
                 }
             }
         }
+        if module.stages_metadata_row()
+            && self.matches_stored(&module.module_id, &module.metadata_blob, stored)
+        {
+            module.metadata_blob.clear();
+            module.metadata_blob_sha256.clear();
+            module.metadata_plain_bytes = 0;
+        }
+        if module.has_module_body
+            && self.matches_stored(&module.module_body_id, &module.module_blob, stored)
+        {
+            module.has_module_body = false;
+        }
         let left = module.row_count();
         self.stats.rows_left_out += before - left;
         left > 0
@@ -765,6 +1170,7 @@ impl Delta {
         differing.sort();
         Self {
             differing_set: differing.iter().cloned().collect(),
+            check_layouts: HashSet::new(),
             differing,
             dirty_units: HashSet::new(),
             forced_units: forced.iter().map(|p| p.to_string()).collect(),
@@ -790,6 +1196,54 @@ mod tests {
 
     fn delta(differing: &[&str], forced: &[&str], aliased: &[&str]) -> Delta {
         Delta::for_test(differing, forced, aliased)
+    }
+
+    #[test]
+    fn retaining_a_form_requires_a_complete_matching_record() {
+        use flate2::{Compression, write::DeflateEncoder};
+        use std::io::Write;
+
+        let compiled = crate::module_blob::deflate_raw(b"record").unwrap();
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::none());
+        encoder.write_all(b"record").unwrap();
+        let stored = encoder.finish().unwrap();
+        assert_ne!(stored, compiled);
+        assert!(same_body(&stored, &compiled));
+        let different = crate::module_blob::deflate_raw(b"record+").unwrap();
+        assert!(same_body(&compiled, &compiled));
+        assert!(!same_body(&different, &compiled));
+        assert!(!same_body(&compiled[..compiled.len() - 1], &compiled));
+        let mut trailing = compiled.clone();
+        trailing.push(0);
+        assert!(!same_body(&trailing, &compiled));
+        assert!(!same_body(&compiled, &trailing));
+    }
+
+    #[test]
+    fn rebuilt_rows_still_respect_aliases_and_widening() {
+        let root = Path::new("R");
+        let mut object = module_object();
+        object.metadata_blob = crate::module_blob::deflate_raw(b"descriptor").unwrap();
+        object.body_rows.truncate(1);
+        object.body_rows[0].blob = crate::module_blob::deflate_raw(b"module").unwrap();
+        let stored = HashMap::from([
+            ("owner".into(), Arc::new(object.metadata_blob.clone())),
+            ("owner.0".into(), Arc::new(object.body_rows[0].blob.clone())),
+        ]);
+        let mut ordinary = delta(&[], &[], &[]).with_units(&["catalogs/x.xml"]);
+        assert!(!ordinary.trim_rebuilt(root, &mut object.clone(), Some(&stored)));
+        let mut pending = delta(&[], &[], &["owner.0"]);
+        let mut aliased = object.clone();
+        assert!(pending.trim_rebuilt(root, &mut aliased, Some(&stored)));
+        assert!(aliased.metadata_blob.is_empty());
+        assert_eq!(aliased.body_rows.len(), 1);
+        assert!(ordinary.widen(&[FileDifference {
+            path: "Catalogs/X.xml".into(),
+            difference: Difference::OnlyInTree,
+        }]));
+        assert!(ordinary.trim_rebuilt(root, &mut object, Some(&stored)));
+        assert!(!object.metadata_blob.is_empty());
+        assert_eq!(object.body_rows.len(), 1);
     }
 
     #[test]
@@ -977,7 +1431,8 @@ mod tests {
         for file in ["objectmodule.bsl", "managermodule.bsl"] {
             let mut delta = delta(&[&format!("catalogs/x/ext/{file}")], &[], &[]);
             let mut object = module_object();
-            assert!(delta.trim_object(Path::new("R"), &mut object, &HashSet::new(), &no_update));
+            let root = Path::new("R");
+            assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update, None));
             assert!(object.metadata_blob.is_empty());
             assert_eq!(object.body_rows.len(), 1);
             assert_eq!(
@@ -1016,7 +1471,7 @@ mod tests {
             &[],
             &[],
         );
-        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update));
+        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update, None));
         assert!(object.metadata_blob.is_empty());
         assert_eq!(
             object
@@ -1051,7 +1506,7 @@ mod tests {
             &[],
             &[],
         );
-        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update));
+        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update, None));
         assert!(object.metadata_blob.is_empty());
         assert_eq!(
             object
@@ -1076,7 +1531,7 @@ mod tests {
             "owner.2" => Pending::Same,
             _ => Pending::No,
         };
-        assert!(delta.trim_object(Path::new("R"), &mut object, &HashSet::new(), &pending));
+        assert!(delta.trim_object(Path::new("R"), &mut object, &HashSet::new(), &pending, None));
         assert_eq!(
             object
                 .body_rows
@@ -1100,7 +1555,8 @@ mod tests {
         ] {
             let mut delta = delta(&["catalogs/x/ext/objectmodule.bsl", extra], &[], &[]);
             let mut object = module_object();
-            assert!(delta.trim_object(Path::new("R"), &mut object, &HashSet::new(), &no_update));
+            let root = Path::new("R");
+            assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update, None));
             assert_eq!(object.body_rows.len(), 4, "{extra}");
         }
         for route in [
@@ -1130,7 +1586,7 @@ mod tests {
                 }
             }
             let mut object = module_object();
-            assert!(delta.trim_object(Path::new("R"), &mut object, &built, &no_update));
+            assert!(delta.trim_object(Path::new("R"), &mut object, &built, &no_update, None));
             assert_eq!(object.body_rows.len(), 4, "{route}");
         }
     }

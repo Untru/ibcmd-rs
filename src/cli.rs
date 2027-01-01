@@ -571,10 +571,9 @@ pub struct CfExportArgs {
     /// Explicit payload representation; payload bytes are never guessed.
     #[arg(long, value_enum, default_value_t = CfCompression::RawDeflate)]
     pub compression: CfCompression,
-    /// Platform release or exact build (e.g. 8.5.4.2072). XML dialects:
-    /// 8.3.27 uses 2.20, 8.5.1 uses 2.21 and 8.5.4 uses 2.22.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -619,10 +618,9 @@ pub struct CfOverlayArgs {
     /// Explicit representation of every present top-level CF payload.
     #[arg(long, value_enum, default_value_t = CfCompression::RawDeflate)]
     pub compression: CfCompression,
-    /// Platform release or exact build (e.g. 8.5.4.2072). XML dialects:
-    /// 8.3.27 uses 2.20, 8.5.1 uses 2.21 and 8.5.4 uses 2.22.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -678,10 +676,9 @@ pub struct CfLoadArgs {
     /// extends. Used on both exports and while compiling edited descriptors.
     #[arg(long, value_name = "DIR")]
     pub base_source: Option<PathBuf>,
-    /// Platform the tree's XML is for: a release (8.3.27, 8.5.1) or an exact
-    /// build; 8.3.x reads XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -730,10 +727,9 @@ pub struct CfBootstrapArgs {
     pub source_dir: PathBuf,
     /// New .cf, .cfe, .epf or .erf destination. Existing files are never overwritten.
     pub output: PathBuf,
-    /// Platform release or exact build (e.g. 8.5.4.2072). XML dialects:
-    /// 8.3.27 uses 2.20, 8.5.1 uses 2.21 and 8.5.4 uses 2.22.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -1340,10 +1336,9 @@ pub struct AuditInterfaceWriterArgs {
     /// Folder with the inflated Config rows of the same database
     /// (`<file name>__part0.txt`).
     pub inflated: PathBuf,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -1388,10 +1383,9 @@ pub struct AuditMetadataCompilerArgs {
     /// Folder with the stored Config rows of the same database
     /// (`<FileName>__part0.bin`, raw deflate, or `<FileName>__part0.txt`).
     pub rows: PathBuf,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -1421,10 +1415,9 @@ pub struct AuditMetadataExportArgs {
     /// Folder with the stored Config rows of the same database
     /// (`<FileName>__part0.bin`, raw deflate, or `<FileName>__part0.txt`).
     pub rows: PathBuf,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -1457,10 +1450,9 @@ pub struct AuditNameIndexArgs {
     pub root: PathBuf,
     /// Folder with the stored Config rows (`<FileName>__part<N>.bin`).
     pub rows: PathBuf,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -1484,10 +1476,9 @@ pub struct AuditEmptyStageArgs {
     /// Folder with the stored Config rows of the same database
     /// (`<FileName>__part0.bin`, raw deflate, or `<FileName>__part0.txt`).
     pub rows: PathBuf,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -1986,10 +1977,9 @@ pub struct MssqlDumpExtensionArgs {
     /// one of them.
     #[arg(long, value_enum, default_value_t = MssqlExtensionImage::Auto)]
     pub image: MssqlExtensionImage,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -2080,10 +2070,9 @@ pub struct MssqlLoadExtensionArgs {
     /// it (sqlcmd -C).
     #[arg(long)]
     pub sqlcmd_trust_cert: bool,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -2563,10 +2552,9 @@ pub struct MssqlApplySourceChangeArgs {
     pub dry_run: bool,
     #[arg(long)]
     pub allow_non_lab: bool,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -2627,10 +2615,9 @@ pub struct MssqlAuditSourceParityArgs {
     /// Optional maximum number of staged XML objects per SQL batch.
     #[arg(long)]
     pub batch_size: Option<usize>,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"
@@ -3157,10 +3144,9 @@ pub struct MssqlStageSourceObjectsArgs {
     /// Optional maximum number of staged XML objects per SQL batch.
     #[arg(long)]
     pub batch_size: Option<usize>,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = crate::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = crate::platform::parse_flag,
         conflicts_with = "source_version"

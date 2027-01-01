@@ -344,11 +344,19 @@ pub fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> 
         });
     }
     let children = inline_children(&object, &full_name);
+    // Built-in member and parent fields have headers but no XML declarations.
+    let unnamed_children = if kind == schema::DIMENSION_TABLE_KIND {
+        dimension_table_builtin_field_ids_from_row(row)?.to_vec()
+    } else {
+        Vec::new()
+    };
     Ok(ObjectNames {
         type_definition: None,
         uuid: head.uuid,
         full_name,
         children,
+        unnamed_children,
+        command_ids: ObjectNames::command_ids(&object),
         types,
         string_types: Vec::new(),
     })
@@ -445,7 +453,12 @@ fn appended_table_field(before: &Brace, after: &Brace, table: &str) -> Result<Op
         return Ok(None);
     }
 
-    let members = inline_children(&decode_db_object_names(after, new.spec)?, table);
+    // This comparison covers only the field collection, never inline commands.
+    let mut object = decode_db_object_names(after, new.spec)?;
+    object
+        .children
+        .retain(|child| child.kind == ObjectKind::ExternalDataSourceField);
+    let members = inline_children(&object, table);
     anyhow::ensure!(
         members.len() == next.len(),
         "EDS Table field census differs"
@@ -566,19 +579,11 @@ pub fn dimension_table_builtin_field_ids_from_row(stored: &Brace) -> Result<[Str
     ])
 }
 
-// The column namespace excludes commands, even when stored inline.
+// Include every inline collection decoded by the owner schema.
 fn inline_children(object: &IrObject, full_name: &str) -> Vec<(String, String)> {
     object
         .children
         .iter()
-        .filter(|child| {
-            matches!(
-                child.kind,
-                ObjectKind::ExternalDataSourceField
-                    | ObjectKind::ExternalDataSourceCubeDimension
-                    | ObjectKind::ExternalDataSourceCubeResource
-            )
-        })
         .map(|child| {
             (
                 format!("{full_name}.{}.{}", child.kind.xml_name(), child.name()),

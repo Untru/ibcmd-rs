@@ -84,6 +84,51 @@ fn empty_language(item: &XmlElement, inherited: &BTreeMap<String, String>) -> bo
         })
 }
 
+/// One flag per standard section synonym item, in descriptor order. The
+/// descriptor compiler needs the original namespaces and attributes to prove
+/// which unlocalized entries it may omit from the stored record.
+pub fn unlocalized_standard_synonyms(source: &[u8], kind: &str) -> Option<Vec<bool>> {
+    let document = XmlReader::from_slice(source).ok()?;
+    let root = document.root();
+    let ns = namespaces(root, &BTreeMap::new());
+    if !named(root, &ns, MD, "MetaDataObject") {
+        return None;
+    }
+    let mut parents = vec![(root, ns)];
+    for (uri, local) in [
+        (MD, kind),
+        (MD, "Properties"),
+        (MD, "StandardTabularSections"),
+        (XR, "StandardTabularSection"),
+        (XR, "Synonym"),
+    ] {
+        let mut next = Vec::new();
+        for (parent, ns) in parents {
+            for child in parent.children() {
+                if let XmlNode::Element(element) = child
+                    && element.name().local() == local
+                {
+                    let scope = namespaces(element, &ns);
+                    if !named(element, &scope, uri, local) {
+                        return None;
+                    }
+                    next.push((element, scope));
+                }
+            }
+        }
+        parents = next;
+    }
+    let mut items = Vec::new();
+    for (synonym, ns) in parents {
+        for child in synonym.children() {
+            if let XmlNode::Element(item) = child {
+                items.push(empty_language(item, &ns));
+            }
+        }
+    }
+    Some(items)
+}
+
 fn rewrite(element: &XmlElement, changed: &mut bool) -> XmlElement {
     struct Frame<'a> {
         source: &'a XmlElement,

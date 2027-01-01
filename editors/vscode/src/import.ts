@@ -157,9 +157,12 @@ export async function runImport(
       `Unresolved references: ${prepared.preflight.missingReferences.map((m: any) => m.reference).join(", ")}`,
     );
   const files: string[] = prepared.preflight.files;
+  const advice =
+    prepared.preflight.warning ??
+    "Изменения останутся в CONFIGSAVE до применения.";
   if (
     !(await ui.confirm(
-      `Загрузить в базу «${request.infobase}» из ${request.sourceDir}: ${files.length} файлов?\n${files.slice(0, 12).join("\n")}\nИзменения останутся в CONFIGSAVE до применения.`,
+      `Загрузить в базу "${request.infobase}" из ${request.sourceDir}: ${files.length} файлов?\n${files.slice(0, 12).join("\n")}\n${advice}`,
     ))
   )
     return;

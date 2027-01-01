@@ -63,6 +63,8 @@ pub struct MssqlExtensionLoadReport {
     /// export of their active image, so nothing was staged for them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchanged_extensions: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unchanged_warnings: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,6 +86,8 @@ pub struct MssqlExtensionLoadEntry {
     /// Whole-tree load: the objects compiled, as source prefixes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub compiled_objects: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,6 +117,7 @@ struct PreparedLoad {
     selection: &'static str,
     changed_files: Vec<String>,
     compiled_objects: Vec<String>,
+    warnings: Vec<String>,
 }
 
 /// Read-only precheck for callers that stage and publish in one command.
@@ -147,6 +152,28 @@ pub fn require_publishable_extension_registry(args: &MssqlLoadExtensionArgs) -> 
                 extension.name
             )
         })?;
+    }
+    Ok(())
+}
+
+fn record_unchanged(
+    name: &str,
+    all_extensions: bool,
+    warnings: Vec<String>,
+    unchanged_warnings: &mut BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    if !all_extensions {
+        let mut message = format!(
+            "the tree of extension {name:?} has no changes against its active image; nothing to load"
+        );
+        for warning in warnings {
+            use std::fmt::Write as _;
+            write!(message, "\n[WARN] {name}: {warning}")?;
+        }
+        bail!(message);
+    }
+    if !warnings.is_empty() {
+        unchanged_warnings.insert(name.to_owned(), warnings);
     }
     Ok(())
 }
@@ -227,6 +254,7 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
     // tree has already failed validation.
     let mut prepared = Vec::with_capacity(selected.len());
     let mut unchanged = Vec::<String>::new();
+    let mut unchanged_warnings = BTreeMap::new();
     for extension in selected {
         let input_dir = if args.all_extensions {
             args.input_dir.join(&extension.name)
@@ -275,13 +303,14 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
                 selection: "bounded",
                 changed_files: Vec::new(),
                 compiled_objects: Vec::new(),
+                warnings: Vec::new(),
             });
             continue;
         }
         // The whole tree, or a selection of more than module bodies: compared
         // with the export of the active image, only the objects of changed
         // files are compiled.
-        let Some(edit) = crate::mssql_extension_tree_load::compile_tree_edit_for_restructure(
+        let compilation = crate::mssql_extension_tree_load::compile_tree_edit_for_restructure(
             &sql,
             &args.database,
             args.source_version,
@@ -289,18 +318,16 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             &active,
             &args.path_prefix,
         )
-        .with_context(|| format!("failed to load the tree of extension {:?}", extension.name))?
-        else {
-            // The tree is the export of the active image: nothing to stage.
-            if args.all_extensions {
-                unchanged.push(extension.name.clone());
-                continue;
-            }
-            bail!(
-                "the tree of extension {:?} has no changes against its active image; nothing to \
-                 load",
-                extension.name
-            );
+        .with_context(|| format!("failed to load the tree of extension {:?}", extension.name))?;
+        let Some(edit) = compilation.edit else {
+            record_unchanged(
+                &extension.name,
+                args.all_extensions,
+                compilation.warnings,
+                &mut unchanged_warnings,
+            )?;
+            unchanged.push(extension.name.clone());
+            continue;
         };
         let plan = prepare_extension_stage(
             extension.physical_registry_id,
@@ -352,6 +379,7 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             selection: "tree",
             changed_files: edit.changed_files,
             compiled_objects: edit.compiled_objects,
+            warnings: compilation.warnings,
         });
     }
 
@@ -406,6 +434,7 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
             selection: item.selection,
             changed_files: item.changed_files,
             compiled_objects: item.compiled_objects,
+            warnings: item.warnings,
         });
     }
     Ok(MssqlExtensionLoadReport {
@@ -422,6 +451,7 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
         executed: !args.dry_run,
         extensions: reports,
         unchanged_extensions: unchanged,
+        unchanged_warnings,
     })
 }
 
@@ -1634,6 +1664,21 @@ fn resolve_password(args: &MssqlLoadExtensionArgs) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_extension_warns_in_single_and_all_modes() -> Result<()> {
+        let mut warnings = BTreeMap::new();
+        let message = "CommonForms/F/Ext/Form.xml: Сохранён тип вызова After";
+        let error =
+            record_unchanged("Sample", false, vec![message.into()], &mut warnings).unwrap_err();
+        assert!(error.to_string().contains("no changes"));
+        assert!(error.to_string().contains(message));
+        record_unchanged("Sample", true, vec![message.into()], &mut warnings)?;
+        record_unchanged("Other", true, vec![], &mut warnings)?;
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings["Sample"], [message]);
+        Ok(())
+    }
 
     #[test]
     fn exact_2342_extension_publication_requires_online() {

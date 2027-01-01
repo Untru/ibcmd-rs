@@ -23,6 +23,23 @@ impl FormEventCollectionSchema {
     const TAIL_WIDTH: usize = 3;
     const EXTRA_WIDTH: usize = 2;
     pub fn native(fields: &[&str], call_types: usize) -> Option<Self> {
+        Self::parse_native(fields, call_types, false)
+    }
+
+    /// A previously stored collection can also have a later binding with
+    /// code 3. Initial publication still requires the native layout.
+    pub fn stored(fields: &[&str], call_types: usize) -> Option<Self> {
+        Self::parse_native(fields, call_types, true)
+    }
+
+    /// An unbound later event still occupies a complete handler/code pair. A
+    /// pair without a code is damage: skipping it would hide a live handler.
+    pub fn empty_later_handler(field: &str, code: &str) -> bool {
+        field.trim() == r#""""# && code.trim().parse::<u8>().is_ok()
+    }
+
+    fn parse_native(fields: &[&str], call_types: usize, stored: bool) -> Option<Self> {
+        let later_types = call_types.min(Self::CHANGE_AND_VALIDATE + usize::from(stored));
         let n = fields.get(Self::COUNT)?.trim().parse::<usize>().ok()?;
         let head_end = Self::FIRST.checked_add(n.checked_mul(Self::HEAD_WIDTH)?)?;
         let mut at = head_end.checked_add(Self::NATIVE_SECTION_HEADER)?;
@@ -49,7 +66,7 @@ impl FormEventCollectionSchema {
             at = at.checked_add(Self::TAIL_WIDTH)?;
             let end = at.checked_add(count.checked_mul(Self::EXTRA_WIDTH)?)?;
             let change_and_validate = primary == Self::CHANGE_AND_VALIDATE;
-            if end > fields.len() || (change_and_validate && count > 1) {
+            if end > fields.len() {
                 return None;
             }
             bindings.push(FormEventHandlerSlots {
@@ -58,12 +75,16 @@ impl FormEventCollectionSchema {
                 code,
                 first: true,
             });
+            let later_start = bindings.len();
             while at < end {
                 let code = at.checked_add(1)?;
+                if stored && Self::empty_later_handler(fields[at], fields[code]) {
+                    at += Self::EXTRA_WIDTH;
+                    continue;
+                }
                 let later = fields.get(code)?.trim().parse::<usize>().ok()?;
-                if later >= call_types
-                    || later >= Self::CHANGE_AND_VALIDATE
-                    || (change_and_validate && later != 1)
+                if later >= later_types
+                    || (change_and_validate && (later != 1 || bindings.len() > later_start))
                 {
                     return None;
                 }
@@ -213,5 +234,47 @@ fn initial_admission_checks_later_event_call_types() {
     ];
     assert!(FormEventCollectionSchema::native(&record, 4).is_some());
     record[9] = "3";
+    assert!(FormEventCollectionSchema::stored(&record, 4).is_some());
     assert!(FormEventCollectionSchema::native(&record, 4).is_none());
+}
+
+#[test]
+fn only_a_stored_cleared_pair_can_follow_change_and_validate_with_code_zero() {
+    let mut record = [
+        "1",
+        "event",
+        r#""Keep""#,
+        "1",
+        "0",
+        "event",
+        "3",
+        "2",
+        r#""""#,
+        "0",
+    ];
+    assert!(FormEventCollectionSchema::stored(&record, 4).is_some());
+    assert!(FormEventCollectionSchema::native(&record, 4).is_none());
+    record[8] = r#""Named""#;
+    assert!(FormEventCollectionSchema::stored(&record, 4).is_none());
+}
+
+#[test]
+fn stored_empty_handlers_consume_pairs_without_using_a_live_slot() {
+    let mut record = [
+        "1", "event", "A", "1", "0", "event", "3", "3", r#""""#, "2", "B", "1",
+    ];
+    assert_eq!(
+        FormEventCollectionSchema::stored(&record, 4)
+            .unwrap()
+            .bindings()
+            .len(),
+        2
+    );
+    assert!(FormEventCollectionSchema::native(&record, 4).is_none());
+    assert!(FormEventCollectionSchema::stored(&record[..11], 4).is_none());
+    record[9] = r#""D""#;
+    assert!(FormEventCollectionSchema::stored(&record, 4).is_none());
+    record[8] = "C";
+    record[9] = "1";
+    assert!(FormEventCollectionSchema::stored(&record, 4).is_none());
 }

@@ -21,11 +21,12 @@ pub use crate::stored_objects::dump_config;
 pub(crate) use ibcmd_dump::mssql_dump::extract_form_body_xml;
 
 pub(crate) use ibcmd_dump::mssql_dump::{
-    ConfigTable, DumpHooks, FileDbReadScope, FileInfobaseConfig, FileSink, NativeInventoryReuse,
-    PostgresExtensionPropertyWriter, PostgresExtensionStageScope, StagedRow, StateBase,
-    StateExportReport, StoredActivationRows, active_config_bodies, active_generation_history,
-    constant_row_always_used, dump_config_with, dump_config_with_descriptor_validation,
-    dump_config_with_selected_validation, dump_config_with_sql, dynamic_generation_aliases,
+    ConfigTable, DumpHooks, FileDbReadScope, FileInfobaseConfig, FileSink, FullCfExportRequired,
+    NativeInventoryReuse, PostgresExtensionPropertyWriter, PostgresExtensionStageScope, StagedRow,
+    StateBase, StateExportReport, StoredActivationRows, active_config_bodies,
+    active_generation_history, constant_row_always_used, dump_config_with,
+    dump_config_with_descriptor_validation, dump_config_with_selected_validation,
+    dump_config_with_sql, dynamic_generation_aliases, export_cf_update_to_source,
     export_staged_state, export_verified_cf_archive_to_source,
     export_verified_ordinary_cf_entries_to_source, extract_form_body_xml_strict,
     extract_inflated_moxel_spreadsheet_xml_with_line_trace, extract_moxel_spreadsheet_xml,
@@ -38,9 +39,9 @@ pub(crate) use ibcmd_dump::mssql_dump::{
     read_config_dump_info_with_sql, rewrite_help_links, role_rights_xml_from_blob,
     root_family_folder, trace_form_body_with_context,
     try_extract_moxel_spreadsheet_xml_with_generated_types, unpack_form_body_module_text,
-    validate_effective_inventory, validate_ordinary_inventory, with_database_table,
-    with_file_db_table, with_main_database_table, with_memory_rows_table, with_rows_dir_table,
-    write_source_xml_file,
+    validate_cf_inventory, validate_effective_inventory, validate_ordinary_inventory,
+    with_database_table, with_file_db_table, with_main_database_table, with_memory_rows_table,
+    with_rows_dir_table, write_source_xml_file,
 };
 
 // The exporter's crate-visible re-exports of other crates' items, from their
@@ -52,7 +53,7 @@ pub(crate) use ibcmd_form_body::form_body::{
 };
 pub(crate) use ibcmd_form_body::normalize_data_composition_schema_template_documents_with_profiles;
 pub(crate) use ibcmd_form_writer::form::load_8_5_1::{
-    down_convert_xml_2_21_form, is_xml_2_21_form, up_convert_primitives_8_5_1_in_place,
+    down_convert_xml_2_21_form, up_convert_primitives_8_5_1_in_place, writes_8_5_layout,
 };
 pub(crate) use ibcmd_moxel::{
     MoxelLineTraceEvent, MoxelLineTraceSink, up_convert_chart_records_8_5_1,
@@ -91,18 +92,9 @@ pub mod incremental {
     pub use ibcmd_dump::mssql_dump::incremental::*;
 
     pub(crate) use ibcmd_dump::mssql_dump::incremental::{
-        DumpInfo, NativeFullExportRequired, Ownership, prepare_output_dir,
+        CONFIG_DUMP_INFO, DumpInfo, NativeFullExportRequired, Ownership, SyncPublication,
+        prepare_output_dir,
     };
-    // Read by the root's `infobase` tests; outside tests it still hides the
-    // widened item from the glob.
-    #[cfg_attr(
-        not(test),
-        expect(
-            unused_imports,
-            reason = "the re-export hides a widened item from the public glob"
-        )
-    )]
-    pub(crate) use ibcmd_dump::mssql_dump::incremental::CONFIG_DUMP_INFO;
     // The root reads it only through `DumpInfo::entries`; it still hides the
     // widened type from the glob.
     #[expect(

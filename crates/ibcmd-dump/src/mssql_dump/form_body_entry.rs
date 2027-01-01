@@ -91,6 +91,7 @@ pub fn trace_form_body_with_context(
     information_register_field_refs: &InformationRegisterFieldReferenceIndex,
     information_register_master_dimensions: &Arc<InformationRegisterMasterDimensionIndex>,
     form_owner_reference: Option<&str>,
+    header_revision: Option<ibcmd_format_schema::md_object::MdHeaderRevision>,
     trace_sink: &dyn FormItemTraceSink,
 ) -> Option<()> {
     let type_index_collisions = BTreeSet::new();
@@ -105,6 +106,7 @@ pub fn trace_form_body_with_context(
         form_owner_reference,
         active_form_extension_export(),
     )
+    .with_stored_header_revision(header_revision)
     .with_trace_sink(trace_sink);
     extract_form_body_xml_from_body_timed(body, &context, None).map(|_| ())
 }
@@ -139,7 +141,8 @@ pub(crate) fn render_form_body_xml_offline(
         &context.information_register_master_dimensions,
         owner,
         active_form_extension_export(),
-    );
+    )
+    .with_stored_header_revision(context.form_header_revisions.get(form_uuid).copied());
     extract_form_body_xml_from_body_timed(body, &parse_context, None)
 }
 

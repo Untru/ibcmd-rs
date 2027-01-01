@@ -224,11 +224,11 @@ pub(super) fn build(
     }
 
     let root = tree.root;
-    let walked = source_listing::walk(root);
+    let walked = source_listing::walk(root)?;
     let descriptor_paths = descriptor_xmls_of(root, &walked.files);
     let files = read_descriptor_xmls(&descriptor_paths)?;
     let version = tree.version;
-    let context = EmptyStageContext::for_patch(root, version, &files, walked.listing)?;
+    let mut context = EmptyStageContext::for_patch(root, version, &files, walked.listing)?;
     drop(files);
 
     // Descriptors of objects the target holds: the compiler's row is used when
@@ -239,6 +239,9 @@ pub(super) fn build(
         .iter()
         .map(|(_, relative)| at(root, relative))
         .collect::<Vec<_>>();
+    context
+        .existing_descriptors
+        .extend(paths.iter().chain(rebuild).cloned());
     let compiled = map_heaviest_first(root, &paths, |path| compile_descriptor_row(&context, path))?;
     for ((id, relative), compiled) in plan.changed.iter().zip(compiled) {
         let patch_roster = plan.roster_change.as_ref() == Some(id);

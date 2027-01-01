@@ -19,6 +19,10 @@ use crate::basic_db_object::{
     CHOICE_HISTORY_ON_INPUT_FIELD, F_CHOICE_HISTORY_ON_INPUT, F_DATA_HISTORY, USE_DONT_USE_VALUES,
     bool_field, enum_field, localized_field, ref_field,
 };
+use crate::basic_register::{
+    BINARY_DATA_STORAGE_LOCATION_USE_FIELD, F_BINARY_DATA_STORAGE_LOCATION_USE,
+    F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD, STORAGE_LOCATION_REFERENCE,
+};
 use crate::md_object::{
     ClassSchema, F_COMMENT, F_EXTENDED_OBJECT, F_NAME, F_OBJECT_BELONGING, F_SYNONYM, MdClass,
 };
@@ -526,6 +530,8 @@ const CATALOG_ATTRIBUTE_XML_ORDER: &[FieldId] = &[
     F_INDEXING,
     F_FULL_TEXT_SEARCH,
     F_DATA_HISTORY,
+    F_BINARY_DATA_STORAGE_LOCATION_USE,
+    F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
 ];
 
 const DOCUMENT_ATTRIBUTE_XML_ORDER: &[FieldId] = &[
@@ -844,7 +850,11 @@ pub const CATALOG_ATTRIBUTE: ClassSchema = ClassSchema {
     ],
     is_abstract: false,
     header: None,
-    fields: CONCRETE_DB_ATTRIBUTE_OWN_FIELDS,
+    fields: &[
+        CHOICE_HISTORY_ON_INPUT_FIELD,
+        BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
+        STORAGE_LOCATION_REFERENCE,
+    ],
     transient: &[],
     produced_types: &[],
     inline_children: &[],
@@ -1069,7 +1079,7 @@ pub fn attribute_body_revision(tag: &str, arity: usize) -> Option<&'static Revis
 // Wire wrapper revisions (declarative historical & modern decoding)
 // ---------------------------------------------------------------------------
 
-/// `CatalogAttribute` wrapper `{6, body, indexing, use, fts, data_history, 0, {1,<nil>}}`
+/// `CatalogAttribute` wrapper `{6, body, indexing, use, fts, data_history, storage_use, {1,uuid}}`
 /// (8.3.27+) and historical `{5,...}` / `{4,...}` (6 slots) and `{3,...}` (5 slots,
 /// omitted `DataHistory` defaults to `Use`).
 const CATALOG_ATTR_REV_6_SLOTS: &[SlotAccounting] = &[
@@ -1079,8 +1089,8 @@ const CATALOG_ATTR_REV_6_SLOTS: &[SlotAccounting] = &[
     SlotAccounting::Field(F_USE),
     SlotAccounting::Field(F_FULL_TEXT_SEARCH),
     SlotAccounting::Field(F_DATA_HISTORY),
-    SlotAccounting::ConstDefault("0"),
-    SlotAccounting::ConstDefault("{1,00000000-0000-0000-0000-000000000000}"),
+    SlotAccounting::Field(F_BINARY_DATA_STORAGE_LOCATION_USE),
+    SlotAccounting::Field(F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD),
 ];
 
 const CATALOG_ATTR_REV_5_SLOTS: &[SlotAccounting] = &[
@@ -1257,13 +1267,25 @@ pub const PLAIN_ATTR_3_2_REVISIONS: &[RevisionSpec] = &[
     },
 ];
 
+// Chart attributes share the catalog prefix, but both tail slots are reserved.
+const CCT_ATTR_REV_3_SLOTS: &[SlotAccounting] = &[
+    SlotAccounting::RevisionTag,
+    SlotAccounting::IgnoredWithoutOutput,
+    SlotAccounting::Field(F_INDEXING),
+    SlotAccounting::Field(F_USE),
+    SlotAccounting::Field(F_FULL_TEXT_SEARCH),
+    SlotAccounting::Field(F_DATA_HISTORY),
+    SlotAccounting::ConstDefault("0"),
+    SlotAccounting::ConstDefault("{1,00000000-0000-0000-0000-000000000000}"),
+];
+
 /// Hierarchical DB attribute wrapper with modern tag `"3"`, legacy `"2"`, historical `"1"`
 /// (`ChartOfCharacteristicTypesAttribute`).
 pub const HIERARCHICAL_ATTR_3_2_REVISIONS: &[RevisionSpec] = &[
     RevisionSpec {
         revision_tag: "3",
         arity: 8,
-        slots: CATALOG_ATTR_REV_6_SLOTS,
+        slots: CCT_ATTR_REV_3_SLOTS,
     },
     RevisionSpec {
         revision_tag: "2",

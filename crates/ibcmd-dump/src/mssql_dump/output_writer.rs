@@ -27,12 +27,13 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 
+use super::incremental::{CONFIG_DUMP_INFO, SyncPublication};
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
 /// Writer threads when `IBCMD_RS_OUTPUT_WRITERS` does not say.
@@ -150,7 +151,7 @@ pub(crate) struct OutputWriteStats {
     pub(crate) busy_ms: u64,
     /// Time the converting workers waited for room in the queue.
     pub(crate) wait_ms: u64,
-    /// Wall time [`OutputWriter::finish`] waited for the queue to drain.
+    /// Wall time spent draining the queue, including the inventory barrier.
     pub(crate) drain_ms: u64,
 }
 
@@ -159,9 +160,77 @@ struct Queue {
     jobs: usize,
 }
 
+/// Keep converted files on the destination volume until the last batch
+/// and the inventory have succeeded. Only the paths accumulate in memory.
+struct Staging {
+    dir: PathBuf,
+    preserve_identical: bool,
+    files: Mutex<Vec<(PathBuf, PathBuf)>>,
+    folders: Mutex<HashSet<PathBuf>>,
+}
+
+impl Staging {
+    fn new(root: &Path, preserve_identical: bool) -> Result<Self> {
+        let dir = root.join(format!(".ibcmd-sync-{}", uuid::Uuid::new_v4()));
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        builder.create(&dir)?;
+        Ok(Self {
+            dir,
+            preserve_identical,
+            files: Mutex::default(),
+            folders: Mutex::default(),
+        })
+    }
+
+    fn folder(&self, path: &Path) {
+        self.folders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(path.to_owned());
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
+        if self.preserve_identical && path.file_name().is_none_or(|name| name != CONFIG_DUMP_INFO) {
+            match fs::read(path) {
+                Ok(old) if old == bytes => return Ok(false),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to read {}", path.display()));
+                }
+            }
+        }
+        if let Some(parent) = path.parent() {
+            self.folder(parent);
+        }
+        let file = self.dir.join(uuid::Uuid::new_v4().to_string());
+        fs::write(&file, bytes).with_context(|| format!("failed to stage {}", path.display()))?;
+        self.files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((file, path.to_owned()));
+        Ok(true)
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 struct Shared {
     /// Set: the files go here and folders are not created.
     sink: Option<Arc<dyn FileSink>>,
+    staging: OnceLock<Staging>,
     queue: Mutex<Queue>,
     room: Condvar,
     max_bytes: usize,
@@ -172,7 +241,7 @@ struct Shared {
     /// most files share theirs with others.
     folders: Mutex<HashSet<PathBuf>>,
     /// The paths written, when asked for ([`OutputWriter::recording_written`]):
-    /// an export with `--sync` keeps what it wrote and removes the rest.
+    /// cleanup excludes every output, including identical files.
     written: Mutex<Option<Vec<PathBuf>>>,
     files: AtomicU64,
     bytes: AtomicU64,
@@ -280,11 +349,24 @@ impl Shared {
                 if let Some(sink) = &self.sink {
                     sink.accept(path, bytes)?;
                 } else {
-                    if let Some(parent) = path.parent() {
-                        self.ensure_folder(parent)?;
-                    }
-                    fs::write(path, bytes)
+                    let changed = if let Some(stage) = self.staging.get() {
+                        stage.write(path, bytes)?
+                    } else {
+                        if let Some(parent) = path.parent() {
+                            self.ensure_folder(parent)?;
+                        }
+                        if path
+                            .file_name()
+                            .is_some_and(|name| name == CONFIG_DUMP_INFO)
+                        {
+                            publish_inventory(path, bytes)
+                        } else {
+                            fs::write(path, bytes)
+                        }
                         .with_context(|| format!("failed to write {}", path.display()))?;
+                        true
+                    };
+                    // Identical files are still outputs for sync cleanup.
                     if let Some(written) = self
                         .written
                         .lock()
@@ -293,6 +375,9 @@ impl Shared {
                     {
                         written.push(path.clone());
                     }
+                    if !changed {
+                        return Ok(());
+                    }
                 }
                 self.files.fetch_add(1, Ordering::Relaxed);
                 self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -300,7 +385,14 @@ impl Shared {
             }
             // A sink has no folders.
             Job::CreateDir { .. } if self.sink.is_some() => Ok(()),
-            Job::CreateDir { path } => self.ensure_folder(path),
+            Job::CreateDir { path } => {
+                if let Some(stage) = self.staging.get() {
+                    stage.folder(path);
+                    Ok(())
+                } else {
+                    self.ensure_folder(path)
+                }
+            }
         }
     }
 
@@ -343,12 +435,27 @@ impl Shared {
     }
 }
 
+/// Publish complete inventory bytes or leave the destination absent.
+pub(super) fn publish_inventory(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temporary = path.with_file_name(format!(".ibcmd-inventory-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create_new(&temporary)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
 /// The export's files, written by a small pool of threads (or inline).
 pub(crate) struct OutputWriter {
     senders: Vec<Sender<Job>>,
     handles: Vec<JoinHandle<()>>,
     threads: usize,
     shared: Arc<Shared>,
+    drain_ms: u64,
 }
 
 impl OutputWriter {
@@ -414,6 +521,7 @@ impl OutputWriter {
     fn build(threads: usize, budget_bytes: usize, sink: Option<Arc<dyn FileSink>>) -> Self {
         let shared = Arc::new(Shared {
             sink,
+            staging: OnceLock::new(),
             queue: Mutex::new(Queue { bytes: 0, jobs: 0 }),
             room: Condvar::new(),
             max_bytes: budget_bytes.max(1),
@@ -477,10 +585,19 @@ impl OutputWriter {
             handles,
             threads,
             shared,
+            drain_ms: 0,
         }
     }
 
-    /// Writes `bytes` to `path`, creating its folder.
+    pub(super) fn stage(self, root: &Path, preserve_identical: bool) -> Result<Self> {
+        self.shared
+            .staging
+            .set(Staging::new(root, preserve_identical)?)
+            .map_err(|_| anyhow!("output staging already configured"))?;
+        Ok(self.recording_written())
+    }
+
+    /// Writes bytes to path, creating its folder.
     pub(crate) fn write(&self, path: impl Into<PathBuf>, bytes: impl OutputBytes) -> Result<()> {
         self.submit(Job::Write {
             path: path.into(),
@@ -572,9 +689,70 @@ impl OutputWriter {
 
     /// Waits for every queued write; the first failure, if any.
     pub(crate) fn finish(mut self) -> Result<OutputWriteStats> {
+        self.drain()?;
+        Ok(OutputWriteStats {
+            threads: self.threads as u64,
+            files: self.shared.files.load(Ordering::Relaxed),
+            bytes: self.shared.bytes.load(Ordering::Relaxed),
+            folders: self.shared.folder_count.load(Ordering::Relaxed),
+            folder_ms: self.shared.folder_ns.load(Ordering::Relaxed) / 1_000_000,
+            busy_ms: self.shared.busy_ns.load(Ordering::Relaxed) / 1_000_000,
+            wait_ms: self.shared.wait_ns.load(Ordering::Relaxed) / 1_000_000,
+            drain_ms: self.drain_ms,
+        })
+    }
+
+    /// The inventory was submitted inline after draining the data writers.
+    pub(super) fn publish(&self, mut publication: SyncPublication) -> Result<Vec<String>> {
+        let stage = self
+            .shared
+            .staging
+            .get()
+            .context("missing output staging")?;
+        let written = self
+            .shared
+            .written
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .context("missing publication output list")?;
+        let mut files = stage
+            .files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (inventory, target) = files
+            .pop()
+            .filter(|(_, path)| {
+                path.file_name()
+                    .is_some_and(|name| name == CONFIG_DUMP_INFO)
+            })
+            .context("missing staged ConfigDumpInfo.xml")?;
+        let removed = publication.publish_data(&written, |publication| {
+            crate::cancel::check()?;
+            let folders = stage
+                .folders
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for folder in folders.iter() {
+                self.shared.ensure_folder(folder)?;
+            }
+            for (file, path) in files.iter() {
+                publication.replace(file, path)?;
+            }
+            Ok(())
+        })?;
+        crate::cancel::check()?;
+        publication.replace(&inventory, &target)?;
+        publication.finish()?;
+        Ok(removed)
+    }
+
+    /// After this barrier all further writes are inline. In particular,
+    /// a failed data write cannot be overtaken by ConfigDumpInfo.xml.
+    pub(super) fn drain(&mut self) -> Result<()> {
         let started = Instant::now();
         let panicked = self.join();
-        let drain_ms = started.elapsed().as_millis() as u64;
+        self.drain_ms += started.elapsed().as_millis() as u64;
         if let Some(error) = self
             .shared
             .failure
@@ -587,16 +765,7 @@ impl OutputWriter {
         if panicked {
             return Err(anyhow!("an output writer thread panicked"));
         }
-        Ok(OutputWriteStats {
-            threads: self.threads as u64,
-            files: self.shared.files.load(Ordering::Relaxed),
-            bytes: self.shared.bytes.load(Ordering::Relaxed),
-            folders: self.shared.folder_count.load(Ordering::Relaxed),
-            folder_ms: self.shared.folder_ns.load(Ordering::Relaxed) / 1_000_000,
-            busy_ms: self.shared.busy_ns.load(Ordering::Relaxed) / 1_000_000,
-            wait_ms: self.shared.wait_ns.load(Ordering::Relaxed) / 1_000_000,
-            drain_ms,
-        })
+        Ok(())
     }
 
     /// Closes the queues and waits for the threads; whether one panicked.

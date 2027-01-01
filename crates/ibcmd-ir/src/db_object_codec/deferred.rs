@@ -14,6 +14,9 @@ pub(super) fn attribute_needs_index(kind: ValueKind, node: &Brace) -> bool {
             !matches!(node.as_list(), Some([tag]) if tag.as_str() == Some("U"))
         }
         ValueKind::DesignTimeRef { .. } => node.as_atom() != Some(NIL_UUID),
+        ValueKind::WrappedDesignTimeRef { .. } => {
+            !matches!(node.as_list(), Some([_, id]) if id.as_atom() == Some(NIL_UUID))
+        }
         ValueKind::ChoiceParameterLinks | ValueKind::LinkByType => {
             !matches!(node.as_list(), Some([_, count, ..]) if count.as_atom() == Some("0"))
         }

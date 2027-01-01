@@ -196,6 +196,14 @@ fn descriptor(rows: &BTreeMap<String, Vec<u8>>, uuid: &str) -> Result<Brace> {
         .with_context(|| format!("invalid metadata descriptor {uuid}"))
 }
 
+pub(super) fn descriptor_version(configuration: &Brace) -> Result<InfobaseConfigSourceVersion> {
+    Ok(match root::stored_shape_and_v79(configuration)? {
+        (_, true) => InfobaseConfigSourceVersion::V2_22,
+        (ConfigurationShape::V76, false) => InfobaseConfigSourceVersion::V2_21,
+        _ => InfobaseConfigSourceVersion::V2_20,
+    })
+}
+
 /// The exact declared graph, including owned form/template/subsystem and EDS
 /// descriptor rows, must be closed. Typed names validate the measured layouts;
 /// every recognized child group must have valid counts and UUIDs.
@@ -222,18 +230,14 @@ pub(super) fn descriptor_graph(
         facts.uuid == root_id,
         "configuration identity differs from root"
     );
-    let profile = if root::stored_shape(&configuration)? == ConfigurationShape::V76 {
-        "2.21"
-    } else {
-        "2.20"
-    };
+    let profile = descriptor_version(&configuration)?;
     validate_service_version_plain(
         &inflate_complete_row(
             rows.get(service::VERSION)
                 .context("no effective version row")?,
         )?,
         facts.compatibility,
-        profile,
+        profile.as_str(),
     )?;
     let mut seen = BTreeSet::from([root_id]);
     let mut pending = root::top_level_objects(&configuration)?
@@ -268,14 +272,7 @@ pub(super) fn descriptor_graph(
             pending.push((child_kind.to_owned(), child_id, Some(full_name.clone())));
         }
     }
-    Ok((
-        if root::stored_shape(&configuration)? == ConfigurationShape::V76 {
-            InfobaseConfigSourceVersion::V2_21
-        } else {
-            InfobaseConfigSourceVersion::V2_20
-        },
-        seen,
-    ))
+    Ok((profile, seen))
 }
 
 /// Root-declared CommonForms are independent objects rather than forms of
@@ -487,7 +484,7 @@ impl CheckedRows {
         args.sync = false;
         args.write_binary_rows = false;
         args.write_manifest = false;
-        let report = super::dump_config_with(
+        let report = super::dump_config_with_selected_validation(
             &args,
             DumpHooks {
                 rows_snapshot: Some(Arc::new(self.rows)),

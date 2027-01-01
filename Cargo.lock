@@ -901,9 +901,14 @@ name = "ibcmd-filedb"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "ibcmd-1c-text",
+ "ibcmd-core",
  "ibcmd-restructure",
  "libc",
+ "sha1",
  "sha2",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -934,6 +939,7 @@ version = "0.1.0"
 dependencies = [
  "ibcmd-1c-text",
  "ibcmd-1c-vocab",
+ "ibcmd-form-schema",
  "ibcmd-format-schema",
 ]
 
@@ -964,6 +970,7 @@ dependencies = [
  "ibcmd-xml",
  "quick-xml 0.38.4",
  "serde",
+ "serde_json",
  "sha2",
  "uuid",
 ]
@@ -1007,6 +1014,7 @@ dependencies = [
  "ibcmd-module-blob",
  "ibcmd-restructure",
  "ibcmd-schema",
+ "ibcmd-xml",
  "quick-xml 0.38.4",
  "serde",
  "sha2",
@@ -1168,6 +1176,7 @@ dependencies = [
  "flate2",
  "ibcmd-1c-text",
  "ibcmd-format-schema",
+ "ibcmd-platform",
  "ibcmd-schema",
  "serde",
  "uuid",
@@ -1313,6 +1322,7 @@ name = "ibcmd-xml"
 version = "0.1.0"
 dependencies = [
  "ibcmd-core",
+ "ibcmd-form-schema",
  "ibcmd-schema",
  "quick-xml 0.38.4",
  "renamore",
