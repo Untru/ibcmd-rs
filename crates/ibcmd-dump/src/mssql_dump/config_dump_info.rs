@@ -683,21 +683,21 @@ fn without_unstored_nil_versions(
     inventory_entries(versions, file_names).0
 }
 
-/// Return the object entries and whether any unstored object was omitted.
+/// Return the object entries and the first unstored object omitted.
 /// A stored deletion marker belongs to the service rows, like the optional
 /// marker in `manifest_names`. A real stamp still requires a physical row.
 fn inventory_entries(
     mut versions: Vec<ConfigVersionEntry>,
     file_names: &BTreeSet<String>,
-) -> (Vec<ConfigVersionEntry>, bool) {
+) -> (Vec<ConfigVersionEntry>, Option<String>) {
     let nil = config_version(Uuid::nil());
-    let mut omitted = false;
+    let mut omitted = None;
     versions.retain(|entry| {
         if entry.id == OPTIONAL_SERVICE_NAME {
             return entry.version != nil && !file_names.contains(&entry.id);
         }
         if entry.version == nil && !file_names.contains(&entry.id) {
-            omitted = true;
+            omitted.get_or_insert_with(|| entry.id.clone());
             return false;
         }
         true
@@ -792,7 +792,20 @@ pub fn validate_ordinary_inventory(blob: &[u8], names: &BTreeSet<String>) -> Res
 /// The result says whether the inventory also proves absence.
 #[doc(hidden)]
 pub fn validate_cf_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<bool> {
-    check_reference_inventory(Some(blob), names, VersionsBlobOrigin::CfStorageImage, true)
+    check_reference_inventory(
+        Some(blob),
+        names,
+        VersionsBlobOrigin::CfStorageImage,
+        InventoryRequirement::Exact,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InventoryRequirement {
+    AllowExtraRows,
+    Exact,
+    // Even an unstored nil-stamped object can change which files sync removes.
+    Incremental,
 }
 
 /// A missing row with a real stamp invalidates the snapshot. An unstored
@@ -801,8 +814,9 @@ pub(super) fn check_reference_inventory(
     versions_blob: Option<&[u8]>,
     names: &BTreeSet<String>,
     origin: VersionsBlobOrigin,
-    require_exact: bool,
+    requirement: InventoryRequirement,
 ) -> Result<bool> {
+    let require_exact = requirement != InventoryRequirement::AllowExtraRows;
     let Some(blob) = versions_blob else {
         if require_exact || names.contains(STAGE_INVENTORY_ROW) {
             bail!("full Config export has no versions row");
@@ -813,7 +827,14 @@ pub(super) fn check_reference_inventory(
     let (_, versions) = complete_main_versions(blob)?;
     let (versions, omitted) = inventory_entries(versions, names);
     let exact = compare_versions_inventory(&versions, names, origin, require_exact)?;
-    Ok(exact && !omitted)
+    if requirement == InventoryRequirement::Incremental
+        && let Some(id) = &omitted
+    {
+        bail!(
+            "incremental export requires a verified Config inventory: missing nil-stamped row {id}"
+        );
+    }
+    Ok(exact && omitted.is_none())
 }
 
 fn validate_versions_inventory(
@@ -1570,8 +1591,23 @@ mod tests {
         assert!(validate_cf_inventory(&marker, &names).unwrap());
         let body = stamped_versions_row(&["deleted", "object.0"], &nil);
         assert!(!validate_cf_inventory(&body, &names).unwrap());
+        let incremental = |names: &BTreeSet<String>| {
+            check_reference_inventory(
+                Some(&body),
+                names,
+                VersionsBlobOrigin::MssqlConfigTable,
+                InventoryRequirement::Incremental,
+            )
+        };
+        assert!(
+            incremental(&names)
+                .unwrap_err()
+                .to_string()
+                .contains("object.0")
+        );
         names.insert("object.0".into());
         assert!(validate_cf_inventory(&body, &names).unwrap());
+        assert!(incremental(&names).unwrap());
     }
 
     #[test]
@@ -1589,8 +1625,13 @@ mod tests {
                 required,
             )
         };
-        assert!(!check(false).unwrap());
-        assert!(check(true).unwrap_err().to_string().contains("extra.0"));
+        assert!(!check(InventoryRequirement::AllowExtraRows).unwrap());
+        assert!(
+            check(InventoryRequirement::Exact)
+                .unwrap_err()
+                .to_string()
+                .contains("extra.0")
+        );
     }
 
     #[test]

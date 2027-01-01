@@ -965,6 +965,42 @@ fn sync_accepts_an_empty_existing_directory() {
     assert_eq!(tree(&out), tree(&fixture().join("tiny-xml")));
 }
 
+// Re-publish the fixture's real inventory, then stop before removing the
+// backup. The next native invocation has no version changes to process.
+fn stop_after_inventory_rename(out: &Path) {
+    use ibcmd_dump::mssql_dump::incremental::{CONFIG_DUMP_INFO, SyncPublication};
+
+    let info = out.join(CONFIG_DUMP_INFO);
+    let inventory = fs::read(&info).unwrap();
+    let old = br#"<ConfigDumpInfo format="Hierarchical" version="2.20"><ConfigVersions/></ConfigDumpInfo>"#;
+    assert_ne!(inventory, old);
+    fs::write(&info, old).unwrap();
+    let mut publication = SyncPublication::prepare(out, true, &Default::default()).unwrap();
+    let staged = out.join("staged.xml");
+    let descriptor = out.join("Configuration.xml");
+    fs::copy(&descriptor, &staged).unwrap();
+    publication.replace(&staged, &descriptor).unwrap();
+    fs::write(&staged, inventory).unwrap();
+    publication.replace(&staged, &info).unwrap();
+    drop(publication);
+    assert!(out.join(".ibcmd-sync-pending.json").is_file());
+}
+
+#[test]
+fn unchanged_sync_finishes_an_interrupted_inventory_publication() {
+    let (root, db) = lab("sync-after-inventory");
+    let out = root.join("tree");
+    ok(&run(&db, &[], &[out.clone().into_os_string()]));
+    let expected = tree(&out);
+    stop_after_inventory_rename(&out);
+    ok(&run(
+        &db,
+        &[],
+        &["--sync".into(), out.clone().into_os_string()],
+    ));
+    assert_eq!(tree(&out), expected);
+}
+
 #[test]
 fn sync_retries_a_withdrawn_inventory_and_keeps_foreign_files() {
     use ibcmd_dump::mssql_dump::incremental::SyncPublication;
@@ -2931,6 +2967,7 @@ fn extension_export_info_status_objects_and_base_sync_match_native_8327_hashes()
         &[sync_dir.as_os_str().to_owned()],
     );
     ok(&sync_noop);
+    stop_after_inventory_rename(&sync_dir);
     // A local edit alone does not change the extension inventory.
     let descriptor = sync_dir.join("Configuration.xml");
     fs::write(&descriptor, b"local edit").unwrap();
@@ -2939,6 +2976,7 @@ fn extension_export_info_status_objects_and_base_sync_match_native_8327_hashes()
         &["--extension", ext, "--sync"],
         &[sync_dir.as_os_str().to_owned()],
     ));
+    assert!(!sync_dir.join(".ibcmd-sync-pending.json").exists());
     assert_eq!(fs::read(&descriptor).unwrap(), b"local edit");
     let sync_update = run_ext(
         &mixed_db,

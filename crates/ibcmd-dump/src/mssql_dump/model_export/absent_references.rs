@@ -1155,27 +1155,41 @@ fn staged_descriptors_and_cf_subsets_cannot_rule_out_an_unchanged_body() -> Resu
         assert_wrong_owner(error, Kind::Catalog);
 
         let base = snapshot(&[predefined_body(version, GONE)?])?;
-        // The same body resolves the constant when present. When the list
-        // changes, the unchanged constant also needs to be rendered again.
         let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(b"// edited\r\n", None)?;
-        for suffix in ["0", "1c"] {
+        let update = |lists: &Snapshot, suffix: &str, scratch: &Path| {
             let changed = BTreeSet::from([format!("{OTHER}.{suffix}")]);
             let entries = descriptors
                 .iter()
-                .chain(&base)
+                .chain(lists)
                 .map(|(id, bytes)| (id.clone(), bytes.as_ref().clone()))
                 .chain([(format!("{OTHER}.0"), module.blob.clone())])
                 .collect();
-            let scratch = out.join("partial");
-            let error =
-                export_cf_update_to_source("storage:cf-cli", entries, &changed, &scratch, version)
-                    .expect_err("both cases need the complete archive");
-            assert!(error.is::<FullCfExportRequired>(), "{error:#}");
-            if suffix == "0" {
-                assert_wrong_owner(error, Kind::Catalog);
-            }
-            assert!(!scratch.join("Constants/Flag.xml").exists());
-        }
+            export_cf_update_to_source("storage:cf-cli", entries, &changed, scratch, version)
+        };
+        let flag = "Constants/Flag.xml";
+        let partial = out.join("partial");
+        let error = update(&Snapshot::new(), "0", &partial)
+            .expect_err("a module edit cannot prove an omitted list empty");
+        assert!(error.is::<FullCfExportRequired>(), "{error:#}");
+        assert_wrong_owner(error, Kind::Catalog);
+        assert!(!partial.join(flag).exists());
+
+        // A retained list supplies positive names even in a partial render.
+        let retained = out.join("retained");
+        update(&base, "0", &retained)?;
+        let xml = std::fs::read_to_string(retained.join(flag))?;
+        assert!(xml.contains(">Catalog.Targets.Open</app:value>"), "{xml}");
+        assert!(
+            !retained
+                .join("Catalogs/Targets/Ext/Predefined.xml")
+                .exists()
+        );
+
+        let changed = out.join("changed");
+        let error = update(&base, "1c", &changed)
+            .expect_err("a changed list can affect unchanged descriptors");
+        assert!(error.is::<FullCfExportRequired>(), "{error:#}");
+        assert!(!changed.join(flag).exists());
         let sink = Arc::new(DescriptorSink::new("Constants/Flag.xml"));
         export_staged_state(
             StateBase::Memory(&base),
@@ -1542,7 +1556,8 @@ fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
         let missing = format!("{OTHER}.1c");
         for name in ["deleted", missing.as_str()] {
             let out = TestScratch::new("nil-inventory");
-            let hooks = stream_hooks(with_nil_tail(&base, name)?);
+            let inventory = with_nil_tail(&base, name)?;
+            let hooks = stream_hooks(inventory.clone());
             let result = dump_config_with(&stream_args(&out, version)?, hooks);
             if name == "deleted" {
                 result?;
@@ -1560,12 +1575,12 @@ fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
                     )
                 };
                 let refused = TestScratch::new("nil-verified-dead");
-                let error = verified(&base, &refused).expect_err("unproven CF value");
+                let error = verified(&inventory, &refused).expect_err("unproven CF value");
                 assert_wrong_owner(error, Kind::Catalog);
                 assert!(!refused.join("Constants/Flag.xml").exists());
 
                 // Keep the inventory and remove just the dead choice parameter.
-                let mut clean_rows = base.clone();
+                let mut clean_rows = inventory;
                 clean_rows.extend(snapshot(&[flag_row(profile, None)?])?);
                 let clean = TestScratch::new("nil-verified-clean");
                 verified(&clean_rows, &clean)?;

@@ -742,8 +742,7 @@ impl OutputWriter {
             Ok(())
         })?;
         crate::cancel::check()?;
-        fs::rename(inventory, &target)
-            .with_context(|| format!("failed to publish {}", target.display()))?;
+        publication.replace(&inventory, &target)?;
         publication.finish()?;
         Ok(removed)
     }

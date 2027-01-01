@@ -200,7 +200,7 @@ impl ObjectSink {
                     }
                     Ok(())
                 })?;
-            publish(info, None)?;
+            publish(info, Some(&mut publication))?;
             publication.finish()?;
             return Ok(removed);
         }
@@ -458,8 +458,10 @@ pub(crate) fn export_extension_incremental(
     };
     validate_unlinked_path(&root)?;
     let base_path = if args.sync {
+        SyncPublication::recover_completed(&root)?;
         root.join(CONFIG_DUMP_INFO)
     } else {
+        SyncPublication::check_patch_target(&root)?;
         args.base
             .clone()
             .context("incremental extension export requires --base or --sync")?

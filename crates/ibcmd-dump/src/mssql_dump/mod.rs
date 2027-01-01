@@ -3408,7 +3408,7 @@ fn dump_table_rows_with_options_mode(
             versions_blob.as_deref(),
             &file_names_owned,
             VersionsBlobOrigin::CfStorageImage,
-            false,
+            InventoryRequirement::AllowExtraRows,
         )
     };
     let inventory_verified = match source {
@@ -4559,7 +4559,7 @@ fn dump_table_rows_streamed(
                 Some(&versions.binary),
                 &names,
                 VersionsBlobOrigin::MssqlConfigTable,
-                false,
+                InventoryRequirement::AllowExtraRows,
             )?;
         }
     }
@@ -4600,11 +4600,18 @@ fn dump_table_rows_streamed(
     let mut early_versions_blob = None;
     let inventory_verified = if check_full_inventory {
         let blob = config_versions_blob(&metadata_rows)?;
+        let requirement = if incremental.is_some() {
+            InventoryRequirement::Incremental
+        } else if generate_config_dump_info {
+            InventoryRequirement::Exact
+        } else {
+            InventoryRequirement::AllowExtraRows
+        };
         let verified = check_reference_inventory(
             blob.as_deref(),
             &file_names,
             VersionsBlobOrigin::MssqlConfigTable,
-            generate_config_dump_info,
+            requirement,
         )?;
         // Selection and ConfigDumpInfo must use the same checked generation.
         if verified && incremental.is_some() {

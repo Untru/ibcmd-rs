@@ -43,7 +43,11 @@ fn retry_after_a_template_format_change_removes_only_the_previous_format() -> Re
     assert!(!info.exists());
     let pending = dir.join(".ibcmd-sync-pending.json");
     assert!(pending.is_file());
-    fs::write(info, b"<ConfigDumpInfo><ConfigVersions/></ConfigDumpInfo>")?;
+    fs::write(
+        &staged,
+        b"<ConfigDumpInfo><ConfigVersions/></ConfigDumpInfo>",
+    )?;
+    retry.replace(&staged, &info)?;
     retry.finish()?;
     assert!(!pending.exists());
     Ok(())
@@ -62,6 +66,70 @@ fn a_failed_first_replacement_restores_the_inventory() -> Result<()> {
     assert_eq!(fs::read(info)?, old);
     assert_eq!(fs::read(target)?, b"original");
     assert!(!dir.join(".ibcmd-sync-pending.json").exists());
+    Ok(())
+}
+
+#[test]
+fn restart_after_inventory_rename_finishes_before_selection() -> Result<()> {
+    for sync in [true, false] {
+        let dir = TestScratch::new("sync-inventory-rename");
+        let info = dir.join(CONFIG_DUMP_INFO);
+        let pending = dir.join(".ibcmd-sync-pending.json");
+        let old = br#"<ConfigDumpInfo format="Hierarchical" version="2.20"><ConfigVersions/></ConfigDumpInfo>"#;
+        let new = br#"<ConfigDumpInfo format="Hierarchical" version="2.20"><ConfigVersions>
+            <Metadata name="Catalog.Items" id="items" configVersion="v2"/>
+            </ConfigVersions></ConfigDumpInfo>"#;
+        fs::write(&info, old)?;
+        let mut publication = SyncPublication::prepare(&dir, true, &BTreeSet::new())?;
+        let staged = dir.join("staged.xml");
+        let catalog = dir.join("Catalogs/Items.xml");
+        fs::create_dir(dir.join("Catalogs"))?;
+        fs::write(&staged, b"current")?;
+        publication.replace(&staged, &catalog)?;
+        assert!(!info.exists());
+        fs::write(&staged, new)?;
+        publication.replace(&staged, &info)?;
+        drop(publication); // Stop before finish().
+        assert!(pending.is_file());
+        assert_eq!(fs::read(&info)?, new);
+
+        // Even a no-op must finish cleanup. A later sync must use the
+        // published inventory, not the empty inventory in the backup.
+        let plan = IncrementalExport::load(Some(&info), sync, &dir)?.unwrap();
+        assert!(!pending.exists());
+        assert_eq!(plan.base(), Some(&DumpInfo::parse(new)?));
+        assert_eq!(fs::read(&info)?, new);
+        assert_eq!(fs::read(&catalog)?, b"current");
+        let mut next = SyncPublication::prepare(&dir, true, &BTreeSet::new())?;
+        let removed = next.publish_data(&[], |_| Ok(()))?;
+        assert_eq!(removed, ["Catalogs/Items.xml"]);
+        assert!(!catalog.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_rejects_an_inventory_changed_after_publication() -> Result<()> {
+    let dir = TestScratch::new("sync-edited-inventory");
+    let info = dir.join(CONFIG_DUMP_INFO);
+    let pending = dir.join(".ibcmd-sync-pending.json");
+    let old = br#"<ConfigDumpInfo version="2.20"><ConfigVersions/></ConfigDumpInfo>"#;
+    let new = br#"<ConfigDumpInfo version="2.21"><ConfigVersions/></ConfigDumpInfo>"#;
+    fs::write(&info, old)?;
+    let mut publication = SyncPublication::prepare(&dir, true, &BTreeSet::new())?;
+    let staged = dir.join("staged.xml");
+    fs::write(&staged, b"replacement")?;
+    publication.replace(&staged, &dir.join("Configuration.xml"))?;
+    fs::write(&staged, new)?;
+    publication.replace(&staged, &info)?;
+    drop(publication);
+    let saved = fs::read(&pending)?;
+    // Even the old inventory is unsafe once the data has been replaced.
+    fs::write(&info, old)?;
+    assert!(IncrementalExport::load(Some(&info), true, &dir).is_err());
+    assert!(SyncPublication::check_patch_target(&dir).is_err());
+    assert_eq!(fs::read(info)?, old);
+    assert_eq!(fs::read(pending)?, saved);
     Ok(())
 }
 

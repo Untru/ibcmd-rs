@@ -245,6 +245,7 @@ impl IncrementalExport {
             return Ok(None);
         }
         if sync {
+            SyncPublication::recover_completed(output_dir)?;
             if output_dir.try_exists()? && !output_dir.join(CONFIG_DUMP_INFO).try_exists()? {
                 SyncPublication::missing_inventory_reason(output_dir)?;
             }
@@ -1472,7 +1473,8 @@ pub(crate) fn in_export_territory(relative: &str) -> bool {
 
 mod publication {
     //! ConfigDumpInfo.xml is the commit point for a tree. The temporary copy
-    //! records ownership only. It must never supply versions for row selection.
+    //! records ownership and the final inventory digest. It must never supply
+    //! versions for row selection.
 
     use super::{
         BTreeMap, BTreeSet, CONFIG_DUMP_INFO, Context, Deserialize, DumpInfo, HashSet, MetadataXml,
@@ -1492,6 +1494,7 @@ mod publication {
         BUSINESS_PROCESS_KIND, COMMON_TEMPLATE_KIND, FORM_KIND, SCHEDULED_JOB_KIND, STYLE_KIND,
         TEMPLATE_BODY_SUFFIX, TEMPLATE_KIND, WS_REFERENCE_KIND,
     };
+    use sha2::{Digest, Sha256};
 
     const PENDING: &str = ".ibcmd-sync-pending.json";
     const RECOVERY: &str =
@@ -1501,6 +1504,9 @@ mod publication {
     #[serde(deny_unknown_fields)]
     struct Previous {
         inventory: String,
+        // Set only after all data writes and removals succeeded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_sha256: Option<[u8; 32]>,
         // The role alone does not identify a template format or a picture
         // payload. Preserve those facts before their descriptors are replaced.
         variants: BTreeMap<String, Variant>,
@@ -1552,7 +1558,34 @@ mod publication {
     }
 
     impl SyncPublication {
+        /// Check both sides of the inventory rename before a possible no-op.
+        /// With no live file the backup must survive for a full retry.
+        pub fn recover_completed(root: &Path) -> Result<()> {
+            let pending = root.join(PENDING);
+            let inventory = root.join(CONFIG_DUMP_INFO);
+            if !regular_file(&pending)? || !regular_file(&inventory)? {
+                return Ok(());
+            }
+            let saved = read_backup(&pending)?;
+            let live = fs::read(&inventory)?;
+            let matches = match saved.next_sha256 {
+                Some(expected) => inventory_digest(&live) == expected,
+                // Stopped before withdrawing the old inventory.
+                None => live == saved.inventory.as_bytes(),
+            };
+            ensure!(
+                matches,
+                "conflicting {CONFIG_DUMP_INFO} and {PENDING}. Run a full export into an empty directory"
+            );
+            DumpInfo::parse(saved.inventory.as_bytes())
+                .with_context(|| format!("invalid inventory in {PENDING}"))?;
+            DumpInfo::parse(&live)?;
+            fs::remove_file(pending).with_context(|| format!("cannot remove {PENDING}"))?;
+            Ok(())
+        }
+
         pub fn check_patch_target(root: &Path) -> Result<()> {
+            Self::recover_completed(root)?;
             ensure!(
                 !regular_file(&root.join(PENDING))?,
                 "interrupted export in {}: {RECOVERY}",
@@ -1580,8 +1613,9 @@ mod publication {
             ))
         }
 
-        /// Capture the old descriptor evidence without changing the live tree.
+        /// Finish any committed publication before capturing descriptor evidence.
         pub fn prepare(root: &Path, sync: bool, unchanged: &BTreeSet<String>) -> Result<Self> {
+            Self::recover_completed(root)?;
             let inventory = root.join(CONFIG_DUMP_INFO);
             let pending = root.join(PENDING);
             let mut publication = Self {
@@ -1593,18 +1627,14 @@ mod publication {
             let live = regular_file(&inventory)?;
             let mut previous = if regular_file(&pending)? {
                 ensure!(sync, "interrupted export: {RECOVERY}");
+                ensure!(!live, "{PENDING} appeared during publication");
                 let saved = read_backup(&pending)?;
-                // A stop between making the backup and withdrawing the inventory
-                // has not changed a data file yet.
-                ensure!(
-                    !live || fs::read(&inventory)? == saved.inventory.as_bytes(),
-                    "conflicting {CONFIG_DUMP_INFO} and {PENDING}. Run a full export into an empty directory"
-                );
                 publication.pending = Some(pending);
                 saved
             } else if live {
                 Previous {
                     inventory: fs::read_to_string(&inventory)?,
+                    next_sha256: None,
                     variants: BTreeMap::new(),
                 }
             } else {
@@ -1651,9 +1681,7 @@ mod publication {
             if let Err(error) = apply() {
                 publish_inventory(&inventory, previous.inventory.as_bytes())
                     .with_context(|| format!("cannot restore {CONFIG_DUMP_INFO} after {error}"))?;
-                if self.pending.is_none() {
-                    fs::remove_file(pending)?;
-                }
+                fs::remove_file(pending)?;
                 return Err(error.into());
             }
             self.pending = Some(pending);
@@ -1662,8 +1690,20 @@ mod publication {
         }
 
         pub fn replace(&mut self, staged: &Path, path: &Path) -> Result<()> {
-            self.change(|| fs::rename(staged, path))
-                .with_context(|| format!("failed to publish {}", path.display()))
+            let result = if path.strip_prefix(&self.root) == Ok(Path::new(CONFIG_DUMP_INFO)) {
+                // A retry can publish a different generation. Record the actual
+                // staged bytes atomically while the inventory is still absent.
+                if let Some(pending) = &self.pending {
+                    let mut saved = read_backup(pending)?;
+                    saved.next_sha256 = Some(inventory_digest(&fs::read(staged)?));
+                    publish_inventory(pending, &serde_json::to_vec(&saved)?)
+                        .with_context(|| format!("cannot update {PENDING}"))?;
+                }
+                fs::rename(staged, path).map_err(anyhow::Error::from)
+            } else {
+                self.change(|| fs::rename(staged, path))
+            };
+            result.with_context(|| format!("failed to publish {}", path.display()))
         }
 
         /// Walk the old tree before replacing any files. Delete obsolete
@@ -1691,6 +1731,10 @@ mod publication {
             }
             Ok(())
         }
+    }
+
+    fn inventory_digest(bytes: &[u8]) -> [u8; 32] {
+        Sha256::digest(bytes).into()
     }
 
     fn read_backup(path: &Path) -> Result<Previous> {
@@ -2612,22 +2656,21 @@ mod tests {
             "<MetaDataObject><Form><Properties><FormType>Managed</FormType></Properties></Form></MetaDataObject>",
         )
         .unwrap();
-        use std::fmt::Write;
-        let mut entries = String::new();
-        for entry in &base.entries {
-            write!(
-                entries,
-                r#"<Metadata name="{}" id="{}" configVersion="{}"/>"#,
-                entry.name, entry.id, entry.config_version
-            )
-            .unwrap();
-        }
+        use ibcmd_xml::config_dump_info::{ConfigDumpInfo, Entry, NativeVersion};
+        let entries = base
+            .entries
+            .iter()
+            .map(|entry| Entry {
+                name: entry.name.clone(),
+                id: entry.id.clone(),
+                config_version: entry.config_version.clone(),
+                children: Vec::new(),
+            })
+            .collect();
+        let inventory = ConfigDumpInfo::native(NativeVersion::V2_20, entries);
         let info = dir.0.join(CONFIG_DUMP_INFO);
-        fs::write(
-            &info,
-            format!("<ConfigDumpInfo><ConfigVersions>{entries}</ConfigVersions></ConfigDumpInfo>"),
-        )
-        .unwrap();
+        fs::write(&info, inventory.to_native_bytes().unwrap()).unwrap();
+        assert_eq!(DumpInfo::read(&info).unwrap(), base);
         let mut publication = SyncPublication::prepare(&dir.0, true, &unchanged).unwrap();
         let removed = publication
             .publish_data(&written, |_| {
@@ -2636,7 +2679,10 @@ mod tests {
             })
             .unwrap();
         assert!(!info.exists());
-        fs::write(info, b"<ConfigDumpInfo><ConfigVersions/></ConfigDumpInfo>").unwrap();
+        let staged = dir.0.join("staged.xml");
+        let empty = ConfigDumpInfo::native(NativeVersion::V2_20, Vec::new());
+        fs::write(&staged, empty.to_native_bytes().unwrap()).unwrap();
+        publication.replace(&staged, &info).unwrap();
         publication.finish().unwrap();
         assert_eq!(
             removed,
