@@ -1352,8 +1352,9 @@ ibcmd-rs --telemetry mssql-dump-config --database MyBase --extract-metadata-xml 
 Чтобы посмотреть частичный результат, выгрузку можно повторить в отдельный
 пустой каталог без `--overwrite` и `--require-complete-*`.
 
-При замене непустого каталога с флагом `--collect-all-source-asset-diagnostics`
-команда заранее создаёт рядом с ним папку `.ibcmd-diagnostics-<uuid>`.
+При замене непустого каталога команда заранее создаёт рядом с ним папку
+`.ibcmd-diagnostics-<uuid>`, только если вместе с `--collect-all-source-asset-diagnostics`
+указан хотя бы один флаг `--require-complete-*`.
 Если прав на создание папки нет, выгрузка не начинается. При каждом отказе
 строгой проверки остаётся отдельная папка с файлом `manifest.json`.
 Путь к нему указан в сообщении об ошибке. При выгрузке в пустой каталог

@@ -2542,7 +2542,7 @@ fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result
 
 #[cfg(unix)]
 #[test]
-fn collect_all_checks_the_parent_before_reading_rows() -> Result<()> {
+fn strict_collect_all_checks_the_parent_before_reading_rows() -> Result<()> {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -2554,6 +2554,7 @@ fn collect_all_checks_the_parent_before_reading_rows() -> Result<()> {
     let mut args = stream_args(&out, DIALECTS[0].0)?;
     args.overwrite = true;
     args.collect_all_source_asset_diagnostics = true;
+    args.require_complete_root_metadata = true;
     args.rows_dir = Some(scratch.join("missing-rows"));
     let permissions = fs::metadata(&*scratch)?.permissions();
     fs::set_permissions(&*scratch, fs::Permissions::from_mode(0o555))?;

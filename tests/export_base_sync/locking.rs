@@ -63,3 +63,38 @@ fn competing_exports_refuse_before_sync_recovery() {
     dump(&rows, &out, &["--sync".as_ref()]);
     assert!(!pending.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn non_strict_collect_all_overwrites_under_a_read_only_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = common::Scratch::new("collect-parent");
+    let rows = root.join("rows");
+    rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
+    let out = root.join("tree");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("manifest.json"), b"old").unwrap();
+    struct RestorePermissions(PathBuf, fs::Permissions);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, self.1.clone());
+        }
+    }
+    let _restore = RestorePermissions(
+        root.to_path_buf(),
+        fs::metadata(&*root).unwrap().permissions(),
+    );
+    fs::set_permissions(&*root, fs::Permissions::from_mode(0o555)).unwrap();
+    let run = run_dump(
+        &rows,
+        &out,
+        &[
+            OsStr::new("--overwrite"),
+            OsStr::new("--collect-all-source-asset-diagnostics"),
+        ],
+    );
+    assert!(run.status.success(), "{run:?}");
+    assert!(out.join("Configuration.xml").is_file());
+    assert_ne!(fs::read(out.join("manifest.json")).unwrap(), b"old");
+}

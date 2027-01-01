@@ -1968,8 +1968,10 @@ fn dump_config_inner(
     };
     // Reserve the actual sibling before reading the snapshot. The destination
     // itself may be writable even when its parent is not.
-    let collect_manifest = args.collect_all_source_asset_diagnostics && args.write_manifest;
-    let mut diagnostics = (collect_manifest && needs_stage()?)
+    let reserve_diagnostics = args.collect_all_source_asset_diagnostics
+        && args.write_manifest
+        && (args.require_complete_root_metadata || args.require_complete_source_assets);
+    let mut diagnostics = (reserve_diagnostics && needs_stage()?)
         .then(|| CandidateDirectory::reserve(&args.output_dir))
         .transpose()?;
     // Lab aid: `IBCMD_RS_EXTENSION_MODE=1` runs this export as an extension
@@ -2155,7 +2157,7 @@ fn dump_config_inner(
     // manifest together until all rows have converted. Profiling writes only
     // its manifest and must never withdraw a source tree.
     let overwrite = if needs_stage()? {
-        if collect_manifest && diagnostics.is_none() {
+        if reserve_diagnostics && diagnostics.is_none() {
             diagnostics = Some(CandidateDirectory::reserve(&args.output_dir)?);
         }
         Some(crate::overwrite::Overwrite::prepare_locked(
