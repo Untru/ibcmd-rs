@@ -66,6 +66,8 @@ pub(crate) struct Pager<'a> {
     page_count: u32,
     header: Vec<u8>,
     read_budget: Option<crate::read_limits::ReadBudget>,
+    object_bytes: u64,
+    object_credit: u64,
 }
 
 impl<'a> Pager<'a> {
@@ -104,6 +106,8 @@ impl<'a> Pager<'a> {
             page_count,
             header: Vec::new(),
             read_budget: None,
+            object_bytes: 0,
+            object_credit: 0,
         };
         pager.header = pager.read_page(0)?;
         Ok(pager)
@@ -111,6 +115,8 @@ impl<'a> Pager<'a> {
 
     pub(crate) fn set_read_budget(&mut self, budget: Option<crate::read_limits::ReadBudget>) {
         self.read_budget = budget;
+        self.object_bytes = 0;
+        self.object_credit = 0;
     }
     pub(crate) fn read_is_bounded(&self) -> bool {
         self.read_budget
@@ -122,10 +128,31 @@ impl<'a> Pager<'a> {
             .as_ref()
             .map_or(Ok(()), |budget| budget.check())
     }
+    pub(crate) fn object_bytes(&self) -> u64 {
+        self.object_bytes
+    }
+
+    // The append plan has already paid for its buffers. Reuse that allowance
+    // only during its read-back. Excess bytes still hit the session limit.
+    pub(crate) fn with_object_credit(
+        &mut self,
+        bytes: u64,
+        verify: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.object_credit = bytes;
+        let result = verify(self);
+        self.object_credit = 0;
+        result
+    }
+
     pub(crate) fn materialize_object(&mut self, bytes: u64) -> Result<()> {
-        self.read_budget
-            .as_mut()
-            .map_or(Ok(()), |budget| budget.object(bytes))
+        if let Some(budget) = &mut self.read_budget {
+            let covered = self.object_credit.min(bytes);
+            budget.object(bytes - covered)?;
+            self.object_credit -= covered;
+            self.object_bytes += bytes - covered;
+        }
+        Ok(())
     }
     pub(crate) fn materialize_record(&mut self, bytes: u64) -> Result<()> {
         self.read_budget
