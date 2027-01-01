@@ -258,6 +258,12 @@ pub(super) fn extract_eds_row(
 }
 
 impl EdsExport<'_> {
+    /// The private index owns EDS paths. External type IDs and enum
+    /// values in Type, FillValue and ChoiceParameters need the model's identities.
+    pub(super) fn bind_configuration(&mut self, names: &NameIndex) {
+        self.context.names.absorb(names.clone());
+    }
+
     pub(super) fn reference_name(&self, uuid: &str) -> Option<&str> {
         self.eds_names.name(uuid)
     }
@@ -634,6 +640,45 @@ mod tests {
             let error = result.err().expect("a stale index must abort the dump");
             assert!(error.to_string().contains(cube));
         }
+    }
+
+    #[test]
+    fn source_function_uses_configuration_types_without_replacing_source_names() {
+        let root = ROOT.replace(
+            r#"{"S",10,1}"#,
+            r##"{"#",11111111-1111-4111-8111-111111111111}"##,
+        );
+        let rows = [
+            stored_row("35f0f3eb-6bc6-455e-8200-2a8c1664122b", &root),
+            stored_row("87f7ae12-3120-4257-92a1-11beacd7b790", TABLE),
+            stored_row("959bb0a7-39af-49f7-97cd-b9702bcf6cf0", CUBE),
+            stored_row("79581bb0-b72d-43bb-b988-8f45c602139a", DIMENSION),
+        ];
+        let mut export = build(&rows, "2.20", &audited_inputs(&rows)).unwrap();
+        let id = rows[0].file_name.as_str();
+        let original = export.reference_name(id).unwrap().to_owned();
+        let mut names = NameIndex::default();
+        names.insert_type("11111111-1111-4111-8111-111111111111", "CatalogRef.Demo");
+        names.add_named_child("Catalog.Other", id);
+        names.add_named_child(
+            "Enum.State.EnumValue.Open",
+            "22222222-2222-4222-8222-222222222222",
+        );
+        export.bind_configuration(&names);
+        assert_eq!(export.context.names.name(id), Some(original.as_str()));
+        assert_eq!(
+            export
+                .context
+                .names
+                .name("22222222-2222-4222-8222-222222222222"),
+            Some("Enum.State.EnumValue.Open")
+        );
+        let decoded = export.render(id, &export.descriptors[id]).unwrap();
+        assert!(
+            String::from_utf8(decoded.xml)
+                .unwrap()
+                .contains("<v8:Type>cfg:CatalogRef.Demo</v8:Type>")
+        );
     }
 
     #[test]

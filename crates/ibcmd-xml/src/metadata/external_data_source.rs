@@ -137,50 +137,93 @@ fn function_type(
     element: &XmlElement,
     uris: &ResolvedNamespaces,
 ) -> Result<(), MetadataDecodeError> {
+    use super::session_parameter::{
+        parse_date_qualifiers, parse_number_qualifiers, parse_string_qualifiers,
+    };
+
     attributes(element, &[])?;
-    let fields = elements(element)?;
-    let type_element = one(&fields, "Type", V8_NAMESPACE, uris)?;
-    let kind = scalar(type_element)?;
-    let (prefix, name) = kind
-        .trim()
-        .split_once(':')
-        .ok_or(invalid("invalid ExternalDataSource Function type QName"))?;
-    let canonical = namespace_uri_for_prefix(type_element, prefix, uris)
-        .and_then(|namespace| canonical_type_qname_prefix(namespace, name));
-    if canonical != Some("xs") {
+    let mut types = BTreeSet::new();
+    let mut qualifiers = BTreeSet::new();
+    for child in elements(element)? {
+        let tag = child.name().local();
+        if !typed(child, tag, Some(V8_NAMESPACE), uris) {
+            return Err(invalid(
+                "invalid ExternalDataSource Function type namespace",
+            ));
+        }
+        attributes(child, &[])?;
+        if matches!(tag, "Type" | "TypeSet") {
+            let value = scalar(child)?;
+            let (prefix, name) = value
+                .trim()
+                .split_once(':')
+                .ok_or(invalid("invalid ExternalDataSource Function type QName"))?;
+            let namespace = namespace_uri_for_prefix(child, prefix, uris)
+                .and_then(|uri| canonical_type_qname_prefix(uri, name));
+            // The descriptor compiler resolves the generated names against
+            // the staged configuration. Admit only measured categories here.
+            let admitted = match (tag, namespace, name) {
+                ("Type", Some("xs"), "boolean" | "string" | "decimal" | "dateTime")
+                | ("TypeSet", Some("cfg"), "CatalogRef" | "AnyIBRef") => true,
+                ("Type", Some("cfg"), name) => name.split_once('.').is_some_and(|(kind, local)| {
+                    matches!(
+                        kind,
+                        "CatalogList"
+                            | "CatalogSelection"
+                            | "CatalogRef"
+                            | "CatalogObject"
+                            | "DocumentRef"
+                            | "ConstantManager"
+                    ) && !local.is_empty()
+                        && local.chars().all(|c| c.is_alphanumeric() || c == '_')
+                }),
+                _ => false,
+            };
+            if !admitted || !types.insert(name.to_owned()) {
+                return Err(invalid(
+                    "invalid or repeated ExternalDataSource Function type",
+                ));
+            }
+            continue;
+        }
+        // Reject mixed content as well as stray, duplicate or unpaired qualifiers.
+        elements(child)?;
+        let primitive = match tag {
+            "StringQualifiers" => {
+                let (length, allowed) = parse_string_qualifiers(child, uris)?;
+                if length == 0 && allowed == "Fixed" {
+                    return Err(invalid("invalid ExternalDataSource Function string length"));
+                }
+                "string"
+            }
+            "NumberQualifiers" => {
+                parse_number_qualifiers(child, uris)?;
+                "decimal"
+            }
+            "DateQualifiers" => {
+                parse_date_qualifiers(child, uris)?;
+                "dateTime"
+            }
+            _ => {
+                return Err(invalid(
+                    "unsupported ExternalDataSource Function type shape",
+                ));
+            }
+        };
+        if !qualifiers.insert(primitive) {
+            return Err(invalid("duplicate ExternalDataSource Function qualifiers"));
+        }
+    }
+    if types.is_empty()
+        || ["string", "decimal", "dateTime"]
+            .iter()
+            .any(|&kind| types.contains(kind) != qualifiers.contains(kind))
+    {
         return Err(invalid(
-            "invalid ExternalDataSource Function type namespace",
+            "missing or unmatched ExternalDataSource Function qualifiers",
         ));
     }
-    match (name, fields.len()) {
-        ("boolean", 1) => Ok(()),
-        ("string", 2) => {
-            let qualifiers = one(&fields, "StringQualifiers", V8_NAMESPACE, uris)?;
-            attributes(qualifiers, &[])?;
-            let fields = elements(qualifiers)?;
-            if fields.len() != 2 {
-                return Err(invalid(
-                    "invalid ExternalDataSource Function string qualifiers",
-                ));
-            }
-            let length = scalar(one(&fields, "Length", V8_NAMESPACE, uris)?)?
-                .parse::<i64>()
-                .map_err(|_| invalid("invalid ExternalDataSource Function string length"))?;
-            let allowed = scalar(one(&fields, "AllowedLength", V8_NAMESPACE, uris)?)?;
-            if !matches!(allowed.as_str(), "Fixed" | "Variable")
-                || length < 0
-                || (length == 0 && allowed == "Fixed")
-            {
-                return Err(invalid(
-                    "invalid ExternalDataSource Function string qualifiers",
-                ));
-            }
-            Ok(())
-        }
-        _ => Err(invalid(
-            "unsupported ExternalDataSource Function type shape",
-        )),
-    }
+    Ok(())
 }
 
 fn functions(
@@ -455,4 +498,38 @@ fn decode_external_data_source(
         }
     }
     Ok(envelope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admit_type(body: &str) -> Result<(), MetadataDecodeError> {
+        let source = format!(
+            r#"<Type xmlns:v8="{V8_NAMESPACE}" xmlns:xs="http://www.w3.org/2001/XMLSchema"
+            xmlns:app="http://v8.1c.ru/8.1/data/enterprise/current-config">{body}</Type>"#
+        );
+        let document = crate::XmlReader::from_slice(source.as_bytes()).unwrap();
+        function_type(document.root(), &resolve_namespaces(document.root())?)
+    }
+
+    #[test]
+    fn function_return_type_requires_distinct_resolved_names_and_paired_qualifiers() {
+        let body = "<v8:Type>app:DocumentRef.Doc</v8:Type><v8:Type>xs:decimal</v8:Type>\
+            <v8:Type>xs:dateTime</v8:Type><v8:TypeSet>app:CatalogRef</v8:TypeSet>\
+            <v8:NumberQualifiers><v8:Digits>10</v8:Digits><v8:FractionDigits>2</v8:FractionDigits>\
+            <v8:AllowedSign>Any</v8:AllowedSign></v8:NumberQualifiers>\
+            <v8:DateQualifiers><v8:DateFractions>Date</v8:DateFractions></v8:DateQualifiers>";
+        admit_type(body).unwrap();
+        for bad in [
+            body.replace("app:DocumentRef", "xs:DocumentRef"),
+            body.replace("xs:dateTime", "xs:boolean"),
+            body.replace(">2<", ">11<"),
+            body.replace("app:CatalogRef", "app:Unknown"),
+            format!("{body}<v8:Type>xs:decimal</v8:Type>"),
+            "<v8:Type>xs:string</v8:Type>".to_owned(),
+        ] {
+            assert!(admit_type(&bad).is_err(), "{bad}");
+        }
+    }
 }

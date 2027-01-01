@@ -3489,7 +3489,7 @@ fn dump_table_rows_with_options_mode(
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
-    let eds_export = extract_metadata_xml
+    let mut eds_export = extract_metadata_xml
         .then(|| eds_export::build(metadata_texts, source_version.as_str(), &descriptor_inputs))
         .flatten();
     if let Some(eds) = &eds_export {
@@ -4069,6 +4069,9 @@ fn dump_table_rows_with_options_mode(
         &body_owners,
         &configuration_module_groups,
     );
+    if let (Some(eds), Some(model)) = (&mut eds_export, &model_export) {
+        eds.bind_configuration(model.names());
+    }
     let asset_names = model_export::asset_names(
         model_export.as_ref(),
         &file_names_owned,
@@ -5133,7 +5136,7 @@ fn dump_table_rows_streamed(
     let inputs = model_plan
         .as_ref()
         .map_or(&descriptor_inputs, |plan| &plan.inputs);
-    let eds_export = (extract_metadata_xml && !inventory_only)
+    let mut eds_export = (extract_metadata_xml && !inventory_only)
         .then(|| eds_export::build(&index_metadata_texts, source_version.as_str(), inputs))
         .flatten();
     let mut sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref());
@@ -6126,6 +6129,9 @@ fn dump_table_rows_streamed(
         &body_owners,
         &configuration_module_groups,
     );
+    if let (Some(eds), Some(model)) = (&mut eds_export, &model) {
+        eds.bind_configuration(model.names());
+    }
     let asset_names = model_export::asset_names(
         model.as_ref(),
         &file_names,

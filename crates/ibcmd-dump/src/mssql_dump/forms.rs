@@ -216,7 +216,13 @@ pub(super) fn form_owner_reference_name(form_ref: &FormSourceReference) -> Optio
     if kind_of_collection(forms.file_name()?.to_str()?) != Some(FORM_KIND) {
         return None;
     }
-    let mut parts = forms.parent()?.iter();
+    source_owner_reference_name(forms.parent()?)
+}
+
+/// Forms and templates share the same owner directory, including the
+/// complete chain through an external source, cube and dimension table.
+pub(super) fn source_owner_reference_name(directory: &Path) -> Option<String> {
+    let mut parts = directory.iter();
     let folder = parts.next()?.to_str()?;
     let name = parts.next()?.to_str()?;
     if folder != ibcmd_schema::external_data_source::COLLECTION {
@@ -224,13 +230,22 @@ pub(super) fn form_owner_reference_name(form_ref: &FormSourceReference) -> Optio
         return parts.next().is_none().then(|| format!("{kind}.{name}"));
     }
 
-    // EDS forms keep the same owner chain as the descriptor directory.
-    let mut owner = format!("{}.{name}", ibcmd_schema::external_data_source::KIND);
+    use ibcmd_schema::external_data_source::KIND;
+    use ibcmd_schema::external_data_source_children::{
+        CUBE_KIND, DIMENSION_TABLE_KIND, TABLE_KIND,
+    };
+
+    let mut parent = KIND;
+    let mut owner = format!("{parent}.{name}");
     while let Some(child) = parts.next() {
         let kind = kind_of_collection(child.to_str()?)?;
-        if !ibcmd_schema::external_data_source_children::is_child_kind(kind) {
+        if !matches!(
+            (parent, kind),
+            (KIND, CUBE_KIND | TABLE_KIND) | (CUBE_KIND, DIMENSION_TABLE_KIND)
+        ) {
             return None;
         }
+        parent = kind;
         let child_name = parts.next()?.to_str()?;
         owner.push_str(&format!(".{kind}.{child_name}"));
     }
