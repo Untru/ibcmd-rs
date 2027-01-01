@@ -1,4 +1,4 @@
-use super::automatic::{common_fields, explicit_fields, table_fields};
+use super::automatic::{common_fields, projected_fields, table_fields};
 use super::{DOCUMENT, FieldMap, parse_list_path};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +23,7 @@ fn explicit_aliases_keep_local_names_and_virtual_rank_gaps() {
     let xml = "<MetaDataObject><Catalog><Properties><Name>Probe</Name>\
                <Hierarchical>false</Hierarchical><Owners/></Properties></Catalog></MetaDataObject>";
     let query = parse(text).unwrap();
-    let fields = explicit_fields(&query, "Catalog.Probe", xml).unwrap();
+    let fields = projected_fields(&query, "Catalog.Probe", xml).unwrap();
     let paths = ["Rows.Ссылка", "Rows.Код"]
         .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
     let map = FieldMap::from_query_fields(fields, &paths).unwrap();
@@ -34,8 +34,25 @@ fn explicit_aliases_keep_local_names_and_virtual_rank_gaps() {
         text.replace("T.ПометкаУдаления КАК ПометкаУдаления, ", ""),
         format!("{text} ОБЪЕДИНИТЬ {text}"),
     ] {
-        assert!(explicit_fields(&parse(&query).unwrap(), "Catalog.Probe", xml).is_none());
+        assert!(projected_fields(&parse(&query).unwrap(), "Catalog.Probe", xml).is_none());
     }
+}
+
+#[test]
+fn document_paths_require_projected_keys_and_exact_result_names() {
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let text = "ВЫБРАТЬ T.Ссылка, T.ПометкаУдаления, T.Номер, T.Дата, T.Проведен \
+                ИЗ Документ.Probe КАК T";
+    let xml = "<MetaDataObject><Document><Properties><Name>Probe</Name></Properties></Document></MetaDataObject>";
+    let query = parse(text).unwrap();
+    let fields = projected_fields(&query, "Document.Probe", xml).unwrap();
+    let path = |name| [(false, parse_list_path(name, "Rows", &[]).unwrap())];
+    let map = FieldMap::from_query_fields(fields.clone(), &path("Rows.Номер")).unwrap();
+    assert_eq!(map.id_of("Номер", &None).as_deref(), Some("2"));
+    assert!(FieldMap::from_query_fields(fields, &path("Rows.Number")).is_none());
+    let incomplete = parse(&text.replace("T.Дата, ", "")).unwrap();
+    assert!(projected_fields(&incomplete, "Document.Probe", xml).is_none());
 }
 
 #[test]

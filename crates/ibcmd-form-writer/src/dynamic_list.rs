@@ -1189,9 +1189,9 @@ pub(crate) mod automatic {
                     "Code",
                     DELETION_MARK,
                     "Description",
-                    "IsFolder",
-                    "Owner",
-                    "Parent",
+                    schema::IS_FOLDER,
+                    schema::OWNER,
+                    schema::PARENT,
                     "Predefined",
                     "PredefinedDataName",
                     "Ref",
@@ -1236,10 +1236,10 @@ pub(crate) mod automatic {
         Some(fields)
     }
 
-    /// An explicit result name is already the name to rank, even when it
-    /// repeats a localized standard field. Require the key projections so
+    /// Use result names verbatim, including implicit document paths that
+    /// bind by their localized name. Require the key projections so
     /// that an implicit field cannot change the ranks.
-    pub(super) fn explicit_fields(
+    pub(super) fn projected_fields(
         query: &FormDynamicListQuerySelection,
         reference: &str,
         xml: &str,
@@ -1248,7 +1248,7 @@ pub(crate) mod automatic {
         let [(Some(source), Some(alias))] = query.sources().as_slice() else {
             return None;
         };
-        if source != reference || !query.explicit_projection() {
+        if source != reference || !query.complete_projection(kind == DOCUMENT, true) {
             return None;
         }
         let fields = query.aliases();
@@ -1257,8 +1257,9 @@ pub(crate) mod automatic {
             return None;
         }
         let mut projected = BTreeSet::new();
+        let alias = alias.to_lowercase();
         for (owner, field, _) in query.plain_path_occurrences() {
-            if owner.to_lowercase() != alias.to_lowercase() {
+            if owner.to_lowercase() != alias {
                 return None;
             }
             if let Some((_, canonical)) = pairs.iter().find(|(local, english)| {
@@ -1274,10 +1275,16 @@ pub(crate) mod automatic {
             return None;
         }
         let required: &[&str] = match kind {
-            CATALOG
-                if !scalar(&props, "Hierarchical")?.parse::<bool>().ok()?
-                    && children(&props, "Owners")?.is_empty() =>
-            {
+            CATALOG => {
+                if scalar(&props, "Hierarchical")?.parse::<bool>().ok()?
+                    && !(projected.contains(schema::PARENT)
+                        && projected.contains(schema::IS_FOLDER))
+                {
+                    return None;
+                }
+                if !children(&props, "Owners")?.is_empty() && !projected.contains(schema::OWNER) {
+                    return None;
+                }
                 &["Ref", DELETION_MARK]
             }
             DOCUMENT => &["Ref", DELETION_MARK, "Date", "Posted", "Number"],
@@ -1326,10 +1333,13 @@ pub(crate) mod automatic {
         let query = if manual {
             let text = scalar(&settings, "QueryText")?;
             let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
-            if !query.explicit_projection() || query.sources().len() != 1 {
+            if query.sources().len() != 1 {
                 return None;
             }
             if table.is_empty() {
+                if !query.complete_projection(false, false) {
+                    return None;
+                }
                 // Without a main table there is no standard-field owner.
                 // Avoid names for which the fallback could supply a twin.
                 return query
@@ -1353,7 +1363,7 @@ pub(crate) mod automatic {
         let xml = source.read_source(&path).ok()?;
         let xml = std::str::from_utf8(&xml).ok()?;
         if let Some(query) = query {
-            return explicit_fields(&query, &table, xml);
+            return projected_fields(&query, &table, xml);
         }
         let mut fields = table_fields(xml, kind, name)?;
         extend_common_fields(source, &table, &mut fields)?;

@@ -12592,12 +12592,19 @@ pub mod automatic_list {
     pub const RUSSIAN_SCRIPT: &str = "Russian";
     pub const INDEPENDENT: &str = "Independent";
     pub const DIMENSION: &str = "Dimension";
+    pub const OWNER: &str = "Owner";
+    pub const PARENT: &str = "Parent";
+    pub const IS_FOLDER: &str = "IsFolder";
 
     pub fn compound_token(token: &str) -> bool {
         matches!(
             token.to_uppercase().as_str(),
-            "{" | ";" | "ВЫБОР" | "CASE" | "ОБЪЕДИНИТЬ" | "UNION"
+            "{" | ";" | "ОБЪЕДИНИТЬ" | "UNION"
         )
+    }
+
+    pub fn conditional_token(token: &str) -> bool {
+        matches!(token.to_uppercase().as_str(), "ВЫБОР" | "CASE")
     }
 
     pub fn table_member(kind: &str) -> bool {
