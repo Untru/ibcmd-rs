@@ -157,10 +157,24 @@ pub(crate) struct FieldEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FieldMap {
     pub(crate) entries: Vec<FieldEntry>,
+    /// Only a fresh binding search supplies IDs for conditional appearance.
+    pub(crate) ranked_bindings: bool,
     by_key: BTreeMap<(String, Variant), usize>,
 }
 
 impl FieldMap {
+    pub(crate) fn appearance_entry(&self, name: &str) -> Option<&FieldEntry> {
+        if !self.ranked_bindings || name.contains('.') {
+            return None;
+        }
+        let mut matches = self
+            .entries
+            .iter()
+            .filter(|entry| entry.name == name || entry.secondary.as_deref() == Some(name));
+        let entry = matches.next()?;
+        (entry.variant.is_none() && !entry.claim_only && matches.next().is_none()).then_some(entry)
+    }
+
     /// The native writer walks the remaining query fields in sorted order
     /// for each new name it binds. It consumes an id for each field visited
     /// but keeps only the match. The unbound fields stay in the search.

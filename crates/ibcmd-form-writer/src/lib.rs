@@ -2438,7 +2438,7 @@ impl ConfigurationObjects for SourceConfigurationObjects<'_> {
 /// The form's own half of the data-path tables, read off `Form.xml`.
 fn native_data_path_form(
     properties: &FormXmlBodyProperties,
-    dynamic_lists: &BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>,
+    dynamic_lists: &NativeListMaps,
 ) -> DataPathForm {
     let mut form = DataPathForm::default();
     for attribute in &properties.attributes {
@@ -2698,41 +2698,43 @@ fn native_dynamic_list_bag(
     )
 }
 
+type NativeListMaps = BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>;
+
 fn native_dynamic_list_field_maps(
     form_text: Option<&str>,
     properties: &FormXmlBodyProperties,
     source: Option<&dyn MetadataSource>,
     fresh: bool,
-) -> Result<BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>> {
+) -> Result<NativeListMaps> {
     use crate::dynamic_list::{FieldMap, automatic, available, native_query_fields};
     let mut maps = BTreeMap::new();
     for attribute in &properties.attributes {
         if attribute.types.first().map(|value| value.trim()) != Some("cfg:DynamicList") {
             continue;
         }
-        let ranked = |fields, order| {
-            let references = native_dynamic_list_references(properties, &attribute.name, order);
-            let map = FieldMap::from_query_fields(fields, &references)?;
-            Some((references, map))
-        };
         let ordered = form_text.and_then(|text| {
             if fresh && let Some(source) = source {
-                if let Some(fields) = automatic::fields(text, &attribute.name, source)
-                    && let Some(result) = ranked(fields, ListReferenceOrder::Bindings)
-                {
-                    return Some(result);
-                }
                 let references = native_dynamic_list_references(
                     properties,
                     &attribute.name,
                     ListReferenceOrder::Bindings,
                 );
-                if let Some(map) = available::map(text, &attribute.name, source, &references) {
+                if let Some(mut map) = automatic::fields(text, &attribute.name, source)
+                    .and_then(|fields| FieldMap::from_query_fields(fields, &references))
+                    .or_else(|| available::map(text, &attribute.name, source, &references))
+                {
+                    map.ranked_bindings = true;
                     return Some((references, map));
                 }
             }
             let fields = native_query_fields(text, &attribute.name, source)?;
-            ranked(fields, ListReferenceOrder::Document)
+            let references = native_dynamic_list_references(
+                properties,
+                &attribute.name,
+                ListReferenceOrder::Document,
+            );
+            let map = FieldMap::from_query_fields(fields, &references)?;
+            Some((references, map))
         });
         let (references, mut map) = ordered.unwrap_or_else(|| {
             let references = native_dynamic_list_references(
@@ -8585,8 +8587,10 @@ fn declared_appearance_bindings(
     subtree: &str,
     attributes: &[FormXmlAttribute],
     objects: Option<&dyn ConfigurationObjects>,
+    lists: &NativeListMaps,
 ) -> Result<Option<String>> {
     let fields = appearance_fields(subtree, true)?;
+    let mut automatic_lists = std::collections::BTreeSet::new();
     let mut bindings = fields.len().to_string();
     for field in fields {
         if !field.split('.').all(|part| {
@@ -8609,6 +8613,30 @@ fn declared_appearance_bindings(
             };
             if !attribute.type_sets.is_empty() {
                 return Ok(None);
+            }
+            if ty == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE {
+                // Multiple different filter fields on an automatic list can
+                // be numbered independently of its control bindings.
+                if attribute
+                    .settings
+                    .as_ref()
+                    .is_none_or(|settings| settings.manual_query != Some(true))
+                    && !automatic_lists.insert(attribute.name.as_str())
+                {
+                    return Ok(None);
+                }
+                let Some(entry) = lists
+                    .get(head)
+                    .and_then(|(map, _)| map.appearance_entry(rest))
+                else {
+                    return Ok(None);
+                };
+                let resolved = format_1c_string(&format!("{head}.{}", entry.name));
+                bindings.push_str(&format!(
+                    ",{path},{resolved},{{2,{{{id}}},{{{}}}}},{{1,{{{id}}}}}",
+                    entry.id
+                ));
+                continue;
             }
             if !ibcmd_form_schema::is_declared_form_column_collection_type(ty) {
                 let Some(binding) = object_appearance_binding(objects, ty, id, rest) else {
@@ -9392,6 +9420,7 @@ fn format_native_form_body_with_bindings(
                         subtree,
                         &properties.attributes,
                         objects.as_ref().map(|o| o as &dyn ConfigurationObjects),
+                        &dynamic_lists,
                     )?
                 {
                     section
@@ -9740,7 +9769,7 @@ fn inherited_form_choice_parameter_bindings(
 
 fn inherited_attribute_record(
     attribute: &FormXmlAttribute,
-    lists: &BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>,
+    lists: &NativeListMaps,
     form_text: &str,
     source: &dyn MetadataSource,
 ) -> Result<String> {
@@ -29486,8 +29515,14 @@ mod tests {
             <dcsset:value xsi:type="dcscor:Field">Rows</dcsset:value>
             <dcsset:value xsi:type="dcscor:Field">Rows.Cost</dcsset:value>
         </ConditionalAppearance>"#;
-        let bind =
-            |section| super::declared_appearance_bindings(section, &properties.attributes, None);
+        let bind = |section| {
+            super::declared_appearance_bindings(
+                section,
+                &properties.attributes,
+                None,
+                &Default::default(),
+            )
+        };
         assert_eq!(
             bind(section)?.as_deref(),
             Some(
@@ -29495,6 +29530,47 @@ mod tests {
             )
         );
         assert_eq!(bind(&section.replace("Rows.Cost", "Rows.Cost.Code"))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn appearance_uses_the_ranked_column_and_its_canonical_name() -> anyhow::Result<()> {
+        use crate::dynamic_list::{FieldMap, parse_list_path};
+        let xml = format!(
+            "{FORM_XML_HEAD}<Attributes><Attribute name='Rows' id='8'>\
+             <Type><v8:Type>cfg:DynamicList</v8:Type></Type></Attribute></Attributes></Form>"
+        );
+        let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let refs = ["Rows.Code", "Rows.Ref"]
+            .map(|text| (false, parse_list_path(text, "Rows", &[]).unwrap()));
+        let fields = ["Code", "Description", "Ref"].map(String::from);
+        let mut map = FieldMap::from_query_fields(fields.into(), &refs).unwrap();
+        map.apply_std_twins(&[("Ref".to_string(), "Ссылка".to_string())].into());
+        let section = r#"<ConditionalAppearance><dcsset:filter>
+             <dcsset:left xsi:type="dcscor:Field">Rows.Ссылка</dcsset:left>
+             </dcsset:filter></ConditionalAppearance>"#;
+        let bind = |section: &str, map| {
+            let lists = [("Rows".to_string(), (map, Vec::new()))].into();
+            super::declared_appearance_bindings(section, &props.attributes, None, &lists)
+        };
+        assert_eq!(bind(section, map.clone())?, None);
+        map.ranked_bindings = true;
+        assert_eq!(
+            bind(section, map.clone())?.as_deref(),
+            Some(r#"1,"Rows.Ссылка","Rows.Ref",{2,{8},{3}},{1,{8}}"#)
+        );
+        assert_eq!(
+            bind(&section.replace("Ссылка", "Missing"), map.clone())?,
+            None
+        );
+        let extra = r#"<dcsset:right xsi:type="dcscor:Field">Rows.Code</dcsset:right>"#;
+        assert_eq!(
+            bind(
+                &section.replace("</dcsset:filter>", &format!("{extra}</dcsset:filter>")),
+                map
+            )?,
+            None
+        );
         Ok(())
     }
 
