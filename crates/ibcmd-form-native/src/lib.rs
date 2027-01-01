@@ -4366,17 +4366,7 @@ pub fn format_usual_group_payload(payload: &NativeUsualGroupPayload<'_>) -> Opti
         &[("Usual", "0"), ("Collapsible", "1"), ("PopUp", "2")],
         "3",
     )?;
-    let child_items_width = root_code(
-        payload.child_items_width,
-        &[
-            ("Equal", "1"),
-            ("LeftWide", "2"),
-            ("LeftWidest", "3"),
-            ("LeftNarrow", "4"),
-            ("LeftNarrowest", "5"),
-        ],
-        "0",
-    )?;
+    let child_items_width = child_items_width_code(payload.child_items_width)?;
     let separation = root_code(
         payload.representation,
         &[
@@ -4829,17 +4819,7 @@ pub fn format_page_payload(payload: &NativePagePayload<'_>) -> Option<String> {
         ],
         "0",
     )?;
-    let child_items_width = root_code(
-        payload.child_items_width,
-        &[
-            ("Equal", "1"),
-            ("LeftWide", "2"),
-            ("LeftWidest", "3"),
-            ("LeftNarrow", "4"),
-            ("LeftNarrowest", "5"),
-        ],
-        "0",
-    )?;
+    let child_items_width = child_items_width_code(payload.child_items_width)?;
     let spacing = |value| {
         root_code(
             value,
@@ -5162,17 +5142,7 @@ pub fn format_root_head(head: &NativeRootHead<'_>) -> Option<String> {
         u8::from(head.auto_title).to_string(),
         head.title.to_string(),
         root_code(head.group, GROUP_HEADER_CODES, "0")?,
-        root_code(
-            head.child_items_width,
-            &[
-                ("Equal", "1"),
-                ("LeftWide", "2"),
-                ("LeftWidest", "3"),
-                ("LeftNarrow", "4"),
-                ("LeftNarrowest", "5"),
-            ],
-            "0",
-        )?,
+        child_items_width_code(head.child_items_width)?.to_string(),
         u8::from(head.auto_fill_check).to_string(),
         u8::from(head.customizable).to_string(),
         u8::from(head.enabled).to_string(),
@@ -5295,6 +5265,12 @@ pub fn format_mobile_device_command_bar_content(item_ids: &[&str]) -> String {
     }
     out.push('}');
     out
+}
+
+fn child_items_width_code(value: Option<&str>) -> Option<&'static str> {
+    ibcmd_format_schema::form::CHILD_ITEMS_WIDTH_VALUES
+        .from_xml(value)
+        .map(|entry| entry.brace)
 }
 
 /// Reads one spelling of a property, refusing any the corpus never showed.

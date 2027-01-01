@@ -1210,8 +1210,8 @@ pub static ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_2_21_VALUES: ValueMap = ValueMap:
     },
     EnumEntry {
         brace: "1",
-        xml: None,
-        edt: None,
+        xml: Some("MakeDisable"),
+        edt: Some("MakeDisable"),
     },
     EnumEntry {
         brace: "2",
@@ -1962,6 +1962,8 @@ pub static CHILD_ITEMS_TITLE_LOCATION_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
+/// Form, Page and UsualGroup share the measured codes in all three slot
+/// sweeps. The default (Auto) is omitted from exported XML.
 pub static CHILD_ITEMS_WIDTH_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
@@ -1975,15 +1977,46 @@ pub static CHILD_ITEMS_WIDTH_VALUES: ValueMap = ValueMap::new(&[
     },
     EnumEntry {
         brace: "2",
+        xml: Some("LeftWide"),
+        edt: Some("LeftWide"),
+    },
+    EnumEntry {
+        brace: "3",
         xml: Some("LeftWidest"),
         edt: Some("LeftWidest"),
     },
     EnumEntry {
-        brace: "3",
+        brace: "4",
+        xml: Some("LeftNarrow"),
+        edt: Some("LeftNarrow"),
+    },
+    EnumEntry {
+        brace: "5",
         xml: Some("LeftNarrowest"),
         edt: Some("LeftNarrowest"),
     },
 ]);
+
+const CHILD_ITEMS_WIDTH_FIELD: FieldSpec = FieldSpec {
+    id: F_FORM_CHILD_ITEMS_WIDTH,
+    property_id: None,
+    since: crate::SchemaRevision::V3,
+    value_kind: ValueKind::Enum(&CHILD_ITEMS_WIDTH_VALUES),
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::Absent,
+    xml: XmlBinding {
+        tag: "ChildItemsWidth",
+        namespace: Some(FORM_LOGFORM_NS),
+        empty_style: XmlEmptyStyle::OmitWhenDefault,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "childItemsWidth",
+        implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
 
 const FORM_SLOTS_V50: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 
@@ -2048,26 +2081,7 @@ const FORM_FIELDS_V8_3_27: &[FieldSpec] = &[
         }),
         si: None,
     },
-    FieldSpec {
-        id: F_FORM_CHILD_ITEMS_WIDTH,
-        property_id: None,
-        since: crate::SchemaRevision::V3,
-        value_kind: ValueKind::Enum(&CHILD_ITEMS_WIDTH_VALUES),
-        min_profile: ProfileId::V8_3_27,
-        brace: BraceSlot::Absent,
-        xml: XmlBinding {
-            tag: "ChildItemsWidth",
-            namespace: Some(FORM_LOGFORM_NS),
-            empty_style: XmlEmptyStyle::OmitWhenDefault,
-            default_xml: None,
-        },
-        edt: Some(EdtBinding {
-            tag: "childItemsWidth",
-            implicit_default: None,
-            list_mode: EdtListMode::None,
-        }),
-        si: None,
-    },
+    CHILD_ITEMS_WIDTH_FIELD,
     FieldSpec {
         id: F_FORM_AUTO_FILL_CHECK,
         property_id: None,
@@ -3285,26 +3299,29 @@ pub const F_USUAL_GROUP_CONTROL_REPRESENTATION: FieldId = FieldId("ControlRepres
 
 const GROUP_SLOTS_V22: &[SlotAccounting] = &[SlotAccounting::RevisionTag];
 
-const PAGE_FIELDS_V8_3_27: &[FieldSpec] = &[FieldSpec {
-    id: F_PAGE_GROUP,
-    property_id: None,
-    since: crate::SchemaRevision::V3,
-    value_kind: ValueKind::Enum(&GROUPING_2_21_VALUES),
-    min_profile: ProfileId::V8_3_27,
-    brace: BraceSlot::Absent,
-    xml: XmlBinding {
-        tag: "Group",
-        namespace: Some(FORM_LOGFORM_NS),
-        empty_style: XmlEmptyStyle::OmitWhenDefault,
-        default_xml: None,
+const PAGE_FIELDS_V8_3_27: &[FieldSpec] = &[
+    FieldSpec {
+        id: F_PAGE_GROUP,
+        property_id: None,
+        since: crate::SchemaRevision::V3,
+        value_kind: ValueKind::Enum(&GROUPING_2_21_VALUES),
+        min_profile: ProfileId::V8_3_27,
+        brace: BraceSlot::Absent,
+        xml: XmlBinding {
+            tag: "Group",
+            namespace: Some(FORM_LOGFORM_NS),
+            empty_style: XmlEmptyStyle::OmitWhenDefault,
+            default_xml: None,
+        },
+        edt: Some(EdtBinding {
+            tag: "group",
+            implicit_default: None,
+            list_mode: EdtListMode::None,
+        }),
+        si: None,
     },
-    edt: Some(EdtBinding {
-        tag: "group",
-        implicit_default: None,
-        list_mode: EdtListMode::None,
-    }),
-    si: None,
-}];
+    CHILD_ITEMS_WIDTH_FIELD,
+];
 
 const PAGE_DELTA_V8_5_1: &[DeltaField] = &[DeltaField {
     spec: FieldSpec {
@@ -3414,6 +3431,7 @@ const USUAL_GROUP_FIELDS_V8_3_27: &[FieldSpec] = &[
         }),
         si: None,
     },
+    CHILD_ITEMS_WIDTH_FIELD,
 ];
 
 pub const USUAL_GROUP_BASE: BaseObjectSchema = BaseObjectSchema {

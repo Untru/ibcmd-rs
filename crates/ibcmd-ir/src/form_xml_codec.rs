@@ -253,6 +253,44 @@ mod tests {
     use ibcmd_format_schema::form_xml_order::child_order_2_21;
 
     #[test]
+    fn child_items_width_is_preserved_and_checked_on_each_owner() {
+        for target in [ProfileId::V8_5_1, ProfileId::V8_5_4] {
+            for owner in ["Form", "Page", "UsualGroup"] {
+                let upgrade = |width: &str| {
+                    let property = format!("<ChildItemsWidth>{width}</ChildItemsWidth>");
+                    let content = if owner == "Form" {
+                        format!("\t{property}\r\n")
+                    } else {
+                        format!(
+                            "\t<ChildItems>\r\n\t\t<{owner} name=\"Item\" id=\"1\">\r\n\
+                             \t\t\t{property}\r\n\t\t</{owner}>\r\n\t</ChildItems>\r\n"
+                        )
+                    };
+                    migrate_form_xml(
+                        &format!("<Form>\r\n{content}</Form>\r\n"),
+                        ProfileId::V8_3_27,
+                        target,
+                        child_order_2_21,
+                    )
+                };
+                for width in [
+                    "Equal",
+                    "LeftWide",
+                    "LeftWidest",
+                    "LeftNarrow",
+                    "LeftNarrowest",
+                ] {
+                    let xml = upgrade(width).unwrap();
+                    assert_eq!(xml.matches("<ChildItemsWidth>").count(), 1);
+                    assert!(xml.contains(&format!("<ChildItemsWidth>{width}</ChildItemsWidth>")));
+                }
+                let error = upgrade("UnknownWidth").unwrap_err().to_string();
+                assert!(error.contains("ChildItemsWidth") && error.contains("UnknownWidth"));
+            }
+        }
+    }
+
+    #[test]
     fn upgrades_all_seven_managed_form_families_via_form_ir_migration() {
         let input = concat!(
             "<Form>\r\n",

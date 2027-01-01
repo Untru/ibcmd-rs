@@ -577,11 +577,6 @@ fn apply_rules(
             .iter()
             .find(|entry| entry.brace == code)
         {
-            // The paired corpus omitted code 1. Isolated Button contrasts
-            // distinguish MakeDisable from the absent property (code 0).
-            Some(_) if rule.element == SERVER_BEHAVIOR => {
-                slots::scalar_xml(&tag, rule.element, code)?
-            }
             Some(entry) => entry.xml,
             None => slots::scalar_xml(&tag, rule.element, code)?,
         };

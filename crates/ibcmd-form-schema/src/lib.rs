@@ -494,14 +494,9 @@ pub fn form_item_spacing_xml(raw: &str) -> Option<&'static str> {
 }
 
 pub fn form_children_width_xml(raw: &str) -> Option<&'static str> {
-    match raw.trim() {
-        "1" => Some("Equal"),
-        "2" => Some("LeftWide"),
-        "3" => Some("LeftWidest"),
-        "4" => Some("LeftNarrow"),
-        "5" => Some("LeftNarrowest"),
-        _ => None,
-    }
+    ibcmd_format_schema::form::CHILD_ITEMS_WIDTH_VALUES
+        .from_brace(raw.trim())?
+        .xml
 }
 
 pub fn form_group_horizontal_align_xml(raw: &str) -> Option<&'static str> {

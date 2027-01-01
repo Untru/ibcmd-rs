@@ -826,6 +826,37 @@ fn modern_round_trip(
 }
 
 #[test]
+fn shared_form_enums_match_measured_storage_and_export() -> Result<()> {
+    use ibcmd_format_schema::form::{
+        CHILD_ITEMS_WIDTH_VALUES, ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_2_21_VALUES,
+    };
+    use ibcmd_format_schema::form_v85_slots::SERVER_BEHAVIOR;
+
+    let width = &CHILD_ITEMS_WIDTH_VALUES;
+    let behavior = &ON_MAIN_SERVER_UNAVAILABLE_BEHAVIOR_2_21_VALUES;
+    for (build, dialect) in [(Build::V851, "2.21"), (Build::V854, "2.22")] {
+        for (tag, name, map) in [
+            ("Form", "ChildItemsWidth", width),
+            ("Page", "ChildItemsWidth", width),
+            ("UsualGroup", "ChildItemsWidth", width),
+            ("Button", SERVER_BEHAVIOR, behavior),
+        ] {
+            let spec = build.property(tag, name).unwrap();
+            assert_eq!(map.entries.len(), spec.wire_mappings.len());
+            for value in spec.wire_mappings.keys() {
+                let xml = spec.non_default(value).then_some(value.as_str());
+                let code = spec.code(value).unwrap();
+                let entry = map.from_brace(code).unwrap();
+                assert_eq!(entry.xml, xml, "{dialect} {tag}.{name}={value}");
+                assert_eq!(map.from_xml(xml), Some(entry));
+                modern_round_trip(dialect, tag, name, value, spec)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn both_modern_sweeps_round_trip_storage_and_ordered_xml() {
     let mut failures = Vec::new();
     for (build, dialect, count, cases) in [
