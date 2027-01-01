@@ -161,7 +161,14 @@ pub fn configuration_facts(xml: &[u8]) -> Result<ConfigurationFacts> {
     Ok(ConfigurationFacts {
         uuid,
         compatibility,
-        shape: ConfigurationShape::for_compatibility(compatibility),
+        shape: if needs_current_root(properties, compatibility) {
+            let dialect = doc.version().context("missing Configuration XML version")?;
+            ConfigurationShape::for_compatibility(
+                ibcmd_platform::of_xml_dialect(dialect).compatibility_packed(),
+            )
+        } else {
+            ConfigurationShape::for_compatibility(compatibility)
+        },
         features,
     })
 }
@@ -568,6 +575,14 @@ fn resolve(text: &str, kind: &str, context: &DescriptorContext) -> Result<String
         .ok_or_else(|| anyhow!("{text} is not in the tree"))
 }
 
+// A V67 tuple cannot retain the terminal block-storage flag. Native
+// imports of Use keep the writer's root even in a lower compatibility mode.
+fn needs_current_root(properties: &Element, compatibility: u32) -> bool {
+    compatibility == VERSION_8_1_PACKED
+        || (ConfigurationShape::for_compatibility(compatibility) == ConfigurationShape::V67
+            && text_of(properties, cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE.0) == "Use")
+}
+
 pub(super) fn configuration_shape(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,
@@ -575,7 +590,7 @@ pub(super) fn configuration_shape(
     let compatibility = compatibility_of(object.properties()?, &context.version)?;
     // Old compatibility does not imply a legacy root layout. Both measured
     // Version8_1 configurations use the writing platform's current shape.
-    if compatibility == VERSION_8_1_PACKED {
+    if needs_current_root(object.properties()?, compatibility) {
         return Ok(ConfigurationShape::for_compatibility(
             context.platform().compatibility_packed(),
         ));
@@ -798,7 +813,7 @@ fn properties_tuple(
             &context.version,
         )
         .context("extension compatibility must be VersionX_Y_Z")?
-    } else if compatibility == VERSION_8_1_PACKED {
+    } else if needs_current_root(p, compatibility) {
         context.platform().compatibility_packed()
     } else {
         compatibility

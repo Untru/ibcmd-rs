@@ -2203,6 +2203,38 @@ mod tests {
     }
 
     #[test]
+    fn block_storage_uses_the_writer_root_even_in_lower_compatibility() {
+        for (dir, dialect, tag, writer_mode) in [
+            ("empty-xml-8.3.27", "2.20", "68", "80327"),
+            ("empty-xml-8.5.1", "2.21", "76", "80501"),
+        ] {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/file-infobase")
+                .join(dir);
+            let path = root.join("Configuration.xml");
+            let writer = DescriptorContext::new(&root, dialect).unwrap();
+            let original = fs::read_to_string(&path).unwrap();
+            let xml = original.replace(
+                "<CompatibilityMode>Version8_",
+                "<BinaryDataBlockStorageUseMode>Use</BinaryDataBlockStorageUseMode><CompatibilityMode>Version8_",
+            );
+            let current = format!(
+                "<CompatibilityMode>{}",
+                super::version_text(writer_mode.parse().unwrap())
+            );
+            let xml = xml.replace(&current, "<CompatibilityMode>Version8_3_8");
+            let bytes =
+                compile_descriptor("Configuration", &path, xml.as_bytes(), &writer).unwrap();
+            let tree = parse_row(&bytes).unwrap();
+            let fields = super::read_row(&tree).unwrap().tuple;
+            assert_eq!(fields[0].as_atom(), Some(tag));
+            assert_eq!(fields[26].as_atom(), Some("80308"));
+            assert_eq!(fields[43].as_atom(), Some(writer_mode));
+            assert_eq!(fields[60].as_atom(), Some("0"));
+        }
+    }
+
+    #[test]
     fn mobile_url_payload_keeps_platform_flags_and_checks_count() {
         let raw =
             r##"{1,{"#",75978d46-0060-4051-9c7e-ee13dd829d2b,{0,"https://example.org",0,1,0}}}"##;
