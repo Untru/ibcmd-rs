@@ -1422,3 +1422,30 @@ fn calendar_limits_are_independent_dates() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn zero_width_border_is_an_explicit_style() -> Result<()> {
+    let border = r#"<Border width="0"><v8ui:style xsi:type="v8ui:ControlBorderType">WithoutBorder</v8ui:style></Border>"#;
+    for (tag, dialect) in [
+        ("PeriodField", "2.20"),
+        ("ViewStatusAddition", "2.20"),
+        ("HTMLDocumentField", "2.22"),
+    ] {
+        let source = if tag == "ViewStatusAddition" {
+            form("Table", "", "").replace(
+                r#"<ViewStatusAddition name="A8" id="8">"#,
+                &format!(r#"<ViewStatusAddition name="A8" id="8">{border}"#),
+            )
+        } else {
+            form(tag, "Border", border)
+        };
+        let source = source.replace(
+            "version=\"2.20\"",
+            &format!(r#"xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" version="{dialect}""#),
+        );
+        let xml = round_trip_control(&source, dialect)?;
+        assert_eq!(xml.matches("<Border width=\"0\">").count(), 1, "{xml}");
+        assert!(xml.contains(">WithoutBorder</v8ui:style>"));
+    }
+    Ok(())
+}

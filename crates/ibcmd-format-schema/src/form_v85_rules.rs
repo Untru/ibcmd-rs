@@ -214,7 +214,7 @@ fn stored_property(tag: &str, property: &str) -> bool {
                 "GroupHorizontalAlign" | "ToolTip" | "Visible"
             )
             | ("SearchStringAddition" | "ViewStatusAddition", "ChildItems")
-            | ("ViewStatusAddition", "HorizontalStretch" | "Title")
+            | ("ViewStatusAddition", "HorizontalStretch" | "Title" | "Border")
             | (
                 "CalendarField"
                     | "FormattedDocumentField"

@@ -3081,6 +3081,7 @@ impl FormControlBorderSchema {
                 Some(FormFieldSchema::OPTIONS_BASE_SLOT + top_level_offset)
             }
             "CalendarField" if top_level_offset == 0 => Some(FormFieldSchema::OPTIONS_BASE_SLOT),
+            "ViewStatusAddition" if top_level_offset == 0 => Some(13),
             "LabelDecoration" | "PictureDecoration" | "ExtendedTooltip"
                 if top_level_offset == 0 =>
             {
@@ -3107,6 +3108,9 @@ impl FormControlBorderSchema {
             options.len(),
             options.first().map(|field| field.trim()),
         ) {
+            ("5", 24, "ViewStatusAddition", 0, Some("1"), 16, Some("1")) => {
+                (10, FormControlBorderStyle::WithoutBorder)
+            }
             ("37", 59, "LabelField", 0, Some("1"), 20, Some("11"))
             | ("37", 60, "LabelField", 1, Some("1"), 20, Some("11")) => {
                 (14, FormControlBorderStyle::WithoutBorder)

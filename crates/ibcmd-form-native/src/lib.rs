@@ -2983,7 +2983,20 @@ pub fn format_view_status_addition_payload(
     auto_max_width: bool,
     horizontal_stretch: Option<bool>,
 ) -> Option<String> {
-    // `1` is `Center`, as the exporter reads member 11 of the option tuple.
+    format_view_status_addition_payload_with_border(
+        horizontal_location,
+        auto_max_width,
+        horizontal_stretch,
+        ibcmd_format_schema::form::DEFAULT_BORDER_8_3_BRACE,
+    )
+}
+
+pub fn format_view_status_addition_payload_with_border(
+    horizontal_location: Option<&str>,
+    auto_max_width: bool,
+    horizontal_stretch: Option<bool>,
+    border: &str,
+) -> Option<String> {
     let location = root_code(
         horizontal_location,
         &[
@@ -2997,7 +3010,7 @@ pub fn format_view_status_addition_payload(
     Some(format!(
         "{{1,0,{stretch},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},\
          {{7,3,0,1,100}},{{7,3,0,1,100}},\
-         {{3,0,{{0}},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}},{location},{{0,1,0}},\
+         {border},{location},{{0,1,0}},\
          {auto_max_width},0,0}}",
         auto_max_width = u8::from(auto_max_width),
         stretch = native_tristate(horizontal_stretch),
@@ -3201,9 +3214,12 @@ pub fn format_native_control_border(style: Option<&str>, width: &str) -> Option<
         None => "0".to_string(),
         Some(style) => ibcmd_1c_vocab::border::control_border_code(style)?.to_string(),
     };
-    Some(format!(
-        "{{3,0,{{0}},{code},{width},0,{DEFAULT_APPEARANCE_UUID}}}"
-    ))
+    let appearance = if code == "0" && width == "0" {
+        "00000000-0000-0000-0000-000000000000"
+    } else {
+        DEFAULT_APPEARANCE_UUID
+    };
+    Some(format!("{{3,0,{{0}},{code},{width},0,{appearance}}}"))
 }
 
 /// The `{4,…}` picture reference member 1 of a picture decoration's payload

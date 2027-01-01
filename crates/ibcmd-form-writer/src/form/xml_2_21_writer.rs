@@ -871,18 +871,31 @@ pub fn apply_form_facts_for_dialect(
             )
             .map_err(|error| refusal(&edits, element, error))?;
             if edits.elements[element].tag == "HTMLDocumentField"
-                && let Some(Node::List(tuple)) = item.bag_tail.first()
-                && let [_, _, _, code, width, _, _] = tuple.as_slice()
-                && let Some(style) = code
+                && let Some(border) = item.bag_tail.first()
+                && border.to_text() != ibcmd_format_schema::form::DEFAULT_BORDER_8_3_BRACE
+            {
+                let Node::List(tuple) = border else {
+                    bail!("invalid HTMLDocumentField.Border");
+                };
+                let [_, _, _, code, width, _, _] = tuple.as_slice() else {
+                    bail!("unsupported HTMLDocumentField.Border tuple");
+                };
+                let style = code
                     .as_leaf()
                     .and_then(ibcmd_form_schema::FormControlBorderStyle::from_raw_code)
-                && let Some(width) = width.as_leaf()
-                && width.parse::<u32>().is_ok()
-                && let Some(encoded) =
+                    .context("unsupported HTMLDocumentField.Border style")?;
+                let width = width
+                    .as_leaf()
+                    .filter(|raw| raw.parse::<u32>().is_ok())
+                    .context("invalid HTMLDocumentField.Border width")?;
+                let encoded =
                     ibcmd_form_native::format_native_control_border(Some(style.xml_value()), width)
-                && item.bag_tail[0].to_text() == encoded
-                && (style.xml_value() != "WithoutBorder" || width != "1")
-            {
+                        .context("unsupported HTMLDocumentField.Border")?;
+                let text = border.to_text();
+                if text != encoded && text != "{3,0,{0},0,0,0,48312c09-257f-4b29-b280-284dd89efc1e}"
+                {
+                    bail!("unsupported HTMLDocumentField.Border appearance");
+                }
                 edits.insert_child(element, "Border", &format!(
                     "<Border width=\"{width}\">\r\n\t<v8ui:style xsi:type=\"v8ui:ControlBorderType\">{}</v8ui:style>\r\n</Border>\r\n",
                     style.xml_value()

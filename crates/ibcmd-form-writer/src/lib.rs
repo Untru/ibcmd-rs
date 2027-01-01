@@ -5037,10 +5037,11 @@ fn native_table_addition(
             auto_max_width,
             item.max_width.as_deref().unwrap_or("0"),
         ),
-        1 => native::format_view_status_addition_payload(
+        1 => native::format_view_status_addition_payload_with_border(
             item.scalars.get("HorizontalLocation").map(String::as_str),
             auto_max_width,
             item.horizontal_stretch,
+            &native_item_control_border(item)?,
         )
         .ok_or_else(|| anyhow!("a view status addition names an unmeasured location"))?,
         _ => native::format_search_control_addition_payload(

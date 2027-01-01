@@ -37312,7 +37312,10 @@ pub(super) fn format_form_child_item_xml(
     // `BackColor` before it 12 times and `BorderColor` 4 times (and `BackColor`
     // before `BorderColor` once), never the reverse, and nothing but
     // `ContextMenu`, `ExtendedTooltip` and `Events` follows it.
-    if item.tag == "LabelDecoration" {
+    if matches!(
+        item.tag,
+        "LabelDecoration" | "PeriodField" | "ViewStatusAddition"
+    ) {
         xml.push_str(&format_form_control_border_xml(item, indent + 1));
     }
     // `AutoShowOpenButtonMode` stands immediately ahead of
