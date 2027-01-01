@@ -7118,6 +7118,7 @@ fn dump_table_rows_streamed(
     } else {
         RootMetadataInventoryReport::default()
     };
+    let mut failed_rows = Vec::new();
     if generate_config_dump_info {
         // The root audit also sees unchanged descriptors in an incremental
         // run. Only converted rows can have failed to write this time.
@@ -7127,9 +7128,19 @@ fn dump_table_rows_streamed(
                 .get(&row.file_name)
                 .and_then(|entries| export_entry_note(Some(entries), &row.source_outputs()));
             if let Some(message) = row.source_failure(note.as_deref()) {
-                bail!("{message}");
+                failed_rows.push(FailedDumpRow {
+                    file_name: row.file_name.clone(),
+                    message,
+                });
             }
         }
+    }
+    if !failed_rows.is_empty() {
+        let messages = failed_rows
+            .iter()
+            .map(|row| row.message.as_str())
+            .collect::<Vec<_>>();
+        bail!("{}", messages.join("\n"));
     }
     drop(context);
     output.drain()?;

@@ -181,10 +181,13 @@ fn a_missing_subsystem_interface_blocks_streamed_overwrite_and_sync() -> anyhow:
         .unwrap()
         .1;
     let id = format!("{owner}.1");
-    fs::write(
-        rows.join(format!("{id}__part0.bin")),
-        deflate_raw(b"{8,0}")?,
-    )?;
+    let help = format!("{owner}.0");
+    for body in [&id, &help] {
+        fs::write(
+            rows.join(format!("{body}__part0.bin")),
+            deflate_raw(b"{8,0}")?,
+        )?;
+    }
     let names = common::files(&rows)
         .into_keys()
         .filter_map(|path| path.strip_suffix("__part0.bin").map(str::to_owned))
@@ -200,7 +203,13 @@ fn a_missing_subsystem_interface_blocks_streamed_overwrite_and_sync() -> anyhow:
         let output = run_dump(&rows, &out, &flags);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{flags:?}");
-        for token in [id.as_str(), "Ext/CommandInterface.xml", "kind=Subsystem"] {
+        for token in [
+            id.as_str(),
+            "Ext/CommandInterface.xml",
+            help.as_str(),
+            "Ext/Help.xml",
+            "kind=Subsystem",
+        ] {
             assert!(error.contains(token), "{error}");
         }
         assert_eq!(common::files(&out), before);
