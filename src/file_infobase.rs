@@ -1213,7 +1213,7 @@ mod tests {
             source_picture_spelling(&scratch).unwrap(),
             Some(EmptyPictureSpelling::Readable)
         );
-        write(&(stored + &readable));
+        write(&format!("{stored}{readable}"));
         assert!(source_picture_spelling(&scratch).is_err());
         write(&stored);
         fs::write(scratch.join(ibcmd_xml::source_tree::OVERWRITE_PENDING), b"").unwrap();
