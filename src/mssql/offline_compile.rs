@@ -23,6 +23,16 @@ pub(super) fn container(sql: &SqlExec) -> bool {
     sql.detached_reason() == Some(DETACHED)
 }
 
+/// Exercise the patch writers with stored rows and no process-wide SQL state.
+#[cfg(test)]
+pub(super) fn with_test_rows<T>(
+    root: &Path,
+    rows: std::collections::HashMap<String, Vec<u8>>,
+    work: impl FnOnce(&SqlExec) -> T,
+) -> T {
+    session::Session::new(root, rows).run(|| work(&SqlExec::detached(DETACHED)))
+}
+
 /// The name the container rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
 
@@ -102,7 +112,12 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_child_syncs =
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
+    let mut forms = None;
     let (main, mut register_descriptors, external_owner) = match context {
+        Some(crate::load::CompileContext::Configuration(imports)) => {
+            forms = Some(imports);
+            (None, Default::default(), None)
+        }
         Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
         Some(crate::load::CompileContext::External(owner)) => {
             (None, Default::default(), Some(owner))
@@ -235,7 +250,14 @@ pub(crate) fn compile_source_rows_offline_with_base(
             .par_iter()
             .map(|xml| {
                 session.run(|| {
-                    prepare_metadata_object_stage(sql, OFFLINE_DATABASE, xml.clone(), Some(&source))
+                    prepare_metadata_object_stage_for_files(
+                        sql,
+                        OFFLINE_DATABASE,
+                        xml.clone(),
+                        Some(&source),
+                        None,
+                        forms,
+                    )
                 })
             })
             .collect::<Result<Vec<_>>>()
@@ -1225,11 +1247,13 @@ mod tests {
         assert!(!read_back.contains("<AdditionSource>"), "{read_back}");
     }
 
-    /// An interceptor with no handler compiles under a stand-in and is stored
-    /// as the platform stores it: an empty first handler, then a second empty
-    /// one (a real extension: `9cc34712…,0,2,"",0`).
+    /// An interceptor with no handler compiles under a stand-in, and the event
+    /// it names is not stored at all: an element that names no handler neither
+    /// fills nor clears a slot (`handler-slots` rows `[["Before",""]]` and
+    /// `[[null,""]]`, both `stored: null`), so its block is the native empty
+    /// collection.
     #[test]
-    fn an_empty_interceptor_is_stored_with_two_empty_handlers() {
+    fn an_empty_interceptor_is_not_stored() {
         let xml = "\t<Events>\r\n\t\t<Event name=\"OnOpen\" callType=\"Before\"></Event>\r\n\t</Events>\r\n";
         let (own, call_types) = super::without_adoption(xml).unwrap();
         let stand_in = format!("{}0", super::STAND_IN);
@@ -1241,14 +1265,17 @@ mod tests {
             "{{1,3ccc650e-f631-4cae-8e33-3eaac610b5f9,\"{stand_in}\",1,0,3ccc650e-f631-4cae-8e33-3eaac610b5f9,0,1}}"
         );
         assert_eq!(
-            super::with_call_type_blocks(&block, &call_types),
-            "{1,3ccc650e-f631-4cae-8e33-3eaac610b5f9,\"\",1,0,3ccc650e-f631-4cae-8e33-3eaac610b5f9,0,2,\"\",0}"
+            super::with_call_type_blocks(&block, &call_types).unwrap(),
+            "{0,1,0}"
         );
     }
 
-    /// Two lines of one event (a handler before, then an empty one) are one
-    /// stored event with two handlers; an `After` line an empty first
-    /// handler and the handler second -- as a real extension stores them.
+    /// The lines of one event are its elements in document order, and each
+    /// writes the slot of its call type: a handler `Before` and then an empty
+    /// `Before` store the handler alone with one binding
+    /// (`[["Before","First"],["Before",""]]`), and an `After` line stores the
+    /// handler as the second binding behind an empty primary one
+    /// (`[["After","First"]]`: handler `""`, code 0, one later binding).
     #[test]
     fn an_event_s_lines_fold_into_one_stored_event() {
         let xml = "\t<Events>\r\n\t\t<Event name=\"OnCreateAtServer\" callType=\"Before\">Перед</Event>\r\n\t\t<Event name=\"OnCreateAtServer\" callType=\"Before\"></Event>\r\n\t\t<Event name=\"BeforeWriteAtServer\" callType=\"After\">После</Event>\r\n\t</Events>\r\n";
@@ -1265,8 +1292,8 @@ mod tests {
         );
         let block = format!("{{2,a,\"{first}\",b,\"{second}\",1,0,a,0,1,b,0,1}}");
         assert_eq!(
-            super::with_call_type_blocks(&block, &stand_ins),
-            "{2,a,\"Перед\",b,\"\",1,0,a,0,2,\"\",0,b,0,2,\"После\",1}"
+            super::with_call_type_blocks(&block, &stand_ins).unwrap(),
+            "{2,a,\"Перед\",b,\"\",1,0,a,0,1,b,0,2,\"После\",1}"
         );
     }
 
@@ -1277,12 +1304,22 @@ mod tests {
         let stand_in = format!("{}0", super::STAND_IN);
         let block = format!("{{1,e,\"{stand_in}\",1,0,e,0,1}}");
         assert_eq!(
-            super::with_call_type_blocks(&block, &stand_ins),
+            super::with_call_type_blocks(&block, &stand_ins).unwrap(),
             r#"{1,e,"Validate",1,0,e,3,2,"Finish",1}"#
         );
-        assert!(
+        // The same two elements with the second one `Before` are the table's
+        // `[["ChangeAndValidate","First"],["Before","Second"]]` row: the last
+        // element of the primary slot wins, with code 0 and one binding.
+        let (_, before_stand_ins) =
             super::without_adoption(&xml.replace("callType=\"After\"", "callType=\"Before\""))
-                .is_err()
+                .unwrap();
+        assert_eq!(
+            super::with_call_type_blocks(
+                &format!("{{1,e,\"{stand_in}\",1,0,e,0,1}}"),
+                &before_stand_ins
+            )
+            .unwrap(),
+            r#"{1,e,"Finish",1,0,e,0,1}"#
         );
     }
 

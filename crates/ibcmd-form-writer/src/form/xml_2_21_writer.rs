@@ -221,26 +221,22 @@ fn apply_group_events(
         .ok_or_else(|| anyhow!("<UsualGroup> events: unexpected 8.5 record {record}"))?;
     let mut events = Vec::new();
     for binding in bindings {
+        if binding.handler.is_empty() {
+            continue;
+        }
         let name = group_event_name_8_5_1(&binding.event)
             .ok_or_else(|| anyhow!("<UsualGroup> events: unknown 8.5 event {}", binding.event))?;
-        let call_type = match adoption {
-            Some(adoption) => Some(
-                adoption
-                    .event_call_type(name, &binding.handler)
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "<UsualGroup> event {name}/{} has no unambiguous stored call type",
-                            binding.handler
-                        )
-                    })?,
-            ),
-            None => None,
-        };
         events.push(ibcmd_form_body::form_body::FormBodyEvent {
             name: name.to_owned(),
             handler: binding.handler,
-            call_type,
+            stored_code: Some(binding.code),
+            call_type: None,
         });
+    }
+    if let Some(adoption) = adoption {
+        let owner = element_name(edits, group)
+            .ok_or_else(|| anyhow!("the group owning the event block has no name"))?;
+        adoption.mark_events(&owner, &mut events);
     }
     let body = ibcmd_form_body::form_body::format_form_events_xml(&events, 0);
     for child in edits.direct_children(group, "Events") {

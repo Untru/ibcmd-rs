@@ -487,7 +487,7 @@ impl CheckedRows {
         args.sync = false;
         args.write_binary_rows = false;
         args.write_manifest = false;
-        let report = super::dump_config_with(
+        let report = super::dump_config_with_selected_validation(
             &args,
             DumpHooks {
                 rows_snapshot: Some(Arc::new(self.rows)),

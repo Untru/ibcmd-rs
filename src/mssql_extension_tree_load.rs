@@ -839,9 +839,13 @@ impl RegisterUpdate {
 }
 
 impl Expected<'_> {
+    fn submitted(&self, path: &str) -> bool {
+        self.prefixes.is_empty() || under_prefixes(path, self.prefixes)
+    }
+
     /// The directory holding the expected file of `path`.
     fn root_of(&self, path: &str) -> &Path {
-        if self.prefixes.is_empty() || under_prefixes(path, self.prefixes) {
+        if self.submitted(path) {
             self.tree
         } else {
             self.active_export
@@ -1025,6 +1029,34 @@ fn descriptor_readback(
     ibcmd_xml::source_defaults::extension_readback_equal(source, output, verified)
 }
 
+/// Whether the exported form is the source one: as it stands, or with the
+/// handler lists projected onto the shape the platform writes back (the
+/// primary slot and then `After`, each with its own call type). Only the
+/// source side is projected, and only after the plain comparison failed.
+fn exported_form_matches(
+    source: &[u8],
+    output: &[u8],
+    files: &Expected<'_>,
+    relative: &str,
+) -> bool {
+    let document = relative.starts_with("Documents/");
+    let active = files.active_export.join(relative);
+    let equal = |expected: &[u8]| {
+        ibcmd_xml::source_defaults::extension_form_equal(expected, output, document)
+            || std::fs::read(&active).is_ok_and(|active| {
+                ibcmd_xml::source_defaults::extension_form_with_active_equal(
+                    expected, output, document, &active,
+                )
+            })
+    };
+    equal(source)
+        || (files.submitted(relative)
+            && crate::extension::build::project_extension_handler_slots(
+                files.tree, relative, source,
+            )
+            .is_some_and(|projected| equal(&projected)))
+}
+
 /// The proposed image exported back must be the tree, file for file.
 fn verify_export(
     image: &StorageImage,
@@ -1070,6 +1102,8 @@ fn verify_export(
                     )?;
                     true
                 } else if same_content(path, &left, &right)
+                    || (path.ends_with("/Ext/Template.xml")
+                        && ibcmd_xml::source_defaults::spreadsheet_font_scale_equal(&left, &right))
                     || crate::extension::adopted_type_witness::matches_sparse_register(
                         path,
                         &left,
@@ -1078,20 +1112,7 @@ fn verify_export(
                         source_version,
                     )
                     || (path.ends_with("/Ext/Form.xml")
-                        && (ibcmd_xml::source_defaults::extension_form_equal(
-                            &left,
-                            &right,
-                            path.starts_with("Documents/"),
-                        ) || std::fs::read(expected.active_export.join(path)).is_ok_and(
-                            |active| {
-                                ibcmd_xml::source_defaults::extension_form_with_active_equal(
-                                    &left,
-                                    &right,
-                                    path.starts_with("Documents/"),
-                                    &active,
-                                )
-                            },
-                        )))
+                        && exported_form_matches(&left, &right, expected, path))
                     || expected.preserves_common_form_state(path, &left, &right, &back)
                     || (path.ends_with(".xml")
                         && descriptor_readback(path, &left, &right, expected, &back))
@@ -1679,6 +1700,86 @@ mod versioned;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_submitted_forms_can_collapse_untyped_actions() -> Result<()> {
+        let scratch = Scratch::new("unselected-handlers");
+        let root = &scratch.0;
+        std::fs::create_dir_all(root.join("CommonForms"))?;
+        std::fs::write(
+            root.join("CommonForms/F.xml"),
+            "<MetaDataObject><CommonForm><Properties/></CommonForm></MetaDataObject>",
+        )?;
+        let path = "CommonForms/F/Ext/Form.xml";
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Commands><Command name="Run" id="1"><Action>First</Action><Action>Second</Action></Command></Commands></Form>"#;
+        let lost = source.replace("<Action>First</Action>", "");
+        for (prefix, submitted) in [("CommonForms/Other", false), ("CommonForms/F", true)] {
+            let expected = Expected {
+                tree: root,
+                active_export: root,
+                prefixes: &[prefix.to_owned()],
+                preserved_common_forms: BTreeMap::new(),
+                register_updates: BTreeMap::new(),
+            };
+            assert_eq!(
+                exported_form_matches(source.as_bytes(), lost.as_bytes(), &expected, path),
+                submitted
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn active_form_comparison_checks_projected_handlers_and_service_ids() -> Result<()> {
+        let scratch = Scratch::new("handler-slots");
+        std::fs::create_dir_all(&scratch.0)?;
+        let path = "Example/Ext/Form.xml";
+        let active = scratch.0.join(path);
+        std::fs::create_dir_all(active.parent().unwrap())?;
+        let files = Expected {
+            tree: &scratch.0,
+            active_export: &scratch.0,
+            prefixes: &[],
+            preserved_common_forms: BTreeMap::new(),
+            register_updates: BTreeMap::new(),
+        };
+        let descriptor = scratch.0.join("Example.xml");
+        let form = |handlers: &str, tip: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><Events>{handlers}</Events><ChildItems><Table name="T" id="1">{tip}</Table></ChildItems></Form>"#
+            )
+        };
+        let before = r#"<Event name="OnOpen" callType="Before">Start</Event>"#;
+        let after = r#"<Event name="OnOpen" callType="After">Finish</Event>"#;
+        let tip = r#"<ExtendedTooltip name="TExtendedTooltip" id="15"/>"#;
+        let source = form(&format!("{after}{before}"), "");
+        let actual = form(&format!("{before}{after}"), tip);
+        std::fs::write(
+            &descriptor,
+            "<MetaDataObject><CommonForm><Properties><ObjectBelonging>Adopted</ObjectBelonging></Properties></CommonForm></MetaDataObject>",
+        )?;
+        let compare = |input: &str, output: &str| {
+            exported_form_matches(input.as_bytes(), output.as_bytes(), &files, path)
+        };
+        assert!(!compare(&source, &actual));
+        std::fs::write(
+            &active,
+            form(
+                before,
+                &tip.replace("TExtendedTooltip", "TРасширеннаяПодсказка"),
+            ),
+        )?;
+        assert!(compare(&source, &actual));
+        assert!(compare(&form(&format!("{before}{after}"), ""), &actual));
+        for bad in [
+            actual.replace("After", "Override"),
+            actual.replace("Finish", "Other"),
+            actual.replace("15", "16"),
+        ] {
+            assert!(!compare(&source, &bad));
+        }
+        Ok(())
+    }
 
     #[test]
     fn readback_reports_every_rejected_file() {

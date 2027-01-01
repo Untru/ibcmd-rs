@@ -17,6 +17,8 @@ mod common_attribute_source;
 mod defined_type_source;
 #[path = "support/file_enum_value_removal.rs"]
 mod file_enum_value_removal;
+#[path = "support/file_storage_854.rs"]
+mod file_storage_854;
 #[path = "support/information_register_source.rs"]
 mod information_register_source;
 #[path = "support/retained_eds_selected_file.rs"]

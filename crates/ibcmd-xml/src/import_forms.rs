@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ibcmd_core::source_policy::SourceOperationPolicy;
 
+use crate::source_defaults::DroppedHandler;
 use crate::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter};
 
 #[derive(Clone, Copy)]
@@ -87,6 +88,7 @@ fn transform(
     family: &str,
     kind: ImportDocument,
     changed: &mut bool,
+    dropped: Option<&mut Vec<DroppedHandler>>,
 ) -> Option<XmlElement> {
     let named = |e: &XmlElement, name: &str| e.name().local() == name && uri(e, ns) == family;
     if uri(e, ns) != family {
@@ -123,6 +125,9 @@ fn transform(
             });
         }
         (ImportDocument::Form, "Events") => {
+            let Some(dropped) = dropped else {
+                return Some(e.with_children(children));
+            };
             let mut seen = BTreeSet::new();
             children.reverse();
             children.retain(|n| match n {
@@ -132,7 +137,19 @@ fn transform(
                             || matches!(a.kind(), AttributeKind::Ordinary(n) if n.raw() == "name")
                     }) =>
                 {
-                    attr(event, "name").is_none_or(|name| seen.insert(name.to_owned()))
+                    attr(event, "name").is_none_or(|name| {
+                        if seen.insert(name.to_owned()) {
+                            return true;
+                        }
+                        let handler = text(event).unwrap_or_default();
+                        if !handler.trim().is_empty() {
+                            dropped.push(DroppedHandler::Event {
+                                event: name.to_owned(),
+                                handler: handler.trim().to_owned(),
+                            });
+                        }
+                        false
+                    })
                 }
                 _ => true,
             });
@@ -207,6 +224,17 @@ pub fn normalize_with_shortcuts(
     kind: ImportDocument,
     project: fn(&str, &str) -> Option<String>,
 ) -> Option<Vec<u8>> {
+    normalize_with_handler_losses(source, kind, project, Some(&mut Vec::new()))
+}
+
+/// Pass None after slot projection: two distinct slots can have the same
+/// event name and no callType in an ordinary form's readback.
+pub fn normalize_with_handler_losses(
+    source: &[u8],
+    kind: ImportDocument,
+    project: fn(&str, &str) -> Option<String>,
+    mut dropped: Option<&mut Vec<DroppedHandler>>,
+) -> Option<Vec<u8>> {
     let document = XmlReader::from_slice(source).ok()?;
     let root = document.root();
     let expected = match kind {
@@ -263,6 +291,7 @@ pub fn normalize_with_shortcuts(
                 &family,
                 kind,
                 &mut changed,
+                dropped.as_deref_mut(),
             );
             leave(completed.undo, &mut ns);
             if let Some(parent) = stack.last_mut() {

@@ -53,6 +53,7 @@ pub(super) fn run(mut request: ExportQueryRequest) -> i32 {
         let mut args = export_args(&request.export);
         if kind == ExportQueryKind::Objects {
             if request.export.archive {
+                super::preflight_file_output(&request.export.common)?;
                 let dest = super::xml_archive::validate_archive_destination(
                     request.out.as_deref().expect("parser requires --out"),
                 )?;

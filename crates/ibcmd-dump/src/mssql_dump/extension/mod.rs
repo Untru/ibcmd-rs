@@ -44,14 +44,14 @@ pub use base_snapshot::{
 use sha1::{Digest, Sha1};
 
 use super::{
-    BinaryConfigRow, DirectStorageExportRecord, StorageImageSourceExportReport,
+    BinaryConfigRow, DirectStorageExportRecord, SourceOrigin, StorageImageSourceExportReport,
     config_row_from_binary, export_direct_storage_rows_to_source, inflate_raw_deflate,
 };
 use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::sql::SqlExec;
 
 mod defined_types;
-mod form;
+pub(super) mod form;
 mod project;
 mod standalone;
 #[doc(hidden)]
@@ -485,6 +485,10 @@ pub struct ExtensionContext {
     root_header: Option<String>,
     /// Why the ordinary converters printed nothing for a row, by row name.
     diagnostics: Mutex<BTreeMap<String, String>>,
+    /// Adopted forms whose stored events are missing from the written XML, by
+    /// row name. Apart from `diagnostics`: every form body row has one there,
+    /// because it carries no descriptor.
+    form_event_errors: Mutex<BTreeMap<String, String>>,
     /// The references the export resolved: type id -> `cfg:` name, and
     /// object id -> metadata reference. The projection prints values that
     /// were stored as ids with them.
@@ -550,6 +554,7 @@ impl ExtensionContext {
             packed_sha1: None,
             root_header: None,
             diagnostics: Mutex::default(),
+            form_event_errors: Mutex::default(),
             indexes: OnceLock::new(),
             compatibility: OnceLock::new(),
             base_provider: None,
@@ -609,6 +614,18 @@ impl ExtensionContext {
         if let Ok(mut diagnostics) = self.diagnostics.lock() {
             diagnostics.entry(row.to_owned()).or_insert(text);
         }
+    }
+
+    /// Remembers that the form of `row` lost a stored event: the form pass
+    /// fails the entry and removes its outputs.
+    pub(crate) fn note_form_event_error(&self, row: &str, text: String) {
+        if let Ok(mut errors) = self.form_event_errors.lock() {
+            errors.insert(row.to_owned(), text);
+        }
+    }
+
+    fn form_event_error(&self, row: &str) -> Option<String> {
+        self.form_event_errors.lock().ok()?.get(row).cloned()
     }
 
     fn diagnostic(&self, row: &str) -> Option<String> {
@@ -1370,6 +1387,7 @@ pub fn export_extension_image_to_source(
         .collect::<Result<Vec<_>>>()?;
     export_extension_records_to_source(
         records,
+        SourceOrigin::Infobase,
         image.source_profile().map(|p| p.as_str().to_owned()),
         plan.physical_entries(),
         output_dir,
@@ -1449,6 +1467,7 @@ pub fn export_active_extension_rows_to_source(
     let physical_entries = records.len();
     export_extension_records_to_source(
         records,
+        SourceOrigin::Infobase,
         Some(source_profile.to_owned()),
         physical_entries,
         output_dir,
@@ -1545,6 +1564,7 @@ pub fn export_extension_entries_with_base_to_source(
         .collect();
     let mut report = export_extension_records_to_source(
         records,
+        SourceOrigin::Standalone,
         Some(source_profile.to_owned()),
         physical_entries,
         output_dir,
@@ -1579,6 +1599,7 @@ pub fn export_extension_entries_with_base_to_source(
 #[allow(clippy::too_many_arguments)]
 fn export_extension_records_to_source(
     source_records: Vec<(DirectStorageExportRecord, Vec<u8>)>,
+    origin: SourceOrigin<'_>,
     source_profile: Option<String>,
     physical_entries: usize,
     output_dir: &Path,
@@ -1706,9 +1727,8 @@ fn export_extension_records_to_source(
         // The extended configuration is resolved through this module's
         // ExtensionContext base provider, not through the .cfe export's
         // foreign references.
-        None,
+        origin,
         write_dump_info,
-        None,
     );
     let context = active();
     drop(guard);
@@ -1738,10 +1758,9 @@ fn export_extension_records_to_source(
             ));
         }
         if entry.disposition == StorageExportDisposition::Supported
-            && let Err(error) = adjust_form_files(output_dir, entry, &context, &original_payloads)
-                .and_then(|()| {
-                    adjust_predefined_files(output_dir, entry, &context, &original_payloads)
-                })
+            && let Err(error) = adjust_form_files(output_dir, entry, &context).and_then(|()| {
+                adjust_predefined_files(output_dir, entry, &context, &original_payloads)
+            })
         {
             fail_outputs(output_dir, entry, error);
             continue;
@@ -2309,13 +2328,11 @@ fn adjust_predefined_files(
 /// (no schema namespace on the root of `Ext/Form.xml`) and the completion of
 /// items saved by an older platform (see [`form`]). The call types of an
 /// adopted form and its base form are written with the form itself
-/// (`form_extension::form_adoption`); here they are only checked against the
-/// stored event blocks of a form without a base form record.
+/// and checked before the source asset is written.
 fn adjust_form_files(
     output_dir: &Path,
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
-    packed_rows: &BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
     let adopted = entry
         .logical_name
@@ -2342,20 +2359,17 @@ fn adjust_form_files(
         if !normalized.ends_with("/Ext/Form.xml") {
             continue;
         }
+        if adopted.is_some()
+            && let Some(reason) = context.form_event_error(&entry.logical_name)
+        {
+            bail!("{reason}");
+        }
         let path = output_dir.join(output);
         let bytes = std::fs::read(&path).with_context(|| format!("failed to read {output}"))?;
         let text = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
         let mut adjusted = text.clone();
         if let Some(upgraded) = form::upgrade_items(&adjusted, inherited_tables.as_ref()) {
             adjusted = upgraded;
-        }
-        if adopted.is_some() {
-            let packed = packed_rows
-                .get(&entry.logical_name)
-                .context("the adopted form's storage body is missing")?;
-            let body = ibcmd_metadata_blob::parse_form_body_blob(packed)
-                .context("the adopted form's storage body is not readable")?;
-            form::check_call_types(&adjusted, &body.layout)?;
         }
         if old_root && !adjusted.contains("dcssch:") {
             adjusted = without_schema_namespace(&adjusted);
@@ -2716,6 +2730,116 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         false
+    }
+
+    #[test]
+    fn a_2_20_dump_checks_the_down_converted_events() -> Result<()> {
+        if !alone("mssql_dump::extension::tests::a_2_20_dump_checks_the_down_converted_events") {
+            return Ok(());
+        }
+        let _engine = ibcmd_cancel::engine();
+        let out =
+            std::env::temp_dir().join(format!("ibcmd-adopted-events-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&out);
+        use ibcmd_form_writer::form::load_8_5_1::{
+            down_convert_xml_2_21_form, up_convert_form_body_8_5_1,
+        };
+
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+    <Events><Event name="OnOpen">Keep</Event></Events>
+    <ChildItems>
+        <UsualGroup name="Clickable" id="1">
+            <ExtendedTooltip name="ClickableExtendedTooltip" id="2"/>
+            <Events>
+                <Event name="Click">GroupClick</Event>
+            </Events>
+        </UsualGroup>
+    </ChildItems>
+    <Attributes/>
+</Form>"#;
+        let (source, facts) = down_convert_xml_2_21_form(source, None, None)?;
+        let raw = ibcmd_form_writer::compile_native_form_body_through(
+            source.as_bytes(),
+            None,
+            None,
+            None,
+        )?;
+        let body = up_convert_form_body_8_5_1(&raw, &facts)?;
+        let original = ibcmd_form_body::parse_form_body_plain(&body)?;
+        assert!(
+            ibcmd_form_body::adoption_without_base_form(&original.layout)?
+                .stored_events
+                .iter()
+                .any(|event| event.handler == "GroupClick")
+        );
+
+        let bad = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let good = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let mut records = Vec::new();
+        // A well-framed stored handler with whitespace is dropped by the XML reader.
+        for (uuid, name, body) in [
+            (bad, "Broken", body.replace("Keep", "Bad Handler")),
+            (good, "Good", body),
+        ] {
+            let descriptor = format!(
+                r##"{{1,{{4,{{14,{{3,{{1,0,{uuid}}},"{name}",{{1,"en","{name}"}},"",1,0,{NIL_UUID},0}},0,1,{{2,{{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},{{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,2}}}},0}},{{0}},{{0}},0}},0}}"##
+            );
+            for (key, plain) in [(uuid.to_owned(), descriptor), (format!("{uuid}.0"), body)] {
+                let packed = ibcmd_module_blob::deflate_raw(plain.as_bytes())?;
+                records.push((
+                    DirectStorageExportRecord {
+                        logical_name: key.clone(),
+                        logical_key: key,
+                        part_count: 1,
+                        packed_bytes: packed.len(),
+                    },
+                    packed,
+                ));
+            }
+        }
+        let report = export_extension_records_to_source(
+            records,
+            SourceOrigin::Standalone,
+            None,
+            4,
+            &out,
+            false,
+            InfobaseConfigSourceVersion::V2_20,
+            None,
+            false,
+        )?;
+        assert_eq!(report.storage.failed, 1, "{:?}", report.storage.entries);
+        let failed = report
+            .storage
+            .entries
+            .iter()
+            .find(|e| e.logical_name == format!("{bad}.0"))
+            .unwrap();
+        assert_eq!(failed.disposition, StorageExportDisposition::Failed);
+        assert!(failed.outputs.is_empty());
+        let message = failed.message.as_deref().unwrap();
+        assert!(
+            message.contains("missing stored event") && message.contains("Bad Handler"),
+            "{message}"
+        );
+        let removed = Path::new("CommonForms/Broken/Ext/Form.xml");
+        assert!(
+            report
+                .source_receipt
+                .as_ref()
+                .unwrap()
+                .paths
+                .contains(removed)
+        );
+        assert!(!out.join(removed).exists());
+        let xml = std::fs::read_to_string(out.join("CommonForms/Good/Ext/Form.xml"))?;
+        assert!(
+            xml.contains(r#"<Event name="OnOpen" callType="Before">Keep</Event>"#)
+                && !xml.contains("GroupClick"),
+            "{xml}"
+        );
+        Ok(())
     }
 
     #[test]

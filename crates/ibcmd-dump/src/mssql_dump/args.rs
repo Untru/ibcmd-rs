@@ -175,10 +175,9 @@ pub struct MssqlDumpConfigArgs {
         conflicts_with_all = ["file_names", "file_name_lists", "objects"]
     )]
     pub collect_all_source_asset_diagnostics: bool,
-    /// Platform the XML is for: a release (8.3.27, 8.5.1) or an exact build
-    /// (8.3.27.2214, 8.5.1.1150); 8.3.x reads and writes XML 2.20, 8.5.x 2.21.
     #[arg(
         long,
+        help = ibcmd_platform_spec::platform::PLATFORM_FLAG_HELP,
         value_name = "VERSION",
         value_parser = ibcmd_platform_spec::platform::parse_flag,
         conflicts_with = "source_version"
