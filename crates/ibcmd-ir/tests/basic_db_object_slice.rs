@@ -2516,6 +2516,35 @@ fn form_and_template_descriptors_roundtrip_both_profiles() {
 }
 
 #[test]
+fn owned_template_revision_three_checks_the_action_and_projects_ordinary_xml() {
+    use ibcmd_format_schema::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR as ACTION;
+
+    let id = "50000000-0000-4000-8000-000000000001";
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let header = format!("{{4,{{1,0,{id}}},\"Sheet\",{{0}},\"\",0,0,{nil},0,0,3}}");
+    let row = |tail: &str| parse_row(format!("{{1,{{3,4,{header}{tail}}},0}}").as_bytes()).unwrap();
+    let profile = ProfileId::V8_5_4;
+    let stored = row(",1");
+    let object = decode_template_descriptor_row(&stored, profile).unwrap();
+    assert_eq!(
+        object.get(ACTION).and_then(IrValue::as_str),
+        Some("Warning")
+    );
+    assert_eq!(
+        encode_template_descriptor_row(&object, profile).unwrap(),
+        stored
+    );
+    let xml = encode_metadata_xml_with_resolver(&object, profile, &MapResolver::default()).unwrap();
+    assert!(xml.contains("<TemplateType>TextDocument</TemplateType>"));
+    assert!(!xml.contains("ActionOnConfigurationExtensionChangeError"));
+    let projected = decode_template_descriptor_row(&stored, ProfileId::V8_5_1).unwrap();
+    assert!(projected.get(ACTION).is_none());
+    for tail in ["", ",4", ",1,0"] {
+        assert!(decode_template_descriptor_row(&row(tail), profile).is_err());
+    }
+}
+
+#[test]
 fn fail_closed_on_invalid_wire_values_and_unknown_revisions() {
     let resolver = demo_resolver();
     let cat_xml = make_catalog_xml("2.20");

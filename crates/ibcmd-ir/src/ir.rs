@@ -281,6 +281,8 @@ pub enum FontReference {
 /// Designer XML (`v8ui:Font`), and EDT `.mdo` (`core:FontDef` / `core:FontRef`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontIr {
+    /// Explicit `lineHeight="0"` survives storage but is omitted by native XML.
+    pub explicit_zero_line_height: bool,
     pub kind: FontKindIr,
     pub reference: Option<FontReference>,
     pub face_name: Option<String>,

@@ -409,8 +409,15 @@ fn archive_with_row(row: Brace, with_module: bool) -> Vec<u8> {
         shape: ConfigurationShape::V68,
         features: Vec::new(),
     };
+    let mut names = vec![CONFIG.to_owned(), CLIENT.to_owned()];
+    if with_module {
+        names.push(format!("{CLIENT}.0"));
+    }
+    let versions =
+        ibcmd_rs::metadata_model::root::versions_row(&names, || uuid::Uuid::new_v4().to_string());
     let mut elements = [
         ("root", root_row(&facts)),
+        ("versions", versions),
         ("version", version_row(&facts).unwrap()),
         (CONFIG, config_plain),
     ]
@@ -704,6 +711,7 @@ fn websocket_declared_malformed_descriptor_does_not_become_form_or_partial_xml()
             .arg(&cf)
             .arg(&output)
             .args(["--source-version", version, "--fail-on-opaque"])
+            .arg("--overwrite")
             .env("PATH", "")
             .output()
             .unwrap();

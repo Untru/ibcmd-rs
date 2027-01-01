@@ -30,6 +30,21 @@ fn index_test_header(tag: &str, id: &str) -> String {
 }
 
 #[test]
+fn supplier_body_requires_the_full_archive_before_update() {
+    let out = TestScratch::new("supplier-update");
+    let body =
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned();
+    let result = export_cf_update_to_source(
+        "2.20",
+        vec![(body.clone(), Vec::new())],
+        &BTreeSet::from([body]),
+        &out,
+        InfobaseConfigSourceVersion::V2_20,
+    );
+    assert!(result.is_err_and(|error| error.is::<FullCfExportRequired>()));
+}
+
+#[test]
 fn innermost_walk_keeps_old_wrapper_rules_and_skips_only_direct_v4_headers() {
     let id = "10000000-1111-4111-8111-111111111111";
     let innermost = |text: &str| {
@@ -597,6 +612,7 @@ fn timing_report_add_assign_keeps_sqlcmd_bcp_breakdown() {
 fn dump_timing_summary_extracts_batch_followup_fields() {
     let half_gib = 512 * 1024 * 1024usize;
     let report = MssqlDumpConfigReport {
+        warnings: Vec::new(),
         database: "PerfDb".to_string(),
         output_dir: PathBuf::from(r"E:\ibcmd_lab\perf\full"),
         tables: vec![MssqlDumpedTableReport {
@@ -824,6 +840,21 @@ fn source_asset_discovery_fails_closed_for_recognized_family_decoder_misses() {
         dumped.source_assets.emitted + dumped.source_assets.opaque + dumped.source_assets.missing
     );
     assert!(dumped.source_assets.ensure_complete(true).is_err());
+}
+
+#[test]
+fn only_a_complete_empty_aggregate_row_set_can_be_omitted() {
+    for (rows, empty) in [("{0,0}", true), ("{0,1}", false), ("{0,0,{0}}", false)] {
+        let plain = r##"{0,{9,{3,{0,"Id",{0,{"#"}}},{0,"UseCode",{0,{"N"}}},{0,"Periodicity",{0,{"N"}}}},{0,0,ROWS}}}"##
+            .replace("ROWS", rows);
+        let decoded =
+            parse_accumulation_register_aggregates_blob(&deflate_for_test(plain.as_bytes()));
+        assert_eq!(
+            decoded.is_some_and(|items| items.is_empty()),
+            empty,
+            "{rows}"
+        );
+    }
 }
 
 #[test]
@@ -1344,6 +1375,13 @@ fn maps_additional_object_family_module_suffixes_to_source_layout() {
             "Status",
             "0",
             PathBuf::from("Enums/Status/Ext/ManagerModule.bsl"),
+        ),
+        (
+            "Queue",
+            "Queues",
+            "Events",
+            "1",
+            PathBuf::from("Queues/Events/Ext/ManagerModule.bsl"),
         ),
         (
             "Task",
@@ -2800,6 +2838,7 @@ fn maps_selected_configuration_ext_headers_without_module_group() {
     let paths = source_asset_paths_with_indexes(
         &rows,
         &eds_export::SourceRows::new(&[], None),
+        &BTreeSet::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -2853,6 +2892,7 @@ fn does_not_treat_orphan_picture_suffix_as_configuration_splash() {
     let paths = source_asset_paths_with_indexes(
         &rows,
         &eds_export::SourceRows::new(&[], None),
+        &BTreeSet::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -2901,6 +2941,7 @@ fn publishes_the_plain_row_when_superseded_generations_claim_its_path() {
     let paths = source_asset_paths_with_indexes(
         &rows,
         &eds_export::SourceRows::new(&[], None),
+        &BTreeSet::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -4444,6 +4485,24 @@ fn keeps_form_module_but_suppresses_opaque_choice_list_asset() {
 }
 
 #[test]
+fn opaque_configuration_keeps_the_inventory_reason_of_its_own_row() {
+    let reason = "Configuration.xml not written (header)";
+    let entries = vec![
+        StorageExportEntryReport::opaque_packed("other", "other", 1, 1, "unrelated"),
+        StorageExportEntryReport::opaque_packed("descriptor", "descriptor", 1, 1, reason),
+    ];
+    let report = StorageImageSourceExportReport {
+        output_dir: "output".into(),
+        source_version: "2.20".to_owned(),
+        files_written: 0,
+        configuration_id: Some("descriptor".to_owned()),
+        storage: StorageExportReport::from_parts(None, 2, 2, entries),
+        source_receipt: None,
+    };
+    assert_eq!(report.missing_configuration_reason(), Some(reason));
+}
+
+#[test]
 fn protected_source_receipt_uses_typed_completeness_not_informational_messages() {
     let mut root = StorageExportEntryReport::supported_packed(
         "root",
@@ -4461,6 +4520,7 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         Vec::new(),
     );
     omitted.message = Some("native omits this source asset".to_owned());
+    omitted.no_file_kind = Some("EmptyHelp");
     let mut assets = SourceAssetCompletenessReport {
         native_omitted: 1,
         ..Default::default()
@@ -4470,6 +4530,7 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         output_dir: "output".into(),
         source_version: "2.20".to_owned(),
         files_written: 1,
+        configuration_id: None,
         storage: StorageExportReport::from_parts(None, 2, 2, vec![root, omitted]),
         source_receipt: Some(StorageImageSourceReceipt {
             paths: BTreeSet::from([PathBuf::from("Configuration.xml")]),
@@ -4482,6 +4543,9 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         }),
     };
     assert_eq!(report.complete_source_paths().unwrap().len(), 1);
+    report.storage.entries[1].no_file_kind = None;
+    assert!(report.complete_source_paths().is_err());
+    report.storage.entries[1].no_file_kind = Some("EmptyHelp");
     // Keep the legacy JSON contract unchanged, including informative notes.
     assert!(
         serde_json::to_value(&report)
@@ -17618,7 +17682,11 @@ fn an_empty_subsystem_command_interface_is_a_native_omission() {
             .iter()
             .find(|row| row.file_name == body)
             .unwrap();
-        assert_eq!(row.native_source_asset_omitted, omitted, "{payload}");
+        assert_eq!(
+            row.no_file_kind,
+            omitted.then_some("EmptyCommandInterface"),
+            "{payload}"
+        );
     }
 }
 
@@ -20762,6 +20830,8 @@ fn template_index_matches_ir_for_owned_and_common_descriptors() {
         let code = entry.brace;
         for (payload, profile, common) in [
             (format!("{{2,{code},{legacy}}}"), ProfileId::V8_3_27, false),
+            (format!("{{2,{code},{header}}}"), ProfileId::V8_5_4, false),
+            (format!("{{3,{code},{v4},1}}"), ProfileId::V8_5_4, false),
             (format!("{{4,{header},{code}}}"), ProfileId::V8_3_27, true),
             (format!("{{5,{v4},{code},1}}"), ProfileId::V8_5_4, true),
         ] {
@@ -20798,6 +20868,9 @@ fn template_index_rejects_wrong_identity_layout_and_common_template_flag() {
     for (id, payload) in [
         (other, format!("{{2,4,{header}}}")),
         (uuid, format!("{{2,\"4\",{header}}}")),
+        (uuid, format!("{{3,4,{header}}}")),
+        (uuid, format!("{{3,4,{header},4}}")),
+        (uuid, format!("{{3,4,{header},1,0}}")),
         (uuid, format!("{{4,4,{header}}}")),
         (uuid, format!("{{4,{header},4,1}}")),
         (uuid, format!("{{5,{header},4,4}}")),

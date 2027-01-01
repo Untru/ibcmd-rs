@@ -342,26 +342,17 @@ fn rewrite_report(
             packed_bytes: bytes,
             disposition: StorageExportDisposition::Supported,
             outputs: Vec::new(),
+            no_file_kind: Some("ExternalReferences"),
+            warning: None,
             message: Some("configuration references, used to resolve types".into()),
         });
     }
-    storage.physical_entries = entries.len();
-    let count = |d: StorageExportDisposition| {
-        storage
-            .entries
-            .iter()
-            .filter(|entry| entry.disposition == d)
-            .count()
-    };
-    let (supported, opaque, failed) = (
-        count(StorageExportDisposition::Supported),
-        count(StorageExportDisposition::Opaque),
-        count(StorageExportDisposition::Failed),
+    *storage = ibcmd_cf::export::StorageExportReport::from_parts(
+        storage.source_profile.take(),
+        entries.len(),
+        storage.entries.len(),
+        std::mem::take(&mut storage.entries),
     );
-    storage.supported = supported;
-    storage.opaque = opaque;
-    storage.failed = failed;
-    storage.logical_entries = storage.entries.len();
 }
 
 #[cfg(test)]
@@ -402,6 +393,7 @@ mod tests {
             output_dir: "out".into(),
             source_version: "2.20".into(),
             files_written: 1,
+            configuration_id: None,
             source_receipt: None,
             storage: ibcmd_cf::export::StorageExportReport::from_parts(
                 None,

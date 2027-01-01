@@ -387,6 +387,13 @@ const ROUTES: &[SourceAssetRoute] = &[
     ),
     route!("Enum", ManagerModule, ".0", "Ext/ManagerModule.bsl", Module),
     route!(
+        "Queue",
+        ManagerModule,
+        ".1",
+        "Ext/ManagerModule.bsl",
+        Module
+    ),
+    route!(
         "ExchangePlan",
         ObjectModule,
         ".2",

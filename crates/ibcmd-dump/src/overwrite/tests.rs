@@ -298,6 +298,19 @@ fn scratch_appearing_during_render_still_fences_publication() -> Result<()> {
 }
 
 #[test]
+fn a_partial_overwrite_never_withdraws_a_late_arrival() -> Result<()> {
+    let root = TestScratch::new("partial-overwrite");
+    let mut stage = Overwrite::prepare(&root)?;
+    write_tree(&stage.tree(), "partial")?;
+    assert!(stage.restrict_to_empty()?);
+    fs::write(root.join("personal"), "keep")?;
+    assert!(stage.publish().is_err());
+    assert_eq!(fs::read_to_string(root.join("personal"))?, "keep");
+    assert_eq!(fs::read_dir(&*root)?.count(), 1);
+    Ok(())
+}
+
+#[test]
 fn plain_export_beside_leftovers_never_replaces_a_late_arrival() -> Result<()> {
     let root = TestScratch::new("plain-export");
     let other = root.join(format!("{EXPORT_SCRATCH_PREFIX}{}", uuid::Uuid::new_v4()));

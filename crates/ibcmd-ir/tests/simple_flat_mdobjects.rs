@@ -536,6 +536,7 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
         (
             "Font",
             StyleValueIr::Font(FontIr {
+                explicit_zero_line_height: false,
                 kind: FontKindIr::Absolute,
                 reference: None,
                 face_name: Some("Arial".to_owned()),
@@ -551,6 +552,7 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
         (
             "Font",
             StyleValueIr::Font(FontIr {
+                explicit_zero_line_height: false,
                 kind: FontKindIr::StyleItem,
                 reference: Some(ibcmd_ir::ir::FontReference::Name(
                     "style:NormalTextFont".to_owned(),
@@ -568,6 +570,7 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
         (
             "Font",
             StyleValueIr::Font(FontIr {
+                explicit_zero_line_height: false,
                 kind: FontKindIr::StyleItem,
                 reference: Some(ibcmd_ir::ir::FontReference::Name(
                     "style:CustomBaseFont".to_owned(),
@@ -585,6 +588,7 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
         (
             "Font",
             StyleValueIr::Font(FontIr {
+                explicit_zero_line_height: false,
                 kind: FontKindIr::WindowsFont,
                 reference: Some(ibcmd_ir::ir::FontReference::Name(
                     "sys:DefaultGUIFont".to_owned(),
@@ -602,6 +606,7 @@ fn style_item_round_trips_colors_fonts_borders_and_headers() {
         (
             "Font",
             StyleValueIr::Font(FontIr {
+                explicit_zero_line_height: false,
                 kind: FontKindIr::AutoFont,
                 reference: None,
                 face_name: None,

@@ -105,12 +105,18 @@ Each build contains one absolute font with this payload.
 {8,0,831,100,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100,0}
 ```
 
-Designer writes height 10, weight 400 as false for bold, three false
-decoration flags, the face name and scale 100. The schema checks the
-complete fixed layout including the zero suffix. The reader rejects other
-suffixes. These samples do not distinguish which input selects 831 over
-575. The writer keeps its existing 575 mask. Rebuilding from XML therefore
-preserves the displayed properties and normalizes the mask.
+Joining source XML, native XML and inflated CF descriptors by UUID gives
+four fonts among 196 StyleItems in each of the three samples. Only the
+absolute font in each 8.5 source specifies `lineHeight="0"`. Native XML
+omits it and retains all other attributes. The corresponding 8.3.27 font
+has no such attribute in either tree and ends at scale 100 in storage
+(revision 7, mask 575). The 8.5 mask adds bit 256 (575 + 256 = 831)
+and the zero follows scale. These samples establish only explicit zero
+for absolute fonts. They do not establish a nonzero encoding or a
+`lineHeight` layout for other kinds.
+
+WindowsFont, StyleItem and AutoFont each occur once per sample with mask
+zero and the exact tail `1,100`. None carries a further field.
 
 ## Other model differences
 

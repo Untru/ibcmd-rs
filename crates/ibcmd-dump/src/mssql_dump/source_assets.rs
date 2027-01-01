@@ -73,7 +73,7 @@ pub(super) fn build_body_owner_source_index_for_rows(
     let eds_dirs = sources.owner_dirs();
     // A common template the configuration root does not name is a stale store
     // record; neither its descriptor nor its own body and help are exported.
-    let root_order = super::build_configuration_root_child_order_from_texts(rows);
+    let roots = super::configuration_root_metadata_file_names_from_texts(rows);
     for row in rows {
         let (Some(kind), Some(folder), Some(header)) =
             (row.kind.as_deref(), row.folder, row.header.as_ref())
@@ -81,8 +81,9 @@ pub(super) fn build_body_owner_source_index_for_rows(
             continue;
         };
         if ibcmd_schema::metadata_kind::is_common_template_kind(kind)
-            && !root_order.is_empty()
-            && !root_order.contains_key(&row.file_name)
+            && roots
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&row.file_name))
         {
             continue;
         }
@@ -110,7 +111,10 @@ pub(super) fn build_body_owner_source_index_for_rows(
     index
 }
 
-pub(super) fn configuration_module_groups(file_names: &BTreeSet<String>) -> BTreeSet<String> {
+pub(super) fn configuration_module_groups(
+    file_names: &BTreeSet<String>,
+    metadata: &[MetadataTextRow],
+) -> BTreeSet<String> {
     let mut suffixes_by_id = BTreeMap::<&str, BTreeSet<&str>>::new();
     for file_name in file_names {
         let Ok(row_id) = ConfigRowId::parse(file_name) else {
@@ -128,6 +132,13 @@ pub(super) fn configuration_module_groups(file_names: &BTreeSet<String>) -> BTre
                 && is_configuration_module_group(metadata_id, suffixes)
         })
         .map(|(metadata_id, _)| metadata_id.to_string())
+        // Sparse configurations and extensions can store just one body
+        // under the embedded header, without any application modules.
+        .chain(
+            metadata
+                .iter()
+                .filter_map(|row| super::parse_configuration_header_uuid(&row.text)),
+        )
         .collect()
 }
 
@@ -260,20 +271,17 @@ pub(super) fn dynamic_source_asset(
 
     // An empty interface (`{7,0,0,0,0,0,0}`) is named in ConfigDumpInfo.xml
     // but never written (fixture `empty_root_interface`, 8.3.27.2214).
-    if context.configuration_module_groups.contains(owner_uuid)
-        && matches!(suffix, "9" | "a")
+    if context.is_configuration_group(owner_uuid)
+        && let Some(route) =
+            ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                .route_by_suffix("Configuration", suffix)
+        && matches!(
+            route.role(),
+            SourceAssetRole::MainSectionCommandInterface | SourceAssetRole::CommandInterface
+        )
         && parse_command_interface_blob(bytes, context.command_refs, context.metadata_refs)
-            .is_some_and(|interface| !interface.is_empty())
+            .is_some()
     {
-        let route = ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
-            .route_by_suffix("Configuration", suffix)
-            .filter(|route| {
-                matches!(
-                    route.role(),
-                    ibcmd_compiler_families::compiler::families::assets::SourceAssetRole::MainSectionCommandInterface
-                        | ibcmd_compiler_families::compiler::families::assets::SourceAssetRole::CommandInterface
-                )
-            })?;
         return Some(SourceAsset {
             primary_path: PathBuf::from(route.relative_path()),
             kind: SourceAssetKind::CommandInterface,
@@ -347,6 +355,20 @@ pub(super) fn dynamic_source_asset(
     None
 }
 
+pub(super) fn empty_aggregate_body(context: &DumpRowContext<'_>, id: &str, bytes: &[u8]) -> bool {
+    let Some((owner, suffix)) = id.split_once('.') else {
+        return false;
+    };
+    context
+        .owner_kind(owner)
+        .and_then(|kind| {
+            ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                .route_by_suffix(kind, suffix)
+        })
+        .is_some_and(|route| route.role() == SourceAssetRole::Aggregates)
+        && parse_accumulation_register_aggregates_blob(bytes).is_some_and(|items| items.is_empty())
+}
+
 pub(super) fn dynamic_owner_bound_source_asset(
     row_id: &ConfigRowId<'_>,
     owner: &BodyOwnerSourceReference,
@@ -387,7 +409,8 @@ pub(super) enum OwnerBoundSourceAssetFailure {
 const ROLE_RIGHTS_DECODER_MISS: &str = "role_rights_decoder_failed";
 const ACCUMULATION_REGISTER_AGGREGATES_DECODER_MISS: &str =
     "accumulation_register_aggregates_decoder_failed";
-const ACCUMULATION_REGISTER_AGGREGATES_EMPTY: &str = "accumulation_register_aggregates_empty";
+pub(super) const ACCUMULATION_REGISTER_AGGREGATES_EMPTY: &str =
+    "accumulation_register_aggregates_empty";
 
 pub(super) fn owner_bound_source_asset(
     route: &SourceAssetRoute,
@@ -782,6 +805,8 @@ pub(crate) enum SourceAssetKind {
     /// A vendor configuration kept for support: the row holds the `.cf`
     /// deflated once more than the storage layer's own deflate.
     ParentConfigurationFile,
+    /// Preserve the list itself when it cannot name all stored files.
+    UnresolvedParentList(String),
     PredefinedData {
         model: PredefinedDataSourceModel,
         /// The metadata object that owns the body. A chart of accounts names
@@ -823,7 +848,7 @@ pub(super) struct SourceAsset {
 
 pub(super) enum WrittenSourceAsset {
     /// The platform retains the storage row in its inventory and writes no file.
-    NativeOmission,
+    NativeOmission(&'static str),
     Emitted {
         primary_path: PathBuf,
         diagnostics: Vec<FormSourceAssetDiagnostic>,
@@ -1000,6 +1025,7 @@ fn is_superseded_generation_owner(owner: &str) -> bool {
 pub(super) fn source_asset_paths_with_indexes(
     rows: &[ConfigRow],
     sources: &SourceRows<'_>,
+    configuration_groups: &BTreeSet<String>,
     command_refs: &BTreeMap<String, String>,
     metadata_refs: &BTreeMap<String, MetadataCommandReference>,
     object_refs: &BTreeMap<String, String>,
@@ -1036,6 +1062,8 @@ pub(super) fn source_asset_paths_with_indexes(
     let metadata_texts = sources.texts;
     let eds_dirs = sources.owner_dirs();
 
+    let has_configuration =
+        super::config_dump_info::configuration_top_level_reference(object_refs).is_some();
     let mut paths = BTreeMap::new();
     for (metadata_id, suffixes) in suffixes_by_id {
         if file_names.contains(metadata_id) {
@@ -1093,6 +1121,14 @@ pub(super) fn source_asset_paths_with_indexes(
             if !is_configuration_group && !suffixes.contains(suffix) {
                 continue;
             }
+            // A selection can lack the root. When present, use the same
+            // owners as dynamic discovery even if an unrelated body decodes.
+            if has_configuration
+                && !configuration_groups.contains(metadata_id)
+                && !super::config_dump_info::is_configuration_alias(metadata_id, object_refs)
+            {
+                continue;
+            }
             let interface_id = format!("{metadata_id}.{suffix}");
             let is_selected_header = rows_by_file_name
                 .get(interface_id.as_str())
@@ -1124,17 +1160,6 @@ pub(super) fn source_asset_paths_with_indexes(
             }
         }
     }
-    let list_texts = parent_configuration_list_ids(&paths)
-        .into_iter()
-        .filter_map(|list_id| {
-            let bytes = rows_by_file_name
-                .get(list_id.as_str())?
-                .binary_bytes()
-                .ok()?;
-            Some((list_id, inflated_row_text(&bytes)?))
-        })
-        .collect::<BTreeMap<_, _>>();
-    insert_parent_configuration_assets(&mut paths, &list_texts, &file_names);
     let discoveries = parallel::install(|| {
         metadata_texts
             .par_iter()
@@ -1207,6 +1232,7 @@ pub(super) fn source_asset_paths_with_indexes(
     paths
 }
 
+pub(super) const TEMPLATE_TYPE_MISS: &str = "template_source_asset_type_unclassified";
 pub(super) const FORM_HELP_DISCOVERY_MISS: &str = "form_help_decoder_failed";
 pub(super) const HELP_DISCOVERY_MISS: &str = "help_decoder_failed";
 
@@ -1325,10 +1351,7 @@ pub(super) fn source_asset_discovery_misses(
         if file_names.contains(body_id.as_str())
             && template_body_source_asset(template_ref.template_type).is_none()
         {
-            misses.insert(
-                body_id,
-                "template_source_asset_type_unclassified".to_string(),
-            );
+            misses.insert(body_id, TEMPLATE_TYPE_MISS.to_string());
         }
     }
     misses
@@ -1498,53 +1521,127 @@ pub(super) fn form_body_asset_paths(
     paths
 }
 
-/// The vendor configurations a configuration on support keeps, each
-/// exported whole as `Ext/ParentConfigurations/<name>.cf`.
-///
-/// `Ext/ParentConfigurations.bin` lists them: `{6,0,<count>,<uuid>,0,<uuid>,
-/// "<version>","<vendor>","<name>",...}`, and the configuration root keeps
-/// each one's `.cf` in the row suffixed by that first uuid. 8.5.1.1150 BSP
-/// 3.2.1.356: one entry, `БиблиотекаСтандартныхПодсистемДемо`, whose row
-/// inflates to the native file byte for byte. A record naming more than one
-/// vendor configuration is left alone: where the next entry starts is not on
-/// record.
+/// The list and the vendor files can have different owners. The list belongs
+/// to the configuration header, the vendor UUIDs suffix its descriptor ID.
 pub(super) fn insert_parent_configuration_assets(
     paths: &mut BTreeMap<String, SourceAsset>,
     list_texts: &BTreeMap<String, String>,
     file_names: &BTreeSet<&str>,
+    metadata: &[MetadataTextRow],
 ) {
     for (list_id, text) in list_texts {
-        if paths
-            .get(list_id)
-            .is_none_or(|asset| asset.primary_path != Path::new("Ext/ParentConfigurations.bin"))
-        {
+        let Some(list) = paths.get_mut(list_id) else {
+            continue;
+        };
+        if list.primary_path != Path::new("Ext/ParentConfigurations.bin") {
             continue;
         }
-        let Some((uuid, name)) = parent_configuration_entry(text) else {
+        let Some(fields) = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0) else {
             continue;
         };
-        let suffix = format!(".{uuid}");
-        let bodies = file_names
-            .iter()
-            .filter(|file_name| file_name.ends_with(suffix.as_str()))
-            .collect::<Vec<_>>();
-        let [body] = bodies.as_slice() else {
+        let bodies = if let Some((uuid, name)) = single_parent_fields(&fields) {
+            // Retain the single-supplier lookup even for a detached row set.
+            let suffix = format!(".{uuid}");
+            let mut matches = file_names.iter().filter(|id| id.ends_with(suffix.as_str()));
+            let (Some(body), None) = (matches.next(), matches.next()) else {
+                continue;
+            };
+            vec![(body.to_string(), name)]
+        } else if ibcmd_schema::configuration_root::has_multiple_suppliers(&fields) {
+            let Some(mut bodies) = parent_configuration_bodies(text, metadata) else {
+                list.kind = SourceAssetKind::UnresolvedParentList(
+                    "ParentConfigurations.bin saved, supplier names or IDs could not be matched uniquely".to_owned(),
+                );
+                continue;
+            };
+            let mut missing = Vec::new();
+            bodies.retain(|(key, name)| {
+                let stored = file_names.contains(key.as_str());
+                if !stored {
+                    missing.push(format!("{name}.cf ({key})"));
+                }
+                stored
+            });
+            if !missing.is_empty() {
+                list.kind = SourceAssetKind::UnresolvedParentList(format!(
+                    "ParentConfigurations.bin saved, missing stored supplier bodies: {}",
+                    missing.join(", ")
+                ));
+            }
+            bodies
+        } else {
             continue;
         };
-        paths.insert(
-            (*body).to_string(),
-            SourceAsset {
-                primary_path: PathBuf::from("Ext/ParentConfigurations").join(format!("{name}.cf")),
-                kind: SourceAssetKind::ParentConfigurationFile,
-            },
-        );
+        for (body, name) in bodies {
+            paths.insert(
+                body,
+                SourceAsset {
+                    primary_path: PathBuf::from("Ext/ParentConfigurations")
+                        .join(format!("{name}.cf")),
+                    kind: SourceAssetKind::ParentConfigurationFile,
+                },
+            );
+        }
     }
+}
+
+fn parent_configuration_bodies(
+    text: &str,
+    metadata: &[MetadataTextRow],
+) -> Option<Vec<(String, String)>> {
+    let suppliers = multiple_parent_configurations(text)?;
+    let mut roots = metadata
+        .iter()
+        .filter(|row| super::is_configuration_metadata_row(row));
+    let root = &roots.next()?.file_name;
+    if roots.next().is_some() {
+        return None;
+    }
+    Some(
+        suppliers
+            .into_iter()
+            .map(|(id, name)| (format!("{root}.{id}"), name))
+            .collect(),
+    )
+}
+
+/// A complete distribution record with a unique, portable filename per ID.
+/// The caller joins these names to the stored bodies or the source files.
+#[doc(hidden)]
+pub fn multiple_parent_configurations(text: &str) -> Option<Vec<(String, String)>> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if scan_1c_braced_value(text, 0)? != text.len() {
+        return None;
+    }
+    let fields = split_1c_braced_fields(text, 0)?;
+    let suppliers = ibcmd_schema::configuration_root::distribution_suppliers(&fields)?;
+    if suppliers.len() < 2 {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut bodies = Vec::new();
+    for (id, quoted) in suppliers {
+        let (name, used) = parse_1c_quoted_string_with_len(quoted)?;
+        if used != quoted.len()
+            || !ibcmd_1c_text::is_source_path_segment(&name)
+            || !ids.insert(id.to_ascii_lowercase())
+            || !names.insert(name.to_lowercase())
+        {
+            return None;
+        }
+        bodies.push((id.to_owned(), name));
+    }
+    Some(bodies)
 }
 
 /// The single-parent layout supported by both export and sync cleanup.
 pub(super) fn parent_configuration_entry(text: &str) -> Option<(String, String)> {
     let text = text.trim_start_matches('\u{feff}');
-    let fields = split_1c_braced_fields(text, 0)?;
+    single_parent_fields(&split_1c_braced_fields(text, 0)?)
+}
+
+fn single_parent_fields(fields: &[&str]) -> Option<(String, String)> {
     if fields.first().map(|field| field.trim()) != Some("6")
         || fields.get(2).map(|field| field.trim()) != Some("1")
     {
@@ -2988,7 +3085,11 @@ fn write_source_asset_inner(
                 )
             })?;
             if help.pages.is_empty() {
-                return Ok(WrittenSourceAsset::NativeOmission);
+                return Ok(WrittenSourceAsset::NativeOmission(if is_template {
+                    "EmptyHtmlTemplate"
+                } else {
+                    "EmptyHelp"
+                }));
             }
             let mut seen_pages = BTreeSet::new();
             for page in &help.pages {
@@ -3317,7 +3418,7 @@ fn write_source_asset_inner(
                 .write(&path, cf)
                 .with_context(|| format!("failed to write {}", path.display()))?;
         }
-        SourceAssetKind::InflatedBinary => {
+        SourceAssetKind::InflatedBinary | SourceAssetKind::UnresolvedParentList(_) => {
             let inflated = inflate_raw_deflate(bytes).with_context(|| {
                 format!(
                     "failed to inflate source asset {}",
@@ -3402,7 +3503,7 @@ fn write_source_asset_inner(
             // Decoded cleanly to zero predefined items: the platform keeps the
             // row identity without creating `Ext/Predefined.xml`.
             if items.is_empty() {
-                return Ok(WrittenSourceAsset::NativeOmission);
+                return Ok(WrittenSourceAsset::NativeOmission("EmptyPredefinedData"));
             }
             // A stored string code longer than the catalog's `CodeLength` is
             // written cut to that length: ЛИМС КОРП
@@ -3494,7 +3595,7 @@ fn write_source_asset_inner(
             let entries = asset.command_interface(context, bytes, Some(context.asset_names))?;
             // The platform keeps the row identity without creating an XML file.
             if entries.is_empty() {
-                return Ok(WrittenSourceAsset::NativeOmission);
+                return Ok(WrittenSourceAsset::NativeOmission("EmptyCommandInterface"));
             }
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {
@@ -4145,22 +4246,31 @@ pub(super) fn parse_accumulation_register_aggregates_blob(
     }
 
     let column_descriptors = split_1c_braced_fields(inner.get(1)?.trim(), 0)?;
-    let column_count = column_descriptors.first()?.trim().parse::<usize>().ok()?;
-    let mut columns = Vec::with_capacity(column_count);
-    for descriptor in column_descriptors.iter().skip(1).take(column_count) {
+    let (count, descriptors) = column_descriptors.split_first()?;
+    if count.trim().parse::<usize>().ok()? != descriptors.len() {
+        return None;
+    }
+    let mut columns = Vec::with_capacity(descriptors.len());
+    for descriptor in descriptors {
         columns.push(parse_aggregate_column_kind(descriptor)?);
     }
 
     let data = split_1c_braced_fields(inner.get(2)?.trim(), 0)?;
     let data_column_count = data.get(1)?.trim().parse::<usize>().ok()?;
-    let row_set = split_1c_braced_fields(data.get(2 + data_column_count * 2)?.trim(), 0)?;
-    let row_count = row_set.get(1)?.trim().parse::<usize>().ok()?;
-
-    let mut aggregates = Vec::with_capacity(row_count);
-    for row_field in row_set.iter().skip(2).take(row_count) {
+    let offset = data_column_count.checked_mul(2)?.checked_add(2)?;
+    let row_set = split_1c_braced_fields(data.get(offset)?.trim(), 0)?;
+    let [_, count, rows @ ..] = row_set.as_slice() else {
+        return None;
+    };
+    // Truncated data must not be accepted as a native zero-row omission.
+    if count.trim().parse::<usize>().ok()? != rows.len() {
+        return None;
+    }
+    let mut aggregates = Vec::with_capacity(rows.len());
+    for row_field in rows {
         let row = split_1c_braced_fields(row_field.trim(), 0)?;
         let row_column_count = row.get(2)?.trim().parse::<usize>().ok()?;
-        let cells = row.get(3..3 + row_column_count)?;
+        let cells = row.get(3..)?.get(..row_column_count)?;
         if cells.len() != columns.len() {
             return None;
         }

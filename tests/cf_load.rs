@@ -745,6 +745,24 @@ fn module_edit_keeps_supplier_stream_and_rejects_corruption() {
     };
     assert!(visible(&tree) == visible(&back));
 
+    let incremental = common::temp_dir("load-parent-incremental");
+    export_with_index(&base, &incremental);
+    let updated = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "export"])
+        .arg(&*edited)
+        .arg(&*incremental)
+        .args(["--source-version", "2.20", "--update"])
+        .output()
+        .unwrap();
+    assert!(updated.status.success(), "{updated:?}");
+    let report: serde_json::Value = serde_json::from_slice(&updated.stdout).unwrap();
+    assert_eq!(report["update"]["mode"], "incremental", "{report}");
+    assert_eq!(
+        report["update"]["rewritten"],
+        serde_json::json!([MODULE, "ConfigDumpInfo.xml"])
+    );
+    assert!(visible(&incremental) == visible(&back));
+
     // An unchanged chain is still subject to DEFLATE verification. Bind
     // the test index to the damaged base so a full export cannot mask it.
     let mut damaged = fs::read(&*base).unwrap();

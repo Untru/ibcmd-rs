@@ -54,7 +54,7 @@ fn decode_base64(text: &str) -> Vec<u8> {
 
 /// The rows of a `.cf` (or a `.cf.b64`) as `mssql-dump-config --rows-dir`
 /// reads them: a CF entry's payload is the row's BinaryData (raw deflate).
-fn rows_of(cf: &Path, dir: &Path) {
+pub(super) fn rows_of(cf: &Path, dir: &Path) {
     let bytes = if cf.extension().is_some_and(|extension| extension == "b64") {
         decode_base64(&fs::read_to_string(cf).unwrap())
     } else {
@@ -77,9 +77,8 @@ fn rows_of(cf: &Path, dir: &Path) {
     }
 }
 
-/// `mssql-dump-config --rows-dir <rows> -o <out> <extra>`: its report.
-fn dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+pub(super) fn run_dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["mssql-dump-config", "--rows-dir"])
         .arg(rows)
         .args([
@@ -93,13 +92,229 @@ fn dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> Value {
         .arg(out)
         .args(extra)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// `mssql-dump-config --rows-dir <rows> -o <out> <extra>`: its report.
+fn dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> Value {
+    let output = run_dump(rows, out, extra);
     assert!(
         output.status.success(),
         "{extra:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn streamed_and_sync_exports_warn_about_unknown_uncounted_rows() {
+    use ibcmd_cf::payload::{PayloadEncoding, decode_payload, encode_payload};
+    use ibcmd_core::limits::ResourceLimits;
+
+    let temp = common::temp_dir("streamed-unknown");
+    let rows = temp.join("rows");
+    rows_of(&fixture(HOME_PAGE), &rows);
+    let id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.0";
+    dump(&rows, &temp.join("sync"), &[]);
+    let versions = rows.join("versions__part0.bin");
+    let encoding = PayloadEncoding::RawDeflate;
+    let pack = |bytes: &[u8]| encode_payload(encoding, bytes, ResourceLimits::default()).unwrap();
+    let data = decode_payload(
+        encoding,
+        &fs::read(&versions).unwrap(),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    // A native uncounted tail is checked for membership but has no XML name.
+    let prefix = std::str::from_utf8(data.bytes())
+        .unwrap()
+        .trim_end()
+        .strip_suffix('}')
+        .unwrap();
+    let text = format!(r#"{prefix},"{id}",11111111-1111-4111-8111-111111111111}}"#);
+    fs::write(versions, pack(text.as_bytes())).unwrap();
+    fs::write(rows.join(format!("{id}__part0.bin")), pack(b"unknown")).unwrap();
+
+    let base = temp.join("sync/ConfigDumpInfo.xml");
+    for (name, flags) in [
+        ("full", vec![]),
+        (
+            "sync",
+            vec![OsStr::new("--base"), base.as_os_str(), OsStr::new("--sync")],
+        ),
+    ] {
+        let tree = temp.join(name);
+        let output = run_dump(&rows, &tree, &flags);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stderr.contains(id), "{stderr}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            report["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| {
+                    let warning = warning.as_str().unwrap();
+                    warning.contains(id) && warning.contains("unknown_storage_row")
+                })
+        );
+        assert!(tree.join("Configuration.xml").is_file());
+        assert!(!config_dump_info(&tree).contains(id));
+    }
+}
+
+#[test]
+fn a_missing_subsystem_interface_blocks_streamed_overwrite_and_sync() -> anyhow::Result<()> {
+    use ibcmd_metadata_model::metadata_model::root::versions_row;
+    use ibcmd_module_blob::deflate_raw;
+
+    let temp = common::temp_dir("streamed-missing-body");
+    reference_archives(&temp)?;
+    let rows = temp.join("rows");
+    rows_of(&temp.join("initial.cf"), &rows);
+    let out = temp.join("tree");
+    dump(&rows, &out, &[]);
+    let before = common::files(&out);
+    let owner = entries(&config_dump_info(&out))
+        .into_iter()
+        .find(|(name, _)| name == "Subsystem.Section")
+        .unwrap()
+        .1;
+    let id = format!("{owner}.1");
+    let help = format!("{owner}.0");
+    for body in [&id, &help] {
+        fs::write(
+            rows.join(format!("{body}__part0.bin")),
+            deflate_raw(b"{8,0}")?,
+        )?;
+    }
+    let names = common::files(&rows)
+        .into_keys()
+        .filter_map(|path| path.strip_suffix("__part0.bin").map(str::to_owned))
+        .filter(|name| name != "versions")
+        .collect::<Vec<_>>();
+    let versions = versions_row(&names, || uuid::Uuid::new_v4().to_string());
+    fs::write(rows.join("versions__part0.bin"), deflate_raw(&versions)?)?;
+    let base = out.join("ConfigDumpInfo.xml");
+    for flags in [
+        vec![OsStr::new("--overwrite")],
+        vec![OsStr::new("--base"), base.as_os_str(), OsStr::new("--sync")],
+    ] {
+        let output = run_dump(&rows, &out, &flags);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{flags:?}");
+        for token in [
+            id.as_str(),
+            "Ext/CommandInterface.xml",
+            help.as_str(),
+            "Ext/Help.xml",
+            "kind=Subsystem",
+        ] {
+            assert!(error.contains(token), "{error}");
+        }
+        assert_eq!(common::files(&out), before);
+    }
+    // Missing files remain fatal even without an optional strict gate.
+    let fresh = temp.join("diagnostics");
+    let output = run_dump(
+        &rows,
+        &fresh,
+        &["--collect-all-source-asset-diagnostics".as_ref()],
+    );
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&fs::read(fresh.join("manifest.json"))?)?;
+    let failed = report["tables"][0]["failed_rows"].as_array().unwrap();
+    for body in [&id, &help] {
+        assert!(failed.iter().any(|row| row["file_name"] == body.as_str()));
+    }
+    Ok(())
+}
+
+fn candidate_manifest(dir: &Path, output: &std::process::Output) -> Value {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let candidate = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".ibcmd-diagnostics-")
+        })
+        .unwrap_or_else(|| panic!("missing candidate manifest: {stderr}"))
+        .join("manifest.json");
+    assert!(stderr.contains("Candidate manifest"), "{stderr}");
+    serde_json::from_slice(&fs::read(candidate).unwrap()).unwrap()
+}
+
+#[test]
+fn collect_all_reports_the_withheld_form_before_refusing_publication() {
+    let temp = common::temp_dir("streamed-collect-all");
+    let rows = temp.join("rows");
+    rows_of(&fixture("external/export_notes/withheld_form.cf"), &rows);
+    for existing in [false, true] {
+        let out = temp.join(if existing { "previous" } else { "fresh" });
+        if existing {
+            put(&out, "manifest.json", "previous manifest");
+            put(&out, "Configuration.xml", "previous tree");
+        }
+        let before = common::files(&out);
+        let output = run_dump(
+            &rows,
+            &out,
+            &[
+                "--overwrite".as_ref(),
+                "--inflate".as_ref(),
+                "--require-complete-source-assets".as_ref(),
+                "--collect-all-source-asset-diagnostics".as_ref(),
+            ],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            error.contains("strict full source asset check failed"),
+            "{error}"
+        );
+        assert!(error.contains("Form.xml withheld"), "{error}");
+        let report = if existing {
+            assert_eq!(common::files(&out), before);
+            candidate_manifest(&temp, &output)
+        } else {
+            serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap()
+        };
+        let table = &report["tables"][0];
+        assert!(table["metadata_root_inventory"]["entries"].is_array());
+        let failures = table["failed_rows"].as_array().unwrap();
+        assert!(failures.iter().any(|row| {
+            let message = row["message"].as_str().unwrap();
+            message.contains("Form.xml withheld") && message.contains("choice_list")
+        }));
+        assert!(
+            report["source_assets"]["affected_assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["code"].as_str().unwrap().contains("choice_list"))
+        );
+    }
+}
+
+#[test]
+fn withheld_xml_blocks_publication_even_when_the_module_was_written() {
+    let temp = common::temp_dir("streamed-withheld-xml");
+    let rows = temp.join("rows");
+    rows_of(&fixture("external/export_notes/withheld_form.cf"), &rows);
+    let out = temp.join("tree");
+    put(&out, "keep", "original");
+    let before = common::files(&out);
+    let output = run_dump(&rows, &out, &[OsStr::new("--overwrite")]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("Form.xml withheld") && error.contains("choice_list"),
+        "{error}"
+    );
+    assert_eq!(common::files(&out), before);
 }
 
 #[test]
@@ -126,7 +341,9 @@ fn strict_model_export_reports_http_service_fallback() {
     let temp = common::temp_dir("strict-model-fallback");
     let rows = temp.join("rows");
     rows_of(&fixture("eds-matrix/configuration.cf"), &rows);
-    assert_service_refused(&rows, &temp.join("strict"), &[]);
+    let out = temp.join("strict");
+    assert_service_refused(&rows, &out, &[]);
+    assert!(common::files(&out).is_empty());
 }
 
 fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
@@ -163,6 +380,9 @@ fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
+    // The invalid row cannot supply a child name. Root preflight must
+    // retain the model's row diagnostic even though no batches run.
+    assert!(stderr.contains("Configuration.xml not written"), "{stderr}");
     assert!(stderr.contains("metadata model refused"), "{stderr}");
     assert!(
         stderr.contains("839141d0-9eb6-4c48-a445-9d5a2d58f77e: code 1001 is not mapped"),
@@ -172,6 +392,67 @@ fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
         !stderr.contains("the legacy converter writes it"),
         "{stderr}"
     );
+}
+
+#[test]
+fn streamed_overwrite_names_a_file_in_place_of_the_output_directory() {
+    let temp = common::temp_dir("streamed-output-file");
+    let rows = temp.join("rows");
+    fs::create_dir_all(&rows).unwrap();
+    let file = temp.join("previous.xml");
+    fs::write(&file, b"previous").unwrap();
+    let run = run_dump(&rows, &file, &[OsStr::new("--overwrite")]);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "{stderr}");
+    assert!(stderr.contains("not a directory"), "{stderr}");
+    assert!(stderr.contains(&file.display().to_string()), "{stderr}");
+    assert_eq!(fs::read(file).unwrap(), b"previous");
+}
+
+#[test]
+fn a_late_flowchart_failure_preserves_streamed_and_cf_overwrites() {
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+
+    let Exported { rows, full } = exported("v010_scheme/flowchart-filled-control.cf", "late-row");
+    fs::write(full.join("notes.bin"), [0, 255, 42]).unwrap();
+    let before = common::files(&full);
+    // Flowchart values are decoded by the asset writer after root preflight.
+    let id = "ae5d11d4-ed34-4889-9052-f5f181d2b13a.7";
+    replace_in_row(&rows, id, r#"{"S","CHECK_4827"}"#, r#"{"X","BAD"}"#);
+    let streamed = run_dump(&rows, &full, &[OsStr::new("--overwrite")]);
+    let stderr = String::from_utf8_lossy(&streamed.stderr);
+    assert!(!streamed.status.success(), "{stderr}");
+    assert!(stderr.contains("Flowchart.xml"), "{stderr}");
+    assert!(stderr.contains(id), "{stderr}");
+    assert!(stderr.contains("previous export was kept"), "{stderr}");
+    assert!(stderr.contains("empty directory"), "{stderr}");
+    assert_eq!(common::files(&full), before);
+
+    let input = common::temp_file("late-row", "cf");
+    let entries = common::files(&rows)
+        .into_iter()
+        .map(|(name, data)| {
+            Format15Element::named(name.strip_suffix("__part0.bin").unwrap(), Some(data))
+        })
+        .collect();
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let run = common::export(&input, &full);
+    assert_eq!(run.status.code(), Some(2), "{run:?}");
+    assert_eq!(common::files(&full), before);
+    let report: Value = serde_json::from_slice(&run.stderr).unwrap();
+    assert_eq!(report["errors"][0]["code"], "entry_export_failed");
+    let message = report["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains(id), "{message}");
+
+    replace_in_row(&rows, id, r#"{"X","BAD"}"#, r#"{"S","CHECK_4827"}"#);
+    dump(&rows, &full, &[OsStr::new("--overwrite")]);
+    assert!(!full.join("notes.bin").exists());
+    assert!(full.join("Configuration.xml").is_file());
+    assert!(full.join("manifest.json").is_file());
 }
 
 #[test]

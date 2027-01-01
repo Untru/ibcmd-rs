@@ -553,6 +553,7 @@ fn decode_xml_object_node_with_types(
         let value = decode_xml_field(
             child,
             spec.value_kind,
+            profile,
             declared_style_type,
             kind,
             resolver,
@@ -1061,6 +1062,7 @@ pub(crate) fn decode_localized_xml(node: &XmlNode) -> Result<LocalizedText> {
 fn decode_xml_field(
     node: &XmlNode,
     kind: ValueKind,
+    profile: ProfileId,
     declared_style_type: Option<&str>,
     owner_kind: ObjectKind,
     resolver: &dyn RefResolver,
@@ -1218,6 +1220,7 @@ fn decode_xml_field(
             crate::style_codec::decode_style_value_designer(
                 node,
                 ancestor_namespaces,
+                profile,
                 declared_style_type,
                 &node.local,
             )?,
@@ -1739,6 +1742,7 @@ pub fn decode_form_element_properties_xml(
         let value = decode_xml_field(
             child,
             spec.value_kind,
+            profile,
             None,
             kind,
             &MapResolver::default(),

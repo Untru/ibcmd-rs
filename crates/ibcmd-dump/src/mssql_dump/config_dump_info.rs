@@ -38,7 +38,7 @@ const OPTIONAL_SERVICE_NAME: &str = "deleted";
 /// Dynamic publication marker written beside object rows. It is service
 /// state, is absent from the versions object inventory, and has no source
 /// projection.
-const DYNAMIC_UPDATE_SERVICE_NAME: &str = "DynamicallyUpdated";
+pub(super) const DYNAMIC_UPDATE_SERVICE_NAME: &str = "DynamicallyUpdated";
 
 /// The Configuration object's own metadata text always embeds a `{1,0,...}`
 /// header reference to its (thick-client) `CommandInterface` sub-object at
@@ -55,6 +55,12 @@ const DYNAMIC_UPDATE_SERVICE_NAME: &str = "DynamicallyUpdated";
 /// `configuration_module_groups` already skips other well-known aggregate
 /// references that don't correspond to their own exportable child object.
 const CONFIGURATION_COMMAND_INTERFACE_UUID: &str = "00000000-0000-0000-0000-000000000002";
+
+pub(super) fn is_configuration_alias(id: &str, object_refs: &BTreeMap<String, String>) -> bool {
+    id == CONFIGURATION_COMMAND_INTERFACE_UUID
+        && !object_refs.contains_key(id)
+        && configuration_top_level_reference(object_refs).is_some()
+}
 
 /// Where the raw `versions` row/record came from, since its *content* shape
 /// differs by source even though `validate_versions_inventory`'s separate
@@ -144,14 +150,9 @@ pub(super) struct ConfigDumpInfoInventory<'a> {
 /// How [`write_config_dump_info`] responds when the decoded inventory cannot
 /// canonically route every versioned entry.
 ///
-/// A full MSSQL `Config`-table dump decodes every metadata text, so a route
-/// that fails to resolve there is an internal inconsistency and must fail
-/// the export ([`Self::Fail`]). A CF storage image, by contrast, is allowed
-/// to be only partially *recognized* by this exporter -- unrecognized
-/// records are already disclosed as `opaque` in the export report, and every
-/// unroutable entry stems from exactly such a record -- so a
-/// ConfigDumpInfo.xml that cannot be complete is skipped rather than
-/// half-written or turned into a whole-export failure ([`Self::Skip`]).
+/// Full configuration snapshots require every route. Detached projections
+/// and speculative child lookups may instead signal that a complete
+/// inventory is unavailable using [`Self::Skip`].
 /// Structural corruption (an undecodable/mismatched `versions` blob,
 /// duplicate metadata names) stays a hard error under both policies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -301,8 +302,7 @@ pub(super) fn canonical_reference_names(
 /// The parts of the rows (the nested `<Metadata>` of ConfigDumpInfo.xml:
 /// attributes, tabular sections, commands, ...), (owner id, part id) -> name, as
 /// [`write_config_dump_info`] lists them under the rows `version_ids`.
-/// `None` when a part cannot be named (the export of a partly recognized
-/// image skips ConfigDumpInfo.xml then).
+/// `None` when a part cannot be named.
 ///
 /// The incremental export (`super::incremental`) compares them with the
 /// base's: a part renamed is named in other objects' files whose rows keep
@@ -929,7 +929,9 @@ fn add_configuration_group_references(
 /// The index is already built from the canonical root-envelope decoder by the
 /// time this runs, so scanning it directly avoids re-decoding raw blob text
 /// (which this function has no access to anyway).
-fn configuration_top_level_reference(object_refs: &BTreeMap<String, String>) -> Option<&str> {
+pub(super) fn configuration_top_level_reference(
+    object_refs: &BTreeMap<String, String>,
+) -> Option<&str> {
     object_refs
         .values()
         .find(|reference| {
@@ -1034,7 +1036,7 @@ pub(super) fn current_versioned_names<'a>(
     Ok(names)
 }
 
-fn config_dump_top_name(
+pub(super) fn config_dump_top_name(
     id: &str,
     canonical_refs: &BTreeMap<String, String>,
     module_text_paths: &BTreeMap<String, PathBuf>,
@@ -1260,12 +1262,6 @@ fn build_config_dump_children(
     }
 
     if !unresolved_child_roles.is_empty() {
-        // Same partial-inventory rule as the top-level routes: on a CF storage
-        // image an unresolved child role always traces back to a record this
-        // exporter did not recognize (already disclosed as `opaque` in the
-        // report), so the incomplete ConfigDumpInfo.xml is skipped rather than
-        // half-written; a full MSSQL Config-table dump decodes every text, so
-        // there the same condition stays a hard error.
         if partial_inventory_policy == ConfigDumpInfoPartialInventoryPolicy::Skip {
             return Ok(None);
         }

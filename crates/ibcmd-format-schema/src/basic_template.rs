@@ -2,7 +2,7 @@
 //! `Template` (`MdClass.xcore`).
 //!
 //! Template bodies (MXL / DCS / binary payloads) are out of scope here; this
-//! module models only the metadata descriptor record (`{2, <type>, <header>}`).
+//! module models only the metadata descriptor record (revisions 2 and 3).
 
 use crate::basic_db_object::{TEMPLATES_COLLECTION_CLASS, enum_field};
 use crate::md_object::{
@@ -10,8 +10,8 @@ use crate::md_object::{
     TransientField,
 };
 use crate::{
-    BaseObjectSchema, EnumEntry, FieldId, FieldSpec, ObjectKind, ProfileDelta, ProfileId,
-    RevisionSpec, SlotAccounting, ValueMap,
+    BaseObjectSchema, DeltaField, EnumEntry, FieldId, FieldSpec, ObjectKind, OrderAnchor,
+    ProfileDelta, ProfileId, RevisionSpec, SlotAccounting, ValueMap,
 };
 
 /// Platform class UUID of owned `Template` collections.
@@ -160,4 +160,35 @@ pub const BASE: BaseObjectSchema = BaseObjectSchema {
     child_edt_tag: None,
 };
 
-pub const DELTAS: &[ProfileDelta] = &[];
+/// 8.5.4 adds the same action as CommonTemplate rev 5, with the owned
+/// descriptor's type still preceding its header.
+pub const REV_3_SPEC: RevisionSpec = RevisionSpec {
+    revision_tag: "3",
+    arity: 4,
+    slots: &[
+        SlotAccounting::RevisionTag,
+        SlotAccounting::Field(F_TEMPLATE_TYPE),
+        SlotAccounting::Header,
+        SlotAccounting::Field(crate::md_object::F_ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR),
+    ],
+};
+
+const RECORD_REVISIONS: &[RevisionSpec] = &[BASE.revision, REV_3_SPEC];
+
+pub fn record_revision(tag: &str) -> Option<&'static RevisionSpec> {
+    RECORD_REVISIONS
+        .iter()
+        .find(|spec| spec.revision_tag == tag)
+}
+
+pub const DELTAS: &[ProfileDelta] = &[ProfileDelta {
+    profile: ProfileId::V8_5_4,
+    revision_override: Some(REV_3_SPEC),
+    added_fields: &[DeltaField {
+        spec: crate::md_object::ACTION_ON_CONFIGURATION_EXTENSION_CHANGE_ERROR_FIELD,
+        xml_anchor: OrderAnchor::After("TemplateType"),
+        edt_anchor: None,
+    }],
+    override_fields: &[],
+    compatibility_rules: &[],
+}];

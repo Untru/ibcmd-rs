@@ -24,6 +24,12 @@ pub const COLOR_TYPE_UUID: &str = "9cd510c7-abfc-11d4-9434-004095e12fc7";
 pub const FONT_TYPE_UUID: &str = "9cd510c8-abfc-11d4-9434-004095e12fc7";
 pub const BORDER_TYPE_UUID: &str = "4d10ca00-111a-4d43-9c96-92cd773716de";
 
+/// Packed WindowsFont, StyleItem and AutoFont rows carry six optional
+/// members and a scale bit. The marker and scale slots are unconditional.
+pub const FONT_SCALE_MASK: i64 = 1 << 9;
+pub const PACKED_FONT_MASK: i64 = 0x3f | FONT_SCALE_MASK;
+pub const FONT_LINE_HEIGHT_MASK: i64 = 1 << 8;
+
 /// Revision seven may use a zero mask only with the full absolute-font
 /// layout, including the face, unit and scale. Writers still emit 575.
 pub fn matches_zero_mask_absolute_font<'a>(
@@ -32,8 +38,8 @@ pub fn matches_zero_mask_absolute_font<'a>(
     matches_absolute_font_layout(fields, "7", "0", 19)
 }
 
-/// The revision-eight full font with mask 831 adds a final zero after
-/// the scale. The samples establish no meaning for a nonzero suffix.
+/// Revision eight adds bit 256 to mask 575 for explicit `lineHeight="0"`.
+/// Only zero after scale is evidenced. Native XML omits the attribute.
 pub fn matches_extended_absolute_font<'a>(
     fields: impl ExactSizeIterator<Item = Option<&'a str>>,
 ) -> bool {

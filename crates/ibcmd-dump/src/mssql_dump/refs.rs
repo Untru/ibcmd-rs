@@ -3360,15 +3360,16 @@ pub(super) fn build_template_refs_for_rows<'a>(
     let mut index = BTreeMap::new();
     // The root inventory decides which common templates exist at all; an
     // unlisted row is a stale store record the platform never exports.
-    let root_order = super::build_configuration_root_child_order_from_texts(metadata_texts);
+    let roots = configuration_root_metadata_file_names_from_texts(metadata_texts);
     for (template, declaration) in templates {
         let owner_matches = owner_paths_by_ref
             .get(&template.uuid)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let orphaned = declaration.common
-            && !root_order.is_empty()
-            && !root_order.contains_key(&template.uuid);
+            && roots
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&template.uuid));
         let relative_path = if let [owner_path] = owner_matches {
             owner_path
                 .join("Templates")

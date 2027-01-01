@@ -979,10 +979,14 @@ fn run_export(mut request: ExportRequest) -> i32 {
     }
     match crate::infobase::export_config_native(&args) {
         Ok(value) => {
+            for warning in &value.warnings {
+                eprintln!("[WARNING] {warning}");
+            }
             if let Some(summary) = &value.incremental {
                 if let Some(reason) = &summary.reason {
                     println!("[INFO] Выполнена полная выгрузка ({reason}).");
                 } else if summary.sync
+                    && value.warnings.is_empty()
                     && summary.written_files == 0
                     && summary.removed_files.is_empty()
                 {

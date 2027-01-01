@@ -911,23 +911,76 @@ fn sync_with_equal_versions_skips_conversion_and_preserves_local_edits() {
 }
 
 #[test]
-fn sync_skips_an_uncounted_versions_tail_when_the_inventory_matches() {
-    use ibcmd_rs::metadata_model::brace::Brace;
+fn sync_warns_about_an_unknown_tail_even_without_conversion() {
+    for id in [
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.0",
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.9",
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.a",
+    ] {
+        check_unknown_tail(id);
+    }
+}
 
+fn check_unknown_tail(id: &str) {
+    let (root, db) = lab("sync-unknown-tail");
+    let mut source = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let mut rows = source.config_rows("CONFIG").unwrap();
+    drop(source);
+    let mut row = rows[0].clone();
+    row.file_name = id.into();
+    row.binary = ibcmd_module_blob::deflate_raw(b"unknown").unwrap();
+    row.data_size = row.binary.len() as u64;
+    rows.push(row);
+    replace_config_with_fresh_versions(&db, rows);
+    move_to_uncounted_tail(&db, id);
+
+    let out = root.join("tree");
+    let report = root.join("sync.json");
+    let check = |output: Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("unknown_storage_row") && stderr.contains(id),
+            "{stderr}"
+        );
+    };
+    check(run(&db, &[], &[out.clone().into_os_string()]));
+    fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    let before = tree(&out);
+    check(run(
+        &db,
+        &["--sync"],
+        &[opt("report", &report), out.clone().into_os_string()],
+    ));
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert!(value["warnings"].to_string().contains(id));
+    assert_eq!(value["incremental"]["reads"]["conversion_rows"], 0);
+    assert_eq!(value["incremental"]["written_files"], 0);
+    assert_eq!(tree(&out), before);
+}
+
+#[test]
+fn sync_skips_an_uncounted_versions_tail_when_the_inventory_matches() {
     const LANGUAGE: &str = "9a236262-c0b7-41e5-a4f6-48c9778f198e";
     let (root, db) = lab("sync-tail");
-    mutate_descriptor(&db, "versions", |versions| {
+    move_to_uncounted_tail(&db, LANGUAGE);
+    assert_unchanged_sync(&root, &db, Some((LANGUAGE, "Languages/English.xml")));
+}
+
+fn move_to_uncounted_tail(db: &Path, id: &str) {
+    use ibcmd_rs::metadata_model::brace::Brace;
+
+    mutate_descriptor(db, "versions", |versions| {
         let fields = versions.as_list_mut().unwrap();
         let pairs = &mut fields[2..];
-        let language = pairs
+        let index = pairs
             .chunks_exact(2)
-            .position(|pair| pair[0].as_str() == Some(LANGUAGE))
+            .position(|pair| pair[0].as_str() == Some(id))
             .unwrap();
-        pairs[2 * language..].rotate_left(2);
+        pairs[2 * index..].rotate_left(2);
         let counted = pairs.len() / 2 - 1;
         fields[1] = Brace::num(counted as i64);
     });
-    assert_unchanged_sync(&root, &db, Some((LANGUAGE, "Languages/English.xml")));
 }
 
 #[test]
@@ -2521,8 +2574,7 @@ fn install_unadmitted_form_asset(db: &Path, opaque: bool) {
     );
     let opaque_radio = r#"{37,{38,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,5,"OpaqueRadio",1,0,{1,0},{1,0},{0},{0},1,0,2,0,2,{1,0},{1,0},1,1,0,3,0,3,1,3,0,{4,0,{0},"",-1,-1,1,0,""},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{7,3,0,1,100},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{8,{9,2}}}"#;
     let body = if opaque {
-        // A diagnosed opaque ChoiceList is normally an observational report,
-        // rather than a conversion error. Selected export must reject it too.
+        // The module can be written even when ChoiceList withholds Form.xml.
         format!("{{4,{{50,1,cccccccc-cccc-4ccc-8ccc-cccccccccccc,{opaque_radio}}},\"Procedure KeepMe()\r\nEndProcedure\r\n\",{{0}}}}")
     } else {
         format!("{{4,{{0}},\"Procedure KeepMe()\r\nEndProcedure\r\n\",{{4,1,{attribute}}}}}")
@@ -2535,6 +2587,24 @@ fn install_unadmitted_form_asset(db: &Path, opaque: bool) {
         &form,
         Some(&body),
     );
+}
+
+#[test]
+fn sync_keeps_the_existing_tree_when_a_form_has_only_its_module() {
+    let (root, db) = lab("sync-withheld-form");
+    let out = root.join("tree");
+    ok(&run(&db, &[], &[out.clone().into_os_string()]));
+    fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    let before = tree(&out);
+    install_unadmitted_form_asset(&db, true);
+    let result = run(&db, &["--sync"], &[out.clone().into_os_string()]);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(FAILED), "{error}");
+    assert!(
+        error.contains("OpaqueForm/Ext/Form.xml") && error.contains("choice_list"),
+        "{error}"
+    );
+    assert_eq!(tree(&out), before);
 }
 
 #[test]

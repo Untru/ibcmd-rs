@@ -55,6 +55,47 @@ fn unknown_codes_and_malformed_references_are_not_guessed() {
     }
 }
 
+#[test]
+fn packed_fonts_require_known_bits_and_exact_scale_tails() -> anyhow::Result<()> {
+    use ibcmd_ir::style_codec::{decode_font_brace, encode_font_brace};
+
+    for (rev, profile) in [(7, ProfileId::V8_3_27), (8, ProfileId::V8_5_1)] {
+        for (kind, slot) in [(1, "{0},"), (2, "{-20},"), (3, "")] {
+            let row = |mask: i64, tail: &str| {
+                parse_row(format!("{{{rev},{kind},{mask},{slot}{tail}}}").as_bytes())
+            };
+            for (mask, tail) in [
+                (0, "1,100"),
+                (512, "1,120"),
+                (575, r#"100,700,1,0,1,"Example",1,100"#),
+            ] {
+                let input = row(mask, tail)?;
+                let font = decode_font_brace(&input, &NoLookup, "font")?;
+                assert_eq!(encode_font_brace(&font, profile, &NoLookup, "font")?, input);
+            }
+            for (mask, tail) in [
+                (64, "1,100"),
+                (128, "1,100"),
+                (256, "1,100"),
+                (256, "1,100,0"),
+                (1024, "1,100"),
+                (0, "1"),
+                (0, "1,120"),
+                (0, "1,100,0"),
+                (512, "1,120,0"),
+                (512, "0,120"),
+            ] {
+                let bad = row(mask, tail)?;
+                assert!(
+                    decode_font_brace(&bad, &NoLookup, "font").is_err(),
+                    "{bad:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sample_header(profile: ProfileId) -> &'static str {
     match profile {
         ProfileId::V8_3_27 | ProfileId::V8_5_1 => {
@@ -146,14 +187,39 @@ fn revision_eight_absolute_font_exports_all_explicit_fields() -> anyhow::Result<
             r#"<Value xsi:type="v8ui:Font" faceName="Arial" height="10" bold="false" "#,
             r#"italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>"#,
         )));
-        let restored = decode_metadata_xml_with_resolver(
-            xml.as_bytes(),
-            ObjectKind::StyleItem,
-            profile,
-            true,
-            &NoLookup,
-        )?;
+        assert_eq!(encode_style_item_row(&object, profile, &NoLookup)?, row);
+        let import = |source: &str, target| {
+            decode_metadata_xml_with_resolver(
+                source.as_bytes(),
+                ObjectKind::StyleItem,
+                target,
+                true,
+                &NoLookup,
+            )
+        };
+        let source = xml.replace(r#"scale="100""#, r#"scale="100" lineHeight="0""#);
+        let explicit = import(&source, profile)?;
+        assert_eq!(encode_style_item_row(&explicit, profile, &NoLookup)?, row);
+        assert_eq!(
+            encode_metadata_xml_with_resolver(&explicit, profile, &NoLookup)?,
+            xml
+        );
+        for bad in [
+            source.replace(r#"lineHeight="0""#, r#"lineHeight="1""#),
+            source.replace(r#"kind="Absolute""#, r#"kind="AutoFont""#),
+        ] {
+            let err = import(&bad, profile).unwrap_err();
+            assert!(err.to_string().contains("lineHeight"));
+        }
+        let legacy = source.replace("2.21", "2.20").replace("2.22", "2.20");
+        let err = import(&legacy, ProfileId::V8_3_27).unwrap_err();
+        assert!(err.to_string().contains("lineHeight"));
+
+        let restored = import(&xml, profile)?;
         let canonical = encode_style_item_row(&restored, profile, &NoLookup)?;
+        let omitted = value.replace(",831,", ",575,");
+        let expected = parse_row(format!("{{1,{{3,1,{omitted},{header}}},0}}").as_bytes())?;
+        assert_eq!(canonical, expected);
         let decoded = decode_style_item_row(&canonical, profile, &NoLookup)?;
         let again = encode_metadata_xml_with_resolver(&decoded, profile, &NoLookup)?;
         assert_eq!(again, xml);

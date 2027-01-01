@@ -164,13 +164,17 @@ fn clean_room_cf_exports_known_families_with_an_empty_path() {
             .iter()
             .map(|error| error["code"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["missing_root_descriptor"]
+        [
+            "missing_root_descriptor",
+            "opaque_export_refused",
+            "entry_export_failed"
+        ]
     );
     assert_eq!(report["export"]["storage"]["physical_entries"], 5);
     assert_eq!(report["export"]["storage"]["logical_entries"], 5);
     assert_eq!(report["export"]["storage"]["supported"], 1);
-    assert_eq!(report["export"]["storage"]["opaque"], 4);
-    assert_eq!(report["export"]["storage"]["failed"], 0);
+    assert_eq!(report["export"]["storage"]["opaque"], 3);
+    assert_eq!(report["export"]["storage"]["failed"], 1);
     assert_eq!(report["export"]["files_written"], 1);
 
     let files = xml_files(&output_dir);
