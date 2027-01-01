@@ -1349,6 +1349,31 @@ fn encode_xml_object_node(
     indent: &str,
     parent_name_path: &str,
 ) -> Result<()> {
+    write_xml_object_node(
+        out,
+        object,
+        profile,
+        schema,
+        resolver,
+        indent,
+        parent_name_path,
+    )
+    .map_err(|error| {
+        crate::typed_value::UnresolvedDesignTimeRef::at(error, || {
+            format!("{}.{}", object.kind.xml_name(), object.name())
+        })
+    })
+}
+
+fn write_xml_object_node(
+    out: &mut String,
+    object: &IrObject,
+    profile: ProfileId,
+    schema: &ResolvedSchema,
+    resolver: &dyn RefResolver,
+    indent: &str,
+    parent_name_path: &str,
+) -> Result<()> {
     let root_tag = object.kind.xml_name();
     let inner_indent = format!("{indent}\t");
     let prop_indent = format!("{indent}\t\t");
@@ -1520,7 +1545,11 @@ fn encode_xml_object_node(
                 bail!("FilterCriterion type contains an unresolved type id");
             }
         }
-        write_xml_field(out, &prop_indent, object.kind, spec, value, resolver)?;
+        write_xml_field(out, &prop_indent, object.kind, spec, value, resolver).map_err(
+            |error| {
+                crate::typed_value::UnresolvedDesignTimeRef::at(error, || spec.xml.tag.to_owned())
+            },
+        )?;
     }
     out.push_str(&format!("{inner_indent}</Properties>\r\n"));
 

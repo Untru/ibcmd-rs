@@ -426,3 +426,76 @@ fn retained_configuration_xml_matches_native_byte_for_byte_across_the_evidenced_
         );
     }
 }
+
+// Synthetic Catalog.Items from #1604 and #1588. Only the stored FillValue pair changes.
+#[test]
+fn catalog_fill_value_reports_the_unresolved_endpoint() {
+    let catalog = "f9c81679-fe0f-428b-a0d5-5137e68c2913";
+    let known = "c8cd9b87-5541-4dc4-9452-05e7ae8b48a5";
+    let unknown = "cab00000-0000-4000-8000-000000000001";
+    let missing = "cab00000-0000-4000-8000-000000000002";
+    let nil = "00000000-0000-0000-0000-000000000000";
+    for (ty, value, reason) in [
+        (known, nil, None),
+        (known, missing, Some("unresolved_design_time_value")),
+        (unknown, nil, Some("unknown_design_time_type")),
+        (unknown, missing, Some("unknown_design_time_type")),
+    ] {
+        let temp = TempDirectory::new();
+        let input = temp.path().join("input.cf");
+        let out = temp.path().join("xml");
+        let text = include_str!("fixtures/cf/catalog-fill-value.txt")
+            .replace(&format!("{known},{missing}"), &format!("{ty},{value}"));
+        let packed = encode_payload(
+            PayloadEncoding::RawDeflate,
+            text.as_bytes(),
+            ResourceLimits::default(),
+        )
+        .unwrap();
+        let root = crate::coverage_storage_records::minimal_configuration_element_for(
+            "Catalog", "Items", catalog,
+        );
+        fs::write(
+            &input,
+            write_format15_to_vec(&Format15Document::new(
+                7,
+                vec![root, Format15Element::named(catalog, Some(packed))],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let run = crate::common::export(&input, &out);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+        let entry = report["export"]["storage"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["logical_name"] == catalog)
+            .unwrap();
+        let path = out.join("Catalogs/Items.xml");
+        if let Some(reason) = reason {
+            assert!(!path.exists());
+            assert_eq!(entry["disposition"], "opaque");
+            let detail = &entry["design_time_reference"];
+            assert_eq!(detail["code"], reason, "{entry}");
+            assert_eq!(
+                detail["path"],
+                "Catalog.Items.Attribute.ParentItem.FillValue"
+            );
+            assert_eq!(detail["type_uuid"], ty);
+            assert_eq!(detail["value_uuid"], value);
+        } else {
+            assert!(
+                fs::read_to_string(path)
+                    .unwrap()
+                    .contains("Catalog.Items.EmptyRef")
+            );
+            assert!(entry.get("design_time_reference").is_none());
+        }
+    }
+}

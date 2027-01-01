@@ -678,6 +678,7 @@ enum PreparedDescriptor {
     Deferred(Box<DeferredDescriptor>),
     Indexed(Box<IndexedDescriptor>),
     Configuration(Box<PreparedConfiguration>),
+    DesignTime(Box<ibcmd_ir::typed_value::UnresolvedDesignTimeRef>),
     Malformed(String),
     Unresolved(String),
     Tree(std::sync::Arc<Brace>, IndexedHeaders),
@@ -769,10 +770,17 @@ impl PreparedDescriptor {
         };
         match xml {
             Ok(xml) => Self::Xml(xml),
-            Err(error) => match error.downcast_ref::<UnsupportedDescriptorValue>() {
-                Some(value) => Self::Invalid(value.clone()),
-                None => Self::Unresolved(format!("{error:#}")),
-            },
+            Err(error) => {
+                if let Some(pair) =
+                    error.downcast_ref::<ibcmd_ir::typed_value::UnresolvedDesignTimeRef>()
+                {
+                    Self::DesignTime(Box::new(pair.clone()))
+                } else if let Some(value) = error.downcast_ref::<UnsupportedDescriptorValue>() {
+                    Self::Invalid(value.clone())
+                } else {
+                    Self::Unresolved(format!("{error:#}"))
+                }
+            }
         }
     }
 }
@@ -1569,6 +1577,11 @@ impl ModelExport {
             }
             if let Some(row) = self.prepared_rows.get(id) {
                 match &row.descriptor {
+                    PreparedDescriptor::DesignTime(pair) => {
+                        return Err(on_unresolved(
+                            anyhow!(pair.as_ref().clone()).context(id.clone()),
+                        ));
+                    }
                     PreparedDescriptor::Malformed(message) => bail!("{id}: {message}"),
                     PreparedDescriptor::Unresolved(message) => {
                         return Err(on_unresolved(anyhow!("{id}: {message}")));
@@ -1607,6 +1620,7 @@ impl ModelExport {
             .filter(|prepared| prepared.stored.as_ref() == stored)
         {
             let result = match &prepared.descriptor {
+                PreparedDescriptor::DesignTime(pair) => Err(anyhow!(pair.as_ref().clone())),
                 PreparedDescriptor::Malformed(message)
                 | PreparedDescriptor::Unresolved(message) => Err(anyhow!("{message}")),
                 PreparedDescriptor::References(errors) => {
@@ -1683,6 +1697,7 @@ impl ModelExport {
         match prepared.resolve(&self.context) {
             PreparedDescriptor::References(errors) => Err(InvalidReferences(errors).into()),
             PreparedDescriptor::Invalid(value) => Err(value.into()),
+            PreparedDescriptor::DesignTime(pair) => Err((*pair).into()),
             PreparedDescriptor::Unresolved(message) => bail!("{message}"),
             PreparedDescriptor::Xml(xml) => Ok(xml),
             _ => bail!("unresolved descriptor {kind}"),

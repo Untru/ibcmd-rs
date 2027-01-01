@@ -49,7 +49,8 @@ use ibcmd_1c_vocab::{
 };
 use ibcmd_cf::archive::PackedCfArchive;
 use ibcmd_cf::export::{
-    StorageExportDisposition, StorageExportEntryReport, StorageExportPlan, StorageExportReport,
+    DesignTimeReferenceDiagnostic, StorageExportDisposition, StorageExportEntryReport,
+    StorageExportPlan, StorageExportReport,
 };
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::diagnostic::MetadataSourceFailureClass;
@@ -720,6 +721,9 @@ pub struct MetadataSourceExtractionDiagnostic {
     /// Raw native values are never copied into this field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_uuid: Option<String>,
+    /// For the CLI storage result only. Never persist object names in the ledger.
+    #[serde(skip)]
+    design_time_reference: Option<Box<DesignTimeReferenceDiagnostic>>,
 }
 
 impl MetadataSourceExtractionDiagnostic {
@@ -729,6 +733,38 @@ impl MetadataSourceExtractionDiagnostic {
         structural_signature: &str,
     ) -> Self {
         Self::new(class, family, "legacy_option_none", structural_signature)
+    }
+
+    fn model_failure(family: &str, error: &anyhow::Error) -> Self {
+        if let Some(pair) = error.downcast_ref::<ibcmd_ir::typed_value::UnresolvedDesignTimeRef>()
+            && let Some(path) = &pair.path
+            && let Some(type_uuid) = parse_uuid_field(&pair.type_id)
+            && let Some(value_uuid) = parse_uuid_field(&pair.value_id)
+        {
+            let code = if pair.owner.is_some() {
+                "unresolved_design_time_value"
+            } else {
+                "unknown_design_time_type"
+            };
+            let mut diagnostic = Self::new(
+                MetadataSourceFailureClass::Unresolved,
+                family,
+                "design_time_reference",
+                code,
+            );
+            diagnostic.design_time_reference = Some(Box::new(DesignTimeReferenceDiagnostic {
+                code,
+                path: path.clone(),
+                type_uuid,
+                value_uuid,
+            }));
+            return diagnostic;
+        }
+        Self::legacy_option_none(
+            MetadataSourceFailureClass::Unknown,
+            family,
+            "metadata_model_export_failed",
+        )
     }
 
     fn audit_missing_provenance(family: &str) -> Self {
@@ -766,6 +802,7 @@ impl MetadataSourceExtractionDiagnostic {
             collection_role: None,
             offending_reference: None,
             reference_uuid: None,
+            design_time_reference: None,
         }
     }
 }
@@ -3084,6 +3121,16 @@ fn export_direct_storage_rows_to_source(
         .map(|failure| (failure.file_name, failure.message))
         .collect::<BTreeMap<_, _>>();
     let notes = export_entry_notes(&dumped.metadata_root_inventory, &dumped.source_assets);
+    let mut references = dumped
+        .metadata_root_inventory
+        .entries
+        .iter()
+        .filter(|entry| entry.emitted_path.is_none())
+        .filter_map(|entry| {
+            let detail = entry.diagnostic.as_ref()?.design_time_reference.as_ref()?;
+            Some((entry.uuid.as_str(), detail.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
 
     let mut entries = Vec::with_capacity(records.len());
     for record in &records {
@@ -3128,7 +3175,7 @@ fn export_direct_storage_rows_to_source(
             .collect::<Vec<_>>();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
         if outputs.is_empty() && !row.is_some_and(|row| row.native_source_asset_omitted) {
-            entries.push(StorageExportEntryReport::opaque_packed(
+            let mut entry = StorageExportEntryReport::opaque_packed(
                 record.logical_name.clone(),
                 record.logical_key.clone(),
                 record.part_count,
@@ -3136,7 +3183,9 @@ fn export_direct_storage_rows_to_source(
                 note.unwrap_or_else(|| {
                     "no legacy family decoder recognized this storage entry".to_owned()
                 }),
-            ));
+            );
+            entry.design_time_reference = references.remove(record.logical_name.as_str());
+            entries.push(entry);
         } else {
             let mut entry = StorageExportEntryReport::supported_packed(
                 record.logical_name.clone(),
@@ -7556,10 +7605,8 @@ fn dump_table_row_bytes(
                 .get(file_name)
                 .and_then(|row| row.kind.as_deref())
                 .unwrap_or("unknown");
-            Err(MetadataSourceExtractionDiagnostic::legacy_option_none(
-                MetadataSourceFailureClass::Unknown,
-                family,
-                "metadata_model_export_failed",
+            Err(MetadataSourceExtractionDiagnostic::model_failure(
+                family, &error,
             ))
         } else if let Some(extension) = extension::active()
             && let Some(row) = context.metadata_texts_by_file_name.get(file_name)

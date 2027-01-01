@@ -693,6 +693,51 @@ fn explicit_design_time_pair(text: &str) -> Option<(&str, &str)> {
         .filter(|(ty, value)| is_uuid(ty) && is_uuid(value))
 }
 
+/// A stored pair that could not be projected into a Designer name.
+#[derive(Debug, Clone)]
+pub struct UnresolvedDesignTimeRef {
+    pub diagnostic: String,
+    pub type_id: String,
+    pub value_id: String,
+    pub owner: Option<String>,
+    pub path: Option<String>,
+}
+
+impl UnresolvedDesignTimeRef {
+    pub(crate) fn at(mut error: anyhow::Error, prefix: impl FnOnce() -> String) -> anyhow::Error {
+        if let Some(pair) = error.downcast_mut::<Self>() {
+            let mut path = prefix();
+            if let Some(child) = &pair.path {
+                path.push('.');
+                path.push_str(child);
+            }
+            pair.path = Some(path);
+        }
+        error
+    }
+}
+
+impl std::fmt::Display for UnresolvedDesignTimeRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            type_id,
+            value_id,
+            owner,
+            ..
+        } = self;
+        match owner {
+            Some(owner) => write!(
+                f,
+                "design-time value {value_id} does not belong to {owner} (type {type_id})"
+            ),
+            None => write!(f, "unknown design-time type {type_id} for value {value_id}"),
+        }?;
+        f.write_str(&self.diagnostic)
+    }
+}
+
+impl std::error::Error for UnresolvedDesignTimeRef {}
+
 pub fn decode_design_time_ref(
     type_id: &str,
     value: &str,
@@ -729,10 +774,13 @@ pub fn decode_design_time_ref(
             && is_uuid(&value)
             && resolver.absent_value(&owner, &value);
         if !absent && (local.is_some() || !resolver.allow_raw_unresolved_db_refs()) {
-            bail!(
-                "design-time value {value} does not belong to {owner} (type {type_id}){}",
-                resolver.value_diagnostic(&owner)
-            );
+            bail!(UnresolvedDesignTimeRef {
+                diagnostic: resolver.value_diagnostic(&owner),
+                type_id,
+                value_id: value,
+                owner: Some(owner),
+                path: None
+            });
         }
     } else if !resolver.allow_raw_unresolved_db_refs()
         && (type_id == NIL_UUID
@@ -740,10 +788,13 @@ pub fn decode_design_time_ref(
             || !is_uuid(&value)
             || !resolver.absent_type(&type_id))
     {
-        bail!(
-            "unknown design-time type {type_id} for value {value}{}",
-            resolver.name_pass_diagnostic()
-        );
+        bail!(UnresolvedDesignTimeRef {
+            diagnostic: resolver.name_pass_diagnostic(),
+            type_id,
+            value_id: value,
+            owner: None,
+            path: None
+        });
     }
     Ok(format!("{type_id}.{value}"))
 }
@@ -2003,6 +2054,9 @@ pub fn write_standard_attributes_xml(
     let item_indent = format!("{indent}\t");
     let prop_indent = format!("{indent}\t\t");
     for attr in attrs {
+        let member = |name: &'static str| {
+            move |error| UnresolvedDesignTimeRef::at(error, || format!("{}.{name}", attr.name))
+        };
         out.push_str(&format!(
             "{item_indent}<xr:StandardAttribute name=\"{}\">\r\n",
             escape_xml(&attr.name).replace('"', "&quot;")
@@ -2031,7 +2085,8 @@ pub fn write_standard_attributes_xml(
                 "TransformValues"
             });
         write_leaf(out, &prop_indent, "xr:TypeReductionMode", trm);
-        write_typed_value_xml(out, &prop_indent, "xr:MaxValue", &attr.max_value, resolver)?;
+        write_typed_value_xml(out, &prop_indent, "xr:MaxValue", &attr.max_value, resolver)
+            .map_err(member("MaxValue"))?;
         write_localized_xml(out, &prop_indent, "xr:ToolTip", &attr.tool_tip);
         write_bool_leaf(out, &prop_indent, "xr:ExtendedEdit", attr.extended_edit);
         write_localized_xml(out, &prop_indent, "xr:Format", &attr.format);
@@ -2047,7 +2102,8 @@ pub fn write_standard_attributes_xml(
         write_bool_leaf(out, &prop_indent, "xr:PasswordMode", attr.password_mode);
         write_leaf(out, &prop_indent, "xr:DataHistory", &attr.data_history);
         write_bool_leaf(out, &prop_indent, "xr:MarkNegatives", attr.mark_negatives);
-        write_typed_value_xml(out, &prop_indent, "xr:MinValue", &attr.min_value, resolver)?;
+        write_typed_value_xml(out, &prop_indent, "xr:MinValue", &attr.min_value, resolver)
+            .map_err(member("MinValue"))?;
         write_localized_xml(out, &prop_indent, "xr:Synonym", &attr.synonym);
         write_leaf(out, &prop_indent, "xr:Comment", &attr.comment);
         write_leaf(
@@ -2068,7 +2124,8 @@ pub fn write_standard_attributes_xml(
             "xr:FillValue",
             &attr.fill_value,
             resolver,
-        )?;
+        )
+        .map_err(member("FillValue"))?;
         write_leaf(out, &prop_indent, "xr:Mask", &attr.mask);
         write_choice_parameters_xml(
             out,
@@ -2076,7 +2133,8 @@ pub fn write_standard_attributes_xml(
             "xr:ChoiceParameters",
             &attr.choice_parameters,
             resolver,
-        )?;
+        )
+        .map_err(member("ChoiceParameters"))?;
         out.push_str(&format!("{item_indent}</xr:StandardAttribute>\r\n"));
     }
     out.push_str(&format!("{indent}</{tag}>\r\n"));

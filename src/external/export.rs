@@ -342,6 +342,7 @@ fn rewrite_report(
             packed_bytes: bytes,
             disposition: StorageExportDisposition::Supported,
             outputs: Vec::new(),
+            design_time_reference: None,
             message: Some("configuration references, used to resolve types".into()),
         });
     }

@@ -2682,3 +2682,68 @@ fn invalid_line_length_fails_even_when_legacy_omits_the_slot() {
         assert!(encode_catalog_row(&object, profile, compat, &resolver).is_err());
     }
 }
+
+#[test]
+fn unresolved_reference_path_includes_the_standard_attribute_and_section() {
+    let index = demo_resolver();
+    let profile = ProfileId::V8_3_27;
+    let base = decode_metadata_xml_with_resolver(
+        make_catalog_xml("2.20").as_bytes(),
+        ObjectKind::Catalog,
+        profile,
+        true,
+        &index,
+    )
+    .unwrap();
+    let pair = TypedValueIr::StoredDesignTimeRef {
+        type_id: "cab00000-0000-4000-8000-000000000001".into(),
+        value_id: "cab00000-0000-4000-8000-000000000002".into(),
+    };
+    let path = |object: &IrObject| {
+        let error = encode_metadata_xml_with_resolver(object, profile, &index).unwrap_err();
+        error
+            .downcast_ref::<ibcmd_ir::typed_value::UnresolvedDesignTimeRef>()
+            .unwrap()
+            .path
+            .clone()
+            .unwrap()
+    };
+    let mut catalog = base.clone();
+    let Some(IrValue::StandardAttributes(attrs)) = catalog.fields.get_mut(&F_STANDARD_ATTRIBUTES)
+    else {
+        panic!("missing standard attributes")
+    };
+    attrs
+        .iter_mut()
+        .find(|a| a.name == "Owner")
+        .unwrap()
+        .fill_value = pair.clone();
+    assert_eq!(
+        path(&catalog),
+        "Catalog.DemoItems.StandardAttributes.Owner.FillValue"
+    );
+
+    let mut catalog = base;
+    let mut section = catalog
+        .children
+        .iter()
+        .find(|c| c.name() == "Barcodes")
+        .unwrap()
+        .clone();
+    section.uuid = "cab00000-0000-4000-8000-000000000003".into();
+    section.set(F_NAME, IrValue::Str("Rows".into()));
+    let column = &mut section.children[0];
+    column.uuid = "cab00000-0000-4000-8000-000000000004".into();
+    column.set(
+        ibcmd_format_schema::basic_feature::F_CHOICE_PARAMETERS,
+        IrValue::ChoiceParameters(vec![ChoiceParameterIr {
+            name: "Filter.Owner".into(),
+            value: pair,
+        }]),
+    );
+    catalog.children.push(section);
+    assert_eq!(
+        path(&catalog),
+        "Catalog.DemoItems.TabularSection.Rows.Attribute.Code.ChoiceParameters"
+    );
+}

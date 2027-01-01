@@ -417,7 +417,7 @@ fn catalog_projects_absent_lists_forms_and_owned_groups() -> Result<()> {
         let expected = format!("no name for the Catalog {GONE}");
         let root = report.failed_rows.iter().find(|row| row.file_name == ROOT);
         assert!(root.is_some_and(|row| row.message.contains(&expected)));
-        assert_catalog_diagnostic(&out, report);
+        assert_catalog_diagnostic(&out, report, None);
     }
     Ok(())
 }
@@ -1808,6 +1808,7 @@ fn subsystem_refuses_declared_or_stored_but_unreadable_targets() -> Result<()> {
 fn assert_catalog_omitted(
     version: InfobaseConfigSourceVersion,
     table: &str,
+    expected_type: &str,
     rows: Vec<ConfigRow>,
 ) -> Result<()> {
     let out = TestScratch::new("unresolved-catalog");
@@ -1816,11 +1817,11 @@ fn assert_catalog_omitted(
     } else {
         dump_table_rows_with_options(&out, table, rows, false, false, false, true, version)?
     };
-    assert_catalog_diagnostic(&out, report);
+    assert_catalog_diagnostic(&out, report, Some(expected_type));
     Ok(())
 }
 
-fn assert_catalog_diagnostic(out: &Path, report: DumpedTable) {
+fn assert_catalog_diagnostic(out: &Path, report: DumpedTable, expected_type: Option<&str>) {
     assert!(!out.join("Catalogs/Items.xml").exists());
     let inventory = report.metadata_root_inventory;
     assert!(inventory.missing > 0);
@@ -1831,6 +1832,18 @@ fn assert_catalog_diagnostic(out: &Path, report: DumpedTable) {
         .unwrap();
     assert!(entry.emitted_path.is_none());
     let diagnostic = entry.diagnostic.as_ref().unwrap();
+    if let Some(expected_type) = expected_type {
+        assert_eq!(diagnostic.structural_signature, "unknown_design_time_type");
+        assert_eq!(diagnostic.class, MetadataSourceFailureClass::Unresolved);
+        let detail = diagnostic.design_time_reference.as_ref().unwrap();
+        assert_eq!(
+            detail.path,
+            "Catalog.Items.StandardAttributes.Code.FillValue"
+        );
+        assert_eq!(detail.type_uuid, expected_type);
+        assert_eq!(detail.value_uuid, NIL);
+        return;
+    }
     assert_eq!(
         diagnostic.structural_signature,
         "metadata_model_export_failed"
@@ -1878,7 +1891,7 @@ fn unreadable_catalog_hides_its_reference_type() -> Result<()> {
                 ibcmd_module_blob::deflate_raw(incomplete.as_bytes())?,
             ),
         ];
-        assert_catalog_omitted(version, "Config", rows)?;
+        assert_catalog_omitted(version, "Config", type_id, rows)?;
 
         // Without even a header, the root also fails. Collect both row
         // diagnostics as the CF exporter does.
@@ -1913,10 +1926,15 @@ fn unreadable_catalog_hides_its_reference_type() -> Result<()> {
                 .context("missing root failure in the CF report")?;
             assert!(failure.message.contains(&expected), "{}", failure.message);
             assert!(!out.join("Configuration.xml").exists());
-            assert_catalog_diagnostic(&out, report);
+            assert_catalog_diagnostic(&out, report, Some(type_id));
         }
         // ConfigSave can contain just the changed descriptor without a root.
-        assert_catalog_omitted(version, "ConfigSave", vec![catalog(profile, type_id, NIL)?])?;
+        assert_catalog_omitted(
+            version,
+            "ConfigSave",
+            type_id,
+            vec![catalog(profile, type_id, NIL)?],
+        )?;
     }
     Ok(())
 }
@@ -1936,7 +1954,7 @@ fn known_manager_is_not_an_absent_reference_type() -> Result<()> {
             Some("CatalogManager.Items")
         );
         assert_unknown_type(&rows, &model)?;
-        assert_catalog_omitted(version, "Config", rows)?;
+        assert_catalog_omitted(version, "Config", manager, rows)?;
     }
     Ok(())
 }
