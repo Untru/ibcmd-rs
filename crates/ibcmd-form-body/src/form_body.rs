@@ -10229,10 +10229,12 @@ fn parse_form_dynamic_list_query_selection_projected(
         return None;
     }
     index += 1;
+    let mut leading_number = false;
     while index < batch.len()
         && (is_1c_query_keyword(&batch[index], Q_MODIFIER)
             || batch[index].chars().all(|c| c.is_ascii_digit()))
     {
+        leading_number = batch[index].chars().all(|c| c.is_ascii_digit());
         index += 1;
     }
     let mut selection_tokens = Vec::new();
@@ -10363,7 +10365,7 @@ fn parse_form_dynamic_list_query_selection_projected(
                 && is_1c_query_keyword(keyword, Q_AS) && is_1c_query_ident(name)
         );
     }
-    for item in items {
+    for (position, item) in items.into_iter().enumerate() {
         let result = form_query_selection_item_alias(&item);
         let explicit = matches!(
             item.as_slice(),
@@ -10373,13 +10375,21 @@ fn parse_form_dynamic_list_query_selection_projected(
         if let Some(implicit) = &mut selection.implicit_results
             && result.as_deref() != Some(automatic_list::STAR)
         {
+            // The modifier scan consumes a leading integer even in
+            // SELECT 1 AS Name. It still has an explicit result name.
+            let numeric = position == 0
+                && leading_number
+                && matches!(
+                    item.as_slice(),
+                    [keyword, name] if is_1c_query_keyword(keyword, Q_AS) && is_1c_query_ident(name)
+                );
             let plain = matches!(
                 item.as_slice(),
                 [owner, dot, field]
                     if FormQueryLexeme::classify(dot).is_member_separator()
                         && is_1c_query_ident(owner) && is_1c_query_ident(field)
             );
-            let expression = if explicit {
+            let expression = if explicit || numeric {
                 &item[..item.len() - 2]
             } else {
                 item.as_slice()
@@ -10389,13 +10399,13 @@ fn parse_form_dynamic_list_query_selection_projected(
                 .any(|word| automatic_list::presentation_token(word));
             if let Some(name) = &result
                 && !selection.aliases.contains(name)
-                && (explicit || plain)
+                && (explicit || numeric || plain)
                 && (!presentation
                     || matches!(expression, [_, dot, field]
                         if FormQueryLexeme::classify(dot).is_member_separator()
                             && automatic_list::presentation_token(field)))
             {
-                if !explicit {
+                if !explicit && !numeric {
                     implicit.insert(name.clone());
                 }
             } else {

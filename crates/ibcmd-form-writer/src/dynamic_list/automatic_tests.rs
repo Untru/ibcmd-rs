@@ -264,6 +264,21 @@ fn a_parameter_group_costs_one_step_even_for_multiple_parameters() {
 }
 
 #[test]
+fn a_leading_numeric_result_keeps_its_explicit_name() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let fields = |text: &str| projection(&parse(text)?, "", "", &Declarations::default());
+    let text = "ВЫБРАТЬ 1 КАК НомерСтроки, &Flag КАК Флаг";
+    assert_eq!(
+        fields(text).unwrap(),
+        BTreeSet::from(["НомерСтроки", "Флаг"].map(String::from))
+    );
+    assert!(fields(&text.replace("1 КАК НомерСтроки", "1")).is_none());
+    assert!(fields(&text.replace("&Flag КАК", "КАК")).is_none());
+}
+
+#[test]
 fn calculated_fields_are_searched_before_physical_fields_in_both_orders() {
     use super::available::Declarations;
 
