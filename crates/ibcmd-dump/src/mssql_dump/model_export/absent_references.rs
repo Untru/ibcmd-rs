@@ -2541,6 +2541,83 @@ fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result
 }
 
 #[test]
+fn strict_overwrite_keeps_both_inventories_outside_the_previous_tree() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    let scratch = TestScratch::new("strict-overwrite");
+    let out = scratch.join("tree");
+    std::fs::create_dir(&out)?;
+    std::fs::write(out.join("manifest.json"), b"old manifest")?;
+    std::fs::write(out.join("Configuration.xml"), b"old tree")?;
+
+    // The catalog has a name but cannot render its manager as a reference.
+    // A separate unreadable row leaves source asset discovery incomplete.
+    let (version, profile) = DIALECTS[0];
+    let items = object(Kind::Catalog, profile, CATALOG, "Items")?;
+    let manager = &items.generated_type("Manager").unwrap().type_id;
+    let mut rows = snapshot(&[
+        configuration(version, &[("Catalog", "Items", CATALOG)])?,
+        catalog(profile, manager, NIL)?,
+        binary_row(GONE, vec![0xff; 4]),
+    ])?;
+    rows.extend(snapshot(&service_rows(version, &[ROOT, CATALOG, GONE])?)?);
+    for (root, assets, collect) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let mut args = stream_args(&out, version)?;
+        args.overwrite = true;
+        args.require_complete_root_metadata = root;
+        args.require_complete_source_assets = assets;
+        args.collect_all_source_asset_diagnostics = collect;
+        let error = dump_config_with(&args, stream_hooks(rows.clone())).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("previous export was kept"), "{message}");
+        assert!(message.contains("empty directory"), "{message}");
+        if root {
+            assert!(message.contains(CATALOG), "{message}");
+        }
+        if assets {
+            assert!(message.contains("source asset check failed"), "{message}");
+            assert!(message.contains("first affected Config row"), "{message}");
+        }
+        assert_eq!(std::fs::read(out.join("manifest.json"))?, b"old manifest");
+        assert_eq!(std::fs::read(out.join("Configuration.xml"))?, b"old tree");
+        assert_eq!(std::fs::read_dir(&out)?.count(), 2);
+        if collect {
+            let candidate = std::fs::read_dir(&*scratch)?
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path != &out)
+                .context("no diagnostic directory")?
+                .join("manifest.json")
+                .canonicalize()?;
+            assert!(
+                message.contains(&candidate.display().to_string()),
+                "{message}"
+            );
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(candidate)?)?;
+            assert_eq!(
+                manifest["tables"][0]["metadata_root_inventory"]["missing"],
+                1
+            );
+            assert_eq!(
+                manifest["source_assets"]["candidate_set_complete"].as_bool(),
+                Some(false)
+            );
+            assert!(
+                manifest["source_assets"]["affected_assets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["source_row_id"] == GONE
+                        && entry["code"] == "source_asset.discovery.metadata_decode_miss.inflate")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn overwrite_names_the_saved_row_that_changed_after_preflight() -> Result<()> {
     use crate::sql::{SqlRow, SqlValue};
 
