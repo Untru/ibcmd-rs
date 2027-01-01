@@ -1195,8 +1195,8 @@ pub fn pack_form_body_blob_from_form_xml_through(
     source: Option<&dyn MetadataSource>,
     form_item_assets_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
-    // An overlay keeps opaque members and an unsupplied module. A table
-    // present in the source carries its defaults by omission.
+    // An overlay keeps opaque members and an unsupplied module. Only a
+    // complete revision 55 table has measured defaults for omitted members.
     if form::load_8_5_1::is_xml_2_22_form(form_xml) {
         anyhow::bail!(
             "2.22 Form overlay cannot safely patch the stored layout and its 8.5 properties"
@@ -20432,12 +20432,12 @@ fn patch_form_layout_child_item_entry(
     if item.tag == FormTableSchema::XML_TAG
         && let Some(slot) = FormTableSchema::compact_representation_slot(wrapper, fields.len())
     {
-        let code = item
-            .table_representation
-            .as_deref()
-            .and_then(form_table_representation_code)
-            .unwrap_or("0");
-        if let Some(range) = fields.get(slot) {
+        if let Some(value) = item.table_representation.as_deref() {
+            let code = form_table_representation_code(value)
+                .ok_or_else(|| anyhow!("unsupported Table Representation {value}"))?;
+            let range = fields
+                .get(slot)
+                .context("missing Table Representation slot")?;
             replacements.push((range.clone(), code.to_owned()));
         }
         if let Some(row_selection_mode) = &item.row_selection_mode

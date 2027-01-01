@@ -14348,6 +14348,16 @@ mod tests {
     }
 
     #[test]
+    fn compact_table_omissions_preserve_all_stored_members() -> anyhow::Result<()> {
+        let plain = r#"{4,{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{73,{25,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb},0,1,0,"Rows",0,0,1,{1,0},0,{0},1,0,0,0,0,0,0,0,0,6,0,0,1,0,1,0,0,1,2}},"Old module",{0}}"#;
+        let base = super::deflate_raw(plain.as_bytes())?;
+        let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Table name="Rows" id="25"/></ChildItems></Form>"#;
+        let packed = super::pack_form_body_blob_from_form_xml(&base, xml, None)?;
+        assert_eq!(super::inflate_raw(&packed.blob)?, plain.as_bytes());
+        Ok(())
+    }
+
+    #[test]
     fn packs_form_body_xml_existing_table_layout_properties() -> anyhow::Result<()> {
         let base = super::deflate_raw(
             br#"{4,{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{73,{25,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb},0,1,0,"Rows",0,0,0,{1,0},0,{0},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}},"Old module",{0}}"#,
