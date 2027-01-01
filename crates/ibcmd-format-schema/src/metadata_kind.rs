@@ -414,10 +414,10 @@ pub fn form_wrapper_for_owner_folder(owner_folder: &str) -> Option<OwnerFormWrap
     })
 }
 
-/// External-source forms have a measured bare envelope only in Designer 2.20.
+/// Table, Cube and DimensionTable store BasicForm directly in the descriptor.
 pub fn form_wrapper_for_dialect(owner_folder: &str, version: &str) -> Option<OwnerFormWrapper> {
     match (owner_folder, version) {
-        ("ExternalDataSources", "2.20") => Some(OwnerFormWrapper::Bare),
+        ("ExternalDataSources", "2.20" | "2.21" | "2.22") => Some(OwnerFormWrapper::Bare),
         _ => form_wrapper_for_owner_folder(owner_folder),
     }
 }
@@ -538,6 +538,7 @@ mod tests {
             form_wrapper_for_owner_folder("DataProcessors"),
             Some(OwnerFormWrapper::WithPresentation)
         );
+        assert!(form_wrapper_for_dialect("ExternalDataSources", "2.23").is_none());
         assert!(metadata_kind_can_own_forms_core("FilterCriterion"));
         assert!(!metadata_kind_can_own_templates_core("FilterCriterion"));
     }

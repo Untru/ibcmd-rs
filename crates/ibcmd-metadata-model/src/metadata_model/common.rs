@@ -651,13 +651,6 @@ mod tests {
             if path.starts_with("ExternalDataSources/") {
                 let stored = ibcmd_restructure::brace::parse_row(&row)?;
                 assert_eq!(stored.at(&[1, 0]).and_then(Brace::as_atom), Some("13"));
-                for version in ["2.21", "2.22"] {
-                    let other = DescriptorContext::standalone(version);
-                    let input = xml.replace("2.20", version);
-                    let error = compile_descriptor(kind, Path::new(path), input.as_bytes(), &other)
-                        .unwrap_err();
-                    assert!(format!("{error:#}").contains("no form wrapper"));
-                }
             }
             // CFE compilation uses the already parsed document.
             let doc = MetadataXml::parse(xml.as_bytes())?;
@@ -675,6 +668,42 @@ mod tests {
                 restored.contains("<Comment>A\nB&#xD;\nC</Comment>"),
                 "{kind}: {restored:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_source_forms_keep_the_bare_record_and_interface_mode() -> Result<()> {
+        for (version, revision, arity) in [("2.21", "14", 6), ("2.22", "15", 7)] {
+            let context = DescriptorContext::standalone(version);
+            assert!(context.source.cached_tree_layout_8_5_1(|| true));
+            let xml = format!(
+                r#"<MetaDataObject version="{version}" xmlns:v8="http://v8.1c.ru/8.1/data/core"
+                xmlns:app="http://v8.1c.ru/8.2/managed-application/core"
+                xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+                <Form uuid="11111111-1111-4111-8111-111111111111"><Properties>
+                <Name>Sample</Name><Synonym/><Comment/><FormType>Managed</FormType>
+                <IncludeHelpInContents>false</IncludeHelpInContents><UsePurposes>
+                <v8:Value xsi:type="app:ApplicationUsePurpose">PlatformApplication</v8:Value>
+                </UsePurposes>
+                <UseInInterfaceCompatibilityMode>Taxi</UseInInterfaceCompatibilityMode>
+                </Properties></Form></MetaDataObject>"#
+            );
+            for folder in ["Tables", "Cubes", "Cubes/Data/DimensionTables"] {
+                let path = format!("ExternalDataSources/Source/{folder}/Items/Forms/Sample.xml");
+                let bytes = compile_descriptor("Form", Path::new(&path), xml.as_bytes(), &context)?;
+                let row = ibcmd_restructure::brace::parse_row(&bytes)?;
+                let record = row.at(&[1]).and_then(Brace::as_list).unwrap();
+                assert_eq!(record.len(), arity);
+                assert_eq!(record[0].as_atom(), Some(revision));
+                assert_eq!(record[2].as_atom(), Some("0"));
+                assert_eq!(record[3].as_atom(), Some("1"));
+                assert_eq!(record[4].at(&[1, 2]).and_then(Brace::as_atom), Some("1"));
+                assert_eq!(record[5].as_atom(), Some("1"));
+                if version == "2.22" {
+                    assert_eq!(record[6].as_atom(), Some("1"));
+                }
+            }
         }
         Ok(())
     }

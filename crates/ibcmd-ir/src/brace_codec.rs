@@ -626,7 +626,7 @@ pub(crate) fn encode_field_value(
         (IrValue::Int(n), ValueKind::Int) => Ok(Brace::num(*n)),
         (IrValue::UInt(n), ValueKind::UInt) => Ok(Brace::atom(*n)),
         (IrValue::Str(s), ValueKind::EnumValueColor) => {
-            crate::application_codec::encode_color(s, resolver)
+            crate::application_codec::encode_color(s, profile, resolver)
         }
         (IrValue::Str(s), ValueKind::Str) => Ok(Brace::str(to_crlf(s))),
         (IrValue::Str(s), ValueKind::WrappedStr { trailing_const }) => Ok(brace_list![

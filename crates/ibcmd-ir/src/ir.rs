@@ -239,7 +239,7 @@ pub struct CharacteristicIr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ColorIr {
     Auto,
-    /// Preserve the alternate revision-three encoding on a stored-row round trip.
+    /// Preserve the alternate automatic color encoding on a stored-row round trip.
     AutoMinusOne,
     Rgb {
         r: u8,

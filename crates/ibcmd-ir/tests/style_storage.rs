@@ -35,7 +35,9 @@ fn unknown_codes_and_malformed_references_are_not_guessed() {
         "{3,3,{0,bad}}",
         "{3,4,{1}}",
         "{3,4,{0,0}}",
-        "{4,4,{0},4}",
+        "{4,4,{1},4}",
+        "{4,4,{0,0},4}",
+        "{4,4,{0},3}",
         "{4,4,{255},5}",
         "{4,4,{0,1},5}",
         "{4,3,{1},5}",
@@ -53,51 +55,123 @@ fn unknown_codes_and_malformed_references_are_not_guessed() {
     }
 }
 
+fn sample_header(profile: ProfileId) -> &'static str {
+    match profile {
+        ProfileId::V8_3_27 | ProfileId::V8_5_1 => {
+            r#"{3,{1,0,11111111-1111-4111-8111-111111111111},"Example",{0},"",0,0,00000000-0000-0000-0000-000000000000,0}"#
+        }
+        ProfileId::V8_5_4 => {
+            r#"{4,{1,0,11111111-1111-4111-8111-111111111111},"Example",{0},"",0,0,00000000-0000-0000-0000-000000000000,0,0,3}"#
+        }
+    }
+}
+
 #[test]
 fn style_item_auto_round_trips_through_designer() -> anyhow::Result<()> {
-    let profile = ProfileId::V8_3_27;
-    let stored = concat!(
-        r##"{1,{3,0,{"#",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{3,4,{0}}},"##,
-        r#"{3,{1,0,11111111-1111-4111-8111-111111111111},"Example",{0},"",0,0,00000000-0000-0000-0000-000000000000,0}},0}"#,
-    );
-    let row = parse_row(stored.as_bytes())?;
-    let object = decode_style_item_row(&row, profile, &NoLookup)?;
-    let xml = encode_metadata_xml_with_resolver(&object, profile, &NoLookup)?;
-    assert!(xml.contains(r#"<Value xsi:type="v8ui:Color">auto</Value>"#));
-    let restored = decode_metadata_xml_with_resolver(
-        xml.as_bytes(),
-        ObjectKind::StyleItem,
-        profile,
-        true,
-        &NoLookup,
-    )?;
-    assert_eq!(encode_style_item_row(&restored, profile, &NoLookup)?, row);
+    for (profile, color) in [
+        (ProfileId::V8_3_27, "{3,4,{0}}"),
+        (ProfileId::V8_5_1, "{4,4,{0},4}"),
+        (ProfileId::V8_5_4, "{4,4,{0},4}"),
+    ] {
+        let header = sample_header(profile);
+        let value = format!(r##"{{"#",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{color}}}"##);
+        let row = parse_row(format!("{{1,{{3,0,{value},{header}}},0}}").as_bytes())?;
+        let object = decode_style_item_row(&row, profile, &NoLookup)?;
+        let xml = encode_metadata_xml_with_resolver(&object, profile, &NoLookup)?;
+        assert!(xml.contains(r#"<Value xsi:type="v8ui:Color">auto</Value>"#));
+        let restored = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::StyleItem,
+            profile,
+            true,
+            &NoLookup,
+        )?;
+        assert_eq!(encode_style_item_row(&restored, profile, &NoLookup)?, row);
+    }
     Ok(())
 }
 
 #[test]
-fn automatic_style_color_keeps_revision_specific_encoding() -> anyhow::Result<()> {
-    use ibcmd_ir::style_codec::{
-        decode_color_brace, decode_color_designer, encode_color_brace, encode_color_designer,
-    };
+fn automatic_palette_color_is_distinct_from_palette_index_zero() -> anyhow::Result<()> {
+    for profile in [ProfileId::V8_5_1, ProfileId::V8_5_4] {
+        let header = sample_header(profile);
+        for (color, expected) in [("{4,4,{0},4}", "auto"), ("{4,4,{0},5}", "pal:FirstBrand")] {
+            let row = parse_row(format!("{{1,{{0,{header},{color}}},0}}").as_bytes())?;
+            let object = decode_palette_color_row(&row, profile, &NoLookup)?;
+            let xml = encode_metadata_xml_with_resolver(&object, profile, &NoLookup)?;
+            assert!(xml.contains(&format!("<Color>{expected}</Color>")));
+            let restored = decode_metadata_xml_with_resolver(
+                xml.as_bytes(),
+                ObjectKind::PaletteColor,
+                profile,
+                true,
+                &NoLookup,
+            )?;
+            let back = encode_palette_color_row(&restored, profile, &NoLookup)?;
+            assert_eq!(back, row);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_style_color_preserves_stored_minus_one() -> anyhow::Result<()> {
+    use ibcmd_ir::style_codec::{decode_color_brace, encode_color_brace, encode_color_designer};
     let label = "StyleItem.Value";
-    let auto = decode_color_designer("auto", label)?;
     for (profile, text) in [
-        (ProfileId::V8_3_27, "{3,4,{0}}"),
+        (ProfileId::V8_3_27, "{3,4,{-1}}"),
         (ProfileId::V8_5_1, "{4,4,{-1},4}"),
+        (ProfileId::V8_5_4, "{4,4,{-1},4}"),
     ] {
         let row = parse_row(text.as_bytes())?;
         let color = decode_color_brace(&row, &NoLookup, label)?;
         assert_eq!(encode_color_designer(&color, &NoLookup)?, "auto");
-        assert_eq!(encode_color_brace(&auto, profile, &NoLookup, label)?, row);
+        assert_eq!(encode_color_brace(&color, profile, &NoLookup, label)?, row);
     }
-    let row = parse_row(b"{3,4,{-1}}")?;
-    let color = decode_color_brace(&row, &NoLookup, label)?;
-    assert_eq!(encode_color_designer(&color, &NoLookup)?, "auto");
-    assert_eq!(
-        encode_color_brace(&color, ProfileId::V8_3_27, &NoLookup, label)?,
-        row
-    );
+    Ok(())
+}
+
+#[test]
+fn revision_eight_absolute_font_exports_all_explicit_fields() -> anyhow::Result<()> {
+    use ibcmd_ir::style_codec::decode_font_brace;
+
+    let font = r#"{8,0,831,100,0,0,0,400,0,0,0,0,0,0,0,0,"Arial",1,100,0}"#;
+    for profile in [ProfileId::V8_5_1, ProfileId::V8_5_4] {
+        let header = sample_header(profile);
+        let value = format!(r##"{{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{font},0}}"##);
+        let row = parse_row(format!("{{1,{{3,1,{value},{header}}},0}}").as_bytes())?;
+        let object = decode_style_item_row(&row, profile, &NoLookup)?;
+        let xml = encode_metadata_xml_with_resolver(&object, profile, &NoLookup)?;
+        assert!(xml.contains(concat!(
+            r#"<Value xsi:type="v8ui:Font" faceName="Arial" height="10" bold="false" "#,
+            r#"italic="false" underline="false" strikeout="false" kind="Absolute" scale="100"/>"#,
+        )));
+        let restored = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::StyleItem,
+            profile,
+            true,
+            &NoLookup,
+        )?;
+        let canonical = encode_style_item_row(&restored, profile, &NoLookup)?;
+        let decoded = decode_style_item_row(&canonical, profile, &NoLookup)?;
+        let again = encode_metadata_xml_with_resolver(&decoded, profile, &NoLookup)?;
+        assert_eq!(again, xml);
+    }
+
+    let row = parse_row(font.as_bytes())?;
+    for index in [0, 2, 4, 5, 6, 11, 12, 13, 14, 15, 17, 19] {
+        let mut bad = row.clone();
+        bad.as_list_mut().unwrap()[index] = ibcmd_restructure::brace::Brace::num(9);
+        assert!(decode_font_brace(&bad, &NoLookup, "font").is_err());
+    }
+    for bad in [
+        font.replacen("{8,", "{7,", 1),
+        font.replace("100,0}", "100}"),
+        font.replace("100,0}", "100,0,0}"),
+    ] {
+        assert!(decode_font_brace(&parse_row(bad.as_bytes())?, &NoLookup, "font").is_err());
+    }
     Ok(())
 }
 

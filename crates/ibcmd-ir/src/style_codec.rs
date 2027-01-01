@@ -14,7 +14,7 @@ use ibcmd_format_schema::ProfileId;
 use ibcmd_format_schema::form::FORM_WINDOWS_FONTS;
 use ibcmd_format_schema::style_item::{
     BORDER_TYPE_UUID, COLOR_TYPE_UUID, DEFAULT_APPEARANCE_UUID, FONT_TYPE_UUID,
-    matches_zero_mask_absolute_font,
+    matches_extended_absolute_font, matches_zero_mask_absolute_font,
 };
 use ibcmd_restructure::brace::Brace;
 use ibcmd_restructure::brace_list;
@@ -104,10 +104,10 @@ pub fn decode_color_brace(
     }
 
     let color = match (space, payload) {
-        ("4", [code]) => match (version, as_atom(code, label)?) {
-            ("3", "0") | ("4", "-1") => ColorIr::Auto,
-            ("3", "-1") => ColorIr::AutoMinusOne,
-            (_, other) => bail!("{label}: unsupported automatic color code `{other}`"),
+        ("4", [code]) => match as_atom(code, label)? {
+            "0" => ColorIr::Auto,
+            "-1" => ColorIr::AutoMinusOne,
+            other => bail!("{label}: unsupported automatic color code `{other}`"),
         },
         ("0", [code]) => {
             let bgr = as_i64(code, label)?;
@@ -183,8 +183,8 @@ pub fn encode_color_brace(
                 Brace::num(5)
             ])
         }
-        ColorIr::Auto if profile == ProfileId::V8_3_27 => Ok(wrap(4, brace_list![Brace::num(0)])),
-        ColorIr::Auto | ColorIr::AutoMinusOne => Ok(wrap(4, brace_list![Brace::num(-1)])),
+        ColorIr::Auto => Ok(wrap(4, brace_list![Brace::num(0)])),
+        ColorIr::AutoMinusOne => Ok(wrap(4, brace_list![Brace::num(-1)])),
         ColorIr::Rgb { r, g, b } => {
             let bgr = (i64::from(*b) << 16) | (i64::from(*g) << 8) | i64::from(*r);
             Ok(wrap(0, brace_list![Brace::num(bgr)]))
@@ -454,7 +454,10 @@ pub fn decode_font_brace(node: &Brace, _resolver: &dyn RefResolver, label: &str)
     let kind = as_atom(item(fields, 1, label)?, label)?;
     if kind == "0" {
         let mask = as_atom(item(fields, 2, label)?, label)?;
-        if mask != "575" && !matches_zero_mask_absolute_font(fields.iter().map(Brace::as_atom)) {
+        if mask != "575"
+            && !matches_zero_mask_absolute_font(fields.iter().map(Brace::as_atom))
+            && !matches_extended_absolute_font(fields.iter().map(Brace::as_atom))
+        {
             bail!("{label}: unsupported absolute font mask");
         }
         return Ok(FontIr {

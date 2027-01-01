@@ -1,13 +1,14 @@
 //! Schema bindings and wire values specific to application objects.
 use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::{
-    ObjectKind, basic_db_object::StandardTabularSectionSpec, basic_feature::FILL_CHECKING_VALUES,
-    chart_of_accounts, chart_of_calculation_types,
+    ObjectKind, ProfileId, basic_db_object::StandardTabularSectionSpec,
+    basic_feature::FILL_CHECKING_VALUES, chart_of_accounts, chart_of_calculation_types,
 };
 use ibcmd_restructure::{brace::Brace, brace_list};
 
 use crate::db_object_codec::DbObjectWireSpec;
 use crate::ir::{DbWriteCompat, IrValue, RefResolver, StandardSectionIr};
+use crate::style_codec;
 use crate::typed_value::{
     OwnerContext, decode_enum_xml_str, decode_localized_brace, decode_standard_attributes_brace,
     encode_enum_wire, encode_standard_attributes_brace,
@@ -91,14 +92,21 @@ pub(crate) fn db_wire_spec(kind: ObjectKind) -> Option<&'static DbObjectWireSpec
 }
 
 pub(crate) fn decode_color(node: &Brace, resolver: &dyn RefResolver) -> Result<IrValue> {
-    let [a, b, palette, mode] = as_list(node, "Color")? else {
+    let [revision, space, payload, mode] = as_list(node, "Color")? else {
         bail!("invalid EnumValue color")
     };
-    let [index] = as_list(palette, "Color palette")? else {
-        bail!("invalid EnumValue palette")
+    let [index] = as_list(payload, "EnumValue color payload")? else {
+        bail!("invalid EnumValue color payload")
     };
-    if a != &Brace::num(4) || b != &Brace::num(4) {
+    if revision != &Brace::num(4) {
         bail!("invalid EnumValue color header");
+    }
+    // Style codes can be negative and RGB occupies up to 24 bits. Only
+    // automatic and palette colors go through the byte-sized index below.
+    if space != &Brace::num(4) {
+        let color = style_codec::decode_color_brace(node, resolver, "EnumValue.Color")?;
+        let text = style_codec::encode_color_designer(&color, resolver)?;
+        return Ok(IrValue::Str(text));
     }
     let index = u8::try_from(as_i64(index, "Color index")?)?;
     let name = match (as_i64(mode, "Color mode")?, index) {
@@ -111,9 +119,26 @@ pub(crate) fn decode_color(node: &Brace, resolver: &dyn RefResolver) -> Result<I
     Ok(IrValue::Str(name))
 }
 
-pub(crate) fn encode_color(text: &str, resolver: &dyn RefResolver) -> Result<Brace> {
+pub(crate) fn encode_color(
+    text: &str,
+    profile: ProfileId,
+    resolver: &dyn RefResolver,
+) -> Result<Brace> {
+    if profile < ibcmd_format_schema::enum_object::ENUM_VALUE_COLOR_FIELD.min_profile {
+        bail!("EnumValue.Color requires Designer 2.21 or later");
+    }
     let (index, mode) = match text.trim() {
         "" | "auto" => (0, 4),
+        name if name.starts_with('#') || (name.contains(':') && !name.starts_with("pal:")) => {
+            let color = style_codec::decode_color_designer(name, "EnumValue.Color")?;
+            // EnumValue has only a singleton payload in the measured layouts.
+            if let crate::ColorIr::Style(item) = &color
+                && ibcmd_1c_vocab::style_item::color_by_name(item).is_none()
+            {
+                bail!("unsupported EnumValue style color {item}");
+            }
+            return style_codec::encode_color_brace(&color, profile, resolver, "EnumValue.Color");
+        }
         name => (
             resolver
                 .palette_index(name.strip_prefix("pal:").unwrap_or(name))
@@ -238,4 +263,45 @@ pub(crate) fn encode_sections(
         ]);
     }
     Ok(brace_list![Brace::num(1), Brace::List(entries)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_restructure::brace::parse_row;
+
+    #[test]
+    fn enum_value_colors_use_revision_four_singleton_payloads() -> Result<()> {
+        let mut refs = crate::MapResolver::default();
+        refs.insert("StyleItem.Custom", "11111111-1111-4111-8111-111111111111");
+        for (text, wire) in [
+            ("auto", "{4,4,{0},4}"),
+            ("#000000", "{4,0,{0},0}"),
+            ("#FFFFFF", "{4,0,{16777215},0}"),
+            ("win:ButtonFace", "{4,1,{15},1}"),
+            ("web:AliceBlue", "{4,2,{1},2}"),
+            ("style:FormBackColor", "{4,3,{-1},3}"),
+        ] {
+            let row = parse_row(wire.as_bytes())?;
+            assert_eq!(decode_color(&row, &refs)?.as_str(), Some(text));
+            for profile in [ProfileId::V8_5_1, ProfileId::V8_5_4] {
+                assert_eq!(encode_color(text, profile, &refs)?, row);
+            }
+        }
+        for wire in [
+            "{3,0,{0}}",
+            "{4,0,{16777216},0}",
+            "{4,2,{1},1}",
+            "{4,2,{9999},2}",
+            "{4,3,{0,11111111-1111-4111-8111-111111111111},3}",
+            "{4,4,{-1},4}",
+        ] {
+            assert!(decode_color(&parse_row(wire.as_bytes())?, &refs).is_err());
+        }
+        for name in ["style:Custom", "web:Unknown", "win:Unknown", "#FFF"] {
+            assert!(encode_color(name, ProfileId::V8_5_1, &refs).is_err());
+        }
+        assert!(encode_color("#FFFFFF", ProfileId::V8_3_27, &refs).is_err());
+        Ok(())
+    }
 }
