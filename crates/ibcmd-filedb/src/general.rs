@@ -1,6 +1,8 @@
 //! Physical records and table mutations, independent of configuration semantics.
 
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
+
+pub(crate) mod append;
 
 use crate::{
     Cell::*,
@@ -490,17 +492,11 @@ fn read_numbered(pager: &mut Pager<'_>, table: &Table) -> Result<Vec<(u32, Row)>
     Ok(rows)
 }
 
-fn encode(
-    field: &Field,
-    cell: &Cell,
-    target: &mut [u8],
-    values: &mut Vec<Vec<u8>>,
-    refs: &mut Vec<usize>,
-) -> Result<()> {
+fn encode<'a>(field: &Field, cell: &'a Cell, target: &mut [u8]) -> Result<Option<Cow<'a, [u8]>>> {
     target.fill(0);
     let target = if field.nullable {
         if cell == &Null {
-            return Ok(());
+            return Ok(None);
         }
         target[0] = 1;
         &mut target[1..]
@@ -521,7 +517,8 @@ fn encode(
             target.copy_from_slice(&decimal_bytes(value, field)?)
         }
         (FieldKind::FixedString, String(value)) => {
-            let units: Vec<_> = value.encode_utf16().collect();
+            // Match canonical() even when append encodes a borrowed row.
+            let units: Vec<_> = value.trim_end_matches(' ').encode_utf16().collect();
             if units.len() > field.length as usize {
                 return Err(refused(format!("{}: string does not fit", field.name)));
             }
@@ -544,13 +541,11 @@ fn encode(
             }
             target.copy_from_slice(&value.0)
         }
-        (FieldKind::Image, Binary(value)) => {
-            refs.push(values.len());
-            values.push(value.clone());
-        }
+        (FieldKind::Image, Binary(value)) => return Ok(Some(Cow::Borrowed(value))),
         (FieldKind::Text, String(value)) => {
-            refs.push(values.len());
-            values.push(value.encode_utf16().flat_map(u16::to_le_bytes).collect());
+            return Ok(Some(Cow::Owned(
+                value.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            )));
         }
         _ => {
             return Err(refused(format!(
@@ -559,7 +554,19 @@ fn encode(
             )));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn canonical_cell(cell: &Cell, field: &Field) -> Result<Cell> {
+    Ok(match cell {
+        Number(value) if field.kind == FieldKind::Numeric => {
+            Number(decimal_text(&decimal_bytes(value, field)?, field)?)
+        }
+        String(value) if field.kind == FieldKind::FixedString => {
+            String(value.trim_end_matches(' ').to_owned())
+        }
+        other => other.clone(),
+    })
 }
 
 fn canonical(rows: &[Row], table: &Table) -> Result<Vec<Row>> {
@@ -573,17 +580,7 @@ fn canonical(rows: &[Row], table: &Table) -> Result<Vec<Row>> {
             }
             row.iter()
                 .zip(&table.fields)
-                .map(|(cell, field)| {
-                    Ok(match cell {
-                        Number(value) if field.kind == FieldKind::Numeric => {
-                            Number(decimal_text(&decimal_bytes(value, field)?, field)?)
-                        }
-                        String(value) if field.kind == FieldKind::FixedString => {
-                            String(value.trim_end_matches(' ').to_owned())
-                        }
-                        other => other.clone(),
-                    })
-                })
+                .map(|(cell, field)| canonical_cell(cell, field))
                 .collect()
         })
         .collect()
@@ -814,16 +811,9 @@ pub(crate) fn replace(
         for (i, (cell, field)) in row.iter().zip(&table.fields).enumerate() {
             let (offset, width) = offsets[i];
             let at = (n + 1) * size + offset;
-            let mut refs = Vec::new();
-            encode(
-                field,
-                cell,
-                &mut content[at..at + width],
-                &mut values,
-                &mut refs,
-            )?;
-            if let Some(value) = refs.first() {
-                pointers.push((at + usize::from(field.nullable), *value));
+            if let Some(value) = encode(field, cell, &mut content[at..at + width])? {
+                pointers.push((at + usize::from(field.nullable), values.len()));
+                values.push(value);
             }
         }
     }
@@ -852,7 +842,7 @@ pub(crate) fn replace(
     }
     let mut blob_content = None;
     if let Some(blobs) = &blobs {
-        let refs: Vec<_> = values.iter().map(Vec::as_slice).collect();
+        let refs: Vec<_> = values.iter().map(Cow::as_ref).collect();
         let (data, locations) = blob::build(&refs, blobs.len as usize / blob::BLOCK)?;
         for (at, value) in pointers {
             content[at..at + 4].copy_from_slice(&locations[value].0.to_le_bytes());
@@ -943,6 +933,9 @@ pub(crate) fn binary_bytes(rows: &[Row]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(unix, windows))]
+    mod append;
+
     use super::*;
     use crate::{FileDb, IndexField, Mutation, open_for_write, test_scratch::TestScratch};
     use std::{

@@ -25,6 +25,8 @@
 use crate::error::{Error, Result, corrupt};
 use std::collections::BTreeSet;
 
+pub(crate) mod append;
+
 pub(crate) const CONFIG_KEY_LEN: usize = 392;
 pub(crate) const LEGACY_CONFIG_KEY_LEN: usize = 386;
 const LEAF_HEADER: usize = 30;
@@ -91,9 +93,7 @@ impl Collation {
     /// Braced names in both observed collations use `{` `0A B7` and
     /// `}` `0A B9` on both measured builds.
     fn push_primary(self, c: char, key: &mut Vec<u8>) -> bool {
-        let measured_punctuation =
-            matches!(self, Collation::English | Collation::Russian) && matches!(c, '{' | '}' | ':');
-        if !verified_char(c) && !measured_punctuation {
+        if !verified_char(self, c) {
             return false;
         }
         let code = c as u32;
@@ -130,8 +130,11 @@ impl Collation {
 /// Characters whose weights were checked byte for byte in both measured
 /// native collations: digits, Latin letters, `-`, `.`, `/` and `_`.
 /// Additional weights require locale-specific evidence.
-fn verified_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | '_')
+fn verified_char(collation: Collation, c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '-' | '.' | '/' | '_')
+        || (matches!(collation, Collation::English | Collation::Russian)
+            && matches!(c, '{' | '}' | ':'))
 }
 
 /// The 392-byte key of a CONFIG-family row: the name's primary weights, `01`,
@@ -168,16 +171,10 @@ pub fn legacy_config_key(collation: Collation, file_name: &str) -> Result<Vec<u8
 /// terminator. Both CONFIG and ordinary composite indexes concatenate this
 /// segment; the continuation count is not a fixed-width suffix.
 pub(crate) fn collation_name_key(collation: Collation, file_name: &str) -> Result<Vec<u8>> {
-    // The colon weight was measured for ordinary REF keys only.
-    if file_name.contains(':') {
-        return Err(Error::Refused(
-            "unverified CONFIG filename character ':'".into(),
-        ));
-    }
-    text_key(collation, file_name)
+    string_key(collation, file_name, false)
 }
 
-fn text_key(collation: Collation, file_name: &str) -> Result<Vec<u8>> {
+fn string_key(collation: Collation, file_name: &str, ordinary: bool) -> Result<Vec<u8>> {
     let count = file_name.encode_utf16().count();
     if count == 0 || count > MAX_KEY_NAME {
         return Err(Error::Refused(format!(
@@ -186,7 +183,7 @@ fn text_key(collation: Collation, file_name: &str) -> Result<Vec<u8>> {
     }
     let mut key = Vec::with_capacity(CONFIG_KEY_LEN);
     for c in file_name.chars() {
-        if !collation.push_primary(c, &mut key) {
+        if (c == ':' && !ordinary) || !collation.push_primary(c, &mut key) {
             return Err(Error::Refused(format!(
                 "Имя строки «{file_name}»: символ {c:?} вне проверенной коллации ключа индекса"
             )));
@@ -209,7 +206,7 @@ pub(crate) fn collation_text_key(collation: Collation, text: &str) -> Result<Vec
     if text.is_empty() {
         return Ok(vec![0x01, 0x00]);
     }
-    text_key(collation, text)
+    string_key(collation, text, true)
 }
 
 /// Every `(record, key)` of the index in key order.
@@ -459,7 +456,7 @@ pub(crate) fn build_trees(old_len: usize, page_size: usize, trees: Vec<Tree>) ->
     Ok(out)
 }
 
-fn read_leaf(
+pub(crate) fn read_leaf(
     p: &[u8],
     key_len: usize,
     count: usize,
@@ -567,40 +564,7 @@ fn rebuild_one(
         ));
     }
 
-    // Leaves are filled to half a page, as the platform's splits leave them:
-    // deleting an entry can grow the next one (its shared prefix is lost), so
-    // a full leaf would overflow when the platform empties the table.
-    let budget = (page_size - LEAF_HEADER) / 2;
-    let mut leaves: Vec<Vec<LeafEntry>> = Vec::new();
-    let mut current: Vec<LeafEntry> = Vec::new();
-    let mut free = budget;
-    // `left` shares bytes only with the significant part of the previous key
-    // (`key_len - right` of it): the platform rebuilds keys in a buffer that
-    // holds just that part, and a longer `left` (two parts of one row share
-    // zero bytes of PARTNO) makes it read and write past the buffer.
-    let mut prev: Option<(&[u8], usize)> = None;
-    for (rec, key) in &entries {
-        let left = prev.map_or(0, |(p, p_right)| {
-            common_prefix(p, key).min(key_len - p_right)
-        });
-        let right = key.iter().rev().take_while(|b| **b == 0).count();
-        let right = right.min(key_len - left);
-        let need = ENTRY_BYTES as usize + (key_len - left - right);
-        if need > free && !current.is_empty() {
-            leaves.push(std::mem::take(&mut current));
-            free = budget;
-            // The first key of a page is stored without a shared prefix.
-            let right = key.iter().rev().take_while(|b| **b == 0).count();
-            current.push((*rec, key.clone(), 0, right));
-            free -= ENTRY_BYTES as usize + (key_len - right);
-            prev = Some((key, right));
-        } else {
-            current.push((*rec, key.clone(), left, right));
-            free -= need;
-            prev = Some((key, right));
-        }
-    }
-    leaves.push(current);
+    let leaves = pack_leaves(page_size, key_len, &entries);
 
     // Page allocation: every page except 0 and the descriptor, in order.
     let old_pages = old.len() / page_size;
@@ -701,6 +665,48 @@ fn rebuild_one(
 /// A leaf entry being written: record, key, `left` and `right`.
 type LeafEntry = (u32, Vec<u8>, usize, usize);
 
+fn pack_leaves(
+    page_size: usize,
+    key_len: usize,
+    entries: &[(u32, Vec<u8>)],
+) -> Vec<Vec<LeafEntry>> {
+    // Leaves are filled to half a page, as the platform's splits leave them:
+    // deleting an entry can grow the next one (its shared prefix is lost), so
+    // a full leaf would overflow when the platform empties the table.
+    let budget = (page_size - LEAF_HEADER) / 2;
+    let mut leaves: Vec<Vec<LeafEntry>> = Vec::new();
+    let mut current: Vec<LeafEntry> = Vec::new();
+    let mut free = budget;
+    // `left` shares bytes only with the significant part of the previous key
+    // (`key_len - right` of it): the platform rebuilds keys in a buffer that
+    // holds just that part, and a longer `left` (two parts of one row share
+    // zero bytes of PARTNO) makes it read and write past the buffer.
+    let mut prev: Option<(&[u8], usize)> = None;
+    for (rec, key) in entries {
+        let left = prev.map_or(0, |(p, p_right)| {
+            common_prefix(p, key).min(key_len - p_right)
+        });
+        let right = key.iter().rev().take_while(|b| **b == 0).count();
+        let right = right.min(key_len - left);
+        let need = ENTRY_BYTES as usize + (key_len - left - right);
+        if need > free && !current.is_empty() {
+            leaves.push(std::mem::take(&mut current));
+            free = budget;
+            // The first key of a page is stored without a shared prefix.
+            let right = key.iter().rev().take_while(|b| **b == 0).count();
+            current.push((*rec, key.clone(), 0, right));
+            free -= ENTRY_BYTES as usize + (key_len - right);
+            prev = Some((key, right));
+        } else {
+            current.push((*rec, key.clone(), left, right));
+            free -= need;
+            prev = Some((key, right));
+        }
+    }
+    leaves.push(current);
+    leaves
+}
+
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
@@ -752,6 +758,21 @@ mod tests {
             assert!(config_key(collation, "", 0).is_err());
             assert!(legacy_config_key(collation, "").is_err());
         }
+    }
+
+    #[test]
+    fn measured_colon_is_limited_to_ordinary_text_in_measured_locales() {
+        for locale in [Collation::Russian, Collation::English] {
+            assert_eq!(
+                collation_text_key(locale, "main:head").unwrap(),
+                [
+                    0x3f, 0x27, 0x37, 0x41, 0x08, 0x5b, 0x35, 0x2f, 0x27, 0x2d, 1, 13, 0
+                ]
+            );
+            assert!(collation_text_key(locale, "main;head").is_err());
+            assert!(config_key(locale, "main:head", 0).is_err());
+        }
+        assert!(collation_text_key(Collation::Posix, "main:head").is_err());
     }
 
     #[test]
