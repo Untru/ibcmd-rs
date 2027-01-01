@@ -56,10 +56,11 @@ fn unknown_codes_and_malformed_references_are_not_guessed() {
 #[test]
 fn style_item_auto_round_trips_through_designer() -> anyhow::Result<()> {
     let profile = ProfileId::V8_3_27;
-    let row = parse_row(
-        br##"{1,{3,0,{"#",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{3,4,{0}}},
-        {3,{1,0,11111111-1111-4111-8111-111111111111},"Example",{0},"",0,0,00000000-0000-0000-0000-000000000000,0}},0}"##,
-    )?;
+    let stored = concat!(
+        r##"{1,{3,0,{"#",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{3,4,{0}}},"##,
+        r#"{3,{1,0,11111111-1111-4111-8111-111111111111},"Example",{0},"",0,0,00000000-0000-0000-0000-000000000000,0}},0}"#,
+    );
+    let row = parse_row(stored.as_bytes())?;
     let object = decode_style_item_row(&row, profile, &NoLookup)?;
     let xml = encode_metadata_xml_with_resolver(&object, profile, &NoLookup)?;
     assert!(xml.contains(r#"<Value xsi:type="v8ui:Color">auto</Value>"#));

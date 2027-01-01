@@ -164,6 +164,8 @@ impl ObjectSink {
         use crate::mssql_dump::incremental::{CONFIG_DUMP_INFO, SyncPublication};
 
         let files = self.files.lock().unwrap_or_else(|error| error.into_inner());
+        // Object selections have no inventory to trigger the sync guard.
+        ibcmd_xml::source_tree::check_overwrite(&self.root)?;
         // Check the complete set before replacing even its first file.
         for relative in files.iter() {
             let path = self.root.join(relative);
@@ -253,6 +255,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         std::env::current_dir()?.join(&args.output_dir)
     };
     validate_unlinked_path(&root)?;
+    ibcmd_xml::source_tree::check_overwrite(&root)?;
     if let Some(extension) = args.extension.as_deref() {
         return extension_objects(args, extension, &root, names, recursive);
     }
@@ -501,6 +504,8 @@ pub(crate) fn export_extension_incremental(
         .flat_map(|status| &status.changes)
         .map(|change| change.id.as_str())
         .collect();
+    // Only an inventory change or a full retry can invalidate other rows.
+    let sync_all = args.sync && (reason.is_some() || !changed_ids.is_empty());
     if args.sync && !root.join("Configuration.xml").is_file() {
         let descriptor = storage_report
             .storage
@@ -521,10 +526,10 @@ pub(crate) fn export_extension_incremental(
     let (written_files, removed_files) = if reason.is_none() && changed_entries == 0 {
         // Version equality leaves local edits alone, including for extensions.
         (0, Vec::new())
-    } else if args.sync {
+    } else if sync_all {
         sync_extension_files(&root, &payload)?
     } else {
-        // --base writes a patch, possibly into an empty directory.
+        // Both --base and a root-only repair publish just the selected outputs.
         let selected_files =
             extension_patch_files(&current_snapshot, &storage_report, &changed_ids);
         std::fs::create_dir_all(&root)?;

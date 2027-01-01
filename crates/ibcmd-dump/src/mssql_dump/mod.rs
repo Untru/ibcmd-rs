@@ -1649,6 +1649,10 @@ fn dump_config_with_options(
              was given none"
         );
     }
+    // Check before opening the journal, including runs that only write a manifest.
+    if args.overwrite && hooks.sink.is_none() {
+        ibcmd_xml::source_tree::check_overwrite(&args.output_dir)?;
+    }
     let password_marker = if args.sql_user.is_none() {
         password_source_marker(PASSWORD_SOURCE_NONE)
     } else if args.sql_pwd.as_ref().is_some_and(|value| !value.is_empty()) {
@@ -5143,9 +5147,14 @@ fn dump_table_rows_streamed(
 
     let index_part_started = Instant::now();
     let index_part_cpu = process_cpu_ms();
-    let source_reference_needs = selected_configuration_index_needs
+    let mut source_reference_needs = selected_configuration_index_needs
         .or(selected_metadata_index_needs)
         .unwrap_or_else(SourceReferenceIndexNeeds::full);
+    // The extension root resolves ChildObjects through the object reference
+    // index even when the stream contains only UUID-named descriptors.
+    if extract_metadata_xml && extension::active().is_some() {
+        source_reference_needs.object_refs = true;
+    }
     let build_selected_local_refs = extract_metadata_xml && !selected_file_names.is_empty();
     let command_refs = if extract_metadata_xml
         && (source_reference_needs.command_refs || build_selected_local_refs)
@@ -5942,7 +5951,7 @@ fn dump_table_rows_streamed(
     // `--base`/`--sync` (#362): the rows of the entries the base lists with
     // their version and name are not converted. The batches below leave
     // out the versions row already checked against the effective headers.
-    let mut selection = match incremental {
+    let (mut selection, restore_only) = match incremental {
         Some(plan) => {
             let started = PartClock::start();
             let blob = early_versions_blob
@@ -5999,28 +6008,31 @@ fn dump_table_rows_streamed(
                 plan.select_for_export(&current.listed, names.as_ref(), source_version)?;
             plan.check_previous(output_dir, &mut selection)?;
             // Older exports could record the root version without writing its XML.
-            if plan.sync
-                && let Some(id) = model
-                    .as_ref()
-                    .and_then(model_export::ModelExport::configuration_id)
-                && !output_dir.join(CONFIGURATION_XML).is_file()
-            {
-                selection.include(id);
-            }
+            let missing_root = model
+                .as_ref()
+                .and_then(model_export::ModelExport::configuration_id)
+                .filter(|id| {
+                    plan.sync
+                        && selection.unchanged.contains(*id)
+                        && !output_dir.join(CONFIGURATION_XML).is_file()
+                });
             // Native sync compares only what the platform inventory lists.
-            // Neither vendor bodies nor an uncounted tail can trigger a run.
-            if plan.native_sync() && selection.full_reason.is_none() && selection.changed.is_empty()
-            {
-                let mut report = native_inventory_table_report(timings);
-                report.incremental = Some(plan.summary(0, Vec::new(), &selection));
-                return Ok(report);
-            }
-            // Once a sync needs conversion, a tail may contain an entire
-            // object with no previous name, version or parts.
-            if plan.sync && !current.tail.is_empty() && selection.full_reason.is_none() {
+            // Neither vendor bodies nor an uncounted tail need a refresh
+            // when the only work is restoring the missing root.
+            let unchanged_sync = plan.native_sync()
+                && selection.full_reason.is_none()
+                && selection.changed.is_empty();
+            if unchanged_sync {
+                if missing_root.is_none() {
+                    let mut report = native_inventory_table_report(timings);
+                    report.incremental = Some(plan.summary(0, Vec::new(), &selection));
+                    return Ok(report);
+                }
+            } else if plan.sync && !current.tail.is_empty() && selection.full_reason.is_none() {
+                // A tail may contain an entire object with no previous
+                // name, version or parts.
                 selection.require_full("uncounted rows have no previous versions".to_owned());
-            }
-            if let Some(names) = &names {
+            } else if let Some(names) = &names {
                 plan.refresh_references(
                     &mut selection,
                     incremental::ReferenceInputs {
@@ -6049,19 +6061,25 @@ fn dump_table_rows_streamed(
                     |ids| fetch_binary_rows(sql, database, table, ids, false),
                 )?;
             }
+            // A missing file is not a changed reference target. Comparing
+            // it with the previous descriptor would force a full rewrite.
+            if let Some(id) = missing_root {
+                selection.include(id);
+            }
             // Native refusal must precede even creating the output directory.
             if plan.is_native() {
                 incremental::prepare_output_dir(output_dir)?;
             }
             detail_ms(&mut timings, "incremental_selection", started);
-            Some(selection)
+            (Some(selection), unchanged_sync)
         }
-        None => None,
+        None => (None, false),
     };
     // A skipped row is left out of the batches, which then read their rows
     // by name: a range of names would read the skipped rows between them.
     use ibcmd_restructure::service_cache::configuration_rows;
     let mut convert_file_names = match &selection {
+        Some(selection) if restore_only => selection.changed.clone(),
         Some(selection) => file_names
             .iter()
             .filter(|name| {
@@ -15996,6 +16014,9 @@ fn prepare_output_dir(path: &Path, overwrite: bool) -> Result<()> {
             );
         }
         if overwrite {
+            // Conversion may have taken time since preflight. Never clear
+            // the only recovery copy left by an interrupted CF publication.
+            ibcmd_xml::source_tree::check_overwrite(path)?;
             clear_directory(path)?;
         }
     } else {

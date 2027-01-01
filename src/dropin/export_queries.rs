@@ -283,6 +283,7 @@ fn query_output_path(path: &Path) -> Result<PathBuf> {
     for part in missing.into_iter().rev() {
         resolved.push(part);
     }
+    ibcmd_xml::source_tree::check_overwrite(&resolved)?;
     resolved.push(leaf);
     Ok(resolved)
 }

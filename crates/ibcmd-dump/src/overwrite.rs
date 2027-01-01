@@ -64,7 +64,7 @@ impl Overwrite {
     /// directory link. No write access to its parent is required.
     pub fn prepare(output: &Path) -> Result<Self> {
         let output = fs::canonicalize(output)?;
-        let skipped = Self::clean_abandoned(&output)?;
+        let skipped = Self::scan_output(&output, true)?;
         Self::prepare_with(&output, skipped, true, rename_directory_new)
     }
 
@@ -120,6 +120,10 @@ impl Overwrite {
     /// A live writer blocks even a no-op. Preserve unverified or unremovable
     /// scratch and remember exactly which names preceded this export.
     pub fn clean_abandoned(output: &Path) -> Result<BTreeSet<OsString>> {
+        Self::scan_output(output, false)
+    }
+
+    fn scan_output(output: &Path, overwrite: bool) -> Result<BTreeSet<OsString>> {
         check_overwrite(output)?;
         let mut skipped = BTreeSet::new();
         if !output.try_exists()? {
@@ -128,6 +132,22 @@ impl Overwrite {
         for entry in fs::read_dir(output)? {
             let entry = entry?;
             let name = entry.file_name();
+            // A stopped single-file publisher can leave a sibling temporary
+            // file without a receipt. Its name alone never authorizes removal.
+            if overwrite
+                && name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".tmp"))
+                    .is_some_and(is_export_scratch)
+            {
+                plain(&entry.path(), false)?;
+                eprintln!(
+                    "warning: preserving temporary file with unverified ownership: {}",
+                    entry.path().display()
+                );
+                skipped.insert(name);
+                continue;
+            }
             if let Some(id) = name.to_str().filter(|name| is_export_scratch(name))
                 && let Err(error) = reap(&entry.path(), id)
             {
