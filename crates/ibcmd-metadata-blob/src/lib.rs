@@ -91,7 +91,7 @@ use uuid::Uuid;
 
 use crate::role_rights_writer::SourceTreeRoleRightsSource;
 
-pub(crate) use ibcmd_1c_text::{encode_base64, platform_base64_token};
+pub(crate) use ibcmd_1c_text::{asset_base64_token, encode_base64};
 // The module blob codec, the raw deflate helpers and digests, the
 // raw-deflated packer and the versions-blob patcher are the
 // `ibcmd-module-blob` crate's; the packers call them by these names.
@@ -5781,7 +5781,7 @@ pub fn pack_ext_picture_blob_from_xml_and_bytes(
     // and each list that ends with one closed on its own line.
     let plain = format!(
         "\u{feff}{{1,\r\n{header},\r\n{{\r\n{}\r\n}}\r\n}}",
-        platform_base64_token(bytes)
+        asset_base64_token(bytes)
     )
     .into_bytes();
     let blob = deflate_raw(&plain)?;
@@ -5964,7 +5964,7 @@ pub fn pack_help_blob_from_parts(
         text.push(',');
         text.push_str(&format_1c_string(page));
         text.push_str(",\r\n");
-        text.push_str(&platform_base64_token(content));
+        text.push_str(&asset_base64_token(content));
     }
     text.push(',');
     text.push_str(&files.len().to_string());
@@ -5972,7 +5972,7 @@ pub fn pack_help_blob_from_parts(
         text.push(',');
         text.push_str(&format_1c_string(file_name));
         text.push_str(",1,\r\n");
-        text.push_str(&platform_base64_token(content));
+        text.push_str(&asset_base64_token(content));
     }
     text.push_str(if files.is_empty() { "}" } else { "\r\n}" });
     let plain = text.into_bytes();
@@ -16503,6 +16503,32 @@ mod tests {
         assert_eq!(text, "{#base64:UEsDBA==}");
         assert_eq!(packed.plain_bytes, text.len());
 
+        Ok(())
+    }
+
+    #[test]
+    fn asset_base64_break_at_the_end_of_a_line_group() -> anyhow::Result<()> {
+        for size in [768, 813, 814, 815, 816, 817, 864, 1584] {
+            let bytes = vec![7; size];
+            let encoded = super::encode_base64(&bytes);
+            let mut payload = encoded
+                .as_bytes()
+                .chunks(64)
+                .map(|line| std::str::from_utf8(line).unwrap())
+                .collect::<Vec<_>>()
+                .join("\r\r\n");
+            if matches!(size, 768 | 864) {
+                payload.push_str("\r\r\n");
+            }
+            let token = format!("{{#base64:{payload}}}");
+            let picture =
+                super::pack_ext_picture_blob_from_xml_and_bytes(b"<ExtPicture/>", &bytes)?;
+            let help = super::pack_help_blob_from_parts(&[("en".to_string(), bytes)], &[])?;
+            for packed in [picture.blob, help.blob] {
+                let text = String::from_utf8(super::inflate_raw(&packed)?)?;
+                assert!(text.contains(&token), "size {size}");
+            }
+        }
         Ok(())
     }
 
