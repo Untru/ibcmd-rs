@@ -18158,7 +18158,7 @@ fn patch_form_layout_child_items(
     let table_column_ids_by_name = form_layout_table_column_ids_by_name(layout)?;
     let attribute_ids_by_name = form_attribute_ids_by_name(attributes);
     let item_ids_by_name = form_xml_child_item_ids_by_name(items);
-    patch_form_layout_table_user_settings_groups(layout, items, &item_ids_by_name)?;
+    patch_form_layout_tables(layout, items, &item_ids_by_name)?;
     for item in items {
         if item.depth != 0 {
             continue;
@@ -18191,26 +18191,33 @@ fn patch_form_layout_child_items(
     Ok(())
 }
 
-fn patch_form_layout_table_user_settings_groups(
+fn patch_form_layout_tables(
     layout: &mut String,
     items: &[FormXmlChildItem],
     item_ids_by_name: &BTreeMap<String, String>,
 ) -> Result<()> {
+    // The parser includes nested controls in this flat list as well as in
+    // their parents. Visit each stored table once.
     for item in items {
-        if let Some(group_id) = item
-            .user_settings_group
-            .as_ref()
-            .and_then(|name| item_ids_by_name.get(name))
-        {
-            let _ = patch_form_layout_table_user_settings_group(layout, item, group_id)
-                .with_context(|| {
-                    format!(
-                        "failed to patch Form Table UserSettingsGroup for {}",
-                        item.name
-                    )
-                })?;
+        if item.tag == FormTableSchema::XML_TAG {
+            let group_id = item
+                .user_settings_group
+                .as_ref()
+                .and_then(|name| item_ids_by_name.get(name));
+            let head_requested = item.table_command_bar_location.is_some()
+                || item.scalars.contains_key("ChangeRowOrder");
+            if !head_requested && group_id.is_none() {
+                continue;
+            }
+            let found = patch_form_layout_table(layout, item, group_id.map(String::as_str))
+                .with_context(|| format!("failed to patch Table {}", item.name))?;
+            if head_requested && !found {
+                anyhow::bail!(
+                    "Table {} needs an existing layout for CommandBarLocation or ChangeRowOrder",
+                    item.name
+                );
+            }
         }
-        patch_form_layout_table_user_settings_groups(layout, &item.child_items, item_ids_by_name)?;
     }
     Ok(())
 }
@@ -18238,23 +18245,52 @@ fn collect_form_xml_child_item_ids_by_name(
     }
 }
 
-fn patch_form_layout_table_user_settings_group(
+fn patch_form_layout_table(
     text: &mut String,
     item: &FormXmlChildItem,
-    group_id: &str,
+    group_id: Option<&str>,
 ) -> Result<bool> {
     let fields = scan_braced_fields(text, 0)?;
-    if form_layout_child_item_matches(text, &fields, item) && item.tag == "Table" {
-        if let Some(value_range) = form_layout_table_property_bag_value_range(
-            text,
-            &fields,
-            TableBagKey::UserSettingsGroup,
-        ) && is_form_property_bag_number_value(&text[value_range.clone()])
-        {
-            text.replace_range(value_range, &format!(r#"{{"N",{group_id}}}"#));
-            return Ok(true);
+    if form_layout_child_item_matches(text, &fields, item) {
+        // This traversal reaches tables nested in native groups as well as
+        // direct children. Resolve both ranges before changing the record.
+        let mut replacements = Vec::new();
+        if let Some(location) = &item.table_command_bar_location {
+            let code = encode_form_table_command_bar_location(location)
+                .ok_or_else(|| anyhow!("unsupported Form Table CommandBarLocation: {location}"))?;
+            let slot = form_layout_table_raw_slot(text, &fields, |schema, values| {
+                schema.command_bar_location_slot(values)
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "unsupported Table CommandBarLocation layout for {}",
+                    item.name
+                )
+            })?;
+            replacements.push((fields[slot].clone(), code.to_owned()));
         }
-        return Ok(false);
+        if let Some(flag) = native_scalar_tristate(item, "ChangeRowOrder")? {
+            let slot = form_layout_table_raw_slot(text, &fields, |schema, _| {
+                Some(schema.change_row_order_slot())
+            })
+            .ok_or_else(|| anyhow!("unsupported Table ChangeRowOrder layout for {}", item.name))?;
+            replacements.push((fields[slot].clone(), u8::from(flag).to_string()));
+        }
+        if let Some(group_id) = group_id
+            && let Some(range) = form_layout_table_property_bag_value_range(
+                text,
+                &fields,
+                TableBagKey::UserSettingsGroup,
+            )
+            && is_form_property_bag_number_value(&text[range.clone()])
+        {
+            replacements.push((range, format!(r#"{{"N",{group_id}}}"#)));
+        }
+        replacements.sort_by_key(|(range, _)| range.start);
+        for (range, value) in replacements.into_iter().rev() {
+            text.replace_range(range, &value);
+        }
+        return Ok(true);
     }
 
     for range in fields {
@@ -18262,7 +18298,7 @@ fn patch_form_layout_table_user_settings_group(
             continue;
         }
         let mut nested = text[range.clone()].to_string();
-        if patch_form_layout_table_user_settings_group(&mut nested, item, group_id)? {
+        if patch_form_layout_table(&mut nested, item, group_id)? {
             text.replace_range(range, &nested);
             return Ok(true);
         }
@@ -20410,18 +20446,32 @@ fn patch_form_layout_child_item_entry(
         replacements.push((tooltip_range, tooltip));
     }
     if item.tag == "Table" {
-        if let Some(representation) = &item.table_representation
-            && let Some(code) = form_table_representation_code(representation)
-            && let Some(representation_range) = form_layout_table_representation_range(text, fields)
+        if let Some(representation) = item.table_representation.as_deref()
+            && let Some((range, code)) =
+                form_layout_table_representation(text, fields, wrapper, representation)
         {
-            replacements.push((representation_range.clone(), code.to_string()));
+            replacements.push((range, code.to_owned()));
         }
-        if let Some(command_bar_location) = &item.table_command_bar_location
-            && let Some(code) = form_table_command_bar_location_code(command_bar_location)
-            && let Some(command_bar_range) =
-                form_layout_table_command_bar_location_range(text, fields)
+        // The accepted overlay writes a compact picture binding. Preserve
+        // the stored path tokens, including every segment of a reference.
+        if item.row_picture_data_path.is_some()
+            && let Some(slot) = form_layout_table_raw_slot(text, fields, |schema, _| {
+                Some(schema.row_picture_data_path_slot())
+            })
         {
-            replacements.push((command_bar_range.clone(), code.to_string()));
+            let range = fields[slot].clone();
+            let binding = &text[range.clone()];
+            let members = scan_braced_fields(binding, 0)?;
+            let values = members
+                .iter()
+                .map(|r| &binding[r.clone()])
+                .collect::<Vec<_>>();
+            if matches!(
+                FormTableSchema.row_picture_data_path(&values),
+                Some(ibcmd_form_schema::FormTableRowPictureDataPath::Payload(_))
+            ) {
+                replacements.push((range, compact_1c_value(binding)));
+            }
         }
         if let Some(current_row_use) = item.table_current_row_use
             && let Some(current_row_use_range) =
@@ -22129,10 +22179,6 @@ fn form_table_representation_code(value: &str) -> Option<&'static str> {
     }
 }
 
-fn form_table_command_bar_location_code(value: &str) -> Option<&'static str> {
-    encode_form_table_command_bar_location(value)
-}
-
 fn form_table_initial_tree_view_code(value: &str) -> Option<&'static str> {
     match value {
         "ExpandTopLevel" => Some("1"),
@@ -22372,28 +22418,21 @@ fn form_data_path_ref_points_to_attribute(existing: &str, attribute_id: &str) ->
         .is_some_and(|range| path_text[range.clone()].trim() == attribute_id)
 }
 
-fn form_layout_table_representation_range(
+fn form_layout_table_representation(
     text: &str,
     fields: &[Range<usize>],
-) -> Option<Range<usize>> {
-    let wrapper = fields.first().map(|range| text[range.clone()].trim())?;
-    match wrapper {
-        "55" => fields
-            .get(8)
-            .filter(|range| text[(*range).clone()].trim() == "1")
-            .or_else(|| fields.get(13))
-            .cloned(),
-        "73" => fields.get(8).cloned(),
-        _ => None,
-    }
-}
-
-fn form_layout_table_command_bar_location_range(
-    text: &str,
-    fields: &[Range<usize>],
-) -> Option<Range<usize>> {
-    let wrapper = fields.first().map(|range| text[range.clone()].trim())?;
-    (wrapper == "55").then(|| fields.get(18).cloned()).flatten()
+    wrapper: &str,
+    value: &str,
+) -> Option<(Range<usize>, &'static str)> {
+    let (slot, code) =
+        if let Some(slot) = FormTableSchema::compact_representation_slot(wrapper, fields.len()) {
+            (slot, form_table_representation_code(value)?)
+        } else {
+            let (slot, code) = FormTableSchema.representation(value)?;
+            let raw = form_layout_table_raw_slot(text, fields, |_, _| Some(slot))?;
+            (raw, code)
+        };
+    Some((fields.get(slot)?.clone(), code))
 }
 
 fn form_layout_table_initial_tree_view_range(

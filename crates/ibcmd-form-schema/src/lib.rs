@@ -8890,21 +8890,20 @@ pub enum FormTableXmlProperty {
     AllowGettingCurrentRowURL,
 }
 
+// Native table-head measurements, member 8. Auto is omitted on export.
+const TABLE_COMMAND_BAR_LOCATIONS: [(&str, &str); 4] =
+    [("None", "0"), ("Auto", "1"), ("Top", "2"), ("Bottom", "3")];
+
 pub fn normalize_form_table_command_bar_location_xml(value: &str) -> Option<&'static str> {
-    match value {
-        "None" => Some("None"),
-        "Top" => Some("Top"),
-        "Bottom" => Some("Bottom"),
-        _ => None,
-    }
+    TABLE_COMMAND_BAR_LOCATIONS
+        .into_iter()
+        .find_map(|(name, _)| (value == name).then_some(name))
 }
 
 pub fn encode_form_table_command_bar_location(value: &str) -> Option<&'static str> {
-    match value {
-        "None" => Some("0"),
-        "Top" => Some("1"),
-        _ => None,
-    }
+    TABLE_COMMAND_BAR_LOCATIONS
+        .into_iter()
+        .find_map(|(name, code)| (value == name).then_some(code))
 }
 
 pub const FORM_TABLE_XML_ORDER: &[FormTableXmlProperty] = &[
@@ -9635,6 +9634,33 @@ impl FormTableSchema {
             return None;
         }
         Some(Self)
+    }
+
+    pub fn representation(self, value: &str) -> Option<(usize, &'static str)> {
+        let code = match value {
+            "List" => "0",
+            "Tree" => "2",
+            _ => return None,
+        };
+        Some((3, code))
+    }
+
+    pub fn command_bar_location_slot(self, fields: &[&str]) -> Option<usize> {
+        const SLOT: usize = 8;
+        let current = fields.get(SLOT)?.trim();
+        TABLE_COMMAND_BAR_LOCATIONS
+            .iter()
+            .any(|&(_, code)| code == current)
+            .then_some(SLOT)
+    }
+
+    pub const fn change_row_order_slot(self) -> usize {
+        FormTableSlot::ChangeRowOrder.index()
+    }
+
+    /// Only the short synthetic wrapper uses this member for Representation.
+    pub fn compact_representation_slot(wrapper: &str, field_count: usize) -> Option<usize> {
+        (wrapper == "73" && field_count < Self::BASE_FIELD_COUNT).then_some(8)
     }
 
     pub const fn counted_property_bag_pair_count_slot(self) -> usize {

@@ -14507,9 +14507,29 @@ mod tests {
 
     #[test]
     fn packs_form_body_xml_existing_wrapper55_table_head_properties() -> anyhow::Result<()> {
-        let base = super::deflate_raw(
-            br##"{4,{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{55,{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb},0,1,0,"Rows",0,0,0,{1,0},{1,0},{0},0,0,0,0,1,0,0,0,0,0,0,0,1,0,1,1,0,1,2,2,1,1,0,0,1,0,2,0,0,1,1,{1,{10000000}},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{0,0,0},1,0,0}},"Old module",{0}}"##,
-        )?;
+        let mut fields = vec!["0"; 99];
+        fields[..10].copy_from_slice(&[
+            "55",
+            "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}",
+            "0",
+            "1",
+            "0",
+            r#""Rows""#,
+            "0",
+            "0",
+            "0",
+            "{1,0}",
+        ]);
+        let make_base = |fields: &[&str]| {
+            super::deflate_raw(
+                format!(
+                    r#"{{4,{{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{{{}}}}},"Old module",{{0}}}}"#,
+                    fields.join(",")
+                )
+                .as_bytes(),
+            )
+        };
+        let base = make_base(&fields)?;
         let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
 	<ChildItems>
@@ -14537,9 +14557,63 @@ mod tests {
         let layout_fields = super::scan_braced_fields(&parsed.layout, 0)?;
         let table_fields = super::scan_braced_fields(&parsed.layout, layout_fields[3].start)?;
 
-        assert_eq!(&parsed.layout[table_fields[8].clone()], "0");
-        assert_eq!(&parsed.layout[table_fields[13].clone()], "1");
-        assert_eq!(&parsed.layout[table_fields[18].clone()], "1");
+        assert_eq!(&parsed.layout[table_fields[3].clone()], "0");
+        assert_eq!(&parsed.layout[table_fields[8].clone()], "2");
+        assert_eq!(&parsed.layout[table_fields[13].clone()], "0");
+        assert_eq!(&parsed.layout[table_fields[18].clone()], "0");
+
+        let xml = std::str::from_utf8(xml)?;
+        for (location, code, flag, initial, expected) in [
+            ("Auto", "1", "true", "0", "1"),
+            ("Bottom", "3", "false", "1", "0"),
+        ] {
+            fields[18] = initial;
+            let source = xml.replace("Top", location).replace(
+                "</Table>",
+                &format!("<ChangeRowOrder>{flag}</ChangeRowOrder></Table>"),
+            );
+            let packed = super::pack_form_body_blob_from_form_xml(
+                &make_base(&fields)?,
+                source.as_bytes(),
+                None,
+            )?;
+            let parsed = super::parse_form_body_blob(&packed.blob)?;
+            let layout = super::scan_braced_fields(&parsed.layout, 0)?;
+            let table = super::scan_braced_fields(&parsed.layout, layout[3].start)?;
+            assert_eq!(&parsed.layout[table[8].clone()], code);
+            assert_eq!(&parsed.layout[table[18].clone()], expected);
+        }
+        // The conditional visibility prefix shifts both members by one.
+        fields[4] = "1";
+        fields.insert(5, r#"{0,{0,{"B",0},0}}"#);
+        let source = xml.replace("</Table>", "<ChangeRowOrder>true</ChangeRowOrder></Table>");
+        fields[19] = "0";
+        let packed = super::pack_form_body_blob_from_form_xml(
+            &make_base(&fields)?,
+            source.as_bytes(),
+            None,
+        )?;
+        let parsed = super::parse_form_body_blob(&packed.blob)?;
+        let layout = super::scan_braced_fields(&parsed.layout, 0)?;
+        let table = super::scan_braced_fields(&parsed.layout, layout[3].start)?;
+        assert_eq!(&parsed.layout[table[9].clone()], "2");
+        assert_eq!(&parsed.layout[table[19].clone()], "1");
+
+        let short = make_base(&fields[..20])?;
+        let error = super::pack_form_body_blob_from_form_xml(&short, xml.as_bytes(), None)
+            .expect_err("short tables have no attested command bar slot");
+        assert!(format!("{error:#}").contains("CommandBarLocation"));
+        for (source, property) in [
+            (xml.replace("Top", "Left"), "CommandBarLocation"),
+            (
+                xml.replace("</Table>", "<ChangeRowOrder>maybe</ChangeRowOrder></Table>"),
+                "ChangeRowOrder",
+            ),
+        ] {
+            let error = super::pack_form_body_blob_from_form_xml(&base, source.as_bytes(), None)
+                .expect_err("unmeasured table value must fail");
+            assert!(format!("{error:#}").contains(property));
+        }
         Ok(())
     }
 
