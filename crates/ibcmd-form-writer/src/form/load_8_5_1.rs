@@ -26,7 +26,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_1c_text::{crlf_line_breaks, format_1c_string as quote_1c};
 
-use super::xml_2_21_writer::{FIELD_TAGS, XmlEdits, child_text, element_name, simple_text};
+use super::xml_2_21_writer::{FIELD_TAGS, XmlEdits, child_text, element_name, simple_text, slots};
 use ibcmd_form_body::FormLayout;
 use ibcmd_form_body::layout_8_5_1::{
     Node, is_height_only_auto_font_tuple, parse_raw_node as parse_raw, short_tuple_end as tuple_end,
@@ -39,7 +39,9 @@ use ibcmd_format_schema::form_v85_rules::{
     FactLoadBehavior, FactObject, FactSource, is_bar_like_edit_mode_field_tag,
     is_checkbox_field_tag,
 };
+use ibcmd_format_schema::form_v85_slots as sweep;
 use ibcmd_metadata_source::MetadataSource;
+use ibcmd_schema::form_slots;
 
 const FORM_ITEM_CLASS_UUID: &str = form_schema::FORM_ITEM_CLASS_UUID;
 const FORM_COMMAND_CLASS_UUID: &str = form_schema::FORM_COMMAND_CLASS_UUID;
@@ -245,6 +247,7 @@ pub(crate) fn has_supported_form_version(xml: &[u8]) -> bool {
 /// What an 8.5 `Form.xml` says that only the appended members hold.
 #[derive(Debug, Clone, Default)]
 pub struct FormLoadFactsV8_5_1 {
+    xml_2_22: bool,
     /// Root trailer members by index.
     root_tail: BTreeMap<usize, String>,
     /// The root's scale percentage, when not 100.
@@ -279,6 +282,7 @@ struct ReportState {
 struct ItemFacts {
     tag: String,
     name: String,
+    multiple_picture: Option<String>,
     /// Members the item record appends, by index.
     tail: BTreeMap<usize, String>,
     /// Members the item's property bag appends, by index.
@@ -509,6 +513,8 @@ pub(crate) fn validate_2_22_properties(edits: &XmlEdits<'_>) -> Result<()> {
         for &child in &owner.children {
             let name = edits.elements[child].tag.as_str();
             let admitted = rules::admits_property(tag, name)
+                || form_slots::Build::V854.property(tag, name).is_some()
+                || form_slots::binding_path(tag, name).is_some()
                 || (tag == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG
                     && ibcmd_form_schema::FormPeriodFieldSchema::supports_xml_property(name));
             if !admitted {
@@ -574,7 +580,10 @@ fn project_form(
     validate_strict_scalar_elements(xml)?;
     // Check source facets before the projection can remove an unsupported one.
     crate::validate_form_xml_document(xml.as_bytes())?;
-    let mut facts = FormLoadFactsV8_5_1::default();
+    let mut facts = FormLoadFactsV8_5_1 {
+        xml_2_22: profile == ProfileId::V8_5_4,
+        ..Default::default()
+    };
     let mut edits = XmlEdits::new_lenient(xml)?;
     let root = edits.root()?;
     if profile == ProfileId::V8_5_4 {
@@ -639,17 +648,23 @@ fn project_form(
             &mut edits, element, &tag, &name, &mut item, source, assets, layout,
         )
         .with_context(|| format!("{version} form item <{tag}> {name} (id {id})"))?;
-        // Only the 8.5.1 bags 6/12 have complete measured layouts here.
-        // After dropping the 2.22 PictureColor input,
-        // fill the older alias from TextColor alone, or leave it unset.
-        if profile == ProfileId::V8_5_4
+        // Revision 14 mirrors TextColor. Decoration revision 8 has a
+        // constant black tuple even when TextColor is absent.
+        if facts.xml_2_22
             && let Some(rule) = FACT_OBJECT_RULES
                 .iter()
                 .find(|rule| rule.tags.contains(&tag.as_str()) && rule.object == FactObject::Color)
-            && let Some(text) = peek(&edits, element, "TextColor")?
         {
-            let colour = color_member(&text, "TextColor", source)?;
-            store_fact_slot(rule.source, colour, None, Some(&mut item), None)?;
+            let colour = if tag == sweep::PICTURE_DECORATION {
+                Some(sweep::BLACK_COLOR.to_owned())
+            } else {
+                peek(&edits, element, "TextColor")?
+                    .map(|text| color_member(&text, "TextColor", source))
+                    .transpose()?
+            };
+            if let Some(colour) = colour {
+                store_fact_slot(rule.source, colour, None, Some(&mut item), None)?;
+            }
         }
         facts.items.insert(id, item);
     }
@@ -794,6 +809,53 @@ fn store_fact_slot(
     Ok(())
 }
 
+pub(crate) fn extra_period_scalar(name: &str, value: Option<&str>) -> bool {
+    sweep::period_companion(name, value)
+        || slots::property(ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG, name).is_some_and(
+            |spec| {
+                !spec.wire_mappings.is_empty()
+                    && value.is_none_or(|xml| spec.wire_mappings.contains_key(xml))
+            },
+        )
+}
+
+fn normalize_omissions(edits: &mut XmlEdits<'_>, element: usize, tag: &str) -> Result<()> {
+    let mut remove = Vec::new();
+    for &child in &edits.elements[element].children {
+        let name = &edits.elements[child].tag;
+        if let Some(value) = simple_text(edits, child)
+            && sweep::omitted_input(tag, name, value)
+        {
+            child_text(edits, element, name)?;
+            remove.push(child);
+        }
+    }
+    for child in remove {
+        edits.remove(child);
+    }
+    Ok(())
+}
+
+fn fact_code(
+    rule: &rules::FactRule,
+    tag: &str,
+    value: Option<&str>,
+    layout: FormLayout,
+) -> Result<String> {
+    if layout == FormLayout::V8_5_1
+        && let Some(xml) = value
+        && let Some(spec) = slots::property(tag, rule.element)
+    {
+        if let Some(code) = spec.code(xml) {
+            return Ok(code.to_owned());
+        }
+        if spec.default_xml.as_deref() == Some(xml) {
+            return code_of(rule.values_for(tag), None, rule.element);
+        }
+    }
+    code_of(rule.values_for(tag), value, rule.element)
+}
+
 /// Applies all declarative (non-`Custom`) rules from
 /// [`ibcmd_format_schema::form_v85_rules::FACT_OBJECT_RULES`] and
 /// [`ibcmd_format_schema::form_v85_rules::FACT_RULES`] in reverse (`XML 2.21 -> 8.5.1`).
@@ -810,6 +872,29 @@ fn apply_declarative_load_rules(
     assets: PictureAssets<'_>,
     layout: FormLayout,
 ) -> Result<()> {
+    if layout == FormLayout::V8_5_1 {
+        normalize_omissions(edits, element, tag)?;
+        for (property, target) in sweep::scalars(tag) {
+            let Some(value) = take(edits, element, property)? else {
+                continue;
+            };
+            let code = if slots::number(property, &value)? {
+                value
+            } else {
+                slots::property(tag, property)
+                    .and_then(|spec| spec.code(&value))
+                    .with_context(|| format!("unknown {tag}.{property} value {value}"))?
+                    .to_owned()
+            };
+            store_fact_slot(
+                target,
+                code,
+                root_tail.as_deref_mut(),
+                item.as_deref_mut(),
+                None,
+            )?;
+        }
+    }
     for rule in FACT_OBJECT_RULES {
         if !rule.tags.contains(&tag) {
             continue;
@@ -860,11 +945,7 @@ fn apply_declarative_load_rules(
         match rule.load {
             FactLoadBehavior::Take | FactLoadBehavior::TableFlag { .. } => {
                 let value = take(edits, element, rule.element)?;
-                let code = code_of(
-                    rule.values_for(tag),
-                    value.as_deref(),
-                    &format!("<{tag}> {}", rule.element),
-                )?;
+                let code = fact_code(rule, tag, value.as_deref(), layout)?;
                 store_fact_slot(
                     rule.source,
                     code,
@@ -888,6 +969,11 @@ fn apply_declarative_load_rules(
                     }
                     let flag = value
                         .as_deref()
+                        .filter(|xml| {
+                            layout == FormLayout::V8_3
+                                || slots::property(tag, rule.element)
+                                    .is_none_or(|spec| spec.non_default(xml))
+                        })
                         .map(str::parse::<bool>)
                         .transpose()?
                         .unwrap_or(layout == FormLayout::V8_3 || when_absent);
@@ -909,7 +995,7 @@ fn apply_declarative_load_rules(
                         rule.element
                     );
                 }
-                let code = code_of(rule.values_for(tag), value.as_deref(), rule.element)?;
+                let code = fact_code(rule, tag, value.as_deref(), layout)?;
                 store_fact_slot(
                     rule.source,
                     code,
@@ -920,11 +1006,7 @@ fn apply_declarative_load_rules(
             }
             FactLoadBehavior::KeepOnly(keep) => {
                 let value = peek(edits, element, rule.element)?;
-                let code = code_of(
-                    rule.values_for(tag),
-                    value.as_deref(),
-                    &format!("<{tag}> {}", rule.element),
-                )?;
+                let code = fact_code(rule, tag, value.as_deref(), layout)?;
                 store_fact_slot(
                     rule.source,
                     code,
@@ -962,6 +1044,13 @@ fn load_root(
     // WindowOpeningMode: 8.5 keeps `LockOwnerWindow` and `LockWholeInterface`
     // in the 8.3.27 slot and leaves an explicit `DontBlock` unset there.
     let mode = peek(edits, root, "WindowOpeningMode")?;
+    let mode = mode.as_deref().map(|xml| {
+        slots::property("Form", "WindowOpeningMode")
+            .and_then(|spec| spec.replacement.get(xml))
+            .and_then(Option::as_deref)
+            .unwrap_or(xml)
+            .to_owned()
+    });
     facts.root_tail.insert(
         4,
         code_of_map(
@@ -1039,19 +1128,30 @@ fn load_item(
         assets,
         layout,
     )?;
+    if tag == sweep::INPUT_TAG
+        && let Some(child) = take_subtree(edits, element, sweep::MULTIPLE_PICTURE)?
+    {
+        if layout == FormLayout::V8_3 {
+            bail!("multiple-value picture requires 8.5 storage");
+        }
+        item.multiple_picture = Some(picture_member(edits, child, tag, name, source, assets)?);
+    }
     if FIELD_TAGS.contains(&tag) {
         load_field_custom(edits, element, tag, item)?;
     }
     match tag {
         "Button" => {
-            // The last member of the 8.3.27 record: `2` only on a button that
-            // writes `DontChangeBehavior`; the writer keeps its own otherwise.
-            match take(edits, element, "OnMainServerUnavalableBehavior")?.as_deref() {
-                None => {}
-                Some("DontChangeBehavior") => {
-                    item.record.insert(51, "2".to_owned());
-                }
-                Some(other) => bail!("OnMainServerUnavalableBehavior {other} has no 8.5 code"),
+            if let Some(value) = take(edits, element, sweep::SERVER_BEHAVIOR)? {
+                let code = slots::property(tag, sweep::SERVER_BEHAVIOR)
+                    .and_then(|spec| spec.code(&value))
+                    .with_context(|| format!("unknown button server behavior {value}"))?;
+                store_fact_slot(
+                    sweep::BUTTON_SERVER,
+                    code.to_owned(),
+                    None,
+                    Some(item),
+                    None,
+                )?;
             }
         }
         ibcmd_form_schema::FormTableSchema::XML_TAG => load_table(edits, element, item)?,
@@ -1132,13 +1232,35 @@ fn load_field_custom(
     // 3; without it the member is EditMode's own code (Directly 0, unset 1,
     // EnterOnInput 2). The bars and the chart keep EditMode in record member
     // 26, where the 8.3.27 reader skips it.
-    let auto = take(edits, element, "AutoEditMode")?;
+    let copies = edits.direct_children(element, sweep::SERVER_BEHAVIOR);
+    if copies.len() > 1 {
+        let [first, second, third] = copies.as_slice() else {
+            bail!("unexpected server behavior multiplicity");
+        };
+        let value = simple_text(edits, *first).context("missing server behavior")?;
+        if [second, third]
+            .iter()
+            .any(|child| simple_text(edits, **child) != Some(value))
+        {
+            bail!("conflicting server behavior copies");
+        }
+        edits.remove(*second);
+        edits.remove(*third);
+    }
+    let mut auto = take(edits, element, sweep::AUTO_EDIT)?;
     let bar_like = is_bar_like_edit_mode_field_tag(tag);
-    let edit_mode = if bar_like {
+    let mut edit_mode = if bar_like {
         take(edits, element, "EditMode")?
     } else {
         peek(edits, element, "EditMode")?
     };
+    if edit_mode.as_deref() == Some(sweep::AUTO) && auto.is_none() {
+        edit_mode = Some(sweep::ENTER_ON_INPUT.to_owned());
+        auto = Some(true.to_string());
+        if !bar_like {
+            put(edits, element, form_slots::EDIT_MODE, sweep::ENTER_ON_INPUT)?;
+        }
+    }
     let edit_code = code_of_map(
         &form_schema::FIELD_EDIT_MODE_VALUES,
         edit_mode.as_deref(),
@@ -1181,9 +1303,6 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
             ) && xml.contains(rule.element)
         })
         .collect::<Vec<_>>();
-    if rules.is_empty() {
-        return Ok(());
-    }
     let mut reader = quick_xml::NsReader::from_str(xml);
     let mut path = Vec::<(String, bool)>::new();
     loop {
@@ -1196,9 +1315,12 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
                     quick_xml::name::ResolveResult::Bound(ns)
                     if ns.as_ref() == form_schema::FORM_LOGFORM_NS.as_bytes());
                 if let Some((parent, parent_in_form)) = path.last()
-                    && rules
+                    && (rules
                         .iter()
                         .any(|rule| rule.element == name && rule.tags.contains(&parent.as_str()))
+                        || sweep::scalars(parent).any(|(property, _)| property == name)
+                        || (name == sweep::SERVER_BEHAVIOR
+                            && FIELD_TAGS.contains(&parent.as_str())))
                 {
                     if !in_form || !*parent_in_form || node.name().as_ref() != name.as_bytes() {
                         bail!("unsupported namespace or qualified name on <{name}>");
@@ -1647,6 +1769,35 @@ fn up_bag(
     form_schema::up_bag_revision(owner, kind, revision, len)
 }
 
+fn fill_multiple_picture(bag: &mut [Node], picture: &str) -> Result<()> {
+    let block = bag
+        .get_mut(form_slots::MULTIPLE_VALUES_BLOCK)
+        .context("missing multiple-value settings")?;
+    if matches!(block, Node::List(values) if matches!(values.as_slice(), [node] if leaf(node) == Some(form_slots::INACTIVE_BLOCK)))
+    {
+        *block = node_of(&ibcmd_form_native::format_input_drop_list_settings(
+            false,
+            false,
+            None,
+            "{0}",
+            "{0}",
+            "{0}",
+            None,
+            "{7,3,0,1,100}",
+            UNSET_COLOR,
+        ))?;
+    }
+    let Node::List(members) = block else {
+        bail!("expected a multiple-value settings tuple");
+    };
+    let fields: Vec<_> = members.iter().map(|n| leaf(n).unwrap_or("")).collect();
+    if !form_slots::is_multiple_values_tuple(&fields) {
+        bail!("unknown multiple-value settings tuple");
+    }
+    members[form_slots::MULTIPLE_VALUES_PICTURE] = node_of(picture)?;
+    Ok(())
+}
+
 struct UpConversion<'f> {
     facts: &'f FormLoadFactsV8_5_1,
     choice_values: usize,
@@ -1930,7 +2081,9 @@ impl UpConversion<'_> {
                 bail!("form item {id} declares 8.3.27 revision {other}, which 8.5 does not name")
             }
         };
-        let prefix = usize::from(matches!(members.get(5), Some(Node::List(_))));
+        let has_prefix = matches!(members.get(5), Some(Node::List(_)));
+        let prefix = form_schema::modern_item_prefix(v8_5_1, members.len(), has_prefix)
+            .context("unsupported modern item prefix")?;
         if revision == "55" && facts.is_some_and(|facts| facts.complex_settings_view_mode) {
             set_complex_settings_view_mode(members, prefix)
                 .with_context(|| format!("form table {id}"))?;
@@ -1972,7 +2125,15 @@ impl UpConversion<'_> {
                     *member = node_of(value)?;
                 }
             }
-            bag[0] = Node::Leaf(bag_v8_5_1.to_owned());
+            if let Some(picture) = facts.and_then(|f| f.multiple_picture.as_deref()) {
+                fill_multiple_picture(bag, picture)?;
+            }
+            let revision = if self.facts.xml_2_22 {
+                form_schema::picture_bag_revision_2_22(&revision, &kind, bag_v8_5_1)
+            } else {
+                bag_v8_5_1
+            };
+            bag[0] = Node::Leaf(revision.to_owned());
             for (index, default) in bag_defaults.iter().enumerate() {
                 let value = facts
                     .and_then(|facts| facts.bag_tail.get(&index))
@@ -2273,7 +2434,27 @@ mod tests {
     }
 
     #[test]
-    fn field_values_require_measurements_for_the_field_class() {
+    fn field_sweep_extends_the_paired_corpus_only_in_modern_storage() {
+        for (rule, tag, xml, code) in [
+            (rules::WIDTH_IN_CARD, "LabelField", "Full", "1"),
+            (
+                rules::CELL_HYPERLINK_REPRESENTATION,
+                "CheckBoxField",
+                "DontShow",
+                "2",
+            ),
+        ] {
+            assert_eq!(
+                fact_code(&rule, tag, Some(xml), FormLayout::V8_5_1).unwrap(),
+                code
+            );
+            assert!(fact_code(&rule, tag, Some(xml), FormLayout::V8_3).is_err());
+            assert!(fact_code(&rule, tag, Some("Unknown"), FormLayout::V8_5_1).is_err());
+        }
+    }
+
+    #[test]
+    fn paired_corpus_alone_limits_the_field_classes() {
         let width = ibcmd_format_schema::form_v85_rules::WIDTH_IN_CARD.values_for("LabelField");
         assert!(code_of(width, Some("Full"), "WidthInCard").is_err());
         assert_eq!(code_of(width, Some("Half"), "WidthInCard").unwrap(), "2");
@@ -2754,7 +2935,7 @@ mod tests {
 
     #[test]
     fn child_items_title_location_rejects_unknown_lossy_and_invalid_xml() {
-        for value in ["Unknown", "Auto", "Right", "Bottom", "None"] {
+        for value in ["Unknown", "Right", "Bottom", "None"] {
             let xml = root_with_title_location(&format!(
                 "\t<ChildItemsTitleLocation>{value}</ChildItemsTitleLocation>\r\n"
             ));
@@ -2840,7 +3021,7 @@ mod tests {
 
     #[test]
     fn table_mark_required_complete_rejects_unknown_lossy_and_invalid_xml() {
-        for value in ["Unknown", "auto", "Auto"] {
+        for value in ["Unknown", "Auto"] {
             let xml = hierarchy_table(&format!(
                 "\t\t\t<MarkRequiredComplete>{value}</MarkRequiredComplete>\r\n"
             ));

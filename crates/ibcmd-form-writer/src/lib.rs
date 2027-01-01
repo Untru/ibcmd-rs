@@ -9227,12 +9227,17 @@ fn pack_compact_form(
 
 #[doc(hidden)]
 pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
+    use form::load_8_5_1::extra_period_scalar;
+    use ibcmd_format_schema::form_v85_slots as sweep;
+
     let mut reader = quick_xml::NsReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut root_seen = false;
     let mut root_closed = false;
     let mut depth = 0usize;
     let mut period_depth = None;
+    let modern = writes_8_5_layout(xml);
+    let mut period_behavior = Vec::<String>::new();
     let mut period_properties = BTreeSet::new();
     loop {
         match reader.read_event_into(&mut buffer) {
@@ -9252,13 +9257,15 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
                 }
 
                 if period_depth == Some(depth)
-                    && !ibcmd_form_schema::FormPeriodFieldSchema::supports_xml_property(&local)
+                    && !(ibcmd_form_schema::FormPeriodFieldSchema::supports_xml_property(&local)
+                        || modern && extra_period_scalar(&local, None))
                 {
                     return Err(anyhow!("PeriodField property <{local}> is not measured"));
                 }
                 if period_depth == Some(depth)
                     && (event.name().as_ref() != local.as_bytes()
-                        || !period_properties.insert(local.clone()))
+                        || !(period_properties.insert(local.clone())
+                            || modern && local == sweep::SERVER_BEHAVIOR))
                 {
                     return Err(anyhow!(
                         "PeriodField has a duplicate or qualified property <{local}>"
@@ -9290,6 +9297,7 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
                         ));
                     }
                     period_properties.clear();
+                    period_behavior.clear();
                     period_depth = Some(depth + 1);
                 }
                 if period_depth == Some(depth)
@@ -9319,12 +9327,16 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
                             "PeriodField scalar <{local}> shape is not measured"
                         ));
                     }
-                    if !ibcmd_form_schema::FormPeriodFieldSchema::xml_scalar_is_measured(
+                    if !(ibcmd_form_schema::FormPeriodFieldSchema::xml_scalar_is_measured(
                         &local, &value,
-                    ) {
+                    ) || modern && extra_period_scalar(&local, Some(&value)))
+                    {
                         return Err(anyhow!(
                             "PeriodField scalar <{local}> value or shape is not measured"
                         ));
+                    }
+                    if modern && local == sweep::SERVER_BEHAVIOR {
+                        period_behavior.push(value);
                     }
                     buffer.clear();
                     continue;
@@ -9385,6 +9397,12 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
             }
             Ok(Event::End(_)) => {
                 if period_depth == Some(depth) {
+                    if period_behavior.len() > 1
+                        && (period_behavior.len() != 3
+                            || !period_behavior.windows(2).all(|p| p[0] == p[1]))
+                    {
+                        return Err(anyhow!("unexpected PeriodField server behavior copies"));
+                    }
                     period_depth = None;
                 }
                 if depth == 0 {

@@ -52,3 +52,33 @@ pub fn scalars(tag: &str) -> impl Iterator<Item = (&'static str, FactSource)> {
         .copied()
         .chain(FORM_FIELD_TAGS.contains(&tag).then_some(FIELD_APPEARANCE))
 }
+
+pub const MULTIPLE_PICTURE: &str = "MultipleValuesPicture";
+pub const PICTURE_DECORATION: &str = "PictureDecoration";
+pub const BLACK_COLOR: &str = "{3,0,{0}}";
+pub const AUTO_EDIT: &str = "AutoEditMode";
+pub const AUTO: &str = "Auto";
+pub const ENTER_ON_INPUT: &str = "EnterOnInput";
+pub const BUTTON_SERVER: FactSource = FactSource::ItemMember("34", 51);
+
+/// XML defaults which the paired-corpus loader expresses through absence.
+pub fn omitted_input(tag: &str, name: &str, value: &str) -> bool {
+    matches!(
+        (tag, name, value),
+        ("Form" | "Page" | "UsualGroup", "Group", "Auto")
+            | ("Form", "WindowOpeningMode", "Auto")
+            | ("UsualGroup", "ScrollOnCompress", "auto")
+            | ("Table", "CommandBarLocation", "Auto")
+            | ("InputField", "AutoChoiceIncomplete" | "QuickChoice", "auto")
+            | ("InputField", "ChoiceFoldersAndItems", "Auto")
+    )
+}
+
+/// Two properties also occur as companions of a measured input.
+pub fn period_companion(name: &str, value: Option<&str>) -> bool {
+    match name {
+        AUTO_EDIT => value.is_none_or(|v| v == "true"),
+        "CellHyperlinkRepresentation" => value == Some("Show"),
+        _ => false,
+    }
+}
