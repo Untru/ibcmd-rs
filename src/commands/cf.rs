@@ -1712,6 +1712,11 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 )
             })?;
     let is_external = external.is_some();
+    let recovery = if aside.is_some() {
+        format!(". {}", crate::update::KEPT_EXPORT)
+    } else {
+        String::new()
+    };
     let export = match external {
         Some(report) => report,
         None => crate::extension::export_packed_cf_archive_with_base(
@@ -1726,7 +1731,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 &args,
                 profile.clone(),
                 "export_failed",
-                format!("failed to export CF storage image: {source:#}"),
+                format!("failed to export CF storage image: {source:#}{recovery}"),
             )
         })?,
     };
@@ -1737,7 +1742,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     let keep_existing = if let Some(stage) = &mut overwrite {
         export.storage.failed > 0 && !stage.restrict_to_empty().map_err(export_error)?
     } else {
-        false
+        aside.is_some() && export.storage.failed > 0
     };
     let missing_root = if is_external || (!args.update && export.has_diagnostic_configuration()) {
         None
@@ -1756,7 +1761,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         if let Some(message) = missing_root {
             errors.push(diagnostic(
                 "missing_root_descriptor",
-                format!("{message}. See export.storage.entries for names and reasons"),
+                format!("{message}{recovery}. See export.storage.entries for names and reasons"),
             ));
         }
         if args.fail_on_opaque && export.storage.opaque > 0 {
@@ -1775,13 +1780,15 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                     .entries
                     .iter()
                     .filter(|entry| entry.disposition == StorageExportDisposition::Failed)
-                    .map(|entry| entry.logical_name.as_str())
+                    .map(|entry| match &entry.message {
+                        Some(reason) => format!("{} ({reason})", entry.logical_name),
+                        None => entry.logical_name.clone(),
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
-                    "Failed to export CF storage rows {names}. The previous export was kept. \
-                     To get the partial result, run cf export into a separate empty directory \
-                     without --overwrite or --fail-on-opaque."
+                    "Failed to export CF storage rows {names}. {}",
+                    crate::update::KEPT_EXPORT
                 )
             } else {
                 format!(
@@ -1807,7 +1814,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         });
     }
     let index_root = if aside.is_some() {
-        replace_from_aside(&args.output_dir, &target, &export)
+        replace_from_aside(&args.output_dir, &target)
             .map_err(|message| export_failure(&args, profile.clone(), "update_failed", message))?;
         &args.output_dir
     } else {
@@ -1871,20 +1878,8 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     Ok(CfCommandReport::Export(report))
 }
 
-/// A full update's tree replaced by the export made aside; refused, the tree
-/// untouched, when any entry failed to export.
-fn replace_from_aside(
-    tree: &Path,
-    aside: &Path,
-    export: &crate::mssql_dump::StorageImageSourceExportReport,
-) -> std::result::Result<(), String> {
-    if export.storage.failed > 0 {
-        return Err(format!(
-            "{} entries of the new file failed to export. The tree is unchanged. \
-             To inspect the partial export, export into a separate empty directory",
-            export.storage.failed
-        ));
-    }
+/// Replace indexed files only after the full update passed the row checks.
+fn replace_from_aside(tree: &Path, aside: &Path) -> std::result::Result<(), String> {
     let index = crate::load::index::read_tree_index(tree).ok_or("the tree index went away")?;
     crate::update::replace_tree(tree, aside, &index).map_err(|source| format!("{source:#}"))
 }

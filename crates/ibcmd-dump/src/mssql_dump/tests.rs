@@ -4444,6 +4444,24 @@ fn keeps_form_module_but_suppresses_opaque_choice_list_asset() {
 }
 
 #[test]
+fn opaque_configuration_keeps_the_inventory_reason_of_its_own_row() {
+    let reason = "Configuration.xml not written (header)";
+    let entries = vec![
+        StorageExportEntryReport::opaque_packed("other", "other", 1, 1, "unrelated"),
+        StorageExportEntryReport::opaque_packed("descriptor", "descriptor", 1, 1, reason),
+    ];
+    let report = StorageImageSourceExportReport {
+        output_dir: "output".into(),
+        source_version: "2.20".to_owned(),
+        files_written: 0,
+        configuration_id: Some("descriptor".to_owned()),
+        storage: StorageExportReport::from_parts(None, 2, 2, entries),
+        source_receipt: None,
+    };
+    assert_eq!(report.missing_configuration_reason(), Some(reason));
+}
+
+#[test]
 fn protected_source_receipt_uses_typed_completeness_not_informational_messages() {
     let mut root = StorageExportEntryReport::supported_packed(
         "root",
