@@ -1010,6 +1010,7 @@ dependencies = [
  "ibcmd-module-blob",
  "ibcmd-restructure",
  "ibcmd-schema",
+ "ibcmd-xml",
  "quick-xml 0.38.4",
  "serde",
  "sha2",

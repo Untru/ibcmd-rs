@@ -50,7 +50,7 @@ mod source_seam_tests;
 use ibcmd_form_writer::{
     ALWAYS_USED_CONSTANTS_CLEAR, ALWAYS_USED_CONSTANTS_SOURCE, NATIVE_ZERO_UUID,
     StyleBodyReference, compact_1c_value, format_1c_synonyms, format_schedule_date,
-    format_schedule_time, format_style_body_color_value, one_c_values_equal_ignoring_ws,
+    format_schedule_time, one_c_values_equal_ignoring_ws,
     pack_form_body_blob_from_form_xml_base_free_through, pack_form_body_blob_from_form_xml_through,
     parse_optional_xml_bool, parse_xml_bool_text, path_ends_with, resolve_style_body_reference,
     style_body_key_for_name, style_body_ref_key, style_body_standard_code_for_name, xml_attrs_map,
@@ -385,6 +385,8 @@ pub struct MetadataSourceContext {
     /// name, memoised hit and miss alike: a report names the same catalog
     /// from many fields and a tree has many reports.
     generated_type_ids: Arc<Mutex<BTreeMap<String, Option<String>>>>,
+    /// IDs forbidden as raw style item references. Built only for a raw colour.
+    non_style_ids: Arc<std::sync::OnceLock<Result<BTreeSet<String>, String>>>,
     /// `StyleItems/*.xml`: uuid -> name, read once.
     style_items: Arc<std::sync::OnceLock<BTreeMap<String, String>>>,
     /// The uuid each readable name of a help page resolves to, or why it does
@@ -441,6 +443,7 @@ impl MetadataSourceContext {
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
             generated_type_ids: Arc::new(Mutex::new(BTreeMap::new())),
+            non_style_ids: Arc::default(),
             style_items: Arc::new(std::sync::OnceLock::new()),
             help_references: Arc::new(Mutex::new(BTreeMap::new())),
             external_help_owner: None,
@@ -580,6 +583,7 @@ impl MetadataSourceContext {
     /// Preload derived compiler inputs without adding them to the source tree.
     pub fn add_preloaded_inputs(&mut self, files: &BTreeMap<PathBuf, Arc<Vec<u8>>>) {
         if !files.is_empty() {
+            self.non_style_ids = Arc::default();
             Arc::make_mut(&mut self.preloaded.0).extend(
                 files
                     .iter()
@@ -942,6 +946,115 @@ impl MetadataSourceContext {
             ));
         }
         Ok(properties.uuid)
+    }
+
+    /// A detached colour may refer to a live style item when the default
+    /// style is gone. No other object or inline child can supply that colour.
+    fn check_style_color_id(&self, id: &str) -> Result<()> {
+        let ids = self
+            .non_style_ids
+            .get_or_init(|| {
+                self.collect_non_style_ids()
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .as_ref()
+            .map_err(|message| anyhow!("{message}"))?;
+        ensure!(
+            !ids.contains(id)
+                && !self.external_objects.iter().any(|(name, known)| {
+                    known.eq_ignore_ascii_case(id)
+                        && !name.starts_with(
+                            ibcmd_schema::metadata_storage_facts::StyleBodyLayout::ITEM_PREFIX,
+                        )
+                }),
+            "Style colour reference {id} names a non-style object"
+        );
+        Ok(())
+    }
+
+    fn collect_non_style_ids(&self) -> Result<BTreeSet<String>> {
+        use ibcmd_schema::metadata_kind::{BODY_DIRECTORY, is_descriptor_xml};
+
+        fn collect(object: &xml::Element, ids: &mut BTreeSet<String>) {
+            if object.name != ibcmd_schema::metadata_kind::STYLE_ITEM_KIND
+                && let Some(id) = object.attr("uuid")
+            {
+                ids.insert(id.to_ascii_lowercase());
+            }
+            if let Some(children) = object.child("ChildObjects") {
+                for child in &children.children {
+                    collect(child, ids);
+                }
+            }
+        }
+
+        let root = self.source_root();
+        let descriptor = |relative: &Path| {
+            let relative = relative.to_string_lossy();
+            is_descriptor_xml(&relative)
+                && !relative
+                    .split_once(['/', '\\'])
+                    .is_some_and(|(name, _)| ibcmd_xml::source_tree::is_export_scratch(name))
+        };
+        let mut paths = BTreeSet::new();
+        if let Some(source) = self.original_source() {
+            let files = source
+                .original_digests()
+                .context("missing source descriptor census")?;
+            paths.extend(
+                files
+                    .filter(|(path, _)| descriptor(Path::new(path)))
+                    .map(|(path, _)| root.join(path)),
+            );
+        } else {
+            ibcmd_xml::source_tree::check_overwrite(root)?;
+            paths.extend(
+                self.preloaded
+                    .0
+                    .keys()
+                    .filter(|path| path.strip_prefix(root).is_ok_and(descriptor))
+                    .cloned(),
+            );
+            let mut pending = Vec::new();
+            if root.try_exists()? {
+                pending.push(root.to_owned());
+            }
+            while let Some(dir) = pending.pop() {
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let kind = entry.file_type()?;
+                    let path = entry.path();
+                    if kind.is_dir()
+                        && path.parent() == Some(root)
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(ibcmd_xml::source_tree::is_export_scratch)
+                    {
+                        continue;
+                    }
+                    if kind.is_dir()
+                        && !entry
+                            .file_name()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(BODY_DIRECTORY)
+                    {
+                        pending.push(path);
+                    } else if kind.is_file()
+                        && is_descriptor_xml(&path.strip_prefix(root)?.to_string_lossy())
+                    {
+                        paths.insert(path);
+                    }
+                }
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for path in paths {
+            let bytes = self.read_source(&path)?;
+            let document = xml::MetadataXml::parse(&bytes)?;
+            collect(document.object()?, &mut ids);
+        }
+        Ok(ids)
     }
 
     fn resolve_style_item_uuid(&self, reference: &str) -> Result<String> {
@@ -1657,6 +1770,7 @@ mod style_body_profile_tests {
         for (dialect, expected, layout85) in [
             ("2.20", "{1,1,{{-1},0,{3,0,{3351057}}}}", false),
             ("2.21", "{2,1,{{-1},0,{4,0,{3351057},0}},{0}}", true),
+            ("2.22", "{2,1,{{-1},0,{4,0,{3351057},0}},{0}}", true),
         ] {
             let packed = pack_style_body_blob_from_xml(xml(dialect).as_bytes(), None)?;
             let plain = inflate_raw(&packed.blob)?;
@@ -1683,6 +1797,56 @@ mod style_body_profile_tests {
             let pack =
                 |s: &str| inflate_raw(&pack_style_body_blob_from_xml(s.as_bytes(), None)?.blob);
             assert_eq!(pack(&paired)?, pack(&xml)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_style_color_rejects_live_objects_and_inline_children_of_other_kinds() -> Result<()> {
+        let owner = "10000000-0000-4000-8000-000000000001";
+        let field = "10000000-0000-4000-8000-000000000002";
+        let item = "10000000-0000-4000-8000-000000000003";
+        let gone = "10000000-0000-4000-8000-000000000004";
+        let external = "10000000-0000-4000-8000-000000000005";
+        let root = PathBuf::from("synthetic-style-source");
+        let files = [
+            (
+                "Catalogs/Items.xml",
+                format!(
+                    r#"<Catalog uuid="{owner}"><ChildObjects><Attribute uuid="{field}"/></ChildObjects></Catalog>"#
+                ),
+            ),
+            ("StyleItems/Tint.xml", format!(r#"<StyleItem uuid="{item}"/>"#)),
+            (
+                ".ibcmd-export-10000000-0000-4000-8000-000000000006/old/Catalogs/Old.xml",
+                format!(r#"<Catalog uuid="{gone}"/>"#),
+            ),
+        ]
+        .map(|(path, object)| {
+            let xml = format!("<MetaDataObject>{object}</MetaDataObject>");
+            (root.join(path), Arc::new(xml.into_bytes()))
+        });
+        let mut source =
+            MetadataSourceContext::with_preloaded(root, Arc::new(HashMap::from(files)));
+        source.set_external_references(
+            HashMap::new(),
+            HashMap::from([("Catalog.Other".into(), external.into())]),
+        );
+        for dialect in ["2.20", "2.21", "2.22"] {
+            let pack = |id: &str| {
+                let xml = format!(
+                    r#"<Style version="{dialect}"><Item name="FormBackColor"><Color>0:{id}</Color></Item></Style>"#
+                );
+                pack_style_body_blob_from_xml(xml.as_bytes(), Some(&source))
+            };
+            for id in [owner, field, external] {
+                let error = pack(id).expect_err("accepted a live non-style object");
+                assert!(format!("{error:#}").contains("non-style object"));
+            }
+            for id in [item, gone] {
+                let plain = String::from_utf8(inflate_raw(&pack(id)?.blob)?)?;
+                assert!(plain.contains(id));
+            }
         }
         Ok(())
     }
@@ -1743,7 +1907,10 @@ pub fn pack_style_body_blob_from_xml_with_base(
             }
             false
         }
-        Some(ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_85) => true,
+        Some(
+            ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_85
+            | ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_854,
+        ) => true,
         None => brand.is_some(),
         Some(other) => anyhow::bail!("unsupported Style body XML dialect {other}"),
     };
@@ -1894,11 +2061,25 @@ fn style_body_ref_node(
     expected: Option<ibcmd_1c_vocab::style_item::Kind>,
     source: Option<&MetadataSourceContext>,
 ) -> Result<StyleNode> {
-    let reference = resolve_style_body_reference(
-        reference,
-        expected,
-        source.map(|source| source as &dyn MetadataSource),
-    )?;
+    use ibcmd_schema::metadata_storage_facts::StyleBodyLayout;
+    let reference = if expected == Some(ibcmd_1c_vocab::style_item::Kind::Color)
+        && let Some(id) = reference.strip_prefix(StyleBodyLayout::COLOR_UUID_PREFIX)
+    {
+        let uuid = normalize_uuid_text(id)?;
+        if uuid == NATIVE_ZERO_UUID || !id.eq_ignore_ascii_case(&uuid) {
+            anyhow::bail!("invalid Style colour reference: {reference}");
+        }
+        if let Some(source) = source {
+            source.check_style_color_id(&uuid)?;
+        }
+        StyleBodyReference::Custom(uuid)
+    } else {
+        resolve_style_body_reference(
+            reference,
+            expected,
+            source.map(|source| source as &dyn MetadataSource),
+        )?
+    };
     let values = match reference {
         StyleBodyReference::Standard(code) => vec![StyleNode::token(code.to_string())],
         StyleBodyReference::Custom(uuid) => vec![StyleNode::token("0"), StyleNode::token(uuid)],
@@ -1983,6 +2164,7 @@ fn style_body_brand_node(
 }
 
 fn style_body_color_node(value: &str, source: Option<&MetadataSourceContext>) -> Result<StyleNode> {
+    use ibcmd_schema::metadata_storage_facts::StyleBodyLayout;
     let value = value.trim();
     let (variant, code) = if let Some(hex) = value.strip_prefix('#') {
         if hex.len() != 6 {
@@ -2004,7 +2186,9 @@ fn style_body_color_node(value: &str, source: Option<&MetadataSourceContext>) ->
             "2",
             StyleNode::List(vec![StyleNode::token(code.to_string())]),
         )
-    } else if value.starts_with("style:") {
+    } else if value.starts_with(StyleBodyLayout::COLOR_NAME_PREFIX)
+        || value.starts_with(StyleBodyLayout::COLOR_UUID_PREFIX)
+    {
         (
             "3",
             style_body_ref_node(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?,
@@ -2458,13 +2642,12 @@ fn format_style_body_item(
         source.map(|source| source as &dyn MetadataSource),
     )?;
     let (kind, value) = match &item.value {
-        StyleBodyXmlValue::Color(value) => (
-            "0",
-            format_style_body_color_value(
-                value,
-                source.map(|source| source as &dyn MetadataSource),
-            )?,
-        ),
+        StyleBodyXmlValue::Color(value) => {
+            let node = style_body_value_85(style_body_color_node(value, source)?, false);
+            let mut text = String::new();
+            node.write_platform(&mut text, true);
+            ("0", compact_1c_value(&text))
+        }
         StyleBodyXmlValue::Font(attrs) => {
             let node = style_body_value_85(style_body_font_node(attrs, source)?, true);
             let mut text = String::new();

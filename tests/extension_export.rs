@@ -102,6 +102,9 @@ fn unknown_root_property_degrades_only_the_root() {
     let structured: serde_json::Value = serde_json::from_slice(&run.stdout)
         .or_else(|_| serde_json::from_slice(&run.stderr))
         .unwrap();
+    assert_eq!(structured["ok"], false);
+    assert_eq!(structured["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(structured["errors"][0]["code"], "entry_export_failed");
     let root = structured["export"]["storage"]["entries"]
         .as_array()
         .unwrap()
@@ -120,6 +123,72 @@ fn unknown_root_property_degrades_only_the_root() {
         out.join("CommonModules/ТестРасширение_Модуль/Ext/Module.bsl")
             .exists()
     );
+}
+
+#[test]
+fn a_failed_overwrite_keeps_the_complete_export_and_user_files() {
+    let out = common::temp_dir("extension-unknown-overwrite");
+    let complete = common::fixture("test_extension/input.cfe");
+    let initial = std::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "export"])
+        .arg(complete)
+        .arg(&out)
+        .args(["--source-version", "2.20", "--index"])
+        .output()
+        .unwrap();
+    assert!(initial.status.success(), "{initial:?}");
+    assert!(out.join("Configuration.xml").is_file());
+    assert!(out.join(".ibcmd/index.tsv").is_file());
+    fs::write(out.join("notes.bin"), [0, 255, 42]).unwrap();
+    let before = common::files(&out);
+
+    let input = common::fixture("extension_roots/unknown_property/input.cfe");
+    let run = common::export(&input, &out);
+    assert_eq!(run.status.code(), Some(2), "{run:?}");
+    assert_eq!(common::files(&out), before);
+    let report: serde_json::Value = serde_json::from_slice(&run.stderr).unwrap();
+    let error = &report["errors"][0];
+    assert_eq!(error["code"], "entry_export_failed");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("00000000-0000-0000-0000-000000000014"),
+        "{message}"
+    );
+    assert!(message.contains("previous export was kept"), "{message}");
+    assert!(message.contains("empty directory"), "{message}");
+    assert!(message.contains("partial result"), "{message}");
+    assert!(
+        message.contains("ffffffff-0000-4000-8000-000000000001"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_degraded_root_skips_the_index_and_strict_overwrite_preserves_edits() {
+    let input = common::fixture("extension_roots/unknown_property/input.cfe");
+    let out = common::temp_dir("extension-unknown-index");
+    let export = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(&input)
+            .arg(&out)
+            .args(["--source-version", "2.20", "--overwrite", "--index"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    fs::create_dir(&out).unwrap();
+    let partial = export(&[]);
+    assert_eq!(partial.status.code(), Some(2), "{partial:?}");
+    assert!(out.join("Configuration.xml").is_file());
+    assert!(!out.join(".ibcmd/index.tsv").exists());
+
+    fs::write(out.join("Configuration.xml"), b"local edit").unwrap();
+    let before = common::files(&out);
+    let strict = export(&["--fail-on-opaque"]);
+    assert_eq!(strict.status.code(), Some(2), "{strict:?}");
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("entry_export_failed"));
+    assert_eq!(common::files(&out), before);
 }
 
 #[test]

@@ -253,6 +253,7 @@ fn check_external_sources(parsed: &[Option<Parsed>], configuration: &[u8]) -> Re
 
 impl ConfigIndex {
     pub fn build(root: &Path) -> Result<Self> {
+        ibcmd_xml::source_tree::check_overwrite(root)?;
         let paths = descriptor_xmls(root);
         let parsed = parallel::install(|| {
             paths

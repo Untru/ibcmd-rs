@@ -1065,6 +1065,7 @@ pub fn child_order(parent: &str) -> Option<&'static [&'static str]> {
             "showData",
             "textPlacement",
             "intervalTextRepresentation",
+            "intervalEditStep",
             "AutoFillAvailableFields",
             "ManualQuery",
             "DynamicDataRead",

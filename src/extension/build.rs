@@ -1272,7 +1272,7 @@ pub(crate) fn verify_source(
     let complete_export = issues.is_empty();
     fn files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut files = BTreeMap::new();
-        for p in crate::source_listing::walk(root).files {
+        for p in crate::source_listing::walk(root)?.files {
             let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
             if rel == "ConfigDumpInfo.xml" || rel.starts_with(".ibcmd/") {
                 continue;
@@ -1440,11 +1440,11 @@ fn descriptor_is_adopted(metadata: &MetadataXml) -> Result<bool> {
     }
 }
 
-pub(crate) fn project_extension_handler_slots(
+fn versioned_form<'a>(
     root: &Path,
     relative: &str,
-    source: &[u8],
-) -> Option<Vec<u8>> {
+    source: &'a [u8],
+) -> Option<(std::borrow::Cow<'a, [u8]>, bool)> {
     let owner = relative.strip_suffix("/Ext/Form.xml")?;
     let descriptor = std::fs::read(root.join(format!("{owner}.xml"))).ok()?;
     let metadata = MetadataXml::parse(&descriptor).ok()?;
@@ -1454,9 +1454,45 @@ pub(crate) fn project_extension_handler_slots(
         metadata.version(),
     )
     .ok()?;
-    ibcmd_form_writer::project_form_handler_slots_with_adoption(&source, adopted).or_else(|| {
+    Some((source, adopted))
+}
+
+/// A standalone archive must match the complete projected source. A descriptor
+/// may supply the dialect, but adding a version alone is not a handler change.
+pub(crate) fn projected_handlers_match(
+    root: &Path,
+    relative: &str,
+    source: &[u8],
+    matches: impl FnOnce(&[u8]) -> bool,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let Some((source, adopted)) = versioned_form(root, relative, source) else {
+        return false;
+    };
+    let Some(projection) =
+        ibcmd_form_writer::project_form_handler_slots_with_losses(&source, adopted)
+    else {
+        return false;
+    };
+    if !matches(&projection.xml) {
+        return false;
+    }
+    warnings.extend(crate::mssql::handler_warning(relative, &projection.dropped));
+    true
+}
+
+pub(crate) fn project_extension_handler_slots(
+    root: &Path,
+    relative: &str,
+    source: &[u8],
+) -> Option<ibcmd_xml::source_defaults::HandlerProjection> {
+    let (source, adopted) = versioned_form(root, relative, source)?;
+    ibcmd_form_writer::project_form_handler_slots_with_losses(&source, adopted).or_else(|| {
         match source {
-            std::borrow::Cow::Owned(versioned) => Some(versioned),
+            std::borrow::Cow::Owned(xml) => Some(ibcmd_xml::source_defaults::HandlerProjection {
+                xml,
+                dropped: Vec::new(),
+            }),
             std::borrow::Cow::Borrowed(_) => None,
         }
     })
@@ -1487,8 +1523,8 @@ fn form_source_roundtrip_matches(
         // expected side is projected, and only now, after the plain comparison
         // has failed.
         || project_extension_handler_slots(root, relative, &expected).is_some_and(|projected| {
-            exact_form(&projected)
-                || source_defaults::project_implicit_form_control_services(&projected)
+            exact_form(&projected.xml)
+                || source_defaults::project_implicit_form_control_services(&projected.xml)
                     .is_some_and(|services| exact_form(&services))
         }))
 }
@@ -1502,7 +1538,7 @@ fn form_readback_diagnostic(
 ) -> Option<String> {
     let projected = project_form_readback(root, relative, expected, actual, descriptors).ok()?;
     let projected = project_extension_handler_slots(root, relative, &projected)
-        .map(std::borrow::Cow::Owned)
+        .map(|projection| std::borrow::Cow::Owned(projection.xml))
         .unwrap_or(projected);
     let projected = ibcmd_xml::source_defaults::project_implicit_form_control_services(&projected)
         .map(std::borrow::Cow::Owned)
@@ -1865,7 +1901,7 @@ mod tests {
         let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><Commands><Command name="Run" id="1"><Action>Start</Action><Action callType="After">Finish</Action></Command></Commands></Form>"#;
         let projected =
             super::project_extension_handler_slots(&root.0, relative, source.as_bytes()).unwrap();
-        let projected = std::str::from_utf8(&projected)?;
+        let projected = std::str::from_utf8(&projected.xml)?;
         assert!(projected.contains(r#"version="2.22""#));
         assert!(projected.contains("<Action>Finish</Action>"));
         assert!(!projected.contains("Start"));

@@ -301,8 +301,17 @@ fn visit(
         {
             return Err(SourceTreeError::UnsafePath(e.path().display().to_string()));
         }
-        if s.intake == Intake::CfBootstrap && depth == 0 && ty.is_dir() && n == ".ibcmd" {
-            if redirect(&fs::symlink_metadata(&entry_path)?) {
+        if depth == 0 && n == OVERWRITE_PENDING {
+            return Err(SourceTreeError::UnsafePath(format!(
+                "interrupted or active CF overwrite at {}. {OVERWRITE_RECOVERY}",
+                entry_path.display()
+            )));
+        }
+        if depth == 0
+            && ty.is_dir()
+            && (is_export_scratch(n) || s.intake == Intake::CfBootstrap && n == INDEX_DIR)
+        {
+            if s.intake != Intake::CfBootstrap || redirect(&fs::symlink_metadata(&entry_path)?) {
                 return Err(SourceTreeError::UnsafePath(
                     entry_path.display().to_string(),
                 ));

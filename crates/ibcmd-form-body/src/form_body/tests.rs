@@ -3287,6 +3287,51 @@ fn embedded_spreadsheet_attribute_fixture() -> &'static str {
 }
 
 #[test]
+fn embedded_spreadsheet_gantt_follows_form_layout() {
+    let seed = include_str!(
+        "../../../../tests/fixtures/native-evidence/8.3.27.2214/moxel-gantt-multiple-levels/object-payload.txt"
+    );
+    let mut members = ibcmd_moxel::split_1c_braced_fields(seed.trim(), 0)
+        .unwrap()
+        .to_vec();
+    members[8..12].copy_from_slice(&["3", "50", "1", "1"]);
+    members[0] = "20";
+    members.extend(["0", "0", "4"]);
+    let drawing = format!(
+        "{{{{0,0}},10,0,0,0,0,1,1,0,0,1,e5fdc112-5c84-4a16-9728-72b85692b6e2,{{{{{}}}}},0}}",
+        members.join(",")
+    );
+    let end = "{0},0,0,0,1,0,0,0}";
+    let raw =
+        embedded_spreadsheet_attribute_fixture().replacen(end, &format!("{drawing},{end}"), 1);
+    for modern in [false, true] {
+        let attribute = parse_form_attribute_with_dcs_type_index(
+            &raw,
+            &BTreeMap::new(),
+            &DcsTypeIndex::new(),
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            false,
+            modern,
+        )
+        .unwrap();
+        let Some(FormSpreadsheetDocumentSettings::Xml(xml)) =
+            attribute.spreadsheet_document_settings
+        else {
+            panic!("embedded Gantt drawing must decode");
+        };
+        assert!(xml.contains("GanttChart"));
+        if modern {
+            assert!(xml.contains("<d3p1:intervalEditStep>Day</d3p1:intervalEditStep>"));
+        } else {
+            assert!(!xml.contains("intervalEditStep"));
+        }
+    }
+}
+
+#[test]
 fn extracts_form_attribute_spreadsheet_document_type_and_settings() {
     let attribute = parse_form_attribute(
         embedded_spreadsheet_attribute_fixture(),
@@ -22119,6 +22164,78 @@ fn reads_field_footer_data_path_from_the_second_bound_slot() {
         xml.find("<FooterDataPath>").unwrap() < xml.find("<ContextMenu").unwrap(),
         "{xml}"
     );
+}
+
+#[test]
+fn unresolved_reference_member_uses_owner_fallback_only_before_v4() {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let chain = format!("{{3,{{6}},{{0,{uuid}}},{{-2}}}}");
+    let mut fields = ["0"; 13];
+    fields[11] = &chain;
+    fields[12] = "{1,{7}}";
+    let names = BTreeMap::from([("7".to_owned(), "Total".to_owned())]);
+    let refs = BTreeMap::from([(
+        uuid.to_owned(),
+        "Catalog.Source.Attribute.Related".to_owned(),
+    )]);
+    for revision in [
+        MdHeaderRevision::V2,
+        MdHeaderRevision::V3,
+        MdHeaderRevision::V4,
+    ] {
+        let mut bindings = FormOwnerScopedBindingIndexes::default();
+        bindings.track_reference_members(Some(revision));
+        let key = format!("0|{uuid}");
+        bindings.table_paths.insert(
+            FormBoundTableKey {
+                attribute_id: "6".to_owned(),
+                table_key: key.clone(),
+            },
+            Some("Object.Rows".to_owned()),
+        );
+        bindings.column_names.insert(
+            FormBoundColumnKey {
+                attribute_id: "6".to_owned(),
+                table_key: key,
+                column_key: "-2".to_owned(),
+            },
+            Some("Value".to_owned()),
+        );
+        let paths = parse_form_child_item_data_path(
+            "InputField",
+            &fields,
+            "Editor",
+            "9",
+            None,
+            None,
+            true,
+            true,
+            None,
+            &names,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &bindings,
+            &refs,
+        );
+        assert_eq!(paths.footer.as_deref(), Some("Total"));
+        if revision == MdHeaderRevision::V4 {
+            assert!(paths.primary.is_none());
+            assert!(matches!(
+                bindings.reference_member_error(),
+                Some(FormSchemaWriteError::UnresolvedReferenceMember { item_id }) if item_id == "9"
+            ));
+        } else {
+            assert_eq!(paths.primary.unwrap().data_path, "Object.Rows.Value");
+            assert!(bindings.reference_member_error().is_none());
+        }
+    }
 }
 
 /// The footer's own colour and font sit two and four slots past the title font,

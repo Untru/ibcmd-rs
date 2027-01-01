@@ -853,6 +853,10 @@ impl RefResolver for CommandNames<'_> {
         self.0.raw_unresolved_refs()
     }
 
+    fn absent_object(&self, uuid: &str) -> Option<bool> {
+        self.0.absent_object(uuid)
+    }
+
     fn type_name_of(&self, id: &str) -> Option<&str> {
         self.0.type_name(id)
     }
@@ -1073,10 +1077,11 @@ impl DeferredDescriptor {
                     pixel,
                 }) if self.picture_lookup => reference
                     .strip_prefix(EXPLICIT_UUID_REFERENCE_PREFIX)
-                    .and_then(|uuid| names.name(uuid))
-                    .map(|name| {
+                    .map(|uuid| ibcmd_ir::picture_codec::resolve_reference(uuid, &resolver))
+                    .transpose()?
+                    .map(|reference| {
                         IrValue::Picture(PictureIr::Ref {
-                            reference: name.to_owned(),
+                            reference,
                             load_transparent: *load_transparent,
                             pixel: *pixel,
                         })
@@ -1149,7 +1154,9 @@ mod tests {
             .uuid_of("Catalog.CovOwnedProductsAlt.Attribute.UnitOfMeasure")
             .unwrap();
         assert!(compile(&format!("0:{other}")).is_err());
-        assert!(compile("0:30000000-0000-4000-8000-000000000999").is_err());
+        let missing = "30000000-0000-4000-8000-000000000999";
+        assert!(compile(missing).is_err());
+        compile(&format!("0:{missing}"))?;
         assert!(
             compile(
                 "Catalog.CovOwnedProducts.TabularSection.Missing.StandardAttribute.Description"

@@ -1188,6 +1188,7 @@ fn decode_db_field_value(
                 ibcmd_schema::descriptor_values::expected_reference_family_prefix(spec.xml.tag)
                 && !resolved.is_empty()
                 && !resolved.starts_with(prefix)
+                && resolver.absent_object(&resolved) != Some(true)
             {
                 bail!(
                     "{} reference {resolved} does not belong to {prefix}",
@@ -1222,6 +1223,7 @@ fn decode_db_field_value(
                 let resolved = resolve_name_or_raw(uuid, resolver)?;
                 if let Some(prefix) = expected_prefix
                     && !resolved.starts_with(prefix)
+                    && resolver.absent_object(&resolved) != Some(true)
                 {
                     bail!(
                         "{} reference {resolved} does not belong to {prefix}",

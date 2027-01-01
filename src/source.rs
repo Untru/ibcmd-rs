@@ -53,10 +53,19 @@ pub fn scan_sources(root: &Path) -> Result<SourceManifest> {
 
     let canonical_root = fs::canonicalize(root)
         .with_context(|| format!("failed to canonicalize {}", root.display()))?;
+    ibcmd_xml::source_tree::check_overwrite(&canonical_root)?;
     let mut files = parallel::install(|| {
         WalkDir::new(&canonical_root)
             .into_iter()
-            .filter_entry(|entry| !is_ignored(entry.path()))
+            .filter_entry(|entry| {
+                !is_ignored(entry.path())
+                    && !(entry.depth() == 1
+                        && entry.file_type().is_dir()
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(ibcmd_xml::source_tree::is_export_scratch))
+            })
             .par_bridge()
             .filter_map(|entry| match entry {
                 Ok(entry) if entry.file_type().is_file() => {
@@ -97,12 +106,20 @@ pub fn scan_sources_with_prefixes(root: &Path, prefixes: &[String]) -> Result<So
 
     let canonical_root = fs::canonicalize(root)
         .with_context(|| format!("failed to canonicalize {}", root.display()))?;
+    ibcmd_xml::source_tree::check_overwrite(&canonical_root)?;
     let mut files_by_path = std::collections::BTreeMap::<String, SourceFile>::new();
 
     for prefix in prefixes {
         let normalized = normalize_prefix(prefix);
         if normalized.is_empty() {
             return scan_sources(&canonical_root);
+        }
+        if normalized
+            .split('/')
+            .next()
+            .is_some_and(ibcmd_xml::source_tree::is_export_scratch)
+        {
+            continue;
         }
         let prefix_path =
             canonical_root.join(normalized.replace('/', std::path::MAIN_SEPARATOR_STR));
