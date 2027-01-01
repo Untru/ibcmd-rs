@@ -173,8 +173,16 @@ impl Overwrite {
         self.scratch.join(TREE)
     }
 
-    /// The caller applies the root and opacity checks first. A non-strict
-    /// export may still publish a partial result with failed storage entries.
+    /// A partial export may fill an empty destination. Check the same entries
+    /// publication would withdraw, and forbid withdrawal even if files arrive
+    /// between this check and publication.
+    pub fn restrict_to_empty(&mut self) -> Result<bool> {
+        self.replace = false;
+        let output = self.scratch.parent().context("missing output directory")?;
+        Ok(entries(output, Some(&self.skipped))?.is_empty())
+    }
+
+    /// The caller applies the root, failed-row and opacity checks first.
     pub fn publish(self) -> Result<()> {
         self.publish_with(rename_directory_new)
     }
