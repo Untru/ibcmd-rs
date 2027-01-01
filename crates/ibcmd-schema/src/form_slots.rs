@@ -178,8 +178,8 @@ pub fn plain_table_attribute(types: &[String]) -> bool {
     matches!(types, [ty] if ty.starts_with("xs:") || crate::parse_generated_metadata_owner(ty).is_some())
 }
 
-/// Explicitly refuse native-only bindings on the stored-template route.
-pub fn requires_native_writer(tag: &str, name: &str) -> bool {
+/// Typed XML properties outside the original template patchers.
+fn additional_patch_property(tag: &str, name: &str) -> bool {
     matches!(
         (tag, name),
         ("PeriodField", "FooterDataPath")
@@ -206,6 +206,110 @@ pub fn requires_native_writer(tag: &str, name: &str) -> bool {
     )
 }
 
+/// Include the common header even when the typed reader already writes
+/// the property. The overlay may skip an entire field inside a container.
+pub fn overlay_property(tag: &str, name: &str, skipped: bool) -> bool {
+    if additional_patch_property(tag, name) || (name == "FixingInTable" && tag != "ColumnGroup") {
+        return true;
+    }
+    property(tag, name).is_some()
+        && ((skipped && tag.ends_with("Field"))
+            || supplemental(tag, name)
+            || shared_property(tag, name)
+            || (tag == "Table" && matches!(name, "RefreshRequest" | "AllowGettingCurrentRowURL"))
+            || (tag.ends_with("Field")
+                && matches!(
+                    name,
+                    "FooterText"
+                        | "FooterPicture"
+                        | "HeaderPicture"
+                        | "FooterTextColor"
+                        | "FooterFont"
+                        | "FooterHorizontalAlign"
+                        | "TitleBackColor"
+                        | "TitleFont"
+                        | "TitleTextColor"
+                        | "WarningOnEdit"
+                        | "WarningOnEditRepresentation"
+                        | "SkipOnInput"
+                )))
+}
+
+/// These bindings are measured by the typed readers, outside the scalar sweep.
+pub fn binding_path(tag: &str, name: &str) -> Option<&'static [usize]> {
+    match (tag, name) {
+        ("ColumnGroup", "HeaderDataPath") => Some(&[20, 7]),
+        ("PeriodField", "FooterDataPath") => Some(&[12]),
+        ("InputField", "MultipleValueDataPath") => Some(&[39, 62, 9]),
+        ("InputField", "MultipleValuePictureDataPath") => Some(&[39, 62, 12]),
+        ("InputField", "MultipleValuePresentDataPath") => Some(&[39, 62, 15]),
+        _ => None,
+    }
+}
+
+/// A short template lacks these suffix properties. Revision 54 lacks
+/// only the final one. Accept the XML omission value without assigning
+/// any coordinates to the missing members.
+pub fn absent_table_default(wrapper: &str, short: bool, name: &str, xml: &str) -> bool {
+    let absent = if short {
+        matches!(
+            name,
+            "RefreshRequest" | "OnMainServerUnavalableBehavior" | "MinWidth"
+        )
+    } else {
+        wrapper == "54" && name == "OnMainServerUnavalableBehavior"
+    };
+    absent
+        && property("Table", name).is_some_and(|spec| {
+            !spec.non_default(xml)
+                || (spec.wire_mappings.is_empty()
+                    && matches!(spec.control_wire.as_slice(), [default] if default == xml))
+        })
+}
+
+/// The picture marker and reference occupy a single structured member.
+pub fn picture_path(spec: &Property) -> Option<&[usize]> {
+    let [marker, reference] = spec.slot_access.as_slice() else {
+        return None;
+    };
+    let parent = marker.strip_suffix(&[1])?;
+    (reference.strip_suffix(&[2])? == parent).then_some(parent)
+}
+
+pub fn overlay_slot(tag: &str, fields: &[&str], name: &str, index: usize) -> Option<usize> {
+    let wrapper = fields.first()?.trim();
+    match (wrapper, tag, name) {
+        // Only the header positions already used by the extended template
+        // writer are established for 48. Its options are a different revision.
+        ("48", "InputField", "EditMode" | "SkipOnInput" | "AutoCellHeight")
+        | ("48", "InputField" | "TextDocumentField", "ReadOnly")
+        | ("48", "InputField" | "LabelField" | "CheckBoxField", "ShowInHeader")
+            if fields.len() > 20 =>
+        {
+            let offset = usize::from(fields.get(5)?.trim().starts_with('{'));
+            index
+                .checked_add(offset)
+                .filter(|slot| *slot < fields.len())
+        }
+        // The compact service template stores its title as flat synonyms.
+        // A braced tooltip is present only on the 12-member variant.
+        ("22", "ContextMenu" | "AutoCommandBar", "Title" | "ToolTip")
+            if matches!(fields.len(), 11 | 12)
+                && fields.get(6)?.trim().starts_with('"')
+                && fields.get(index)?.trim().starts_with('{') =>
+        {
+            Some(index)
+        }
+        ("22", "ButtonGroup", "TitleTextColor") => {
+            let offset = usize::from(fields.get(5)?.trim().starts_with('{'));
+            (fields.len() >= 29 + offset).then_some(index + offset)
+        }
+        _ => record_slot(tag, fields, index),
+    }
+}
+
+pub const EDIT_MODE: &str = "EditMode";
+
 fn shared_property(tag: &str, name: &str) -> bool {
     if tag == "Popup" {
         return matches!(name, "GroupHorizontalAlign" | "GroupVerticalAlign");
@@ -214,7 +318,7 @@ fn shared_property(tag: &str, name: &str) -> bool {
         return false;
     }
     match name {
-        "EditMode"
+        EDIT_MODE
         | "HeaderHorizontalAlign"
         | "ShowInHeader"
         | "ShowInFooter"

@@ -430,7 +430,7 @@ fn service_properties_on_both_sides_of_children_remain_on_the_bar() -> Result<()
     </Form>"#,
     )?;
     let bar = form.auto_command_bar.as_ref().unwrap();
-    let error = pack_form_template(String::new(), Some(&form), None, None, None).unwrap_err();
+    let error = measured_slots::overlay(&mut "{59,0}".to_string(), &form, None, None).unwrap_err();
     assert!(
         error.to_string().contains("cannot patch AutoCommandBar."),
         "{error}"
@@ -527,7 +527,12 @@ fn refused_overlays_report_the_unapplied_property() -> Result<()> {
         ("Button", "PlacementArea", "autoCmds"),
     ] {
         let item = xml_item(tag, name, value)?;
-        let error = measured_slots::check_patch(&item, false).unwrap_err();
+        let form = FormXmlBodyProperties {
+            child_items: vec![item],
+            ..Default::default()
+        };
+        let error =
+            measured_slots::overlay(&mut "{59,0}".to_string(), &form, None, None).unwrap_err();
         assert!(error.to_string().contains(name), "{error}");
     }
     Ok(())
@@ -553,9 +558,18 @@ fn isolated_table_settings_require_a_declared_non_list_attribute() -> Result<()>
 }
 
 fn overlay_group_table(table: &str, properties: &str) -> Result<String> {
+    overlay_in_group(table, properties, false)
+}
+
+fn overlay_in_group(table: &str, properties: &str, shifted: bool) -> Result<String> {
     let uuid = "11111111-1111-4111-8111-111111111111";
+    let (condition, tooltip) = if shifted {
+        (r#"1,{0,{0,{"B",0},0}}"#, "1,{0}")
+    } else {
+        ("0", "0")
+    };
     let group = format!(
-        r#"{{22,{{1,{uuid}}},0,0,0,5,"Group",{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,0,0}},1,{{29,0,0,0,0,{{0}},{{1,0}},{{"Pattern"}},"",{{3,4,{{0}}}},0,0,0,1,{{1,0}},0,0,3,3,2,0,1,0,{{3,4,{{0}}}},0,2,0,0,0}},1,{uuid},{table},1,0,0,0,3,3,0}}"#
+        r#"{{22,{{1,{uuid}}},0,0,{condition},5,"Group",{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},{{7,3,0,1,100}},{{0,0,0}},1,{{29,0,0,0,0,{{0}},{{1,0}},{{"Pattern"}},"",{{3,4,{{0}}}},0,0,0,1,{{1,0}},0,0,3,3,2,0,1,0,{{3,4,{{0}}}},0,2,0,0,0}},1,{uuid},{table},1,0,{tooltip},0,3,3,0}}"#
     );
     let plain = format!(r#"{{4,{{59,1,{uuid},{group}}},"Module",{{0}}}}"#);
     let xml = format!(
@@ -566,12 +580,15 @@ fn overlay_group_table(table: &str, properties: &str) -> Result<String> {
     let props = adopted_form::parse_template_form(xml.as_bytes())?;
     let packed = pack_form_template(plain, Some(&props), None, None, None)?;
     let text = String::from_utf8(inflate_raw(&packed.blob)?)?;
-    Ok(at(&text, &[1, 3, 23])?.to_owned())
+    assert_eq!(at(&text, &[1, 1])?, "1");
+    Ok(at(&text, &[1, 3, 23 + usize::from(shifted)])?.to_owned())
 }
 
 #[test]
 fn nested_table_templates_use_only_their_own_slots() -> Result<()> {
     let short = r#"{73,{2,11111111-1111-4111-8111-111111111111},0,1,0,"Rows",0,0,0,{1,0},0}"#;
+    let defaults = "<RefreshRequest>None</RefreshRequest><MinWidth>0</MinWidth>";
+    assert_eq!(overlay_group_table(short, defaults)?, short);
     let patched = overlay_group_table(short, "<Representation>List</Representation>")?;
     assert_eq!(at(&patched, &[8])?, "1");
     assert_eq!(at(&patched, &[10])?, "0");
@@ -615,13 +632,98 @@ fn nested_list_tables_keep_their_own_suffix_and_prefix() -> Result<()> {
             }
             let original = format!("{{{}}}", fields.join(","));
             let xml = "<RefreshRequest>PullFromTop</RefreshRequest><AllowGettingCurrentRowURL>false</AllowGettingCurrentRowURL>";
-            let edited = overlay_group_table(&original, xml)?;
+            let edited = overlay_in_group(&original, xml, prefix)?;
             let offset = usize::from(prefix);
             fields[56 + offset] = r#"{"B",0}"#;
             fields[85 + offset] = "1";
             assert_eq!(edited, format!("{{{}}}", fields.join(",")));
-            assert_eq!(overlay_group_table(&edited, xml)?, edited);
+            assert_eq!(overlay_in_group(&edited, xml, prefix)?, edited);
+            if wrapper == "54" {
+                let unchanged =
+                    "<OnMainServerUnavalableBehavior>Auto</OnMainServerUnavalableBehavior>";
+                assert_eq!(overlay_in_group(&edited, unchanged, prefix)?, edited);
+                let change = unchanged.replace("Auto", "MakeDisable");
+                let error = overlay_in_group(&edited, &change, prefix).unwrap_err();
+                for part in ["54", "Rows", "OnMainServerUnavalableBehavior"] {
+                    assert!(format!("{error:#}").contains(part), "{error:#}");
+                }
+            }
         }
     }
+    Ok(())
+}
+
+fn overlay_field(record: &str, tag: &str, property: &str, nested: bool) -> Result<String> {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let field = format!(r#"<{tag} name="Control" id="1">{property}</{tag}>"#);
+    let (stored, requested) = if nested {
+        (
+            format!(r#"{{73,{{7,{uuid}}},0,1,0,"Rows",0,0,0,{{1,0}},1,{uuid},{record}}}"#),
+            format!(r#"<Table name="Rows" id="7"><ChildItems>{field}</ChildItems></Table>"#),
+        )
+    } else {
+        (record.to_owned(), field)
+    };
+    let plain = format!(r#"{{4,{{59,1,{uuid},{stored}}},"Module",{{0}}}}"#);
+    let xml = format!(
+        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><ChildItems>{requested}</ChildItems></Form>"#
+    );
+    let props = adopted_form::parse_template_form(xml.as_bytes())?;
+    let packed = pack_form_template(plain, Some(&props), None, None, None)?;
+    let text = String::from_utf8(inflate_raw(&packed.blob)?)?;
+    let child = at(&text, &[1, 3])?;
+    Ok(if nested { at(child, &[12])? } else { child }.to_owned())
+}
+
+#[test]
+fn overlay_checks_the_stored_input_options_before_refusing() -> Result<()> {
+    let tag = "InputField";
+    let property = "AutoCorrectionOnTextInput";
+    let original = write_record(&xml_item(tag, property, "Use")?)?;
+    let unchanged = "<AutoCorrectionOnTextInput>Use</AutoCorrectionOnTextInput>";
+    assert_eq!(overlay_field(&original, tag, unchanged, false)?, original);
+    let reset = "<AutoCorrectionOnTextInput>Auto</AutoCorrectionOnTextInput>";
+    let edited = overlay_field(&original, tag, reset, false)?;
+    assert_eq!(at(&edited, &[39, 57])?, "0");
+    let inactive = "<MultipleValuePictureSize>Auto</MultipleValuePictureSize>";
+    assert_eq!(overlay_field(&original, tag, inactive, false)?, original);
+    let short = r#"{48,{1,11111111-1111-4111-8111-111111111111},0,0,0,2,"Control",1,0,{1,0}}"#;
+    let error = overlay_field(short, tag, unchanged, false).unwrap_err();
+    for part in [tag, property, "Control", "48"] {
+        assert!(format!("{error:#}").contains(part), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn overlay_writes_shared_headers_even_on_skipped_children() -> Result<()> {
+    for (tag, nested) in [
+        ("DendrogramField", false),
+        ("RadioButtonField", true),
+        ("ChartField", true),
+    ] {
+        let record = write_record(&xml_item(tag, "EditMode", "Directly")?)?;
+        let xml = r#"<EditMode>EnterOnInput</EditMode><FooterText><v8:item><v8:lang>en</v8:lang><v8:content>Sum</v8:content></v8:item></FooterText>"#;
+        let edited = overlay_field(&record, tag, xml, nested)?;
+        assert_eq!(at(&edited, &[26])?, "2", "{tag}");
+        assert_eq!(at(&edited, &[19])?, r#"{1,1,{"en","Sum"}}"#, "{tag}");
+        assert_eq!(overlay_field(&edited, tag, xml, nested)?, edited);
+        if tag == "ChartField" {
+            let resized = overlay_field(&edited, tag, "<Width>51</Width>", nested)?;
+            assert_eq!(at(&resized, &[39, 1])?, "51");
+            assert_eq!(at(&resized, &[19])?, at(&edited, &[19])?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn overlay_changes_both_selection_codes_of_a_nested_spreadsheet() -> Result<()> {
+    let tag = "SpreadSheetDocumentField";
+    let initial = write_record(&xml_item(tag, "SelectionShowMode", "WhenActive")?)?;
+    let xml = "<SelectionShowMode>WhenMultipleCellsSelectedWhenActive</SelectionShowMode>";
+    let edited = overlay_field(&initial, tag, xml, true)?;
+    assert_eq!(at(&edited, &[39, 11])?, "1");
+    assert_eq!(at(&edited, &[39, 30])?, "4");
     Ok(())
 }

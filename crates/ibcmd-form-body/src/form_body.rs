@@ -4606,6 +4606,14 @@ pub(super) fn collect_form_body_events(
     }
 }
 
+/// Reuse the reader's control recognition for the stored-layout overlay.
+/// Return only the identity. The original record still owns its offsets.
+#[doc(hidden)]
+pub fn stored_control_identity<'a>(fields: &[&'a str]) -> Option<(&'static str, &'a str)> {
+    let id = form_child_item_id(fields)?;
+    Some((normalized_form_child_item_tag(fields)?, id))
+}
+
 pub(super) fn normalized_form_child_item_tag(fields: &[&str]) -> Option<&'static str> {
     let revision_fields = normalize_form_item_record_revision(fields);
     let raw_fields = revision_fields.as_deref().unwrap_or(fields);
@@ -23274,7 +23282,9 @@ fn parse_form_conditional_user_visible_common(field: &str) -> Option<bool> {
     parse_form_typed_bool(condition.get(1)?)
 }
 
-fn form_conditional_group_schema(
+/// Shared with the overlay so both routes remove exactly the same prefix.
+#[doc(hidden)]
+pub fn form_conditional_group_schema(
     wrapper: &str,
     fields: &[&str],
 ) -> Option<FormConditionalGroupSchema> {

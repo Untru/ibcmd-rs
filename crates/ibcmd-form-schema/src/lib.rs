@@ -5055,6 +5055,28 @@ impl FormFieldSchema {
         }
     }
 
+    /// Options from older revisions can have the same header but different
+    /// members. Only the exact measured option bag can be edited in place.
+    pub fn overlay_options(fields: &[&str], tag: &str, options: &[&str]) -> bool {
+        let Some(wrapper) = fields.first() else {
+            return false;
+        };
+        let offset = usize::from(fields.get(5).is_some_and(|v| v.trim().starts_with('{')));
+        let discriminator = fields.get(5 + offset).map(|v| v.trim());
+        Self::from_raw_layout(wrapper, fields.len(), tag, offset, discriminator, options).is_some()
+            || FormSpecialFieldSchema::from_raw_layout(
+                wrapper,
+                fields.len(),
+                discriminator,
+                offset,
+                options,
+                fields
+                    .get(FormSpecialFieldSchema::NESTED_ITEM_COUNT_SLOT + offset)
+                    .copied(),
+            )
+            .is_some_and(|schema| schema.xml_tag() == tag && !schema.gantt_short_option_revision())
+    }
+
     pub fn supports_item_tag(item_tag: &str) -> bool {
         matches!(
             item_tag,
@@ -6412,6 +6434,9 @@ impl FormCommandInterfaceVisibilitySchema {
 }
 
 impl FormConditionalGroupSchema {
+    pub const DISCRIMINATOR_SLOT: usize = 5;
+    pub const SHIFTED_NAME_SLOT: usize = 7;
+
     pub fn from_raw_layout(
         wrapper: &str,
         field_count: usize,
@@ -9729,6 +9754,15 @@ impl FormTableTemplateProperty {
         Some(pairs)
     }
 
+    pub const fn xml_name(self) -> &'static str {
+        match self {
+            Self::UseAlternationRowColor => "UseAlternationRowColor",
+            Self::DefaultItem => "DefaultItem",
+            Self::RestoreCurrentRow => "RestoreCurrentRow",
+            Self::RowPictureDataPath => "RowPictureDataPath",
+        }
+    }
+
     pub fn slot(self, fields: &[&str]) -> Option<usize> {
         let key = match self {
             Self::UseAlternationRowColor => "9",
@@ -9792,7 +9826,7 @@ impl FormTableTemplate73 {
     }
 
     pub fn recognize(fields: &[&str]) -> Option<Self> {
-        let events = |start| {
+        let events = |start: usize| {
             fields.get(start..).is_some_and(|tail| {
                 tail.len().is_multiple_of(2)
                     && tail.iter().all(|value| value.trim().starts_with('"'))
