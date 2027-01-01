@@ -9699,6 +9699,27 @@ impl FormTableSchema {
         }
     }
 
+    /// XML 2.21 reads RowSelectionMode from the appended members. In
+    /// particular, the code for an omitted property is distinct from Cell.
+    pub fn v85_row_selection_matches(self, revision: &str, tail: &[&str], requested: &str) -> bool {
+        use ibcmd_format_schema::form_v85_rules::{FACT_RULES, FactSource};
+
+        FACT_RULES.iter().any(|rule| {
+            if rule.element == "RowSelectionMode"
+                && rule.tags.contains(&Self::XML_TAG)
+                && let FactSource::Item(owner, slot) = rule.source
+                && owner == revision
+                && let Some(code) = tail.get(slot)
+            {
+                return rule
+                    .values_for(Self::XML_TAG)
+                    .iter()
+                    .any(|entry| entry.brace == code.trim() && entry.xml == Some(requested));
+            }
+            false
+        })
+    }
+
     pub fn skip_on_input_slot(self, fields: &[&str]) -> Option<usize> {
         let slot = fields
             .len()

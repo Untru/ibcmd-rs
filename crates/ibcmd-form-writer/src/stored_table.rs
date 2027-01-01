@@ -6,6 +6,107 @@ use ibcmd_form_schema::FormTableRootPropertyBagKey as RootKey;
 
 type Edit = (Range<usize>, String);
 
+// A native 8.5 record appends a tail to the revision 55 layout. Compare
+// explicit properties without applying any of the 8.3 omission defaults.
+// Short revision 55 fragments do not establish a layout for these slots.
+pub(super) fn verify_unchanged(
+    item: &FormXmlChildItem,
+    wrapper: &str,
+    text: &str,
+    fields: &[Range<usize>],
+) -> Result<()> {
+    let order = native_scalar_tristate(item, FormTableSchema::CHANGE_ROW_ORDER)?;
+    let Some((_, property)) = [
+        (
+            item.table_command_bar_location.is_some(),
+            "CommandBarLocation",
+        ),
+        (order.is_some(), FormTableSchema::CHANGE_ROW_ORDER),
+        (item.table_representation.is_some(), "Representation"),
+        (item.row_selection_mode.is_some(), "RowSelectionMode"),
+        (item.enable_start_drag.is_some(), "EnableStartDrag"),
+        (item.enable_drag.is_some(), "EnableDrag"),
+        (item.skip_on_input.is_some(), "SkipOnInput"),
+    ]
+    .into_iter()
+    .find(|(present, _)| *present) else {
+        return Ok(());
+    };
+    let unsupported = || anyhow!("unsupported Table {property} layout");
+    let (revision, appended) =
+        ibcmd_form_body::layout_8_5_1::item_revision(wrapper).ok_or_else(unsupported)?;
+    let kept = fields.len().checked_sub(appended).ok_or_else(unsupported)?;
+    let mut raw = fields
+        .iter()
+        .map(|r| text[r.clone()].trim())
+        .collect::<Vec<_>>();
+    let tail = raw.split_off(kept);
+    *raw.first_mut().ok_or_else(unsupported)? = revision;
+    let (values, _) = normalize_table_fields(raw).ok_or_else(unsupported)?;
+    let schema = FormTableSchema;
+    let (_, end) = schema
+        .counted_property_bag_bounds(&values)
+        .ok_or_else(unsupported)?;
+    anyhow::ensure!(
+        schema.bag_fits_before_tail(&values, end),
+        "invalid Table property count"
+    );
+
+    let check = |name: &str, matches: bool| -> Result<()> {
+        anyhow::ensure!(matches, "unsupported change to 8.5 Table {name}");
+        Ok(())
+    };
+    if let Some(value) = &item.table_representation {
+        check(
+            "Representation",
+            schema
+                .representation(value)
+                .is_some_and(|(slot, code)| values[slot] == code),
+        )?;
+    }
+    if let Some(value) = &item.table_command_bar_location {
+        check(
+            "CommandBarLocation",
+            schema
+                .command_bar_location_slot(&values)
+                .is_some_and(|slot| {
+                    encode_form_table_command_bar_location(value) == Some(values[slot])
+                }),
+        )?;
+    }
+    if let Some(value) = order {
+        check(
+            FormTableSchema::CHANGE_ROW_ORDER,
+            values[schema.change_row_order_slot()] == flag(value),
+        )?;
+    }
+    if let Some(value) = item.row_selection_mode.as_deref() {
+        let same = if item.row_selection_2_21 {
+            schema.v85_row_selection_matches(wrapper, &tail, value)
+        } else {
+            schema.row_selection_mode_code(Some(value))
+                == Some(values[schema.row_selection_mode_slot()])
+        };
+        check("RowSelectionMode", same)?;
+    }
+    if let Some(value) = item.enable_start_drag {
+        check(
+            "EnableStartDrag",
+            values[schema.enable_start_drag_slot()] == flag(value),
+        )?;
+    }
+    if let Some(value) = item.enable_drag {
+        check(
+            "EnableDrag",
+            values[schema.enable_drag_slot()] == flag(value),
+        )?;
+    }
+    if let Some(value) = item.skip_on_input {
+        check("SkipOnInput", schema.skip_on_input(&values) == Some(value))?;
+    }
+    Ok(())
+}
+
 pub(super) fn edits(
     item: &FormXmlChildItem,
     values: &[&str],

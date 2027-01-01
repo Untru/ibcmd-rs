@@ -533,6 +533,7 @@ pub struct FormXmlChildItem {
     table_multiple_choice: Option<bool>,
     height_in_table_rows: Option<String>,
     row_selection_mode: Option<String>,
+    row_selection_2_21: bool,
     enable_start_drag: Option<bool>,
     enable_drag: Option<bool>,
     file_drag_mode: Option<String>,
@@ -13098,6 +13099,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     {
                         if let Some(item) = current_child_items.last_mut() {
                             item.row_selection_mode = Some(text_value.trim().to_string());
+                            item.row_selection_2_21 = form::load_8_5_1::is_xml_2_21_form(xml);
                         }
                     }
                     "EnableStartDrag"
@@ -14559,6 +14561,7 @@ fn parse_form_child_item_xml(
         table_multiple_choice: None,
         height_in_table_rows: None,
         row_selection_mode: None,
+        row_selection_2_21: false,
         enable_start_drag: None,
         enable_drag: None,
         file_drag_mode: None,
@@ -18279,28 +18282,23 @@ fn patch_form_layout_table(
             }
             return Ok(true);
         }
-        if item.table_command_bar_location.is_some()
-            || item.scalars.contains_key(FormTableSchema::CHANGE_ROW_ORDER)
-        {
-            anyhow::bail!("unsupported Table CommandBarLocation or ChangeRowOrder layout");
-        }
-        let compact = fields.first().and_then(|wrapper| {
-            FormTableSchema::compact_representation_slot(text[wrapper.clone()].trim(), fields.len())
-        });
-        if let Some(value) = item.table_representation.as_deref()
-            && (compact.is_none() || form_table_representation_code(value).is_none())
-        {
-            anyhow::bail!("unsupported Table Representation {value} for stored layout");
-        }
-        if compact.is_none()
-            && (item.row_selection_mode.is_some()
-                || item.enable_start_drag.is_some()
-                || item.enable_drag.is_some()
-                || item.skip_on_input.is_some())
-        {
-            anyhow::bail!(
-                "unsupported Table layout for RowSelectionMode, EnableStartDrag, EnableDrag or SkipOnInput"
-            );
+        let wrapper = fields
+            .first()
+            .map(|range| text[range.clone()].trim())
+            .context("missing Table revision")?;
+        if FormTableSchema::compact_representation_slot(wrapper, fields.len()).is_some() {
+            if item.table_command_bar_location.is_some()
+                || item.scalars.contains_key(FormTableSchema::CHANGE_ROW_ORDER)
+            {
+                anyhow::bail!("unsupported Table CommandBarLocation or ChangeRowOrder layout");
+            }
+            if let Some(value) = item.table_representation.as_deref()
+                && form_table_representation_code(value).is_none()
+            {
+                anyhow::bail!("unsupported Table Representation {value} for stored layout");
+            }
+        } else {
+            stored_table::verify_unchanged(item, wrapper, text, &fields)?;
         }
         let mut replacements = Vec::new();
         if let Some(group_id) = group_id
@@ -20185,11 +20183,17 @@ fn form_layout_table_fields<'a>(
     text: &'a str,
     fields: &[Range<usize>],
 ) -> Option<(Vec<&'a str>, Option<FormConditionalTableSchema>)> {
-    let wrapper = fields.first().map(|range| text[range.clone()].trim())?;
     let raw_fields = fields
         .iter()
         .map(|range| &text[range.clone()])
         .collect::<Vec<_>>();
+    normalize_table_fields(raw_fields)
+}
+
+fn normalize_table_fields(
+    mut raw_fields: Vec<&str>,
+) -> Option<(Vec<&str>, Option<FormConditionalTableSchema>)> {
+    let wrapper = raw_fields.first().copied()?.trim();
     let conditional_schema =
         if FormTableSchema::from_raw_layout(wrapper, "Table", &raw_fields).is_some() {
             None
@@ -20203,17 +20207,11 @@ fn form_layout_table_fields<'a>(
                 raw_fields.get(4).map(|field| field.trim()),
             )?)
         };
-    let normalized_fields = conditional_schema
-        .map(|conditional| {
-            raw_fields
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, field)| (slot != conditional.prefix_slot()).then_some(*field))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_else(|| raw_fields.clone());
-    FormTableSchema::from_raw_layout(wrapper, FormTableSchema::XML_TAG, &normalized_fields)?;
-    Some((normalized_fields, conditional_schema))
+    if let Some(conditional) = conditional_schema {
+        raw_fields.remove(conditional.prefix_slot());
+        FormTableSchema::from_raw_layout(wrapper, FormTableSchema::XML_TAG, &raw_fields)?;
+    }
+    Some((raw_fields, conditional_schema))
 }
 
 fn form_layout_table_raw_slot(
