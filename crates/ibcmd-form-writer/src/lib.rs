@@ -118,6 +118,7 @@ mod measured_slots {
     impl Stored<'_> {
         fn range(&self, tag: &str, name: &str, path: &[usize]) -> Result<Range<usize>> {
             let (&index, children) = path.split_first().context("empty slot path")?;
+            let header = FormFieldSchema::header_without_table(&self.raw);
             let slot = if tag == FormTableSchema::XML_TAG {
                 form_layout_table_raw_slot(
                     LayoutTarget::Template,
@@ -129,7 +130,7 @@ mod measured_slots {
                     },
                 )
             } else {
-                form_slots::overlay_slot(tag, &self.raw, name, index)
+                form_slots::overlay_slot(tag, header, name, index)
             }
             .context("no measured slot")?;
             let mut range = self.fields[slot].clone();
@@ -144,7 +145,7 @@ mod measured_slots {
                     && form_slots::needs_layout_check(tag)
                 {
                     anyhow::ensure!(
-                        FormFieldSchema::overlay_options(&self.raw, tag, &raw),
+                        FormFieldSchema::overlay_options(header, tag, &raw),
                         "unknown field options"
                     );
                 }
@@ -653,6 +654,7 @@ mod measured_slots {
             .iter()
             .map(|range| record[range.clone()].trim())
             .collect();
+        let header = FormFieldSchema::header_without_table(&fields);
         let mut replacements = Vec::with_capacity(edits.len());
         for (name, spec, value) in edits {
             let missing = || anyhow!("unmeasured {}.{name} layout", item.tag);
@@ -660,7 +662,7 @@ mod measured_slots {
                 .path()
                 .and_then(|p| p.split_first())
                 .ok_or_else(missing)?;
-            let slot = form_slots::record_slot(&item.tag, &fields, first).ok_or_else(missing)?;
+            let slot = form_slots::record_slot(&item.tag, header, first).ok_or_else(missing)?;
             let mut range = ranges[slot].clone();
             for &index in rest {
                 let children = scan_braced_fields(&record, range.start)?;

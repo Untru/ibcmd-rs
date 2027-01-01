@@ -1397,7 +1397,12 @@ fn fields_keep_their_counted_table_as_a_direct_service() -> Result<()> {
         "PDFDocumentField",
     ] {
         let table = format!(r#"<Table name="Nested" id="20">{PATH}{services}</Table>"#);
-        let source = form(tag, "", "")
+        let (name, property) = match tag {
+            "CalendarField" => ("MaxWidth", "<MaxWidth>52</MaxWidth>"),
+            "TrackBarField" => ("MaxHeight", "<MaxHeight>52</MaxHeight>"),
+            _ => ("", ""),
+        };
+        let source = form(tag, name, property)
             .replace(&view_status(), "")
             .replace(TIP, &format!("{TIP}{table}"));
         let xml = round_trip_control(&source, "2.20")?;
@@ -1406,6 +1411,9 @@ fn fields_keep_their_counted_table_as_a_direct_service() -> Result<()> {
             "{xml}"
         );
         assert_eq!(xml.matches("<Item>Nested</Item>").count(), 3, "{xml}");
+        if !property.is_empty() {
+            assert!(xml.contains(property), "{xml}");
+        }
     }
     Ok(())
 }

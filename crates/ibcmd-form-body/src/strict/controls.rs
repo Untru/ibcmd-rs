@@ -248,7 +248,11 @@ pub(super) fn validate(
             );
         } else if kind.is_special_field() {
             ensure!(
-                form_body::parse_form_special_field_layout(wrapper, properties).is_some(),
+                form_body::parse_form_special_field_layout(
+                    wrapper,
+                    FormFieldSchema::header_without_table(properties),
+                )
+                .is_some(),
                 "special field record revision is unknown"
             );
         } else if is_navigator {
