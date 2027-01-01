@@ -5024,6 +5024,9 @@ fn document_field_option_fields_for_test(discriminator: &str) -> Vec<String> {
         // fixture used to carry the two the other way round, which is the
         // pairing the platform contradicts on all 7 of its calendar fields.
         options[6] = "0".to_string();
+        for (_, slot) in FormFieldSchema::CALENDAR_DATES {
+            options[slot] = FormFieldSchema::EMPTY_DATE.to_owned();
+        }
         options[15] = "1".to_string();
         options[16] = "6".to_string();
         options[17] = "2".to_string();

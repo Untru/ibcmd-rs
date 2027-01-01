@@ -1742,6 +1742,11 @@ fn representable_document_has_its_own_kind_and_no_html_border() -> Result<()> {
         "<Output>Disable</Output><Width>52</Width>",
         "2.22",
     );
+    let error = validate_stored_form_xml_document(source.as_bytes()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Form overlay does not support RepresentableDocumentField"
+    );
     let xml = round_trip_control(&source, "2.22")?;
     assert!(xml.contains("<RepresentableDocumentField "), "{xml}");
     assert!(xml.contains("</RepresentableDocumentField>"));

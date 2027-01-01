@@ -3480,10 +3480,10 @@ pub struct FormChildItemDisplayImportanceSchema {
 
 impl FormChildItemDisplayImportanceSchema {
     pub const ATTRIBUTE: &'static str = "DisplayImportance";
+    pub const TOOLTIP: &'static str = "ExtendedTooltip";
 
-    pub fn written(xml: &str) -> bool {
-        xml.split_once('>')
-            .is_some_and(|(open, _)| open.contains(" DisplayImportance=\""))
+    pub fn tooltip(fields: &[&str]) -> Option<Self> {
+        Self::from_raw_layout(fields.first()?.trim(), fields.len(), Self::TOOLTIP, 0)
     }
 
     pub fn service_open(
@@ -5236,6 +5236,43 @@ impl FormFieldSchema {
             fields
         };
         Self::overlay_options(fields, tag, &options).then_some(options)
+    }
+
+    /// The oracle's option coordinates refer to the lowered record. Short
+    /// bags below share the measured prefix only, so callers must also check
+    /// the actual member bound. Additions have no separate 8.5 bag mapping.
+    pub fn measured_options(
+        wrapper: &str,
+        tag: &str,
+        fields: &[&str],
+        offset: usize,
+        options: &[&str],
+    ) -> bool {
+        let Some(kind) = fields.get(Self::KIND + offset).map(|raw| raw.trim()) else {
+            return false;
+        };
+        let Some(revision) = options.first().map(|raw| raw.trim()) else {
+            return false;
+        };
+        ibcmd_format_schema::form::up_bag_revision(wrapper, kind, revision, options.len()).is_some()
+            || matches!(
+                (wrapper, tag, revision, options.len()),
+                ("37", "InputField", "32", 62)
+                    | ("37", "SpreadSheetDocumentField", "12", 31)
+                    | ("37", "GanttChartField", "1", 11)
+                    | ("37", "GanttChartField", "2", 12)
+                    | ("22", "UsualGroup", "28", 28)
+                    | ("22", "Page", "17", 18)
+                    | ("22", "Pages", "3", 5)
+                    | ("12", "PictureDecoration", "3", 12)
+                    | (
+                        "5",
+                        "SearchStringAddition" | "SearchControlAddition",
+                        "1",
+                        11
+                    )
+                    | ("5", "ViewStatusAddition", "1", 16)
+            )
     }
 
     pub const OPTIONS_BASE_SLOT: usize = 39;
@@ -7424,6 +7461,20 @@ pub struct FormRootPropertyBagSchema {
 }
 
 impl FormRootPropertyBagSchema {
+    /// The isolated Form probe has 26 members before the trailer. Stored
+    /// roots move the trailer past property pairs, the optional command bar
+    /// and child pairs, then insert the declared optional blocks inside it.
+    pub fn measured_slot(index: usize, trailer: usize, blocks: usize) -> Option<usize> {
+        const PROBE_TRAILER: usize = 26;
+        const FIRST_AFTER_BLOCKS: usize = 3;
+        if index < Self::COUNT_SLOT {
+            return Some(index);
+        }
+        let relative = index.checked_sub(PROBE_TRAILER)?;
+        (relative >= FIRST_AFTER_BLOCKS).then_some(())?;
+        trailer.checked_add(blocks)?.checked_add(relative)
+    }
+
     pub const COUNT_SLOT: usize = 18;
     pub const FIRST_ENTRY_SLOT: usize = 19;
     /// Root revision 59 reads AutoFillCheck from the property bag.

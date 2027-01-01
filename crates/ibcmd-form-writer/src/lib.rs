@@ -9700,6 +9700,17 @@ fn validate_form_document_with(
     use form::load_8_5_1::extra_period_scalar;
     use ibcmd_format_schema::form_v85_slots as sweep;
 
+    let validate_representable = || -> Result<()> {
+        anyhow::ensure!(
+            full_writer,
+            "Form overlay does not support RepresentableDocumentField"
+        );
+        anyhow::ensure!(
+            form::load_8_5_1::is_xml_2_22_form(xml),
+            "RepresentableDocumentField requires XML 2.22"
+        );
+        Ok(())
+    };
     let mut reader = quick_xml::NsReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut root_seen = false;
@@ -9712,10 +9723,8 @@ fn validate_form_document_with(
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
-                if local == FormFieldSchema::REPRESENTABLE
-                    && (!full_writer || !form::load_8_5_1::is_xml_2_22_form(xml))
-                {
-                    anyhow::bail!("RepresentableDocumentField requires XML 2.22");
+                if local == FormFieldSchema::REPRESENTABLE {
+                    validate_representable()?;
                 }
                 // Resolve after the event so declarations on this element and all
                 // ancestor rebindings participate in PeriodField admission.
@@ -9832,10 +9841,8 @@ fn validate_form_document_with(
             }
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
-                if local == FormFieldSchema::REPRESENTABLE
-                    && (!full_writer || !form::load_8_5_1::is_xml_2_22_form(xml))
-                {
-                    anyhow::bail!("RepresentableDocumentField requires XML 2.22");
+                if local == FormFieldSchema::REPRESENTABLE {
+                    validate_representable()?;
                 }
                 // Resolve after the event so declarations on this element and all
                 // ancestor rebindings participate in PeriodField admission.
