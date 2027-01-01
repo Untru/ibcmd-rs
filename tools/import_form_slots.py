@@ -1,6 +1,8 @@
-"""Reduce the isolated 8.3.27.2214 contrasts to portable managed-form data.
+"""Reduce the isolated contrasts to portable managed-form data.
 
-Usage: python3 tools/import_form_slots.py /path/to/slotmap.csv
+Usage: python3 tools/import_form_slots.py /path/to/slotmap.csv [--build 8.5.1.1621]
+Import in build order. Later files contain replacements and explicit null
+removals relative to the previous sweep.
 
 Keys are control and property XML tags. Paths are zero-based and relative to
 the measured record (including its count cells). A bag_key selects a typed
@@ -9,16 +11,39 @@ Only explicit enumeration/boolean witnesses supply codes. A pair can locate
 a structured property, but its example is never part of the schema.
 """
 
+import argparse
 import csv
 import hashlib
 import json
 import re
-import sys
 from collections import defaultdict
 from pathlib import Path
 
-BUILD = "8.3.27.2214"
-OUTPUT = Path(__file__).resolve().parents[1] / "crates/ibcmd-schema/data" / f"form-oracle-slots-{BUILD}.json"
+BUILDS = {
+    "8.3.27.2214": ("2.20", 4241, 1446, None),
+    "8.5.1.1621": ("2.21", 4777, 1581, "8.3.27.2214"),
+    "8.5.4.2145": ("2.22", 4779, 1583, "8.5.1.1621"),
+}
+
+
+def output(build):
+    return Path(__file__).resolve().parents[1] / "crates/ibcmd-schema/data" / f"form-oracle-slots-{build}.json"
+
+
+def previous_properties(build):
+    if build is None:
+        return {}
+    document = json.loads(output(build).read_text(encoding="utf-8"))
+    if document["build"] != build or document.get("base") != BUILDS[build][3]:
+        raise ValueError("inconsistent form slot base")
+    properties = previous_properties(document.get("base"))
+    for tag, entries in document["controls"].items():
+        for name, spec in entries.items():
+            if spec is None:
+                del properties[tag, name]
+            else:
+                properties[tag, name] = spec
+    return properties
 
 
 def code(token, keyed):
@@ -77,41 +102,57 @@ def property_spec(rows):
             if native and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", native):
                 raise ValueError("unexpected replacement")
             spec.setdefault("replacement", {})[xml] = native or None
+        elif row["verdict"] == "omitted, default not in the model":
+            if row["native_value"] or row["whole_tree_equal"] != "1":
+                raise ValueError("unverified omission")
+            spec.setdefault("replacement", {})[xml] = None
     return spec
 
 
-def generate(source):
+def generate(source, build="8.3.27.2214"):
+    dialect, witnesses, count, base = BUILDS[build]
     grouped = defaultdict(list)
     with source.open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream, delimiter=";"):
             if row["pairing"] != "matched":
                 continue
             key = row["element"], row["property"]
-            if key == ("InputField", "MultipleValuesPicture"):
-                continue  # Neither picture changed the control.
+            if row["logical_paths"] == "unresolved":
+                continue  # No isolated storage coordinate in this sweep.
             if not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", tag) for tag in key):
                 raise ValueError("invalid XML tag")
             grouped[key].append(row)
-    if sum(map(len, grouped.values())) != 4241:
-        raise ValueError(f"expected the complete {BUILD} sweep")
+    if sum(map(len, grouped.values())) != witnesses or len(grouped) != count:
+        raise ValueError(f"expected the complete {build} sweep")
+    previous = previous_properties(base)
     controls = defaultdict(list)
-    for (control, tag), rows in sorted(grouped.items()):
-        spec = json.dumps(property_spec(rows), separators=(",", ":"), sort_keys=True)
+    for control, tag in sorted(grouped.keys() | previous.keys()):
+        key = control, tag
+        value = property_spec(grouped[key]) if key in grouped else None
+        if value == previous.get(key):
+            continue
+        spec = json.dumps(value, separators=(",", ":"), sort_keys=True)
         controls[control].append(f'  "{tag}":{spec}')
     blocks = [f' "{tag}":{{\n' + ",\n".join(props) + "\n }" for tag, props in controls.items()]
     metadata = {
         "schemaVersion": 1,
         "source": {
             "product": "1C:Enterprise",
-            "release": BUILD,
-            "derivation": "Isolated synthetic XML 2.20 form contrasts against native storage and export",
+            "release": build,
+            "derivation": f"Isolated synthetic XML {dialect} form contrasts against native storage and export",
             "inputSha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         },
-        "build": BUILD,
+        "build": build,
     }
+    if base:
+        metadata["base"] = base
     header = json.dumps(metadata, separators=(",", ":"))
     return header[:-1] + ',"controls":{\n' + ",\n".join(blocks) + "\n}}\n"
 
 
 if __name__ == "__main__":
-    OUTPUT.write_text(generate(Path(sys.argv[1])), encoding="utf-8", newline="\n")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--build", choices=BUILDS, default="8.3.27.2214")
+    args = parser.parse_args()
+    output(args.build).write_text(generate(args.source, args.build), encoding="utf-8", newline="\n")

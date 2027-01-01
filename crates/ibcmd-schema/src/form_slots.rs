@@ -1,4 +1,4 @@
-//! Isolated 8.3.27.2214 managed-form contrasts (tools/import_form_slots.py).
+//! Isolated 8.3.27 and 8.5 managed-form contrasts (tools/import_form_slots.py).
 //! Coordinates describe the unshifted record. Consumers must first recognize
 //! the layout and account for counted or conditional members.
 
@@ -7,10 +7,11 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Property {
     pub slot_access: Vec<Vec<usize>>,
     pub bag_key: Option<usize>,
+    pub number_probe: Option<String>,
     pub default_xml: Option<String>,
     #[serde(default)]
     pub control_wire: Vec<String>,
@@ -53,6 +54,11 @@ impl Property {
         }
         match self.slot_access.as_slice() {
             [path] => Some(path),
+            [space, payload, mirror] => {
+                let parent = space.strip_suffix(&[1])?;
+                (payload.strip_suffix(&[2, 0])? == parent && mirror.strip_suffix(&[3])? == parent)
+                    .then_some(parent)
+            }
             [space, payload] => {
                 let parent = space.strip_suffix(&[1])?;
                 (payload.strip_suffix(&[2, 0])? == parent).then_some(parent)
@@ -65,7 +71,7 @@ impl Property {
 #[derive(Deserialize)]
 struct Oracle {
     build: String,
-    controls: BTreeMap<String, BTreeMap<String, Property>>,
+    controls: Controls,
 }
 
 fn oracle() -> &'static Oracle {
@@ -77,6 +83,75 @@ fn oracle() -> &'static Oracle {
         assert_eq!(data.build, "8.3.27.2214");
         data
     })
+}
+
+/// A sweep contains only isolated properties, including explicit removals
+/// when a later measurement could no longer separate two changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Build {
+    V827,
+    V851,
+    V854,
+}
+
+type Controls = BTreeMap<String, BTreeMap<String, Property>>;
+
+#[derive(Deserialize)]
+struct Delta {
+    build: String,
+    base: String,
+    controls: BTreeMap<String, BTreeMap<String, Option<Property>>>,
+}
+
+impl Build {
+    fn oracle(self) -> &'static Oracle {
+        static FIRST: OnceLock<Oracle> = OnceLock::new();
+        static SECOND: OnceLock<Oracle> = OnceLock::new();
+        let (cache, previous, build, json) = match self {
+            Self::V827 => return oracle(),
+            Self::V851 => (
+                &FIRST,
+                Self::V827,
+                "8.5.1.1621",
+                include_str!("../data/form-oracle-slots-8.5.1.1621.json"),
+            ),
+            Self::V854 => (
+                &SECOND,
+                Self::V851,
+                "8.5.4.2145",
+                include_str!("../data/form-oracle-slots-8.5.4.2145.json"),
+            ),
+        };
+        cache.get_or_init(|| {
+            let delta: Delta = serde_json::from_str(json).expect("generated form slot delta");
+            let base = previous.oracle();
+            assert_eq!(delta.build, build);
+            assert_eq!(delta.base, base.build);
+            let mut controls = base.controls.clone();
+            for (tag, changes) in delta.controls {
+                let entries = controls.entry(tag).or_default();
+                for (name, change) in changes {
+                    if let Some(spec) = change {
+                        entries.insert(name, spec);
+                    } else {
+                        assert!(entries.remove(&name).is_some());
+                    }
+                }
+            }
+            Oracle {
+                build: delta.build,
+                controls,
+            }
+        })
+    }
+
+    pub fn controls(self) -> &'static Controls {
+        &self.oracle().controls
+    }
+
+    pub fn property(self, tag: &str, name: &str) -> Option<&'static Property> {
+        self.controls().get(tag)?.get(name)
+    }
 }
 
 /// Native import normalizes deprecated spellings. A lost variant
@@ -141,7 +216,7 @@ pub fn needs_layout_check(tag: &str) -> bool {
 }
 
 pub fn property(tag: &str, name: &str) -> Option<&'static Property> {
-    oracle().controls.get(tag)?.get(name)
+    Build::V827.property(tag, name)
 }
 
 /// Properties still constant in the base record templates. The original

@@ -509,6 +509,7 @@ fn bound_group_header_and_period_footer_use_the_declared_attribute() -> Result<(
         let spec = form_slots::Property {
             slot_access: vec![path.to_vec()],
             bag_key: None,
+            number_probe: None,
             default_xml: None,
             control_wire: Vec::new(),
             wire_mappings: BTreeMap::from([("Rows".to_owned(), vec!["{1,{1}}".to_owned()])]),
