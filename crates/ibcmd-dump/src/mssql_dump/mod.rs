@@ -1149,6 +1149,8 @@ struct MssqlDumpRowManifest {
     omission_identity: Option<String>,
     #[serde(skip)]
     omission_failure: Option<String>,
+    #[serde(skip)]
+    warning_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<&'static str>,
 }
@@ -2125,9 +2127,7 @@ fn dump_config_inner(
         warnings.extend(dumped.rows.iter().filter_map(|row| {
             let code = row.warning?;
             let detail = match code {
-                UNRESOLVED_PARENT_LIST => {
-                    "ParentConfigurations.bin saved, supplier files could not be matched"
-                }
+                UNRESOLVED_PARENT_LIST => row.warning_detail.as_deref().unwrap_or(code),
                 UNRESOLVED_PARENT_BODY => "vendor .cf has no unique supplier name",
                 _ => "no source file written",
             };
@@ -3506,13 +3506,13 @@ fn export_direct_storage_rows_to_source(
             if entry.outputs.is_empty() {
                 entry.no_file_kind = no_file_kind.or(service);
             }
-            if let Some(code) = row.and_then(|row| row.warning) {
+            if let Some(row) = row
+                && let Some(code) = row.warning
+            {
                 entry.disposition = StorageExportDisposition::Opaque;
                 entry.warning = Some(code);
-                entry.message = Some(format!(
-                    "ParentConfigurations.bin saved, vendor .cf files skipped: supplier names or stored IDs could not be matched uniquely [id={}]",
-                    record.logical_name
-                ));
+                let detail = row.warning_detail.as_deref().unwrap_or(code);
+                entry.message = Some(format!("{detail} [id={}]", record.logical_name));
             }
             entries.push(entry);
         }
@@ -8301,6 +8301,10 @@ fn dump_table_row_bytes(
         None
     };
 
+    let warning_detail = static_source_asset.and_then(|asset| match &asset.kind {
+        SourceAssetKind::UnresolvedParentList(detail) => Some(detail.clone()),
+        _ => None,
+    });
     Ok(DumpedRow {
         manifest: MssqlDumpRowManifest {
             file_name: file_name.to_string(),
@@ -8316,9 +8320,8 @@ fn dump_table_row_bytes(
             no_file_kind,
             omission_identity: None,
             omission_failure: None,
-            warning: static_source_asset
-                .filter(|asset| matches!(asset.kind, SourceAssetKind::UnresolvedParentList))
-                .map(|_| UNRESOLVED_PARENT_LIST),
+            warning: warning_detail.as_ref().map(|_| UNRESOLVED_PARENT_LIST),
+            warning_detail,
         },
         binary_bytes: bytes.len(),
         inflated_rows,

@@ -796,7 +796,7 @@ pub(crate) enum SourceAssetKind {
     /// deflated once more than the storage layer's own deflate.
     ParentConfigurationFile,
     /// Preserve the list itself when it cannot name all stored files.
-    UnresolvedParentList,
+    UnresolvedParentList(String),
     PredefinedData {
         model: PredefinedDataSourceModel,
         /// The metadata object that owns the body. A chart of accounts names
@@ -1538,10 +1538,26 @@ pub(super) fn insert_parent_configuration_assets(
             };
             vec![(body.to_string(), name)]
         } else if ibcmd_schema::configuration_root::has_multiple_suppliers(&fields) {
-            let Some(bodies) = parent_configuration_bodies(text, file_names, metadata) else {
-                list.kind = SourceAssetKind::UnresolvedParentList;
+            let Some(mut bodies) = parent_configuration_bodies(text, metadata) else {
+                list.kind = SourceAssetKind::UnresolvedParentList(
+                    "ParentConfigurations.bin saved, supplier names or IDs could not be matched uniquely".to_owned(),
+                );
                 continue;
             };
+            let mut missing = Vec::new();
+            bodies.retain(|(key, name)| {
+                let stored = file_names.contains(key.as_str());
+                if !stored {
+                    missing.push(format!("{name}.cf ({key})"));
+                }
+                stored
+            });
+            if !missing.is_empty() {
+                list.kind = SourceAssetKind::UnresolvedParentList(format!(
+                    "ParentConfigurations.bin saved, missing stored supplier bodies: {}",
+                    missing.join(", ")
+                ));
+            }
             bodies
         } else {
             continue;
@@ -1561,7 +1577,6 @@ pub(super) fn insert_parent_configuration_assets(
 
 fn parent_configuration_bodies(
     text: &str,
-    file_names: &BTreeSet<&str>,
     metadata: &[MetadataTextRow],
 ) -> Option<Vec<(String, String)>> {
     let suppliers = multiple_parent_configurations(text)?;
@@ -1572,13 +1587,12 @@ fn parent_configuration_bodies(
     if roots.next().is_some() {
         return None;
     }
-    suppliers
-        .into_iter()
-        .map(|(id, name)| {
-            let key = format!("{root}.{id}");
-            file_names.contains(key.as_str()).then_some((key, name))
-        })
-        .collect()
+    Some(
+        suppliers
+            .into_iter()
+            .map(|(id, name)| (format!("{root}.{id}"), name))
+            .collect(),
+    )
 }
 
 /// A complete distribution record with a unique, portable filename per ID.
@@ -3394,7 +3408,7 @@ fn write_source_asset_inner(
                 .write(&path, cf)
                 .with_context(|| format!("failed to write {}", path.display()))?;
         }
-        SourceAssetKind::InflatedBinary | SourceAssetKind::UnresolvedParentList => {
+        SourceAssetKind::InflatedBinary | SourceAssetKind::UnresolvedParentList(_) => {
             let inflated = inflate_raw_deflate(bytes).with_context(|| {
                 format!(
                     "failed to inflate source asset {}",

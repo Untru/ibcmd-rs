@@ -703,12 +703,20 @@ fn dynamic_aliases_are_counted_without_rendering_a_second_generation() {
 }
 
 fn vendor_archive(second_name: &str, items: &str) -> Vec<u8> {
+    vendor_archive_with_bodies(
+        second_name,
+        items,
+        &[(NEXT_VERSION, "second body"), (FIRST_VERSION, "first body")],
+    )
+}
+
+fn vendor_archive_with_bodies(second_name: &str, items: &str, bodies: &[(&str, &str)]) -> Vec<u8> {
     let mut entries = vec![configuration("Demo")];
     let list = format!(
         r#"{{6,0,2,{FIRST_VERSION},0,{CONFIG},"1","A, Inc.","First",1,{items},{NEXT_VERSION},0,{CONFIG},"2","B","{second_name}",0,0,0,0,1,0,0,0,1,0,1,0,1,1,1,1}}"#
     );
     entries.push(packed("00000000-0000-0000-0000-000000000002.4", &list));
-    for (id, content) in [(NEXT_VERSION, "second body"), (FIRST_VERSION, "first body")] {
+    for &(id, content) in bodies {
         let inner = packed(id, content).data.unwrap();
         let outer = encode_payload(
             PayloadEncoding::RawDeflate,
@@ -779,6 +787,43 @@ fn exported_suppliers_round_trip_through_base_free_import() {
         fs::read(tree.join(list)).unwrap(),
         fs::read(second.join(list)).unwrap()
     );
+}
+
+#[test]
+fn an_absent_supplier_body_does_not_hide_the_available_supplier() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("partial.cf");
+    let tree = temp.0.join("tree");
+    fs::write(
+        &input,
+        vendor_archive_with_bodies(
+            "Second",
+            &format!("1,-1,{CONFIG},{CONFIG}"),
+            &[(FIRST_VERSION, "first body")],
+        ),
+    )
+    .unwrap();
+    let report = success(run(&input, &tree, "2.20", &[]));
+    let rows = report["export"]["storage"]["entries"].as_array().unwrap();
+    assert_eq!(rows[1]["warning"], "unresolved_parent_configurations");
+    let message = rows[1]["message"].as_str().unwrap();
+    assert!(
+        message.contains(NEXT_VERSION) && message.contains("Second"),
+        "{message}"
+    );
+    assert!(!message.contains("First"), "{message}");
+    assert_eq!(rows[2]["disposition"], "supported");
+    assert_eq!(
+        fs::read(tree.join("Ext/ParentConfigurations/First.cf")).unwrap(),
+        b"first body"
+    );
+    assert!(!tree.join("Ext/ParentConfigurations/Second.cf").exists());
+    let before = common::files(&tree);
+    refused(
+        run(&input, &tree, "2.20", &["--overwrite", "--fail-on-opaque"]),
+        "00000000-0000-0000-0000-000000000002.4",
+    );
+    assert_eq!(common::files(&tree), before);
 }
 
 #[test]

@@ -18,7 +18,7 @@ pub fn has_multiple_suppliers(fields: &[&str]) -> bool {
 /// Each supplier header ends with the number of four-field item bindings
 /// (EDT DistributionSupport, see the parent_distribution reader). Only
 /// accept consecutive complete records. Do not search opaque data for IDs.
-/// The caller must also match every supplier ID to a stored configuration.
+/// The caller must match each exported body to its supplier ID.
 pub fn distribution_suppliers<'a>(fields: &[&'a str]) -> Option<Vec<(&'a str, &'a str)>> {
     let ["6", "0" | "1", count, remaining @ ..] = fields else {
         return None;
