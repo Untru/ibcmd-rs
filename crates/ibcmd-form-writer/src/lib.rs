@@ -4326,6 +4326,7 @@ pub(crate) fn commands_keep_one_slot(form_xml: &[u8], adopted: bool) -> bool {
 /// the stored bag. A catalog's optional storage keys are recovered separately.
 #[derive(Default)]
 pub(crate) struct RootPatchDefaults {
+    new_2_20: bool,
     adopted_form: bool,
     one_slot_commands: bool,
     anonymous_skeleton_services: bool,
@@ -4370,6 +4371,15 @@ impl std::fmt::Display for LegacyFormRoot {
 impl std::error::Error for LegacyFormRoot {}
 
 impl RootPatchDefaults {
+    // A stored empty bag is evidence too. Only a fresh ordinary import
+    // derives missing members from handlers, exclusions and standard commands.
+    fn for_new_form(form_xml: &[u8]) -> Self {
+        Self {
+            new_2_20: form::load_8_5_1::form_root_declares_version(form_xml, "2.20"),
+            ..Self::default()
+        }
+    }
+
     fn for_adopted_form() -> Self {
         Self {
             adopted_form: true,
@@ -4636,13 +4646,16 @@ fn native_root_property_bag(
     let mut bag: Vec<(&'static str, String)> = Vec::new();
     const CATALOG_OBJECT: &str = "cfg:CatalogObject";
     const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
+    let write_defaults = defaults.new_2_20
+        && !main_attribute_class.is_empty()
+        && (!properties.events.is_empty() || !properties.command_set_excluded_commands.is_empty());
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
     defaults.validate_native_destination(properties, main_attribute_class)?;
     match main_attribute_class {
         "cfg:DynamicList" => {
             if let Some(group) = properties.group_list.as_deref() {
                 bag.push(("1", format!("{{\"N\",{}}}", item_id(Some(group))?)));
-            } else if defaults.empty_group_list {
+            } else if defaults.empty_group_list || write_defaults {
                 bag.push((
                     FormRootItemReferenceSchema::GROUP_LIST_KEY,
                     EMPTY_GROUP_LIST.to_owned(),
@@ -4685,7 +4698,7 @@ fn native_root_property_bag(
                 }
                 bag.push(("0", folders.storage()));
             }
-            if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT {
+            if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT || write_defaults {
                 bag.extend(
                     CATALOG_STORAGE_DEFAULTS
                         .into_iter()
@@ -4713,7 +4726,16 @@ fn native_root_property_bag(
         | "cfg:BusinessProcessObject"
         | "cfg:ChartOfAccountsObject"
         | "cfg:ChartOfCalculationTypesObject" => {
-            bag.push(("24", "{\"B\",0}".to_string()));
+            // Both the short and complete stored sets have fixed values.
+            // validate_destination checked the entire set before this point.
+            if write_defaults || defaults.stored_keys.len() == CATALOG_STORAGE_DEFAULTS.len() {
+                bag.extend(CATALOG_STORAGE_DEFAULTS.map(|(key, value)| (key, value.to_owned())));
+            } else {
+                bag.push((
+                    FormRootPropertyBagSchema::AUTO_FILL_CHECK_KEY,
+                    r#"{"B",0}"#.to_owned(),
+                ));
+            }
         }
         // A report form's bag carries stored keys nothing in Form.xml decides
         // -- the default forms, the variant name, a settings value, the
@@ -4724,6 +4746,7 @@ fn native_root_property_bag(
         // 21, `CustomSettingsFolder` 23 as an item id, `ReportResultViewMode`
         // 27 and `ViewModeApplicationOnSetReportResult` 29.
         "cfg:ReportObject" => {
+            let write_references = write_defaults && properties.report_form_type.is_some();
             let scalar = |name: &str| properties.root_scalars.get(name).map(|value| value.trim());
             let attribute_ref = |name: &str| -> Result<String> {
                 // A bare number is the id of an attribute the form no longer
@@ -4767,12 +4790,12 @@ fn native_root_property_bag(
                 if let Some(name) = scalar(property) {
                     return attribute_ref(name).map(Some);
                 }
-                // The exporter omits the measured empty reference. Retain it
-                // only when the stored form actually carried that sentinel.
-                Ok(defaults
-                    .empty_report_references
-                    .contains(key)
-                    .then(empty_report_reference))
+                // The empty reference is invisible on export. Preserve its
+                // presence on patches and initialize it on fresh reports.
+                Ok(
+                    (write_references || defaults.empty_report_references.contains(key))
+                        .then(empty_report_reference),
+                )
             };
             for (tag, key) in [
                 ("ReportResult", FormRootPropertyBagSchema::REPORT_RESULT_KEY),
@@ -4810,7 +4833,7 @@ fn native_root_property_bag(
                     FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY,
                     format!("{{\"N\",{}}}", item_id(Some(name))?),
                 ));
-            } else if defaults.empty_custom_settings_folder {
+            } else if defaults.empty_custom_settings_folder || write_references {
                 // The native source omits the property's measured zero item
                 // reference; a no-op patch must not drop it from the bag.
                 bag.push((
@@ -5119,8 +5142,8 @@ fn form_slots_for_table_bag(item: &FormXmlChildItem) -> impl Iterator<Item = Str
 /// Measured over all 10 738 tables of ERP УХ that split: every key that is not
 /// a constant carries one XML property, and each maps every spelling and its
 /// absence to exactly one stored value. A table bound to a dynamic list
-/// carries the whole set; one bound to anything else carries key 13 when it
-/// names a `<RowFilter>`, and key 19.
+/// carries the list settings. On a new ordinary table the empty picture
+/// path depends on handlers, exclusions and standard commands.
 fn native_table_property_bag(
     item: &FormXmlChildItem,
     items: &BTreeMap<String, NativeItemTarget>,
@@ -5149,9 +5172,9 @@ fn native_table_property_bag(
     // bound to a list the base configuration's form declares, which the
     // extension's Form.xml does not (the export prints them for dynamic
     // lists alone).
-    let bound_to_list = items
-        .get(&item.name)
-        .is_some_and(|target| target.dynamic_list);
+    let target = items.get(&item.name);
+    let bound_to_list = target.is_some_and(|target| target.dynamic_list);
+    let table_defaults = target.and_then(|target| target.fresh_table_defaults);
     let dynamic_list = bound_to_list
         || item.auto_refresh_period.is_some()
         || ["AutoRefresh", "UpdateOnDataChange"]
@@ -5229,6 +5252,14 @@ fn native_table_property_bag(
             "14",
             format!("{{\"#\",eac7bfa0-10b4-4369-996c-d258871ad519,{update}}}"),
         ));
+        // A bound list can store three defaults alongside the explicit
+        // TopLevelParent. The two undefined members have distinct keys.
+        let write_defaults = table_defaults == Some(true)
+            && bound_to_list
+            && item.top_level_parent_nil == Some(true);
+        if write_defaults {
+            bag.push((TableBagKey::TopLevelParent.key(), r#"{"U"}"#.to_owned()));
+        }
         if let Some(name) = item.user_settings_group.as_deref() {
             let group = match items.get(name) {
                 Some(target) => target.id.clone(),
@@ -5242,7 +5273,21 @@ fn native_table_property_bag(
                     }
                 },
             };
-            bag.push(("16", format!("{{\"N\",{group}}}")));
+            bag.push((
+                TableBagKey::UserSettingsGroup.key(),
+                format!("{{\"N\",{group}}}"),
+            ));
+        } else if write_defaults {
+            bag.push((
+                TableBagKey::UserSettingsGroup.key(),
+                EMPTY_GROUP_LIST.to_owned(),
+            ));
+        }
+        if write_defaults {
+            bag.push((
+                TableBagKey::PicturePathString.key(),
+                r#"{"S",""}"#.to_owned(),
+            ));
         }
         bag.push(("20", flag("AllowGettingCurrentRowURL", true)));
         // Outside a dynamic list the platform also writes isolated keys
@@ -5317,7 +5362,29 @@ fn native_table_property_bag(
                 flag("AllowGettingCurrentRowURL", true),
             ));
         } else {
-            bag.push(("19", "{\"S\",\"\"}".to_string()));
+            // An explicit settings presentation on a nested path omits
+            // the string even with handlers. On a direct value table an
+            // active standard command still materializes it.
+            let settings = scalar("ViewMode").is_some()
+                || scalar("SettingsNamedItemDetailedRepresentation").is_some();
+            let omit_picture = match table_defaults {
+                Some(true) => {
+                    settings && item.data_path.as_deref().is_some_and(|p| p.contains('.'))
+                }
+                Some(false) => {
+                    settings
+                        || bag
+                            .iter()
+                            .all(|(key, _)| *key == TableBagKey::RowFilter.key())
+                }
+                None => false,
+            };
+            if !omit_picture {
+                bag.push((
+                    TableBagKey::PicturePathString.key(),
+                    r#"{"S",""}"#.to_owned(),
+                ));
+            }
         }
     }
     Ok(bag)
@@ -5536,6 +5603,15 @@ fn native_container_payload(
     }
 }
 
+fn form_standard_command_name(path: &str) -> Option<&str> {
+    path.strip_prefix("Form.StandardCommand.")
+}
+
+fn item_standard_command(path: &str) -> Option<(&str, &str)> {
+    path.strip_prefix("Form.Item.")?
+        .rsplit_once(".StandardCommand.")
+}
+
 /// What a `<Button>` stores for its `<CommandName>`.
 ///
 /// Always `{<target>,<uuid>}`: the target is 0 for a form standard command
@@ -5560,7 +5636,7 @@ fn native_button_command(
             .ok_or_else(|| anyhow!("a button runs {path}, which the form does not declare"))?;
         return Ok(format!("{{{id},{}}}", native::FORM_COMMAND_NAMESPACE_UUID));
     }
-    if let Some(name) = path.strip_prefix("Form.StandardCommand.") {
+    if let Some(name) = form_standard_command_name(path) {
         let uuid = if main_attribute_class == "cfg:DynamicList" && name == "Delete" {
             // The form itself is filed under the empty name, which no item takes.
             native::dynamic_list_delete_command_uuid(
@@ -5574,9 +5650,7 @@ fn native_button_command(
         .ok_or_else(|| anyhow!("no measured uuid for {path} on {main_attribute_class}"))?;
         return Ok(format!("{{0,{uuid}}}"));
     }
-    if let Some(rest) = path.strip_prefix("Form.Item.")
-        && let Some((target, name)) = rest.rsplit_once(".StandardCommand.")
-    {
+    if let Some((target, name)) = item_standard_command(path) {
         let target = items
             .get(target)
             .ok_or_else(|| anyhow!("a button runs {path}, whose item the form does not declare"))?;
@@ -5621,10 +5695,13 @@ fn native_button_command(
     Ok(format!("{{0,{uuid}}}"))
 }
 
-/// What a standard command needs to know about the item it acts on.
+/// Binding and storage context for a named item and its standard commands.
 struct NativeItemTarget {
     tag: String,
     id: String,
+    /// Only a fresh 2.20 table derives storage defaults from its handlers,
+    /// excluded commands and buttons that run a standard command on it.
+    fresh_table_defaults: Option<bool>,
     /// Whether the item is bound to an attribute of type `cfg:DynamicList`,
     /// which is what tells two uuids of the same command name apart.
     dynamic_list: bool,
@@ -5632,6 +5709,35 @@ struct NativeItemTarget {
     main_table_kind: Option<String>,
     /// The item's own `<DataPath>`, which splits `Ungroup` and `Choose`.
     data_path: Option<String>,
+}
+
+/// Resolve commands after visiting the entire tree, since a button may
+/// precede its target. Return whether the main list needs a GroupList
+/// reference. Form handlers alone do not populate the table's defaults.
+fn resolve_new_table_defaults(
+    items: &mut BTreeMap<String, NativeItemTarget>,
+    bindings: &FormXmlBodyProperties,
+    command_targets: &BTreeSet<&str>,
+    form_standard_command: bool,
+) -> bool {
+    let main = bindings
+        .attributes
+        .iter()
+        .find(|attr| attr.main_attribute == Some(true));
+    let mut group_list = form_standard_command;
+    for (name, item) in items {
+        let Some(active) = &mut item.fresh_table_defaults else {
+            continue;
+        };
+        *active |= command_targets.contains(name.as_str());
+        if item.dynamic_list
+            && main.is_some_and(|attr| item.data_path.as_deref() == Some(attr.name.as_str()))
+        {
+            group_list |= *active;
+            *active |= form_standard_command || !bindings.command_set_excluded_commands.is_empty();
+        }
+    }
+    group_list
 }
 
 /// `<ToolTipRepresentation>` as every record writer spells it.
@@ -8316,7 +8422,7 @@ fn format_native_form_body_with_bindings(
     module_text: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
-    defaults: RootPatchDefaults,
+    mut defaults: RootPatchDefaults,
 ) -> Result<String> {
     let blockers = native_form_body_blockers(properties);
     if !blockers.is_empty() {
@@ -8461,6 +8567,8 @@ fn format_native_form_body_with_bindings(
     // target, and the class of the form's main attribute, which tells two
     // uuids of the same command name apart.
     let mut items = BTreeMap::new();
+    let mut command_targets = BTreeSet::new();
+    let mut form_standard_command = false;
     let mut stack = bindings
         .child_items
         .iter()
@@ -8472,6 +8580,16 @@ fn format_native_form_body_with_bindings(
         )
         .collect::<Vec<_>>();
     while let Some(item) = stack.pop() {
+        if defaults.new_2_20
+            && ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&item.tag)
+            && let Some(path) = item.command_name.as_deref()
+        {
+            if let Some((target, _)) = item_standard_command(path) {
+                command_targets.insert(target);
+            } else if form_standard_command_name(path).is_some() {
+                form_standard_command = true;
+            }
+        }
         // Only an item bound to the list itself shows it: a table on
         // `<list>.SettingsComposer.Settings.Filter` is a plain table (its
         // `Delete` stores the plain `8d772f97-…`), and so is a column.
@@ -8492,12 +8610,22 @@ fn format_native_form_body_with_bindings(
             NativeItemTarget {
                 tag: item.tag.clone(),
                 id: item.id.clone(),
+                fresh_table_defaults: (defaults.new_2_20 && item.tag == FormTableSchema::XML_TAG)
+                    .then_some(!item.events.is_empty() || !item.excluded_commands.is_empty()),
                 dynamic_list: list.is_some(),
                 main_table_kind,
                 data_path: item.data_path.clone(),
             },
         );
         stack.extend(item.child_items.iter());
+    }
+    if defaults.new_2_20 {
+        defaults.empty_group_list = resolve_new_table_defaults(
+            &mut items,
+            bindings,
+            &command_targets,
+            form_standard_command,
+        );
     }
     let main_attribute_class = declared_class;
     // The form's own standard commands ask for its list's main table too.
@@ -8506,6 +8634,7 @@ fn format_native_form_body_with_bindings(
         NativeItemTarget {
             tag: "Form".to_string(),
             id: "0".to_string(),
+            fresh_table_defaults: None,
             dynamic_list: main_attribute_class
                 == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE,
             main_table_kind: form_main_table_kind(bindings),
@@ -27392,7 +27521,7 @@ pub fn compile_native_form_body_through(
         module_text,
         source,
         items_root,
-        RootPatchDefaults::default().with_command_slots(form_xml, false),
+        RootPatchDefaults::for_new_form(form_xml).with_command_slots(form_xml, false),
     )
 }
 
@@ -27496,6 +27625,7 @@ pub fn pack_native_form_body_blob_options(
         Some(base) => {
             RootPatchDefaults::read_base(base, form::load_8_5_1::is_xml_2_22_form(form_xml))?
         }
+        None if !adopted => RootPatchDefaults::for_new_form(form_xml),
         None => RootPatchDefaults::default(),
     };
     // Admit the destination before any unrelated compilation error could
@@ -29436,6 +29566,10 @@ mod tests {
         assert!(!Schema::admits_stored_patch_keys(&["0", "1"]));
         assert!(!Schema::admits_stored_patch_keys(&["2", "24"]));
         assert!(!Schema::admits_stored_patch_keys(&["24", "24"]));
+        assert!(!Schema::admits_stored_keys_for_class(
+            "cfg:TaskObject",
+            &["24", "25"]
+        ));
         assert!(!Schema::admits_stored_keys_for_class(
             "cfg:CatalogObject",
             &["1"]

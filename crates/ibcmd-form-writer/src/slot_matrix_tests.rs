@@ -42,6 +42,208 @@ fn table_services() -> String {
     )
 }
 
+fn dynamic_list_form(root: &str, children: &str) -> String {
+    let head = FORM.replace(
+        "version=",
+        r#"xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" version="#,
+    );
+    format!(
+        r#"{head}{root}{BAR}{children}<Attributes><Attribute name="Rows" id="1">
+        <Type><v8:Type>cfg:DynamicList</v8:Type></Type><MainAttribute>true</MainAttribute>
+        <Settings xsi:type="DynamicList"><ManualQuery>false</ManualQuery>
+        <DynamicDataRead>true</DynamicDataRead></Settings></Attribute></Attributes></Form>"#
+    )
+}
+
+#[test]
+fn new_list_root_materializes_the_empty_group_reference() -> Result<()> {
+    for trigger in [
+        r#"<Events><Event name="OnOpen">OpenForm</Event></Events>"#,
+        "<CommandSet><ExcludedCommand>CustomizeForm</ExcludedCommand></CommandSet>",
+    ] {
+        let xml = dynamic_list_form(trigger, "");
+        let packed = pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;
+        assert!(RootPatchDefaults::read_base(&packed.blob, false)?.empty_group_list);
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        let old_blob = deflate_raw(old.as_bytes())?;
+        let patched = pack_native_form_body_blob_for_patch(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            Some(&old_blob),
+        )?;
+        assert!(!RootPatchDefaults::read_base(&patched.blob, false)?.empty_group_list);
+        assert_eq!(
+            export(&parse_form_body_blob(&patched.blob)?)?,
+            export(&parse_form_body_blob(&packed.blob)?)?
+        );
+    }
+    let quiet = dynamic_list_form("", "");
+    let packed = pack_native_form_body_blob_through(quiet.as_bytes(), None, None, None)?;
+    assert!(!RootPatchDefaults::read_base(&packed.blob, false)?.empty_group_list);
+    Ok(())
+}
+
+#[test]
+fn list_table_stores_defaults_around_its_settings_group() -> Result<()> {
+    for (trigger, group, expected) in [
+        (
+            r#"<Events><Event name="OnActivateRow">Activate</Event></Events>"#,
+            "",
+            r#",15,{"U"},16,{"N",0},19,{"S",""},20,"#,
+        ),
+        (
+            "<CommandSet><ExcludedCommand>Copy</ExcludedCommand></CommandSet>",
+            "<UserSettingsGroup>Probe</UserSettingsGroup>",
+            r#",15,{"U"},16,{"N",1},19,{"S",""},20,"#,
+        ),
+    ] {
+        let children = format!(
+            r#"<ChildItems><Table name="Probe" id="1">{PATH}
+            <TopLevelParent xsi:nil="true"/>{group}{trigger}{}</Table></ChildItems>"#,
+            table_services()
+        );
+        let xml = dynamic_list_form("", &children);
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let parsed = parse_form_body_plain(&body)?;
+        let table = only_child(&parsed.layout)?;
+        assert!(table.contains(expected));
+        let blob = deflate_raw(body.as_bytes())?;
+        assert!(RootPatchDefaults::read_base(&blob, false)?.empty_group_list);
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        assert_eq!(export(&parsed)?, export(&parse_form_body_plain(&old)?)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn new_settings_tables_omit_the_empty_picture_string() -> Result<()> {
+    for property in [
+        "<ViewMode>All</ViewMode>",
+        "<SettingsNamedItemDetailedRepresentation>false</SettingsNamedItemDetailedRepresentation>",
+    ] {
+        let xml = format!(
+            r#"{FORM}{BAR}<ChildItems><Table name="Probe" id="1">{PATH}{property}{}
+            </Table></ChildItems>{ATTRS}</Form>"#,
+            table_services()
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        let current = parse_form_body_plain(&body)?;
+        let previous = parse_form_body_plain(&old)?;
+        let picture = r#",19,{"S",""},"#;
+        assert!(only_child(&previous.layout)?.contains(picture));
+        assert!(!only_child(&current.layout)?.contains(picture));
+        assert_eq!(export(&current)?, export(&previous)?);
+    }
+    Ok(())
+}
+
+fn standard_button(command: &str) -> String {
+    format!(
+        r#"<Button name="Run" id="91"><Type>UsualButton</Type>
+        <CommandName>{command}</CommandName><ExtendedTooltip name="RunTip" id="92"/></Button>"#
+    )
+}
+
+#[test]
+fn table_defaults_follow_the_standard_command_target() -> Result<()> {
+    let button = standard_button("Form.Item.Probe.StandardCommand.Add");
+    let filter = r#"<RowFilter xsi:nil="true"/>"#;
+    for (property, target, picture) in [
+        ("", "", false),
+        (filter, "", false),
+        (filter, button.as_str(), true),
+        ("<ViewMode>All</ViewMode>", button.as_str(), true),
+    ] {
+        let xml = format!(
+            r#"{FORM}{BAR}<ChildItems><Table name="Probe" id="1">{PATH}{property}{}
+            </Table>{target}</ChildItems>{ATTRS}</Form>"#,
+            table_services()
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        assert_eq!(body.contains(r#",19,{"S",""},"#), picture);
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        assert_eq!(
+            export(&parse_form_body_plain(&body)?)?,
+            export(&parse_form_body_plain(&old)?)?
+        );
+    }
+
+    let children = format!(
+        r#"<ChildItems>{}<Table name="Probe" id="1">{PATH}
+        <TopLevelParent xsi:nil="true"/>{}</Table></ChildItems>"#,
+        standard_button("Form.Item.Probe.StandardCommand.Create"),
+        table_services()
+    );
+    let xml = dynamic_list_form("", &children);
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+    assert!(body.contains(r#",15,{"U"},16,{"N",0},19,{"S",""},20,"#));
+    Ok(())
+}
+
+#[test]
+fn only_main_list_tables_share_form_standard_commands() -> Result<()> {
+    for (root, button, defaults) in [
+        (
+            "",
+            standard_button("Form.StandardCommand.CustomizeForm"),
+            true,
+        ),
+        (
+            "<CommandSet><ExcludedCommand>CustomizeForm</ExcludedCommand></CommandSet>",
+            String::new(),
+            true,
+        ),
+        (
+            r#"<Events><Event name="OnOpen">OpenForm</Event></Events>"#,
+            String::new(),
+            false,
+        ),
+    ] {
+        let children = format!(
+            r#"<ChildItems><Table name="Probe" id="1">{PATH}
+            <TopLevelParent xsi:nil="true"/>{}</Table>{button}</ChildItems>"#,
+            table_services()
+        );
+        let xml = dynamic_list_form(root, &children);
+        let other = xml.replace("<MainAttribute>true</MainAttribute>", "");
+        let stored = r#",15,{"U"},16,{"N",0},19,{"S",""},20,"#;
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        assert_eq!(body.contains(stored), defaults);
+        let blob = deflate_raw(body.as_bytes())?;
+        assert!(RootPatchDefaults::read_base(&blob, false)?.empty_group_list);
+        let secondary = compile_native_form_body_through(other.as_bytes(), None, None, None)?;
+        assert!(!secondary.contains(stored));
+    }
+    Ok(())
+}
+
 fn element(name: &str, value: &str) -> String {
     if let Some(attrs) = value.strip_prefix('@') {
         format!("<{name} {attrs}/>")

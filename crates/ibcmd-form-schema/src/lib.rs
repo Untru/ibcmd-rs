@@ -7576,7 +7576,9 @@ impl FormRootPropertyBagSchema {
             | "cfg:ExchangePlanObject"
             | "cfg:BusinessProcessObject"
             | "cfg:ChartOfAccountsObject"
-            | "cfg:ChartOfCalculationTypesObject" => exact(&[Self::AUTO_FILL_CHECK_KEY]),
+            | "cfg:ChartOfCalculationTypesObject" => {
+                exact(&[Self::AUTO_FILL_CHECK_KEY]) || exact(&Self::CATALOG_STORAGE_KEYS)
+            }
             Self::REPORT_OBJECT_TYPE => {
                 keys.contains(&Self::REPORT_FORM_TYPE_KEY)
                     && keys.iter().all(|key| {

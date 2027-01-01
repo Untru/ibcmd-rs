@@ -203,6 +203,95 @@ fn export_form(
         .ok_or_else(|| anyhow!("expected compiled form body to export cleanly"))
 }
 
+#[test]
+fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -> Result<()> {
+    use ibcmd_form_writer::{pack_native_form_body_blob_for_patch, parse_form_body_blob};
+
+    let type_id = "20000000-0000-4000-8000-000000000002";
+    for (class, properties, old_count, new_count) in [
+        (
+            "CatalogObject",
+            "<UseForFoldersAndItems>Items</UseForFoldersAndItems>",
+            1,
+            4,
+        ),
+        ("TaskObject", "", 1, 3),
+    ] {
+        let ty = format!("cfg:{class}.Probe");
+        let mut source = StubMetadataSource::default();
+        source.type_ids.insert(ty.clone(), type_id.into());
+        let types = BTreeMap::from([(type_id.to_string(), ty.clone())]);
+        let xml = format!(
+            r#"{FORM_HEADER}{properties}<Events><Event name="OnOpen">OpenForm</Event></Events>
+            <AutoCommandBar name="Bar" id="-1"/>
+            <Attributes><Attribute name="Object" id="1"><Type><v8:Type>{ty}</v8:Type></Type>
+            <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None)?;
+        let defaults = r#",24,{"B",0},25,{"U"},26,{"B",1}"#;
+        assert!(body.contains(defaults));
+        let old = if class == "CatalogObject" {
+            body.replacen(defaults, "", 1)
+        } else {
+            body.replacen(defaults, r#",24,{"B",0}"#, 1)
+        };
+        let start = if class == "CatalogObject" { "0" } else { "24" };
+        let old = old.replacen(
+            &format!(",{new_count},{start},{{"),
+            &format!(",{old_count},{start},{{"),
+            1,
+        );
+        let export = |s: &str| export_form(s, &types, &BTreeMap::new(), None);
+        assert_eq!(export(&body)?, export(&old)?);
+        for prior in [&old, &body] {
+            let base = ibcmd_module_blob::deflate_raw(prior.as_bytes())?;
+            let packed = pack_native_form_body_blob_for_patch(
+                xml.as_bytes(),
+                None,
+                Some(&source),
+                None,
+                Some(&base),
+            )?;
+            let parsed = parse_form_body_blob(&packed.blob)?;
+            assert_eq!(
+                ibcmd_form_writer::compact_1c_value(&parsed.layout),
+                parse_form_body_plain(prior)?.layout
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn report_defaults_keep_explicit_attribute_references() -> Result<()> {
+    let ty = "cfg:ReportObject.Probe";
+    let type_id = "20000000-0000-4000-8000-000000000003";
+    let mut source = StubMetadataSource::default();
+    source.type_ids.insert(ty.into(), type_id.into());
+    let xml = format!(
+        r#"{FORM_HEADER}<ReportFormType>Main</ReportFormType><ReportResult>13</ReportResult>
+        <AutoShowState>Auto</AutoShowState><ReportResultViewMode>Auto</ReportResultViewMode>
+        <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>
+        <Events><Event name="OnOpen">OpenForm</Event></Events>
+        <AutoCommandBar name="Bar" id="-1"/>
+        <Attributes><Attribute name="Report" id="1"><Type><v8:Type>{ty}</v8:Type></Type>
+        <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+    );
+    let body = compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None)?;
+    let uuid = ibcmd_format_schema::form_commands::FORM_REPORT_ATTRIBUTE_REF_UUID;
+    let empty = format!(r##"{{"#",{uuid},{{0,""}}}}"##);
+    assert!(body.contains(&format!(",6,{empty},7,")));
+    assert!(body.contains(&format!(",20,{empty},21,")));
+    assert!(body.contains(r#",23,{"N",0},27,"#));
+    let types = BTreeMap::from([(type_id.to_owned(), ty.to_owned())]);
+    let exported = export_form(&body, &types, &BTreeMap::new(), None)?;
+    assert!(exported.contains("<ReportResult>13</ReportResult>"));
+    for absent in ["DetailsData", "VariantAppearance", "CustomSettingsFolder"] {
+        assert!(!exported.contains(&format!("<{absent}")));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Issue #1307: embedded ChoiceButtonPicture.bmp round-trip & missing-asset refusal
 // ---------------------------------------------------------------------------
