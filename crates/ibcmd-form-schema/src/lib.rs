@@ -128,6 +128,10 @@ impl FormChildItemKind {
     }
 }
 
+pub fn is_form_usual_group(tag: &str) -> bool {
+    FormChildItemKind::from_xml_tag(tag) == FormChildItemKind::UsualGroup
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum FormChildItemRepresentation {
     WeakSeparation,

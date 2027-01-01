@@ -237,12 +237,9 @@ impl EmptyStageContext {
             crate::metadata_model::xml::MetadataXml::parse(&configuration)?.object()?,
         );
         let mut facts = configuration_facts(&configuration)?;
-        // Body layouts follow the configuration, not the XML dialect: a 2.21
-        // tree of an 8.3-compatible configuration stores 8.3 bodies (the
-        // layout the registry's `FormLayout::stored` gives it) unless its
-        // forms show it is stored the 8.5 way
-        // (`metadata_model::common::tree_stores_layout_8_5_1`); the
-        // Configuration tuple takes the same layout.
+        // Existing tree layout still selects the Configuration tuple and
+        // templates. Imports on 8.5.1.1621 and 8.5.4.2145 write revision 59
+        // for managed forms independently of that choice.
         let platform = crate::platform::of_xml_dialect(&version);
         let xml_2_21 = platform.xml_version() == crate::cli::InfobaseConfigSourceVersion::V2_21;
         let layout_8_5_1 = if super::offline_compile::active() {
@@ -2015,6 +2012,43 @@ pub(crate) fn stage_existing_base_free(
     stage_base_free(args, true, Some(sql), Some(&snapshot))
 }
 
+fn import_failure_details(failures: &[&EmptyStageFailure]) -> String {
+    const LIMIT: usize = 25;
+    let mut reasons = BTreeMap::<String, usize>::new();
+    let mut listed = Vec::new();
+    let mut forms = 0;
+    for failure in failures {
+        // A path or the summary limit can hide the rejected property.
+        // Keep the owner and complete writer diagnostic together.
+        if matches!(failure.kind.as_str(), "Form" | "CommonForm")
+            && failure.family == MetadataBodyFamily::KindBody.label()
+        {
+            forms += 1;
+            if forms <= LIMIT {
+                listed.push(format!("  {}: {}", failure.source, failure.error));
+            }
+        } else {
+            *reasons
+                .entry(format!(
+                    "{} | {} | {}",
+                    failure.kind,
+                    failure.family,
+                    reason_of(&failure.error)
+                ))
+                .or_default() += 1;
+        }
+    }
+    if forms > LIMIT {
+        listed.push(format!("  showing {LIMIT} of {forms} refused forms"));
+    }
+    let mut reasons = reasons.into_iter().collect::<Vec<_>>();
+    reasons.sort_by(|left, right| right.1.cmp(&left.1));
+    for (reason, count) in reasons.into_iter().take(LIMIT) {
+        listed.push(format!("  {count:>6}  {reason}"));
+    }
+    listed.join("\n")
+}
+
 fn stage_base_free(
     args: &MssqlStageSourceObjectsArgs,
     retain_neutral: bool,
@@ -2070,25 +2104,7 @@ fn stage_base_free(
         );
     }
     if !failures.is_empty() && !partial {
-        let mut reasons = BTreeMap::<String, usize>::new();
-        for failure in &failures {
-            *reasons
-                .entry(format!(
-                    "{} | {} | {}",
-                    failure.kind,
-                    failure.family,
-                    reason_of(&failure.error)
-                ))
-                .or_default() += 1;
-        }
-        let mut reasons = reasons.into_iter().collect::<Vec<_>>();
-        reasons.sort_by(|left, right| right.1.cmp(&left.1));
-        let listed = reasons
-            .iter()
-            .take(25)
-            .map(|(reason, count)| format!("  {count:>6}  {reason}"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let listed = import_failure_details(&failures);
         bail!(
             "a base-free stage needs every row, and {} could not be produced (audit-empty-stage lists them all):\n{listed}",
             failures.len()
@@ -2554,6 +2570,27 @@ mod tests {
             result.err().unwrap().to_string(),
             "SQL staging does not support XML dialect 2.19"
         );
+    }
+
+    #[test]
+    fn import_caps_form_refusals_and_reports_the_total() {
+        let failures = (0..27)
+            .map(|index| EmptyStageFailure {
+                file_name: None,
+                kind: "CommonForm".into(),
+                family: MetadataBodyFamily::KindBody.label().into(),
+                source: format!("CommonForms/Item{index}.xml"),
+                error: format!(
+                    "failed to compile 2.22 form Item{index}: unsupported 2.22 <Form> property <Future{index}>"
+                ),
+            })
+            .collect::<Vec<_>>();
+        let listed = import_failure_details(&failures.iter().collect::<Vec<_>>());
+        assert!(listed.contains("showing 25 of 27 refused forms"));
+        for (index, failure) in failures.iter().enumerate() {
+            assert_eq!(listed.contains(&failure.source), index < 25);
+            assert_eq!(listed.contains(&failure.error), index < 25);
+        }
     }
 
     #[test]
