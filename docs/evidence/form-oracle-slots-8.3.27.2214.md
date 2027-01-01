@@ -79,8 +79,28 @@ literal input number. Zero omits the XML property. The codec uses the same
 not the platform's upper bound.
 
 The 8.5.1.1621 (XML 2.21) and 8.5.4.2145 (XML 2.22) sweeps covered 1 and 2.
-Both codecs use the same numeric rule. Native 8.5 measurements for 17 and
-300 are still pending.
+The same admission rule covers revision 48 records on 8.5. The native
+measurements for 17 and 300 cover only 8.3.27.2214.
+
+## Stored field sizes
+
+For a full native field present in overlay XML, omission restores the control
+value from the slot table. PeriodField uses zero for Width, Height, MaxWidth,
+MinWidth and MaxHeight at option members 1, 2, 10, 11 and 13 respectively.
+A field such as TextDocumentField instead restores Width 50 and Height 10.
+The writer checks the owner and option revisions before editing these
+members. A size without a measured slot and control value is rejected.
+
+Both 8.5 slot tables retain the same paths and control values for all 87
+measured sizes across 18 field kinds. The 2.21 writer checks the revision
+and length of both the field and its options. It edits the shared members
+in place, leaving both 8.5 suffixes intact.
+
+Compact templates have separate, sparse edits. The compact input writer
+supports explicit Width, Height, MaxWidth and MaxHeight where present.
+The compact text document writer supports explicit Width and Height.
+Neither template establishes defaults for missing sizes. XML 2.22 overlays
+remain unsupported and report the affected field sizes.
 
 ## Limits
 

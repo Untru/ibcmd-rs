@@ -4962,6 +4962,64 @@ impl FormFieldSchema {
     pub const PATCH_SKIP_ON_INPUT_SLOT: usize = 15;
     pub const PATCH_EDIT_MODE_SLOT: usize = 26;
 
+    /// The sparse range writer also handles short records with no native
+    /// options tuple. Only explicit sizes with their own mapping can change.
+    pub fn is_compact_patch_field(fields: &[&str], tag: &str) -> bool {
+        fields.first() == Some(&"48")
+            && matches!(tag, "InputField" | "LabelField" | "TextDocumentField")
+            && fields.len() <= 43
+    }
+
+    /// A conditional input header can carry the abbreviated options used
+    /// by header-only patches. It provides no native omission defaults.
+    pub fn is_short_patch_input(fields: &[&str], options: &[&str]) -> bool {
+        fields.len() == 60
+            && fields[5].starts_with('{')
+            && fields[6] == "2"
+            && options.len() == 53
+            && options[0] == "38"
+    }
+
+    /// The compact document template has no nested size tuple. Its two
+    /// explicit dimensions occupy header members used for other properties
+    /// in a full field. Never apply them to a native revision 48 record.
+    pub fn compact_document_size(fields: &[&str], name: &str) -> Option<usize> {
+        if fields.len() != 43
+            || fields[0] != "48"
+            || fields[5] != "7"
+            || fields[Self::OPTIONS_BASE_SLOT] != "0"
+        {
+            return None;
+        }
+        match name {
+            "Width" => Some(22),
+            "Height" => Some(23),
+            _ => None,
+        }
+    }
+
+    /// Explicit sizes supported by the compact input writer. Its shortened
+    /// revision 38 options do not establish a MinWidth or omission defaults.
+    pub fn compact_input_size(fields: &[&str], options: &[&str], name: &str) -> Option<usize> {
+        use FormInputFieldExtendedOptionSlot as Slot;
+        if fields.len() != Self::OPTIONS_BASE_SLOT + 1
+            || fields[0] != "48"
+            || fields[5] != "2"
+            || !matches!(options.len(), 51 | 53 | 54)
+            || options[0] != "38"
+        {
+            return None;
+        }
+        let slot = match name {
+            "Width" => Slot::Width,
+            "Height" => Slot::Height,
+            "MaxWidth" => Slot::MaxWidth,
+            "MaxHeight" => Slot::MaxHeight,
+            _ => return None,
+        };
+        Some(slot.index())
+    }
+
     pub fn supports_patch_read_only(tag: &str) -> bool {
         matches!(tag, "InputField" | "TextDocumentField")
     }
