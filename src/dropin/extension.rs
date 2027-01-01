@@ -174,6 +174,23 @@ fn apply_args(request: &ApplyRequest) -> Result<MssqlActivateStagedExtensionArgs
     })
 }
 
+pub(super) fn write_extension_warnings(
+    output: &mut impl std::io::Write,
+    extensions: &[crate::mssql_extension_load::MssqlExtensionLoadEntry],
+    unchanged: &std::collections::BTreeMap<String, Vec<String>>,
+) -> std::io::Result<()> {
+    for (name, warnings) in extensions
+        .iter()
+        .map(|entry| (&entry.name, &entry.warnings))
+        .chain(unchanged)
+    {
+        for warning in warnings {
+            writeln!(output, "[WARN] {name}: {warning}")?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run_import(request: &ImportRequest, report: &OutputReport) -> i32 {
     IMPORT.start();
     if request.common.db_path.is_some() {
@@ -183,7 +200,14 @@ pub(super) fn run_import(request: &ImportRequest, report: &OutputReport) -> i32 
         };
     }
     match load_args(request).and_then(|args| crate::mssql_extension_load::load_extensions(&args)) {
-        Ok(value) => report.succeed(IMPORT, &value),
+        Ok(value) => {
+            let _ = write_extension_warnings(
+                &mut std::io::stderr().lock(),
+                &value.extensions,
+                &value.unchanged_warnings,
+            );
+            report.succeed(IMPORT, &value)
+        }
         Err(error) => report.fail(IMPORT, &format!("{error:#}")),
     }
 }

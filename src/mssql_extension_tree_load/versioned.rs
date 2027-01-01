@@ -82,6 +82,7 @@ fn versioned_active_role_update() -> Result<()> {
                 verify_export(image, expected, version, Some(provider()), Some(&main))
             },
         )?
+        .edit
         .context("empty edit")?;
         for path in [
             "Roles/Cov_Access/Ext/Rights.xml",
@@ -271,7 +272,8 @@ for folder, tree in [("base", trials.register_base()), ("before", cases["control
                         String::from_utf8_lossy(&payload).contains(type_id),
                         "form references a different record set ID than the adopted register"
                     );
-                    verify_export(image, expected, version, Some(provider()), Some(&main))?;
+                    let warnings =
+                        verify_export(image, expected, version, Some(provider()), Some(&main))?;
                     let mut diff = diff_trees_normalized(&back, input)?;
                     assert!(diff.changed.iter().any(|path| path == register));
                     let repeat = compile_tree_edit_from_export(
@@ -283,7 +285,7 @@ for folder, tree in [("base", trials.register_base()), ("before", cases["control
                         Some((&main, version)),
                         |_, _| bail!("unchanged sparse input must not stage another image"),
                     )?;
-                    ensure!(repeat.is_none(), "repeat proposed a new image");
+                    ensure!(repeat.edit.is_none(), "repeat proposed a new image");
 
                     let mut ctx = crate::load::ExtensionCompileContext::new(&main);
                     let mut repeated = diff.clone();
@@ -303,9 +305,10 @@ for folder, tree in [("base", trials.register_base()), ("before", cases["control
                     diff.omit_restored_register_types(&back, input, &mut ctx, version);
                     assert!(ctx.restored.is_empty());
                     assert!(diff.changed.iter().any(|path| path == register));
-                    Ok(())
+                    Ok(warnings)
                 },
             )?
+            .edit
             .context("empty edit")?;
             assert!(edit.changed_files.iter().any(|path| path == register));
             assert!(edit.changed_files.iter().any(|path| path == form_path));
