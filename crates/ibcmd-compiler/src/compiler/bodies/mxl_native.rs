@@ -1085,7 +1085,19 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         let current = settings.text_of("currentLanguage").unwrap_or_default();
         let default = settings.text_of("defaultLanguage").unwrap_or_default();
         let infos = settings.children_named("languageInfo").collect::<Vec<_>>();
-        let mut record = format!("{{{},{},1,{}", quote(current), quote(default), infos.len());
+        // Fresh configuration imports clear both flags for one through
+        // three descriptors. Other counts retain the previous defaults.
+        let (leading, trailing) = match infos.len() {
+            1..=3 => (0, 0),
+            0 => (1, 0),
+            _ => (1, 1),
+        };
+        let mut record = format!(
+            "{{{},{},{leading},{}",
+            quote(current),
+            quote(default),
+            infos.len()
+        );
         for info in &infos {
             info.only_children(&["id", "code", "description"], "languageInfo")?;
             record.push_str(&format!(
@@ -1095,10 +1107,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 quote(info.text_of("description").unwrap_or_default())
             ));
         }
-        // What a load from XML stores behind the descriptors: 0 for a
-        // single language and 1 for several, over every БСП row and every ERP
-        // УХ row that carries the load's own leading 1.
-        record.push_str(if infos.len() > 1 { ",1}" } else { ",0}" });
+        record.push_str(&format!(",{trailing}}}"));
         out.record(&record);
         Ok(())
     }
@@ -3535,6 +3544,24 @@ mod tests {
     }
 
     #[test]
+    fn imported_languages_have_clear_flags_in_descriptor_order() {
+        let xml = "<languageSettings><currentLanguage>en</currentLanguage>\
+                   <defaultLanguage>ru</defaultLanguage>\
+                   <languageInfo><id>ru</id><code>ru</code><description>R</description></languageInfo>\
+                   <languageInfo><id>en</id><code>en</code><description>E</description></languageInfo>\
+                   </languageSettings>";
+        let settings = parse_dom(xml.as_bytes()).unwrap();
+        let document = Document {
+            language: Some(&settings),
+            source_text: xml,
+            ..Document::default()
+        };
+        let mut out = Out::default();
+        BodyWriter::new(&document, None).language(&mut out).unwrap();
+        assert_eq!(out.text, r#"{"en","ru",0,2,"ru","ru","R","en","en","E",0}"#);
+    }
+
+    #[test]
     fn template_patch_retains_native_spreadsheet_language_without_losing_the_body_edit() {
         let base = patch_fixture("spreadsheet.baseline.bin");
         let old_own = patch_fixture("spreadsheet.OWN.bin");
@@ -3544,8 +3571,10 @@ mod tests {
         let compiled =
             super::super::mxl::compile_evidenced_mxl(&patch_fixture("spreadsheet.xml"), None, None)
                 .unwrap();
-        assert_eq!(inflate_template_patch(&compiled).unwrap(), own_plain);
-        assert_ne!(own_plain, native_plain); // actual pre-fix compiler output
+        assert_eq!(inflate_template_patch(&compiled).unwrap(), native_plain);
+        assert_ne!(own_plain, native_plain);
+        let repaired = preserve_spreadsheet_language(&base, &old_own).unwrap();
+        assert_eq!(inflate_template_patch(&repaired).unwrap(), native_plain);
         let result = preserve_spreadsheet_language(&base, &compiled).unwrap();
         assert_eq!(inflate_template_patch(&result).unwrap(), native_plain);
         assert_ne!(
