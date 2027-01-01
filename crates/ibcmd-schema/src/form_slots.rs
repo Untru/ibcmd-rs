@@ -242,17 +242,15 @@ pub fn scalar_checks(tag: &str) -> &'static [(&'static str, &'static Property)] 
         .get_or_init(|| {
             let mut checks = Checks::new();
             for (control, properties) in &oracle().controls {
-                if !control.ends_with("Field")
-                    && !control.ends_with("Addition")
-                    && !matches!(
-                        control.as_str(),
-                        "Button" | "ContextMenu" | "AutoCommandBar" | "Popup"
-                    )
-                {
-                    continue;
-                }
                 for (name, spec) in properties {
-                    if control == "Popup" && !shared_property(control, name) {
+                    // The modern table codec replaces the stored line and
+                    // alternation flags with the separate BWA properties.
+                    if control == "Table"
+                        && matches!(
+                            name.as_str(),
+                            "HorizontalLines" | "VerticalLines" | "UseAlternationRowColor"
+                        )
+                    {
                         continue;
                     }
                     if matches!(spec.control_wire.as_slice(), [raw] if raw.parse::<i64>().is_ok())
@@ -268,6 +266,41 @@ pub fn scalar_checks(tag: &str) -> &'static [(&'static str, &'static Property)] 
         })
         .get(tag)
         .map_or(&[], Vec::as_slice)
+}
+
+/// The admitted group frame contains a counted list of child pairs.
+/// Read its fixed prefix and shifted suffix without widening overlay writes.
+pub fn scalar_check_slot(tag: &str, fields: &[&str], index: usize) -> Option<usize> {
+    if fields.first()?.trim() == "22"
+        && matches!(
+            tag,
+            "CommandBar"
+                | "Popup"
+                | "ColumnGroup"
+                | "Pages"
+                | "Page"
+                | "UsualGroup"
+                | "ButtonGroup"
+        )
+    {
+        const CHILD_COUNT: usize = 21;
+        const EMPTY_LEN: usize = 30;
+        let extra = fields
+            .get(CHILD_COUNT)?
+            .trim()
+            .parse::<usize>()
+            .ok()?
+            .checked_mul(2)?;
+        if EMPTY_LEN.checked_add(extra)? != fields.len() || index >= EMPTY_LEN {
+            return None;
+        }
+        return Some(if index > CHILD_COUNT {
+            index + extra
+        } else {
+            index
+        });
+    }
+    record_slot(tag, fields, index)
 }
 
 fn bindings(tag: &str, reader: bool) -> &'static [(&'static str, &'static Property)] {

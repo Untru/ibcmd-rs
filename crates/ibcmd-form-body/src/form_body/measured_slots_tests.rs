@@ -96,3 +96,24 @@ fn a_stored_code_requires_its_own_element_or_attribute() {
         ));
     }
 }
+
+#[test]
+fn scalar_guard_checks_both_sides_of_counted_children() {
+    let mut fields = vec!["0"; 32];
+    fields[0] = "22";
+    fields[20] = "{2,99}";
+    fields[21] = "1";
+    fields[29] = "99";
+    let mut checks = Vec::new();
+    measured_slots::require_stored(&mut checks, "ColumnGroup", &fields, 0);
+    for name in ["Group", "GroupHorizontalAlign"] {
+        assert!(
+            checks.contains(&(name, measured_slots::Value::Required)),
+            "{checks:?}"
+        );
+    }
+    fields[21] = "2";
+    checks.clear();
+    measured_slots::require_stored(&mut checks, "ColumnGroup", &fields, 0);
+    assert!(checks.is_empty());
+}

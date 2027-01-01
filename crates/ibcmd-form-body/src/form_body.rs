@@ -176,7 +176,7 @@ mod measured_slots {
             let Some((&first, rest)) = spec.path().and_then(|p| p.split_first()) else {
                 continue;
             };
-            let Some(slot) = form_slots::record_slot(tag, fields, first) else {
+            let Some(slot) = form_slots::scalar_check_slot(tag, fields, first) else {
                 continue;
             };
             let mut value = fields[slot].trim();
