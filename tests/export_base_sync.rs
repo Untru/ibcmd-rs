@@ -847,6 +847,7 @@ fn the_options_need_a_source_export_of_the_whole_configuration() {
             .output()
             .unwrap();
         assert!(!output.status.success(), "{extra:?}");
+        assert!(!out.exists(), "{extra:?} created the destination");
     }
     // without the source flags
     let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
@@ -857,6 +858,7 @@ fn the_options_need_a_source_export_of_the_whole_configuration() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+    assert!(!out.exists());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("--no-binary-rows"),
         "{}",

@@ -2057,6 +2057,25 @@ fn dump_config_inner(
     // Into a sink nothing is written: the output folder only names the files.
     let to_disk = hooks.sink.is_none();
     let write_binary_rows = to_disk && args.write_binary_rows && !args.no_binary_rows;
+    if args.sync || args.base.is_some() {
+        if !to_disk {
+            bail!("--base and --sync update an output folder; an export into memory has none");
+        }
+        if !selected_file_names.is_empty()
+            || !args.objects.is_empty()
+            || !args.extract_metadata_xml
+            || !args.extract_module_text
+            || write_binary_rows
+            || args.include_config_save
+            || args.overwrite
+        {
+            bail!(
+                "--base and --sync update a source export of the whole configuration: give \
+                 --extract-metadata-xml --extract-module-text --no-binary-rows, and no \
+                 --file-name, --file-name-list, --object, --include-config-save or --overwrite"
+            );
+        }
+    }
     // For a new tree, wait until the source is readable. Take the lock
     // before the first inventory lookup, including a concurrently created tree.
     let created = if to_disk && destination.is_none() && (args.sync || args.overwrite) {
@@ -2078,23 +2097,6 @@ fn dump_config_inner(
                 }
             });
     if incremental.is_some() {
-        if !to_disk {
-            bail!("--base and --sync update an output folder; an export into memory has none");
-        }
-        if !selected_file_names.is_empty()
-            || !args.objects.is_empty()
-            || !args.extract_metadata_xml
-            || !args.extract_module_text
-            || write_binary_rows
-            || args.include_config_save
-            || args.overwrite
-        {
-            bail!(
-                "--base and --sync update a source export of the whole configuration: give \
-                 --extract-metadata-xml --extract-module-text --no-binary-rows, and no \
-                 --file-name, --file-name-list, --object, --include-config-save or --overwrite"
-            );
-        }
         if !hooks.native_versions {
             incremental::prepare_output_dir(&args.output_dir)?;
         }

@@ -3295,6 +3295,16 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
         let mut sync = stream_args(&out.join("sync"), version)?;
         sync.sync = true;
         sync.extract_module_text = true;
+        // Library callers can supply a selection that the CLI rejects.
+        sync.file_names.push(SUBSYSTEM.into());
+        let error = dump_config_with(&sync, stream_hooks(rows.clone())).unwrap_err();
+        assert!(
+            error.to_string().contains("whole configuration"),
+            "{error:#}"
+        );
+        assert!(!sync.output_dir.try_exists()?);
+
+        sync.file_names.clear();
         dump_config_with(&sync, stream_hooks(rows.clone()))?;
         let path = "Subsystems/Root.xml";
         assert_eq!(std::fs::read_to_string(sync.output_dir.join(path))?, xml);
