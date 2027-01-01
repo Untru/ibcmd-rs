@@ -1500,8 +1500,8 @@ pub(crate) mod available {
         xml: &str,
         reference: &str,
         projected: &BTreeSet<String>,
-        extensions: bool,
-        sections: &[(String, String)],
+        query: &FormDynamicListQuerySelection,
+        decl: &Declarations,
     ) -> Option<BTreeSet<String>> {
         let (kind, name) = reference.split_once('.')?;
         let table = object(xml, kind)?;
@@ -1509,6 +1509,7 @@ pub(crate) mod available {
         if scalar(&props, "Name")? != name {
             return None;
         }
+        let sections = query.section_stars();
         if !sections.is_empty() {
             if !matches!(kind, CATALOG | DOCUMENT) {
                 return None;
@@ -1527,12 +1528,25 @@ pub(crate) mod available {
         }
         let mut keys = BTreeSet::new();
         match kind {
-            CATALOG if projected.contains(REFERENCE) => {
-                if !children(&props, "Owners")?.is_empty() && !projected.contains(schema::OWNER) {
+            CATALOG => {
+                let owned = !children(&props, "Owners")?.is_empty();
+                let hierarchy = scalar(&props, "Hierarchical")?.parse::<bool>().ok()?;
+                if owned && !projected.contains(schema::OWNER) {
                     return None;
                 }
+                if !projected.contains(REFERENCE) {
+                    if owned
+                        || hierarchy
+                        || query.sources().len() != 1
+                        || !query.complete_projection(false, true)
+                        || !decl.calculated.is_empty()
+                    {
+                        return None;
+                    }
+                    keys.insert(REFERENCE.to_owned());
+                }
                 keys.insert(DELETION_MARK.to_owned());
-                if scalar(&props, "Hierarchical")?.parse::<bool>().ok()? {
+                if hierarchy {
                     keys.insert(schema::PARENT.to_owned());
                     if scalar(&props, "HierarchyType")? == FOLDER_HIERARCHY {
                         keys.insert(schema::IS_FOLDER.to_owned());
@@ -1547,7 +1561,7 @@ pub(crate) mod available {
                     if tag == schema::DIMENSION {
                         let dimension = direct_children(inner_of(&raw)?).ok()?;
                         let name = scalar(&children(&dimension, "Properties")?, "Name")?;
-                        if extensions && !projected.contains(&name) {
+                        if query.has_extensions() && !projected.contains(&name) {
                             return None;
                         }
                         keys.insert(name);
@@ -1634,13 +1648,7 @@ pub(crate) mod available {
         }
         fields.retain(|field| !decl.hidden.contains(field));
         if !reference.is_empty() {
-            for key in missing_keys(
-                xml,
-                reference,
-                &projected,
-                query.has_extensions(),
-                query.section_stars(),
-            )? {
+            for key in missing_keys(xml, reference, &projected, query, decl)? {
                 let local = pairs.iter().find(|(_, en)| *en == key).map(|(ru, _)| *ru);
                 let name = local.filter(|ru| decl.named.contains(*ru)).unwrap_or(&key);
                 if local.is_some_and(|ru| fields.contains(ru)) || !fields.insert(name.to_owned()) {

@@ -333,3 +333,27 @@ fn a_section_star_contributes_one_outer_name() {
         assert!(fields(bad).is_none());
     }
 }
+
+#[test]
+fn a_flat_catalog_keeps_the_reference_rank_when_the_query_omits_it() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let text = "ВЫБРАТЬ T.Код КАК A, T.Наименование КАК Z ИЗ Справочник.Probe КАК T";
+    let xml = "<MetaDataObject><Catalog><Properties><Name>Probe</Name>\
+               <Hierarchical>false</Hierarchical><Owners/></Properties></Catalog></MetaDataObject>";
+    let fields = |text: &str, xml: &str| {
+        projection(
+            &parse(text)?,
+            "Catalog.Probe",
+            xml,
+            &Declarations::default(),
+        )
+    };
+    let paths =
+        ["Rows.A", "Rows.Z"].map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+    let map = FieldMap::from_query_fields(fields(text, xml).unwrap(), &paths).unwrap();
+    assert_eq!(map.required_id(&paths[1].1).as_deref(), Some("4"));
+    assert!(fields(text, &xml.replace("false", "true")).is_none());
+    assert!(fields(&text.replace(" ИЗ", " {ВЫБРАТЬ A} ИЗ"), xml).is_none());
+}
