@@ -1187,7 +1187,7 @@ fn refused_command_preserves_indexed_cf_update() {
     };
     assert_group_refusal(&update(), "WrongKind", REPORTS_COMMAND_ID);
     assert_eq!(common::files(&tree), before);
-    for entry in fs::read_dir(scratch).unwrap() {
+    for entry in fs::read_dir(&scratch).unwrap() {
         let path = entry.unwrap().path();
         assert!(
             !path
