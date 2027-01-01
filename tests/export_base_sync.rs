@@ -798,6 +798,14 @@ fn replace_group(rows: &Path, value: &str) {
 )]
 mod owner_members;
 
+fn catalog_without_list_form(name: &str) -> anyhow::Result<String> {
+    let seed =
+        fixture("native-evidence/8.3.27.2214/dcs-form-list-settings-server-state/seed/Catalogs");
+    Ok(fs::read_to_string(seed.join(format!("{name}.xml")))?
+        .replace("<Form>ListForm</Form>", "")
+        .replace(&format!("Catalog.{name}.Form.ListForm"), ""))
+}
+
 // A catalog with a reference to one of its own predefined items. Its
 // descriptor stays byte-identical when the list changes.
 fn reference_catalog(dir: &Path) -> anyhow::Result<(String, Vec<u8>, Vec<u8>)> {
@@ -805,12 +813,7 @@ fn reference_catalog(dir: &Path) -> anyhow::Result<(String, Vec<u8>, Vec<u8>)> {
         DescriptorContext, compile_descriptor, xml::MetadataXml,
     };
 
-    let seed = fixture(
-        "native-evidence/8.3.27.2214/dcs-form-list-settings-server-state/seed/Catalogs/CorpusList.xml",
-    );
-    let xml = fs::read_to_string(seed)?
-        .replace("<Form>ListForm</Form>", "")
-        .replace("Catalog.CorpusList.Form.ListForm", "");
+    let xml = catalog_without_list_form("CorpusList")?;
     let path = dir.join("Catalogs/CorpusList.xml");
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(&path, &xml)?;

@@ -14,6 +14,28 @@ use uuid::Uuid;
 const CONFIG: &str = "ba46775a-8ecc-49a2-8dc9-f4173b708a73";
 const FORM: &str = "5b6f3a52-0c0e-4d0b-9d49-3f7f2f8e1a21.0";
 pub(crate) const FORM_XML: &str = "CommonForms/ФормаДаты/Ext/Form.xml";
+pub(crate) const VENDOR: &str = "11111111-2222-4333-8444-555555555555";
+
+/// The module group owns the list. The configuration itself owns the
+/// doubly deflated supplier file, which has no ConfigDumpInfo entry.
+pub(crate) fn vendor_rows(
+    config: &str,
+    packed_config: &[u8],
+    supplier: &[u8],
+) -> Result<[(String, Vec<u8>); 2]> {
+    use ibcmd_metadata_model::metadata_model::brace::parse_row;
+
+    let descriptor = parse_row(&inflate_raw(packed_config)?)?;
+    let group = root::export::configuration_module_group(&descriptor, config)?;
+    let list = format!(
+        r#"{{6,0,1,{VENDOR},0,11111111-2222-4333-8444-666666666666,"1.0","Vendor","Supplier"}}"#
+    );
+    let body = deflate_raw(&deflate_raw(supplier)?)?;
+    Ok([
+        (format!("{group}.4"), deflate_raw(list.as_bytes())?),
+        (format!("{config}.{VENDOR}"), body),
+    ])
+}
 
 struct Rows(BTreeMap<String, Vec<u8>>);
 

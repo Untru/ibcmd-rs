@@ -15,22 +15,22 @@ fn code_length_changes_retained_predefined_codes() -> Result<()> {
 
 #[test]
 fn vendor_body_is_exported_without_invalidating_listed_rows() -> Result<()> {
-    const VENDOR: &str = "11111111-2222-4333-8444-555555555555";
     let dir = common::temp_dir("sync-vendor");
     let (mut rows, id, xml) = catalog(&dir)?;
     let supplier = fs::read(common::fixture("choice_list_dates").join("input.cf"))?;
-    let list = format!(
-        r#"{{6,0,1,{VENDOR},0,11111111-2222-4333-8444-666666666666,"1.0","Vendor","Supplier"}}"#
-    );
-    rows.insert(&format!("{CONFIG}.4"), list.as_bytes())?;
-    // The vendor file itself is deflated inside the packed Config row.
-    rows.insert(&format!("{CONFIG}.{VENDOR}"), &deflate_raw(&supplier)?)?;
+    let vendors = vendor_rows(CONFIG, &rows.0[CONFIG], &supplier)?;
+    rows.0.extend(vendors);
     let new = xml.replace("<CodeLength>9", "<CodeLength>3");
     rows.pair(&dir, &id, &compile_catalog(&dir, &new)?)?;
     check_incremental(&dir, &[CATALOG_XML])?;
     let tree = dir.join("synced");
     let base = tree.join("ConfigDumpInfo.xml");
-    assert!(!fs::read_to_string(&base)?.contains(VENDOR));
+    let inventory = fs::read_to_string(&base)?;
+    assert!(inventory.contains(".ParentConfigurations\""));
+    assert!(!inventory.contains(VENDOR));
+    let file = tree.join("Ext/ParentConfigurations/Supplier.cf");
+    assert_eq!(fs::read(&file)?, supplier);
+    fs::write(&file, b"local edit")?;
     let report = dump(
         &dir.join("new"),
         &tree,
@@ -44,10 +44,7 @@ fn vendor_body_is_exported_without_invalidating_listed_rows() -> Result<()> {
     // body needs conversion, even with every listed version unchanged.
     assert_eq!(summary["reads"]["conversion_rows"], 1, "{summary}");
     assert_eq!(summary["written_files"], 2, "{summary}");
-    assert_eq!(
-        fs::read(tree.join("Ext/ParentConfigurations/Supplier.cf"))?,
-        supplier
-    );
+    assert_eq!(fs::read(file)?, supplier);
     Ok(())
 }
 
@@ -85,13 +82,51 @@ fn adding_an_attribute_reads_the_form_once_and_scans_the_interface() -> Result<(
 
 #[test]
 fn standard_commands_change_both_command_interfaces() -> Result<()> {
+    use super::super::catalog_without_list_form;
+
     let dir = common::temp_dir("sync-standard-commands");
-    let (mut rows, id, xml) = catalog(&dir)?;
-    rows.navigation(4, &id)?;
-    add_interface(&mut rows, &id)?;
+    let mut rows = Rows::load(&dir);
+    // Navigation command 4 is OpenByValue. Without an owner the form
+    // keeps the raw command even when standard commands are enabled.
+    let owner = catalog_without_list_form("FilterProbe")?;
+    let xml = catalog_without_list_form("CorpusList")?.replace(
+        "<Owners/>",
+        "<Owners><xr:Item>Catalog.FilterProbe</xr:Item></Owners>",
+    );
+    let owner_path = dir.join("Catalogs/FilterProbe.xml");
+    let path = dir.join(CATALOG_XML);
+    fs::create_dir_all(dir.join("Catalogs"))?;
+    fs::write(&owner_path, &owner)?;
+    fs::write(&path, &xml)?;
+    let context = DescriptorContext::new(&dir, "2.20")?;
+    let owner_id = context.index.uuid_of("Catalog.FilterProbe").unwrap();
+    let id = context.index.uuid_of("Catalog.CorpusList").unwrap();
+    rows.roster("Catalog", &[owner_id, id])?;
+    let compile =
+        |path: &Path, xml: &str| compile_descriptor("Catalog", path, xml.as_bytes(), &context);
+    rows.insert(owner_id, &compile(&owner_path, &owner)?)?;
+    rows.insert(id, &compile(&path, &xml)?)?;
+    rows.navigation(4, id)?;
+    add_interface(&mut rows, id)?;
     let new = xml.replace("<UseStandardCommands>true", "<UseStandardCommands>false");
-    rows.pair(&dir, &id, &compile_catalog(&dir, &new)?)?;
-    check_incremental(&dir, &[FORM_XML, "Ext/CommandInterface.xml"])
+    rows.pair(&dir, id, &compile(&path, &new)?)?;
+    let interface = "Ext/CommandInterface.xml";
+    let report = compare(&dir, &[FORM_XML, interface], |old| {
+        assert!(
+            fs::read_to_string(old.join(FORM_XML))?
+                .contains("Catalog.CorpusList.StandardCommand.OpenByValue")
+        );
+        assert!(
+            fs::read_to_string(old.join(interface))?
+                .contains("Catalog.CorpusList.StandardCommand.OpenList")
+        );
+        Ok(())
+    })?;
+    assert_eq!(report["mode"], "incremental", "{report}");
+    let synced = dir.join("synced");
+    assert!(fs::read_to_string(synced.join(FORM_XML))?.contains(&format!("4:{id}")));
+    assert!(fs::read_to_string(synced.join(interface))?.contains(&format!("0:{id}")));
+    Ok(())
 }
 
 #[test]

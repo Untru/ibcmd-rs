@@ -867,25 +867,19 @@ fn sync_skips_an_uncounted_versions_tail_when_the_inventory_matches() {
 
 #[test]
 fn sync_skips_the_vendor_file_when_the_inventory_matches() {
-    use ibcmd_module_blob::deflate_raw;
+    use crate::export_base_sync::properties::{VENDOR, vendor_rows};
 
     const CONFIG: &str = "afb733a6-eae8-418b-b73c-fb9eb581e093";
-    const VENDOR: &str = "11111111-2222-4333-8444-555555555555";
     let (root, db) = lab("sync-vendor");
     let supplier = fs::read(crate::common::fixture("choice_list_dates").join("input.cf")).unwrap();
-    let list = format!(
-        r#"{{6,0,1,{VENDOR},0,11111111-2222-4333-8444-666666666666,"1.0","Vendor","Supplier"}}"#
-    );
     let mut source = ibcmd_filedb::FileDb::open(&db).unwrap();
     let mut rows = source.config_rows("CONFIG").unwrap();
     drop(source);
-    for (suffix, bytes) in [
-        ("4", list.into_bytes()),
-        (VENDOR, deflate_raw(&supplier).unwrap()),
-    ] {
+    let config = rows.iter().find(|row| row.file_name == CONFIG).unwrap();
+    for (name, bytes) in vendor_rows(CONFIG, &config.binary, &supplier).unwrap() {
         let mut row = rows[0].clone();
-        row.file_name = format!("{CONFIG}.{suffix}");
-        row.binary = deflate_raw(&bytes).unwrap();
+        row.file_name = name;
+        row.binary = bytes;
         row.data_size = row.binary.len() as u64;
         rows.push(row);
     }
