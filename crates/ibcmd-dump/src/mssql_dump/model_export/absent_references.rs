@@ -1986,18 +1986,23 @@ fn assert_asset_refusal(
 fn interface_visibility_and_placement_preserve_absent_command_ids() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     use ibcmd_metadata_blob::pack_command_interface_blob_from_xml_base_free as pack;
+    use ibcmd_metadata_model::metadata_model::brace::serialize;
     let group = "1af6d528-0b86-4fba-ab95-bd7475db03ba";
     let body = format!(
         r#"{{7,1,1,{{0,{GONE}}},{{0,{{0,{{"B",1}},0}}}},1,1,{{0,{OTHER}}},{group},1,0,0,0,0}}"#
     );
     for (version, profile) in DIALECTS {
+        let members = [("Subsystem", "Root", SUBSYSTEM)];
+        let tree = configuration_tree(version, version, &members, "", false)?;
+        let owner = parse_configuration_header_uuid(&serialize(&tree))
+            .context("missing configuration interface owner")?;
         let mut rows = vec![
-            configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?,
+            descriptor_row(ROOT.into(), &tree),
             subsystem(profile, &[])?,
             asset_row(SUBSYSTEM, "1", &body)?,
         ];
         assert_asset_refusal(rows.clone(), version, "CommandInterface.xml")?;
-        rows.push(asset_row(LIVE, "9", &body)?);
+        rows.push(asset_row(&owner, "9", &body)?);
         let out = TestScratch::new("interface-commands");
         dump_full_rows(&out, rows, version)?;
         let xml = std::fs::read_to_string(out.join("Subsystems/Root/Ext/CommandInterface.xml"))?;

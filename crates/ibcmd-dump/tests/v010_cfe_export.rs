@@ -396,14 +396,16 @@ fn issue_1313_catalog_v57_tabular_section_wrapper_v1_exports_and_invalid_precisi
         invalid_dir.path(),
     );
     assert!(!invalid_dir.path().join("Catalogs/Item.xml").exists());
-    assert_eq!(invalid.storage.opaque, 1);
+    assert_eq!(invalid.storage.failed, 1);
+    assert_eq!(invalid.storage.opaque, 0);
     let catalog_entry = invalid
         .storage
         .entries
         .iter()
         .find(|entry| entry.logical_name == "00000000-0000-4000-8000-00000000001e")
         .expect("Catalog entry in report");
-    assert_eq!(catalog_entry.disposition, StorageExportDisposition::Opaque);
+    assert_eq!(catalog_entry.disposition, StorageExportDisposition::Failed);
+    assert!(catalog_entry.outputs.is_empty());
 }
 
 #[test]
@@ -440,18 +442,20 @@ fn issue_1314_empty_cct_stream7_is_native_omission_and_malformed_fails_closed() 
         "empty .7 stream should have NativeOmission (empty outputs): {stream7:?}"
     );
 
-    // Negative: malformed .7 stream must stay opaque, never silently omitted.
+    // Negative: a malformed known stream must fail, never count as a native omission.
     let malformed_dir = TempDirectory::new("1314-malformed");
     let malformed = export_cfe(
         "issue_1314/Stream7/malformed_stream7.cfe",
         malformed_dir.path(),
     );
-    assert_eq!(malformed.storage.opaque, 1);
+    assert_eq!(malformed.storage.failed, 1);
+    assert_eq!(malformed.storage.opaque, 0);
     let bad_stream7 = malformed
         .storage
         .entries
         .iter()
         .find(|entry| entry.logical_name == "00000000-0000-4000-8000-00000000001e.7")
         .expect("malformed .7 entry in report");
-    assert_eq!(bad_stream7.disposition, StorageExportDisposition::Opaque);
+    assert_eq!(bad_stream7.disposition, StorageExportDisposition::Failed);
+    assert!(bad_stream7.outputs.is_empty());
 }

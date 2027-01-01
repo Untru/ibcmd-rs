@@ -82,8 +82,9 @@ fn an_extension_root_in_the_66_shape_is_written() {
     );
     assert!(
         run.status.success(),
-        "{case}: {}",
-        String::from_utf8_lossy(&run.stdout)
+        "{case}: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
     );
     let expected = fs::read(common::fixture("extension_roots/values/Configuration.xml")).unwrap();
     let actual = fs::read(out.join("Configuration.xml")).unwrap_or_default();

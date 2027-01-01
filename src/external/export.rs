@@ -317,14 +317,16 @@ fn rewrite_report(
         if let Some(bytes) = stored(&entry.logical_name) {
             entry.packed_bytes = bytes;
         }
+        // Drop the inventory before a real descriptor can acquire the same
+        // path when its internal folder is stripped.
+        entry
+            .outputs
+            .retain(|output| output != "ConfigDumpInfo.xml");
         for output in &mut entry.outputs {
             if let Some(rest) = output.strip_prefix(&prefix) {
                 *output = rest.to_owned();
             }
         }
-        entry
-            .outputs
-            .retain(|output| output != "ConfigDumpInfo.xml");
         if let Some(message) = &mut entry.message {
             *message = message
                 .replace(&format!(" {prefix}"), " ")
@@ -401,7 +403,7 @@ mod tests {
                 3,
                 vec![
                     entry(&main.object_id, 99, &["DataProcessors/Ввод.xml"], None),
-                    entry("versions", 77, &[], None),
+                    entry("versions", 77, &["ConfigDumpInfo.xml"], None),
                     entry(
                         "root",
                         10,
@@ -425,6 +427,7 @@ mod tests {
         );
         assert_eq!(main_entry.outputs, vec!["Ввод.xml".to_owned()]);
         assert_eq!(storage.entries[1].packed_bytes, 30);
+        assert!(storage.entries[1].outputs.is_empty());
         assert_eq!(
             storage.entries[2].message.as_deref(),
             Some("Ввод/Forms/Ф/Ext/Form.xml withheld (x)")

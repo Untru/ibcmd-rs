@@ -1038,6 +1038,11 @@ impl StorageImageSourceExportReport {
     /// A written module does not prove the form itself was convertible.
     #[doc(hidden)]
     pub fn complete_source_paths(&self) -> Result<&BTreeSet<PathBuf>> {
+        // A withheld asset also fails its storage row. Keep the path and
+        // property diagnostic ahead of the aggregate failure count.
+        if let Some(receipt) = &self.source_receipt {
+            receipt.assets.ensure_complete(true)?;
+        }
         anyhow::ensure!(
             self.storage.failed == 0
                 && self.storage.opaque == 0
@@ -1057,7 +1062,6 @@ impl StorageImageSourceExportReport {
             "extension metadata receipt is scoped, not full"
         );
         receipt.metadata.ensure_complete(true)?;
-        receipt.assets.ensure_complete(true)?;
         anyhow::ensure!(
             self.files_written == receipt.paths.len()
                 && self

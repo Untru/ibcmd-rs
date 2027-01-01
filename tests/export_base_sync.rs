@@ -351,6 +351,22 @@ fn collect_all_reports_the_withheld_form_before_refusing_publication() {
 }
 
 #[test]
+fn unreadable_form_cannot_seed_a_sync_inventory() {
+    let temp = common::temp_dir("unreadable-form");
+    let rows = temp.join("rows");
+    rows_of(&fixture("external/export_notes/wrong_kind.cf"), &rows);
+    let out = temp.join("tree");
+    let output = run_dump(&rows, &out, &[]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("kind=CommonForm") && error.contains("not written"),
+        "{error}"
+    );
+    assert!(!out.join("ConfigDumpInfo.xml").exists());
+}
+
+#[test]
 fn withheld_xml_blocks_publication_even_when_the_module_was_written() {
     let temp = common::temp_dir("streamed-withheld-xml");
     let rows = temp.join("rows");
@@ -615,8 +631,6 @@ fn with_version_moved(text: &str, id: &str) -> String {
 const FIXTURES: &[&str] = &[
     // two common forms with modules, the home page, the interface
     "external/home_page/two_equal/input.cf",
-    // a form body written as a module only (`CommonForm.ФормаСправа.Module`)
-    "external/export_notes/wrong_kind.cf",
     // a constant, a defined type, an exchange plan, a session parameter
     "external/upgrade/exchange_plan/current.cf",
     // a role and its rights

@@ -4545,7 +4545,8 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
     };
     assert_eq!(report.complete_source_paths().unwrap().len(), 1);
     report.storage.entries[1].no_file_kind = None;
-    assert!(report.complete_source_paths().is_err());
+    let error = report.complete_source_paths().unwrap_err().to_string();
+    assert!(error.contains("extension writer is incomplete"), "{error}");
     report.storage.entries[1].no_file_kind = Some("EmptyHelp");
     // Keep the legacy JSON contract unchanged, including informative notes.
     assert!(
@@ -4561,6 +4562,13 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         .assets
         .finish_inventory(SourceAssetCompletenessScope::Full, false, 1);
     assert!(report.complete_source_paths().is_err());
+    // Both checks fail. The receipt explains the loss more precisely.
+    report.storage.entries[1].no_file_kind = None;
+    let error = report.complete_source_paths().unwrap_err().to_string();
+    assert!(
+        error.contains("source asset candidate set is incomplete"),
+        "{error}"
+    );
 }
 
 #[test]
