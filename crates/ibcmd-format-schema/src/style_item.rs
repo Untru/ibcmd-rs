@@ -32,8 +32,8 @@ pub fn matches_zero_mask_absolute_font<'a>(
     matches_absolute_font_layout(fields, "7", "0", 19)
 }
 
-/// The revision-eight full font with mask 831 adds a final zero after
-/// the scale. The samples establish no meaning for a nonzero suffix.
+/// Revision eight adds bit 256 to mask 575 for explicit `lineHeight="0"`.
+/// Only zero after scale is evidenced. Native XML omits the attribute.
 pub fn matches_extended_absolute_font<'a>(
     fields: impl ExactSizeIterator<Item = Option<&'a str>>,
 ) -> bool {
