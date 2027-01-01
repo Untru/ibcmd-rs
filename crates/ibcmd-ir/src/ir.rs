@@ -20,6 +20,7 @@ pub enum InvalidWireValue {
     Enumeration(i64),
     NonNumericEnumeration(String),
     FieldReference { owner: String, target: String },
+    UnresolvedPicture(String),
 }
 
 impl fmt::Display for InvalidWireValue {
@@ -30,6 +31,7 @@ impl fmt::Display for InvalidWireValue {
             Self::NonNumericEnumeration(value) => {
                 write!(f, "expected an integer enum code, got {value}")
             }
+            Self::UnresolvedPicture(uuid) => write!(f, "unresolved CommonPicture reference {uuid}"),
             Self::FieldReference { owner, target } => {
                 write!(f, "field {target} does not belong to {owner}")
             }
@@ -888,6 +890,12 @@ pub trait RefResolver {
 
     fn uuid_of(&self, full_name: &str) -> Option<&str>;
     fn name_of(&self, uuid: &str) -> Option<&str>;
+
+    /// Membership in the configuration being built, including inline children.
+    /// Standalone codecs and stored identities have no such binding context.
+    fn configuration_contains_uuid(&self, _uuid: &str) -> Option<bool> {
+        None
+    }
 
     /// Standalone text conversion can carry qualified command names until
     /// an indexed writer binds them. A supplied index must resolve them now.

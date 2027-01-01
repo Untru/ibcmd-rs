@@ -747,6 +747,8 @@ fn the_options_need_a_source_export_of_the_whole_configuration() {
 const COMMAND_ID: &str = "1fcf0022-79f4-5912-8092-3cef95d5ab37";
 const COMMAND_FIXTURE: &str =
     "1c-fixtures/coverage/8.3.27.2342/commoncommands/configuration.cf.b64";
+const COMMAND_XML: &str = "CommonCommands/CovGroup_ActionsPanelCreate.xml";
+const REPORTS_COMMAND_ID: &str = "b07800fc-4f5f-5a8f-9404-a60cf2b940bc";
 const MISSING_GROUP: &str = "11111111-2222-4333-8444-555555555555";
 
 fn replace_in_row(rows: &Path, id: &str, old: &str, new: &str) {
@@ -879,7 +881,7 @@ fn reject_removed_target(case: RemovedTarget) -> anyhow::Result<()> {
     let config = parse_root_plain(&inflate_raw(&fs::read(row(&old, "root"))?)?)?.configuration_uuid;
     let roster = root::export::patch_root_collections(
         &inflate_raw(&fs::read(row(&old, &config))?)?,
-        &BTreeMap::from([("Catalog".to_owned(), catalogs)]),
+        &BTreeMap::from([("Catalog".to_owned(), catalogs.clone())]),
     )?;
     fs::write(row(&old, &config), deflate_raw(&roster)?)?;
 
@@ -912,7 +914,7 @@ fn reject_removed_target(case: RemovedTarget) -> anyhow::Result<()> {
         remove_attribute
     );
     if !remove_attribute {
-        assert!(versions.insert(config, fresh()).is_some());
+        assert!(versions.insert(config.clone(), fresh()).is_some());
     }
     versions.insert("versions".to_owned(), fresh());
     write_versions(&old, &versions)?;
@@ -961,25 +963,68 @@ fn reject_removed_target(case: RemovedTarget) -> anyhow::Result<()> {
     let before = common::files(&out);
     assert!(before.contains_key("Catalogs/CovTemplate.xml"));
     let item = if choice {
-        format!(">0:{target}</xr:DataPath>")
+        format!(r#"<xr:DataPath xsi:type="xs:string">0:{target}</xr:DataPath>"#)
     } else {
         format!("<xr:Object>{reference}</xr:Object>")
     };
     assert!(std::str::from_utf8(&before[file])?.contains(&item));
-    for (dest, sync) in [(dir.join("full"), false), (out.clone(), true)] {
-        let before_dest = common::files(&dest);
-        let result = run(&new, &dest, sync)?;
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            !result.status.success(),
-            "sync={sync}: stale reference accepted"
-        );
-        assert!(stderr.contains(target), "sync={sync}: {stderr}");
-        assert!(
-            common::files(&dest) == before_dest,
-            "sync={sync}: destination changed"
-        );
+    let reason = if choice {
+        format!("field {target} does not belong to {name}")
+    } else {
+        format!("no name for uuid {target}")
+    };
+
+    // Sync has no proof of absence. It must check even the unchanged row
+    // and leave the entire destination, including the checkpoint, intact.
+    let refused = run(&new, &out, true)?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "sync accepted a stale reference");
+    assert!(stderr.contains(&reason), "{stderr}");
+    assert!(
+        common::files(&out) == before,
+        "sync changed the destination"
+    );
+
+    // With a complete inventory Designer omits the deleted content member.
+    // A foreign field path already had the same 0:UUID spelling while live.
+    let full = dir.join("full");
+    let result = run(&new, &full, false)?;
+    assert!(result.status.success(), "{result:?}");
+    let current = config_dump_info(&full);
+    assert!(entries(&current).contains(&(name.to_owned(), dependent.to_owned())));
+    assert!(!current.contains(target));
+    assert_eq!(
+        full.join("Catalogs/CovTemplate.xml").is_file(),
+        remove_attribute
+    );
+    let actual = fs::read(full.join(file))?;
+    if choice {
+        assert_eq!(actual, before[file]);
+    } else {
+        assert_eq!(actual, fs::read(set.join("native").join(file))?);
     }
+
+    // Keep the removed catalog declared, or leave another catalog unread
+    // that could own the missing field. Even a full export must now refuse.
+    let incomplete = if remove_attribute {
+        catalogs.push(fresh());
+        root::export::patch_root_collections(
+            &roster,
+            &BTreeMap::from([("Catalog".to_owned(), catalogs)]),
+        )?
+    } else {
+        roster
+    };
+    fs::write(row(&new, &config), deflate_raw(&incomplete)?)?;
+    let dest = dir.join("incomplete");
+    let refused = run(&new, &dest, false)?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "unproven absence accepted");
+    assert!(stderr.contains(&reason), "{stderr}");
+    assert!(
+        common::files(&dest).is_empty(),
+        "published incomplete export"
+    );
     Ok(())
 }
 
@@ -990,7 +1035,7 @@ fn refused_command_does_not_advance_the_checkpoint_or_prune_its_xml() {
     let out = dir.join("out");
     rows_of(&fixture(COMMAND_FIXTURE), &rows);
     let full = dir.join("full");
-    let run = |sync: bool| {
+    let run = |dest: &Path, extra: &[&OsStr]| {
         Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
             .env_remove("IBCMD_RS_FAIL_ON_MODEL_FALLBACK")
             .args(["--telemetry", "mssql-dump-config", "--rows-dir"])
@@ -1003,53 +1048,83 @@ fn refused_command_does_not_advance_the_checkpoint_or_prune_its_xml() {
                 "--platform",
                 "8.3.27.2342",
             ])
-            .args(sync.then_some("--sync"))
+            .args(extra)
             .arg("-o")
-            .arg(if sync { &out } else { &full })
+            .arg(dest)
             .output()
             .unwrap()
     };
-    let valid = run(true);
+    let sync = OsStr::new("--sync");
+    let valid = run(&out, &[sync]);
     assert!(
         valid.status.success(),
         "{}",
         String::from_utf8_lossy(&valid.stderr)
     );
     let checkpoint = out.join("ConfigDumpInfo.xml");
-    let command = out.join("CommonCommands/CovGroup_ActionsPanelCreate.xml");
-    let prior = fs::read(&command).unwrap();
-    let id = COMMAND_ID;
-    assert!(fs::read_to_string(&checkpoint).unwrap().contains(id));
+    let prior = fs::read(out.join(COMMAND_XML)).unwrap();
 
     replace_group(&rows, MISSING_GROUP);
-    // Make --sync select this row, just as a changed Config version would.
+    // Give the checkpoint a distinct version so a rewrite is observable.
     let previous = fs::read_to_string(&checkpoint).unwrap();
-    let original = with_version_moved(&previous, id).into_bytes();
+    assert!(previous.contains(COMMAND_ID));
+    let original = with_version_moved(&previous, COMMAND_ID).into_bytes();
     assert_ne!(original, previous.as_bytes());
     fs::write(&checkpoint, &original).unwrap();
-    for sync in [true, false] {
-        let refused = run(sync);
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(!refused.status.success(), "sync={sync}: {stderr}");
-        assert!(stderr.contains(MISSING_GROUP), "sync={sync}: {stderr}");
-        assert_eq!(fs::read(&checkpoint).unwrap(), original);
-        assert_eq!(fs::read(&command).unwrap(), prior);
-        assert!(!full.join("ConfigDumpInfo.xml").exists());
-        assert!(
-            !full
-                .join("CommonCommands/CovGroup_ActionsPanelCreate.xml")
-                .exists()
-        );
+    let before = common::files(&out);
+    let with_base = [sync, OsStr::new("--base"), checkpoint.as_os_str()];
+    for flags in [&[sync][..], with_base.as_slice()] {
+        assert_group_refusal(&run(&out, flags), "MissingTarget", MISSING_GROUP);
+        assert_eq!(common::files(&out), before);
     }
 
+    // A complete inventory distinguishes a live command used as a group
+    // from an absent group. Reject the former before writing any sibling.
     let sibling = "CommonCommands/CovGroup_ActionsPanelReports.xml";
     assert!(out.join(sibling).is_file());
-    replace_in_row(&rows, COMMAND_ID, MISSING_GROUP, "bad");
-    let refused = run(false);
+    replace_in_row(&rows, COMMAND_ID, MISSING_GROUP, REPORTS_COMMAND_ID);
+    assert_group_refusal(&run(&full, &[]), "WrongKind", REPORTS_COMMAND_ID);
+    assert!(common::files(&full).is_empty());
+    assert_eq!(common::files(&out), before);
+
+    replace_in_row(&rows, COMMAND_ID, REPORTS_COMMAND_ID, "not-a-group-uuid");
+    let refused = run(&full, &[]);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success(), "{stderr}");
     assert!(!full.join(sibling).exists(), "published sibling: {stderr}");
     assert!(stderr.contains("bad command group uuid"), "{stderr}");
+    assert!(common::files(&full).is_empty());
+
+    replace_in_row(&rows, COMMAND_ID, "not-a-group-uuid", MISSING_GROUP);
+    let exported = run(&full, &[]);
+    assert!(exported.status.success(), "{exported:?}");
+    assert!(full.join("ConfigDumpInfo.xml").is_file());
+    assert!(full.join(sibling).is_file());
+    assert_absent_group(&full, &prior);
+}
+
+fn assert_group_refusal(run: &std::process::Output, code: &str, target: &str) {
+    assert!(!run.status.success(), "{run:?}");
+    let reason =
+        format!("owner {COMMAND_ID} BasicCommand.Group: {code} {target} (expected CommandGroup)");
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains(&reason),
+        "{run:?}"
+    );
+}
+
+fn assert_absent_group(tree: &Path, prior: &[u8]) {
+    // Native CommonCommand.Group is an object reference (bare UUID).
+    let live = std::str::from_utf8(prior).unwrap();
+    let expected = live.replace(
+        "<Group>ActionsPanelCreate</Group>",
+        &format!("<Group>{MISSING_GROUP}</Group>"),
+    );
+    assert_ne!(expected, live);
+    assert_eq!(
+        fs::read_to_string(tree.join(COMMAND_XML)).unwrap(),
+        expected
+    );
 }
 
 #[test]
@@ -1085,10 +1160,10 @@ fn refused_command_preserves_indexed_cf_update() {
     );
     let before = common::files(&tree);
     assert!(before.contains_key(".ibcmd/index.tsv"));
-    assert!(before.contains_key("CommonCommands/CovGroup_ActionsPanelCreate.xml"));
+    assert!(before.contains_key(COMMAND_XML));
 
     rows_of(&source, &rows);
-    replace_group(&rows, MISSING_GROUP);
+    replace_group(&rows, REPORTS_COMMAND_ID);
     // A changed descriptor version forces --update down the full export path.
     replace_in_row(
         &rows,
@@ -1096,27 +1171,23 @@ fn refused_command_preserves_indexed_cf_update() {
         &format!(r#""{COMMAND_ID}",55a6abd4-7ec6-450e-87ff-84fbabee5666"#),
         &format!(r#""{COMMAND_ID}",55a6abd4-7ec6-450e-87ff-84fbabee5667"#),
     );
-    let entries = common::files(&rows)
-        .into_iter()
-        .map(|(name, data)| {
-            Format15Element::named(name.strip_suffix("__part0.bin").unwrap(), Some(data))
-        })
-        .collect();
-    fs::write(
-        &input,
-        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
-    )
-    .unwrap();
-    let refused = export("--update");
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success(), "{stderr}");
-    assert!(
-        stderr.contains(MISSING_GROUP)
-            || String::from_utf8_lossy(&refused.stdout).contains(MISSING_GROUP),
-        "{stderr}"
-    );
+    let update = || {
+        let entries = common::files(&rows)
+            .into_iter()
+            .map(|(name, data)| {
+                Format15Element::named(name.strip_suffix("__part0.bin").unwrap(), Some(data))
+            })
+            .collect();
+        fs::write(
+            &input,
+            write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+        )
+        .unwrap();
+        export("--update")
+    };
+    assert_group_refusal(&update(), "WrongKind", REPORTS_COMMAND_ID);
     assert_eq!(common::files(&tree), before);
-    for entry in fs::read_dir(scratch).unwrap() {
+    for entry in fs::read_dir(&scratch).unwrap() {
         let path = entry.unwrap().path();
         assert!(
             !path
@@ -1127,4 +1198,21 @@ fn refused_command_preserves_indexed_cf_update() {
             "left {path:?}"
         );
     }
+
+    // The same descriptor change with a proven absent group can now
+    // replace the tree and advance the index to this archive.
+    replace_in_row(&rows, COMMAND_ID, REPORTS_COMMAND_ID, MISSING_GROUP);
+    let updated = update();
+    assert!(updated.status.success(), "{updated:?}");
+    let report: Value = serde_json::from_slice(&updated.stdout).unwrap();
+    assert_eq!(report["update"]["mode"], "full", "{report}");
+    assert_absent_group(&tree, &before[COMMAND_XML]);
+    assert_ne!(
+        fs::read(tree.join(".ibcmd/index.tsv")).unwrap(),
+        before[".ibcmd/index.tsv"]
+    );
+    let again = export("--update");
+    assert!(again.status.success(), "{again:?}");
+    let report: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(report["update"]["mode"], "unchanged", "{report}");
 }

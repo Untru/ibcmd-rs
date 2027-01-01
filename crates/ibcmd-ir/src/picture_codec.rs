@@ -13,6 +13,26 @@ use crate::ir::{PictureIr, RefResolver};
 use crate::wire::{as_atom, as_i64, as_list, as_str, is_uuid};
 use crate::xml_codec::{XmlNode, escape_xml};
 
+/// Direct and deferred picture fields historically keep raw UUIDs outside
+/// a full export. With an inventory, a failed lookup alone is insufficient.
+pub fn resolve_reference(uuid: &str, resolver: &dyn RefResolver) -> Result<String> {
+    use ibcmd_format_schema::pictures;
+    if let Some(name) = pictures::standard_picture_name(uuid) {
+        return Ok(name.to_owned());
+    }
+    let name = resolver.picture_name_of(uuid);
+    if let Some(absent) = resolver.absent_object(uuid) {
+        return crate::command_storage::named_reference(
+            uuid,
+            name,
+            pictures::COMMON_PICTURE_PREFIX,
+            absent,
+        )
+        .map_err(|_| crate::ir::InvalidWireValue::UnresolvedPicture(uuid.into()).into());
+    }
+    Ok(name.map_or_else(|| format!("0:{uuid}"), str::to_owned))
+}
+
 /// Decodes one stored brace picture record into canonical [`PictureIr`].
 pub fn decode_brace(node: &Brace, resolver: &dyn RefResolver, label: &str) -> Result<PictureIr> {
     let items = as_list(node, label)?;
@@ -53,13 +73,7 @@ pub fn decode_brace(node: &Brace, resolver: &dyn RefResolver, label: &str) -> Re
                 if !is_uuid(&uuid) {
                     bail!("{label}: bad picture uuid {uuid:?}");
                 }
-                if let Some(name) = ibcmd_format_schema::pictures::standard_picture_name(&uuid) {
-                    name.to_owned()
-                } else if let Some(name) = resolver.picture_name_of(&uuid) {
-                    name.to_owned()
-                } else {
-                    format!("0:{uuid}")
-                }
+                resolve_reference(&uuid, resolver)?
             }
             _ => bail!("{label}: unsupported picture reference"),
         }

@@ -12,6 +12,7 @@ use ibcmd_ir::{
 };
 use ibcmd_restructure::brace_list;
 use ibcmd_schema::external_data_source_children as schema;
+use ibcmd_schema::metadata_kind::COMMAND_KIND;
 use ibcmd_xml::{AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 
 use super::attribute::compile_inline_item;
@@ -32,9 +33,13 @@ fn validate_column_names<'a>(kind: &str, names: impl Iterator<Item = &'a str>) -
         columns.insert(schema::DIMENSION_PARENT_BUILTIN_NAME.to_lowercase());
     }
     for qualified in names {
-        let (_, name) = qualified
+        let (parent, name) = qualified
             .rsplit_once('.')
             .ok_or_else(|| anyhow!("missing EDS column name"))?;
+        // Commands belong to the identity graph but project no columns.
+        if parent.rsplit('.').next() == Some(COMMAND_KIND) {
+            continue;
+        }
         ensure!(
             columns.insert(name.to_lowercase()),
             "ambiguous EDS projected column name"
@@ -162,6 +167,8 @@ fn validate_members(obj: &Obj<'_>, full: &str, kind: &str) -> Result<()> {
             || (cube && tag == schema::DIMENSION_TABLE_KIND)
         {
             named_member(obj.cx, full, tag, &child.text)?
+        } else if tag == COMMAND_KIND {
+            inline_identity(obj, full, child)?
         } else if (cube && matches!(tag, schema::DIMENSION_KIND | schema::RESOURCE_KIND))
             || (!cube && tag == schema::FIELD_KIND)
         {
@@ -721,4 +728,49 @@ fn verify_roundtrip(original: &[u8], rendered: &[u8], data_type_normalized: bool
         "EDS child source contains a property, identity, or child not represented by the native descriptor"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_command_can_share_a_field_name_but_not_its_identity() -> Result<()> {
+        let full = "ExternalDataSource.Source.Table.T";
+        let field = uuid::Uuid::new_v4().to_string();
+        let command = uuid::Uuid::new_v4().to_string();
+        let mut context = DescriptorContext::standalone("2.20");
+        context
+            .index
+            .children
+            .insert(format!("{full}.Field.Open"), field.clone());
+        let check = |context: &DescriptorContext, id: &str| -> Result<()> {
+            let xml = format!(
+                r#"<Table><Properties/><ChildObjects>
+                <Field uuid="{field}"><Properties><Name>Open</Name></Properties></Field>
+                <Command uuid="{id}"><Properties><Name>Open</Name></Properties></Command>
+                </ChildObjects></Table>"#
+            );
+            let element = super::super::xml::parse_element_tree(xml.as_bytes())?;
+            let table = ObjectXml {
+                element: &element,
+                kind: schema::TABLE_KIND,
+                uuid: uuid::Uuid::new_v4().to_string(),
+                name: "T".into(),
+                path: std::path::Path::new("T.xml"),
+            };
+            validate_members(&Obj::new(&table, context)?, full, table.kind)?;
+            validate_column_names(
+                table.kind,
+                context.index.children.keys().map(String::as_str),
+            )
+        };
+        let key = format!("{full}.Command.Open");
+        context.index.children.insert(key.clone(), command.clone());
+        check(&context, &command)?;
+        assert!(check(&context, &field).is_err());
+        context.index.children.insert(key, field.clone());
+        assert!(check(&context, &field).is_err());
+        Ok(())
+    }
 }

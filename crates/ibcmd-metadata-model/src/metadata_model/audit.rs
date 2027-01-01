@@ -84,14 +84,7 @@ struct Measured {
     outcome: Outcome,
 }
 
-/// Is this file a metadata object's own XML (not a body under `Ext`)?
-pub fn is_descriptor_xml(relative: &str) -> bool {
-    let lower = relative.replace('\\', "/").to_ascii_lowercase();
-    lower.ends_with(".xml")
-        && !lower.contains("/ext/")
-        && !lower.starts_with("ext/")
-        && lower != "configdumpinfo.xml"
-}
+pub use ibcmd_schema::metadata_kind::is_descriptor_xml;
 
 pub fn descriptor_xmls(root: &Path) -> Vec<PathBuf> {
     let mut paths = WalkDir::new(root)
