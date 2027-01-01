@@ -967,13 +967,28 @@ const MISSING_CONFIGURATION: &str =
     "Configuration.xml not written (missing or unreadable configuration descriptor)";
 
 impl StorageImageSourceExportReport {
+    fn has_configuration_output(
+        &self,
+        disposition: ibcmd_cf::export::StorageExportDisposition,
+    ) -> bool {
+        self.storage.entries.iter().any(|entry| {
+            entry.disposition == disposition
+                && entry.outputs.iter().any(|path| path == CONFIGURATION_XML)
+        })
+    }
+
+    /// Only the extension writer retains diagnostic XML on a failed row.
+    /// A consumer that requires a supported root must still reject it.
+    #[doc(hidden)]
+    pub fn has_diagnostic_configuration(&self) -> bool {
+        self.storage.failed > 0
+            && self.has_configuration_output(ibcmd_cf::export::StorageExportDisposition::Failed)
+    }
+
     /// Check the writer's own outputs for a full configuration export. An
     /// unrelated opaque entry or a stale file cannot explain a missing root.
     pub fn missing_configuration_reason(&self) -> Option<&str> {
-        if self.storage.entries.iter().any(|entry| {
-            entry.disposition == ibcmd_cf::export::StorageExportDisposition::Supported
-                && entry.outputs.iter().any(|path| path == CONFIGURATION_XML)
-        }) {
+        if self.has_configuration_output(ibcmd_cf::export::StorageExportDisposition::Supported) {
             return None;
         }
         Some(
