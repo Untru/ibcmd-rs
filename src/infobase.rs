@@ -884,6 +884,11 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
     let args = staged_args.as_ref().unwrap_or(args);
 
     let finish_report = |mut report: InfobaseConfigImportReport| -> InfobaseConfigImportReport {
+        if let Some(verification) = &report.verification {
+            for warning in &verification.warnings {
+                eprintln!("[WARN] {warning}");
+            }
+        }
         if is_edt {
             report.format = "edt";
             report.source_dir =

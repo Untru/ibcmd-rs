@@ -104,6 +104,7 @@ use crate::sql::{
 pub mod base_free_cf;
 pub mod cf_load_stage;
 mod delta_stage;
+pub(crate) use delta_stage::{FormImports, default_handler_slots, same_body};
 mod import_guard;
 mod incremental_object_add;
 pub(crate) use import_guard::PreparedImport;
@@ -117,7 +118,8 @@ mod stage_guard;
 // For the import into a file infobase (`crate::file_infobase`).
 pub(crate) use override_stage::deleted_row as stage_deleted_row;
 pub(crate) use stage_guard::{
-    GuardRequest, StageKind, TreeFiles, strict_source_content_equal, verify_staged_state,
+    GuardRequest, StageKind, TreeFiles, merge_form_warnings, projected_form_matches,
+    strict_import_content_equal, strict_source_content_equal, verify_staged_state,
     verify_staged_state_locked, wanted as stage_guard_wanted,
 };
 mod stage_timing;
@@ -4315,8 +4317,11 @@ fn stage_source_objects_patch(
     // A bulk stage reads the base rows it patches in one pass (in slices on
     // several connections; one bcp query with --sqlcmd) instead of one query
     // per object (ERP УХ: over an hour without it).
-    if !args.per_row && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_none() {
+    if !args.per_row && !offline {
         let rows = timed_stage_step("base rows read", || {
+            if let Some(dir) = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR") {
+                return folder_part0_rows(Path::new(&dir));
+            }
             crate::mssql_dump::fetch_config_part0_rows(&sql, &args.database)
                 .context("failed to read the target's Config rows in bulk")
         })?;
@@ -4334,9 +4339,8 @@ fn stage_source_objects_patch(
             .collect();
         let _ = PREFETCHED_BASE_ROWS.set((args.database.clone(), shared));
     }
-    // Only the rows that change are staged (#395): the target's own export says
-    // which files of the tree it already reproduces, and the objects and rows
-    // they come from stay the target's (`delta_stage`).
+    // The target export narrows the candidates. Compare their final bodies
+    // with the prefetched rows before staging (#395).
     let mut delta = None;
     let mut all_rows_because = None;
     // The files of a partial import say themselves which rows change.
@@ -4396,6 +4400,10 @@ fn stage_source_objects_patch(
         // names them all (see `patch_refusal`).
         let mut failures = Vec::new();
         let prepare_started = std::time::Instant::now();
+        let forms = delta.as_ref().map_or_else(
+            || FormImports::new(&args.source_root),
+            |delta| delta.form_imports(&args.source_root, &manifest),
+        );
         let mut metadata_objects = parallel::install(|| {
             metadata_xmls
                 .par_iter()
@@ -4406,6 +4414,7 @@ fn stage_source_objects_patch(
                         xml.clone(),
                         Some(&source),
                         selection.map(|selection| (args.source_root.as_path(), selection)),
+                        Some(&forms),
                     )
                     .map_err(|error| patch_refusal::ObjectFailure {
                         xml: xml.clone(),
@@ -4454,7 +4463,7 @@ fn stage_source_objects_patch(
             .into_iter()
             .map(|failure| failure.xml)
             .collect::<Vec<_>>();
-        let built = if can_build && !(plan.is_empty() && rebuild.is_empty()) {
+        let mut built = if can_build && !(plan.is_empty() && rebuild.is_empty()) {
             let patched = |id: &str| {
                 metadata_objects
                     .iter()
@@ -4501,24 +4510,28 @@ fn stage_source_objects_patch(
                 module.metadata_plain_bytes = row.plain_bytes;
             }
         }
+        let built_objects = built.objects.len();
         if let Some(delta) = delta.as_mut() {
-            // What the target's own rows already hold as the tree has it is not staged;
-            // the descriptors the build compiled are.
+            // Compare the final payload, including replacement descriptors.
             let compiled = built
                 .descriptors
                 .keys()
                 .map(|id| id.to_lowercase())
                 .collect::<std::collections::HashSet<_>>();
             let pending = |name: &str| pending_update_row(&args.database, name);
+            let stored = prefetched_base_rows(&args.database);
             metadata_objects.retain_mut(|object| {
-                delta.trim_object(&args.source_root, object, &compiled, &pending)
+                delta.trim_object(&args.source_root, object, &compiled, &pending, stored)
             });
             common_modules.retain_mut(|module| {
-                delta.trim_module(&args.source_root, module, &compiled, &pending)
+                delta.trim_module(&args.source_root, module, &compiled, &pending, stored)
+            });
+            built.objects.retain_mut(|object| {
+                built.new_ids.contains(&object.object_id)
+                    || delta.trim_rebuilt(&args.source_root, object, stored)
             });
         }
         let compiled_descriptors = built.descriptors.len();
-        let built_objects = built.objects.len();
         let new_objects = built.new_ids.len();
         let mut built_files = built.built_files;
         built_files.truncate(60);
@@ -4614,6 +4627,13 @@ fn stage_source_objects_patch(
 
         // The guard: the state this stage would leave, exported with the model and
         // compared with the tree, before anything is written.
+        let slot_warnings = forms.warnings_for(|path| {
+            selection.is_none()
+                || metadata_objects
+                    .iter()
+                    .flat_map(|o| &o.body_rows)
+                    .any(|row| row.path == args.source_root.join(path))
+        });
         let verification = if verify_sparse_patch || stage_guard::wanted(args.verify) {
             let staged = bulk_stage_rows(
                 &metadata_objects,
@@ -4638,7 +4658,10 @@ fn stage_source_objects_patch(
                 )
             });
             match verified {
-                Ok(verification) => Some(verification),
+                Ok(mut verification) => {
+                    merge_form_warnings(&mut verification.warnings, slot_warnings);
+                    Some(verification)
+                }
                 Err(error) => {
                     // A row the target keeps that the tree says otherwise about (a link
                     // in a help page to an object the tree removed, say): the tree wins,
@@ -4658,6 +4681,9 @@ fn stage_source_objects_patch(
                 }
             }
         } else {
+            for warning in slot_warnings {
+                eprintln!("[WARN] {warning}");
+            }
             None
         };
         break (
@@ -5620,7 +5646,7 @@ fn prepare_metadata_object_stage(
     xml_path: PathBuf,
     source: Option<&MetadataSourceContext>,
 ) -> Result<PreparedMetadataObjectStage> {
-    prepare_metadata_object_stage_for_files(sql, database, xml_path, source, None)
+    prepare_metadata_object_stage_for_files(sql, database, xml_path, source, None, None)
 }
 
 fn prepare_metadata_object_stage_for_files(
@@ -5629,6 +5655,7 @@ fn prepare_metadata_object_stage_for_files(
     xml_path: PathBuf,
     source: Option<&MetadataSourceContext>,
     selection: Option<(&Path, &files_stage::FilesSelection)>,
+    forms: Option<&FormImports>,
 ) -> Result<PreparedMetadataObjectStage> {
     let xml = read_stage_source(source, &xml_path)
         .with_context(|| format!("failed to read XML {}", xml_path.display()))?;
@@ -5678,6 +5705,7 @@ fn prepare_metadata_object_stage_for_files(
                 &packed_metadata.properties,
                 source,
                 &axes,
+                None,
             )?
         } else {
             // The native module roles are independently compiled. No help,
@@ -5700,6 +5728,7 @@ fn prepare_metadata_object_stage_for_files(
             &packed_metadata.properties,
             source,
             &axes,
+            forms,
         )?
     };
 
@@ -5818,11 +5847,20 @@ fn prepare_metadata_body_rows(
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+    forms: Option<&FormImports>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let mut rows = Vec::new();
     for family in MetadataBodyFamily::ALL {
         let family_rows = prepare_metadata_body_family(
-            family, sql, database, xml_path, xml, properties, source, axes,
+            family,
+            sql,
+            database,
+            xml_path,
+            xml,
+            properties,
+            source,
+            axes,
+            forms.map(FormWarnings::Patch),
         );
         match family_rows {
             Ok(family_rows) => rows.extend(family_rows),
@@ -5842,6 +5880,11 @@ fn prepare_metadata_body_rows(
     Ok(rows)
 }
 
+enum FormWarnings<'a> {
+    Bootstrap(empty_stage::BootstrapWarnings<'a>),
+    Patch(&'a FormImports),
+}
+
 fn prepare_metadata_body_family(
     family: MetadataBodyFamily,
     sql: &SqlExec,
@@ -5851,11 +5894,12 @@ fn prepare_metadata_body_family(
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+    warnings: Option<FormWarnings<'_>>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     match family {
-        MetadataBodyFamily::KindBody => {
-            prepare_metadata_kind_body_rows(sql, database, xml_path, xml, properties, source, axes)
-        }
+        MetadataBodyFamily::KindBody => prepare_metadata_kind_body_rows(
+            sql, database, xml_path, xml, properties, source, axes, warnings,
+        ),
         MetadataBodyFamily::Help => {
             prepare_object_help_body_row(sql, database, xml_path, properties, source)
         }
@@ -5882,6 +5926,7 @@ fn prepare_metadata_kind_body_rows(
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+    warnings: Option<FormWarnings<'_>>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     match properties.kind.as_str() {
         "Style" => prepare_style_body_row(sql, database, xml_path, properties, source),
@@ -5919,9 +5964,9 @@ fn prepare_metadata_kind_body_rows(
         "ExchangePlan" => {
             prepare_exchange_plan_content_body_row(sql, database, xml_path, properties, source)
         }
-        "Form" | "CommonForm" => {
-            prepare_form_body_row(sql, database, xml_path, xml, properties, source, axes)
-        }
+        "Form" | "CommonForm" => prepare_form_body_row(
+            sql, database, xml_path, xml, properties, source, axes, warnings,
+        ),
         "Role" => prepare_role_rights_body_row(sql, database, xml_path, properties, source, axes),
         _ => Ok(Vec::new()),
     }
@@ -7167,6 +7212,34 @@ fn prepare_business_process_flowchart_body_row(
     }])
 }
 
+fn explicit_handler_slots(xml: &[u8]) -> Result<bool> {
+    use ibcmd_form_schema::{
+        FORM_EVENT_CALL_TYPE_ATTRIBUTE, FORM_EVENT_ELEMENT, FormCommandSchema,
+    };
+    let key = FORM_EVENT_CALL_TYPE_ATTRIBUTE.as_bytes();
+    if !xml.windows(key.len()).any(|part| part == key) {
+        return Ok(false);
+    }
+    let mut reader = Reader::from_reader(xml);
+    loop {
+        match reader.read_event()? {
+            Event::Start(tag) | Event::Empty(tag)
+                if tag.local_name().as_ref() == FORM_EVENT_ELEMENT.as_bytes()
+                    || tag.local_name().as_ref()
+                        == FormCommandSchema::ACTION_XML_NAME.as_bytes() =>
+            {
+                for attribute in tag.attributes() {
+                    if attribute?.key.local_name().as_ref() == key {
+                        return Ok(true);
+                    }
+                }
+            }
+            Event::Eof => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
 fn prepare_form_body_row(
     sql: &SqlExec,
     database: &str,
@@ -7175,6 +7248,7 @@ fn prepare_form_body_row(
     properties: &SimpleMetadataXmlProperties,
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
+    warnings: Option<FormWarnings<'_>>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let form_path = infer_form_body_path(xml_path);
     let module_path = infer_form_module_body_path(xml_path);
@@ -7294,6 +7368,14 @@ fn prepare_form_body_row(
         (None, false)
     };
     let descriptor_adopted = crate::extension::build::form_descriptor_adopted(descriptor)?;
+    let imports = match warnings {
+        Some(FormWarnings::Bootstrap(warnings)) => {
+            warnings.form(&form_path, &form_xml, descriptor_adopted);
+            None
+        }
+        Some(FormWarnings::Patch(forms)) => Some(forms),
+        None => None,
+    };
     let pack_from_source = || {
         if let Some(inherited) = inherited_form.as_deref() {
             ibcmd_form_writer::pack_native_adopted_form_with_bindings_options(
@@ -7316,6 +7398,40 @@ fn prepare_form_body_row(
             )
         }
     };
+    // Ordinary readback omits callType. Only the source writer constructs
+    // commands and event blocks from FormHandlerSlots for this dialect.
+    // A template would also preserve a hidden After when the source resets
+    // it to the implicit Before. Neither case can use the fallback writers.
+    let explicit = explicit_handler_slots(&form_xml)?;
+    if explicit
+        || base
+            .as_deref()
+            .is_some_and(|blob| !delta_stage::default_handler_slots(blob))
+    {
+        let packed = pack_from_source().with_context(|| {
+            let kind = if explicit { "explicit" } else { "implicit" };
+            format!(
+                "cannot compile {kind} handler slots in {}",
+                form_path.display()
+            )
+        });
+        let blob = match (imports, base.as_deref()) {
+            (Some(forms), Some(stored)) => forms.finish(
+                &form_path,
+                &form_xml,
+                stored,
+                module_text.as_deref(),
+                packed.map(|packed| packed.blob),
+            )?,
+            _ => packed?.blob,
+        };
+        return Ok(vec![PreparedMetadataBodyStage {
+            body_id,
+            path: form_path,
+            blob_sha256: hex_sha256(&blob),
+            blob,
+        }]);
+    }
     let mut admission_refusal = None;
     let mut native = || {
         if form_xml.is_empty() || admission_refusal.is_some() {
@@ -9066,6 +9182,14 @@ static PREFETCHED_BASE_ROWS: std::sync::OnceLock<(
     String,
     std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
 )> = std::sync::OnceLock::new();
+
+/// Use the guard's folder reader, including its part numbering checks.
+fn folder_part0_rows(dir: &Path) -> Result<std::collections::HashMap<String, Vec<u8>>> {
+    let _engine = ibcmd_cancel::engine();
+    crate::mssql_dump::with_rows_dir_table(dir, |_| {
+        crate::mssql_dump::fetch_config_part0_rows(&SqlExec::detached("folder only"), "")
+    })
+}
 
 /// The rows a bulk stage has read of `database`, when it has.
 fn prefetched_base_rows(
@@ -11935,7 +12059,7 @@ mod tests {
         // Only the descriptor file differs: its row is staged and no body is.
         let mut delta = delta_stage::Delta::for_test(&["catalogs/x.xml"], &[], &[]);
         let mut only_descriptor = object();
-        assert!(delta.trim_object(root, &mut only_descriptor, &no_ids, &none));
+        assert!(delta.trim_object(root, &mut only_descriptor, &no_ids, &none, None));
         assert!(!only_descriptor.metadata_blob.is_empty());
         assert!(only_descriptor.body_rows.is_empty());
 
@@ -11943,7 +12067,7 @@ mod tests {
         let mut delta =
             delta_stage::Delta::for_test(&["catalogs/x/ext/objectmodule.bsl"], &[], &[]);
         let mut only_module = object();
-        assert!(delta.trim_object(root, &mut only_module, &no_ids, &none));
+        assert!(delta.trim_object(root, &mut only_module, &no_ids, &none, None));
         assert!(only_module.metadata_blob.is_empty());
         assert_eq!(
             only_module
@@ -11991,7 +12115,7 @@ mod tests {
         // Nothing differs: nothing is left.
         let mut delta = delta_stage::Delta::for_test(&[], &[], &[]);
         let mut unchanged = object();
-        assert!(!delta.trim_object(root, &mut unchanged, &no_ids, &none));
+        assert!(!delta.trim_object(root, &mut unchanged, &no_ids, &none, None));
         assert_eq!(delta.stats.rows_left_out, 4);
 
         // The guard said a file of the object differs from the tree: every row is staged.
@@ -12001,7 +12125,7 @@ mod tests {
             difference: super::stage_guard::Difference::OnlyInTree,
         }]));
         let mut widened = object();
-        assert!(delta.trim_object(root, &mut widened, &no_ids, &none));
+        assert!(delta.trim_object(root, &mut widened, &no_ids, &none, None));
         assert!(!widened.metadata_blob.is_empty());
         assert_eq!(widened.body_rows.len(), 3);
     }
@@ -12022,7 +12146,7 @@ mod tests {
         let none = |_: &str| delta_stage::Pending::No;
         let mut delta = delta_stage::Delta::for_test(&["commonmodules/m/ext/module.bsl"], &[], &[]);
         let mut edited = module();
-        assert!(delta.trim_module(root, &mut edited, &HashSet::new(), &none));
+        assert!(delta.trim_module(root, &mut edited, &HashSet::new(), &none, None));
         assert_eq!(edited.row_ids(), ["m1.0"]);
         assert_eq!(edited.row_count(), 1);
         let script = super::build_stage_source_objects_sql(
@@ -12039,12 +12163,33 @@ mod tests {
 
         let mut delta = delta_stage::Delta::for_test(&["commonmodules/m.xml"], &[], &[]);
         let mut renamed = module();
-        assert!(delta.trim_module(root, &mut renamed, &HashSet::new(), &none));
+        assert!(delta.trim_module(root, &mut renamed, &HashSet::new(), &none, None));
         assert_eq!(renamed.row_ids(), ["m1"]);
 
         let mut delta = delta_stage::Delta::for_test(&[], &[], &[]);
         let mut unchanged = module();
-        assert!(!delta.trim_module(root, &mut unchanged, &HashSet::new(), &none));
+        assert!(!delta.trim_module(root, &mut unchanged, &HashSet::new(), &none, None));
+
+        let files = ["commonmodules/m.xml", "commonmodules/m/ext/module.bsl"];
+        let mut delta = delta_stage::Delta::for_test(&files, &[], &[]);
+        let mut candidate = module();
+        candidate.metadata_blob = crate::module_blob::deflate_raw(b"descriptor").unwrap();
+        candidate.module_blob = crate::module_blob::deflate_raw(b"module").unwrap();
+        let stored = std::collections::HashMap::from([
+            (
+                "m1".into(),
+                std::sync::Arc::new(candidate.metadata_blob.clone()),
+            ),
+            (
+                "m1.0".into(),
+                std::sync::Arc::new(candidate.module_blob.clone()),
+            ),
+        ]);
+        let mut changed = candidate.clone();
+        assert!(!delta.trim_module(root, &mut candidate, &HashSet::new(), &none, Some(&stored)));
+        changed.module_blob = crate::module_blob::deflate_raw(b"modified").unwrap();
+        assert!(delta.trim_module(root, &mut changed, &HashSet::new(), &none, Some(&stored)));
+        assert_eq!(changed.row_ids(), ["m1.0"]);
     }
 
     fn test_common_module_stage_object(
@@ -12288,6 +12433,7 @@ mod tests {
             &properties,
             None,
             &axes,
+            None,
         )
         .unwrap_err();
 
@@ -12315,6 +12461,7 @@ mod tests {
                 r#"<MetaDataObject version="{version}"><CommonForm><Properties><ObjectBelonging>Own</ObjectBelonging><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
             );
             fs::write(&metadata, &descriptor)?;
+            let mut issues = Vec::new();
             let rows = super::prepare_form_body_row(
                 &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
                 "",
@@ -12323,7 +12470,21 @@ mod tests {
                 &properties,
                 None,
                 &super::mssql_compile_axes_from_metadata_xml(descriptor.as_bytes())?,
+                Some(super::FormWarnings::Bootstrap(
+                    super::empty_stage::BootstrapWarnings {
+                        root: &root,
+                        issues: &mut issues,
+                    },
+                )),
             )?;
+            if version == "2.22" {
+                assert_eq!(issues.len(), 1);
+                assert_eq!(issues[0].element, "CommonForms/Item/Ext/Form.xml");
+                assert!(issues[0].message.contains("Start"));
+                assert!(!issues[0].message.contains("Finish"));
+            } else {
+                assert!(issues.is_empty());
+            }
             let body = crate::module_blob::parse_form_body_blob(&rows[0].blob)?;
             let command = &body.trailing[2];
             assert_eq!(command.contains(r#""Start",3,0,0,"#), version == "2.20");
@@ -12372,6 +12533,7 @@ mod tests {
                     &properties,
                     None,
                     &axes,
+                    None,
                 )?;
                 let plain = String::from_utf8(crate::module_blob::inflate_raw(&rows[0].blob)?)?;
                 assert!(plain.contains(r#""Start",3,0,0,"#));
@@ -12418,6 +12580,7 @@ mod tests {
             &properties,
             None,
             &test_compile_axes(),
+            None,
         )
         .unwrap();
 
@@ -12471,6 +12634,7 @@ mod tests {
             &properties,
             None,
             &test_compile_axes(),
+            None,
         )
         .unwrap_err();
 
@@ -16155,6 +16319,7 @@ mod tests {
             &properties,
             None,
             &test_compile_axes(),
+            None,
         )
         .unwrap();
 
