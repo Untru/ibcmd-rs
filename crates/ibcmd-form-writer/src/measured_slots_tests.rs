@@ -8,8 +8,8 @@ fn normalize_import_spellings() -> Result<()> {
         ("Line", "WeakSeparation"),
     ] {
         assert_eq!(
-            parse_form_group_representation_xml(alias)?,
-            parse_form_group_representation_xml(expected)?
+            parse_form_group_representation_xml(FormReadMode::PreserveExplicit, alias)?,
+            parse_form_group_representation_xml(FormReadMode::PreserveExplicit, expected)?
         );
     }
     for tag in ["Form", "UsualGroup", "Page"] {

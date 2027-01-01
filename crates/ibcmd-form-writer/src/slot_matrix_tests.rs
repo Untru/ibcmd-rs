@@ -1,4 +1,4 @@
-//! One isolated round trip per code, inactive default or structured property.
+//! One isolated probe per code, inactive default or structured property.
 //! Compare the measured element with its native siblings. Generated service
 //! names and the enclosing form's namespace declarations are outside the probe.
 use super::slot_tests::at;
@@ -499,9 +499,31 @@ fn export(parsed: &ParsedFormBodyBlob) -> Result<String> {
     .context("reader refused generated form")
 }
 
-fn round_trip(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -> Result<()> {
+fn check_probe(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -> Result<()> {
     let source = form(tag, name, &element(name, value));
     let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    if tag == "PeriodField" && name == "MinWidth" && value != "0" {
+        // The field codec knows this slot, but the stored body requires zero.
+        // Check the writer before admission and the refusal on both edit paths.
+        check_storage(at(&body, &[1])?, tag, name, value, spec)?;
+        let reason = "PeriodField has an unmeasured property bag";
+        let error = parse_form_body_plain(&body).unwrap_err();
+        anyhow::ensure!(error.to_string().contains(reason), "{error:#}");
+        let base = deflate_raw(body.as_bytes())?;
+        let edit = format!("{FORM}<ReadOnly>true</ReadOnly></Form>");
+        for xml in [edit.as_bytes(), &[]] {
+            let error = pack_form_body_blob_from_form_xml_through(
+                &base,
+                xml,
+                Some(b"// module"),
+                None,
+                None,
+            )
+            .unwrap_err();
+            anyhow::ensure!(error.to_string().contains(reason), "{error:#}");
+        }
+        return Ok(());
+    }
     let parsed = parse_form_body_plain(&body)?;
     let storage = check_storage(&parsed.layout, tag, name, value, spec);
     let xml = export(&parsed)?;
@@ -525,22 +547,11 @@ fn round_trip(tag: &str, name: &str, value: &str, spec: &form_slots::Property) -
         "expected {expected:?}, got {actual:?}, storage {storage:?}"
     );
     storage?;
-    if matches!(tag, "ContextMenu" | "AutoCommandBar") && spec.non_default(value) {
-        let bare = form(tag, name, "");
-        let base = compile_native_form_body_through(bare.as_bytes(), None, None, None)?;
-        let patched = patch(&base, &source)?;
-        check_storage(&patched.layout, tag, name, value, spec)?;
-        let actual = projection(&export(&patched)?, tag, name)?;
-        anyhow::ensure!(
-            actual == expected,
-            "patch expected {expected:?}, got {actual:?}"
-        );
-    }
     Ok(())
 }
 
 #[test]
-fn every_measured_form_slot_round_trips_in_native_order() -> Result<()> {
+fn measured_form_slots_check_storage_and_native_readback() -> Result<()> {
     let mut failures = Vec::new();
     let mut properties = 0;
     let mut cases = 0;
@@ -549,7 +560,7 @@ fn every_measured_form_slot_round_trips_in_native_order() -> Result<()> {
             properties += 1;
             for value in probes(name, spec) {
                 cases += 1;
-                if let Err(error) = round_trip(tag, name, value, spec) {
+                if let Err(error) = check_probe(tag, name, value, spec) {
                     failures.push(format!("{tag}.{name}={value}: {error:#}"));
                 }
             }
@@ -557,9 +568,8 @@ fn every_measured_form_slot_round_trips_in_native_order() -> Result<()> {
     }
     // Relative bindings require a typed owner outside the scalar oracle.
     // Keep the oracle counts independent and run these in the same sweep.
-    let empty = compile_native_form_body_through(list_form("").as_bytes(), None, None, None)?;
     for (name, member, slot, wire) in LIST_BINDINGS {
-        if let Err(error) = list_binding_round_trip(&empty, name, member, slot, wire) {
+        if let Err(error) = list_binding_round_trip(name, member, slot, wire) {
             failures.push(format!("InputField.{name}=Rows.{member}: {error:#}"));
         }
     }
@@ -858,7 +868,7 @@ fn bound_group_header_and_period_footer_use_the_declared_attribute() -> Result<(
             wire_mappings: BTreeMap::from([("Rows".to_owned(), vec!["{1,{1}}".to_owned()])]),
             replacement: BTreeMap::new(),
         };
-        round_trip(tag, name, "Rows", &spec)?;
+        check_probe(tag, name, "Rows", &spec)?;
         for dialect in ["2.21", "2.22"] {
             modern_round_trip(dialect, tag, name, "Rows", &spec)?;
         }
@@ -875,12 +885,6 @@ fn bound_group_header_and_period_footer_use_the_declared_attribute() -> Result<(
         }
     }
     Ok(())
-}
-
-fn patch(body: &str, xml: &str) -> Result<ParsedFormBodyBlob> {
-    let properties = adopted_form::parse_template_form(xml.as_bytes())?;
-    let packed = pack_form_template(body.to_owned(), Some(&properties), None, None, None)?;
-    parse_form_body_blob(&packed.blob)
 }
 
 const LIST: &str =
@@ -903,53 +907,33 @@ const LIST_BINDINGS: [(&str, &str, usize, &str); 3] = [
     ),
 ];
 
-fn list_binding_round_trip(
-    empty: &str,
-    name: &str,
-    member: &str,
-    slot: usize,
-    wire: &str,
-) -> Result<()> {
+fn list_binding_round_trip(name: &str, member: &str, slot: usize, wire: &str) -> Result<()> {
     let xml = list_form(&element(name, &format!("Rows.{member}")));
     let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
     let expected = projection(&xml, "InputField", name)?;
-    let check = |parsed: &ParsedFormBodyBlob| -> Result<()> {
-        let field = only_child(&parsed.layout)?;
-        anyhow::ensure!(at(field, &[11])? == "{1,{7}}", "wrong owner");
-        let stored = at(field, &[39, 62, slot])?;
-        anyhow::ensure!(stored == wire, "expected {wire}, got {stored}");
-        let actual = projection(&export(parsed)?, "InputField", name)?;
-        anyhow::ensure!(actual == expected, "expected {expected:?}, got {actual:?}");
-        Ok(())
-    };
-    check(&parse_form_body_plain(&body)?)?;
-    check(&patch(empty, &xml)?).context("patch")
+    let parsed = parse_form_body_plain(&body)?;
+    let field = only_child(&parsed.layout)?;
+    anyhow::ensure!(at(field, &[11])? == "{1,{7}}", "wrong owner");
+    let stored = at(field, &[39, 62, slot])?;
+    anyhow::ensure!(stored == wire, "expected {wire}, got {stored}");
+    let actual = projection(&export(&parsed)?, "InputField", name)?;
+    anyhow::ensure!(actual == expected, "expected {expected:?}, got {actual:?}");
+    Ok(())
 }
 
 #[test]
-fn multiple_value_paths_share_one_editor_and_preserve_omitted_bindings() -> Result<()> {
-    let empty = compile_native_form_body_through(list_form("").as_bytes(), None, None, None)?;
+fn multiple_value_paths_share_one_editor() -> Result<()> {
     let all: String = LIST_BINDINGS
         .iter()
         .map(|&(name, member, _, _)| element(name, &format!("Rows.{member}")))
         .collect();
     let xml = list_form(&all);
     let full = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
-    // An active tuple keeps both siblings when only the picture is supplied.
-    let picture = element("MultipleValuePictureDataPath", "Rows.Picture");
-    let partial = xml.replace(&picture, "");
-    let active = compile_native_form_body_through(partial.as_bytes(), None, None, None)?;
-    for parsed in [
-        parse_form_body_plain(&full)?,
-        patch(&empty, &xml)?,
-        patch(&active, &list_form(&picture))?,
-    ] {
-        let actual = export(&parsed)?;
-        assert_eq!(
-            projection(&actual, "InputField", "DataPath")?,
-            projection(&xml, "InputField", "DataPath")?
-        );
-    }
+    let actual = export(&parse_form_body_plain(&full)?)?;
+    assert_eq!(
+        projection(&actual, "InputField", "DataPath")?,
+        projection(&xml, "InputField", "DataPath")?
+    );
     Ok(())
 }
 
@@ -984,7 +968,6 @@ fn multiple_value_paths_use_declared_table_column_ids() -> Result<()> {
 fn multiple_value_paths_cannot_change_owner_or_guess_a_member() -> Result<()> {
     let other = LIST.replace("Rows", "Other").replace('7', "8");
     let xml = |property: &str| list_form(property).replace(LIST, &format!("{LIST}{other}"));
-    let empty = compile_native_form_body_through(xml("").as_bytes(), None, None, None)?;
     for name in [
         "MultipleValueDataPath",
         "MultipleValuePictureDataPath",
@@ -1001,7 +984,6 @@ fn multiple_value_paths_cannot_change_owner_or_guess_a_member() -> Result<()> {
                 compile_native_form_body_through(source.as_bytes(), None, None, None).is_err(),
                 "{bad}"
             );
-            assert!(patch(&empty, &source).is_err(), "{bad}");
         }
     }
     Ok(())
@@ -1019,13 +1001,12 @@ fn standalone_service_autofill_uses_its_own_payload() -> Result<()> {
         let compile =
             |xml: &str| compile_native_form_body_through(xml.as_bytes(), None, None, None);
         let default = form(tag, "Autofill", "");
-        let base = compile(&default)?;
-        let changed = compile(&disabled)?;
-        for (parsed, wire, expected) in [
-            (parse_form_body_plain(&changed)?, off, &disabled),
-            (patch(&base, &disabled)?, off, &disabled),
-            (patch(&changed, &enabled)?, on, &default),
+        for (source, wire, expected) in [
+            (&disabled, off, &disabled),
+            (&enabled, on, &default),
+            (&default, on, &default),
         ] {
+            let parsed = parse_form_body_plain(&compile(source)?)?;
             assert_eq!(at(only_child(&parsed.layout)?, &[20])?, wire, "{tag}");
             assert_eq!(
                 projection(&export(&parsed)?, tag, "Autofill")?,
@@ -1041,31 +1022,5 @@ fn standalone_service_autofill_uses_its_own_payload() -> Result<()> {
     let body = compile_native_form_body_through(companion.as_bytes(), None, None, None)?;
     let parsed = parse_form_body_plain(&body)?;
     assert_eq!(at(only_child(&parsed.layout)?, &[42, 20])?, "{1,0}");
-    Ok(())
-}
-
-#[test]
-fn overlay_refuses_a_foreign_owner_or_service_payload_before_editing() -> Result<()> {
-    for (xml, slot, invalid) in [
-        (
-            list_form(&element("MultipleValuePictureDataPath", "Rows.Picture")),
-            11,
-            "{1,{8}}",
-        ),
-        (
-            form("ContextMenu", "Autofill", &element("Autofill", "false")),
-            20,
-            "{0,1,1}",
-        ),
-    ] {
-        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
-        let parsed = parse_form_body_plain(&body)?;
-        let mut record = only_child(&parsed.layout)?.to_owned();
-        replace_braced_field(&mut record, slot, invalid)?;
-        let original = record.clone();
-        let props = adopted_form::parse_template_form(xml.as_bytes())?;
-        assert!(measured_slots::overlay(&mut record, &props, None, None).is_err());
-        assert_eq!(record, original);
-    }
     Ok(())
 }
