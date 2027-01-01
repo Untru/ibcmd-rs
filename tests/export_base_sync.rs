@@ -54,7 +54,7 @@ fn decode_base64(text: &str) -> Vec<u8> {
 
 /// The rows of a `.cf` (or a `.cf.b64`) as `mssql-dump-config --rows-dir`
 /// reads them: a CF entry's payload is the row's BinaryData (raw deflate).
-fn rows_of(cf: &Path, dir: &Path) {
+pub(super) fn rows_of(cf: &Path, dir: &Path) {
     let bytes = if cf.extension().is_some_and(|extension| extension == "b64") {
         decode_base64(&fs::read_to_string(cf).unwrap())
     } else {
@@ -77,7 +77,7 @@ fn rows_of(cf: &Path, dir: &Path) {
     }
 }
 
-fn run_dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> std::process::Output {
+pub(super) fn run_dump(rows: &Path, out: &Path, extra: &[&OsStr]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["mssql-dump-config", "--rows-dir"])
         .arg(rows)

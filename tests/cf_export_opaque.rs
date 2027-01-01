@@ -503,6 +503,81 @@ fn an_empty_root_roster_omits_common_templates_and_warns_about_other_orphans() {
     assert!(tree.join("Configuration.xml").is_file());
 }
 
+fn check_storage_warning(dir: &Path, entries: Vec<Format15Element>, id: &str, code: &str) {
+    use crate::export_base_sync::{rows_of, run_dump};
+
+    let input = dir.join("snapshot.cf");
+    let rows = dir.join("rows");
+    let tree = dir.join("streamed");
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let report = success(run(&input, &dir.join("cf"), "2.20", &[]));
+    let entry = report["export"]["storage"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["logical_name"] == id)
+        .unwrap();
+    assert_eq!(entry["warning"], code, "{entry}");
+    assert_eq!(entry["outputs"], serde_json::json!([]));
+    refused(
+        run(&input, &dir.join("strict"), "2.20", &["--fail-on-opaque"]),
+        id,
+    );
+
+    rows_of(&input, &rows);
+    let base = tree.join("ConfigDumpInfo.xml");
+    for flags in [
+        vec![],
+        vec!["--base".as_ref(), base.as_os_str(), "--sync".as_ref()],
+    ] {
+        let output = run_dump(&rows, &tree, &flags);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(id) && line.contains(code)),
+            "{stderr}"
+        );
+        assert!(tree.join("Configuration.xml").is_file());
+    }
+}
+
+#[test]
+fn an_unreadable_interface_of_a_removed_subsystem_only_warns() {
+    let temp = TempDirectory::new();
+    let owner = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let body = format!("{owner}.1");
+    let descriptor = compile_descriptor(
+        "Subsystem",
+        Path::new("Subsystems/Detached.xml"),
+        format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+            <Subsystem uuid="{owner}"><Properties><Name>Detached</Name><Synonym/><Comment/>
+            <IncludeHelpInContents>false</IncludeHelpInContents><IncludeInCommandInterface>true</IncludeInCommandInterface>
+            <UseOneCommand>false</UseOneCommand><Explanation/><Picture/><Content/></Properties>
+            <ChildObjects/></Subsystem></MetaDataObject>"#
+        )
+        .as_bytes(),
+        &DescriptorContext::standalone("2.20"),
+    )
+    .unwrap();
+    let mut entries = canonical_configuration_entries("Demo");
+    entries.push(packed(owner, std::str::from_utf8(&descriptor).unwrap()));
+    entries.push(packed(&body, "{8,0}"));
+    entries.push(packed(
+        "versions",
+        &format!(
+            r#"{{1,2,"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION},"{owner}",{FIRST_VERSION},"{body}",{FIRST_VERSION}}}"#
+        ),
+    ));
+    check_storage_warning(&temp.0, entries, &body, "orphan_descriptor");
+}
+
 // First contained object of the generated root (the properties section).
 const GROUP: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000101";
 const INTERFACE: &str = r#"{7,1,1,{0},{{0,{{"B",1}},0}},0,0,0,0,0}"#;

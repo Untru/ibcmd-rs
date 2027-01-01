@@ -1171,7 +1171,7 @@ impl MssqlDumpRowManifest {
     // A written module does not discharge a withheld Form.xml. Prefer
     // the inventory's decoder detail to the route-only diagnostic.
     fn source_failure(&self, note: Option<&str>) -> Option<String> {
-        if self.no_file_kind.is_some() {
+        if self.no_file_kind.is_some() || self.warning == Some(ORPHAN_DESCRIPTOR) {
             return None;
         }
         let reason = note.or(self.omission_failure.as_deref())?;
@@ -3027,6 +3027,7 @@ fn validate_cf_service(row: &ConfigRow, source: SourceOrigin<'_>) -> Result<()> 
 }
 
 const UNKNOWN_STORAGE_ROW: &str = "unknown_storage_row";
+const ORPHAN_DESCRIPTOR: &str = "orphan_descriptor";
 const UNRESOLVED_PARENT_LIST: &str = "unresolved_parent_configurations";
 const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
 
@@ -3116,13 +3117,29 @@ impl DumpRowContext<'_> {
             row.no_file_kind = Some("OrphanCommonTemplate");
             return;
         }
-        let kind = self.owner_kind(owner);
+        let root = self
+            .model_export
+            .and_then(model_export::ModelExport::configuration_id);
         let declared = self
             .model_export
             .and_then(|model| model.declared_kind(owner));
         let eds = self
             .eds_export
             .and_then(|index| index.reference_name(owner));
+        // A stale descriptor can identify the kind of every companion
+        // without making any of them reachable from this configuration.
+        let orphan = declared.is_none()
+            && eds.is_none()
+            && !self.is_configuration_group(owner)
+            && self
+                .metadata_texts_by_file_name
+                .get(owner)
+                .is_some_and(|row| row.header.is_some());
+        if root.is_some() && orphan {
+            row.warning = Some(ORPHAN_DESCRIPTOR);
+            return;
+        }
+        let kind = self.owner_kind(owner);
         if let Some(message) = diagnostic {
             row.omission_failure = Some(message.to_owned());
         } else if discovery == Some(source_assets::TEMPLATE_TYPE_MISS) {
@@ -3140,9 +3157,6 @@ impl DumpRowContext<'_> {
         {
             row.omission_failure = Some("required source file not written".to_owned());
         } else {
-            let root = self
-                .model_export
-                .and_then(model_export::ModelExport::configuration_id);
             // The external adapter sets the qualified owner only after
             // decoding the main row and requires its XML before publication.
             let external = matches!(source, SourceOrigin::External(refs)
@@ -3150,23 +3164,15 @@ impl DumpRowContext<'_> {
             if root.is_none() && !external {
                 return;
             }
-            row.warning = Some(
-                if declared.is_none()
-                    && eds.is_none()
-                    && self
-                        .metadata_texts_by_file_name
-                        .get(owner)
-                        .is_some_and(|row| row.header.is_some())
-                {
-                    "orphan_descriptor"
-                } else if (root == Some(owner) || self.is_configuration_group(owner))
-                    && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
-                {
-                    UNRESOLVED_PARENT_BODY
-                } else {
-                    UNKNOWN_STORAGE_ROW
-                },
-            );
+            row.warning = Some(if orphan {
+                ORPHAN_DESCRIPTOR
+            } else if (root == Some(owner) || self.is_configuration_group(owner))
+                && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
+            {
+                UNRESOLVED_PARENT_BODY
+            } else {
+                UNKNOWN_STORAGE_ROW
+            });
         }
     }
 
@@ -3496,9 +3502,7 @@ fn export_direct_storage_rows_to_source(
                 message,
             );
             entry.no_file_kind = service;
-            if note.is_none() {
-                entry.warning = row.and_then(|row| row.warning);
-            }
+            entry.warning = row.and_then(|row| row.warning);
             entries.push(entry);
         } else {
             let mut entry = StorageExportEntryReport::supported_packed(
