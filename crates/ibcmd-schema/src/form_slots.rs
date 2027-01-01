@@ -211,6 +211,11 @@ pub fn uses_nested_service_text(tag: &str, fields: &[&str], path: &[usize]) -> b
         && matches!(path, [slot] if record_slot(tag, fields, *slot).is_some())
 }
 
+/// Only these direct Form children share the form item id space.
+pub fn contains_controls(section: &[u8]) -> bool {
+    matches!(section, b"ChildItems" | b"AutoCommandBar")
+}
+
 pub fn needs_layout_check(tag: &str) -> bool {
     tag.ends_with("Field") || tag == "Table"
 }

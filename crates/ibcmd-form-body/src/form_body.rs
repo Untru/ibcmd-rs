@@ -55,6 +55,151 @@ mod measured_order {
     }
 }
 
+mod measurement_checks {
+    //! Requirements travel with the decoded control tree until the target
+    //! dialect has finished adding, replacing and removing properties.
+    use super::{
+        BTreeMap, FormAutoCommandBar, FormChildItem, FormChildItemDisplayImportanceSchema,
+        FormFieldSchema, FormSchemaWriteError,
+        measured_slots::{Properties, Value},
+    };
+    use quick_xml::{Reader, events::Event};
+
+    struct Control {
+        tag: &'static str,
+        missing: Vec<&'static str>,
+    }
+
+    impl Control {
+        fn check(self) -> Result<(), FormSchemaWriteError> {
+            if let Some(property) = self.missing.first() {
+                return Err(FormSchemaWriteError::UnwrittenControlProperty {
+                    tag: self.tag.to_owned(),
+                    property,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Checks(BTreeMap<String, Control>);
+
+    impl Checks {
+        pub(super) fn add(
+            &mut self,
+            id: &str,
+            tag: &'static str,
+            properties: &Properties,
+        ) -> Result<(), FormSchemaWriteError> {
+            let missing: Vec<_> = properties
+                .iter()
+                .filter_map(|(name, value)| (*value == Value::Required).then_some(*name))
+                .collect();
+            if !missing.is_empty()
+                && self
+                    .0
+                    .insert(id.to_owned(), Control { tag, missing })
+                    .is_some()
+            {
+                return Err(FormSchemaWriteError::InvalidControlXml);
+            }
+            Ok(())
+        }
+
+        pub(super) fn collect(
+            &mut self,
+            bar: Option<&FormAutoCommandBar>,
+            children: &[FormChildItem],
+        ) -> Result<(), FormSchemaWriteError> {
+            if let Some(bar) = bar {
+                self.add(&bar.id, "AutoCommandBar", &bar.measured)?;
+                self.collect(None, &bar.child_items)?;
+            }
+            for item in children {
+                self.add(&item.id, item.tag, &item.measured)?;
+                self.collect(None, &item.child_items)?;
+            }
+            Ok(())
+        }
+
+        pub(super) fn verify(mut self, xml: &str) -> Result<(), FormSchemaWriteError> {
+            if self.0.is_empty() {
+                return Ok(());
+            }
+            fn invalid<E>(_: E) -> FormSchemaWriteError {
+                FormSchemaWriteError::InvalidControlXml
+            }
+            let mut reader = Reader::from_str(xml);
+            let mut stack: Vec<Option<Control>> = Vec::new();
+            loop {
+                let event = reader.read_event().map_err(invalid)?;
+                match &event {
+                    Event::Start(element) | Event::Empty(element) => {
+                        let name = element.name();
+                        let tag = name.as_ref();
+                        if let Some(Some(parent)) = stack.last_mut() {
+                            parent.missing.retain(|key| {
+                                *key == FormChildItemDisplayImportanceSchema::ATTRIBUTE
+                                    || key.as_bytes() != tag
+                            });
+                        }
+                        // These sections have independent id spaces. The base
+                        // document has already passed its own checks.
+                        if stack.len() == 1 && !ibcmd_schema::form_slots::contains_controls(tag) {
+                            if matches!(event, Event::Start(_)) {
+                                reader.read_to_end(name).map_err(invalid)?;
+                            }
+                            continue;
+                        }
+                        let mut control = None;
+                        if let Some(id) = element.try_get_attribute("id").map_err(invalid)? {
+                            let id = std::str::from_utf8(&id.value)
+                                .map_err(|_| FormSchemaWriteError::InvalidControlXml)?;
+                            if let Some(expected) = self.0.get(id)
+                                && (expected.tag.as_bytes() == tag
+                                    || (expected.tag == FormFieldSchema::DOCUMENT_CODEC
+                                        && tag == FormFieldSchema::REPRESENTABLE.as_bytes()))
+                            {
+                                control = self.0.remove(id);
+                            }
+                        }
+                        if let Some(current) = &mut control
+                            && element
+                                .try_get_attribute(FormChildItemDisplayImportanceSchema::ATTRIBUTE)
+                                .map_err(invalid)?
+                                .is_some()
+                        {
+                            current.missing.retain(|key| {
+                                *key != FormChildItemDisplayImportanceSchema::ATTRIBUTE
+                            });
+                        }
+                        if matches!(event, Event::Start(_)) {
+                            stack.push(control);
+                        } else if let Some(current) = control {
+                            current.check()?;
+                        }
+                    }
+                    Event::End(_) => {
+                        if let Some(current) =
+                            stack.pop().ok_or(FormSchemaWriteError::InvalidControlXml)?
+                        {
+                            current.check()?;
+                        }
+                    }
+                    Event::Eof if stack.is_empty() => break,
+                    Event::Eof => return Err(FormSchemaWriteError::InvalidControlXml),
+                    _ => {}
+                }
+            }
+            for missing in self.0.into_values() {
+                missing.check()?;
+            }
+            Ok(())
+        }
+    }
+}
+
 mod measured_slots {
     //! Additional properties of the measured record revisions. The enclosing
     //! reader normalizes conditional prefixes and recognizes the control first.
@@ -196,37 +341,6 @@ mod measured_slots {
                 properties.push((name, Value::Required));
             }
         }
-    }
-
-    pub(super) fn verify(
-        xml: &str,
-        tag: &str,
-        properties: &Properties,
-        indent: usize,
-    ) -> Result<(), FormSchemaWriteError> {
-        let mut siblings = None;
-        for (name, value) in properties {
-            if *value != Value::Required {
-                continue;
-            }
-            let written = if *name == FormChildItemDisplayImportanceSchema::ATTRIBUTE {
-                FormChildItemDisplayImportanceSchema::written(xml)
-            } else {
-                if siblings.is_none() {
-                    siblings = Some(measured_order::siblings(xml, indent)?);
-                }
-                siblings
-                    .as_ref()
-                    .is_some_and(|list| list.iter().any(|(child, _)| child == *name))
-            };
-            if !written {
-                return Err(FormSchemaWriteError::UnwrittenControlProperty {
-                    tag: tag.to_owned(),
-                    property: name,
-                });
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn insert(
@@ -828,7 +942,41 @@ pub fn extract_form_body_xml_from_body_detailed_timed(
     adoption: Option<&super::form_extension::FormAdoption>,
     timings: Option<&mut MssqlDumpTimingReport>,
 ) -> Option<DetailedFormBodyExtraction> {
-    extract_form_body_xml_from_body_detailed_single(body, context, adoption, timings)
+    extract_form_body_xml_for_dialect(
+        body,
+        context,
+        adoption,
+        timings,
+        Ok::<_, std::convert::Infallible>,
+    )
+    .unwrap()
+}
+
+/// Complete the target dialect before checking stored properties. In
+/// particular the intermediate 2.20 writer cannot spell every 8.5 code.
+pub fn extract_form_body_xml_for_dialect<E>(
+    body: &ParsedFormBodyBlob,
+    context: &FormParseContext<'_>,
+    adoption: Option<&super::form_extension::FormAdoption>,
+    timings: Option<&mut MssqlDumpTimingReport>,
+    finish: impl FnOnce(String) -> Result<String, E>,
+) -> Result<Option<DetailedFormBodyExtraction>, E> {
+    let mut checks = measurement_checks::Checks::default();
+    let extraction = extract_form_body_xml_from_body_detailed_single(
+        body,
+        context,
+        adoption,
+        timings,
+        &mut checks,
+    );
+    let Some(DetailedFormBodyExtraction::Emitted { xml, diagnostics }) = extraction else {
+        return Ok(extraction);
+    };
+    let xml = finish(xml)?;
+    Ok(Some(match checks.verify(&xml) {
+        Ok(()) => DetailedFormBodyExtraction::Emitted { xml, diagnostics },
+        Err(error) => DetailedFormBodyExtraction::Rejected { diagnostics, error },
+    }))
 }
 
 fn extract_form_body_xml_from_body_detailed_single(
@@ -836,6 +984,7 @@ fn extract_form_body_xml_from_body_detailed_single(
     context: &FormParseContext<'_>,
     adoption: Option<&super::form_extension::FormAdoption>,
     mut timings: Option<&mut MssqlDumpTimingReport>,
+    checks: &mut measurement_checks::Checks,
 ) -> Option<DetailedFormBodyExtraction> {
     // Every reader below splits the values it meets, each once per value that
     // encloses them; the body's nesting is read once for all of them instead.
@@ -1397,6 +1546,9 @@ fn extract_form_body_xml_from_body_detailed_single(
         );
     }
     let started = Instant::now();
+    if let Err(error) = checks.collect(auto_command_bar.as_ref(), &child_items) {
+        return Some(DetailedFormBodyExtraction::Rejected { diagnostics, error });
+    }
     let xml = match format_form_body_open_xml_with_dcs_profiles(
         &properties,
         auto_command_bar.as_ref(),
@@ -33340,7 +33492,6 @@ fn format_form_body_open_xml_with_dcs_profiles(
         }
     }
     if let Some(command_bar) = auto_command_bar {
-        let start = xml.len();
         let display_importance = command_bar
             .display_importance
             .map(|value| format!(" DisplayImportance=\"{}\"", escape_xml_text(value)))
@@ -33396,7 +33547,6 @@ fn format_form_body_open_xml_with_dcs_profiles(
                 true,
             ));
         }
-        measured_slots::verify(&xml[start..], "AutoCommandBar", &command_bar.measured, 2)?;
     }
     if !events.is_empty() {
         xml.push_str("\t<Events>\r\n");
@@ -34577,9 +34727,7 @@ pub(super) fn format_form_child_item_xml(
     table_addition_child: bool,
 ) -> Result<String, FormSchemaWriteError> {
     if item.tag == "ContextMenu" {
-        let xml = format_form_context_menu_xml(item, indent)?;
-        measured_slots::verify(&xml, item.tag, &item.measured, indent + 1)?;
-        return Ok(xml);
+        return format_form_context_menu_xml(item, indent);
     }
     let tab = "\t".repeat(indent);
     let display_importance = item
@@ -34597,9 +34745,7 @@ pub(super) fn format_form_child_item_xml(
             .iter()
             .all(|(name, _)| *name == FormChildItemDisplayImportanceSchema::ATTRIBUTE)
     {
-        let xml = empty_form_service_item_xml(item, &tab, &display_importance);
-        measured_slots::verify(&xml, item.tag, &item.measured, indent + 1)?;
-        return Ok(xml);
+        return Ok(empty_form_service_item_xml(item, &tab, &display_importance));
     }
     let early_title_for_field = matches!(
         item.tag,
@@ -37658,7 +37804,6 @@ pub(super) fn format_form_child_item_xml(
     }
     xml.push_str(&format!("{tab}</{}>\r\n", item.tag));
     measured_slots::insert(&mut xml, item.tag, &item.measured, indent + 1)?;
-    measured_slots::verify(&xml, item.tag, &item.measured, indent + 1)?;
     Ok(xml)
 }
 

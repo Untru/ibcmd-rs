@@ -24165,13 +24165,14 @@ fn the_smaller_owners_write_their_moved_properties_in_the_native_order() {
         r#"{22,{58,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"RowsBar",{1,0},{1,0},0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{0,0,1},0,1,0,0,0,3,3,0}"#,
     );
 
-    for tag in [
-        "SearchStringAddition",
-        "SearchControlAddition",
-        "ViewStatusAddition",
+    for (tag, code) in [
+        ("SearchStringAddition", "0"),
+        ("SearchControlAddition", "2"),
+        ("ViewStatusAddition", "1"),
     ] {
         let mut addition = base.clone();
         addition.tag = tag;
+        addition.item_type = parse_form_search_addition_type(code);
         addition.auto_command_bar_empty_element = false;
         addition.enabled = Some(false);
         addition.addition_source_item = Some("Список".to_string());

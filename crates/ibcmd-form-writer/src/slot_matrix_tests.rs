@@ -895,16 +895,43 @@ fn modern_xml(tag: &str, name: &str, property: &str, dialect: &str) -> String {
 
 fn modern_export(parsed: &ParsedFormBodyBlob, dialect: &str) -> Result<String> {
     let (base, facts) = ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(parsed)?;
-    let (xml, assets) = crate::form::xml_2_21_writer::apply_form_facts_for_dialect(
-        export(&base)?,
-        &facts,
-        &BTreeMap::new(),
+    use ibcmd_form_body::form_body::{
+        DetailedFormBodyExtraction, extract_form_body_xml_for_dialect,
+    };
+
+    let result = extract_form_body_xml_for_dialect(
+        &base,
+        &FormParseContext::new(
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            None,
+            None,
+        ),
         None,
-        true,
-        dialect == "2.21",
+        None,
+        |xml| -> Result<String> {
+            let (xml, assets) = crate::form::xml_2_21_writer::apply_form_facts_for_dialect(
+                xml,
+                &facts,
+                &BTreeMap::new(),
+                None,
+                true,
+                dialect == "2.21",
+            )?;
+            anyhow::ensure!(assets.is_empty(), "unexpected inline resource");
+            Ok(xml)
+        },
     )?;
-    anyhow::ensure!(assets.is_empty(), "unexpected inline resource");
-    Ok(xml)
+    match result {
+        Some(DetailedFormBodyExtraction::Emitted { xml, .. }) => Ok(xml),
+        Some(DetailedFormBodyExtraction::Rejected { error, .. }) => anyhow::bail!("{error:?}"),
+        _ => anyhow::bail!("reader refused generated form"),
+    }
 }
 
 fn modern_round_trip(
@@ -980,6 +1007,31 @@ fn shared_form_enums_match_measured_storage_and_export() -> Result<()> {
                 assert_eq!(map.from_xml(xml), Some(entry));
                 modern_round_trip(dialect, tag, name, value, spec)?;
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn modern_codes_in_shared_slots_are_checked_after_dialect_writing() -> Result<()> {
+    for (build, dialect) in [(Build::V851, "2.21"), (Build::V854, "2.22")] {
+        for (tag, name, value) in [
+            (
+                "UsualGroup",
+                "ControlRepresentation",
+                "ButtonInParentElement",
+            ),
+            ("Button", "PictureLocation", "Bottom"),
+            ("ProgressBarField", "Orientation", "HorizontalIfPossible"),
+            ("TrackBarField", "Orientation", "HorizontalIfPossible"),
+        ] {
+            modern_round_trip(
+                dialect,
+                tag,
+                name,
+                value,
+                build.property(tag, name).unwrap(),
+            )?;
         }
     }
     Ok(())

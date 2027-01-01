@@ -67,6 +67,16 @@ fn column_zero_requires_a_value_list_owner() {
     assert_eq!(resolve(&bindings).as_deref(), Some("Choices.Value"));
 }
 
+fn verify(
+    xml: &str,
+    tag: &'static str,
+    properties: &measured_slots::Properties,
+) -> Result<(), FormSchemaWriteError> {
+    let mut checks = measurement_checks::Checks::default();
+    checks.add("1", tag, properties)?;
+    checks.verify(xml)
+}
+
 #[test]
 fn a_stored_code_requires_its_own_element_or_attribute() {
     let mut fields = vec!["0"; 59];
@@ -75,9 +85,9 @@ fn a_stored_code_requires_its_own_element_or_attribute() {
     fields[55] = "99";
     let mut checks = Vec::new();
     measured_slots::require_stored(&mut checks, "CalendarField", &fields, 0);
-    let xml = "<CalendarField>\r\n\t<ContextMenu>\r\n\t\t<Enabled>false</Enabled>\r\n\t</ContextMenu>\r\n</CalendarField>\r\n";
+    let xml = "<CalendarField id=\"1\">\r\n\t<ContextMenu>\r\n\t\t<Enabled>false</Enabled>\r\n\t</ContextMenu>\r\n</CalendarField>\r\n";
     assert!(matches!(
-        measured_slots::verify(xml, "CalendarField", &checks, 1),
+        verify(xml, "CalendarField", &checks),
         Err(FormSchemaWriteError::UnwrittenControlProperty {
             property: "DisplayImportance",
             ..
@@ -85,7 +95,7 @@ fn a_stored_code_requires_its_own_element_or_attribute() {
     ));
     let shortcut = vec![("Shortcut", measured_slots::Value::Required)];
     assert!(matches!(
-        measured_slots::verify("<ContextMenu/>", "ContextMenu", &shortcut, 1),
+        verify("<ContextMenu id=\"1\"/>", "ContextMenu", &shortcut),
         Err(FormSchemaWriteError::UnwrittenControlProperty {
             property: "Shortcut",
             ..
@@ -99,7 +109,7 @@ fn a_stored_code_requires_its_own_element_or_attribute() {
         let entry = checks.iter().find(|(key, _)| *key == name).unwrap();
         let single = vec![entry.clone()];
         assert!(matches!(
-            measured_slots::verify(xml, "CalendarField", &single, 1),
+            verify(xml, "CalendarField", &single),
             Err(FormSchemaWriteError::UnwrittenControlProperty { property, .. }) if property == name
         ));
     }
