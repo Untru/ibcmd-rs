@@ -501,11 +501,13 @@ fn compare_bag(
 
 fn compare_revision_54(item: &FormXmlChildItem, values: &[&str]) -> Result<()> {
     anyhow::ensure!(
-        item.row_filter_nil != Some(false),
+        item.row_filter_nil != Some(false)
+            && item.empty_table_value != TableBagKey::empty_key("RowFilter"),
         "unsupported Table RowFilter"
     );
     anyhow::ensure!(
-        item.top_level_parent_nil != Some(false),
+        item.top_level_parent_nil != Some(false)
+            && item.empty_table_value != TableBagKey::empty_key("TopLevelParent"),
         "unsupported Table TopLevelParent"
     );
     let name =
@@ -542,6 +544,25 @@ fn flag(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_54_refuses_explicit_empty_strings_by_property() -> Result<()> {
+        for name in ["RowFilter", "TopLevelParent"] {
+            let xml = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Table name="Rows" id="1"><{name}/></Table></ChildItems></Form>"#
+            );
+            let properties =
+                adopted_form::parse_template_form_for(xml.as_bytes(), FormReadMode::Stored)?;
+            let item = &properties.child_items[0];
+            assert_eq!(item.empty_table_value, TableBagKey::empty_key(name));
+            let mut stored = ["0"; 99];
+            stored[0] = FormTableSchema::REVISION;
+            stored[5] = r#""Rows""#;
+            let error = compare_revision_54(item, &stored).unwrap_err();
+            assert_eq!(error.to_string(), format!("unsupported Table {name}"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn unresolved_bindings_and_defaults_share_one_form_warning() -> Result<()> {
