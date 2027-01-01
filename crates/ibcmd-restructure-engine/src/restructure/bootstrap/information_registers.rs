@@ -31,7 +31,7 @@ use ibcmd_metadata_model::metadata_model::{
     common::{Header, Localized, validate_registry_identity},
     export::ObjectNames,
     types::{builtin_type_qname, type_pattern},
-    xml::MetadataXml,
+    xml::{Element, MetadataXml},
 };
 use ibcmd_restructure::{
     brace::{Brace, NIL_UUID},
@@ -63,6 +63,22 @@ pub(super) struct InformationRegister {
     include_help: bool,
     standard_commands: bool,
     presentations: Vec<(&'static str, Localized)>,
+}
+
+fn validate_binary_storage(properties: &Element) -> Result<()> {
+    ensure!(
+        properties
+            .child_text("BinaryDataStorageLocationUse")
+            .is_none_or(|v| v == l::DEFAULT_BINARY_LOCATION),
+        "unmeasured information register binary storage location"
+    );
+    ensure!(
+        properties
+            .child_text("BinaryDataStorageLocationUseField")
+            .is_none_or(str::is_empty),
+        "information register BinaryDataStorageLocationUseField requires a measured physical layout"
+    );
+    Ok(())
 }
 
 /// This reader consumes the same decoded descriptor used for the strict
@@ -193,11 +209,7 @@ pub(super) fn decode(
                     "master information register dimension requires its own physical contract"
                 );
             } else {
-                ensure!(
-                    p.child_text("BinaryDataStorageLocationUse")
-                        .is_none_or(|v| v == l::DEFAULT_BINARY_LOCATION),
-                    "unmeasured information register binary storage location"
-                );
+                validate_binary_storage(p)?;
             }
             members.push(Member {
                 header: member,
@@ -616,4 +628,33 @@ pub(super) fn append_caches(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_publication_refuses_a_storage_reference_even_with_default_use() -> Result<()> {
+        for mode in [
+            "",
+            "<BinaryDataStorageLocationUse>DontUse</BinaryDataStorageLocationUse>",
+        ] {
+            let check = |reference: &str| -> Result<()> {
+                let xml =
+                    format!("<Resource><Properties>{mode}{reference}</Properties></Resource>");
+                let doc = MetadataXml::parse(xml.as_bytes())?;
+                validate_binary_storage(doc.object()?)
+            };
+            check("")?;
+            check("<BinaryDataStorageLocationUseField/>")?;
+            let error = check(
+                "<BinaryDataStorageLocationUseField>InformationRegister.Other</BinaryDataStorageLocationUseField>",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("BinaryDataStorageLocationUseField"));
+        }
+        Ok(())
+    }
 }
