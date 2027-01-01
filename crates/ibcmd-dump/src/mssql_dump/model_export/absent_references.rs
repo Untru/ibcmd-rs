@@ -208,6 +208,49 @@ fn saved_form_uses_the_unchanged_current_owner() -> Result<()> {
 }
 
 #[test]
+fn unreadable_owner_or_list_keeps_unresolved_descriptors_live() -> Result<()> {
+    use ibcmd_format_schema::data_processor::FORMS_COLLECTION_CLASS;
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let root = configuration(version, &[("DataProcessor", "Work", OTHER)])?;
+    let form = managed_form(LIVE, "Edit")?;
+    let malformed = format!(
+        r#"{{1,{{17,{{1,{{1,0,{OTHER}}},"Work",{{0}},"",0,0}}}},1,{{{FORMS_COLLECTION_CLASS},2,{LIVE}}}}}"#
+    );
+    let oversized = malformed.replace(",2,", &format!(",{},", usize::MAX));
+    let empty_member = malformed.replace(&format!(",2,{LIVE}"), ",0,");
+    for owner in [
+        None,
+        Some(binary_row(OTHER, vec![0xff])),
+        Some(binary_row(
+            OTHER,
+            ibcmd_module_blob::deflate_raw(empty_member.as_bytes())?,
+        )),
+        Some(descriptor_row(
+            OTHER.into(),
+            &parse_row(malformed.as_bytes())?,
+        )),
+        Some(descriptor_row(
+            OTHER.into(),
+            &parse_row(oversized.as_bytes())?,
+        )),
+    ] {
+        let mut rows = vec![root.clone(), form.clone()];
+        rows.extend(owner);
+        let (audit, inputs) = audit_for_model(&rows, true);
+        let plan = ModelPlan::from_inputs(&rows, &audit.rows, version, false, inputs);
+        assert!(plan.has_root() && plan.kind_of(LIVE).is_none());
+        let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+        assert!(!orphans.contains_row(LIVE));
+        let body = format!("{LIVE}.0");
+        assert!(!orphans.contains_row(&body));
+        let cause = orphans.uncertainty_for(&body).expect("unreadable owner");
+        assert!(cause.contains(OTHER), "{cause}");
+        assert_eq!(orphans.uncertainty_for(OTHER), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn detached_owners_cannot_claim_live_nested_paths() -> Result<()> {
     let (version, profile) = DIALECTS[0];
     let nested = |id: &str, name: &str, children: Vec<String>| -> Result<ConfigRow> {

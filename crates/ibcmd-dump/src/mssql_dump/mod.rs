@@ -3057,7 +3057,10 @@ const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
 /// An object with a stored header can outlive its entry in the configuration
 /// roster. External data sources index their children separately.
 #[derive(Default)]
-struct OrphanDescriptors(BTreeSet<String>);
+struct OrphanDescriptors {
+    unclaimed: BTreeSet<String>,
+    uncertainty: Option<String>,
+}
 
 impl OrphanDescriptors {
     fn from_plan(
@@ -3068,28 +3071,43 @@ impl OrphanDescriptors {
         let Some(plan) = plan.filter(|plan| plan.has_root()) else {
             return Self::default();
         };
-        Self(
-            metadata
-                .iter()
-                .filter(|row| {
-                    row.header.is_some()
-                        && plan.kind_of(&row.file_name).is_none()
-                        && eds
-                            .and_then(|index| index.reference_name(&row.file_name))
-                            .is_none()
-                })
-                .map(|row| row.file_name.clone())
-                .collect(),
-        )
+        let unclaimed = metadata
+            .iter()
+            .filter(|row| {
+                row.header.is_some()
+                    && plan.kind_of(&row.file_name).is_none()
+                    && eds
+                        .and_then(|index| index.reference_name(&row.file_name))
+                        .is_none()
+            })
+            .map(|row| row.file_name.clone())
+            .collect::<BTreeSet<_>>();
+        if unclaimed.is_empty() {
+            return Self::default();
+        }
+        Self {
+            unclaimed,
+            uncertainty: plan.verify_ownership(metadata).err().map(|e| e.to_string()),
+        }
     }
 
-    fn contains_row(&self, id: &str) -> bool {
-        self.0
+    fn unclaimed_row(&self, id: &str) -> bool {
+        self.unclaimed
             .contains(id.split_once('.').map_or(id, |(owner, _)| owner))
     }
 
+    fn contains_row(&self, id: &str) -> bool {
+        self.uncertainty.is_none() && self.unclaimed_row(id)
+    }
+
+    fn uncertainty_for(&self, id: &str) -> Option<&str> {
+        self.uncertainty
+            .as_deref()
+            .filter(|_| self.unclaimed_row(id))
+    }
+
     fn retain_live<T>(&self, paths: &mut BTreeMap<String, T>) {
-        if !self.0.is_empty() {
+        if !self.unclaimed.is_empty() && self.uncertainty.is_none() {
             paths.retain(|id, _| !self.contains_row(id));
         }
     }
@@ -3106,7 +3124,7 @@ impl OrphanDescriptors {
         self.retain_live(modules);
         self.retain_live(forms);
         self.retain_live(subsystems);
-        if !self.0.is_empty() {
+        if !self.unclaimed.is_empty() && self.uncertainty.is_none() {
             templates.retain(|id, template| template.orphaned || !self.contains_row(id));
         }
     }
@@ -3277,7 +3295,10 @@ impl DumpRowContext<'_> {
                     .map(|h| h.name.as_str())
             })
             .unwrap_or("unknown");
-        format!("kind={kind} name={name}")
+        match self.orphans.uncertainty_for(id) {
+            Some(reason) => format!("kind={kind} name={name} ownership unknown ({reason})"),
+            None => format!("kind={kind} name={name}"),
+        }
     }
 }
 
@@ -4097,8 +4118,14 @@ fn dump_table_rows_with_options_mode(
             (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
         )
     });
-    let orphans =
-        OrphanDescriptors::from_plan(model_plan.as_ref(), metadata_texts, eds_export.as_ref());
+    // Detached entries can be a subset. A standalone extension has its own
+    // manifest and runs with the extension context active.
+    let detached = matches!(source, SourceOrigin::Standalone) && active_extension.is_none();
+    let orphans = OrphanDescriptors::from_plan(
+        model_plan.as_ref().filter(|_| !detached),
+        metadata_texts,
+        eds_export.as_ref(),
+    );
     let inputs = model_plan
         .as_ref()
         .map_or(&descriptor_inputs, |plan| &plan.inputs);

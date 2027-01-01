@@ -385,17 +385,10 @@ fn collect_owned(
     let Some(members) = node.as_list() else {
         return;
     };
-    if let (Some(class), Some(count)) = (
-        members.first().and_then(Brace::as_atom),
-        members.get(1).and_then(Brace::as_atom),
-    ) && let Some(kind) = classes.get(class)
-        && let Ok(count) = count.parse::<usize>()
-        && members.len() == count + 2
-        && members[2..].iter().all(|member| member.as_atom().is_some())
-    {
-        for member in &members[2..] {
+    if let Some((_, kind, listed)) = group_shape(members, classes) {
+        for member in listed {
             if let Some(uuid) = member.as_atom() {
-                out.push((*kind, uuid.to_ascii_lowercase()));
+                out.push((kind, uuid.to_ascii_lowercase()));
             }
         }
         return;
@@ -429,14 +422,8 @@ fn group_shape<'a>(
     classes: &HashMap<&str, &'static str>,
 ) -> Option<(&'a str, &'static str, &'a [Brace])> {
     let class = members.first().and_then(Brace::as_atom)?;
-    let count = members
-        .get(1)
-        .and_then(Brace::as_atom)?
-        .parse::<usize>()
-        .ok()?;
-    let kind = classes.get(class)?;
-    (members.len() == count + 2 && members[2..].iter().all(|member| member.as_atom().is_some()))
-        .then_some((class, *kind, &members[2..]))
+    let &kind = classes.get(class)?;
+    Some((class, kind, group_members(members)?))
 }
 
 fn collect_groups(node: &Brace, classes: &HashMap<&str, &'static str>, out: &mut Vec<OwnedGroup>) {

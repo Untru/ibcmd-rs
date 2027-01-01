@@ -437,6 +437,8 @@ impl ModelPlan {
                 };
                 Some(owned_objects(&tree))
             };
+            // An empty fallback is useful for name discovery only. Before
+            // dropping any descriptor, verify_ownership checks the lists.
             read().unwrap_or_default()
         };
         let mut pending = parallel::install_memory_bound_or_inline(|| {
@@ -523,6 +525,71 @@ impl ModelPlan {
 
     pub(super) fn has_root(&self) -> bool {
         self.root.is_some()
+    }
+
+    /// The tolerant name reader can recover some children from a damaged
+    /// descriptor. Only a complete traversal can establish non-membership.
+    /// Pay for this check only when a stored descriptor would be dropped.
+    pub(super) fn verify_ownership(&self, texts: &[MetadataTextRow]) -> Result<()> {
+        use ibcmd_metadata_model::metadata_model::brace::parse_row_strict;
+        use ibcmd_metadata_model::metadata_model::export::names::owned_objects_strict;
+
+        // The cached tree accepts empty fields for name recovery. A missing
+        // member must not turn into evidence of an empty list.
+        let strict_tree = |row: &MetadataTextRow| {
+            let raw = self
+                .inputs
+                .get(&row.file_name)
+                .map_or(row.text.as_str(), |input| input.raw.as_str());
+            parse_row_strict(raw.as_bytes())
+        };
+        let root = self.root.as_deref().context("no configuration root")?;
+        let mut roots = texts
+            .iter()
+            .filter(|row| is_configuration_metadata_row(row));
+        let configuration = roots.next().context("missing configuration descriptor")?;
+        if roots.next().is_some() {
+            bail!("multiple configuration descriptors");
+        }
+        strict_tree(configuration).with_context(|| format!("unreadable configuration {root}"))?;
+        let layout = parse_configuration_root_layout(&configuration.text, root)
+            .with_context(|| format!("unreadable configuration lists in {root}"))?;
+        for family in layout.child_families {
+            for id in family.children {
+                if family.kind.is_none() || self.kinds.get(&id).copied() != family.kind {
+                    bail!("unresolved declaration {id} in configuration {root}");
+                }
+            }
+        }
+
+        let mut pending = self
+            .kinds
+            .iter()
+            .chain(&self.owned_kinds)
+            .filter(|(_, kind)| !is_independent_leaf(kind))
+            .map(|(id, _)| id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        for row in texts {
+            let id = row.file_name.as_str();
+            if !pending.remove(id) {
+                continue;
+            }
+            if row.header.is_none() {
+                bail!("unreadable owner header {id}");
+            }
+            let tree = strict_tree(row).with_context(|| format!("unreadable owner {id}"))?;
+            let children = owned_objects_strict(&tree)
+                .with_context(|| format!("unreadable child list in owner {id}"))?;
+            for (kind, child) in children {
+                if self.owned_kinds.get(&child) != Some(&kind) {
+                    bail!("unresolved {kind} {child} in owner {id}");
+                }
+            }
+        }
+        if let Some(id) = pending.into_iter().min() {
+            bail!("missing or unreadable owner {id}");
+        }
+        Ok(())
     }
 
     pub(super) fn has_descriptors(&self) -> bool {
