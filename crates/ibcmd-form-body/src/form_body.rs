@@ -34727,20 +34727,22 @@ pub(super) fn format_form_child_item_xml(
         // WMS -- carries an `<Item>`, and not one carries a bare `<Type>`.
         // Writing the type alone put a block the platform leaves out on an
         // addition whose slot 19 names no owner.
-        if item.addition_source_item.is_some() {
+        if let Some(source_item) = &item.addition_source_item {
+            let item_type =
+                item.item_type
+                    .ok_or_else(|| FormSchemaWriteError::UnwrittenControlProperty {
+                        tag: item.tag.to_owned(),
+                        property: "AdditionSource.Type",
+                    })?;
             xml.push_str(&format!("{tab}\t<AdditionSource>\r\n"));
-            if let Some(source_item) = &item.addition_source_item {
-                xml.push_str(&format!(
-                    "{tab}\t\t<Item>{}</Item>\r\n",
-                    escape_xml_text(source_item)
-                ));
-            }
-            if let Some(item_type) = item.item_type {
-                xml.push_str(&format!(
-                    "{tab}\t\t<Type>{}</Type>\r\n",
-                    escape_xml_text(item_type)
-                ));
-            }
+            xml.push_str(&format!(
+                "{tab}\t\t<Item>{}</Item>\r\n",
+                escape_xml_text(source_item)
+            ));
+            xml.push_str(&format!(
+                "{tab}\t\t<Type>{}</Type>\r\n",
+                escape_xml_text(item_type)
+            ));
             xml.push_str(&format!("{tab}\t</AdditionSource>\r\n"));
         }
     } else if let Some(item_type) = item.item_type {
