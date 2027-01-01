@@ -55,6 +55,47 @@ fn unknown_codes_and_malformed_references_are_not_guessed() {
     }
 }
 
+#[test]
+fn packed_fonts_require_known_bits_and_exact_scale_tails() -> anyhow::Result<()> {
+    use ibcmd_ir::style_codec::{decode_font_brace, encode_font_brace};
+
+    for (rev, profile) in [(7, ProfileId::V8_3_27), (8, ProfileId::V8_5_1)] {
+        for (kind, slot) in [(1, "{0},"), (2, "{-20},"), (3, "")] {
+            let row = |mask: i64, tail: &str| {
+                parse_row(format!("{{{rev},{kind},{mask},{slot}{tail}}}").as_bytes())
+            };
+            for (mask, tail) in [
+                (0, "1,100"),
+                (512, "1,120"),
+                (575, r#"100,700,1,0,1,"Example",1,100"#),
+            ] {
+                let input = row(mask, tail)?;
+                let font = decode_font_brace(&input, &NoLookup, "font")?;
+                assert_eq!(encode_font_brace(&font, profile, &NoLookup, "font")?, input);
+            }
+            for (mask, tail) in [
+                (64, "1,100"),
+                (128, "1,100"),
+                (256, "1,100"),
+                (256, "1,100,0"),
+                (1024, "1,100"),
+                (0, "1"),
+                (0, "1,120"),
+                (0, "1,100,0"),
+                (512, "1,120,0"),
+                (512, "0,120"),
+            ] {
+                let bad = row(mask, tail)?;
+                assert!(
+                    decode_font_brace(&bad, &NoLookup, "font").is_err(),
+                    "{bad:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sample_header(profile: ProfileId) -> &'static str {
     match profile {
         ProfileId::V8_3_27 | ProfileId::V8_5_1 => {

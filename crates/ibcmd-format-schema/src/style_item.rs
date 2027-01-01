@@ -24,6 +24,12 @@ pub const COLOR_TYPE_UUID: &str = "9cd510c7-abfc-11d4-9434-004095e12fc7";
 pub const FONT_TYPE_UUID: &str = "9cd510c8-abfc-11d4-9434-004095e12fc7";
 pub const BORDER_TYPE_UUID: &str = "4d10ca00-111a-4d43-9c96-92cd773716de";
 
+/// Packed WindowsFont, StyleItem and AutoFont rows carry six optional
+/// members and a scale bit. The marker and scale slots are unconditional.
+pub const FONT_SCALE_MASK: i64 = 1 << 9;
+pub const PACKED_FONT_MASK: i64 = 0x3f | FONT_SCALE_MASK;
+pub const FONT_LINE_HEIGHT_MASK: i64 = 1 << 8;
+
 /// Revision seven may use a zero mask only with the full absolute-font
 /// layout, including the face, unit and scale. Writers still emit 575.
 pub fn matches_zero_mask_absolute_font<'a>(
