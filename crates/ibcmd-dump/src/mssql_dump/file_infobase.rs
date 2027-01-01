@@ -88,7 +88,7 @@ pub(super) fn read_scope_active() -> bool {
 /// The `CONFIG` table of a file infobase alone, as offline rows: the
 /// database configuration (`config save --db`).
 pub(super) fn load_stored(db_path: &Path) -> Result<OfflineRows> {
-    let mut db = open(db_path)?;
+    let mut db = open_main(db_path)?;
     let config = assemble(
         db.config_rows("CONFIG").map_err(|err| anyhow!("{err}"))?,
         "CONFIG",
@@ -98,6 +98,12 @@ pub(super) fn load_stored(db_path: &Path) -> Result<OfflineRows> {
             .into_iter()
             .map(|(name, bytes)| (name, Arc::new(bytes))),
     ))
+}
+
+fn open_main(db_path: &Path) -> Result<FileDb> {
+    let mut db = open(db_path)?;
+    db.require_main_config()?;
+    Ok(db)
 }
 
 fn open(db_path: &Path) -> Result<FileDb> {
@@ -116,6 +122,7 @@ pub(super) fn load(db_path: &Path) -> Result<OfflineRows> {
 
 /// Effective rows read only through the caller's already locked descriptor.
 pub(super) fn load_from_reader(db: &mut FileDb) -> Result<OfflineRows> {
+    db.require_main_config()?;
     let config = assemble(
         db.config_rows("CONFIG").map_err(|err| anyhow!("{err}"))?,
         "CONFIG",
@@ -141,7 +148,7 @@ pub(super) fn load_generation_with_stored_names(
 /// A prepared stage is not a settled declaration inventory.
 pub(super) fn load_settled_main(db_path: &Path) -> Result<(OfflineRows, BTreeSet<String>)> {
     crate::cancel::check()?;
-    let mut db = open(db_path)?;
+    let mut db = open_main(db_path)?;
     ensure!(
         db.config_headers("CONFIGSAVE")?.is_empty(),
         "prepared main configuration is not admitted for separator inventory"
@@ -168,6 +175,7 @@ pub(super) fn load_checked_main_tables(db_path: &Path) -> Result<super::config_c
 pub(super) fn load_checked_main_tables_on(
     db: &mut FileDb,
 ) -> Result<super::config_check::MainTables> {
+    db.require_main_config()?;
     Ok((
         assemble_checked(db.config_rows("CONFIG")?, "CONFIG")?,
         assemble_checked(db.config_rows("CONFIGSAVE")?, "CONFIGSAVE")?,
@@ -180,7 +188,7 @@ fn load_with_assembler(
     db_path: &Path,
     assemble: Assemble,
 ) -> Result<(OfflineRows, BTreeSet<String>)> {
-    let mut db = open(db_path)?;
+    let mut db = open_main(db_path)?;
     let config = assemble(
         db.config_rows("CONFIG").map_err(|err| anyhow!("{err}"))?,
         "CONFIG",
@@ -363,6 +371,7 @@ pub fn file_extension_base_provider(
     db: &mut FileDb,
     version: crate::legacy_version::InfobaseConfigSourceVersion,
 ) -> Result<super::extension::BaseIndexProvider> {
+    db.require_main_config()?;
     let rows = db.config_rows_bounded(
         "CONFIG",
         ibcmd_core::storage::MAX_STORAGE_IMAGE_RETAINED_BYTES as u64,

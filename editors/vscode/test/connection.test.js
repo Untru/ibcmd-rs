@@ -26,6 +26,7 @@ async function harness({
   authentication = "windows",
 } = {}) {
   const errors = [],
+    warnings = [],
     infos = [];
   const commands = new Map(),
     stores = [],
@@ -138,7 +139,10 @@ async function harness({
       showInformationMessage(message) {
         infos.push(message);
       },
-      showWarningMessage: async (_, options, label) => label,
+      showWarningMessage: async (message, options, label) => {
+        warnings.push(message);
+        return label;
+      },
       withProgress: (_, task) => task({}, token),
     },
   };
@@ -211,6 +215,7 @@ async function harness({
     updates,
     errors,
     offered,
+    warnings,
     infos,
     invoke: (name) => commands.get(name)(),
     edit: (id) => {
@@ -559,7 +564,7 @@ test("apply command refuses a connection changed during settings snapshot", asyn
   assert.ok(!methods.includes("config/apply/prepare"));
 });
 
-test("pending snapshot failure after committed import preserves success", async () => {
+async function importWithFailedPendingSnapshot(warning) {
   let published = false;
   const h = await harness({
     stored: "cached",
@@ -576,11 +581,12 @@ test("pending snapshot failure after committed import preserves success", async 
             ready: true,
             files: ["CommonModules/Example/Ext/Module.bsl"],
             missingReferences: [],
+            warning,
           },
         };
       if (method === "objects/import") {
         published = true;
-        return { report: {} };
+        return { report: { warning } };
       }
     },
   });
@@ -589,7 +595,20 @@ test("pending snapshot failure after committed import preserves success", async 
   await h.invoke("ibcmd.importChanged");
   assert.equal(published, true);
   assert.deepEqual(h.errors, []);
-  assert.ok(h.infos.some((message) => message.includes("CONFIGSAVE")));
+  return h;
+}
+
+test("pending snapshot failure after committed import preserves success", async () => {
+  const h = await importWithFailedPendingSnapshot();
+  assert.ok(h.infos.some((message) => message.includes("Apply CONFIGSAVE")));
+});
+
+test("import shows the server command before and after publication", async () => {
+  const warning = "ibcmd-rs infobase config apply --platform=8.5.4 --db-path=.";
+  const h = await importWithFailedPendingSnapshot(warning);
+  assert.ok(h.warnings.some((message) => message.includes(warning)));
+  assert.ok(h.infos.some((message) => message.includes(warning)));
+  assert.ok(!h.infos.some((message) => message.includes("Apply CONFIGSAVE")));
 });
 
 test("Edit preserves an omitted inherited server and excludes file databases", async () => {
