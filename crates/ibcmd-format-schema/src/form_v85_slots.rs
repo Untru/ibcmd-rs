@@ -37,7 +37,7 @@ fn measured_scalars(tag: &str) -> &'static [(&'static str, FactSource)] {
 
 const FIELD_APPEARANCE: (&str, FactSource) = ("AppearanceInCard", FactSource::Item("48", 6));
 pub fn card_dimension(name: &str, value: &str) -> Option<bool> {
-    matches!(name, "MaxCardHeight" | "PictureHeight").then(|| matches!(value, "0" | "1" | "2"))
+    matches!(name, "MaxCardHeight" | "PictureHeight").then_some(matches!(value, "0" | "1" | "2"))
 }
 
 pub const FIELD_REVISION: &str = "48";
@@ -55,6 +55,7 @@ pub fn scalars(tag: &str) -> impl Iterator<Item = (&'static str, FactSource)> {
 
 pub const MULTIPLE_PICTURE: &str = "MultipleValuesPicture";
 pub const PICTURE_DECORATION: &str = "PictureDecoration";
+pub const DECORATION_BAG_2_22: &str = "8";
 pub const BLACK_COLOR: &str = "{3,0,{0}}";
 pub const AUTO_EDIT: &str = "AutoEditMode";
 pub const AUTO: &str = "Auto";

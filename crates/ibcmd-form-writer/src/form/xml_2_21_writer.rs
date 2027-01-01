@@ -403,7 +403,28 @@ fn apply_rules(
             }
             if writes_picture_color {
                 let text_color = child_text(edits, element, "TextColor")?;
-                if let Some(node) = fact_node(rule.source, facts, item, command)?
+                let stored = fact_node(rule.source, facts, item, command)?;
+                // When 8.5.1 reads the newer decoration it uses the last
+                // colour in the bag for both XML values (raw-85x, E16).
+                if tag == rules::PICTURE_DECORATION
+                    && item.and_then(|f| f.bag_revision.as_deref())
+                        == Some(rules::DECORATION_BAG_2_22)
+                {
+                    let Some(colour) = stored else {
+                        bail!("missing decoration colour");
+                    };
+                    if colour.to_text() != rules::BLACK_COLOR {
+                        bail!("unexpected revision 8 decoration colour");
+                    }
+                    if let Some((child, _)) = text_color {
+                        edits.remove(child);
+                    }
+                    for name in ["TextColor", rule.element] {
+                        add_simple(edits, element, name, "#000000")?;
+                    }
+                    continue;
+                }
+                if let Some(node) = stored
                     && fact_object_xml(rule.object, rule.element, node, object_refs, &mut None)?
                         .is_some()
                     && text_color.is_none()
@@ -602,7 +623,7 @@ fn emit_multiple_values_picture(
     if !form_slots::is_multiple_values_tuple(&fields) {
         bail!("unknown multiple-value settings");
     }
-    let name = "MultipleValuesPicture";
+    let name = rules::MULTIPLE_PICTURE;
     let mut payload = None;
     let picture = &block[form_slots::MULTIPLE_VALUES_PICTURE];
     if let Some(body) = fact_object_xml(
@@ -903,6 +924,17 @@ mod tests {
             // main-server-unavailable behavior.
             record: vec![Node::Leaf("0".to_owned()); 60],
             ..FormItemFactsV8_5_1::default()
+        }
+    }
+
+    #[test]
+    fn isolated_scalar_domains_reject_unknown_wire_codes() {
+        for (tag, name) in [
+            ("Table", "RowActionsShowType"),
+            ("Button", "PictureLocation"),
+            ("InputField", "TimeChoiceMode"),
+        ] {
+            assert!(slots::scalar_xml(tag, name, "999").is_err());
         }
     }
 

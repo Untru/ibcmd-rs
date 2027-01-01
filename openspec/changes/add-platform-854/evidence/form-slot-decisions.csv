@@ -1,0 +1,149 @@
+comparison_line,build,element,property,input,previous,sample,coordinates,measured_codes,decision
+2,8.5.1.1621,PeriodField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+3,8.5.4.2145,PeriodField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+4,8.5.1.1621,PeriodField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+5,8.5.4.2145,PeriodField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+6,8.5.1.1621,PeriodField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+7,8.5.4.2145,PeriodField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+8,8.5.1.1621,CalendarField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+9,8.5.4.2145,CalendarField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+10,8.5.1.1621,ChartField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+11,8.5.4.2145,ChartField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+12,8.5.1.1621,CheckBoxField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+13,8.5.4.2145,CheckBoxField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+14,8.5.1.1621,FormattedDocumentField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+15,8.5.4.2145,FormattedDocumentField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+16,8.5.1.1621,GeographicalSchemaField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+17,8.5.4.2145,GeographicalSchemaField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+18,8.5.1.1621,GraphicalSchemaField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+19,8.5.4.2145,GraphicalSchemaField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+20,8.5.1.1621,HTMLDocumentField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+21,8.5.4.2145,HTMLDocumentField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+22,8.5.1.1621,PDFDocumentField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[73],2,Use DontShow with Always fixed
+23,8.5.4.2145,PDFDocumentField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[73],2,Use DontShow with Always fixed
+24,8.5.1.1621,PictureField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+25,8.5.4.2145,PictureField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+26,8.5.1.1621,PlannerField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+27,8.5.4.2145,PlannerField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+28,8.5.1.1621,ProgressBarField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+29,8.5.4.2145,ProgressBarField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+30,8.5.1.1621,RadioButtonField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+31,8.5.4.2145,RadioButtonField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+32,8.5.1.1621,SpreadSheetDocumentField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+33,8.5.4.2145,SpreadSheetDocumentField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+34,8.5.1.1621,TextDocumentField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+35,8.5.4.2145,TextDocumentField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+36,8.5.1.1621,TrackBarField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+37,8.5.4.2145,TrackBarField,CellHyperlinkRepresentation,DontShow,2 -> unlisted,2 -> DontShow,[72],2,Use DontShow with Always fixed
+38,8.5.1.1621,CalendarField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+39,8.5.4.2145,CalendarField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+40,8.5.1.1621,ChartField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+41,8.5.4.2145,ChartField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+42,8.5.1.1621,CheckBoxField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+43,8.5.4.2145,CheckBoxField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+44,8.5.1.1621,FormattedDocumentField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+45,8.5.4.2145,FormattedDocumentField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+46,8.5.1.1621,GeographicalSchemaField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+47,8.5.4.2145,GeographicalSchemaField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+48,8.5.1.1621,GraphicalSchemaField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+49,8.5.4.2145,GraphicalSchemaField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+50,8.5.1.1621,HTMLDocumentField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+51,8.5.4.2145,HTMLDocumentField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+52,8.5.1.1621,InputField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+53,8.5.4.2145,InputField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+54,8.5.1.1621,LabelField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+55,8.5.4.2145,LabelField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+56,8.5.1.1621,PDFDocumentField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[74],2,Extend the paired domain
+57,8.5.4.2145,PDFDocumentField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[74],2,Extend the paired domain
+58,8.5.1.1621,PictureField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+59,8.5.4.2145,PictureField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+60,8.5.1.1621,PlannerField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+61,8.5.4.2145,PlannerField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+62,8.5.1.1621,ProgressBarField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+63,8.5.4.2145,ProgressBarField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+64,8.5.1.1621,RadioButtonField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+65,8.5.4.2145,RadioButtonField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+66,8.5.1.1621,SpreadSheetDocumentField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+67,8.5.4.2145,SpreadSheetDocumentField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+68,8.5.1.1621,TextDocumentField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+69,8.5.4.2145,TextDocumentField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+70,8.5.1.1621,TrackBarField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+71,8.5.4.2145,TrackBarField,CellHyperlinkDisplayVariant,OnRowHover,2 -> unlisted,2 -> OnRowHover,[73],2,Extend the paired domain
+72,8.5.1.1621,CalendarField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+73,8.5.4.2145,CalendarField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+74,8.5.1.1621,ChartField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+75,8.5.4.2145,ChartField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+76,8.5.1.1621,CheckBoxField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+77,8.5.4.2145,CheckBoxField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+78,8.5.1.1621,FormattedDocumentField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+79,8.5.4.2145,FormattedDocumentField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+80,8.5.1.1621,GeographicalSchemaField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+81,8.5.4.2145,GeographicalSchemaField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+82,8.5.1.1621,GraphicalSchemaField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+83,8.5.4.2145,GraphicalSchemaField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+84,8.5.1.1621,HTMLDocumentField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+85,8.5.4.2145,HTMLDocumentField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+86,8.5.1.1621,LabelField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+87,8.5.4.2145,LabelField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+88,8.5.1.1621,PDFDocumentField,WidthInCard,Full,1 -> unlisted,1 -> Full,[68],1,Extend the paired domain
+89,8.5.4.2145,PDFDocumentField,WidthInCard,Full,1 -> unlisted,1 -> Full,[68],1,Extend the paired domain
+90,8.5.1.1621,PictureField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+91,8.5.4.2145,PictureField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+92,8.5.1.1621,PlannerField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+93,8.5.4.2145,PlannerField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+94,8.5.1.1621,ProgressBarField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+95,8.5.4.2145,ProgressBarField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+96,8.5.1.1621,RadioButtonField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+97,8.5.4.2145,RadioButtonField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+98,8.5.1.1621,SpreadSheetDocumentField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+99,8.5.4.2145,SpreadSheetDocumentField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+100,8.5.1.1621,TextDocumentField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+101,8.5.4.2145,TextDocumentField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+102,8.5.1.1621,TrackBarField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+103,8.5.4.2145,TrackBarField,WidthInCard,Full,1 -> unlisted,1 -> Full,[67],1,Extend the paired domain
+104,8.5.1.1621,Button,OnMainServerUnavalableBehavior,MakeDisable,1 -> omitted,1 -> MakeDisable,[51],1,Distinguish code 1 from absence
+105,8.5.4.2145,Button,OnMainServerUnavalableBehavior,MakeDisable,1 -> omitted,1 -> MakeDisable,[51],1,Distinguish code 1 from absence
+106,8.5.4.2145,PictureDecoration,TextColor,four colours,older layout also fills [18][14],[14][1] [14][2][0] [14][3],[14][1] [14][2][0] [14][3],,Keep the decoration alias black
+107,8.5.1.1621,Button,PictureLocation,Bottom,"Left, Right, Top",4,[47],4,Use the modern domain
+108,8.5.4.2145,Button,PictureLocation,Bottom,"Left, Right, Top",4,[47],4,Use the modern domain
+109,8.5.1.1621,Button,Type,CommandBarButton,unchanged / UsualButton,measured / CommandBarButton,[4] [46],0 0,Use a single Type
+110,8.5.1.1621,Button,Type,CommandBarHyperlink,unchanged / UsualButton,measured / CommandBarHyperlink,[4] [46],0 3,Use a single Type
+111,8.5.1.1621,Button,Type,Hyperlink,unchanged / UsualButton,measured / Hyperlink,[4] [46],2 2,Use a single Type
+112,8.5.4.2145,Button,Type,CommandBarButton,unchanged / UsualButton,measured / CommandBarButton,[4] [46],0 0,Use a single Type
+113,8.5.4.2145,Button,Type,CommandBarHyperlink,unchanged / UsualButton,measured / CommandBarHyperlink,[4] [46],0 3,Use a single Type
+114,8.5.4.2145,Button,Type,Hyperlink,unchanged / UsualButton,measured / Hyperlink,[4] [46],2 2,Use a single Type
+115,8.5.1.1621,CheckBoxField,TumblerRepresentation,Picture,2 -> unlisted,2 -> Picture,[39][13],2,Extend the paired domain
+116,8.5.4.2145,CheckBoxField,TumblerRepresentation,Picture,2 -> unlisted,2 -> Picture,[39][13],2,Extend the paired domain
+117,8.5.1.1621,InputField,MultipleValuesPicture,StdPicture.Refresh,unchanged / omitted,measured / present,[39][62][8],,Scope to the measured builds
+118,8.5.1.1621,InputField,TimeChoiceMode,CustomTime,2 -> unlisted,2 -> CustomTime,[39][70],2,Extend the paired domain
+119,8.5.1.1621,InputField,TimeChoiceMode,DontChoose,1 -> unlisted,1 -> DontChoose,[39][70],1,Extend the paired domain
+120,8.5.1.1621,InputField,TimeChoiceMode,Interval10Minutes,5 -> unlisted,5 -> Interval10Minutes,[39][70],5,Extend the paired domain
+121,8.5.1.1621,InputField,TimeChoiceMode,Interval15And20Minutes,7 -> unlisted,7 -> Interval15And20Minutes,[39][70],7,Extend the paired domain
+122,8.5.1.1621,InputField,TimeChoiceMode,Interval15Minutes,6 -> unlisted,6 -> Interval15Minutes,[39][70],6,Extend the paired domain
+123,8.5.1.1621,InputField,TimeChoiceMode,Interval1Minute,3 -> unlisted,3 -> Interval1Minute,[39][70],3,Extend the paired domain
+124,8.5.1.1621,InputField,TimeChoiceMode,Interval20Minutes,8 -> unlisted,8 -> Interval20Minutes,[39][70],8,Extend the paired domain
+125,8.5.1.1621,InputField,TimeChoiceMode,Interval30Minutes,9 -> unlisted,9 -> Interval30Minutes,[39][70],9,Extend the paired domain
+126,8.5.1.1621,InputField,TimeChoiceMode,Interval5Minutes,4 -> unlisted,4 -> Interval5Minutes,[39][70],4,Extend the paired domain
+127,8.5.4.2145,InputField,TimeChoiceMode,CustomTime,2 -> unlisted,2 -> CustomTime,[39][70],2,Extend the paired domain
+128,8.5.4.2145,InputField,TimeChoiceMode,DontChoose,1 -> unlisted,1 -> DontChoose,[39][70],1,Extend the paired domain
+129,8.5.4.2145,InputField,TimeChoiceMode,Interval10Minutes,5 -> unlisted,5 -> Interval10Minutes,[39][70],5,Extend the paired domain
+130,8.5.4.2145,InputField,TimeChoiceMode,Interval15And20Minutes,7 -> unlisted,7 -> Interval15And20Minutes,[39][70],7,Extend the paired domain
+131,8.5.4.2145,InputField,TimeChoiceMode,Interval15Minutes,6 -> unlisted,6 -> Interval15Minutes,[39][70],6,Extend the paired domain
+132,8.5.4.2145,InputField,TimeChoiceMode,Interval1Minute,3 -> unlisted,3 -> Interval1Minute,[39][70],3,Extend the paired domain
+133,8.5.4.2145,InputField,TimeChoiceMode,Interval20Minutes,8 -> unlisted,8 -> Interval20Minutes,[39][70],8,Extend the paired domain
+134,8.5.4.2145,InputField,TimeChoiceMode,Interval30Minutes,9 -> unlisted,9 -> Interval30Minutes,[39][70],9,Extend the paired domain
+135,8.5.4.2145,InputField,TimeChoiceMode,Interval5Minutes,4 -> unlisted,4 -> Interval5Minutes,[39][70],4,Extend the paired domain
+136,8.5.4.2145,PictureDecoration,(payload),[18],6/15,8/15,[18],,"Match owner, kind, revision and length"
+137,8.5.4.2145,PictureField,(payload),[39],12/26,14/26,[39],,"Match owner, kind, revision and length"
+138,8.5.1.1621,ProgressBarField,Orientation,HorizontalIfPossible,"Horizontal, Vertical",2,[39][7],2,Use the modern domain
+139,8.5.4.2145,ProgressBarField,Orientation,HorizontalIfPossible,"Horizontal, Vertical",2,[39][7],2,Use the modern domain
+140,8.5.1.1621,SpreadSheetDocumentField,CellActionsButtonViewMode,ShowOnHover,2 -> unlisted,2 -> ShowOnHover,[39][32],2,Extend the paired domain
+141,8.5.4.2145,SpreadSheetDocumentField,CellActionsButtonViewMode,ShowOnHover,2 -> unlisted,2 -> ShowOnHover,[39][32],2,Extend the paired domain
+142,8.5.1.1621,Table,CellHyperlinksRepresentation,AutoForSingle,1 -> unlisted,1 -> AutoForSingle,[122],1,Extend the paired domain
+143,8.5.1.1621,Table,CellHyperlinksRepresentation,ForAll,2 -> unlisted,2 -> ForAll,[122],2,Extend the paired domain
+144,8.5.4.2145,Table,CellHyperlinksRepresentation,AutoForSingle,1 -> unlisted,1 -> AutoForSingle,[122],1,Extend the paired domain
+145,8.5.4.2145,Table,CellHyperlinksRepresentation,ForAll,2 -> unlisted,2 -> ForAll,[122],2,Extend the paired domain
+146,8.5.1.1621,Table,MobileDeviceTableType,List,1 -> unlisted,1 -> List,[115],1,Extend the paired domain
+147,8.5.4.2145,Table,MobileDeviceTableType,List,1 -> unlisted,1 -> List,[115],1,Extend the paired domain
+148,8.5.1.1621,TrackBarField,Orientation,HorizontalIfPossible,"Horizontal, Vertical",2,[39][8],2,Use the modern domain
+149,8.5.4.2145,TrackBarField,Orientation,HorizontalIfPossible,"Horizontal, Vertical",2,[39][8],2,Use the modern domain

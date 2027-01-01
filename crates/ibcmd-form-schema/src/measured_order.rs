@@ -102,7 +102,7 @@ fn order(tag: &str) -> [&'static str; 3] {
     }
 }
 
-pub fn names(tag: &str) -> impl Iterator<Item = &'static str> {
+fn names(tag: &str) -> impl Iterator<Item = &'static str> {
     order(tag)
         .into_iter()
         .chain([SERVICES])
@@ -148,9 +148,33 @@ pub fn modern(
         _ if field => "ContextMenu",
         _ => "ExtendedTooltip",
     };
-    if tag == "Form" {
-        order.retain(|&name| name != "Scale");
-        insert_before(&mut order, anchor, "Scale");
+    // Keep the known neighbouring options together when several are set.
+    // See native_order.rs for the table and group runs. The two modern
+    // sweeps place both scale properties before UseForFoldersAndItems.
+    let additions: &[(&'static str, &str)] = match tag {
+        "Form" => &[
+            ("CreateButtonsGroupPicture", anchor),
+            ("Scale", anchor),
+            ("ScaleVariant", anchor),
+        ],
+        "Table" => &[
+            ("MinWidth", "Height"),
+            ("OnMainServerUnavalableBehavior", "MobileDeviceTableType"),
+            ("MaxCardHeight", anchor),
+            ("CardBehaviorOnVerticalCompression", anchor),
+        ],
+        "Page" => &[("ChildItemsTitleLocation", "ShowTitle")],
+        "UsualGroup" => &[
+            ("ChildItemsTitleLocation", "ShowLeftMargin"),
+            ("BackPictureEffect", "Hyperlink"),
+            ("CardRepresentationType", "Hyperlink"),
+            ("BackPicture", "ExtendedTooltip"),
+        ],
+        _ => &[],
+    };
+    for &(name, before) in additions {
+        order.retain(|&existing| existing != name);
+        insert_before(&mut order, before, name);
     }
     for name in properties {
         if !order.contains(&name) {
