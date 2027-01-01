@@ -61,9 +61,11 @@ fn fixed_prefix(namespace: &str) -> Option<&'static str> {
     }
 }
 
+const DEFAULT_PICTURE: &str = "DefaultPicture";
+
 /// The members of a dynamic list with fixed ids, which are not map entries.
 const PSEUDO_MEMBERS: &[(&str, &str)] = &[
-    ("DefaultPicture", "10000000"),
+    (DEFAULT_PICTURE, "10000000"),
     ("Order", "-1"),
     ("Filter", "-2"),
     ("SettingsComposer", "-6"),
@@ -166,6 +168,15 @@ impl FieldMap {
         fields: BTreeSet<String>,
         references: &[(bool, ListPath)],
     ) -> Option<Self> {
+        Self::from_search_fields(fields, references, None)
+    }
+
+    /// Only a fresh search with known parameter state can rank a miss.
+    fn from_search_fields(
+        fields: BTreeSet<String>,
+        references: &[(bool, ListPath)],
+        parameter_group: Option<bool>,
+    ) -> Option<Self> {
         if fields.iter().any(|name| {
             !name
                 .chars()
@@ -184,13 +195,34 @@ impl FieldMap {
         let mut map = Self::default();
         let mut next_id = 0;
         for (_, path) in references {
-            if path.marker || path.rest.contains('.') {
+            if path.rest.contains('.') || path.twin.is_some() {
                 return None;
+            }
+            let key = path.rest.to_lowercase();
+            if path.marker {
+                let params = parameter_group?;
+                if path.rest == DEFAULT_PICTURE || map.id_of(&path.rest, &Some(None)).is_some() {
+                    continue;
+                }
+                if !automatic::identifier(&path.rest)
+                    || pseudo_id(&path.rest).is_some()
+                    || available.contains_key(&key)
+                    || map
+                        .entries
+                        .iter()
+                        .any(|entry| entry.name.to_lowercase() == key)
+                {
+                    return None;
+                }
+                // No field is consumed. The next miss visits the same names.
+                next_id += available.len() + 1 + usize::from(params);
+                map.add(&path.rest, Some(None), None);
+                map.entries.last_mut()?.id = next_id;
+                continue;
             }
             if pseudo_id(&path.rest).is_some() || map.id_of(&path.rest, &None).is_some() {
                 continue;
             }
-            let key = path.rest.to_lowercase();
             if available.get(&key)? != &path.rest {
                 return None;
             }
@@ -1151,7 +1183,7 @@ pub(crate) mod automatic {
         Some(fields)
     }
 
-    fn extend_common_fields(
+    pub(super) fn extend_common_fields(
         source: &dyn MetadataSource,
         table: &str,
         fields: &mut BTreeSet<String>,
@@ -1384,7 +1416,7 @@ pub(crate) mod available {
     use ibcmd_form_schema::automatic_list as schema;
     use ibcmd_metadata_source::MetadataSource;
 
-    use super::automatic::{children, identifier, object};
+    use super::automatic::{children, extend_common_fields, identifier, object, table_fields};
     use super::{
         CATALOG, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, FieldMap, ListPath, XmlChildren,
         direct_children, element, inner_of, pseudo_id, scalar, settings_inner,
@@ -1570,8 +1602,8 @@ pub(crate) mod available {
         references: &[(bool, ListPath)],
     ) -> Option<FieldMap> {
         let settings = direct_children(settings_inner(form, attribute).ok()?).ok()?;
-        if !scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?
-            || element(&settings, "CalculatedField").is_some()
+        let manual = scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?;
+        if element(&settings, "CalculatedField").is_some()
             || scalar(&settings, "AutoFillAvailableFields")
                 .is_some_and(|flag| flag.parse::<bool>() != Ok(true))
         {
@@ -1592,11 +1624,27 @@ pub(crate) mod available {
                 .join(format!("{name}.xml"));
             Some(source.read_source(&path).ok()?)
         };
-        let query =
-            parse_form_dynamic_list_query_selection_diagnostic(&scalar(&settings, "QueryText")?)?;
         let xml = std::str::from_utf8(xml.as_deref().unwrap_or_default()).ok()?;
-        let fields = projection(&query, &table, xml, &decl)?;
-        FieldMap::from_query_fields(fields, references)
+        let parameter = element(&settings, "Parameter").is_some();
+        let (fields, group) = if manual {
+            let text = scalar(&settings, "QueryText")?;
+            let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
+            let group = if parameter {
+                Some(true)
+            } else {
+                query.parameter_group()
+            };
+            (projection(&query, &table, xml, &decl)?, group)
+        } else {
+            if parameter || !decl.named.is_empty() {
+                return None;
+            }
+            let (kind, name) = table.split_once('.')?;
+            let mut fields = table_fields(xml, kind, name)?;
+            extend_common_fields(source, &table, &mut fields)?;
+            (fields, Some(false))
+        };
+        FieldMap::from_search_fields(fields, references, group)
     }
 }
 

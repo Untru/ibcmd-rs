@@ -190,3 +190,57 @@ fn hidden_keys_depend_on_the_physical_table() {
     );
     assert!(fields(&text.replace(" ИЗ", " {ВЫБРАТЬ X} ИЗ")).is_none());
 }
+
+#[test]
+fn marked_misses_revisit_unbound_names_but_reuse_their_own_ids() {
+    let fields =
+        BTreeSet::from(["DeletionMark", "Код", "Наименование", "Ссылка"].map(String::from));
+    let path = |s: &str| (true, parse_list_path(s, "Rows", &[]).unwrap());
+    let paths = [
+        "~Rows.A",
+        "~Rows.B",
+        "Rows.Код",
+        "~Rows.DefaultPicture",
+        "~Rows.X",
+        "~Rows.A",
+    ]
+    .map(path);
+    assert!(FieldMap::from_query_fields(fields.clone(), &paths).is_none());
+    for (params, expected) in [(false, [5, 10, 12, 16]), (true, [6, 12, 14, 19])] {
+        let map = FieldMap::from_search_fields(fields.clone(), &paths, Some(params)).unwrap();
+        let ids = map.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids, expected);
+        assert_eq!(map.required_id(&paths[5].1), Some(expected[0].to_string()));
+        assert_eq!(map.required_id(&paths[3].1).as_deref(), Some("10000000"));
+        assert_eq!(map.entries[0].variant, Some(None));
+        assert_eq!(map.entries[2].variant, None);
+    }
+    for bad in [
+        "~Rows.Код",
+        "~Rows.код",
+        "~Rows.A~Rows.B",
+        "~Rows.A.B",
+        "Rows.Missing",
+    ] {
+        assert!(FieldMap::from_search_fields(fields.clone(), &[path(bad)], Some(false)).is_none());
+    }
+}
+
+#[test]
+fn a_parameter_group_costs_one_step_even_for_multiple_parameters() {
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    for (expr, expected) in [
+        ("1 КАК A // &Ignored", Some(false)),
+        (r#""&Ignored" КАК A"#, Some(false)),
+        ("&A + &B КАК C", Some(true)),
+        (
+            "1 КАК A ИЗ РегистрСведений.Rates.СрезПоследних КАК T",
+            Some(true),
+        ),
+        ("1 КАК A ИЗ РегистрНакопления.Flow.Обороты КАК T", None),
+    ] {
+        let query = parse(&format!("ВЫБРАТЬ {expr}")).unwrap();
+        assert_eq!(query.parameter_group(), expected);
+    }
+}

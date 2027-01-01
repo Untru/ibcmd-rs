@@ -9661,9 +9661,16 @@ pub struct FormDynamicListQuerySelection {
     // explicit alias or a simple two-part path.
     implicit_results: Option<BTreeSet<String>>,
     has_extensions: bool,
+    parameter_group: Option<bool>,
 }
 
 impl FormDynamicListQuerySelection {
+    /// Whether a failed field search also visits the query parameters.
+    #[doc(hidden)]
+    pub fn parameter_group(&self) -> Option<bool> {
+        self.parameter_group
+    }
+
     #[doc(hidden)]
     pub fn implicit_results(&self) -> Option<&BTreeSet<String>> {
         self.implicit_results.as_ref()
@@ -10158,6 +10165,27 @@ pub fn parse_form_dynamic_list_query_selection_diagnostic(
     parse_form_dynamic_list_query_selection_projected(query_text, true)
 }
 
+fn query_parameter_group(tokens: &[String]) -> Option<bool> {
+    if tokens.iter().any(|token| token.starts_with('&')) {
+        return Some(true);
+    }
+    let mut group = false;
+    for pair in tokens.windows(2) {
+        let [dot, member] = pair else { continue };
+        if !ibcmd_form_schema::FormQueryLexeme::classify(dot).is_member_separator() {
+            continue;
+        }
+        let upper = member.to_uppercase();
+        if let Some((_, table)) = Q_RU_VIRTUAL_TABLES.iter().find(|(key, _)| *key == upper) {
+            if *table != ibcmd_form_schema::automatic_list::SLICE_LAST {
+                return None;
+            }
+            group = true;
+        }
+    }
+    Some(group)
+}
+
 fn parse_form_dynamic_list_query_selection_projected(
     query_text: &str,
     diagnostic_projection: bool,
@@ -10259,6 +10287,9 @@ fn parse_form_dynamic_list_query_selection_projected(
         index += 1;
     }
     let mut selection = FormDynamicListQuerySelection {
+        parameter_group: diagnostic_projection
+            .then(|| query_parameter_group(&tokens))
+            .flatten(),
         implicit_results: (diagnostic_projection
             && batches.len() == 1
             && !tokens.iter().any(|token| {

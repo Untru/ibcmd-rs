@@ -12845,6 +12845,7 @@ pub mod automatic_list {
     pub const REGISTER: &str = "InformationRegister";
     pub const RUSSIAN_SCRIPT: &str = "Russian";
     pub const INDEPENDENT: &str = "Independent";
+    pub const SLICE_LAST: &str = "SliceLast";
     pub const DIMENSION: &str = "Dimension";
     pub const OWNER: &str = "Owner";
     pub const PARENT: &str = "Parent";
