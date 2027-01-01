@@ -76,7 +76,33 @@ pub mod appearance {
     pub const SECTION: &str = "TabularSection";
     pub const FILTER: &[u8] = b"dcsset:filter";
     pub const FIELD: &[u8] = b"dcscor:Field";
-    pub const VALUE: &[u8] = b"dcsset:value";
+    pub const FORM_NS: &[u8] = b"http://v8.1c.ru/8.3/xcf/logform";
+    pub const DCS_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/core";
+    pub const DCS_SETTINGS_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/settings";
+    pub const DATA_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data/core";
+    pub const DATA_UI_NS: &[u8] = b"http://v8.1c.ru/8.1/data/ui";
+    pub const XSI_NS: &[u8] = b"http://www.w3.org/2001/XMLSchema-instance";
+    pub const XS_NS: &[u8] = b"http://www.w3.org/2001/XMLSchema";
+    pub const TYPE: &[u8] = b"type";
+    pub const NIL: &[u8] = b"nil";
+    pub const SECTION_NAME: &[u8] = b"ConditionalAppearance";
+    pub const FILTER_NAME: &[u8] = b"filter";
+    pub const VALUE_NAME: &[u8] = b"value";
+    pub const LEFT: &[u8] = b"left";
+    pub const RIGHT: &[u8] = b"right";
+
+    pub fn field_type(ns: &[u8], local: &[u8]) -> Option<bool> {
+        match (ns, local) {
+            (DCS_CORE_NS, b"Field") => Some(true),
+            (DCS_CORE_NS, b"DesignTimeValue")
+            | (XS_NS, b"boolean" | b"string" | b"decimal")
+            | (DATA_UI_NS, b"Color" | b"Font" | b"HorizontalAlign")
+            | (DATA_CORE_NS, b"LocalStringType" | b"StandardBeginningDate" | b"ValueListType") => {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
 
     pub fn filter_operand(name: &[u8]) -> bool {
         matches!(name, b"dcsset:left" | b"dcsset:right")
