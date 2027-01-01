@@ -2894,7 +2894,7 @@ fn cf_service_kind(name: &str, source: SourceOrigin<'_>) -> Option<&'static str>
         service::ROOT => Some("ConfigurationRoot"),
         service::VERSION => Some("ConfigurationVersion"),
         service::VERSIONS => Some("ConfigurationVersions"),
-        service::DELETED => Some("EmptyDeletionList"),
+        service::DELETED => Some("DeletionList"),
         config_dump_info::DYNAMIC_UPDATE_SERVICE_NAME => Some("DynamicUpdateMarker"),
         _ => None,
     }
@@ -2919,10 +2919,13 @@ fn validate_cf_service(row: &ConfigRow, source: SourceOrigin<'_>) -> Result<()> 
         service::VERSION => {
             protocol::parse_version_plain(&plain()?)?;
         }
-        service::DELETED => anyhow::ensure!(
-            ibcmd_module_blob::parse_deleted_plain(&plain()?)?.is_empty(),
-            "nonempty deletion list has no proven source projection"
-        ),
+        service::DELETED => {
+            // Removal history has no source file, regardless of its length.
+            for (_, flag) in ibcmd_module_blob::parse_deleted_plain(&plain()?)? {
+                ibcmd_module_blob::DeletedEntryKind::from_wire(flag)
+                    .with_context(|| format!("unclassified deletion flag {flag}"))?;
+            }
+        }
         config_dump_info::DYNAMIC_UPDATE_SERVICE_NAME => anyhow::ensure!(
             dynamic_generation::dynamic_generation_history(&row.binary_bytes()?).is_some(),
             "invalid dynamic generation history"

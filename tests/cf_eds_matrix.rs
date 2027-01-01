@@ -66,6 +66,12 @@ fn matrix_eds_children_are_written_under_the_root_and_match_the_platform() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["ok"], true, "{report}");
     let entries = report["export"]["storage"]["entries"].as_array().unwrap();
+    let deleted = entries
+        .iter()
+        .find(|entry| entry["logical_name"] == "deleted")
+        .unwrap();
+    assert_eq!(deleted["no_file_kind"], "DeletionList", "{deleted}");
+    assert_eq!(deleted["outputs"], serde_json::json!([]));
     let expectations = [
         (
             "35f0f3eb-6bc6-455e-8200-2a8c1664122b",

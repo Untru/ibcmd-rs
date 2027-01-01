@@ -422,6 +422,27 @@ fn same_file_update_cannot_skip_strict_accounting_or_change_the_existing_tree() 
 }
 
 #[test]
+fn deletion_history_is_a_service_row_even_with_multiple_entries() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("history.cf");
+    let tree = temp.0.join("output");
+    let mut entries = canonical_configuration_entries("Demo");
+    entries.push(packed(
+        "versions",
+        &format!(r#"{{1,2,"",{FIRST_VERSION},"{CONFIG}",{NEXT_VERSION}}}"#),
+    ));
+    entries.push(packed("deleted", r#"2,"old.0",0,"removed",1"#));
+    let bytes = write_format15_to_vec(&Format15Document::new(7, entries)).unwrap();
+    fs::write(&input, bytes).unwrap();
+    let report = success(run(&input, &tree, "2.20", &["--index"]));
+    let storage = &report["export"]["storage"];
+    assert_eq!(storage["known_no_file"], 4);
+    assert_eq!(storage["entries"][4]["no_file_kind"], "DeletionList");
+    assert!(tree.join("ConfigDumpInfo.xml").is_file());
+    assert!(tree.join(".ibcmd/index.tsv").is_file());
+}
+
+#[test]
 fn a_service_name_does_not_excuse_a_malformed_deletion_list() {
     let temp = TempDirectory::new();
     let input = temp.0.join("service.cf");
