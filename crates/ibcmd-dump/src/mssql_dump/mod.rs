@@ -3398,6 +3398,56 @@ impl OrphanDescriptors {
         }
     }
 
+    // A full 2.22 archive can retain a managed form body after both
+    // its declaration and descriptor disappear. Native export omits it
+    // even when the versions inventory still counts the body.
+    fn record_detached_forms(
+        &mut self,
+        plan: &model_export::ModelPlan,
+        metadata: &[MetadataTextRow],
+        rows: &[ConfigRow],
+        names: &BTreeSet<String>,
+        claimed: impl Fn(&str) -> bool,
+    ) {
+        if self.uncertainty.is_some() || !plan.has_root() || rows.len() != names.len() {
+            return;
+        }
+        use ibcmd_compiler_families::compiler::families::assets::{
+            SourceAssetRegistry, SourceAssetRole,
+        };
+        let Some(route) = SourceAssetRegistry.route("Form", SourceAssetRole::FormModule) else {
+            return;
+        };
+        let mut checked = false;
+        for row in rows {
+            let Some(owner) = row.file_name.strip_suffix(route.suffix()) else {
+                continue;
+            };
+            if row.part_no != 0
+                || !is_uuid_like_ascii(owner.as_bytes())
+                || names.contains(owner)
+                || plan.kind_of(owner).is_some()
+                || claimed(owner)
+                || names
+                    .range(format!("{owner}.")..)
+                    .take_while(|name| name.starts_with(owner))
+                    .nth(1)
+                    .is_some()
+                || !is_detached_form_body(row)
+            {
+                continue;
+            }
+            if !checked {
+                if plan.verify_ownership(metadata).is_err() {
+                    return;
+                }
+                checked = true;
+            }
+            self.unclaimed
+                .insert(owner.into(), "detached form body".into());
+        }
+    }
+
     fn unclaimed_row(&self, id: &str) -> bool {
         self.unclaimed
             .contains_key(id.split_once('.').map_or(id, |(owner, _)| owner))
@@ -3434,6 +3484,37 @@ impl OrphanDescriptors {
         if !self.unclaimed.is_empty() && self.uncertainty.is_none() {
             templates.retain(|id, template| template.orphaned || !self.contains_row(id));
         }
+    }
+}
+
+fn is_detached_form_body(row: &ConfigRow) -> bool {
+    use ibcmd_compiler::compiler::bodies::form::decode_compatible_managed_form;
+
+    let Ok(bytes) = row.binary_bytes() else {
+        return false;
+    };
+    let Ok(body) = decode_compatible_managed_form(&bytes) else {
+        return false;
+    };
+    let parsed = body.parsed();
+    if parsed.revision != ibcmd_form_body::FormBodyRevision::V4
+        || !form::layout_8_5_1::has_valid_form_body_8_5_1_trailer(parsed)
+    {
+        return false;
+    }
+    // Five blocks followed by an optional second layout and the end flag.
+    match parsed.trailing.as_slice() {
+        [_, _, _, _, _, present, end] => {
+            parse_1c_bool_flag(present) == Some(false) && parse_1c_bool_flag(end) == Some(false)
+        }
+        [_, _, _, _, _, present, nested, end] => {
+            parse_1c_bool_flag(present) == Some(true)
+                && parse_1c_bool_flag(end) == Some(false)
+                && ibcmd_form_body::parse_form_body_plain(nested).is_ok_and(|inner| {
+                    form::layout_8_5_1::has_valid_form_body_8_5_1_trailer(&inner)
+                })
+        }
+        _ => false,
     }
 }
 
@@ -3578,6 +3659,9 @@ impl DumpRowContext<'_> {
     /// failed. For a companion, identify its owner and retain the full row id.
     fn row_identity(&self, id: &str) -> String {
         let owner = id.split_once('.').map_or(id, |(base, _)| base);
+        if self.orphans.contains_row(id) && !self.metadata_texts_by_file_name.contains_key(owner) {
+            return "kind=Form name=detached form body".into();
+        }
         let kind = self.owner_kind(owner);
         let owner = if self.is_configuration_group(owner) {
             self.model_export
@@ -4436,7 +4520,7 @@ fn dump_table_rows_with_options_mode(
     // Detached entries can be a subset. A standalone extension has its own
     // manifest and runs with the extension context active.
     let detached = matches!(source, SourceOrigin::Standalone) && active_extension.is_none();
-    let orphans = OrphanDescriptors::from_plan(
+    let mut orphans = OrphanDescriptors::from_plan(
         model_plan.as_ref().filter(|_| !detached),
         metadata_texts,
         eds_export.as_ref(),
@@ -4933,6 +5017,23 @@ fn dump_table_rows_with_options_mode(
     // not about the export: both are withheld and named, and everything that
     // claims its path alone is still produced.
     let mut source_asset_diagnostics = source_asset_diagnostics;
+    if inventory_verified
+        && source_version == InfobaseConfigSourceVersion::V2_22
+        && active_extension.is_none()
+        && let Some(plan) = model_plan.as_ref()
+    {
+        orphans.record_detached_forms(plan, metadata_texts, &rows, &file_names_owned, |owner| {
+            configuration_module_groups.contains(owner)
+                || config_dump_info::is_configuration_alias(owner, &object_refs)
+                || metadata_object_refs.contains_key(owner)
+                || form_refs.contains_key(owner)
+                || body_owners.contains_key(owner)
+                || eds_export
+                    .as_ref()
+                    .and_then(|eds| eds.reference_name(owner))
+                    .is_some()
+        });
+    }
     orphans.retain_live(&mut source_assets);
     orphans.retain_live(&mut source_asset_diagnostics);
     orphans.retain_live(&mut source_asset_discovery_misses);

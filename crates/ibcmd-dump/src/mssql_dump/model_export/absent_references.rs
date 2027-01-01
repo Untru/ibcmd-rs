@@ -2154,6 +2154,63 @@ fn asset_row(owner: &str, suffix: &str, text: &str) -> Result<ConfigRow> {
     ))
 }
 
+#[test]
+fn only_unclaimed_modern_form_bodies_are_skipped_in_a_full_222_archive() -> Result<()> {
+    let body = r#"{4,{59,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{1,0},1,0,1,1,1,0,1,0,{0,1,0},{0},1,{22,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"Bar",{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,{1,0,1,0},0,1,0,0,0,3,3,0},0,"","",0,1,"",0,0,0,0,0,0,3,3,0,1,0,100,1,1,0,0,0,{59,0},1,{1,0},{4,0,{0},"",-1,-1,1,0,""},0,0,3,0,2,4,0,0,2,0},"",{4,0,0,0},{0,0},{0,0},{0,0},{0,0},0,0}"#;
+    let id = format!("{GONE}.0");
+    let version = InfobaseConfigSourceVersion::V2_22;
+    let out = TestScratch::new("detached-body");
+    let mut rows = vec![configuration(version, &[])?, asset_row(GONE, "0", body)?];
+    rows.extend(service_rows(version, &[ROOT, &id])?);
+    let dumped = dump_table_rows_with_options_mode(
+        &out,
+        false,
+        "Config",
+        rows,
+        false,
+        false,
+        true,
+        true,
+        version,
+        RootMetadataInventoryScope::Full,
+        SourceAssetCompletenessScope::Full,
+        false,
+        false,
+        true,
+        SourceOrigin::FullCf,
+    )?;
+    let row = dumped.rows.iter().find(|row| row.file_name == id).unwrap();
+    assert_eq!(row.warning, Some(ORPHAN_DESCRIPTOR));
+    assert_eq!(
+        row.omission_identity.as_deref(),
+        Some("kind=Form name=detached form body")
+    );
+    let index = std::fs::read_to_string(out.join("ConfigDumpInfo.xml"))?;
+    assert!(index.contains(ROOT));
+    assert!(!index.contains(GONE));
+
+    for (version, declared, payload) in [
+        (version, true, body),
+        (version, false, r#"{4,{59,0},"",{0}}"#),
+        (InfobaseConfigSourceVersion::V2_21, false, body),
+    ] {
+        let out = TestScratch::new("unproven-body");
+        let members = [("CommonForm", "Panel", GONE)];
+        let root = configuration(version, if declared { &members } else { &[] })?;
+        if let Ok(dumped) =
+            dump_full_rows(&out, vec![root, asset_row(GONE, "0", payload)?], version)
+        {
+            assert!(
+                !dumped
+                    .rows
+                    .iter()
+                    .any(|row| row.warning == Some(ORPHAN_DESCRIPTOR))
+            );
+        }
+    }
+    Ok(())
+}
+
 // The stored row proves the target exists but supplies no name. Both
 // exporters must reject the asset before publishing even Configuration.xml.
 fn assert_asset_refusal(
