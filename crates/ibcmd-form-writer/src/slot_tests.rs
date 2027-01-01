@@ -144,8 +144,10 @@ fn independent_colour_slots_preserve_the_xml_tag() -> Result<()> {
     for (tag, property) in [
         ("CheckBoxField", "TextColor"),
         ("CheckBoxField", "BorderColor"),
+        ("CheckBoxField", "BackColor"),
         ("RadioButtonField", "BackColor"),
         ("RadioButtonField", "BorderColor"),
+        ("RadioButtonField", "TextColor"),
         ("CalendarField", "BorderColor"),
         ("TrackBarField", "BorderColor"),
         ("TextDocumentField", "TextColor"),
@@ -165,6 +167,48 @@ fn independent_colour_slots_preserve_the_xml_tag() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn check_field_colour(tag: &str, property: &str, option: usize) -> Result<()> {
+    let mut expected = write_record(&xml_item(tag, property, "#000000")?)?;
+    let fields = scan_braced_fields(&expected, 0)?;
+    let options = scan_braced_fields(&expected, fields[39].start)?;
+    let range = options[option].clone();
+    assert_eq!(&expected[range.clone()], "{3,0,{0}}");
+    expected.replace_range(range, "{3,0,{3451666}}");
+    let record = write_record(&xml_item(tag, property, "#12AB34")?)?;
+    assert_eq!(record, expected, "{tag}.{property}");
+    Ok(())
+}
+
+#[test]
+fn checkbox_border_colour() -> Result<()> {
+    check_field_colour("CheckBoxField", "BorderColor", 2)
+}
+
+#[test]
+fn checkbox_background_colour() -> Result<()> {
+    check_field_colour("CheckBoxField", "BackColor", 3)
+}
+
+#[test]
+fn checkbox_text_colour() -> Result<()> {
+    check_field_colour("CheckBoxField", "TextColor", 6)
+}
+
+#[test]
+fn radio_button_border_colour() -> Result<()> {
+    check_field_colour("RadioButtonField", "BorderColor", 5)
+}
+
+#[test]
+fn radio_button_background_colour() -> Result<()> {
+    check_field_colour("RadioButtonField", "BackColor", 8)
+}
+
+#[test]
+fn radio_button_text_colour() -> Result<()> {
+    check_field_colour("RadioButtonField", "TextColor", 3)
 }
 
 #[test]
@@ -260,8 +304,16 @@ fn period_localized_properties_keep_their_own_slot() -> Result<()> {
 
 #[test]
 fn extended_input_creation_leaves_auto_choice_incomplete_alone() -> Result<()> {
+    let base = xml_item("InputField", "AutoCellHeight", "false")?;
+    let mut expected =
+        format_form_layout_new_extended_input_field_item(&base, "0", &BTreeMap::new());
+    let range = scan_braced_fields(&expected, 0)?[28].clone();
+    assert_eq!(&expected[range.clone()], "0");
+    assert_eq!(at(&expected, &[39, 28])?, "2");
+    expected.replace_range(range, "1");
     let item = xml_item("InputField", "AutoCellHeight", "true")?;
     let record = format_form_layout_new_extended_input_field_item(&item, "0", &BTreeMap::new());
+    assert_eq!(record, expected);
     assert_eq!(at(&record, &[28])?, "1");
     assert_eq!(at(&record, &[39, 28])?, "2");
     Ok(())
