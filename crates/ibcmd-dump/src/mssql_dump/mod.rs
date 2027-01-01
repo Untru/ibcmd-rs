@@ -589,6 +589,14 @@ impl SourceAssetCompletenessReport {
             bail!("source asset completeness proof is scoped, not full");
         }
         if !self.candidate_set_complete {
+            if let Some(entry) = self.affected_assets.first() {
+                bail!(
+                    "source asset candidate set is incomplete: first affected {} row {} ({})",
+                    entry.table,
+                    entry.source_row_id,
+                    entry.code
+                );
+            }
             bail!("source asset candidate set is incomplete");
         }
         let first = self
@@ -596,9 +604,10 @@ impl SourceAssetCompletenessReport {
             .first()
             .map(|entry| {
                 format!(
-                    "{} (row={}, item={}, slot={}, sha256={})",
+                    "{} (row={}, code={}, item={}, slot={}, sha256={})",
                     entry.asset_path,
                     entry.source_row_id,
+                    entry.code,
                     entry.form_item_id,
                     entry.property_slot,
                     entry.raw_sha256
@@ -1680,6 +1689,12 @@ fn dump_config_with_options(
         );
     }
     // Check before opening the journal, including runs that only write a manifest.
+    if hooks.sink.is_none() && args.output_dir.is_file() {
+        bail!(
+            "output path exists and is not a directory: {}",
+            args.output_dir.display()
+        );
+    }
     if args.overwrite && hooks.sink.is_none() {
         ibcmd_xml::source_tree::check_overwrite(&args.output_dir)?;
     }
@@ -1992,7 +2007,8 @@ fn dump_config_inner(
         && args.overwrite
         && !profile_indexes_only()
         && args.output_dir.try_exists()?
-        && fs::read_dir(&args.output_dir)?
+        && fs::read_dir(&args.output_dir)
+            .with_context(|| format!("cannot read output directory {}", args.output_dir.display()))?
             .next()
             .transpose()?
             .is_some()
@@ -2005,6 +2021,16 @@ fn dump_config_inner(
         || args.output_dir.clone(),
         crate::overwrite::Overwrite::tree,
     );
+    let before_publication = |error: anyhow::Error| {
+        if overwrite.is_some() {
+            error.context(
+                "The previous export was kept. To inspect any partial output, \
+                 export into a separate empty directory",
+            )
+        } else {
+            error
+        }
+    };
     for role in table_roles {
         let inventory_plan = MssqlExportInventoryPlan::new(
             role,
@@ -2039,14 +2065,7 @@ fn dump_config_inner(
             hooks.object_recursion.is_some() && !args.objects.is_empty(),
             scope,
         );
-        let mut dumped = if overwrite.is_some() {
-            dumped.context(
-                "The previous export was kept. To inspect any partial output, \
-                 export into a separate empty directory",
-            )?
-        } else {
-            dumped?
-        };
+        let mut dumped = dumped.map_err(before_publication)?;
         if dumped.incremental.is_some() {
             incremental_summary = dumped.incremental.take();
         }
@@ -2060,7 +2079,8 @@ fn dump_config_inner(
                 .context(format!(
                     "strict full {} root metadata check failed",
                     MssqlConfigurationTableRole::Current.sql_name()
-                ))?;
+                ))
+                .map_err(before_publication)?;
         }
         reports.push(MssqlDumpedTableReport {
             table: table.to_string(),
@@ -2093,8 +2113,21 @@ fn dump_config_inner(
         source_assets.merge(&report.source_assets);
     }
 
-    // A fresh diagnostic export keeps its manifest even on strict refusal.
-    // An overwrite must keep the previous manifest with the previous tree.
+    // Collect-all records both inventories before evaluating the strict gates.
+    let manifest_path = output_dir.join("manifest.json");
+    if write_manifest {
+        let manifest = MssqlDumpManifest {
+            server: args.server.clone(),
+            database: args.database.clone(),
+            source_assets: source_assets.clone(),
+            tables: manifest_tables,
+            subprocess_journal,
+        };
+        let manifest_json = serde_json::to_string_pretty(&manifest)?;
+        fs::write(&manifest_path, manifest_json)
+            .with_context(|| format!("failed to write {}", manifest_path.display()))
+            .map_err(before_publication)?;
+    }
     let checks = if args.collect_all_source_asset_diagnostics {
         let root_metadata_inventory = reports
             .iter()
@@ -2112,20 +2145,19 @@ fn dump_config_inner(
             .context("strict full source asset check failed")
     };
 
-    if write_manifest {
-        let manifest = MssqlDumpManifest {
-            server: args.server.clone(),
-            database: args.database.clone(),
-            source_assets: source_assets.clone(),
-            tables: manifest_tables,
-            subprocess_journal,
-        };
-        let manifest_json = serde_json::to_string_pretty(&manifest)?;
-        let path = output_dir.join("manifest.json");
-        fs::write(&path, manifest_json)
-            .with_context(|| format!("failed to write {}", path.display()))?;
+    if let Err(error) = checks {
+        let error = before_publication(error);
+        if overwrite.is_some() && args.collect_all_source_asset_diagnostics && write_manifest {
+            // The stage is discarded. Keep only the candidate manifest beside
+            // the destination, leaving the previous manifest with its tree.
+            let saved = save_candidate_manifest(&args.output_dir, &manifest_path);
+            return Err(match saved {
+                Ok(path) => error.context(format!("Candidate manifest: {}", path.display())),
+                Err(cause) => error.context(format!("Cannot save candidate manifest: {cause:#}")),
+            });
+        }
+        return Err(error);
     }
-    checks?;
     if let Some(stage) = overwrite {
         stage.publish()?;
     }
@@ -2144,6 +2176,18 @@ fn dump_config_inner(
         tables: reports,
         incremental: incremental_summary,
     })
+}
+
+fn save_candidate_manifest(output: &Path, manifest: &Path) -> Result<PathBuf> {
+    let output = fs::canonicalize(output)?;
+    let dir = output
+        .parent()
+        .context("no parent directory for the diagnostic export")?
+        .join(format!(".ibcmd-diagnostics-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let path = dir.join("manifest.json");
+    fs::copy(manifest, &path).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(path)
 }
 
 /// The rows an active dynamic generation of the Config table publishes under

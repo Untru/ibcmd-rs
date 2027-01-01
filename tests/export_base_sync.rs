@@ -184,6 +184,21 @@ fn assert_service_refused(rows: &Path, out: &Path, extra: &[&str]) {
 }
 
 #[test]
+fn streamed_overwrite_names_a_file_in_place_of_the_output_directory() {
+    let temp = common::temp_dir("streamed-output-file");
+    let rows = temp.join("rows");
+    fs::create_dir_all(&rows).unwrap();
+    let file = temp.join("previous.xml");
+    fs::write(&file, b"previous").unwrap();
+    let run = run_dump(&rows, &file, &[OsStr::new("--overwrite")]);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "{stderr}");
+    assert!(stderr.contains("not a directory"), "{stderr}");
+    assert!(stderr.contains(&file.display().to_string()), "{stderr}");
+    assert_eq!(fs::read(file).unwrap(), b"previous");
+}
+
+#[test]
 fn a_late_flowchart_failure_preserves_streamed_and_cf_overwrites() {
     use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
 
