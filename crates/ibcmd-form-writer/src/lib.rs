@@ -20298,7 +20298,7 @@ fn form_layout_table_file_drag_mode_replacement(
     fields: &[Range<usize>],
     value: &str,
 ) -> Option<(Range<usize>, String)> {
-    let range = fields.get(30)?.clone();
+    let range = fields.get(FormTableSchema::COMPACT_FILE_DRAG_MODE)?.clone();
     let code = form_table_file_drag_mode_code(value)?;
     Some((range, code.to_string()))
 }
@@ -20442,12 +20442,14 @@ fn patch_form_layout_child_item_entry(
         }
         if let Some(row_selection_mode) = &item.row_selection_mode
             && let Some(code) = form_table_row_selection_mode_code(row_selection_mode)
-            && let Some(row_selection_range) = fields.get(24)
+            && let Some(row_selection_range) =
+                fields.get(FormTableSchema::COMPACT_ROW_SELECTION_MODE)
         {
             replacements.push((row_selection_range.clone(), code.to_string()));
         }
         if let Some(enable_start_drag) = item.enable_start_drag
-            && let Some(enable_start_drag_range) = fields.get(26)
+            && let Some(enable_start_drag_range) =
+                fields.get(FormTableSchema::COMPACT_ENABLE_START_DRAG)
         {
             replacements.push((
                 enable_start_drag_range.clone(),
@@ -20455,7 +20457,7 @@ fn patch_form_layout_child_item_entry(
             ));
         }
         if let Some(enable_drag) = item.enable_drag
-            && let Some(enable_drag_range) = fields.get(29)
+            && let Some(enable_drag_range) = fields.get(FormTableSchema::COMPACT_ENABLE_DRAG)
         {
             replacements.push((
                 enable_drag_range.clone(),
@@ -20463,7 +20465,7 @@ fn patch_form_layout_child_item_entry(
             ));
         }
         if let Some(skip_on_input) = item.skip_on_input
-            && let Some(skip_range) = fields.get(12)
+            && let Some(skip_range) = fields.get(FormTableSchema::COMPACT_SKIP_ON_INPUT)
         {
             replacements.push((
                 skip_range.clone(),
@@ -20489,7 +20491,8 @@ fn patch_form_layout_child_item_entry(
         {
             replacements.push((height_range.clone(), height.to_string()));
         }
-        if let Some(file_drag_mode) = &item.file_drag_mode
+        if FormTableSchema::compact_representation_slot(wrapper, fields.len()).is_some()
+            && let Some(file_drag_mode) = &item.file_drag_mode
             && let Some(replacement) =
                 form_layout_table_file_drag_mode_replacement(fields, file_drag_mode)
         {
