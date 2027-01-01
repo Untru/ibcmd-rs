@@ -5318,12 +5318,15 @@ impl FormFieldSchema {
             || matches!(
                 (wrapper, tag, revision, options.len()),
                 ("37", "InputField", "32", 62)
+                    | ("37", "CheckBoxField", "10", 12)
                     | ("37", "SpreadSheetDocumentField", "12", 31)
                     | ("37", "GanttChartField", "1", 11)
                     | ("37", "GanttChartField", "2", 12)
                     | ("22", "UsualGroup", "28", 28)
                     | ("22", "Page", "17", 18)
                     | ("22", "Pages", "3", 5)
+                    | ("22", "AutoCommandBar", "1", 4)
+                    | ("12", "PictureDecoration", "2", 11)
                     | ("12", "PictureDecoration", "3", 12)
                     | (
                         "5",

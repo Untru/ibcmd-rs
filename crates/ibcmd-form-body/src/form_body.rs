@@ -15554,6 +15554,7 @@ fn parse_form_child_item_with_metadata_owners(
         measured: if ibcmd_schema::form_slots::needs_layout_check(tag)
             && table_schema.is_none()
             && field_schema_and_options.is_none()
+            && check_box_field_layout.is_none()
             && special_field_layout.is_none()
         {
             Vec::new()
