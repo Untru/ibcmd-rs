@@ -9,6 +9,7 @@ pub(crate) mod forms_export;
 use anyhow::{Context, Result, anyhow};
 
 use super::brace::Brace;
+use super::root::ConfigurationShape;
 use super::xml::{Element, MetadataXml};
 use super::{DescriptorContext, ObjectXml, native_text, not_yet, parse_bool};
 use ibcmd_format_schema::{ObjectKind, ProfileId, ValueMap, basic_form, basic_template};
@@ -218,8 +219,8 @@ pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
 /// Whether platform 8.5 stores the configuration of the XML 2.21 tree at
 /// `root` in the 8.5.1 layout (forms, styles, the `{76,...}` Configuration
 /// tuple). Either the configuration properties require the current root,
-/// or one of its managed forms can only be held by the 8.5.1 layout
-/// (`form_needs_layout_8_5_1`).
+/// the tree contains a form that requires it, or a fresh import writes
+/// style or route-map primitives in that layout.
 ///
 /// The layout is the configuration's, not the XML dialect's, and not its
 /// compatibility alone. The BSP 8.5 clone (`Version8_5_1`) stores every form
@@ -231,38 +232,68 @@ pub fn stores_layout_8_5_1(context: &DescriptorContext) -> bool {
 /// stores its forms (`{59,...}` bodies, `{14,...}` descriptors) and its
 /// Configuration tuple (`{76,...}`) the 8.5 way. Every 2.21 form of a
 /// configuration stored the 8.3.27 way names its window opening mode and
-/// group, which the forms of the third one do not. Without managed forms,
-/// the root properties alone determine the layout.
+/// group, which the forms of the third one do not.
+///
+/// Fresh 8.5.1.1621 imports of style items and process flowcharts use V76,
+/// colour 4 and font 8 even with both storage flags off. In Version8_3_12
+/// this holds even with both leading form properties set. For a possible
+/// V68 tree with managed forms retain the existing form evidence: carried
+/// archives keep route colours 3 and fonts 7 and may mix style revisions.
+/// A bound storage layout takes precedence over this XML-only decision.
 pub fn tree_stores_layout_8_5_1(root: &std::path::Path) -> bool {
-    configuration_uses_current_layout(root) || any_form_needs_layout_8_5_1(root)
-}
-
-/// Whether some managed form of the tree (`.../Ext/Form.xml`) is one only
-/// the 8.5.1 layout holds ([`form_needs_layout_8_5_1`]); stops at the first.
-fn any_form_needs_layout_8_5_1(root: &std::path::Path) -> bool {
     use std::io::Read;
-    walkdir::WalkDir::new(root)
+    let shape = configuration_layout(root);
+    if shape == ConfigurationShape::V76 {
+        return true;
+    }
+    let styles = root.join(ibcmd_format_schema::style_item::SOURCE_FOLDER);
+    let processes = root.join(ibcmd_format_schema::business_process::SOURCE_FOLDER);
+    let mut primitives = false;
+    let mut managed = false;
+    for entry in walkdir::WalkDir::new(root)
         .into_iter()
         .filter_entry(super::audit::source_entry)
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.file_type().is_file()
-                && entry.file_name() == "Form.xml"
-                && entry
-                    .path()
-                    .parent()
-                    .and_then(|parent| parent.file_name())
-                    .is_some_and(|name| name == "Ext")
-        })
-        .any(|entry| {
-            // The root's leading elements come first (`xml_2_21_order`):
-            // the head of the file is enough.
+        .filter(|entry| entry.file_type().is_file())
+    {
+        let path = entry.path();
+        if entry.depth() == 2
+            && path.starts_with(&styles)
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(super::audit::is_descriptor_xml)
+        {
+            primitives = true;
+            continue;
+        }
+        if path.parent().and_then(|parent| parent.file_name())
+            != Some(std::ffi::OsStr::new(
+                ibcmd_schema::metadata_kind::BODY_DIRECTORY,
+            ))
+        {
+            continue;
+        }
+        if entry.depth() == 4
+            && path.starts_with(&processes)
+            && entry.file_name() == super::bodies_flowchart::FLOWCHART_XML
+        {
+            primitives = true;
+        }
+        if entry.file_name() == ibcmd_schema::metadata_kind::MANAGED_FORM_BODY {
+            managed = true;
+            // The leading root elements precede all nested elements.
             let mut head = Vec::with_capacity(FORM_HEAD_BYTES);
-            std::fs::File::open(entry.path())
+            if std::fs::File::open(path)
                 .and_then(|file| file.take(FORM_HEAD_BYTES as u64).read_to_end(&mut head))
                 .is_ok()
                 && form_needs_layout_8_5_1(&String::from_utf8_lossy(&head))
-        })
+            {
+                return true;
+            }
+        }
+    }
+    primitives && (shape == ConfigurationShape::V67 || !managed)
 }
 
 /// How much of a `Form.xml` [`form_needs_layout_8_5_1`] reads.
@@ -303,18 +334,18 @@ fn form_needs_layout_8_5_1(head: &str) -> bool {
     !leading.contains("\n\t<WindowOpeningMode>") || !leading.contains("\n\t<Group>")
 }
 
-fn configuration_uses_current_layout(root: &std::path::Path) -> bool {
+fn configuration_layout(root: &std::path::Path) -> ConfigurationShape {
     let Ok(bytes) = std::fs::read(root.join("Configuration.xml")) else {
-        return true;
+        return ConfigurationShape::V76;
     };
     let Ok(doc) = MetadataXml::parse(&bytes) else {
-        return true;
+        return ConfigurationShape::V76;
     };
     doc.object()
         .ok()
         .and_then(|object| object.child("Properties"))
-        .is_none_or(|properties| {
-            super::root::uses_current_layout(properties, doc.version().unwrap_or_default())
+        .map_or(ConfigurationShape::V76, |properties| {
+            super::root::minimum_shape_2_21(properties, doc.version().unwrap_or_default())
         })
 }
 
@@ -692,7 +723,7 @@ mod tests {
 
     #[test]
     fn ordinary_form_layout_follows_the_legacy_mode_root_in_221() -> Result<()> {
-        use crate::metadata_model::root::{ConfigurationShape, configuration_facts};
+        use crate::metadata_model::root::configuration_facts;
         let root = crate::test_scratch::TestScratch::adopt(
             std::env::temp_dir().join(format!("ibcmd-ordinary-layout-{}", std::process::id())),
         );
@@ -738,6 +769,100 @@ mod tests {
                 Some(revision),
                 "{mode} {storage}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_221_style_and_route_primitives_in_older_modes() -> Result<()> {
+        use crate::metadata_model::bodies_flowchart::{flowchart_path, flowchart_row};
+        let scratch = crate::test_scratch::TestScratch::adopt(
+            std::env::temp_dir().join(format!("ibcmd-style-route-{}", std::process::id())),
+        );
+        // Isolate the two kinds so neither can select the layout for the other.
+        for (mode, with_form, color, font) in [
+            ("Version8_2_13", false, "4", "8"),
+            ("Version8_2_16", false, "4", "8"),
+            ("Version8_3_12", false, "4", "8"),
+            ("Version8_3_12", true, "4", "8"),
+            ("Version8_3_24", false, "4", "8"),
+            ("Version8_3_27", false, "4", "8"),
+            ("Version8_3_27", true, "3", "7"),
+        ] {
+            for route in [false, true] {
+                let root = scratch.join(format!("{mode}-{with_form}-{route}"));
+                fs::create_dir_all(&root)?;
+                fs::write(
+                    root.join("Configuration.xml"),
+                    format!(
+                        r#"<MetaDataObject version="2.21"><Configuration uuid="11111111-1111-4111-8111-111111111111"><Properties>
+                    <CompatibilityMode>{mode}</CompatibilityMode>
+                    </Properties></Configuration></MetaDataObject>"#
+                    ),
+                )?;
+                if with_form {
+                    let ext = root.join("CommonForms/Example/Ext");
+                    fs::create_dir_all(&ext)?;
+                    fs::write(
+                        ext.join("Form.xml"),
+                        "<Form version=\"2.21\">\n\t<WindowOpeningMode>DontBlock</WindowOpeningMode>\n\t<Group>Vertical</Group>\n\t<AutoCommandBar/>\n</Form>",
+                    )?;
+                }
+                let mut context = DescriptorContext::standalone("2.21");
+                context.root = root.clone();
+                if route {
+                    let owner = root.join("BusinessProcesses/Route.xml");
+                    let body = flowchart_path(&owner);
+                    fs::create_dir_all(body.parent().unwrap())?;
+                    fs::write(
+                        body,
+                        r#"<GraphicalSchema version="2.21">
+                        <BackColor>auto</BackColor><GridEnabled>false</GridEnabled><DrawGridMode>Lines</DrawGridMode>
+                        <GridHorizontalStep>20</GridHorizontalStep><GridVerticalStep>20</GridVerticalStep>
+                        <PrintParameters><TopMargin>10</TopMargin><LeftMargin>10</LeftMargin>
+                        <BottomMargin>10</BottomMargin><RightMargin>10</RightMargin><BlackAndWhite>false</BlackAndWhite>
+                        <FitPageMode>Auto</FitPageMode></PrintParameters><Items/></GraphicalSchema>"#,
+                    )?;
+                    let row = flowchart_row(&owner, &context)?.unwrap();
+                    assert_eq!(
+                        row.at(&[1, 0, 1, 0]).and_then(Brace::as_atom),
+                        Some(color),
+                        "{mode} route"
+                    );
+                    continue;
+                }
+                let styles = root.join("StyleItems");
+                fs::create_dir_all(&styles)?;
+                for (kind, value, revision) in [
+                    (
+                        "Color",
+                        r#"<Value xsi:type="v8ui:Color">#000000</Value>"#,
+                        color,
+                    ),
+                    (
+                        "Font",
+                        r#"<Value xsi:type="v8ui:Font" ref="sys:DefaultGUIFont" kind="WindowsFont"/>"#,
+                        font,
+                    ),
+                ] {
+                    let xml = format!(
+                        r#"<MetaDataObject version="2.21" xmlns="http://v8.1c.ru/8.3/MDClasses"
+                        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui">
+                        <StyleItem uuid="11111111-1111-4111-8111-111111111112"><Properties>
+                        <Name>Sample</Name><Synonym/><Comment/><Type>{kind}</Type>{value}
+                        </Properties></StyleItem></MetaDataObject>"#
+                    );
+                    let path = styles.join("Sample.xml");
+                    fs::write(&path, &xml)?;
+                    let bytes = compile_descriptor("StyleItem", &path, xml.as_bytes(), &context)?;
+                    let row = ibcmd_restructure::brace::parse_row(&bytes)?;
+                    assert_eq!(
+                        row.at(&[1, 2, 3, 0]).and_then(Brace::as_atom),
+                        Some(revision),
+                        "{mode} {kind}"
+                    );
+                }
+            }
         }
         Ok(())
     }

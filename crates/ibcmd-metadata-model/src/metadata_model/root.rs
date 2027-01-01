@@ -606,12 +606,16 @@ fn needs_current_root(properties: &Element, compatibility: u32) -> bool {
 /// 2.21 trees without a managed form body still need a storage decision.
 /// Ordinary forms in the small legacy-mode sets have record 14 alongside
 /// a V76 root. A missing base mode keeps the writer layout for extensions.
-pub(super) fn uses_current_layout(properties: &Element, dialect: &str) -> bool {
-    properties.child(cfg::F_COMPATIBILITY_MODE.0).is_none()
-        || compatibility_of(properties, dialect).map_or(true, |compatibility| {
-            needs_current_root(properties, compatibility)
-                || ConfigurationShape::for_compatibility(compatibility) == ConfigurationShape::V76
-        })
+pub(super) fn minimum_shape_2_21(properties: &Element, dialect: &str) -> ConfigurationShape {
+    if properties.child(cfg::F_COMPATIBILITY_MODE.0).is_none() {
+        return ConfigurationShape::V76;
+    }
+    match compatibility_of(properties, dialect) {
+        Ok(compatibility) if !needs_current_root(properties, compatibility) => {
+            ConfigurationShape::for_compatibility(compatibility)
+        }
+        _ => ConfigurationShape::V76,
+    }
 }
 
 pub(super) fn configuration_shape(
