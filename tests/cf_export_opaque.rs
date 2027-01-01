@@ -548,6 +548,31 @@ fn check_storage_warning(dir: &Path, entries: Vec<Format15Element>, id: &str, co
 }
 
 #[test]
+fn a_removed_form_with_a_module_and_withheld_xml_writes_neither_file() {
+    let temp = TempDirectory::new();
+    let owner = "5b6f3a52-0c0e-4d0b-9d49-3f7f2f8e1a21";
+    let body = format!("{owner}.0");
+    let fixture = temp.0.join("fixture");
+    crate::export_base_sync::rows_of(&common::fixture("export_notes/withheld_form.cf"), &fixture);
+    // Keep the exact descriptor and body, but give them an empty root roster.
+    let mut entries = canonical_configuration_entries("Demo");
+    for id in [owner, body.as_str()] {
+        let payload = fs::read(fixture.join(format!("{id}__part0.bin"))).unwrap();
+        entries.push(Format15Element::named(id, Some(payload)));
+    }
+    entries.push(packed(
+        "versions",
+        &format!(
+            r#"{{1,2,"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION},"{owner}",{FIRST_VERSION},"{body}",{FIRST_VERSION}}}"#
+        ),
+    ));
+    check_storage_warning(&temp.0, entries, &body, "orphan_descriptor");
+    for tree in ["cf", "streamed"] {
+        assert!(!temp.0.join(tree).join("CommonForms").exists());
+    }
+}
+
+#[test]
 fn an_unreadable_interface_of_a_removed_subsystem_only_warns() {
     let temp = TempDirectory::new();
     let owner = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";

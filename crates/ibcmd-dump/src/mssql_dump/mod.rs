@@ -3045,6 +3045,41 @@ const ORPHAN_DESCRIPTOR: &str = "orphan_descriptor";
 const UNRESOLVED_PARENT_LIST: &str = "unresolved_parent_configurations";
 const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
 
+/// An object with a stored header can outlive its entry in the configuration
+/// roster. External data sources index their children separately.
+#[derive(Default)]
+struct OrphanDescriptors(BTreeSet<String>);
+
+impl OrphanDescriptors {
+    fn from_plan(
+        plan: Option<&model_export::ModelPlan>,
+        metadata: &[MetadataTextRow],
+        eds: Option<&eds_export::EdsExport<'_>>,
+    ) -> Self {
+        let Some(plan) = plan.filter(|plan| plan.has_root()) else {
+            return Self::default();
+        };
+        Self(
+            metadata
+                .iter()
+                .filter(|row| {
+                    row.header.is_some()
+                        && plan.kind_of(&row.file_name).is_none()
+                        && eds
+                            .and_then(|index| index.reference_name(&row.file_name))
+                            .is_none()
+                })
+                .map(|row| row.file_name.clone())
+                .collect(),
+        )
+    }
+
+    fn contains_row(&self, id: &str) -> bool {
+        self.0
+            .contains(id.split_once('.').map_or(id, |(owner, _)| owner))
+    }
+}
+
 impl DumpRowContext<'_> {
     // ConfigDumpInfo names both the header group and the fixed alias
     // even when a reduced update has no application module to index.
@@ -3093,6 +3128,19 @@ impl DumpRowContext<'_> {
             return;
         }
         let id = row.file_name.as_str();
+        let owner = id.split_once('.').map_or(id, |(owner, _)| owner);
+        if templates
+            .get(owner)
+            .is_some_and(|template| template.orphaned)
+        {
+            row.no_file_kind = Some("OrphanCommonTemplate");
+            return;
+        }
+        if self.orphans.contains_row(id) {
+            row.omission_identity = Some(self.row_identity(id));
+            row.warning = Some(ORPHAN_DESCRIPTOR);
+            return;
+        }
         if row.module_text_path.is_none() {
             if cf_service_kind(id, source).is_some()
                 || (matches!(source, SourceOrigin::FullInfobase) && cf_dynamic_alias(id))
@@ -3102,7 +3150,7 @@ impl DumpRowContext<'_> {
             row.omission_identity = Some(self.row_identity(id));
             let diagnosis = diagnostics.get(id).map(String::as_str);
             let miss = discovery.get(id).map(String::as_str);
-            self.classify_omission(row, source, templates, diagnosis, miss);
+            self.classify_omission(row, source, diagnosis, miss);
         } else if !dumped.source_assets.affected_assets.is_empty() {
             row.omission_identity = Some(self.row_identity(id));
         }
@@ -3114,7 +3162,6 @@ impl DumpRowContext<'_> {
         &self,
         row: &mut MssqlDumpRowManifest,
         source: SourceOrigin<'_>,
-        templates: &BTreeMap<String, TemplateSourceReference>,
         diagnostic: Option<&str>,
         discovery: Option<&str>,
     ) {
@@ -3124,13 +3171,6 @@ impl DumpRowContext<'_> {
         let (owner, suffix) = id
             .split_once('.')
             .map_or((id, None), |(base, suffix)| (base, Some(suffix)));
-        if templates
-            .get(owner)
-            .is_some_and(|template| template.orphaned)
-        {
-            row.no_file_kind = Some("OrphanCommonTemplate");
-            return;
-        }
         let root = self
             .model_export
             .and_then(model_export::ModelExport::configuration_id);
@@ -3140,19 +3180,6 @@ impl DumpRowContext<'_> {
         let eds = self
             .eds_export
             .and_then(|index| index.reference_name(owner));
-        // A stale descriptor can identify the kind of every companion
-        // without making any of them reachable from this configuration.
-        let orphan = declared.is_none()
-            && eds.is_none()
-            && !self.is_configuration_group(owner)
-            && self
-                .metadata_texts_by_file_name
-                .get(owner)
-                .is_some_and(|row| row.header.is_some());
-        if root.is_some() && orphan {
-            row.warning = Some(ORPHAN_DESCRIPTOR);
-            return;
-        }
         let kind = self.owner_kind(owner);
         if let Some(message) = diagnostic {
             row.omission_failure = Some(message.to_owned());
@@ -3178,15 +3205,15 @@ impl DumpRowContext<'_> {
             if root.is_none() && !external {
                 return;
             }
-            row.warning = Some(if orphan {
-                ORPHAN_DESCRIPTOR
-            } else if (root == Some(owner) || self.is_configuration_group(owner))
-                && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
-            {
-                UNRESOLVED_PARENT_BODY
-            } else {
-                UNKNOWN_STORAGE_ROW
-            });
+            row.warning = Some(
+                if (root == Some(owner) || self.is_configuration_group(owner))
+                    && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
+                {
+                    UNRESOLVED_PARENT_BODY
+                } else {
+                    UNKNOWN_STORAGE_ROW
+                },
+            );
         }
     }
 
@@ -3747,6 +3774,7 @@ fn export_empty_dcs_picture_spelling() -> ibcmd_schema::dcs_picture_values::Empt
 
 struct DumpRowContext<'a> {
     fail_on_model_fallback: bool,
+    orphans: &'a OrphanDescriptors,
     /// `--model-export`: descriptors of the modelled kinds go through it.
     model_export: Option<&'a model_export::ModelExport>,
     /// Asset readers also see positive identities on routes without a full model.
@@ -4024,11 +4052,27 @@ fn dump_table_rows_with_options_mode(
     if let Some(eds) = &eds_export {
         eds.take_rendering_from(&mut descriptor_inputs);
     }
+    let active_extension = extension::active();
+    let model_plan = extract_metadata_xml.then(|| {
+        model_export::ModelPlan::from_rows(
+            &rows,
+            metadata_texts,
+            source_version,
+            true,
+            std::mem::take(&mut descriptor_inputs),
+            (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
+        )
+    });
+    let orphans =
+        OrphanDescriptors::from_plan(model_plan.as_ref(), metadata_texts, eds_export.as_ref());
+    let inputs = model_plan
+        .as_ref()
+        .map_or(&descriptor_inputs, |plan| &plan.inputs);
     let mut sources = eds_export::SourceRows::new(metadata_texts, eds_export.as_ref());
     let refs_for_standalone =
         extract_metadata_xml || needs_standalone_refs || needs_source_layout_refs;
     if refs_for_standalone || extract_module_text {
-        sources.prepare_owner_index(&descriptor_inputs);
+        sources.prepare_owner_index(inputs);
     }
     let (
         (module_text_paths, command_refs),
@@ -4133,7 +4177,7 @@ fn dump_table_rows_with_options_mode(
         let mut indexes = build_metadata_object_reference_indexes_with_children(
             &sources,
             children,
-            &descriptor_inputs,
+            inputs,
             eds_export.as_ref(),
         );
         if let Some(foreign) = foreign {
@@ -4532,17 +4576,8 @@ fn dump_table_rows_with_options_mode(
         }
     }
 
-    let active_extension = extension::active();
     let mut field_rows = Vec::new();
-    let model_export = if extract_metadata_xml {
-        let plan = model_export::ModelPlan::from_rows(
-            &rows,
-            metadata_texts,
-            source_version,
-            true,
-            descriptor_inputs,
-            (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
-        );
+    let model_export = if let Some(plan) = model_plan {
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
             if matches!(source, SourceOrigin::CfUpdate(_))
@@ -4630,6 +4665,7 @@ fn dump_table_rows_with_options_mode(
         &asset_files,
     );
     let context = DumpRowContext {
+        orphans: &orphans,
         asset_names: &asset_names,
         output: &output,
         fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
@@ -5769,6 +5805,13 @@ fn dump_table_rows_streamed(
     let mut eds_export = (extract_metadata_xml && !inventory_only)
         .then(|| eds_export::build(&index_metadata_texts, source_version.as_str(), inputs))
         .flatten();
+    let orphans = OrphanDescriptors::from_plan(
+        model_plan
+            .as_ref()
+            .filter(|_| selected_file_names.is_empty()),
+        &index_metadata_texts,
+        eds_export.as_ref(),
+    );
     let mut sources = eds_export::SourceRows::new(&index_metadata_texts, eds_export.as_ref());
 
     let index_part_started = Instant::now();
@@ -6808,6 +6851,7 @@ fn dump_table_rows_streamed(
         &asset_files,
     );
     let context = DumpRowContext {
+        orphans: &orphans,
         asset_names: &asset_names,
         output: &output,
         fail_on_model_fallback,
@@ -7997,7 +8041,10 @@ fn dump_table_row_bytes(
         None
     };
 
-    let static_source_asset = context.source_assets.get(file_name);
+    // Keep raw inspection output, but never render a detached descriptor or
+    // any part of its body (a form row can produce both XML and a module).
+    let orphan = context.orphans.contains_row(file_name);
+    let static_source_asset = context.source_assets.get(file_name).filter(|_| !orphan);
     let parsed_form_body = if matches!(
         static_source_asset.map(|asset| &asset.kind),
         Some(SourceAssetKind::Form { .. })
@@ -8023,7 +8070,7 @@ fn dump_table_row_bytes(
     let mut metadata_xml_diagnostic = None;
     let mut model_row = false;
     let mut model_fallback = None;
-    let metadata_xml_relative = if context.extract_metadata_xml {
+    let metadata_xml_relative = if context.extract_metadata_xml && !orphan {
         let started = Instant::now();
         let eds = eds_export::extract_eds_row(context.eds_export, file_name, bytes)?;
         let modelled = context
@@ -8218,7 +8265,7 @@ fn dump_table_row_bytes(
     let mut emitted_help = false;
     let mut no_file_kind = None;
     let mut source_assets = SourceAssetCompletenessReport::default();
-    let source_asset_relative = if metadata_xml_relative.is_none() {
+    let source_asset_relative = if metadata_xml_relative.is_none() && !orphan {
         let started = Instant::now();
         let dynamic_asset;
         let asset = match context.source_assets.get(file_name) {
@@ -8359,7 +8406,7 @@ fn dump_table_row_bytes(
     let mut module_text_rows = 0;
     // A decoded descriptor cannot also be a BSL container. Its module body
     // has a separate storage row, which still follows the normal path.
-    let module_text_relative = if context.extract_module_text && !model_row {
+    let module_text_relative = if context.extract_module_text && !model_row && !orphan {
         let started = Instant::now();
         let module_text = match unpack_module_blob_text(bytes) {
             Ok(text) => Some(text),
