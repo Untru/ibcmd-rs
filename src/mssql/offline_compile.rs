@@ -23,6 +23,16 @@ pub(super) fn container(sql: &SqlExec) -> bool {
     sql.detached_reason() == Some(DETACHED)
 }
 
+/// Exercise the patch writers with stored rows and no process-wide SQL state.
+#[cfg(test)]
+pub(super) fn with_test_rows<T>(
+    root: &Path,
+    rows: std::collections::HashMap<String, Vec<u8>>,
+    work: impl FnOnce(&SqlExec) -> T,
+) -> T {
+    session::Session::new(root, rows).run(|| work(&SqlExec::detached(DETACHED)))
+}
+
 /// The name the container rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
 
@@ -102,7 +112,12 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_child_syncs =
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
+    let mut forms = None;
     let (main, mut register_descriptors, external_owner) = match context {
+        Some(crate::load::CompileContext::Configuration(imports)) => {
+            forms = Some(imports);
+            (None, Default::default(), None)
+        }
         Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
         Some(crate::load::CompileContext::External(owner)) => {
             (None, Default::default(), Some(owner))
@@ -235,7 +250,14 @@ pub(crate) fn compile_source_rows_offline_with_base(
             .par_iter()
             .map(|xml| {
                 session.run(|| {
-                    prepare_metadata_object_stage(sql, OFFLINE_DATABASE, xml.clone(), Some(&source))
+                    prepare_metadata_object_stage_for_files(
+                        sql,
+                        OFFLINE_DATABASE,
+                        xml.clone(),
+                        Some(&source),
+                        None,
+                        forms,
+                    )
                 })
             })
             .collect::<Result<Vec<_>>>()

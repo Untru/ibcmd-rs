@@ -10,12 +10,19 @@ pub fn project_form_handler_slots_with_adoption(
     expected: &[u8],
     descriptor_adopted: bool,
 ) -> Option<Vec<u8>> {
+    project_form_handler_slots_with_losses(expected, descriptor_adopted).map(|result| result.xml)
+}
+
+pub fn project_form_handler_slots_with_losses(
+    expected: &[u8],
+    descriptor_adopted: bool,
+) -> Option<ibcmd_xml::source_defaults::HandlerProjection> {
     let text = std::str::from_utf8(expected).ok()?;
     let adopted = crate::adopted_form::split_form_base_xml(text)
         .ok()?
         .is_some()
         || descriptor_adopted;
-    ibcmd_xml::source_defaults::project_form_handler_slots(
+    ibcmd_xml::source_defaults::project_form_handler_slots_with_losses(
         expected,
         ibcmd_xml::source_defaults::FormHandlerListRules {
             spell_call_types: adopted,

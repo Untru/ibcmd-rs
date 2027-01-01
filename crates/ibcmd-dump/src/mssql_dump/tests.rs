@@ -264,8 +264,7 @@ fn dump_rejects_foreign_input_field_before_writing_catalog() -> Result<()> {
             false,
             false,
             false,
-            None,
-            None,
+            SourceOrigin::Infobase,
         );
         let path = out.join(&relative);
         if target == owner {
@@ -9955,6 +9954,7 @@ fn spreadsheet_extract_formats_horizontal_unmerge_and_merge_columns_id() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -10105,6 +10105,7 @@ fn spreadsheet_extract_omits_default_print_settings() {
         group_header_colors: [None, None, None, None],
         print_settings: Some(print_settings),
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -10576,6 +10577,7 @@ fn formats_moxel_renumbers_formats_by_usage_order() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: vec![MoxelDrawing {
             id: 0,
@@ -10672,6 +10674,7 @@ fn formats_moxel_output_count_includes_sparse_referenced_indices() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -10987,6 +10990,7 @@ fn parses_and_formats_moxel_vertical_groups() {
             line_type: "v8ui:SpreadsheetDocumentCellLineType",
             width: 1,
         }],
+        unresolved_font_styles: Some(0),
         fonts: vec![MoxelFont {
             ref_name: None,
             face_name: Some("Arial".to_string()),
@@ -11709,6 +11713,7 @@ fn formats_moxel_zero_column_slots_emit_first_row_format_index() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -11823,6 +11828,7 @@ fn moxel_palette_index_control_keeps_column_and_cell_references() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -11893,6 +11899,7 @@ fn moxel_zero_column_semantic_height_and_vertical_group_are_not_suppressed() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -12690,6 +12697,7 @@ fn formats_moxel_embedded_f527_colors_resolve_by_property() {
             group_header_colors: [None, None, None, None],
             print_settings: None,
             lines: Vec::new(),
+            unresolved_font_styles: None,
             fonts: Vec::new(),
             drawings: Vec::new(),
             pictures: Vec::new(),
@@ -12813,6 +12821,7 @@ fn formats_moxel_minus21_slot_uses_button_text_color() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -12868,6 +12877,7 @@ fn formats_moxel_minus14_slot_uses_field_selection_back_color_in_spreadsheets() 
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -12923,6 +12933,7 @@ fn formats_moxel_minus13_slot_uses_field_alternative_back_color() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -12978,6 +12989,7 @@ fn formats_moxel_field_selected_text_color_style() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -13065,6 +13077,7 @@ fn formats_moxel_report_back_color_styles() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -13220,6 +13233,7 @@ fn formats_moxel_preserve_hidden_false_and_legacy_bottom_alignment() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -13277,6 +13291,7 @@ fn formats_moxel_preserve_explicit_empty_number_and_edit_formats() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -14390,6 +14405,7 @@ fn formats_moxel_explicit_sparse_column_offset_preserves_internal_order() {
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -14499,6 +14515,7 @@ fn formats_moxel_sparse_source_output_order_skips_when_explicit_default_format_e
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -14596,6 +14613,7 @@ fn formats_moxel_sparse_source_output_order_leads_with_external_shared_default()
         group_header_colors: [None, None, None, None],
         print_settings: None,
         lines: Vec::new(),
+        unresolved_font_styles: None,
         fonts: Vec::new(),
         drawings: Vec::new(),
         pictures: Vec::new(),
@@ -20826,6 +20844,14 @@ fn selected_dcs_body_requests_metadata_object_references() {
         "DCS body needs the configuration script variant"
     );
 
+    let sheet_metadata = metadata_text_row_from_text(template_uuid, template_text(0)).unwrap();
+    let sheet = selected_configuration_source_asset_index_needs_with_metadata(
+        &file_names,
+        &[sheet_metadata],
+    )
+    .expect("spreadsheet template selection");
+    assert!(sheet.needs_broad_metadata_without_command_refs());
+
     let text_metadata = metadata_text_row_from_text(template_uuid, template_text(4)).unwrap();
     let text = selected_configuration_source_asset_index_needs_with_metadata(
         &file_names,
@@ -24474,8 +24500,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         true,
         false,
         false,
-        None,
-        None,
+        SourceOrigin::Infobase,
     )
     .unwrap();
     assert!(
