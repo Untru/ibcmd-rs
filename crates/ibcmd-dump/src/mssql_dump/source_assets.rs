@@ -3699,6 +3699,7 @@ fn write_source_asset_inner(
                 context.moxel_generated_types,
                 context.chart_series_names,
                 context.template_font_scale,
+                context.source_version,
                 &asset.primary_path,
             )?;
             let xml = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
@@ -3778,6 +3779,7 @@ fn extract_moxel_source_asset_xml(
     generated_types: &BTreeMap<String, String>,
     chart_series_names: MoxelChartSeriesAutomaticName,
     font_scale: AbsoluteFontScale,
+    source_version: InfobaseConfigSourceVersion,
     source_path: &Path,
 ) -> Result<String> {
     super::moxel_entry::extract_for_source_layout(
@@ -3786,6 +3788,7 @@ fn extract_moxel_source_asset_xml(
         generated_types,
         chart_series_names,
         font_scale,
+        source_version == InfobaseConfigSourceVersion::V2_22,
     )
     .with_context(|| {
         format!(
@@ -3798,6 +3801,47 @@ fn extract_moxel_source_asset_xml(
 #[cfg(test)]
 mod mxl_source_asset_tests {
     use super::*;
+
+    #[test]
+    fn gantt_step_follows_template_version_independently_of_font_scale() {
+        use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+        use ibcmd_compiler_families::compiler::families::native::deflate_bytes;
+
+        let drawing = include_str!(
+            "../../../../tests/fixtures/native-evidence/8.3.27.2214/moxel-ganttchart-remainder/raw/dlitelnost-otlozhennogo-obnovleniya-full-drawing-field.txt"
+        );
+        let header = concat!(
+            r#"{8,1,12,{"ru","ru",0,1,"ru","Русский","Русский",0},{128,72},{0},"#,
+            r#"1,2,1,0,0,1,0,{16,1,{1,1,{"","Name"}},0},"#,
+            "{1,0,00000000-0000-0000-0000-000000000000,1,0,1},2,{512,48},{1,0},"
+        );
+        let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{header}{drawing}}}");
+        let blob = deflate_bytes(plain.as_bytes()).unwrap();
+        for version in [V2_20, V2_21, V2_22] {
+            for scale in [
+                AbsoluteFontScale::Stored,
+                AbsoluteFontScale::PreserveMask,
+                AbsoluteFontScale::OmitDefault,
+            ] {
+                let xml = extract_moxel_source_asset_xml(
+                    &blob,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    MoxelChartSeriesAutomaticName::Stored,
+                    scale,
+                    version,
+                    Path::new("Templates/Example/Ext/Template.xml"),
+                )
+                .unwrap();
+                assert!(xml.contains("GanttChart"));
+                if version == V2_22 {
+                    assert!(xml.contains("<d3p1:intervalEditStep>Auto</d3p1:intervalEditStep>"));
+                } else {
+                    assert!(!xml.contains("intervalEditStep"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn absolute_template_font_scale_follows_origin_and_configuration_mode() {
@@ -3848,6 +3892,7 @@ mod mxl_source_asset_tests {
                         &BTreeMap::new(),
                         MoxelChartSeriesAutomaticName::Stored,
                         template_font_scale(origin, &[root], version),
+                        version,
                         Path::new("Templates/Example/Ext/Template.xml"),
                     )
                     .unwrap();
@@ -3895,6 +3940,7 @@ mod mxl_source_asset_tests {
                 &BTreeMap::new(),
                 MoxelChartSeriesAutomaticName::Stored,
                 policy,
+                InfobaseConfigSourceVersion::V2_20,
                 Path::new("Templates/Example/Ext/Template.xml"),
             )
             .unwrap()
@@ -3919,6 +3965,7 @@ mod mxl_source_asset_tests {
             &BTreeMap::new(),
             MoxelChartSeriesAutomaticName::Stored,
             AbsoluteFontScale::Stored,
+            InfobaseConfigSourceVersion::V2_20,
             Path::new("Templates/Example/Ext/Template.xml"),
         )
         .unwrap_err();

@@ -559,6 +559,8 @@ fn extract_form_body_xml_from_body_detailed_single(
     }
 
     let started = Instant::now();
+    let xml_2_22 =
+        ibcmd_schema::gantt::profile_supports_edit_step(context.dcs_target_profile.as_str());
     let mut attributes = extract_form_body_attributes_with_dcs_type_index(
         &body.trailing,
         context.type_index,
@@ -568,6 +570,7 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.object_ref_index,
         context.foreign_types,
         context.extension_export.is_some(),
+        xml_2_22,
     );
     let own_attribute_count = attributes.len();
     let mut has_inherited_main_attribute = false;
@@ -585,6 +588,7 @@ fn extract_form_body_xml_from_body_detailed_single(
             context.object_ref_index,
             context.foreign_types,
             context.extension_export.is_some(),
+            xml_2_22,
         );
         for inherited in inherited_attributes {
             if !attributes.iter().any(|own| {
@@ -1677,7 +1681,7 @@ pub enum FormSpreadsheetDocumentSettings {
 pub enum FormDesignTimeSettings {
     Xml(String),
     UnsupportedChart {
-        reason: &'static str,
+        reason: String,
         diagnostic: Box<FormSourceAssetDiagnostic>,
     },
 }
@@ -2557,7 +2561,7 @@ pub enum FormSchemaWriteError {
     DcsSettingsChildren(DcsSettingsChildrenError),
     UnsupportedChartSettings {
         attribute: String,
-        reason: &'static str,
+        reason: String,
     },
     UnsupportedSpreadsheetDocumentSettings {
         attribute: String,
@@ -4815,6 +4819,7 @@ fn extract_form_body_attributes_with_dcs_type_index(
     object_ref_index: Option<&FormObjectRefIndex<'_>>,
     foreign_types: Option<&BTreeSet<String>>,
     extension_export: bool,
+    xml_2_22: bool,
 ) -> Vec<FormAttribute> {
     let Some(raw) = form_body_attribute_records(trailing) else {
         return Vec::new();
@@ -4831,6 +4836,7 @@ fn extract_form_body_attributes_with_dcs_type_index(
                 object_ref_index,
                 foreign_types,
                 extension_export,
+                xml_2_22,
             )
         })
         .collect()
@@ -4978,6 +4984,7 @@ pub(super) fn parse_form_attribute(
         None,
         None,
         false,
+        false,
     )
 }
 
@@ -4996,6 +5003,7 @@ pub(super) fn parse_form_attribute_with_declarations(
         Some(declarations),
         None,
         None,
+        false,
         false,
     )
 }
@@ -5068,6 +5076,7 @@ fn parse_form_attribute_with_dcs_type_index(
     object_ref_index: Option<&FormObjectRefIndex<'_>>,
     foreign_types: Option<&BTreeSet<String>>,
     extension_export: bool,
+    xml_2_22: bool,
 ) -> Option<FormAttribute> {
     let RawFormAttributeView {
         fields,
@@ -5168,11 +5177,22 @@ fn parse_form_attribute_with_dcs_type_index(
     });
     let settings = settings.map(normalize_form_dynamic_list_settings);
     let spreadsheet_document_settings = settings_bag.and_then(|field| {
-        parse_form_spreadsheet_document_settings(field, &value_types, object_refs)
+        parse_form_spreadsheet_document_settings_for_layout(
+            field,
+            &value_types,
+            object_refs,
+            xml_2_22,
+        )
     });
+    let mut gantt_error = None;
     let design_time_settings = settings_bag.and_then(|field| {
         parse_form_chart_settings_xml(field, &value_types, object_refs, 3)
-            .or_else(|| parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, 3))
+            .or_else(|| {
+                parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, xml_2_22)
+                    .map_err(|error| gantt_error = Some(error))
+                    .ok()
+                    .flatten()
+            })
             .or_else(|| parse_form_flowchart_settings_xml(field, &value_types, object_refs, 3))
             .or_else(|| parse_form_planner_settings_xml(field, &value_types, object_refs, 3))
     });
@@ -5208,7 +5228,7 @@ fn parse_form_attribute_with_dcs_type_index(
                 raw_sha256: format!("{:x}", Sha256::digest(raw.as_bytes())),
             };
             Some(FormDesignTimeSettings::UnsupportedChart {
-                reason,
+                reason: gantt_error.unwrap_or_else(|| reason.to_owned()),
                 diagnostic: Box::new(diagnostic),
             })
         }
@@ -9996,6 +10016,15 @@ pub fn parse_form_spreadsheet_document_settings(
     value_types: &[ConstantValueType],
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FormSpreadsheetDocumentSettings> {
+    parse_form_spreadsheet_document_settings_for_layout(field, value_types, object_refs, false)
+}
+
+fn parse_form_spreadsheet_document_settings_for_layout(
+    field: &str,
+    value_types: &[ConstantValueType],
+    object_refs: &BTreeMap<String, String>,
+    xml_2_22: bool,
+) -> Option<FormSpreadsheetDocumentSettings> {
     let is_spreadsheet_document = value_types.iter().any(|value_type| {
         matches!(
             value_type,
@@ -10030,6 +10059,11 @@ pub fn parse_form_spreadsheet_document_settings(
     // standalone decoder intact and apply the distinction at this contextual
     // boundary.
     spreadsheet.group_header_colors = [None, None, None, None];
+    // 8.5.4.2145 exports intervalEditStep for template drawings in XML 2.22.
+    // Embedded spreadsheets use the same drawing record. This host was not measured.
+    if xml_2_22 {
+        ibcmd_moxel::apply_gantt_xml_2_22(&mut spreadsheet);
+    }
     let document_xml = match format_moxel_spreadsheet_xml(&spreadsheet) {
         Ok(document_xml) => document_xml,
         Err(diagnostic) => {
@@ -10045,7 +10079,7 @@ fn validate_form_embedded_settings(attribute: &FormAttribute) -> Result<(), Form
     {
         return Err(FormSchemaWriteError::UnsupportedChartSettings {
             attribute: attribute.name.clone(),
-            reason,
+            reason: reason.clone(),
         });
     }
     if let Some(FormSpreadsheetDocumentSettings::Unsupported { diagnostic }) =
@@ -40377,20 +40411,34 @@ fn parse_form_gantt_chart_settings_xml(
     field: &str,
     value_types: &[ConstantValueType],
     object_refs: &BTreeMap<String, String>,
-    indent: usize,
-) -> Option<String> {
+    xml_2_22: bool,
+) -> Result<Option<String>, String> {
     let is_gantt = matches!(
         value_types,
         [ConstantValueType::Reference { reference }] if reference == FORM_GANTT_CHART_TYPE_REFERENCE
     );
     if !is_gantt {
-        return None;
+        return Ok(None);
     }
     // A chart stored in the 8.5 colour and font tuples (one 8.3.27 corpus
     // holds 21 such forms) reads through the same down-conversion the
     // business-process flowchart uses.
     let converted = layout_8_5_1::down_convert_primitives_8_5_1_text(field).ok();
     let field = converted.as_deref().unwrap_or(field);
+    let Some(wrapper) = form_gantt_wrapper(field) else {
+        return Ok(None);
+    };
+    let tail = ibcmd_schema::gantt::GanttTail::read(&wrapper)?;
+    Ok(format_form_gantt_chart_settings_xml(
+        &wrapper,
+        object_refs,
+        3,
+        tail,
+        xml_2_22,
+    ))
+}
+
+fn form_gantt_wrapper(field: &str) -> Option<Vec<&str>> {
     let outer = split_1c_braced_fields(field.trim(), 0)?;
     if outer.len() != 4
         || outer.first()?.trim() != "0"
@@ -40409,8 +40457,14 @@ fn parse_form_gantt_chart_settings_xml(
     {
         return None;
     }
-    let wrapper = split_1c_braced_fields(holder.get(2)?.trim(), 0)?;
-    format_form_gantt_chart_settings_xml(&wrapper, object_refs, indent)
+    let mut wrapper = split_1c_braced_fields(holder.get(2)?.trim(), 0)?;
+    // Revisions 18 and 19 share members 0..=30. The one revision 18 record
+    // exports textPlacement as Auto, as do the eighteen revision 19 records
+    // with member 31 set to zero. All eight revision 17 records end at
+    // member 26. The platform supplies the same defaults for 27..=30 as
+    // in the longer records, with showPointsText and showData both Auto.
+    ibcmd_schema::gantt::expand_revision_17(&mut wrapper, "1");
+    Some(wrapper)
 }
 
 /// The `<Settings xsi:type="d4p1:Chart">` block this exporter writes for a
@@ -40435,18 +40489,23 @@ pub fn render_form_chart_settings_value_with_refs(
 
 /// The Gantt chart's counterpart to `render_form_chart_settings_value`.
 pub fn render_form_gantt_chart_settings_value(field: &str) -> Option<String> {
-    render_form_gantt_chart_settings_value_with_refs(field, &BTreeMap::new())
+    render_form_gantt_chart_settings_for_layout(field, false)
 }
 
-/// Render with the style items resolved by the form writer.
-pub fn render_form_gantt_chart_settings_value_with_refs(
+pub fn render_form_gantt_chart_settings_for_layout(field: &str, xml_2_22: bool) -> Option<String> {
+    render_form_gantt_chart_settings_with_refs(field, xml_2_22, &BTreeMap::new())
+}
+
+/// Render the source dialect with the style items resolved by the form writer.
+pub fn render_form_gantt_chart_settings_with_refs(
     field: &str,
+    xml_2_22: bool,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
     let value_types = [ConstantValueType::Reference {
         reference: FORM_GANTT_CHART_TYPE_REFERENCE.to_string(),
     }];
-    parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, 3)
+    parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, xml_2_22).ok()?
 }
 
 /// The `{0,{3,0,1,0,<value>,<contentCacheItem>,<autoText>,0}}` record the
@@ -40694,40 +40753,12 @@ fn format_form_gantt_chart_settings_xml(
     wrapper: &[&str],
     object_refs: &BTreeMap<String, String>,
     indent: usize,
+    tail: ibcmd_schema::gantt::GanttTail,
+    xml_2_22: bool,
 ) -> Option<String> {
     let tab = "\t".repeat(indent);
     let child = indent + 1;
     let child_tab = "\t".repeat(child);
-    // The wrapper's own revision. `19` carries two trailing members `18` does
-    // not: ERP УХ `Reports/ИсполнениеСтадийМеропритияДиаграммаГанта/Forms/
-    // ФормаОтчета` is the corpus's one revision-`18` record, and it publishes
-    // `<d4p1:textPlacement>Auto</d4p1:textPlacement>` -- what the eighteen
-    // revision-`19` records publish when their member 31 stores `0`. Members
-    // 0..=30 line up slot for slot in both revisions.
-    // Revision `17` stops four members short of `18`: ERP 2.5 carries it on
-    // all eight of its Gantt attributes (e.g. `Reports/
-    // ДиаграммаПроизводстваЗаказа/Forms/ФормаОтчета`), members 0..=26 line
-    // up with `18` slot for slot, and the platform publishes for the missing
-    // 27..=30 exactly what the `18`/`19` records publish for their fixed
-    // `{0,0,0}`, `0`, `0`, `1` -- `showPointsText` and `showData` `Auto`.
-    let padded;
-    let wrapper = if wrapper.first()?.trim() == "17" && wrapper.len() == 27 {
-        let mut members = wrapper.to_vec();
-        members[0] = "18";
-        members.extend(["{0,0,0}", "0", "0", "1"]);
-        padded = members;
-        padded.as_slice()
-    } else {
-        wrapper
-    };
-    let member_count = match wrapper.first()?.trim() {
-        "18" => 31usize,
-        "19" => 33,
-        _ => return None,
-    };
-    if wrapper.len() != member_count {
-        return None;
-    }
     let chart_triple = split_1c_braced_fields(wrapper.get(1)?.trim(), 0)?;
     if chart_triple.len() != 3
         || chart_triple.first()?.trim() != "0"
@@ -40736,8 +40767,8 @@ fn format_form_gantt_chart_settings_xml(
         return None;
     }
     let data = split_1c_braced_fields(chart_triple.get(2)?.trim(), 0)?;
-    // Members 4, 5 and 24 hold `0`, member 30 holds `1`, and members 27 and 32
-    // hold their own fixed tuples on all 19 records; nothing in the corpus ties
+    // Members 4, 5 and 24 hold `0`, member 30 holds `1`, and member 27
+    // holds its own fixed tuple on all 19 records; nothing in the corpus ties
     // any of them to published content.
     if wrapper.get(4)?.trim() != "0"
         || wrapper.get(5)?.trim() != "0"
@@ -40859,23 +40890,11 @@ fn format_form_gantt_chart_settings_xml(
         "showData",
         form_chart_code(wrapper.get(29)?, &[("0", "Auto")])?
     );
-    // Members 31 and 32 exist only in revision 19; `textPlacement` reads `Auto`
-    // where the record carries no member at all. `0` on the 17 revision-`19`
-    // records the platform writes `Auto` for, `1` on the one it writes `Cut`
-    // for (ERP УХ `DataProcessors/ДиспетчированиеПроизводства/Forms/
-    // ДиспетчированиеПроизводства`).
-    let text_placement = if member_count > 31 {
-        if wrapper.get(32)?.trim() != "0" {
-            return None;
-        }
-        form_chart_code(wrapper.get(31)?, &[("0", "Auto"), ("1", "Cut")])?
-    } else {
-        "Auto"
-    };
-    scalar!("textPlacement", text_placement);
-    // `Auto` on all 19; the slot the spreadsheet-document Gantt chart reads it
-    // from is member 27's tuple, which holds one value over the whole corpus.
-    scalar!("intervalTextRepresentation", "Auto");
+    scalar!("textPlacement", tail.placement);
+    scalar!("intervalTextRepresentation", tail.text);
+    if xml_2_22 {
+        scalar!(ibcmd_schema::gantt::EDIT_STEP_ELEMENT, tail.step);
+    }
     xml.push_str(&format!("{tab}</Settings>\r\n"));
     Some(xml)
 }
