@@ -14415,7 +14415,9 @@ fn parse_form_child_item_with_metadata_owners(
                 .and_then(|field| parse_form_rights_setting(field, object_refs))
         })
         .flatten();
-    let normalized_fields = conditional_prefix_slot.map(|prefix_slot| {
+    let omitted_slot =
+        conditional_prefix_slot.or_else(|| crate::source_checkbox_placeholder(raw_fields));
+    let normalized_fields = omitted_slot.map(|prefix_slot| {
         raw_fields
             .iter()
             .enumerate()

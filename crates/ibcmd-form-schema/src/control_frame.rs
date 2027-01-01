@@ -56,6 +56,7 @@ impl FormControlFramingSchema {
     }
     pub const GROUP_CHILD_COUNT_SLOT: usize = 21;
     const CONDITIONAL_MEMBER_SLOT: usize = 5;
+    const SOURCE_FIELD_KIND_SLOT: usize = 5;
     const GROUP_KIND_SLOT: usize = 5;
     const GROUP_TITLE_SLOT: usize = 7;
     const GROUP_TOOLTIP_TITLE_SLOT: usize = 8;
@@ -220,6 +221,24 @@ impl FormControlFramingSchema {
         })
     }
 
+    /// The source checkbox has one extra empty record before its title.
+    /// Its name and discriminator stay in place. Longer stored fields can
+    /// also start with an empty title, so require the complete source frame.
+    pub fn source_checkbox_placeholder(
+        fields: &[&str],
+        classify: impl FnMut(usize) -> FormControlMemberKind,
+    ) -> Option<usize> {
+        const PLACEHOLDER: usize = 9;
+        if fields.first()?.trim() != "48"
+            || fields.get(Self::SOURCE_FIELD_KIND_SLOT)?.trim() != "3"
+            || fields.get(PLACEHOLDER)?.trim() != "{1,0}"
+        {
+            return None;
+        }
+        Self::from_source_layout(fields, classify)?;
+        Some(PLACEHOLDER)
+    }
+
     /// The compact source writer's group shape is distinguished by its
     /// numeric grouping member where the native control has a tooltip record.
     /// A failed native frame must never fall through to this grammar.
@@ -287,7 +306,7 @@ impl FormControlFramingSchema {
             }
             "48" => {
                 family = 37;
-                let kind = fields.get(5)?.trim();
+                let kind = fields.get(Self::SOURCE_FIELD_KIND_SLOT)?.trim();
                 if !matches!(kind, "1" | "2" | "3" | "7") {
                     return None;
                 }

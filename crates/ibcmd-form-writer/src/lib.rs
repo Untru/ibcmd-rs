@@ -415,7 +415,7 @@ mod measured_slots {
                     continue;
                 };
                 let mut stored = Stored { text, fields, raw };
-                if let Some(prefix) = form_layout_group_prefix(text, &stored.fields) {
+                if let Some(prefix) = form_layout_header_skip(text, &stored.fields) {
                     stored.fields.remove(prefix);
                     stored.raw.remove(prefix);
                 }
@@ -21376,9 +21376,9 @@ fn patch_form_layout_child_item_entry(
     let Some(wrapper) = fields.first().map(|range| text[range.clone()].trim()) else {
         return Ok(());
     };
-    // Retain original byte ranges while addressing a conditional group
-    // through its ordinary header. Child traversal rescans the stored text.
-    let normalized = form_layout_group_prefix(text, fields).map(|prefix| {
+    // Retain original byte ranges while addressing the common header.
+    // Child traversal rescans the stored text.
+    let normalized = form_layout_header_skip(text, fields).map(|prefix| {
         let mut normalized = fields.to_vec();
         normalized.remove(prefix);
         normalized
@@ -21789,6 +21789,13 @@ fn patch_form_layout_child_item_entry(
     {
         let index = 20 + form_layout_input_field_top_level_offset(text, fields);
         if let Some(show_in_header_range) = fields.get(index) {
+            anyhow::ensure!(
+                ibcmd_1c_text::parse_1c_bool_flag(text[show_in_header_range.clone()].trim())
+                    .is_some(),
+                "cannot patch {}.ShowInHeader on {} in layout {wrapper}",
+                item.tag,
+                item.name
+            );
             replacements.push((
                 show_in_header_range.clone(),
                 if show_in_header { "1" } else { "0" }.to_string(),
@@ -23448,6 +23455,16 @@ fn format_form_button_command_reference(
 
 fn form_standard_command_uuid(command_name: &str) -> Option<&'static str> {
     ibcmd_format_schema::form_commands::form_base_free_standard_command_uuid(command_name)
+}
+
+fn form_layout_header_skip(text: &str, fields: &[Range<usize>]) -> Option<usize> {
+    use ibcmd_format_schema::form::{FormWrapperKind, form_wrapper_kind};
+    let wrapper = text[fields.first()?.clone()].trim();
+    if form_wrapper_kind(wrapper)? == FormWrapperKind::FieldV48 {
+        let raw: Vec<_> = fields.iter().map(|r| text[r.clone()].trim()).collect();
+        return ibcmd_form_body::source_checkbox_placeholder(&raw);
+    }
+    form_layout_group_prefix(text, fields)
 }
 
 fn form_layout_group_prefix(text: &str, fields: &[Range<usize>]) -> Option<usize> {

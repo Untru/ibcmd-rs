@@ -682,6 +682,33 @@ fn overlay_field(record: &str, tag: &str, property: &str, nested: bool) -> Resul
 }
 
 #[test]
+fn source_checkbox_keeps_its_placeholder_when_patching_the_title_and_header() -> Result<()> {
+    let tag = "CheckBoxField";
+    let item = xml_item(tag, "ShowInHeader", "true")?;
+    let record =
+        format_form_layout_new_checkbox_field_item(&item, "11111111-1111-4111-8111-111111111111");
+    let title =
+        r#"<Title><v8:item><v8:lang>en</v8:lang><v8:content>Active</v8:content></v8:item></Title>"#;
+    let hide = "<ShowInHeader>false</ShowInHeader>";
+    let unknown = record.replacen("{1,0}", "{1,1}", 1);
+    assert!(overlay_field(&unknown, tag, hide, false).is_err());
+    for nested in [false, true] {
+        let edited = overlay_field(&record, tag, &format!("{title}{hide}"), nested)?;
+        assert_eq!(at(&edited, &[9])?, "{1,0}");
+        assert_eq!(at(&edited, &[10])?, r#"{1,"en","Active"}"#);
+        assert_eq!(at(&edited, &[20])?, "{1,0}");
+        assert_eq!(at(&edited, &[21])?, "0");
+        let xml = export_record(&edited)?;
+        assert!(xml.contains("<v8:content>Active</v8:content>"), "{xml}");
+        assert!(xml.contains(hide), "{xml}");
+        let reset = overlay_field(&edited, tag, "<ShowInHeader>true</ShowInHeader>", nested)?;
+        assert_eq!(at(&reset, &[21])?, "1");
+        assert!(!export_record(&reset)?.contains("<ShowInHeader>"));
+    }
+    Ok(())
+}
+
+#[test]
 fn overlay_checks_the_stored_input_options_before_refusing() -> Result<()> {
     let tag = "InputField";
     let property = "AutoCorrectionOnTextInput";

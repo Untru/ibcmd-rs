@@ -298,6 +298,13 @@ pub(super) fn validate(
     Ok(())
 }
 
+/// Slot omitted from the common field view of a source checkbox.
+pub fn source_checkbox_placeholder(fields: &[&str]) -> Option<usize> {
+    FormControlFramingSchema::source_checkbox_placeholder(fields, |slot| {
+        classify(fields.get(slot).copied())
+    })
+}
+
 fn classify(value: Option<&str>) -> FormControlMemberKind {
     use FormControlMemberKind::*;
     let Some(value) = value else {
