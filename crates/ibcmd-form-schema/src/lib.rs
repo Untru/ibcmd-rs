@@ -10189,6 +10189,28 @@ pub fn form_table_counted_property_bag_bounds(fields: &[&str]) -> Option<(usize,
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct FormTableSchema;
 
+/// Publication order on both sides of a table's extended tooltip.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub enum FormTableChild {
+    ContextMenu,
+    AutoCommandBar,
+    Addition,
+    Regular,
+}
+
+impl FormTableChild {
+    pub fn of(tag: &str) -> Self {
+        match tag {
+            "ContextMenu" => Self::ContextMenu,
+            FormNestedAutoCommandBarSchema::XML_TAG => Self::AutoCommandBar,
+            "SearchStringAddition" | "ViewStatusAddition" | "SearchControlAddition" => {
+                Self::Addition
+            }
+            _ => Self::Regular,
+        }
+    }
+}
+
 /// Short wrapper-55 patch templates end with a counted patch bag directly
 /// after the command/event markers. Full records instead have the complete
 /// appearance run, a different bag and a fixed suffix. The keys overlap.
@@ -10760,6 +10782,7 @@ impl FormTableSchema {
     }
 
     pub const XML_TAG: &str = "Table";
+    pub const ZERO_ID: &str = "0";
 
     pub fn empty_picture_binding(raw: &str) -> bool {
         raw.trim() == "{0}"

@@ -1,15 +1,18 @@
-use ibcmd_form_schema::measured_order;
+use ibcmd_form_schema::{FormTableChild, measured_order};
 
 mod measurement_checks {
     //! Requirements travel with the decoded control tree until the target
     //! dialect has finished adding, replacing and removing properties.
     use super::{
         BTreeMap, FormAutoCommandBar, FormChildItem, FormChildItemDisplayImportanceSchema,
-        FormFieldSchema, FormSchemaWriteError, measured_slots::Value,
+        FormFieldSchema, FormSchemaWriteError, FormTableSchema, measured_slots::Value,
     };
     use quick_xml::{Reader, events::Event};
+    use std::collections::VecDeque;
 
     struct Control {
+        id: String,
+        name: String,
         tag: &'static str,
         missing: Vec<&'static str>,
     }
@@ -19,6 +22,8 @@ mod measurement_checks {
             if let Some(property) = self.missing.first() {
                 return Err(FormSchemaWriteError::UnwrittenControlProperty {
                     tag: self.tag.to_owned(),
+                    id: self.id,
+                    name: self.name,
                     property,
                 });
             }
@@ -27,26 +32,65 @@ mod measurement_checks {
     }
 
     #[derive(Default)]
-    pub(super) struct Checks(BTreeMap<String, Control>);
+    pub(super) struct Checks {
+        by_id: BTreeMap<String, Control>,
+        // Even a table without required properties consumes one occurrence.
+        gantt_tables: VecDeque<Control>,
+    }
 
     impl Checks {
         pub(super) fn add(
             &mut self,
             id: &str,
+            name: &str,
             tag: &'static str,
             properties: &[(&'static str, Value)],
         ) -> Result<(), FormSchemaWriteError> {
-            let missing: Vec<_> = properties
-                .iter()
-                .filter_map(|(name, value)| (*value == Value::Required).then_some(*name))
-                .collect();
-            if !missing.is_empty()
-                && self
-                    .0
-                    .insert(id.to_owned(), Control { tag, missing })
-                    .is_some()
-            {
-                return Err(FormSchemaWriteError::InvalidControlXml);
+            let mut missing = Vec::new();
+            for (property, value) in properties {
+                match value {
+                    Value::Required => missing.push(*property),
+                    Value::UnknownBag { revision, members } => {
+                        return Err(FormSchemaWriteError::UnknownControlBag {
+                            tag,
+                            id: id.to_owned(),
+                            name: name.to_owned(),
+                            property,
+                            revision: revision.clone(),
+                            members: *members,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let gantt_table = id == FormTableSchema::ZERO_ID && tag == FormTableSchema::XML_TAG;
+            if !gantt_table && missing.is_empty() {
+                return Ok(());
+            }
+            let control = Control {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                tag,
+                missing,
+            };
+            if gantt_table {
+                self.gantt_tables.push_back(control);
+            } else {
+                use std::collections::btree_map::Entry;
+                match self.by_id.entry(id.to_owned()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(control);
+                    }
+                    Entry::Occupied(entry) => {
+                        return Err(FormSchemaWriteError::DuplicateControlId {
+                            tag,
+                            id: control.id,
+                            name: control.name,
+                            previous_name: entry.get().name.clone(),
+                            property: control.missing[0],
+                        });
+                    }
+                }
             }
             Ok(())
         }
@@ -57,16 +101,17 @@ mod measurement_checks {
             children: &[FormChildItem],
         ) -> Result<(), FormSchemaWriteError> {
             if let Some(bar) = bar {
-                self.add(&bar.id, "AutoCommandBar", &bar.measured)?;
+                self.add(&bar.id, &bar.name, "AutoCommandBar", &bar.measured)?;
                 self.collect(None, &bar.child_items)?;
             }
             for item in children {
-                self.add(&item.id, item.tag, &item.measured)?;
+                self.add(&item.id, &item.name, item.tag, &item.measured)?;
                 if let Some(tip) = &item.extended_tooltip
                     && tip.stored_importance
                 {
                     self.add(
                         &tip.id,
+                        &tip.name,
                         FormChildItemDisplayImportanceSchema::TOOLTIP,
                         &[(
                             FormChildItemDisplayImportanceSchema::ATTRIBUTE,
@@ -80,7 +125,7 @@ mod measurement_checks {
         }
 
         pub(super) fn verify(mut self, xml: &str) -> Result<(), FormSchemaWriteError> {
-            if self.0.is_empty() {
+            if self.by_id.is_empty() && self.gantt_tables.is_empty() {
                 return Ok(());
             }
             fn invalid<E>(_: E) -> FormSchemaWriteError {
@@ -111,16 +156,20 @@ mod measurement_checks {
                         let mut control = None;
                         let [root] = ibcmd_format_schema::form::FORM_ROOT_PATH;
                         if stack.is_empty() && tag == root.as_bytes() {
-                            control = self.0.remove("");
+                            control = self.by_id.remove("");
                         } else if let Some(id) = element.try_get_attribute("id").map_err(invalid)? {
                             let id = std::str::from_utf8(&id.value)
                                 .map_err(|_| FormSchemaWriteError::InvalidControlXml)?;
-                            if let Some(expected) = self.0.get(id)
+                            if id == FormTableSchema::ZERO_ID
+                                && tag == FormTableSchema::XML_TAG.as_bytes()
+                            {
+                                control = self.gantt_tables.pop_front();
+                            } else if let Some(expected) = self.by_id.get(id)
                                 && (expected.tag.as_bytes() == tag
                                     || (expected.tag == FormFieldSchema::DOCUMENT_CODEC
                                         && tag == FormFieldSchema::REPRESENTABLE.as_bytes()))
                             {
-                                control = self.0.remove(id);
+                                control = self.by_id.remove(id);
                             }
                         }
                         if let Some(current) = &mut control
@@ -151,7 +200,7 @@ mod measurement_checks {
                     _ => {}
                 }
             }
-            for missing in self.0.into_values() {
+            for missing in self.by_id.into_values().chain(self.gantt_tables) {
                 missing.check()?;
             }
             Ok(())
@@ -170,6 +219,7 @@ mod measured_slots {
         // A typed codec owns this property. Its direct XML child or
         // attribute must be present before the control can be published.
         Required,
+        UnknownBag { revision: String, members: usize },
         Scalar(String),
         Font(String),
         Localized(Vec<(String, String)>),
@@ -336,7 +386,18 @@ mod measured_slots {
                         slot - first,
                         options,
                     ) {
-                        properties.push(("PropertyBag.Revision", Value::Required));
+                        properties.push((
+                            "PropertyBag.Revision",
+                            Value::UnknownBag {
+                                revision: options
+                                    .first()
+                                    .copied()
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_owned(),
+                                members: options.len(),
+                            },
+                        ));
                         return;
                     }
                     checked_options = true;
@@ -358,7 +419,7 @@ mod measured_slots {
     ) -> Result<(), FormSchemaWriteError> {
         if properties
             .iter()
-            .all(|(_, value)| *value == Value::Required)
+            .all(|(_, value)| matches!(value, Value::Required | Value::UnknownBag { .. }))
         {
             return Ok(());
         }
@@ -366,7 +427,7 @@ mod measured_slots {
             measured_order::siblings(xml, indent).ok_or(FormSchemaWriteError::InvalidControlXml)?;
         let mut edits = Vec::new();
         for entry @ (name, value) in properties {
-            if *value == Value::Required {
+            if matches!(value, Value::Required | Value::UnknownBag { .. }) {
                 continue;
             }
             // A typed property may have been emitted by the original layout
@@ -401,7 +462,7 @@ mod measured_slots {
         let tab = "\t".repeat(indent);
         for (name, value) in properties {
             match value {
-                Value::Required => continue,
+                Value::Required | Value::UnknownBag { .. } => continue,
                 Value::Scalar(value) => {
                     xml.push_str(&ibcmd_form_schema::format_form_scalar_xml_line(
                         indent,
@@ -869,36 +930,79 @@ impl<'a> FormParseContext<'a> {
 /// Документооборот 3.0 `Catalogs/ПроектныеЗадачи/Forms/ФормаПланаПроекта`:
 /// items reach `474`, and the twelve service items read `475`..`486`.
 /// Attributes and commands number their own ids and are left alone.
-fn renumber_form_zero_item_ids(xml: String) -> String {
-    const ZERO: &str = " id=\"0\"";
-    let items_end = xml.find("\n\t<Attributes>").unwrap_or(xml.len());
-    if !xml[..items_end].contains(ZERO) {
-        return xml;
+fn renumber_form_zero_item_ids(
+    bar: Option<&mut FormAutoCommandBar>,
+    children: &mut [FormChildItem],
+) -> Result<(), FormSchemaWriteError> {
+    #[derive(Default)]
+    struct Numbering<'a> {
+        highest: u64,
+        pending: Vec<&'a mut String>,
     }
-    let mut max_id = 0u64;
-    for (at, _) in xml[..items_end].match_indices(" id=\"") {
-        let digits = &xml[at + 5..];
-        let end = digits.find('"').unwrap_or(0);
-        if let Ok(id) = digits[..end].parse::<u64>() {
-            max_id = max_id.max(id);
+
+    impl<'a> Numbering<'a> {
+        fn visit(&mut self, id: &'a mut String, table: bool) {
+            if id.as_str() == FormTableSchema::ZERO_ID && !table {
+                self.pending.push(id);
+            } else if let Ok(value) = id.parse::<u64>() {
+                self.highest = self.highest.max(value);
+            }
+        }
+
+        fn item(&mut self, item: &'a mut FormChildItem) {
+            let table = item.tag == FormTableSchema::XML_TAG;
+            self.visit(&mut item.id, table);
+            // Match the writer's service order without reordering the tree.
+            // Only tables and their additions can have zero-id children.
+            if (table || FormTableChild::of(item.tag) == FormTableChild::Addition)
+                && item
+                    .child_items
+                    .iter()
+                    .any(|child| child.id == FormTableSchema::ZERO_ID)
+            {
+                let mut children: Vec<_> = item.child_items.iter_mut().collect();
+                children.sort_by_key(|child| FormTableChild::of(child.tag));
+                let mut children = children.into_iter().peekable();
+                while let Some(child) = children
+                    .next_if(|child| FormTableChild::of(child.tag) < FormTableChild::Addition)
+                {
+                    self.item(child);
+                }
+                if let Some(tip) = &mut item.extended_tooltip {
+                    self.visit(&mut tip.id, false);
+                }
+                for child in children {
+                    self.item(child);
+                }
+            } else {
+                if let Some(tip) = &mut item.extended_tooltip {
+                    self.visit(&mut tip.id, false);
+                }
+                for child in &mut item.child_items {
+                    self.item(child);
+                }
+            }
         }
     }
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = &xml[..items_end];
-    while let Some(at) = rest.find(ZERO) {
-        let tag_start = rest[..at].rfind('<').unwrap_or(0);
-        out.push_str(&rest[..at]);
-        if rest[tag_start..].starts_with("<Table ") {
-            out.push_str(ZERO);
-        } else {
-            max_id += 1;
-            out.push_str(&format!(" id=\"{max_id}\""));
+
+    let mut ids = Numbering::default();
+    if let Some(bar) = bar {
+        ids.visit(&mut bar.id, false);
+        for child in &mut bar.child_items {
+            ids.item(child);
         }
-        rest = &rest[at + ZERO.len()..];
     }
-    out.push_str(rest);
-    out.push_str(&xml[items_end..]);
-    out
+    for child in children {
+        ids.item(child);
+    }
+    for id in ids.pending {
+        ids.highest = ids
+            .highest
+            .checked_add(1)
+            .ok_or(FormSchemaWriteError::InvalidControlXml)?;
+        *id = ids.highest.to_string();
+    }
+    Ok(())
 }
 
 pub fn extract_form_body_xml_from_body_timed(
@@ -1554,8 +1658,8 @@ fn extract_form_body_xml_from_body_detailed_single(
         );
     }
     let started = Instant::now();
-    if let Err(error) = checks
-        .add("", "Form", &measured_slots::root(&form_fields))
+    if let Err(error) = renumber_form_zero_item_ids(auto_command_bar.as_mut(), &mut child_items)
+        .and_then(|()| checks.add("", "", "Form", &measured_slots::root(&form_fields)))
         .and_then(|()| checks.collect(auto_command_bar.as_ref(), &child_items))
     {
         return Some(DetailedFormBodyExtraction::Rejected { diagnostics, error });
@@ -1588,7 +1692,6 @@ fn extract_form_body_xml_from_body_detailed_single(
         with_no_main_table_default_picture_unmarked(xml, &attributes)
     };
     let xml = with_excluded_help_command_unresolved(xml, &properties.command_set_excluded_commands);
-    let xml = renumber_form_zero_item_ids(xml);
     let mut xml = if context.dcs_target_profile.as_str() == "xml-2.20" {
         with_v85_only_events_by_identifier(xml)
     } else {
@@ -3021,6 +3124,23 @@ pub(super) type CanonicalFormChoiceParameterCluster = FormChoiceParameterCluster
 pub enum FormSchemaWriteError {
     UnwrittenControlProperty {
         tag: String,
+        id: String,
+        name: String,
+        property: &'static str,
+    },
+    UnknownControlBag {
+        tag: &'static str,
+        id: String,
+        name: String,
+        property: &'static str,
+        revision: String,
+        members: usize,
+    },
+    DuplicateControlId {
+        tag: &'static str,
+        id: String,
+        name: String,
+        previous_name: String,
         property: &'static str,
     },
     InvalidControlXml,
@@ -18433,17 +18553,6 @@ pub(super) fn append_form_child_items_by_tag(
         }
         child_items.push(item);
     }
-}
-
-pub(super) fn is_form_table_service_child_item(tag: &str) -> bool {
-    matches!(
-        tag,
-        "ContextMenu"
-            | "AutoCommandBar"
-            | "SearchStringAddition"
-            | "ViewStatusAddition"
-            | "SearchControlAddition"
-    )
 }
 
 #[allow(
@@ -34944,6 +35053,8 @@ pub(super) fn format_form_child_item_xml(
                 item.item_type
                     .ok_or_else(|| FormSchemaWriteError::UnwrittenControlProperty {
                         tag: item.tag.to_owned(),
+                        id: item.id.clone(),
+                        name: item.name.clone(),
                         property: "AdditionSource.Type",
                     })?;
             xml.push_str(&format!("{tab}\t<AdditionSource>\r\n"));
@@ -37800,18 +37911,11 @@ pub(super) fn format_form_child_item_xml(
         let mut addition_children = Vec::new();
         let mut regular_children = Vec::new();
         for child in &item.child_items {
-            match child.tag {
-                "ContextMenu" => context_menu_children.push(child.clone()),
-                "AutoCommandBar" => auto_command_bar_children.push(child.clone()),
-                "SearchStringAddition" | "ViewStatusAddition" | "SearchControlAddition" => {
-                    addition_children.push(child.clone())
-                }
-                _ if is_form_table_service_child_item(child.tag) => {
-                    addition_children.push(child.clone())
-                }
-                _ => {
-                    regular_children.push(child.clone());
-                }
+            match FormTableChild::of(child.tag) {
+                FormTableChild::ContextMenu => context_menu_children.push(child.clone()),
+                FormTableChild::AutoCommandBar => auto_command_bar_children.push(child.clone()),
+                FormTableChild::Addition => addition_children.push(child.clone()),
+                FormTableChild::Regular => regular_children.push(child.clone()),
             }
         }
         for child in &context_menu_children {
