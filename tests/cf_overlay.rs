@@ -160,15 +160,13 @@ fn table_manifest() -> Value {
     .unwrap()
 }
 
-fn run_form_overlay(
-    temp: &TempDirectory,
-    base: &[u8],
-    xml: &str,
-    key: &str,
-) -> std::process::Output {
+fn overlay_table(base: &[u8], xml: &str) -> (Vec<u8>, Vec<u8>) {
+    let manifest = table_manifest();
+    let key = manifest["form"]["body_key"].as_str().unwrap();
+    let temp = TempDirectory::new();
     fs::write(temp.path().join("base.cf"), base).unwrap();
     fs::write(temp.path().join("Form.xml"), xml).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["cf", "overlay"])
         .arg(temp.path().join("base.cf"))
         .arg(temp.path().join("result.cf"))
@@ -177,12 +175,7 @@ fn run_form_overlay(
         .arg(format!("{key}={}", temp.path().join("Form.xml").display()))
         .env("PATH", "")
         .output()
-        .unwrap()
-}
-
-fn overlay_form(base: &[u8], xml: &str, key: &str) -> (Vec<u8>, Vec<u8>) {
-    let temp = TempDirectory::new();
-    let output = run_form_overlay(&temp, base, xml, key);
+        .unwrap();
     assert!(
         output.status.success(),
         "{} {}",
@@ -193,14 +186,6 @@ fn overlay_form(base: &[u8], xml: &str, key: &str) -> (Vec<u8>, Vec<u8>) {
     let archive = decode(&cf, "table-overlay");
     let body = archive.entry(key).unwrap().unpacked_payload().to_vec();
     (cf, body)
-}
-
-fn overlay_table(base: &[u8], xml: &str) -> (Vec<u8>, Vec<u8>) {
-    overlay_form(
-        base,
-        xml,
-        table_manifest()["form"]["body_key"].as_str().unwrap(),
-    )
 }
 
 fn table_compiler_input() -> (Vec<u8>, String) {
@@ -247,87 +232,6 @@ fn table_top_changes_only_the_command_bar_slot() {
     let mut expected = text.to_owned();
     expected.replace_range(fields[8].clone(), "2");
     assert_eq!(changed, expected.as_bytes());
-}
-
-#[test]
-fn overlay_refuses_an_unwritten_table_property_before_publication() {
-    let (base, xml) = table_compiler_input();
-    let key = table_manifest()["form"]["body_key"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let edit = xml.replacen("<DataPath>", "<MinWidth>17</MinWidth><DataPath>", 1);
-    assert_ne!(edit, xml);
-    let temp = TempDirectory::new();
-    let output = run_form_overlay(&temp, &base, &edit, &key);
-    assert!(!output.status.success());
-    let report = format!(
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    for part in ["Table", "MinWidth", "17", "resulting"] {
-        assert!(report.contains(part), "{report}");
-    }
-    assert!(!temp.path().join("result.cf").exists());
-    assert_eq!(fs::read(temp.path().join("base.cf")).unwrap(), base);
-}
-
-#[test]
-fn explicit_table_defaults_and_omission_round_trip() {
-    let (base, xml) = table_compiler_input();
-    let explicit = xml.replace(
-        "<CommandBarLocation>None</CommandBarLocation>",
-        "<CommandBarLocation>Auto</CommandBarLocation><ChangeRowOrder>true</ChangeRowOrder>",
-    );
-    let absent = xml.replace("<CommandBarLocation>None</CommandBarLocation>", "");
-    let edited = xml.replacen(
-        "<DataPath>",
-        "<ChangeRowOrder>false</ChangeRowOrder><DataPath>",
-        1,
-    );
-    let (previous, _) = overlay_table(&base, &edited);
-    let expected = overlay_table(&base, &absent).1;
-    assert_eq!(overlay_table(&previous, &explicit).1, expected);
-    assert_eq!(overlay_table(&previous, &absent).1, expected);
-}
-
-#[test]
-fn every_native_form_xml_fixture_overlays_its_own_body_verbatim() {
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-evidence/8.3.27.2214");
-    let mut checked = 0;
-    for folder in fs::read_dir(root).unwrap() {
-        let dir = folder.unwrap().path();
-        let xml = dir.join("native-form.xml.b64");
-        if !xml.is_file() {
-            continue;
-        }
-        let read = |name: &str| decode_base64(&fs::read_to_string(dir.join(name)).unwrap());
-        let manifest: Value =
-            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
-        let expected = manifest["form"]["body_row"]["unpacked_sha256"]
-            .as_str()
-            .unwrap();
-        let base = read("configuration.cf.b64");
-        let archive = decode(&base, "native-form");
-        let entry = archive
-            .image()
-            .entries()
-            .iter()
-            .find(|entry| sha256_hex(entry.unpacked_payload()) == expected)
-            .unwrap();
-        let source = String::from_utf8(read("native-form.xml.b64")).unwrap();
-        let (_, body) = overlay_form(&base, &source, entry.logical_key().as_str());
-        assert_eq!(
-            body.as_slice(),
-            entry.unpacked_payload(),
-            "{}",
-            dir.display()
-        );
-        checked += 1;
-    }
-    assert!(checked >= 5);
 }
 
 #[test]

@@ -1523,7 +1523,7 @@ mod layout_85 {
     }
 
     #[test]
-    fn overlay_preserves_unchanged_form_data_or_refuses_the_edit() -> Result<()> {
+    fn overlay_preserves_unmentioned_form_data_or_refuses_the_edit() -> Result<()> {
         for version in ["2.21", "2.22"] {
             let source = form(version, "<Group>AutoScreenTypeSensitive</Group>", "");
             let stored = pack_native_form_body_blob_for_patch(
@@ -1533,7 +1533,8 @@ mod layout_85 {
                 None,
                 None,
             )?;
-            let xml = source.replace("<Group>", "<ReadOnly>true</ReadOnly><Group>");
+            let header = FORM_HEADER.replace("2.20", version);
+            let xml = format!("{header}<ReadOnly>true</ReadOnly></Form>");
             let overlay = |module: Option<&[u8]>| {
                 pack_form_body_blob_from_form_xml_through(
                     &stored.blob,

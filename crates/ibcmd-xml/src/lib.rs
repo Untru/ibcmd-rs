@@ -126,9 +126,6 @@ pub use node::{
 };
 pub use reader::{XmlError, XmlErrorCause, XmlReader};
 pub use source_comparison::diagnostic::readback_difference;
-pub use source_comparison::overlay::{
-    FormOverlayInput, form_overlay_difference, form_overlay_patch_input,
-};
 pub use source_comparison::{equal_ignoring_source_formatting, source_elements_equal};
 pub use writer::{LexicalPolicy, WriteError, XmlWriter};
 

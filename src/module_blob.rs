@@ -4699,15 +4699,18 @@ mod root_read_only_tests {
                     &patched.layout[patched_fields[16].clone()],
                     if value { "0" } else { "1" }
                 );
-                // Omission restores the native ReadOnly default.
+                // A patch that does not name ReadOnly keeps the original flag.
                 let absent = format!(
                     r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}"><AutoCommandBar name="FormCommandBar" id="-1"/></Form>"#
                 );
-                let reset =
+                let unchanged =
                     pack_form_body_blob_from_form_xml(&packed.blob, absent.as_bytes(), None)?;
-                let reset = parse_form_body_blob(&reset.blob)?;
-                let reset_fields = scan_braced_fields(&reset.layout, 0)?;
-                assert_eq!(&reset.layout[reset_fields[16].clone()], "0");
+                let unchanged = parse_form_body_blob(&unchanged.blob)?;
+                let unchanged_fields = scan_braced_fields(&unchanged.layout, 0)?;
+                assert_eq!(
+                    &unchanged.layout[unchanged_fields[16].clone()],
+                    if value { "1" } else { "0" }
+                );
             }
         }
         let invalid = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ReadOnly>maybe</ReadOnly></Form>"#;

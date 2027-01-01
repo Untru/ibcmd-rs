@@ -1,6 +1,5 @@
 //! Structural source comparison for metadata import. Scalar text stays exact.
 pub(crate) mod diagnostic;
-pub(crate) mod overlay;
 
 use std::collections::BTreeSet;
 

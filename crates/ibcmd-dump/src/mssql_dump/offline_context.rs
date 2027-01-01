@@ -129,8 +129,7 @@ impl OfflineFormContextFactory {
         }
         Self::from_plain_rows(rows, source_commit)
     }
-    #[doc(hidden)]
-    pub fn from_plain_rows(
+    pub(crate) fn from_plain_rows(
         rows: impl IntoIterator<Item = (String, String)>,
         source_commit: Option<String>,
     ) -> Result<OfflineFormContext> {

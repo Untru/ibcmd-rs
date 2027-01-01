@@ -960,17 +960,13 @@ fn native_root_85_scroll_overlay_preserves_the_complete_stored_body() {
     assert_eq!(&original.layout[fields[0].clone()], "59");
     let start = fields.len() - 36;
     assert_eq!(&original.layout[fields[start + 22].clone()], "{59,0}");
-    let source =
-        fs::read_to_string(set.join("native/CommonForms/CovVerticalScrollAlways/Ext/Form.xml"))
-            .unwrap();
     for (mode, qualifier, value) in [
         ("use", "1", "1"),
         ("useIfNecessary", "2", "2"),
         ("useWithoutStretch", "0", "3"),
     ] {
-        let xml = source.replace(
-            "<VerticalScroll>use</VerticalScroll>",
-            &format!("<VerticalScroll>{mode}</VerticalScroll>"),
+        let xml = format!(
+            "<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\"><VerticalScroll>{mode}</VerticalScroll></Form>"
         );
         let updated =
             ibcmd_metadata_blob::pack_form_body_blob_from_form_xml(&packed, xml.as_bytes(), None)

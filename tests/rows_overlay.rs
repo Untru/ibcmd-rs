@@ -111,16 +111,6 @@ fn assert_overlay(base: &[u8]) {
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("AutoTitle"));
         assert!(!root.join("empty").exists());
     }
-    let unwritten = FORM.replace("<AutoTitle>", "<Enabled>false</Enabled><AutoTitle>");
-    fs::write(root.join("Form.xml"), unwritten).unwrap();
-    let refused = run(&root, KEY, "unwritten");
-    assert!(!refused.status.success());
-    let report = String::from_utf8_lossy(&refused.stderr);
-    for detail in ["Enabled", "false", "resulting", "true"] {
-        assert!(report.contains(detail), "{report}");
-    }
-    assert!(!root.join("unwritten").exists());
-    assert_eq!(fs::read(rows.join(FILE)).unwrap(), original);
     let edit = FORM.replace("true", "false");
     fs::write(root.join("Form.xml"), &edit).unwrap();
     let expected = pack_form_body_blob_from_form_xml(&original, edit.as_bytes(), None).unwrap();

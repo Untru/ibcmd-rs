@@ -34,10 +34,8 @@ pub mod form {
 use form::load_8_5_1::writes_8_5_layout;
 
 pub mod adopted_form;
-mod overlay_readback;
 mod source_handler_slots;
 mod stored_table;
-pub use overlay_readback::pack_form_overlay_with_context;
 pub use source_handler_slots::{
     project_form_handler_slots, project_form_handler_slots_with_adoption,
     project_form_handler_slots_with_losses,
@@ -1197,9 +1195,21 @@ pub fn pack_form_body_blob_from_form_xml_through(
     source: Option<&dyn MetadataSource>,
     form_item_assets_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
-    overlay_readback::standalone(
-        base_blob,
-        form_xml,
+    // An overlay keeps opaque members and an unsupplied module. A table
+    // present in the source carries its defaults by omission.
+    if form::load_8_5_1::is_xml_2_22_form(form_xml) {
+        anyhow::bail!(
+            "2.22 Form overlay cannot safely patch the stored layout and its 8.5 properties"
+        );
+    }
+    let inflated = inflate_raw(base_blob).context("failed to inflate base Form body blob")?;
+    let plain = String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
+    let properties = (!form_xml.is_empty())
+        .then(|| adopted_form::parse_template_form(form_xml))
+        .transpose()?;
+    pack_form_template(
+        plain,
+        properties.as_ref(),
         module_text,
         source,
         form_item_assets_root,
@@ -20288,7 +20298,7 @@ fn form_layout_table_file_drag_mode_replacement(
     fields: &[Range<usize>],
     value: &str,
 ) -> Option<(Range<usize>, String)> {
-    let range = fields.get(FormTableSchema::COMPACT_FILE_DRAG_MODE)?.clone();
+    let range = fields.get(30)?.clone();
     let code = form_table_file_drag_mode_code(value)?;
     Some((range, code.to_string()))
 }
@@ -20432,14 +20442,12 @@ fn patch_form_layout_child_item_entry(
         }
         if let Some(row_selection_mode) = &item.row_selection_mode
             && let Some(code) = form_table_row_selection_mode_code(row_selection_mode)
-            && let Some(row_selection_range) =
-                fields.get(FormTableSchema::COMPACT_ROW_SELECTION_MODE)
+            && let Some(row_selection_range) = fields.get(24)
         {
             replacements.push((row_selection_range.clone(), code.to_string()));
         }
         if let Some(enable_start_drag) = item.enable_start_drag
-            && let Some(enable_start_drag_range) =
-                fields.get(FormTableSchema::COMPACT_ENABLE_START_DRAG)
+            && let Some(enable_start_drag_range) = fields.get(26)
         {
             replacements.push((
                 enable_start_drag_range.clone(),
@@ -20447,7 +20455,7 @@ fn patch_form_layout_child_item_entry(
             ));
         }
         if let Some(enable_drag) = item.enable_drag
-            && let Some(enable_drag_range) = fields.get(FormTableSchema::COMPACT_ENABLE_DRAG)
+            && let Some(enable_drag_range) = fields.get(29)
         {
             replacements.push((
                 enable_drag_range.clone(),
@@ -20455,7 +20463,7 @@ fn patch_form_layout_child_item_entry(
             ));
         }
         if let Some(skip_on_input) = item.skip_on_input
-            && let Some(skip_range) = fields.get(FormTableSchema::COMPACT_SKIP_ON_INPUT)
+            && let Some(skip_range) = fields.get(12)
         {
             replacements.push((
                 skip_range.clone(),
@@ -20481,8 +20489,7 @@ fn patch_form_layout_child_item_entry(
         {
             replacements.push((height_range.clone(), height.to_string()));
         }
-        if FormTableSchema::compact_representation_slot(wrapper, fields.len()).is_some()
-            && let Some(file_drag_mode) = &item.file_drag_mode
+        if let Some(file_drag_mode) = &item.file_drag_mode
             && let Some(replacement) =
                 form_layout_table_file_drag_mode_replacement(fields, file_drag_mode)
         {

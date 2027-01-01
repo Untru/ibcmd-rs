@@ -48,11 +48,6 @@ pub struct FormBodyEnvelopeSchema {
 }
 
 impl FormBodyEnvelopeSchema {
-    /// The body parser counts fields following the revision, layout and module.
-    pub fn from_tail_count(revision: &str, trailing: usize) -> Option<Self> {
-        Self::from_raw(revision, trailing.checked_add(3)?)
-    }
-
     pub fn from_raw(revision: &str, field_count: usize) -> Option<Self> {
         let roles = match (revision.trim(), field_count) {
             ("4", 7) => SOURCE,
