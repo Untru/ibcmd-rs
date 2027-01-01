@@ -1649,8 +1649,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
             let source = self
                 .source
                 .context("intervalEditStep requires Designer XML 2.22")?;
-            let configuration =
-                source.read_source(&source.source_root().join("Configuration.xml"))?;
+            let configuration = source.configuration_xml()?;
             ensure!(
                 configuration_is_xml_2_22(&configuration)?,
                 "intervalEditStep requires Designer XML 2.22"

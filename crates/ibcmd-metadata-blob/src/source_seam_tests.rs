@@ -144,6 +144,16 @@ fn the_context_answers_through_the_trait_as_through_its_own_methods() {
         (right.kind(), right.to_string())
     );
 
+    // The build's root consumers and cloned contexts share one read.
+    let (Ok(SourceBytes::Shared(first)), Ok(SourceBytes::Shared(second))) = (
+        source.configuration_xml(),
+        context.clone().configuration_xml(),
+    ) else {
+        panic!("expected shared configuration XML");
+    };
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(*first, left);
+
     // Memoised answers: the same values, and the same shared objects.
     assert_eq!(source.configuration_uuid().as_deref(), Some(CONFIGURATION));
     assert_eq!(

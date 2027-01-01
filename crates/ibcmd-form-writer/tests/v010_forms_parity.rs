@@ -66,6 +66,8 @@ struct StubMetadataSource {
     type_ids: BTreeMap<String, String>,
     ref_uuids: BTreeMap<String, String>,
     empty_styles: BTreeMap<String, String>,
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    reads: Mutex<BTreeMap<PathBuf, usize>>,
     memo: Mutex<InterfaceResolutionMemo>,
 }
 
@@ -75,6 +77,11 @@ impl MetadataSource for StubMetadataSource {
     }
 
     fn read_source(&self, path: &Path) -> std::io::Result<SourceBytes> {
+        if let Some(bytes) = self.files.get(path) {
+            let mut reads = self.reads.lock().unwrap();
+            *reads.entry(path.to_owned()).or_default() += 1;
+            return Ok(SourceBytes::Owned(bytes.clone()));
+        }
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("stub source has no file {}", path.display()),
@@ -906,6 +913,53 @@ fn main_table_less_dynamic_list_root_command_set_preserves_find_by_current_value
         exported_with_hierarchy.contains("<ExcludedCommand>FindByCurrentValue</ExcludedCommand>"),
         "FindByCurrentValue must stay present alongside withheld hierarchy commands"
     );
+    Ok(())
+}
+
+#[test]
+fn automatic_lists_share_a_refused_common_attribute_index() -> Result<()> {
+    let mut source = StubMetadataSource::default();
+    source.ref_uuids.insert(
+        "Document.Probe".into(),
+        "40000000-0000-4000-8000-000000000001".into(),
+    );
+    let config = Path::new("Configuration.xml");
+    let common = Path::new("CommonAttributes/Region.xml");
+    source.files.insert(
+        config.into(),
+        b"<MetaDataObject><Configuration><Properties><ScriptVariant>Russian</ScriptVariant>\
+        </Properties><ChildObjects><CommonAttribute>Region</CommonAttribute></ChildObjects>\
+        </Configuration></MetaDataObject>"
+            .to_vec(),
+    );
+    source.files.insert(
+        common.into(),
+        b"<MetaDataObject><CommonAttribute><Properties><Name>Region</Name><AutoUse>Use</AutoUse>\
+        <DataSeparation>DontUse</DataSeparation><SeparatedDataUse>Independently</SeparatedDataUse>\
+        </Properties></CommonAttribute></MetaDataObject>"
+            .to_vec(),
+    );
+    source.files.insert(
+        "Documents/Probe.xml".into(),
+        b"<MetaDataObject><Document><Properties><Name>Probe</Name><NumberLength>9</NumberLength>\
+        </Properties><ChildObjects/></Document></MetaDataObject>"
+            .to_vec(),
+    );
+    let xml = format!(
+        r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
+        <Attributes><Attribute name="Rows" id="1">
+            <Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+            <Settings xsi:type="DynamicList">
+                <ManualQuery>false</ManualQuery><DynamicDataRead>true</DynamicDataRead>
+                <MainTable>Document.Probe</MainTable><ListSettings/>
+            </Settings>
+        </Attribute></Attributes></Form>"#
+    );
+    let compile = || compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None);
+    assert_eq!(compile()?, compile()?);
+    let reads = source.reads.lock().unwrap();
+    assert_eq!(reads[config], 1);
+    assert_eq!(reads[common], 1);
     Ok(())
 }
 

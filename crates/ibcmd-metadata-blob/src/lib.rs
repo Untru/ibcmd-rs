@@ -394,6 +394,7 @@ pub struct MetadataSourceContext {
     /// not: pages of one tree link the same objects over and over.
     help_references: Arc<Mutex<BTreeMap<String, Result<HelpReference, String>>>>,
     external_help_owner: Option<Arc<str>>,
+    configuration_xml: Arc<ConfigurationXml>,
     /// `Configuration.xml`'s own uuid, read once (`None` when it cannot be).
     configuration_uuid: Arc<std::sync::OnceLock<Option<String>>>,
     script_variant: Arc<
@@ -418,6 +419,16 @@ pub struct MetadataSourceContext {
     /// Operation-local cached descriptor context/index built by `ibcmd-metadata-model`.
     descriptor_context_cache:
         Arc<std::sync::OnceLock<Result<Arc<dyn std::any::Any + Send + Sync>, String>>>,
+}
+
+/// Keep the configuration bytes out of debug output.
+#[derive(Default)]
+struct ConfigurationXml(std::sync::OnceLock<std::io::Result<Arc<Vec<u8>>>>);
+
+impl std::fmt::Debug for ConfigurationXml {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ConfigurationXml")
+    }
 }
 
 /// Source files read into memory, by path: shared, and printed as a count.
@@ -448,6 +459,7 @@ impl MetadataSourceContext {
             style_items: Arc::new(std::sync::OnceLock::new()),
             help_references: Arc::new(Mutex::new(BTreeMap::new())),
             external_help_owner: None,
+            configuration_xml: Arc::default(),
             configuration_uuid: Arc::new(std::sync::OnceLock::new()),
             script_variant: Arc::default(),
             moxel_object_refs: Arc::new(std::sync::OnceLock::new()),
@@ -476,9 +488,7 @@ impl MetadataSourceContext {
     ) -> Option<ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant> {
         use ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant;
         *self.script_variant.get_or_init(|| {
-            let bytes = self
-                .read_source(&self.source_root.join("Configuration.xml"))
-                .ok()?;
+            let bytes = self.configuration_xml().ok()?;
             let document = xml::MetadataXml::parse(&bytes).ok()?;
             let object = document.object().ok()?;
             if object.name != ibcmd_schema::metadata_kind::CONFIGURATION_KIND {
@@ -662,9 +672,7 @@ impl MetadataSourceContext {
     fn configuration_uuid(&self) -> Option<String> {
         self.configuration_uuid
             .get_or_init(|| {
-                let xml = self
-                    .read_source(&self.source_root.join("Configuration.xml"))
-                    .ok()?;
+                let xml = self.configuration_xml().ok()?;
                 let properties = parse_simple_metadata_xml_properties(&xml).ok()?;
                 (properties.kind == "Configuration").then_some(properties.uuid)
             })
@@ -1352,6 +1360,20 @@ impl MetadataSource for MetadataSourceContext {
 
     fn read_source(&self, path: &Path) -> std::io::Result<SourceBytes> {
         MetadataSourceContext::read_source(self, path)
+    }
+
+    fn configuration_xml(&self) -> std::io::Result<SourceBytes> {
+        let cached = self.configuration_xml.0.get_or_init(|| {
+            self.read_source(&self.source_root.join("Configuration.xml"))
+                .map(|bytes| match bytes {
+                    SourceBytes::Shared(bytes) => bytes,
+                    SourceBytes::Owned(bytes) => Arc::new(bytes),
+                })
+        });
+        match cached {
+            Ok(bytes) => Ok(SourceBytes::Shared(bytes.clone())),
+            Err(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
+        }
     }
 
     fn configuration_uuid(&self) -> Option<String> {
@@ -3847,7 +3869,7 @@ impl MetadataSourceContext {
             .ok_or_else(|| anyhow!("unsupported Configuration reference: {reference}"))?;
         let path = self.source_root.join("Configuration.xml");
         let xml = self
-            .read_source(&path)
+            .configuration_xml()
             .with_context(|| format!("failed to read Configuration XML {}", path.display()))?;
         let properties = parse_simple_metadata_xml_properties(&xml)?;
         if properties.kind != "Configuration" || properties.name != expected_name {

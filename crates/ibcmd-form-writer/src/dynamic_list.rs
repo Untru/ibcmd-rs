@@ -1129,7 +1129,7 @@ pub(crate) mod automatic {
 
     fn read_common_fields(source: &dyn MetadataSource) -> Option<BTreeMap<String, Vec<String>>> {
         let root = source.source_root();
-        let xml = source.read_source(&root.join("Configuration.xml")).ok()?;
+        let xml = source.configuration_xml().ok()?;
         let configuration = object(std::str::from_utf8(&xml).ok()?, "Configuration")?;
         let props = children(&configuration, "Properties")?;
         if scalar(&props, "ScriptVariant")? != schema::RUSSIAN_SCRIPT {
@@ -1156,14 +1156,16 @@ pub(crate) mod automatic {
         table: &str,
         fields: &mut BTreeSet<String>,
     ) -> Option<()> {
-        let memo = source.interface_memo();
-        // Read the tree outside the lock. Other form writers share this memo.
-        if memo.lock().ok()?.list_common_fields.is_none() {
-            let index = read_common_fields(source)?;
-            memo.lock().ok()?.list_common_fields.get_or_insert(index);
-        }
-        let cache = memo.lock().ok()?;
-        if let Some(names) = cache.list_common_fields.as_ref()?.get(table) {
+        // Release the shared memo lock before reading metadata. Concurrent
+        // writers await the same initialization, including a refusal.
+        let memo = source
+            .interface_memo()
+            .lock()
+            .ok()?
+            .list_common_fields
+            .clone();
+        let index = memo.get_or_init(|| read_common_fields(source)).as_ref()?;
+        if let Some(names) = index.get(table) {
             fields.extend(names.iter().cloned());
         }
         Some(())
