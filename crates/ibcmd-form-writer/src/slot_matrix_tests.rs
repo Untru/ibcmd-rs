@@ -156,6 +156,55 @@ fn new_settings_tables_omit_the_empty_picture_string() -> Result<()> {
     Ok(())
 }
 
+fn standard_button(command: &str) -> String {
+    format!(
+        r#"<Button name="Run" id="91"><Type>UsualButton</Type>
+        <CommandName>{command}</CommandName><ExtendedTooltip name="RunTip" id="92"/></Button>"#
+    )
+}
+
+#[test]
+fn table_defaults_follow_the_standard_command_target() -> Result<()> {
+    let button = standard_button("Form.Item.Probe.StandardCommand.Add");
+    let filter = r#"<RowFilter xsi:nil="true"/>"#;
+    for (property, target, picture) in [
+        ("", "", false),
+        (filter, "", false),
+        (filter, button.as_str(), true),
+        ("<ViewMode>All</ViewMode>", button.as_str(), true),
+    ] {
+        let xml = format!(
+            r#"{FORM}{BAR}<ChildItems><Table name="Probe" id="1">{PATH}{property}{}
+            </Table>{target}</ChildItems>{ATTRS}</Form>"#,
+            table_services()
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        assert_eq!(body.contains(r#",19,{"S",""},"#), picture);
+        let old = compile_native_form_body_ordinary_with_defaults(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            RootPatchDefaults::default(),
+        )?;
+        assert_eq!(
+            export(&parse_form_body_plain(&body)?)?,
+            export(&parse_form_body_plain(&old)?)?
+        );
+    }
+
+    let children = format!(
+        r#"<ChildItems>{}<Table name="Probe" id="1">{PATH}
+        <TopLevelParent xsi:nil="true"/>{}</Table></ChildItems>"#,
+        standard_button("Form.Item.Probe.StandardCommand.Create"),
+        table_services()
+    );
+    let xml = dynamic_list_form("", &children);
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+    assert!(body.contains(r#",15,{"U"},16,{"N",0},19,{"S",""},20,"#));
+    Ok(())
+}
+
 fn element(name: &str, value: &str) -> String {
     if let Some(attrs) = value.strip_prefix('@') {
         format!("<{name} {attrs}/>")

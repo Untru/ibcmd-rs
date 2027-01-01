@@ -5125,8 +5125,8 @@ fn form_slots_for_table_bag(item: &FormXmlChildItem) -> impl Iterator<Item = Str
 /// Measured over all 10 738 tables of ERP УХ that split: every key that is not
 /// a constant carries one XML property, and each maps every spelling and its
 /// absence to exactly one stored value. A table bound to a dynamic list
-/// carries the list settings. Ordinary tables may carry an empty picture
-/// path, omitted on new 2.20 tables with explicit settings presentation.
+/// carries the list settings. On a new ordinary table the empty picture
+/// path depends on handlers, exclusions and standard commands.
 fn native_table_property_bag(
     item: &FormXmlChildItem,
     items: &BTreeMap<String, NativeItemTarget>,
@@ -5157,7 +5157,7 @@ fn native_table_property_bag(
     // lists alone).
     let target = items.get(&item.name);
     let bound_to_list = target.is_some_and(|target| target.dynamic_list);
-    let new_table = target.is_some_and(|target| target.new_2_20_table);
+    let table_defaults = target.and_then(|target| target.fresh_table_defaults);
     let dynamic_list = bound_to_list
         || item.auto_refresh_period.is_some()
         || ["AutoRefresh", "UpdateOnDataChange"]
@@ -5224,13 +5224,11 @@ fn native_table_property_bag(
             "14",
             format!("{{\"#\",eac7bfa0-10b4-4369-996c-d258871ad519,{update}}}"),
         ));
-        // On a bound list the table's own handlers or exclusions also
-        // materialize three defaults. The undefined member here is
-        // distinct from the explicit TopLevelParent above.
-        let write_defaults = new_table
+        // A bound list can store three defaults alongside the explicit
+        // TopLevelParent. The two undefined members have distinct keys.
+        let write_defaults = table_defaults == Some(true)
             && bound_to_list
-            && item.top_level_parent_nil == Some(true)
-            && (!item.events.is_empty() || !item.excluded_commands.is_empty());
+            && item.top_level_parent_nil == Some(true);
         if write_defaults {
             bag.push((TableBagKey::TopLevelParent.key(), r#"{"U"}"#.to_owned()));
         }
@@ -5324,14 +5322,30 @@ fn native_table_property_bag(
                 TableBagKey::AllowGettingCurrentRowUrl.key(),
                 flag("AllowGettingCurrentRowURL", true),
             ));
-        } else if !new_table
-            || (scalar("ViewMode").is_none()
-                && scalar("SettingsNamedItemDetailedRepresentation").is_none())
-        {
-            bag.push((
-                TableBagKey::PicturePathString.key(),
-                r#"{"S",""}"#.to_owned(),
-            ));
+        } else {
+            // An explicit settings presentation on a nested path omits
+            // the string even with handlers. On a direct value table an
+            // active standard command still materializes it.
+            let settings = scalar("ViewMode").is_some()
+                || scalar("SettingsNamedItemDetailedRepresentation").is_some();
+            let omit_picture = match table_defaults {
+                Some(true) => {
+                    settings && item.data_path.as_deref().is_some_and(|p| p.contains('.'))
+                }
+                Some(false) => {
+                    settings
+                        || bag
+                            .iter()
+                            .all(|(key, _)| *key == TableBagKey::RowFilter.key())
+                }
+                None => false,
+            };
+            if !omit_picture {
+                bag.push((
+                    TableBagKey::PicturePathString.key(),
+                    r#"{"S",""}"#.to_owned(),
+                ));
+            }
         }
     }
     Ok(bag)
@@ -5548,6 +5562,11 @@ fn native_container_payload(
     }
 }
 
+fn item_standard_command(path: &str) -> Option<(&str, &str)> {
+    path.strip_prefix("Form.Item.")?
+        .rsplit_once(".StandardCommand.")
+}
+
 /// What a `<Button>` stores for its `<CommandName>`.
 ///
 /// Always `{<target>,<uuid>}`: the target is 0 for a form standard command
@@ -5586,9 +5605,7 @@ fn native_button_command(
         .ok_or_else(|| anyhow!("no measured uuid for {path} on {main_attribute_class}"))?;
         return Ok(format!("{{0,{uuid}}}"));
     }
-    if let Some(rest) = path.strip_prefix("Form.Item.")
-        && let Some((target, name)) = rest.rsplit_once(".StandardCommand.")
-    {
+    if let Some((target, name)) = item_standard_command(path) {
         let target = items
             .get(target)
             .ok_or_else(|| anyhow!("a button runs {path}, whose item the form does not declare"))?;
@@ -5637,7 +5654,9 @@ fn native_button_command(
 struct NativeItemTarget {
     tag: String,
     id: String,
-    new_2_20_table: bool,
+    /// Only a fresh 2.20 table derives storage defaults from its handlers,
+    /// excluded commands and buttons that run a standard command on it.
+    fresh_table_defaults: Option<bool>,
     /// Whether the item is bound to an attribute of type `cfg:DynamicList`,
     /// which is what tells two uuids of the same command name apart.
     dynamic_list: bool,
@@ -8466,6 +8485,7 @@ fn format_native_form_body_with_bindings(
     // target, and the class of the form's main attribute, which tells two
     // uuids of the same command name apart.
     let mut items = BTreeMap::new();
+    let mut command_targets = BTreeSet::new();
     let mut stack = bindings
         .child_items
         .iter()
@@ -8477,6 +8497,12 @@ fn format_native_form_body_with_bindings(
         )
         .collect::<Vec<_>>();
     while let Some(item) = stack.pop() {
+        if defaults.new_2_20
+            && item.tag == "Button"
+            && let Some((target, _)) = item.command_name.as_deref().and_then(item_standard_command)
+        {
+            command_targets.insert(target);
+        }
         // Only an item bound to the list itself shows it: a table on
         // `<list>.SettingsComposer.Settings.Filter` is a plain table (its
         // `Delete` stores the plain `8d772f97-…`), and so is a column.
@@ -8497,13 +8523,23 @@ fn format_native_form_body_with_bindings(
             NativeItemTarget {
                 tag: item.tag.clone(),
                 id: item.id.clone(),
-                new_2_20_table: defaults.new_2_20 && item.tag == FormTableSchema::XML_TAG,
+                fresh_table_defaults: (defaults.new_2_20 && item.tag == FormTableSchema::XML_TAG)
+                    .then_some(!item.events.is_empty() || !item.excluded_commands.is_empty()),
                 dynamic_list: list.is_some(),
                 main_table_kind,
                 data_path: item.data_path.clone(),
             },
         );
         stack.extend(item.child_items.iter());
+    }
+    // A button can precede its target or live in a different command bar.
+    for name in command_targets {
+        if let Some(active) = items
+            .get_mut(name)
+            .and_then(|t| t.fresh_table_defaults.as_mut())
+        {
+            *active = true;
+        }
     }
     let main_attribute_class = declared_class;
     // The form's own standard commands ask for its list's main table too.
@@ -8512,7 +8548,7 @@ fn format_native_form_body_with_bindings(
         NativeItemTarget {
             tag: "Form".to_string(),
             id: "0".to_string(),
-            new_2_20_table: false,
+            fresh_table_defaults: None,
             dynamic_list: main_attribute_class
                 == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE,
             main_table_kind: form_main_table_kind(bindings),
