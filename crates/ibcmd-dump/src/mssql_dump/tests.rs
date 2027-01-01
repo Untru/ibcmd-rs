@@ -22093,13 +22093,10 @@ fn builds_object_family_generated_type_index_entries() {
             .as_bytes(),
         );
     let exchange_uuid = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee";
-    let exchange_ref_type_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let exchange_blob = deflate_for_test(
-            format!(
-                "{{1,\r\n{{37,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb,cccccccc-cccc-4ccc-8ccc-cccccccccccc,{exchange_ref_type_id},dddddddd-dddd-4ddd-8ddd-dddddddddddd,\r\n{{3,\r\n{{1,0,{exchange_uuid}}},\"Sync\",{{1,\"en\",\"Sync\"}},\"\"}}\r\n}},0}}"
-            )
-            .as_bytes(),
-        );
+    let exchange_ref_type_id = "33333333-3333-4333-8333-333333333331";
+    let tail = exchange_plan_default_owner_tail_for_test();
+    let exchange_raw = exact_exchange_plan_root_for_test(exchange_uuid, "37", &tail);
+    let exchange_blob = deflate_for_test(exchange_raw.as_bytes());
     let rows = vec![
         ConfigRow {
             file_name: defined_uuid.to_string(),
