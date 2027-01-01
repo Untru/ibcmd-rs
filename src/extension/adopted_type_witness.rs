@@ -55,7 +55,7 @@ pub(crate) fn prepare(
     let registers = source.join("InformationRegisters");
     let mut prepared = PreparedDescriptors::default();
     let mut ids = BTreeSet::new();
-    let mut descriptors = crate::source_listing::walk(source).files;
+    let mut descriptors = crate::source_listing::walk(source)?.files;
     descriptors.retain(|path| {
         path.parent() == Some(registers.as_path())
             && path.extension().and_then(|name| name.to_str()) == Some("xml")

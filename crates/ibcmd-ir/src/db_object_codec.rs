@@ -27,6 +27,9 @@ use ibcmd_format_schema::basic_feature::{
     F_MULTI_LINE, F_PASSWORD_MODE, F_QUICK_CHOICE, F_TOOL_TIP, F_TYPE,
 };
 use ibcmd_format_schema::basic_form;
+use ibcmd_format_schema::basic_register::{
+    F_BINARY_DATA_STORAGE_LOCATION_USE, F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
+};
 use ibcmd_format_schema::basic_tabular_section::{
     self, F_LINE_NUMBER_LENGTH, F_STANDARD_ATTRIBUTES as F_TS_STANDARD_ATTRIBUTES,
     F_USE as F_TS_USE,
@@ -1132,16 +1135,19 @@ fn decode_db_field_value(
     // Both owner fields and child wrapper fields can point to objects
     // whose names have not yet been indexed.
     if resolver.defer_indexed_fields()
-        && matches!(
-            spec.value_kind,
+        && match spec.value_kind {
+            ValueKind::WrappedDesignTimeRef { .. } => {
+                deferred::attribute_needs_index(spec.value_kind, node)
+            }
             ValueKind::TypedValue
-                | ValueKind::DesignTimeRef { .. }
-                | ValueKind::DesignTimeRefList { .. }
-                | ValueKind::FieldRefList
-                | ValueKind::StandardTabularSections
-                | ValueKind::StandardAttributes
-                | ValueKind::Characteristics
-        )
+            | ValueKind::DesignTimeRef { .. }
+            | ValueKind::DesignTimeRefList { .. }
+            | ValueKind::FieldRefList
+            | ValueKind::StandardTabularSections
+            | ValueKind::StandardAttributes
+            | ValueKind::Characteristics => true,
+            _ => false,
+        }
     {
         return deferred::Source::Db(profile).retain_field(spec, node);
     }
@@ -1181,6 +1187,9 @@ fn decode_db_field_value(
         ValueKind::Localized => Ok(IrValue::Localized(decode_localized_brace(node, label)?)),
         ValueKind::Uuid => Ok(IrValue::Uuid(as_atom(node, label)?.to_ascii_lowercase())),
         ValueKind::Enum(map) => Ok(IrValue::Enum(decode_enum_wire(node, map)?)),
+        ValueKind::WrappedDesignTimeRef { .. } => {
+            crate::brace_codec::decode_field_value(node, spec.value_kind, resolver, label)
+        }
         ValueKind::DesignTimeRef { .. } => {
             let uuid = as_atom(node, label)?;
             let resolved = resolve_name_or_raw(uuid, resolver)?;
@@ -1188,6 +1197,7 @@ fn decode_db_field_value(
                 ibcmd_schema::descriptor_values::expected_reference_family_prefix(spec.xml.tag)
                 && !resolved.is_empty()
                 && !resolved.starts_with(prefix)
+                && resolver.absent_object(&resolved) != Some(true)
             {
                 bail!(
                     "{} reference {resolved} does not belong to {prefix}",
@@ -1222,6 +1232,7 @@ fn decode_db_field_value(
                 let resolved = resolve_name_or_raw(uuid, resolver)?;
                 if let Some(prefix) = expected_prefix
                     && !resolved.starts_with(prefix)
+                    && resolver.absent_object(&resolved) != Some(true)
                 {
                     bail!(
                         "{} reference {resolved} does not belong to {prefix}",
@@ -1365,6 +1376,31 @@ fn encode_db_field_value(
 // BasicFeature / Attribute Codec (CatalogAttribute, DocumentAttribute, TS Attribute)
 // ---------------------------------------------------------------------------
 
+// The measured wrappers carry either an explicit mode or a reference.
+fn validate_storage_tail(object: &IrObject, revision: &RevisionSpec) -> Result<()> {
+    let explicit = |id| object.get(id).is_some_and(|v| !v.matches_default(Some("")));
+    let mode = explicit(F_BINARY_DATA_STORAGE_LOCATION_USE);
+    let reference = explicit(F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD);
+    if mode && reference {
+        bail!(
+            "{:?} {}: unmeasured binary storage mode and reference together",
+            object.kind,
+            object.name()
+        );
+    }
+    let stores = |id| revision.slots.contains(&SlotAccounting::Field(id));
+    if (mode && !stores(F_BINARY_DATA_STORAGE_LOCATION_USE))
+        || (reference && !stores(F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD))
+    {
+        bail!(
+            "{:?} {}: binary storage settings require a modern attribute wrapper",
+            object.kind,
+            object.name()
+        );
+    }
+    Ok(())
+}
+
 pub fn decode_attribute_item(
     stored: &Brace,
     kind: ObjectKind,
@@ -1433,6 +1469,7 @@ pub fn decode_attribute_item(
         }
     }
 
+    validate_storage_tail(&object, wrapper_rev)?;
     // Historical attribute wrappers (`3` for Catalog/Document, `6` for TS) omit `DataHistory` -> `Use`.
     if object.get(F_DATA_HISTORY).is_none() && schema.field(F_DATA_HISTORY).is_some() {
         object.set(F_DATA_HISTORY, IrValue::Enum(Some("Use".to_owned())));
@@ -1770,9 +1807,14 @@ pub fn encode_attribute_item(
     let revisions = basic_feature::attribute_wrapper_revisions(object.kind)
         .ok_or_else(|| anyhow!("unsupported attribute kind {:?}", object.kind))?;
     // A register dimension gained TypeReductionMode without a binary-storage tail.
+    // Storage tails can have either a field or a reserved nil reference.
+    let storage = revisions[0]
+        .slots
+        .contains(&SlotAccounting::Field(F_BINARY_DATA_STORAGE_LOCATION_USE));
     let revision = if !compat.is_modern()
         && revisions.len() > 1
         && (object.kind == ObjectKind::InformationRegisterDimension
+            || storage
             || revisions[0]
                 .slots
                 .iter()
@@ -1782,6 +1824,7 @@ pub fn encode_attribute_item(
     } else {
         &revisions[0]
     };
+    validate_storage_tail(object, revision)?;
     let mut record = vec![Brace::atom(revision.revision_tag), body];
     for slot in &revision.slots[record.len()..] {
         record.push(match slot {
@@ -1789,7 +1832,6 @@ pub fn encode_attribute_item(
                 let field = schema
                     .field(*id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", id.0))?;
-                use ibcmd_format_schema::basic_register::F_BINARY_DATA_STORAGE_LOCATION_USE;
                 use ibcmd_format_schema::information_register::F_TYPE_REDUCTION_MODE;
                 let default;
                 let value = match object.get(*id) {
@@ -1803,15 +1845,25 @@ pub fn encode_attribute_item(
                     }
                     value => value,
                 };
-                encode_db_field_value(
-                    value,
-                    field,
-                    &[],
-                    object.kind.xml_name(),
-                    compat,
-                    adopted,
-                    resolver,
-                )?
+                if matches!(field.value_kind, ValueKind::WrappedDesignTimeRef { .. }) {
+                    crate::brace_codec::encode_field_value(
+                        value.unwrap_or(&IrValue::Ref(String::new())),
+                        field.value_kind,
+                        profile,
+                        resolver,
+                        field.id.0,
+                    )?
+                } else {
+                    encode_db_field_value(
+                        value,
+                        field,
+                        &[],
+                        object.kind.xml_name(),
+                        compat,
+                        adopted,
+                        resolver,
+                    )?
+                }
             }
             SlotAccounting::ConstDefault(value) => parse_const_default(value)?,
             _ => bail!("unexpected attribute wrapper slot {slot:?}"),

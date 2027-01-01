@@ -127,6 +127,127 @@ fn a_report_builds_from_its_tree_alone() {
     );
 }
 
+#[test]
+fn package_builds_report_a_dropped_form_handler_once() {
+    let scratch = crate::common::temp_dir("package-handler-slots");
+    fs::create_dir(&*scratch).unwrap();
+    for (fixture, suffix, form) in [
+        ("test_processor", "epf", "ТестОбработка/Forms/Форма"),
+        ("test_report", "erf", "ТестОтчет/Forms/ФормаОтчета"),
+        (
+            "adopted/form_events",
+            "cfe",
+            "Catalogs/Справочник/Forms/ФормаЭлемента",
+        ),
+    ] {
+        let base = crate::common::fixture(fixture).join(format!("input.{suffix}"));
+        let tree = scratch.join(suffix);
+        export(&base, &tree);
+        let relative = format!("{form}/Ext/Form.xml");
+        let path = tree.join(&relative);
+        let original = fs::read_to_string(&path).unwrap();
+        let edited = if suffix == "cfe" {
+            original.replacen(
+                "<Events>",
+                r#"<Events><Event name="OnOpen" callType="Before">Discarded</Event>"#,
+                1,
+            )
+        } else {
+            original.replace(
+                "<Attributes>",
+                r#"<Events><Event name="OnOpen">Discarded</Event><Event name="OnOpen">Kept</Event></Events><Attributes>"#,
+            )
+        };
+        assert_ne!(original, edited);
+        fs::write(&path, &edited).unwrap();
+        let check = |value: &serde_json::Value| {
+            let warnings = value["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item.as_str().or_else(|| item["message"].as_str()))
+                .filter(|message| message.contains(&relative))
+                .collect::<Vec<_>>();
+            assert_eq!(warnings.len(), 1, "{value}");
+            assert!(warnings[0].contains("Discarded") && warnings[0].contains("OnOpen"));
+        };
+        for operation in ["bootstrap", "load", "import"] {
+            // Standalone --out does not admit adopted identities.
+            if suffix == "cfe" && operation == "import" {
+                continue;
+            }
+            let output = scratch.join(format!("{operation}.{suffix}"));
+            let receipt = scratch.join(format!("{suffix}.json"));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+            match operation {
+                "load" => {
+                    command
+                        .args(["cf", "load"])
+                        .arg(&tree)
+                        .arg(&output)
+                        .arg("--base")
+                        .arg(&base);
+                }
+                "bootstrap" => {
+                    command.args(["cf", "bootstrap", "--platform", "8.3.27"]);
+                    if suffix != "cfe" {
+                        command.arg("--base-free");
+                    }
+                    command.arg(&tree).arg(&output);
+                }
+                _ => {
+                    let owner = form.split('/').next().unwrap();
+                    command
+                        .args(["infobase", "config", "import", "--out"])
+                        .arg(&output)
+                        .args(["--platform", "8.3.27.2214", "--report"])
+                        .arg(&receipt)
+                        .arg(tree.join(format!("{owner}.xml")));
+                }
+            }
+            let result = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{suffix} {operation}: {stderr}");
+            let json = if operation == "import" {
+                assert_eq!(stderr.matches("Discarded").count(), 1);
+                fs::read(&receipt).unwrap()
+            } else {
+                result.stdout
+            };
+            check(&serde_json::from_slice(&json).unwrap());
+            let back = scratch.join(format!("back-{operation}-{suffix}"));
+            export(&output, &back);
+            let xml = fs::read_to_string(back.join(&relative)).unwrap();
+            assert!(!xml.contains("Discarded"));
+            if suffix == "cfe" {
+                assert_eq!(xml, original);
+            } else {
+                assert!(xml.contains(r#"<Event name="OnOpen">Kept</Event>"#));
+            }
+        }
+        if suffix == "cfe" {
+            // First-install preflight requires a maintained extension version.
+            let root = tree.join("Configuration.xml");
+            let xml = fs::read_to_string(&root).unwrap();
+            fs::write(root, xml.replace("<Version/>", "<Version>1.0</Version>")).unwrap();
+            let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+                .args([
+                    "extension-first-install-check",
+                    "--platform-profile",
+                    "platform-8.3.27.2214",
+                    "--source-dir",
+                ])
+                .arg(&tree)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{stderr}");
+            assert_eq!(stderr.matches("Discarded").count(), 1);
+            check(&serde_json::from_slice(&result.stdout).unwrap());
+        }
+    }
+}
+
 /// Historical public native trees are independent input to the drop-in
 /// route; the 85 trees were also opened/exported by exact native 1529.
 #[test]

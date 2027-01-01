@@ -453,6 +453,58 @@ fn config_import_out_builds_local_extensions_on_both_profiles() {
 }
 
 #[test]
+fn config_import_out_cfe_reports_one_warning_for_a_form_with_two_losses() {
+    let scratch = TempDir::new("cfe-handler-report");
+    let source = scratch.path().join("source");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/v85_extension/v85_form");
+    let form = "CommonForms/ТестРасширение_Форма85/Ext/Form.xml";
+    for (relative, mut bytes) in file_export_tree(&fixture) {
+        if relative == Path::new("Configuration.xml") {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace("<Version/>", "<Version>1.0.0.1</Version>")
+                .into_bytes();
+        } else if relative == Path::new(form) {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replacen(
+                    "<Action>",
+                    "<Action>OldOne</Action><Action>OldTwo</Action><Action>",
+                    1,
+                )
+                .into_bytes();
+        }
+        let target = source.join(relative);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, bytes).unwrap();
+    }
+    let output = scratch.path().join("built.cfe");
+    let report = scratch.path().join("report.json");
+    let result = run(&[
+        "infobase",
+        "config",
+        "import",
+        "--out",
+        output.to_str().unwrap(),
+        "--platform",
+        "8.5.1.1529",
+        "--report",
+        report.to_str().unwrap(),
+        source.to_str().unwrap(),
+    ]);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    let receipt: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    let warnings = receipt["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    let message = warnings[0].as_str().unwrap();
+    for part in [form, "OldOne", "OldTwo"] {
+        assert!(message.contains(part));
+        assert_eq!(text(&result.stderr).matches(part).count(), 1);
+    }
+}
+
+#[test]
 fn config_import_out_refuses_unavailable_extension_context_and_invalid_source() {
     let scratch = TempDir::new("standalone-cfe-refusals");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -3144,6 +3196,62 @@ fn import_selected_with_report(source: &str, report: &Path, selected: &str) -> O
         &format!("--report={}", report.display()),
         selected,
     ])
+}
+
+#[test]
+fn both_import_commands_remove_staging_after_crc_failure() {
+    let root = TempDir::new("import-crc");
+    let archive = root.path().join("bad.zip");
+    // Stored file "x" with one byte and a deliberately zero CRC in both headers.
+    let mut zip = [0u8; 32 + 47 + 22];
+    zip[..4].copy_from_slice(b"PK\x03\x04");
+    zip[4] = 20;
+    zip[18] = 1;
+    zip[22] = 1;
+    zip[26] = 1;
+    zip[30] = b'x';
+    let central = &mut zip[32..79];
+    central[..4].copy_from_slice(b"PK\x01\x02");
+    central[4] = 20;
+    central[6] = 20;
+    central[20] = 1;
+    central[24] = 1;
+    central[28] = 1;
+    central[46] = b'x';
+    let end = &mut zip[79..];
+    end[..4].copy_from_slice(b"PK\x05\x06");
+    end[8] = 1;
+    end[10] = 1;
+    end[12] = 47;
+    end[16] = 32;
+    fs::write(&archive, zip).unwrap();
+
+    let temp = TempDir::new("import-crc-staging");
+    for files in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        cmd.args(["infobase", "config", "import"]);
+        if files {
+            cmd.args(["files", "--db-name=b", "--partial"])
+                .arg(format!("--archive={}", archive.display()))
+                .arg("Catalogs/X/Ext/ManagerModule.bsl");
+        } else {
+            cmd.args(["-e", "Example", "--db-name=b"]).arg(&archive);
+        }
+        let output = cmd
+            .env("PATH", "")
+            .env_remove("IBCMD_DB_PSW")
+            .env("IBCMD_RS_REPORT_ISSUE", "0")
+            .env("IBCMD_RS_TELEMETRY", "0")
+            .env("TMPDIR", temp.path())
+            .env("TEMP", temp.path())
+            .env("TMP", temp.path())
+            .output()
+            .unwrap();
+        let error = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(FAILED), "{error}");
+        assert!(error.contains("CRC-32 mismatch"), "{error}");
+        assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
 }
 
 #[test]

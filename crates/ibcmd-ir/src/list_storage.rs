@@ -1,7 +1,7 @@
 //! Schema-bound list identities. Keep the original empty and versioned wrappers
 //! even when the normal writer would choose a different canonical form.
 use crate::ir::{IrObject, IrValue, RefResolver};
-use crate::typed_value::{common_attribute_target, resolve_name_or_raw};
+use crate::typed_value::{content_target, resolve_name_or_raw};
 use crate::wire::{as_i64, as_list, is_uuid};
 use anyhow::{Result, bail};
 use ibcmd_format_schema::{FieldId, ObjectKind, ValueKind, common_attribute};
@@ -163,6 +163,10 @@ impl StoredList {
                 for id in ids {
                     if field == ibcmd_format_schema::subsystem::F_CONTENT {
                         projected.push(subsystem_member(id, resolver, None)?);
+                    } else if self.wrapper == Wrapper::FunctionalOption {
+                        if let Some(target) = content_target(id, resolver)? {
+                            projected.push(target);
+                        }
                     } else {
                         projected.push(name(id)?);
                     }
@@ -172,7 +176,7 @@ impl StoredList {
             IrValue::CommonAttributeContent(entries) => {
                 let mut projected = Vec::with_capacity(entries.len());
                 for entry in entries {
-                    if let Some(metadata) = common_attribute_target(&entry.metadata, resolver)? {
+                    if let Some(metadata) = content_target(&entry.metadata, resolver)? {
                         projected.push(crate::ir::CommonAttributeContentItemIr {
                             metadata,
                             use_mode: entry.use_mode.clone(),
@@ -262,7 +266,7 @@ mod tests {
 
     /// The platform drops an entry whose metadata object is absent and keeps
     /// every other one; the entry's own conditional separation is not read
-    /// then. A kept entry whose separation is absent still refuses (#1646).
+    /// then. A kept entry preserves its absent separation by UUID.
     #[test]
     fn common_attribute_content_drops_an_absent_entry() -> Result<()> {
         let projected =
@@ -275,10 +279,11 @@ mod tests {
 
         let mut separated = item(KEPT);
         separated.conditional_separation = GONE.to_owned();
-        let error = content(vec![separated])
-            .project(common_attribute::F_CONTENT, &Absent)
-            .unwrap_err();
-        assert!(error.to_string().contains(GONE), "{error}");
+        let projected = content(vec![separated]).project(common_attribute::F_CONTENT, &Absent)?;
+        let IrValue::CommonAttributeContent(entries) = projected else {
+            bail!("expected the content list");
+        };
+        assert_eq!(entries.first().unwrap().conditional_separation, GONE);
         Ok(())
     }
 }

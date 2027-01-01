@@ -223,6 +223,14 @@ def controls(build, index):
         if variant_paths(key[1], values) != sorted(probes[key]):
             raise ValueError(f"{key}: non-isolated or missing edit candidate")
     if historical:
+        # These forms joined combined after CONTROL_LINK (#1612). Validate
+        # them above with every other owner, but keep the historical cohort.
+        if build == "8.5.1.1529":
+            commands = fields["CommonForm", "UseStandardCommands"]
+            for path in ("CommonForms/CovTableEventTemplate.xml",
+                         "CommonForms/CovUnboundTableEvents.xml"):
+                if path not in commands or commands.pop(path)["value"] != "true":
+                    raise ValueError(f"{build}: unexpected table event control {path}")
         if sum(map(len, fields.values())) != HISTORICAL_READS[build]:
             raise ValueError(f"{build}: historical read count drift")
         bind_tasks(paths["Tasks"], fields[TASK])

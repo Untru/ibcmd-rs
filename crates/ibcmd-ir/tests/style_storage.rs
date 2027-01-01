@@ -33,6 +33,9 @@ fn unknown_codes_and_malformed_references_are_not_guessed() {
     for text in [
         "{3,3,{2147483647}}",
         "{3,3,{0,bad}}",
+        "{3,4,{1}}",
+        "{3,4,{0,0}}",
+        "{4,4,{0},4}",
         "{4,4,{255},5}",
         "{4,4,{0,1},5}",
         "{4,3,{1},5}",
@@ -48,6 +51,54 @@ fn unknown_codes_and_malformed_references_are_not_guessed() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn style_item_auto_round_trips_through_designer() -> anyhow::Result<()> {
+    let profile = ProfileId::V8_3_27;
+    let stored = concat!(
+        r##"{1,{3,0,{"#",9cd510c7-abfc-11d4-9434-004095e12fc7,2,{3,4,{0}}},"##,
+        r#"{3,{1,0,11111111-1111-4111-8111-111111111111},"Example",{0},"",0,0,00000000-0000-0000-0000-000000000000,0}},0}"#,
+    );
+    let row = parse_row(stored.as_bytes())?;
+    let object = decode_style_item_row(&row, profile, &NoLookup)?;
+    let xml = encode_metadata_xml_with_resolver(&object, profile, &NoLookup)?;
+    assert!(xml.contains(r#"<Value xsi:type="v8ui:Color">auto</Value>"#));
+    let restored = decode_metadata_xml_with_resolver(
+        xml.as_bytes(),
+        ObjectKind::StyleItem,
+        profile,
+        true,
+        &NoLookup,
+    )?;
+    assert_eq!(encode_style_item_row(&restored, profile, &NoLookup)?, row);
+    Ok(())
+}
+
+#[test]
+fn automatic_style_color_keeps_revision_specific_encoding() -> anyhow::Result<()> {
+    use ibcmd_ir::style_codec::{
+        decode_color_brace, decode_color_designer, encode_color_brace, encode_color_designer,
+    };
+    let label = "StyleItem.Value";
+    let auto = decode_color_designer("auto", label)?;
+    for (profile, text) in [
+        (ProfileId::V8_3_27, "{3,4,{0}}"),
+        (ProfileId::V8_5_1, "{4,4,{-1},4}"),
+    ] {
+        let row = parse_row(text.as_bytes())?;
+        let color = decode_color_brace(&row, &NoLookup, label)?;
+        assert_eq!(encode_color_designer(&color, &NoLookup)?, "auto");
+        assert_eq!(encode_color_brace(&auto, profile, &NoLookup, label)?, row);
+    }
+    let row = parse_row(b"{3,4,{-1}}")?;
+    let color = decode_color_brace(&row, &NoLookup, label)?;
+    assert_eq!(encode_color_designer(&color, &NoLookup)?, "auto");
+    assert_eq!(
+        encode_color_brace(&color, ProfileId::V8_3_27, &NoLookup, label)?,
+        row
+    );
+    Ok(())
 }
 
 #[test]

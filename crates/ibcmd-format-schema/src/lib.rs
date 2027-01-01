@@ -2276,6 +2276,24 @@ mod tests {
     }
 
     #[test]
+    fn every_attribute_wrapper_revision_resolves_for_each_consumer() {
+        for &kind in ObjectKind::ALL {
+            let Some(revisions) = basic_feature::attribute_wrapper_revisions(kind) else {
+                continue;
+            };
+            for &profile in ProfileId::ALL {
+                let mut schema = ResolvedSchema::resolve(kind, profile);
+                for &revision in revisions {
+                    schema.revision = revision;
+                    schema.validate_completeness().unwrap_or_else(|err| {
+                        panic!("attribute wrapper {}: {err}", revision.revision_tag)
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn completeness_rejects_distinct_fields_with_the_same_property_id() {
         let name_id = md_object::NAME_FIELD.property_id.unwrap();
         for property in [name_id, "CF4ABEA2-37B2-11D4-940F-008048DA11F9"] {

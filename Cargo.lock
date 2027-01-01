@@ -901,10 +901,14 @@ name = "ibcmd-filedb"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "ibcmd-1c-text",
+ "ibcmd-core",
  "ibcmd-restructure",
  "libc",
  "sha1",
  "sha2",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -1010,6 +1014,7 @@ dependencies = [
  "ibcmd-module-blob",
  "ibcmd-restructure",
  "ibcmd-schema",
+ "ibcmd-xml",
  "quick-xml 0.38.4",
  "serde",
  "sha2",
@@ -1171,6 +1176,7 @@ dependencies = [
  "flate2",
  "ibcmd-1c-text",
  "ibcmd-format-schema",
+ "ibcmd-platform",
  "ibcmd-schema",
  "serde",
  "uuid",

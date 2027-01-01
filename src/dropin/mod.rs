@@ -122,15 +122,17 @@ pub fn program_name() -> String {
         .unwrap_or_else(|| "ibcmd".to_string())
 }
 
-/// Archive staging and an all-skipped partial selection can precede the
-/// ordinary storage read. Admit the report first so refusals use its normal
-/// protection and failure path. Leave open errors to the command itself.
-fn preflight_file_output(common: &Common) -> ibcmd_filedb::Result<()> {
+/// Check the selector before extraction. Full imports can publish an object
+/// generation, but even an all-skipped partial import requires classic storage.
+fn preflight_file_import(common: &Common, partial: bool) -> ibcmd_filedb::Result<()> {
     if common.extension.is_none()
         && let Some(path) = common.db_path.as_deref()
         && let Ok(mut db) = ibcmd_filedb::FileDb::open(path)
     {
-        db.require_main_config()?;
+        let storage = db.configuration_storage()?;
+        if partial || matches!(storage, ibcmd_filedb::ConfigStorage::FutureObjects(_)) {
+            storage.require_classic_operation("Частичная загрузка файлов")?;
+        }
     }
     Ok(())
 }
@@ -735,7 +737,7 @@ fn run_create(mut request: CreateRequest) -> i32 {
     {
         args.platform = cli_platform;
     }
-    match crate::infobase_create::create_infobase(&args) {
+    match crate::infobase_create::create_with_apply_preflight(&args, request.apply) {
         Ok(value) if request.apply => create_apply::finish(&request, value),
         Ok(value) => {
             if let Some(warning) = value.import.as_ref().and_then(|stage| stage.warning) {
@@ -890,12 +892,6 @@ fn run_export(mut request: ExportRequest) -> i32 {
         Ok(report) => report,
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
-    if request.archive
-        && let Err(error) = preflight_file_output(&request.common)
-    {
-        operation.start();
-        return report.fail(operation, &error.to_string());
-    }
     if let Err(message) = read_requested_password(&mut request.common) {
         operation.start();
         return report.fail(operation, &message);
@@ -935,37 +931,39 @@ fn run_export(mut request: ExportRequest) -> i32 {
         None
     };
     operation.start();
-    if request.sync {
-        if !args.output_dir.is_dir() {
-            let message = format!(
-                "Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог {} не существует.",
-                args.output_dir.display()
-            );
-            eprintln!("[ERROR] {message}");
-            // An ordinary report could create the missing sync directory.
-            if matches!(report, OutputReport::Protected(_)) {
-                report.record_failure(operation, &message);
-            } else {
-                crate::error_report::record_error(Some(operation.command), &message);
-            }
-            return EXIT_FAILED;
+    if request.sync && !args.output_dir.is_dir() {
+        let message = format!(
+            "Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог {} не существует.",
+            args.output_dir.display()
+        );
+        eprintln!("[ERROR] {message}");
+        // An ordinary report could create the missing sync directory.
+        if matches!(report, OutputReport::Protected(_)) {
+            report.record_failure(operation, &message);
+        } else {
+            crate::error_report::record_error(Some(operation.command), &message);
         }
-        args.base = Some(args.output_dir.join("ConfigDumpInfo.xml"));
+        return EXIT_FAILED;
     }
+    // Sync selects against the same inventory it will publish. A --base
+    // patch must also avoid creating its destination on a no-op.
     if let Some(base_path) = &args.base {
-        let changes = (|| -> anyhow::Result<String> {
-            let base = std::fs::read(base_path)?;
+        let changes = (|| -> anyhow::Result<_> {
+            use crate::native_export_status::ConfigDumpInfoSnapshot;
+            crate::mssql_dump::incremental::SyncPublication::check_patch_target(&args.output_dir)?;
+            let base = ConfigDumpInfoSnapshot::parse(&std::fs::read(base_path)?)?;
             let current = crate::infobase::export_commands::info(&args)?;
-            crate::infobase::export_commands::status(&current, &base, false)
+            let current = ConfigDumpInfoSnapshot::parse(&current)?;
+            Ok(current.compare(&base))
         })();
         match changes {
-            Ok(changes) if changes == "modified: all\n" => {
+            Ok(status) if status.full_required => {
                 let message = full_export_required_message(request.sync);
                 eprintln!("[ERROR] {message}");
                 report.record_failure(operation, &message);
                 return EXIT_FAILED;
             }
-            Ok(changes) if changes.is_empty() => {
+            Ok(status) if status.changes.is_empty() => {
                 return report.succeed(operation, &serde_json::json!({ "unchanged": true }));
             }
             Ok(_) => {}
@@ -981,6 +979,19 @@ fn run_export(mut request: ExportRequest) -> i32 {
     }
     match crate::infobase::export_config_native(&args) {
         Ok(value) => {
+            if let Some(summary) = &value.incremental {
+                if let Some(reason) = &summary.reason {
+                    println!("[INFO] Выполнена полная выгрузка ({reason}).");
+                } else if summary.sync
+                    && summary.written_files == 0
+                    && summary.removed_files.is_empty()
+                {
+                    return report.succeed(
+                        operation,
+                        &serde_json::json!({ "unchanged": true, "incremental": summary }),
+                    );
+                }
+            }
             if let (Some(dest), Some(staging)) = (archive_dest.as_deref(), archive_staging.as_ref())
                 && let Err(error) = xml_archive::pack_directory_to_zip(staging.path(), dest)
             {
@@ -1049,7 +1060,7 @@ fn run_import(mut request: ImportRequest) -> i32 {
         Err(error) => return operation.fail_with(&format!("{error:#}"), None),
     };
     if (request.source_format == ImportSourceFormat::Edt || source.is_file())
-        && let Err(error) = preflight_file_output(&request.common)
+        && let Err(error) = preflight_file_import(&request.common, false)
     {
         operation.start();
         return report.fail(operation, &error.to_string());
@@ -1107,7 +1118,7 @@ fn run_import_files(mut request: ImportFilesRequest) -> i32 {
         Err(error) => return IMPORT_FILES.fail_with(&format!("{error:#}"), None),
     };
     if (request.partial || request.archive.is_some())
-        && let Err(error) = preflight_file_output(&request.common)
+        && let Err(error) = preflight_file_import(&request.common, true)
     {
         IMPORT_FILES.start();
         return report.fail(IMPORT_FILES, &error.to_string());

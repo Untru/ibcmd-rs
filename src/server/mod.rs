@@ -1133,14 +1133,17 @@ impl State {
         let session = self.session(&params.infobase)?;
         if let ConfigSource::FileDb(path) = session.configuration.source() {
             let mut db = ibcmd_filedb::FileDb::open(path).map_err(|e| failure(e.into()))?;
-            db.require_main_config().map_err(|e| failure(e.into()))?;
-            let rows = db
-                .config_headers("CONFIGSAVE")
-                .map_err(|e| failure(e.into()))?;
-            return Ok(
-                json!({"pending": !rows.is_empty(), "stagedRows": rows.len(),
-                "conclusive": true, "needsRestructuring": null}),
-            );
+            let (pending, count) = match db.object_pending().map_err(|e| failure(e.into()))? {
+                Some(status) => status,
+                None => {
+                    let rows = db
+                        .config_headers("CONFIGSAVE")
+                        .map_err(|e| failure(e.into()))?;
+                    (!rows.is_empty(), rows.len())
+                }
+            };
+            return Ok(json!({"pending": pending, "stagedRows": count,
+                "conclusive": true, "needsRestructuring": null}));
         }
         let ConfigSource::Database { sql, database } = session.configuration.source() else {
             return Err(offline("config/pending", session));

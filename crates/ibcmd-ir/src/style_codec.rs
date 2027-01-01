@@ -104,7 +104,11 @@ pub fn decode_color_brace(
     }
 
     let color = match (space, payload) {
-        ("4", [code]) if as_atom(code, label)? == "-1" => ColorIr::Auto,
+        ("4", [code]) => match (version, as_atom(code, label)?) {
+            ("3", "0") | ("4", "-1") => ColorIr::Auto,
+            ("3", "-1") => ColorIr::AutoMinusOne,
+            (_, other) => bail!("{label}: unsupported automatic color code `{other}`"),
+        },
         ("0", [code]) => {
             let bgr = as_i64(code, label)?;
             if !(0..=0xFF_FFFF).contains(&bgr) {
@@ -179,7 +183,8 @@ pub fn encode_color_brace(
                 Brace::num(5)
             ])
         }
-        ColorIr::Auto => Ok(wrap(4, brace_list![Brace::num(-1)])),
+        ColorIr::Auto if profile == ProfileId::V8_3_27 => Ok(wrap(4, brace_list![Brace::num(0)])),
+        ColorIr::Auto | ColorIr::AutoMinusOne => Ok(wrap(4, brace_list![Brace::num(-1)])),
         ColorIr::Rgb { r, g, b } => {
             let bgr = (i64::from(*b) << 16) | (i64::from(*g) << 8) | i64::from(*r);
             Ok(wrap(0, brace_list![Brace::num(bgr)]))
@@ -274,7 +279,9 @@ pub fn encode_color_designer(color: &ColorIr, resolver: &dyn RefResolver) -> Res
 
 fn color_reference(color: &ColorIr, resolver: &dyn RefResolver, edt: bool) -> Result<String> {
     let (xml_prefix, edt_prefix, name) = match color {
-        ColorIr::Auto => return Ok(if edt { "Auto" } else { "auto" }.to_owned()),
+        ColorIr::Auto | ColorIr::AutoMinusOne => {
+            return Ok(if edt { "Auto" } else { "auto" }.to_owned());
+        }
         ColorIr::Rgb { .. } => bail!("RGB is not a color reference"),
         ColorIr::StyleUuid(uuid) => ("style", "Style", style_item_name(uuid, resolver, "color")?),
         ColorIr::StyleCode(code) => (

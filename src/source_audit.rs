@@ -1565,10 +1565,10 @@ pub fn audit_native_form_writer(root: &Path, bodies: &Path) -> Result<NativeForm
                 // go into the record. The writer needs the directory to read
                 // them from.
                 let items_root = path.with_file_name("Form").join("Items");
-                // Diagnostic: the 8.3.27 reading of a 2.21 form, mirrored
+                // Diagnostic: the 8.3.27 reading of an 8.5 form, mirrored
                 // under `IBCMD_RS_WRITE_X20_DIR` by the form's relative path.
                 if let Some(dir) = std::env::var_os("IBCMD_RS_WRITE_X20_DIR")
-                    && crate::mssql_dump::is_xml_2_21_form(&form_xml)
+                    && crate::mssql_dump::writes_8_5_layout(&form_xml)
                     && let Ok(text) = std::str::from_utf8(&form_xml)
                 {
                     let target = Path::new(&dir).join(&relative);
@@ -3187,10 +3187,19 @@ fn audit_one_role_rights(
     let round_trip = match crate::compiler::families::native::deflate_bytes(&written.plain)
         .ok()
         .and_then(|blob| {
-            crate::mssql_dump::role_rights_xml_from_blob(
+            if written.profile == ibcmd_format_schema::ProfileId::V8_3_27 {
+                return crate::mssql_dump::role_rights_xml_from_blob(
+                    &blob,
+                    &written.object_refs,
+                    &written.field_refs,
+                );
+            }
+            ibcmd_dump::mssql_dump::role_rights::read_role_rights_for_profile(
                 &blob,
                 &written.object_refs,
                 &written.field_refs,
+                source.role_rights_source(),
+                written.profile,
             )
         }) {
         None => Err(None),

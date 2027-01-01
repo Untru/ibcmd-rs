@@ -101,9 +101,8 @@ use ibcmd_form_schema::{
     form_text_document_context_menu_child_is_valid, form_tooltip_representation_schema,
     form_tooltip_representation_xml_order,
 };
-use ibcmd_moxel::{
-    format_moxel_spreadsheet_xml, moxel_style_ref_for_uuid, parse_moxel_style_ref_slot,
-};
+use ibcmd_format_schema::md_object::MdHeaderRevision;
+use ibcmd_moxel::{format_moxel_spreadsheet_xml, moxel_style_ref_for_uuid};
 #[cfg(test)]
 use ibcmd_schema::parse_form_choice_list_item as parse_schema_form_choice_list_item;
 #[cfg(test)]
@@ -189,6 +188,7 @@ pub struct FormExtensionExport {
 /// Immutable dependencies supplied by the source-asset caller for one form.
 /// Form-local indexes deliberately remain inside the parser.
 pub struct FormParseContext<'a> {
+    stored_header_revision: Option<MdHeaderRevision>,
     inherited_bindings: Option<&'a InheritedFormBindingRecords>,
     inherited_binding_types: Option<&'a BTreeMap<String, String>>,
     /// Type ids the exported object carries from outside its configuration
@@ -326,6 +326,7 @@ impl<'a> FormParseContext<'a> {
         extension_export: Option<FormExtensionExport>,
     ) -> Self {
         Self {
+            stored_header_revision: None,
             inherited_bindings: None,
             inherited_binding_types: None,
             foreign_types: None,
@@ -350,6 +351,11 @@ impl<'a> FormParseContext<'a> {
             trace_sink: None,
             extension_export,
         }
+    }
+
+    pub fn with_stored_header_revision(mut self, revision: Option<MdHeaderRevision>) -> Self {
+        self.stored_header_revision = revision;
+        self
     }
 
     pub fn with_inherited_bindings(
@@ -551,6 +557,8 @@ fn extract_form_body_xml_from_body_detailed_single(
     }
 
     let started = Instant::now();
+    let xml_2_22 =
+        ibcmd_schema::gantt::profile_supports_edit_step(context.dcs_target_profile.as_str());
     let mut attributes = extract_form_body_attributes_with_dcs_type_index(
         &body.trailing,
         context.type_index,
@@ -560,6 +568,7 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.object_ref_index,
         context.foreign_types,
         context.extension_export.is_some(),
+        xml_2_22,
     );
     let own_attribute_count = attributes.len();
     let mut has_inherited_main_attribute = false;
@@ -577,6 +586,7 @@ fn extract_form_body_xml_from_body_detailed_single(
             context.object_ref_index,
             context.foreign_types,
             context.extension_export.is_some(),
+            xml_2_22,
         );
         for inherited in inherited_attributes {
             if !attributes.iter().any(|own| {
@@ -687,6 +697,9 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.object_refs,
         context.trace_sink,
     );
+    child_item_indexes
+        .owner_scoped_bindings
+        .track_reference_members(context.stored_header_revision);
     child_item_indexes.owner_scoped_bindings.extension_export = context.extension_export.is_some();
     if let Some(index) = FormObjectRefIndex::of(context.object_ref_index, context.object_refs) {
         child_item_indexes.owner_scoped_bindings.reused_references =
@@ -979,6 +992,15 @@ fn extract_form_body_xml_from_body_detailed_single(
     attributes.truncate(own_attribute_count);
     commands.truncate(own_command_count);
 
+    if let Some(error) = child_item_indexes
+        .owner_scoped_bindings
+        .reference_member_error()
+    {
+        return Some(DetailedFormBodyExtraction::Rejected {
+            diagnostics: Vec::new(),
+            error,
+        });
+    }
     let mut diagnostics = Vec::new();
     collect_opaque_choice_list_diagnostics(&child_items, &mut diagnostics);
     if let Some(auto_command_bar) = auto_command_bar.as_ref() {
@@ -1657,7 +1679,7 @@ pub enum FormSpreadsheetDocumentSettings {
 pub enum FormDesignTimeSettings {
     Xml(String),
     UnsupportedChart {
-        reason: &'static str,
+        reason: String,
         diagnostic: Box<FormSourceAssetDiagnostic>,
     },
 }
@@ -2327,6 +2349,7 @@ pub struct FormChildItem {
     pub(super) show_check_boxes_in_drop_list: Option<bool>,
     pub(super) show_percent: Option<bool>,
     pub(super) password_mode: Option<bool>,
+    pub(super) invalid_label_password_mode: Option<String>,
     pub(super) multi_line: Option<bool>,
     pub(super) wrap: Option<bool>,
     pub(super) extended_edit: Option<bool>,
@@ -2528,13 +2551,19 @@ pub(super) type CanonicalFormChoiceParameterCluster = FormChoiceParameterCluster
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum FormSchemaWriteError {
+    UnresolvedReferenceMember {
+        item_id: String,
+    },
+    UnknownLabelPasswordMode {
+        code: String,
+    },
     Corpus(SchemaError),
     WriterRule(WriterRuleLookupError),
     CanonicalDcs(CanonicalDcsSettingsAdapterError),
     DcsSettingsChildren(DcsSettingsChildrenError),
     UnsupportedChartSettings {
         attribute: String,
-        reason: &'static str,
+        reason: String,
     },
     UnsupportedSpreadsheetDocumentSettings {
         attribute: String,
@@ -2659,10 +2688,20 @@ fn verified_form_choice_parameters_policy_uncached() -> Result<WriterPolicy, For
     }
 }
 
+impl FormChildItem {
+    fn validate_password_mode(&self) -> Result<(), FormSchemaWriteError> {
+        if let Some(code) = &self.invalid_label_password_mode {
+            return Err(FormSchemaWriteError::UnknownLabelPasswordMode { code: code.clone() });
+        }
+        Ok(())
+    }
+}
+
 fn validate_form_choice_list_writer_rules(
     items: &[FormChildItem],
 ) -> Result<(), FormSchemaWriteError> {
     fn visit(item: &FormChildItem) -> Result<(), FormSchemaWriteError> {
+        item.validate_password_mode()?;
         validate_canonical_form_choice_list(&item.choice_list)?;
         if let Some(cluster) = &item.choice_parameter_cluster {
             match cluster.links() {
@@ -2695,6 +2734,7 @@ fn validate_form_writer_policy_availability(
     items: &[FormChildItem],
 ) -> Result<(), FormSchemaWriteError> {
     fn visit(item: &FormChildItem) -> Result<(), FormSchemaWriteError> {
+        item.validate_password_mode()?;
         if !matches!(&item.choice_list, CanonicalFormChoiceList::Absent) {
             verified_form_choice_list_policy().map(|_| ())?;
         }
@@ -4792,6 +4832,7 @@ fn extract_form_body_attributes_with_dcs_type_index(
     object_ref_index: Option<&FormObjectRefIndex<'_>>,
     foreign_types: Option<&BTreeSet<String>>,
     extension_export: bool,
+    xml_2_22: bool,
 ) -> Vec<FormAttribute> {
     let Some(raw) = form_body_attribute_records(trailing) else {
         return Vec::new();
@@ -4808,6 +4849,7 @@ fn extract_form_body_attributes_with_dcs_type_index(
                 object_ref_index,
                 foreign_types,
                 extension_export,
+                xml_2_22,
             )
         })
         .collect()
@@ -4955,6 +4997,7 @@ pub(super) fn parse_form_attribute(
         None,
         None,
         false,
+        false,
     )
 }
 
@@ -4973,6 +5016,7 @@ pub(super) fn parse_form_attribute_with_declarations(
         Some(declarations),
         None,
         None,
+        false,
         false,
     )
 }
@@ -5045,6 +5089,7 @@ fn parse_form_attribute_with_dcs_type_index(
     object_ref_index: Option<&FormObjectRefIndex<'_>>,
     foreign_types: Option<&BTreeSet<String>>,
     extension_export: bool,
+    xml_2_22: bool,
 ) -> Option<FormAttribute> {
     let RawFormAttributeView {
         fields,
@@ -5145,11 +5190,22 @@ fn parse_form_attribute_with_dcs_type_index(
     });
     let settings = settings.map(normalize_form_dynamic_list_settings);
     let spreadsheet_document_settings = settings_bag.and_then(|field| {
-        parse_form_spreadsheet_document_settings(field, &value_types, object_refs)
+        parse_form_spreadsheet_document_settings_for_layout(
+            field,
+            &value_types,
+            object_refs,
+            xml_2_22,
+        )
     });
+    let mut gantt_error = None;
     let design_time_settings = settings_bag.and_then(|field| {
         parse_form_chart_settings_xml(field, &value_types, object_refs, 3)
-            .or_else(|| parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, 3))
+            .or_else(|| {
+                parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, xml_2_22)
+                    .map_err(|error| gantt_error = Some(error))
+                    .ok()
+                    .flatten()
+            })
             .or_else(|| parse_form_flowchart_settings_xml(field, &value_types, object_refs, 3))
             .or_else(|| parse_form_planner_settings_xml(field, &value_types, object_refs, 3))
     });
@@ -5185,7 +5241,7 @@ fn parse_form_attribute_with_dcs_type_index(
                 raw_sha256: format!("{:x}", Sha256::digest(raw.as_bytes())),
             };
             Some(FormDesignTimeSettings::UnsupportedChart {
-                reason,
+                reason: gantt_error.unwrap_or_else(|| reason.to_owned()),
                 diagnostic: Box::new(diagnostic),
             })
         }
@@ -9973,6 +10029,15 @@ pub fn parse_form_spreadsheet_document_settings(
     value_types: &[ConstantValueType],
     object_refs: &BTreeMap<String, String>,
 ) -> Option<FormSpreadsheetDocumentSettings> {
+    parse_form_spreadsheet_document_settings_for_layout(field, value_types, object_refs, false)
+}
+
+fn parse_form_spreadsheet_document_settings_for_layout(
+    field: &str,
+    value_types: &[ConstantValueType],
+    object_refs: &BTreeMap<String, String>,
+    xml_2_22: bool,
+) -> Option<FormSpreadsheetDocumentSettings> {
     let is_spreadsheet_document = value_types.iter().any(|value_type| {
         matches!(
             value_type,
@@ -10007,6 +10072,11 @@ pub fn parse_form_spreadsheet_document_settings(
     // standalone decoder intact and apply the distinction at this contextual
     // boundary.
     spreadsheet.group_header_colors = [None, None, None, None];
+    // 8.5.4.2145 exports intervalEditStep for template drawings in XML 2.22.
+    // Embedded spreadsheets use the same drawing record. This host was not measured.
+    if xml_2_22 {
+        ibcmd_moxel::apply_gantt_xml_2_22(&mut spreadsheet);
+    }
     let document_xml = match format_moxel_spreadsheet_xml(&spreadsheet) {
         Ok(document_xml) => document_xml,
         Err(diagnostic) => {
@@ -10022,7 +10092,7 @@ fn validate_form_embedded_settings(attribute: &FormAttribute) -> Result<(), Form
     {
         return Err(FormSchemaWriteError::UnsupportedChartSettings {
             attribute: attribute.name.clone(),
-            reason,
+            reason: reason.clone(),
         });
     }
     if let Some(FormSpreadsheetDocumentSettings::Unsupported { diagnostic }) =
@@ -12138,6 +12208,8 @@ struct FormAttributeColumnKey {
 
 #[derive(Default)]
 pub(super) struct FormOwnerScopedBindingIndexes {
+    // The main tree and command bar share the first failure for this form.
+    unresolved_reference_member: Option<Arc<std::sync::OnceLock<String>>>,
     reused_references: Option<Arc<crate::form_ref_index::ReusedReferences>>,
     attribute_columns: BTreeMap<FormAttributeColumnKey, Option<String>>,
     /// Attribute ids whose declared type is exactly the built-in value list.
@@ -12248,8 +12320,21 @@ pub(super) struct FormOwnerScopedBindingIndexes {
 }
 
 impl FormOwnerScopedBindingIndexes {
+    fn track_reference_members(&mut self, revision: Option<MdHeaderRevision>) {
+        self.unresolved_reference_member =
+            (revision == Some(MdHeaderRevision::V4)).then(Arc::default);
+    }
+
+    fn reference_member_error(&self) -> Option<FormSchemaWriteError> {
+        let item_id = self.unresolved_reference_member.as_ref()?.get()?;
+        Some(FormSchemaWriteError::UnresolvedReferenceMember {
+            item_id: item_id.clone(),
+        })
+    }
+
     fn command_bar_bindings(&self) -> Self {
         Self {
+            unresolved_reference_member: self.unresolved_reference_member.clone(),
             // In Object.Link.Member, the declared type of Link selects the
             // owner when several metadata members share the final UUID.
             metadata_field_types: Arc::clone(&self.metadata_field_types),
@@ -16037,7 +16122,7 @@ fn parse_form_child_item_with_metadata_owners(
         } else if tag == "PictureDecoration" {
             fields
                 .get(14)
-                .and_then(|field| parse_form_label_field_text_color(field, object_refs))
+                .and_then(|field| parse_form_control_color(field, object_refs))
         } else {
             None
         },
@@ -16961,7 +17046,7 @@ fn parse_form_child_item_with_metadata_owners(
         password_mode: if tag == "LabelField" {
             label_field_options
                 .as_ref()
-                .and_then(|options| options.password_mode)
+                .and_then(|options| options.password_mode.as_ref().ok().copied().flatten())
         } else if tag == "InputField" && form_input_field_layout_is_extended(fields) {
             parse_form_input_field_password_mode(input_field_extended_options.as_deref())
         } else {
@@ -17537,6 +17622,9 @@ fn parse_form_child_item_with_metadata_owners(
                 FormFieldSchema::allow_multiple_values_duplicates_from_bag(&members)
             },
         ),
+        invalid_label_password_mode: label_field_options
+            .as_ref()
+            .and_then(|options| options.password_mode.as_ref().err().cloned()),
     };
     if conditional_group_schema.is_some() {
         sanitize_form_conditional_group_descendants(&mut item.child_items);
@@ -17910,7 +17998,7 @@ pub(super) struct FormLabelFieldOptions {
     pub(super) font_xml: Option<String>,
     pub(super) text_color: Option<String>,
     pub(super) mark_negatives: Option<bool>,
-    pub(super) password_mode: Option<bool>,
+    pub(super) password_mode: Result<Option<bool>, String>,
     pub(super) hyperlink_style: bool,
 }
 
@@ -18020,14 +18108,19 @@ pub(super) fn parse_form_label_field_options(
             .and_then(|field| parse_form_font_tuple_xml(field, object_refs)),
         text_color: options
             .get(LabelFieldSlot::TextColor.index())
-            .and_then(|field| parse_form_label_field_text_color(field, object_refs)),
-        password_mode: match options
+            .and_then(|field| parse_form_control_color(field, object_refs)),
+        password_mode: options
             .get(LabelFieldSlot::PasswordMode.index())
-            .map(|field| field.trim())
-        {
-            Some("0") => Some(false),
-            _ => None,
-        },
+            .and_then(|raw| {
+                let code = raw.trim();
+                match ibcmd_format_schema::form::TRI_STATE_VALUES.from_brace(code) {
+                    Some(entry) => entry
+                        .xml
+                        .map(|value| value.parse::<bool>().map_err(|_| code.to_owned())),
+                    None => Some(Err(code.to_owned())),
+                }
+            })
+            .transpose(),
         mark_negatives: parse_form_option_mark_negatives(
             &options,
             LabelFieldSlot::MarkNegatives.index(),
@@ -18058,34 +18151,6 @@ fn parse_form_label_field_stretch(options: &[&str], slot: LabelFieldSlot) -> Opt
     match options.get(slot.index()).map(|field| field.trim()) {
         Some("0") => Some(false),
         Some("1") => Some(true),
-        _ => None,
-    }
-}
-
-pub(super) fn parse_form_label_field_text_color(
-    field: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
-    if let Some(name) = layout_8_5_1::palette_color_8_5_1(field) {
-        return Some(name.to_owned());
-    }
-    let fields = split_1c_braced_fields(field.trim(), 0)?;
-    if fields.first().map(|value| value.trim()) != Some("3") {
-        return None;
-    }
-    match fields.get(1).map(|value| value.trim()) {
-        Some("3") => {
-            if let Some(reference) = parse_moxel_style_ref_slot(field, object_refs).flatten() {
-                return Some(reference);
-            }
-            parse_form_object_reference(fields.get(2)?.trim(), object_refs).map(|reference| {
-                reference
-                    .strip_prefix("StyleItem.")
-                    .map(|name| format!("style:{name}"))
-                    .unwrap_or(reference)
-            })
-        }
-        Some("2") | Some("0") => parse_moxel_style_ref_slot(field, object_refs).flatten(),
         _ => None,
     }
 }
@@ -23954,7 +24019,7 @@ pub(super) fn parse_form_child_item_extended_tooltip(
         };
         tooltip.text_color = nested
             .get(schema.text_color_slot())
-            .and_then(|field| parse_form_label_field_text_color(field, object_refs));
+            .and_then(|field| parse_form_control_color(field, object_refs));
         tooltip.font_xml = nested
             .get(schema.font_slot())
             .and_then(|field| parse_form_font_tuple_xml(field, object_refs));
@@ -24910,25 +24975,10 @@ pub(super) fn parse_form_child_item_event_pair(
 /// The event identifiers of a form item, read against whether the item is in
 /// a position to name them at all.
 ///
-/// A table's row-editing events belong to the extension its *data* brings, so a
-/// table that declares no data path cannot name one and the platform writes the
-/// identifier itself. Census of every `<Events>` block in the eight stand
-/// corpora: 12 731 `Table` elements declare a `<DataPath>` and not one of them
-/// carries a raw identifier; the five that declare none -- ERP УХ 3.2.12.6
-/// `Documents/УстановкаСоответствийМеждуВидамиБюджетов` (`СтатьиБюджетаПриемник`,
-/// five events), `Documents/ОтзывАккредитации` (`ОбщиеТребования`,
-/// `НоменклатураПоставщика`), `Documents/КонсолидационныеПоправки`
-/// (`ИзменениеЧистыхАктивов`, `Элиминация`) -- write all ten of their events as
-/// raw identifiers and name none. The same names the platform declines there
-/// (`OnStartEdit`, `BeforeEditEnd`, `BeforeRowChange`, `BeforeAddRow`,
-/// `BeforeDeleteRow`, `AfterDeleteRow`, `OnEditEnd`) it spells freely on the
-/// tables that do declare a data path, so it is the data path and not the name
-/// that decides.
-///
-/// Every other item kind names its events with no data path at all --
-/// `LabelDecoration` 13 801 times, `Pages` 654, `PictureDecoration` 641,
-/// `ExtendedTooltip` 256 -- so the rule belongs to the table and is stated by
-/// the caller rather than guessed here.
+/// Row-editing events require a table data extension. Without a data path
+/// the platform keeps their UUIDs, but still names the control's OnChange
+/// (8.5.1.1529, corpus-unbound-table-events). Other item kinds use the
+/// ordinary event mapping regardless of their data path.
 pub(super) fn parse_form_child_item_event_identifier(
     field: &str,
     names_events: bool,
@@ -24939,6 +24989,11 @@ pub(super) fn parse_form_child_item_event_identifier(
         .unwrap_or_else(|| field.to_string());
     let identifier = identifier.trim();
     if !names_events && is_uuid_text(identifier) {
+        if identifier
+            .eq_ignore_ascii_case(ibcmd_format_schema::form_events::FIELD_ON_CHANGE_EVENT_UUID)
+        {
+            return Some("OnChange".to_string());
+        }
         return Some(identifier.to_string());
     }
     if let Some(name) =
@@ -25098,6 +25153,15 @@ pub(super) fn parse_form_child_item_data_path(
         );
         if !matches!(chain, FormOwnerScopedDataPath::Unknown) {
             return chain;
+        }
+        // A standard member belongs to the reference reached by the
+        // preceding UUID. Its marker alone cannot identify a field. Stop
+        // before the table, item-name and footer fallbacks can reuse it.
+        if let Some(failure) = &owner_scoped_bindings.unresolved_reference_member
+            && is_reference_standard_member_chain(field)
+        {
+            failure.get_or_init(|| id.to_owned());
+            return FormOwnerScopedDataPath::Ambiguous;
         }
         let scoped = if strict_field_data_path {
             FormOwnerScopedDataPath::from_option(resolve_form_strict_field_model_data_path(
@@ -26093,6 +26157,23 @@ fn resolve_form_dynamic_list_chain_data_path(
         Default::default()
     };
     FormOwnerScopedDataPath::Resolved(format!("{marker}{}.{}", attribute.name, field_name))
+}
+
+fn is_reference_standard_member_chain(field: &str) -> bool {
+    let Some(segments) = parse_form_bound_chain_segments(field) else {
+        return false;
+    };
+    let [root, .., reference, member] = segments.as_slice() else {
+        return false;
+    };
+    matches!(
+        (root.as_slice(), reference.as_slice(), member.as_slice()),
+        ([attribute], [marker, uuid], [standard])
+            if parse_form_chain_numeric_id(attribute).is_some()
+                && marker.trim().parse::<i64>().is_ok()
+                && parse_non_zero_uuid(uuid.trim()).is_some()
+                && standard.trim().parse::<i64>().is_ok_and(|id| id < 0)
+    )
 }
 
 /// Splits a bound slot `{K,s1,…,sK}` into its `K` segments, each already split
@@ -32188,18 +32269,6 @@ pub(super) fn form_information_register_open_by_value_reference(reference: &str)
         "{}.{}.StandardCommand.OpenByValue.{}",
         parts[0], parts[1], parts[3]
     ))
-}
-
-pub(super) fn parse_form_object_reference(
-    field: &str,
-    object_refs: &BTreeMap<String, String>,
-) -> Option<String> {
-    let fields = split_1c_braced_fields(field.trim(), 0)?;
-    if fields.first().map(|value| value.trim()) != Some("0") {
-        return None;
-    }
-    let uuid = parse_non_zero_uuid(fields.get(1)?.trim())?;
-    object_refs.get(&uuid).cloned()
 }
 
 /// The `<CommandGroup>` a command-interface item names, or `None` when the
@@ -40313,20 +40382,34 @@ fn parse_form_gantt_chart_settings_xml(
     field: &str,
     value_types: &[ConstantValueType],
     object_refs: &BTreeMap<String, String>,
-    indent: usize,
-) -> Option<String> {
+    xml_2_22: bool,
+) -> Result<Option<String>, String> {
     let is_gantt = matches!(
         value_types,
         [ConstantValueType::Reference { reference }] if reference == FORM_GANTT_CHART_TYPE_REFERENCE
     );
     if !is_gantt {
-        return None;
+        return Ok(None);
     }
     // A chart stored in the 8.5 colour and font tuples (one 8.3.27 corpus
     // holds 21 such forms) reads through the same down-conversion the
     // business-process flowchart uses.
     let converted = layout_8_5_1::down_convert_primitives_8_5_1_text(field).ok();
     let field = converted.as_deref().unwrap_or(field);
+    let Some(wrapper) = form_gantt_wrapper(field) else {
+        return Ok(None);
+    };
+    let tail = ibcmd_schema::gantt::GanttTail::read(&wrapper)?;
+    Ok(format_form_gantt_chart_settings_xml(
+        &wrapper,
+        object_refs,
+        3,
+        tail,
+        xml_2_22,
+    ))
+}
+
+fn form_gantt_wrapper(field: &str) -> Option<Vec<&str>> {
     let outer = split_1c_braced_fields(field.trim(), 0)?;
     if outer.len() != 4
         || outer.first()?.trim() != "0"
@@ -40345,8 +40428,14 @@ fn parse_form_gantt_chart_settings_xml(
     {
         return None;
     }
-    let wrapper = split_1c_braced_fields(holder.get(2)?.trim(), 0)?;
-    format_form_gantt_chart_settings_xml(&wrapper, object_refs, indent)
+    let mut wrapper = split_1c_braced_fields(holder.get(2)?.trim(), 0)?;
+    // Revisions 18 and 19 share members 0..=30. The one revision 18 record
+    // exports textPlacement as Auto, as do the eighteen revision 19 records
+    // with member 31 set to zero. All eight revision 17 records end at
+    // member 26. The platform supplies the same defaults for 27..=30 as
+    // in the longer records, with showPointsText and showData both Auto.
+    ibcmd_schema::gantt::expand_revision_17(&mut wrapper, "1");
+    Some(wrapper)
 }
 
 /// The `<Settings xsi:type="d4p1:Chart">` block this exporter writes for a
@@ -40371,18 +40460,23 @@ pub fn render_form_chart_settings_value_with_refs(
 
 /// The Gantt chart's counterpart to `render_form_chart_settings_value`.
 pub fn render_form_gantt_chart_settings_value(field: &str) -> Option<String> {
-    render_form_gantt_chart_settings_value_with_refs(field, &BTreeMap::new())
+    render_form_gantt_chart_settings_for_layout(field, false)
 }
 
-/// Render with the style items resolved by the form writer.
-pub fn render_form_gantt_chart_settings_value_with_refs(
+pub fn render_form_gantt_chart_settings_for_layout(field: &str, xml_2_22: bool) -> Option<String> {
+    render_form_gantt_chart_settings_with_refs(field, xml_2_22, &BTreeMap::new())
+}
+
+/// Render the source dialect with the style items resolved by the form writer.
+pub fn render_form_gantt_chart_settings_with_refs(
     field: &str,
+    xml_2_22: bool,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
     let value_types = [ConstantValueType::Reference {
         reference: FORM_GANTT_CHART_TYPE_REFERENCE.to_string(),
     }];
-    parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, 3)
+    parse_form_gantt_chart_settings_xml(field, &value_types, object_refs, xml_2_22).ok()?
 }
 
 /// The `{0,{3,0,1,0,<value>,<contentCacheItem>,<autoText>,0}}` record the
@@ -40630,40 +40724,12 @@ fn format_form_gantt_chart_settings_xml(
     wrapper: &[&str],
     object_refs: &BTreeMap<String, String>,
     indent: usize,
+    tail: ibcmd_schema::gantt::GanttTail,
+    xml_2_22: bool,
 ) -> Option<String> {
     let tab = "\t".repeat(indent);
     let child = indent + 1;
     let child_tab = "\t".repeat(child);
-    // The wrapper's own revision. `19` carries two trailing members `18` does
-    // not: ERP УХ `Reports/ИсполнениеСтадийМеропритияДиаграммаГанта/Forms/
-    // ФормаОтчета` is the corpus's one revision-`18` record, and it publishes
-    // `<d4p1:textPlacement>Auto</d4p1:textPlacement>` -- what the eighteen
-    // revision-`19` records publish when their member 31 stores `0`. Members
-    // 0..=30 line up slot for slot in both revisions.
-    // Revision `17` stops four members short of `18`: ERP 2.5 carries it on
-    // all eight of its Gantt attributes (e.g. `Reports/
-    // ДиаграммаПроизводстваЗаказа/Forms/ФормаОтчета`), members 0..=26 line
-    // up with `18` slot for slot, and the platform publishes for the missing
-    // 27..=30 exactly what the `18`/`19` records publish for their fixed
-    // `{0,0,0}`, `0`, `0`, `1` -- `showPointsText` and `showData` `Auto`.
-    let padded;
-    let wrapper = if wrapper.first()?.trim() == "17" && wrapper.len() == 27 {
-        let mut members = wrapper.to_vec();
-        members[0] = "18";
-        members.extend(["{0,0,0}", "0", "0", "1"]);
-        padded = members;
-        padded.as_slice()
-    } else {
-        wrapper
-    };
-    let member_count = match wrapper.first()?.trim() {
-        "18" => 31usize,
-        "19" => 33,
-        _ => return None,
-    };
-    if wrapper.len() != member_count {
-        return None;
-    }
     let chart_triple = split_1c_braced_fields(wrapper.get(1)?.trim(), 0)?;
     if chart_triple.len() != 3
         || chart_triple.first()?.trim() != "0"
@@ -40672,8 +40738,8 @@ fn format_form_gantt_chart_settings_xml(
         return None;
     }
     let data = split_1c_braced_fields(chart_triple.get(2)?.trim(), 0)?;
-    // Members 4, 5 and 24 hold `0`, member 30 holds `1`, and members 27 and 32
-    // hold their own fixed tuples on all 19 records; nothing in the corpus ties
+    // Members 4, 5 and 24 hold `0`, member 30 holds `1`, and member 27
+    // holds its own fixed tuple on all 19 records; nothing in the corpus ties
     // any of them to published content.
     if wrapper.get(4)?.trim() != "0"
         || wrapper.get(5)?.trim() != "0"
@@ -40795,23 +40861,11 @@ fn format_form_gantt_chart_settings_xml(
         "showData",
         form_chart_code(wrapper.get(29)?, &[("0", "Auto")])?
     );
-    // Members 31 and 32 exist only in revision 19; `textPlacement` reads `Auto`
-    // where the record carries no member at all. `0` on the 17 revision-`19`
-    // records the platform writes `Auto` for, `1` on the one it writes `Cut`
-    // for (ERP УХ `DataProcessors/ДиспетчированиеПроизводства/Forms/
-    // ДиспетчированиеПроизводства`).
-    let text_placement = if member_count > 31 {
-        if wrapper.get(32)?.trim() != "0" {
-            return None;
-        }
-        form_chart_code(wrapper.get(31)?, &[("0", "Auto"), ("1", "Cut")])?
-    } else {
-        "Auto"
-    };
-    scalar!("textPlacement", text_placement);
-    // `Auto` on all 19; the slot the spreadsheet-document Gantt chart reads it
-    // from is member 27's tuple, which holds one value over the whole corpus.
-    scalar!("intervalTextRepresentation", "Auto");
+    scalar!("textPlacement", tail.placement);
+    scalar!("intervalTextRepresentation", tail.text);
+    if xml_2_22 {
+        scalar!(ibcmd_schema::gantt::EDIT_STEP_ELEMENT, tail.step);
+    }
     xml.push_str(&format!("{tab}</Settings>\r\n"));
     Some(xml)
 }

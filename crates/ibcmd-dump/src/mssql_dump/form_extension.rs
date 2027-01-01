@@ -143,6 +143,7 @@ pub(super) fn form_adoption(
                 facts,
                 object_refs,
                 Some(&base_adoption),
+                source_version,
             )?
             .0
         }

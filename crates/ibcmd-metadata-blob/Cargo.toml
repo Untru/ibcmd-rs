@@ -28,6 +28,7 @@ ibcmd-module-blob = { path = "../ibcmd-module-blob" }
 # The brace model of a configuration row.
 ibcmd-restructure = { path = "../ibcmd-restructure" }
 ibcmd-schema = { path = "../ibcmd-schema" }
+ibcmd-xml = { path = "../ibcmd-xml" }
 quick-xml = "0.38"
 # The packers' reports, which the root prints.
 serde = { version = "1.0", features = ["derive"] }

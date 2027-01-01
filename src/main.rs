@@ -849,6 +849,9 @@ fn run(
         }
         Commands::ExtensionFirstInstallCheck(args) => {
             let report = ibcmd_rs::dropin::extension_first_install::check(&args)?;
+            for warning in &report.warnings {
+                eprintln!("{warning}");
+            }
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::MssqlDumpExtension(mut args) => {

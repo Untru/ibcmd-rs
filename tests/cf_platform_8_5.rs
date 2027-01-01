@@ -312,8 +312,7 @@ fn form_child_items_title_location_and_table_mark_required_complete_round_trip_8
     let tree = scratch.join("base-tree");
     export_v85(&common::fixture(CASE).join("input.cf"), &tree);
 
-    // Promote the synthetic 2.21 tree to native 8.5.1 compatibility so forms compile
-    // in the native rev-59 / rev-73 8.5.1 layout (matching issue #905).
+    // Keep the compatibility setting of the original issue #905 case.
     let cfg_path = tree.join("Configuration.xml");
     let cfg = fs::read_to_string(&cfg_path)
         .unwrap()
@@ -576,6 +575,85 @@ fn form_child_items_title_location_and_table_mark_required_complete_round_trip_8
         fs::read_to_string(loaded_export.join(form_rel)).unwrap(),
         edited_form
     );
+}
+
+#[test]
+fn form_222_bootstrap_exports_the_stored_group_in_each_dialect() {
+    let scratch = Scratch::new("form-222");
+    let tree = scratch.join("source");
+    let archive = scratch.join("built.cf");
+    let export = |input: &Path, output: &Path, platform: &str| {
+        ok(&ibcmd_rs(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            input.as_os_str(),
+            output.as_os_str(),
+            "--platform".as_ref(),
+            platform.as_ref(),
+        ]))
+    };
+    export(&common::fixture(CASE).join("input.cf"), &tree, "8.5.4");
+    // The 8.3.27 reader projects a V76 root at compatibility 8.3.27
+    // with Taxi (3, 3). The home-page fixture uses (2, 2).
+    let configuration = tree.join("Configuration.xml");
+    let xml = fs::read_to_string(&configuration).unwrap();
+    let original = "<InterfaceCompatibilityMode>TaxiEnableVersion8_2</InterfaceCompatibilityMode>";
+    let taxi = "<InterfaceCompatibilityMode>Taxi</InterfaceCompatibilityMode>";
+    assert!(xml.contains(original));
+    fs::write(configuration, xml.replace(original, taxi)).unwrap();
+
+    let relative = "CommonForms/ФормаСлева/Ext/Form.xml";
+    let group = "<Group>AutoScreenTypeSensitive</Group>";
+    fs::write(
+        tree.join(relative),
+        format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22">
+            {group}<AutoCommandBar name="Bar" id="-1"/>
+            <ChildItems><UsualGroup name="Section" id="1">
+            <Group>HorizontalIfPossible</Group>
+            <ControlRepresentation>Button</ControlRepresentation>
+            <Representation>WeakSeparation</Representation>
+            <ExtendedTooltip name="Tip" id="2"/>
+            </UsualGroup></ChildItems><Attributes/></Form>"#
+        ),
+    )
+    .unwrap();
+    ok(&ibcmd_rs(&[
+        "cf".as_ref(),
+        "bootstrap".as_ref(),
+        "--base-free".as_ref(),
+        "--platform=8.5.4".as_ref(),
+        tree.as_os_str(),
+        archive.as_os_str(),
+    ]));
+    for (platform, version) in [
+        ("8.5.4", "2.22"),
+        ("8.5.1.1150", "2.21"),
+        ("8.3.27.2214", "2.20"),
+    ] {
+        let output = scratch.join(version);
+        assert_eq!(
+            export(&archive, &output, platform)["source_version"],
+            version
+        );
+        let configuration = fs::read_to_string(output.join("Configuration.xml")).unwrap();
+        assert!(configuration.contains(taxi), "{version}");
+        let xml = fs::read_to_string(output.join(relative)).unwrap();
+        assert!(xml.contains(&format!(r#"version="{version}""#)), "{xml}");
+        for property in [
+            group,
+            "<Group>HorizontalIfPossible</Group>",
+            "<ControlRepresentation>Button</ControlRepresentation>",
+            "<Representation>WeakSeparation</Representation>",
+        ] {
+            assert_eq!(xml.contains(property), version != "2.20", "{xml}");
+        }
+        assert_eq!(
+            xml.contains("<ControlRepresentation>Picture</ControlRepresentation>"),
+            version == "2.20",
+            "{xml}"
+        );
+    }
 }
 
 #[test]

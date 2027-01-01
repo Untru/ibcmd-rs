@@ -166,9 +166,9 @@ impl Plan {
             let rows = self.rows.as_ref().ok_or_else(|| anyhow!("unresolved references; confirm dependencies and repeat preflight before importing"))?;
             self.source.require_unchanged()?;
             let session = open_session(&current, self.read_control.as_ref(), guard)?;
-            if session.require_main_config()? != self.storage
-                || session.snapshot()? != self.snapshot
-            {
+            let storage = session.configuration_storage()?;
+            storage.require_classic_operation("Частичная загрузка файлов")?;
+            if storage != self.storage || session.snapshot()? != self.snapshot {
                 bail!("file database changed since import preflight; nothing written");
             }
             session.require_config_write(rows)?;
@@ -316,8 +316,9 @@ fn prepare_locked(
     };
     let target = fs::canonicalize(ibcmd_filedb::data_file(target)).context("file import target")?;
     let mut session = open_session(&target, read_control.as_ref(), guard)?;
-    let storage = session.require_main_config()?;
+    let storage = session.configuration_storage()?;
     let warning = crate::file_infobase::stage_warning(storage, Some(platform))?;
+    storage.require_classic_operation("Частичная загрузка файлов")?;
     let snapshot = session.snapshot()?;
     let config = session.config_rows("CONFIG")?;
     let saved = session.config_rows("CONFIGSAVE")?;

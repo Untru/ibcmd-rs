@@ -295,11 +295,36 @@ pub fn ordinary_active_inventory(rows: &[StoredRow]) -> Result<BTreeSet<String>>
         .collect())
 }
 
-/// File publication is bound to the entire locked descriptor and uses the
-/// verified page-preserving writer for only the CONFIGSAVE relation.
+/// Reset one classic stage or one generation reference under the same
+/// descriptor, schema and physical snapshot guards.
 pub fn file(path: &Path) -> Result<usize> {
     use ibcmd_filedb::Mutation;
     let mut session = ibcmd_filedb::open_for_write(path)?;
+    if session.configuration_storage()? == ibcmd_filedb::ConfigStorage::Objects {
+        let identity = session.snapshot()?;
+        let reset = session.object_reset().context(
+            "Не удалось проверить подготовленную конфигурацию в хранилище 8.5.4. Используйте штатный ibcmd.",
+        )?;
+        if !matches!(reset, ibcmd_filedb::ObjectReset::Classic) {
+            let source = snapshot::file::read_services(
+                &mut session,
+                ibcmd_filedb::ConfigStorage::Objects,
+                identity,
+                Vec::new(),
+                Vec::new(),
+            )?;
+            require_ordinary_stage_context(&source.configuration)?;
+            let ibcmd_filedb::ObjectReset::Prepared(refs) = reset else {
+                return Ok(0);
+            };
+            session.mutate_at_snapshot_guarded(
+                source.source_identity(),
+                &[refs.mutation()],
+                reset_check,
+            )?;
+            return Ok(1);
+        }
+    }
     let source = snapshot::file::read_physical(&mut session)
         .context("reset refuses incomplete or inconsistent File preimage")?;
     let count = admit(&source.configuration)?;
@@ -311,13 +336,14 @@ pub fn file(path: &Path) -> Result<usize> {
                 table: "CONFIGSAVE",
                 rows: &[],
             }],
-            |_| {
-                crate::cancel::check()
-                    .map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
-            },
+            reset_check,
         )?;
     }
     Ok(count)
+}
+
+fn reset_check(_: &std::fs::Metadata) -> ibcmd_filedb::Result<()> {
+    crate::cancel::check().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
 }
 
 /// Verify a retained SQL snapshot without cloning arbitrary application rows.

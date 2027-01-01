@@ -277,6 +277,11 @@ fn native_reference_field(
     }
 }
 
+fn configuration_right_222(uuid: &str) -> Option<&'static str> {
+    ibcmd_1c_vocab::role_right_name(uuid)
+        .filter(|name| ibcmd_schema::configuration_rights::CONFIGURATION_RIGHTS_222.contains(name))
+}
+
 fn native_rights(rights: &[RoleRightModel]) -> Result<NativeValue, RightsCodecError> {
     let restricted = rights
         .iter()
@@ -290,8 +295,14 @@ fn native_rights(rights: &[RoleRightModel]) -> Result<NativeValue, RightsCodecEr
         values.push(token(rights.len().to_string()));
     }
     for right in rights {
-        values.push(token(right.uuid.to_string()));
-        values.push(token(if right.value { "1" } else { "0" }));
+        let uuid = right.uuid.to_string();
+        let code = if !right.value && configuration_right_222(&uuid).is_some() {
+            Layout::UNSET
+        } else {
+            Layout::flag(right.value)
+        };
+        values.push(token(uuid));
+        values.push(token(code));
     }
     if restricted != 0 {
         values.push(token(restricted.to_string()));
@@ -493,7 +504,16 @@ fn validate_rights_table(value: &NativeValue, plain_export: bool) -> Result<(), 
     }
     let mut right_ids = BTreeSet::new();
     for pair in fields[pair_start..pairs_end].chunks_exact(2) {
-        let uuid = required_token(&pair[0], "Role right UUID")?;
+        let [id, value] = pair else { unreachable!() };
+        let uuid = required_token(id, "Role right UUID")?;
+        if let Some(name) = configuration_right_222(uuid) {
+            let code = required_token(value, "Role right value")?;
+            if !matches!(code, Layout::ONE | Layout::UNSET) {
+                return Err(RightsCodecError::Native(format!(
+                    "unknown {name} value {code}"
+                )));
+            }
+        }
         let uuid =
             ObjectUuid::parse(uuid).map_err(|_| RightsCodecError::InvalidUuid(uuid.to_owned()))?;
         if !right_ids.insert(uuid) {
@@ -501,7 +521,7 @@ fn validate_rights_table(value: &NativeValue, plain_export: bool) -> Result<(), 
                 "Role right UUID is duplicated within an object",
             ));
         }
-        parse_role_bool(&pair[1], plain_export)?;
+        parse_role_bool(value, plain_export)?;
     }
     if let Some(index) = restrictions_index {
         let restriction_count = parse_count(fields.get(index), "Role restriction count")?;
@@ -690,6 +710,21 @@ mod tests {
 
     const MINIMAL: &[u8] = b"\xef\xbb\xbf{10,\r\n{0},\r\n{0},4294967295,1,0,4294967295}";
     const ONE_OBJECT: &[u8] = b"\xef\xbb\xbf{10,\r\n{1,\r\n{\r\n{1,78db0888-c681-48f2-8166-b202aace5148,0,0},\r\n{0,aa6448f2-be0f-42ea-ba26-1af7f52b5b65,1}\r\n}\r\n},\r\n{0},4294967295,1,0,4294967295}";
+
+    #[test]
+    fn configuration_222_pairs_reject_unknown_codes() {
+        let uuid = ibcmd_1c_vocab::role_right_uuid("UsersRead").unwrap();
+        for code in ["0", "2", "17"] {
+            let table = inline_list(vec![token(Layout::ZERO), token(uuid), token(code)]);
+            let error = validate_rights_table(&table, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("UsersRead") && error.contains(code),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn plain_marker_is_export_only_and_rejects_unproven_layouts() {

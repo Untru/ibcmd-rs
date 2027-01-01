@@ -188,6 +188,13 @@ fn compare_source_files(
             // not evidence for an extension. Keep the strict structural
             // XML comparison, but do not infer its ordinary-only rewrites.
             ibcmd_xml::equal_ignoring_source_formatting(&rendered_bytes, &source_bytes)
+                || crate::extension::build::projected_handlers_match(
+                    copy,
+                    &relative.replace('\\', "/"),
+                    &source_bytes,
+                    |xml| ibcmd_xml::equal_ignoring_source_formatting(&rendered_bytes, xml),
+                    &mut warnings,
+                )
                 || (path.ends_with("Ext/Template.xml")
                     && ibcmd_xml::source_defaults::spreadsheet_font_scale_equal(
                         &source_bytes,
@@ -332,7 +339,7 @@ fn build_cfe(
     require_disjoint(&source.root, &destination)?;
     absent(&destination)?;
     let _engine = ibcmd_cancel::engine();
-    let (rows, version, files, identical) =
+    let (rows, version, files, identical, warnings) =
         with_private_payload(request.common.temp.as_deref(), |scratch| {
             let copy = scratch.join("source");
             source.copy(&copy)?;
@@ -411,9 +418,9 @@ fn build_cfe(
                 !actual.contains_key(Path::new("ConfigDumpInfo.xml")),
                 "standalone CFE readback emitted database inventory"
             );
-            let (files, identical, _) =
+            let (files, identical, warnings) =
                 compare_source_files(&copy, &rendered, expected, actual, "CFE")?;
-            Ok((archive.rows, version, files, identical))
+            Ok((archive.rows, version, files, identical, warnings))
         })?;
     let mut custody = BoundSourceOutput {
         output: custody,
@@ -442,7 +449,7 @@ fn build_cfe(
         elements: receipt.elements,
         bytes_written: receipt.bytes_written,
         cleanup_warning,
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -621,6 +628,56 @@ pub(super) fn run(request: ImportOutRequest) -> i32 {
 mod tests {
     use super::*;
     use crate::test_scratch::TestScratch;
+
+    #[test]
+    fn cfe_readback_uses_descriptor_slots_and_checks_the_whole_form() -> Result<()> {
+        let _engine = ibcmd_cancel::engine();
+        let scratch = TestScratch::new("cfe-handler-slots");
+        let copy = scratch.join("source");
+        let rendered = scratch.join("rendered");
+        let path = "CommonForms/Example/Ext/Form.xml";
+        for root in [&copy, &rendered] {
+            fs::create_dir_all(root.join("CommonForms/Example/Ext"))?;
+            fs::write(
+                root.join("CommonForms/Example.xml"),
+                r#"<MetaDataObject version="2.22"><CommonForm><Properties><ObjectBelonging>Adopted</ObjectBelonging></Properties></CommonForm></MetaDataObject>"#,
+            )?;
+        }
+        let form = |actions: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"><Commands><Command name="Run" id="1">{actions}</Command></Commands></Form>"#
+            )
+        };
+        let compare = |input: &str, output: &str| {
+            fs::write(copy.join(path), input)?;
+            fs::write(rendered.join(path), output)?;
+            compare_source_files(
+                &copy,
+                &rendered,
+                seal_tree(&copy, None, true)?.file_digests(),
+                seal_tree(&rendered, None, true)?.file_digests(),
+                "CFE",
+            )
+        };
+        let before = r#"<Action callType="Before">Start</Action>"#;
+        let after = r#"<Action callType="After">Finish</Action>"#;
+        let both = form(&format!("{before}{after}"));
+        let duplicate = form(&format!("<Action>Old</Action>{before}{after}"));
+        let (_, _, warnings) = compare(&duplicate, &both)?;
+        assert_eq!(warnings.len(), 1);
+        for part in [path, "Run", "Old"] {
+            assert!(warnings[0].contains(part));
+        }
+        assert!(compare(&duplicate, &both.replace("Run", "Other")).is_err());
+        assert!(compare(&both, &duplicate).is_err());
+        assert!(
+            compare(&form(&format!("{after}{before}")), &both)?
+                .2
+                .is_empty()
+        );
+        assert!(compare(&both, &form(after)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn cfe_source_and_report_commit_boundaries_preserve_valid_artifact() {

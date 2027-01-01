@@ -744,9 +744,10 @@ const WRITE_OBJECT: &str = "CommonModule.ФайловаяБазаПроверк�
 const WRITE_MODULE: &str = "CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl";
 
 #[tokio::test]
-async fn import_returns_the_same_first_apply_warning_as_load() {
+async fn partial_import_refuses_a_prepared_object_generation() {
     let (root, db, settings) = writable_corpus(Some(true));
-    let warning = crate::common::stage_tiny_854(&db);
+    crate::common::stage_tiny_854(&db);
+    let before = crate::common::files(&db);
     let module = root.join("source").join(WRITE_MODULE);
     fs::write(
         &module,
@@ -754,9 +755,11 @@ async fn import_returns_the_same_first_apply_warning_as_load() {
     )
     .unwrap();
     let client = start_client(&settings).await;
-    let result = value(&call(&client, "import", json!({"objects":[WRITE_OBJECT]})).await);
-    assert_eq!(result["stagePublished"], true);
-    assert_eq!(result["warning"], warning);
+    let result = call(&client, "import", json!({"objects":[WRITE_OBJECT]})).await;
+    assert_eq!(result.is_error, Some(true));
+    let message = &result.content[0].as_text().unwrap().text;
+    assert!(message.contains("operation_denied_or_failed"), "{message}");
+    assert!(crate::common::files(&db) == before);
     client.cancel().await.unwrap();
 }
 

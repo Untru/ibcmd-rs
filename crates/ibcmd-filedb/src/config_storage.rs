@@ -2,14 +2,17 @@
 //! The 8.5.4.2145 experiments in #1649 changed CONFIG.version one field at
 //! a time. CONFIGSAVE and leftover CONFIG rows never select the store.
 
+mod read;
+
+pub use read::{ConfigHead, ObjectConfiguration};
+pub(crate) use read::{decode_framed, version_leaves};
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use flate2::{Decompress, FlushDecompress, Status};
 use ibcmd_restructure::configuration_service::{
-    ConfigurationVersion, inflate_complete_row_bounded, parse_version_plain,
+    CompatibilityMode, ConfigurationVersion, inflate_complete_row_bounded, parse_version_plain,
 };
-use sha1::{Digest, Sha1};
 
 use crate::error::corrupt;
 use crate::pager::Pager;
@@ -17,19 +20,17 @@ use crate::{
     Cell, Collation, ConfigRow, Error, FileDb, Result, Table, WriteSession, config, general, index,
 };
 
-const REFS: &str = "METADATAGENERATIONREFS";
-const GENERATIONS: &str = "METADATAGENERATIONS";
-const BLOBS: &str = "METADATABLOBSTORAGE";
-const BLOCKS: &str = "METADATABLOCKSTORAGE";
-const OBJECT_MODE: u32 = 80504;
-const OBJECT_FEATURE: &str = "3b294bed-fed0-4338-ba85-4a9e4d03f4ed";
-const REFUSAL: &str = "Конфигурация этой базы находится в хранилище платформы 8.5.4. ibcmd-rs пока не читает это хранилище. Используйте штатный ibcmd.";
+pub(crate) const REFS: &str = "METADATAGENERATIONREFS";
+pub(crate) const GENERATIONS: &str = "METADATAGENERATIONS";
+pub(crate) const BLOBS: &str = "METADATABLOBSTORAGE";
+pub(crate) const BLOCKS: &str = "METADATABLOCKSTORAGE";
+const REFUSAL: &str = "Конфигурация этой базы находится в хранилище платформы 8.5.4. Эта операция пока не поддерживается. Используйте штатный ibcmd.";
 
-// Only service records, a commit and two shallow trees. Never inflate the
-// objects tree itself, let alone the configuration's module blobs.
+// The write guard reads only service records, a commit and two shallow trees.
+// It never inflates the objects tree or the configuration's module blobs.
 const SERVICE_LIMIT: usize = 64 * 1024;
 type Oid = [u8; 20];
-type Tree<'a> = BTreeMap<&'a [u8], (bool, Oid)>;
+pub(crate) type Tree<'a> = BTreeMap<&'a [u8], (bool, Oid)>;
 type Fields<'a> = BTreeMap<&'a str, Cell>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,13 +43,34 @@ pub enum ConfigStorage {
 }
 
 impl ConfigStorage {
+    /// Operations that cannot use an object generation must also refuse
+    /// empty and reset stores. CONFIGSAVE alone cannot tell them apart.
+    pub fn require_classic_operation(self, operation: &str) -> Result<()> {
+        match self {
+            Self::Classic => Ok(()),
+            Self::Objects => Err(Error::Refused(format!(
+                "{operation} в хранилище 8.5.4 пока не поддерживается. Используйте штатный ibcmd."
+            ))),
+            Self::FutureObjects(mode) => Err(Error::Refused(format!(
+                "Режим совместимости {mode} новее 8.5.4. Используйте штатный ibcmd."
+            ))),
+        }
+    }
+
     /// Bound the CF service element before allocating its compressed data.
     pub const MAX_VERSION_BYTES: u64 = SERVICE_LIMIT as u64;
 
-    fn for_version<'a>(mode: u32, features: impl IntoIterator<Item = &'a str>) -> Self {
-        if mode > OBJECT_MODE {
-            Self::FutureObjects(mode)
-        } else if mode == OBJECT_MODE || features.into_iter().any(|id| id == OBJECT_FEATURE) {
+    fn for_version<'a>(
+        mode: CompatibilityMode,
+        features: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        if mode.is_future() {
+            Self::FutureObjects(mode.packed())
+        } else if mode.uses_objects()
+            || features
+                .into_iter()
+                .any(|id| id == CompatibilityMode::OBJECT_FEATURE)
+        {
             Self::Objects
         } else {
             Self::Classic
@@ -61,10 +83,11 @@ impl ConfigStorage {
         mode: u32,
         features: impl IntoIterator<Item = &'a str>,
     ) -> Result<()> {
-        let reason = match Self::for_version(mode, features) {
+        let compatibility = checked_mode(mode)?;
+        let reason = match Self::for_version(compatibility, features) {
             Self::Classic => return Ok(()),
             Self::FutureObjects(_) => format!("непроверенный режим совместимости {mode}"),
-            Self::Objects if mode == OBJECT_MODE => format!("режим совместимости 8.5.4 ({mode})"),
+            Self::Objects if compatibility.uses_objects() => format!("режим совместимости {mode}"),
             Self::Objects => "режим объектного хранения".to_owned(),
         };
         Err(Error::Refused(format!(
@@ -72,30 +95,62 @@ impl ConfigStorage {
         )))
     }
 
+    /// The preflight for combined create/apply and the locked classic
+    /// stage must enforce the same schema boundary as object publication.
+    pub fn require_measured_apply(mode: u32) -> Result<()> {
+        if mode == CompatibilityMode::ORDINARY_ONLY.packed() {
+            return Err(Error::Refused(
+                "Несоответствие режима совместимости. Платформа 8.5.4 не применяет конфигурации в режиме Version8_1.".into(),
+            ));
+        }
+        if !checked_mode(mode)?.can_apply_classic() {
+            return Err(Error::Refused(format!(
+                "Для применения конфигурации в режиме {mode} используйте штатный ibcmd 8.5.4 (infobase config apply)."
+            )));
+        }
+        Ok(())
+    }
+
+    /// A Version8_1 import can be prepared, but 8.5.4 refuses its apply.
+    pub fn require_classic_apply(bytes: &[u8]) -> Result<()> {
+        Self::require_measured_apply(Self::classic_version_mode(bytes)?.packed())
+    }
+
     /// The same check for a raw-DEFLATE version row from a CF or a stage.
     pub fn require_classic_version(bytes: &[u8]) -> Result<()> {
+        Self::classic_version_mode(bytes).map(|_| ())
+    }
+
+    fn classic_version_mode(bytes: &[u8]) -> Result<CompatibilityMode> {
         let version = decode_version(bytes)?;
         Self::require_classic_mode(
             version.compatibility,
             version.features.iter().map(String::as_str),
-        )
+        )?;
+        version
+            .file_mode(false)
+            .map_err(|e| Error::Refused(format!("version: {e}. Используйте штатный ibcmd 8.5.4.")))
     }
 }
 
 impl FileDb {
     /// Select the authoritative store without following any generation.
     pub fn configuration_storage(&mut self) -> Result<ConfigStorage> {
-        storage(&mut self.pager, &self.tables, &self.locale)
+        storage(&mut self.pager, &self.tables, &self.locale).map(|(selected, _)| selected)
     }
 
-    /// Admit ordinary main-configuration reads only on a classic or
-    /// demonstrably empty object store. Extension-only reads stay independent.
+    /// Preflight for operations that still require writable classic tables.
     pub fn require_main_config(&mut self) -> Result<ConfigStorage> {
         require_main(&mut self.pager, &self.tables, &self.locale)
     }
 }
 
 impl WriteSession {
+    /// Select the authoritative store without opening another file descriptor.
+    pub fn configuration_storage(&self) -> Result<ConfigStorage> {
+        storage(&mut self.pager(&self.file)?, &self.tables, &self.locale).map(|(store, _)| store)
+    }
+
     /// Use the same locked descriptor as staging and publication.
     pub fn require_main_config(&self) -> Result<ConfigStorage> {
         require_main(&mut self.pager(&self.file)?, &self.tables, &self.locale)
@@ -157,7 +212,10 @@ fn version_number(pager: &mut Pager<'_>, table: &Table, locale: &str) -> Result<
     for header in config::read_records(pager, table, false)? {
         if header.row.file_name.eq_ignore_ascii_case("version") {
             if header.row.part_no != 0 || found.is_some() {
-                return Err(corrupt("CONFIG.version: orphan or duplicate part"));
+                return Err(corrupt(format!(
+                    "{}.version: orphan or duplicate part",
+                    table.name
+                )));
             }
             found = Some(header.number);
         }
@@ -165,38 +223,61 @@ fn version_number(pager: &mut Pager<'_>, table: &Table, locale: &str) -> Result<
     Ok(found)
 }
 
-fn storage(
+fn checked_mode(mode: u32) -> Result<CompatibilityMode> {
+    CompatibilityMode::from_packed(mode).map_err(|e| Error::Refused(e.to_string()))
+}
+
+/// CONFIG.version records the mode on entry into object storage.
+/// Only db:head has the current applied mode after an object-to-object switch.
+pub(crate) fn storage(
     pager: &mut Pager<'_>,
     tables: &BTreeMap<String, Table>,
     locale: &str,
-) -> Result<ConfigStorage> {
+) -> Result<(ConfigStorage, Option<CompatibilityMode>)> {
     if !has_object_tables(tables)? {
-        return Ok(ConfigStorage::Classic);
+        return Ok((ConfigStorage::Classic, None));
     }
     let table = crate::config_table(tables, "CONFIG")?;
-    let Some(record) = version_number(pager, &table, locale)? else {
-        return Ok(ConfigStorage::Objects);
+    let Some(version) = table_version(pager, &table, locale)? else {
+        return Ok((ConfigStorage::Objects, None));
     };
-    let row = general::record_at(pager, &table, record, SERVICE_LIMIT as u64)?;
+    version
+        .validate_file_features()
+        .map_err(|e| Error::Refused(format!("CONFIG.version: {e}")))?;
+    let mode = checked_mode(version.compatibility)?;
+    let selected = ConfigStorage::for_version(mode, version.features.iter().map(String::as_str));
+    Ok((selected, Some(mode)))
+}
+
+pub(crate) fn table_version(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    locale: &str,
+) -> Result<Option<ConfigurationVersion>> {
+    let Some(record) = version_number(pager, table, locale)? else {
+        return Ok(None);
+    };
+    let row = general::record_at(pager, table, record, SERVICE_LIMIT as u64)?;
     let Some(Cell::Binary(bytes)) = row.get("BINARYDATA") else {
-        return Err(corrupt("CONFIG.version: missing BINARYDATA"));
+        return Err(corrupt(format!(
+            "{}.version: missing BINARYDATA",
+            table.name
+        )));
     };
     if !matches!(row.get("FILENAME"), Some(Cell::String(name)) if name.eq_ignore_ascii_case("version"))
         || number(&row, "PARTNO")? != 0
+        || number(&row, "ATTRIBUTES")? != 0
         || number(&row, "DATASIZE")? != bytes.len()
     {
-        return Err(corrupt(
-            "CONFIG.version: invalid indexed row or incomplete value",
-        ));
+        return Err(corrupt(format!(
+            "{}.version: invalid indexed row or incomplete value",
+            table.name
+        )));
     }
-    let version = decode_version(bytes)?;
-    Ok(ConfigStorage::for_version(
-        version.compatibility,
-        version.features.iter().map(String::as_str),
-    ))
+    decode_version(bytes).map(Some)
 }
 
-fn decode_version(bytes: &[u8]) -> Result<ConfigurationVersion> {
+pub(crate) fn decode_version(bytes: &[u8]) -> Result<ConfigurationVersion> {
     inflate_complete_row_bounded(bytes, SERVICE_LIMIT)
         .and_then(|plain| parse_version_plain(&plain))
         .map_err(|error| {
@@ -211,7 +292,7 @@ fn require_main(
     tables: &BTreeMap<String, Table>,
     locale: &str,
 ) -> Result<ConfigStorage> {
-    let selected = storage(pager, tables, locale)?;
+    let (selected, _) = storage(pager, tables, locale)?;
     match selected {
         ConfigStorage::Classic => {}
         ConfigStorage::FutureObjects(mode) => {
@@ -245,7 +326,16 @@ fn oid(row: &Fields<'_>, field: &str) -> Result<Oid> {
 }
 
 fn by_oid<'a>(pager: &mut Pager<'_>, table: &'a Table, id: &Oid) -> Result<Fields<'a>> {
-    let row = general::indexed_record(pager, table, &["OID"], id, SERVICE_LIMIT as u64)?
+    indexed_oid(pager, table, id, SERVICE_LIMIT as u64)
+}
+
+fn indexed_oid<'a>(
+    pager: &mut Pager<'_>,
+    table: &'a Table,
+    id: &Oid,
+    max_bytes: u64,
+) -> Result<Fields<'a>> {
+    let row = general::indexed_record(pager, table, &["OID"], id, max_bytes)?
         .ok_or_else(|| corrupt(format!("{}: missing OID", table.name)))?;
     if oid(&row, "OID")? != *id {
         return Err(corrupt("OID differs from index key"));
@@ -255,39 +345,15 @@ fn by_oid<'a>(pager: &mut Pager<'_>, table: &'a Table, id: &Oid) -> Result<Field
 
 fn object(pager: &mut Pager<'_>, table: &Table, id: &Oid, kind: &str) -> Result<Vec<u8>> {
     let row = by_oid(pager, table, id)?;
-    let Some(Cell::Binary(data)) = row.get("DATA") else {
-        return Err(corrupt("missing object DATA"));
-    };
-    let len = number(&row, "UNPACKED")?;
-    let header = format!("{kind} {len}\0");
-    if number(&row, "TYPE")? != (if kind == "commit" { 1 } else { 2 })
-        || number(&row, "PACKED")? != data.len()
-        || len > SERVICE_LIMIT
-    {
-        return Err(corrupt("invalid object type or size"));
+    if number(&row, "UNPACKED")? > SERVICE_LIMIT {
+        return Err(corrupt("oversized service object"));
     }
-    // Leave space for the decoder to consume the checksum, and require
-    // StreamEnd even if a truncated stream produced all expected bytes.
-    let size = header.len() + len;
-    pager.materialize_object((size + 1) as u64)?;
-    let mut raw = vec![0; size + 1];
-    let mut decoder = Decompress::new(true);
-    let status = decoder
-        .decompress(data, &mut raw, FlushDecompress::Finish)
-        .map_err(|_| corrupt("invalid zlib object"))?;
-    raw.truncate(size);
-    if status != Status::StreamEnd
-        || decoder.total_in() != data.len() as u64
-        || decoder.total_out() != size as u64
-        || !raw.starts_with(header.as_bytes())
-        || Sha1::digest(&raw)[..] != id[..]
-    {
-        return Err(corrupt("invalid object framing or SHA-1"));
-    }
-    Ok(raw.split_off(header.len()))
+    let mut body = Vec::new();
+    read::decode(pager, &row, id, kind, &mut body)?;
+    Ok(body)
 }
 
-fn tree(mut bytes: &[u8]) -> Result<Tree<'_>> {
+pub(crate) fn tree(mut bytes: &[u8]) -> Result<Tree<'_>> {
     let mut entries = BTreeMap::new();
     while !bytes.is_empty() {
         let end = bytes

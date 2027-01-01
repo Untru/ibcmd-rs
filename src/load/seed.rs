@@ -198,13 +198,23 @@ fn references_in(text: &str, own: &str, found: &mut BTreeSet<String>) {
 /// their identities are unknown -- a platform building the object from its
 /// XML in an empty infobase drops them -- so such a build is refused.
 fn configuration_references(tree: &Path, own: &str) -> Result<Vec<String>> {
+    ibcmd_xml::source_tree::check_overwrite(tree)?;
     let mut found = BTreeSet::new();
     let mut stack = vec![tree.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in
             fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))?
         {
-            let path = entry?.path();
+            let entry = entry?;
+            if dir == tree
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(ibcmd_xml::source_tree::is_export_scratch)
+            {
+                continue;
+            }
+            let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
             } else if path

@@ -9,6 +9,8 @@
 
 #[path = "common/coverage_compare.rs"]
 mod coverage_compare;
+#[path = "common/coverage_own_cf.rs"]
+mod coverage_own_cf;
 #[path = "common/coverage_paths.rs"]
 mod coverage_paths;
 #[path = "common/coverage_table42.rs"]
@@ -704,6 +706,11 @@ fn check_pinned_form_trees(sets: &[(&str, &str, &str)]) {
         assert_eq!(actual.files.len(), expected.len(), "{name}");
     }
     assert!(different.is_empty(), "{different:#?}");
+}
+
+#[test]
+fn unbound_table_change_is_named_while_row_event_keeps_its_id() {
+    check_pinned_form_trees(&[("8.5.1.1529", "2.21", "corpus-unbound-table-events")]);
 }
 
 #[test]
