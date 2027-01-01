@@ -12214,6 +12214,7 @@ const FORM_VALUE_LIST_DATA_PATH_COLUMNS: &[FormAttributePlatformColumn] = &[
     FORM_VALUE_LIST_VALUE_COLUMN,
     FORM_VALUE_LIST_PRESENTATION_COLUMN,
     FORM_VALUE_LIST_CHECK_COLUMN,
+    FORM_VALUE_LIST_PICTURE_COLUMN,
 ];
 const FORM_DYNAMIC_LIST_DATA_PATH_COLUMNS: &[FormAttributePlatformColumn] =
     &[FORM_DYNAMIC_LIST_DEFAULT_PICTURE_COLUMN];
@@ -25578,7 +25579,14 @@ pub(super) fn parse_form_child_item_data_path(
         })
         .flatten()
         .unwrap_or(0);
-    let input_slots = [11 + input_field_offset, 12 + input_field_offset];
+    use ibcmd_schema::form_slots::{
+        INPUT_DATA_PATH_SLOT, MULTIPLE_VALUE_MEMBER, MULTIPLE_VALUE_PICTURE_MEMBER,
+        MULTIPLE_VALUE_PRESENT_MEMBER,
+    };
+    let input_slots = [
+        INPUT_DATA_PATH_SLOT + input_field_offset,
+        12 + input_field_offset,
+    ];
     // The second bound slot is the *footer's* binding, not a second spelling of
     // the item's own. Reading it for the primary path when the first slot holds
     // the empty binding `{0}` puts a `<DataPath>` on an item the platform's own
@@ -25636,7 +25644,7 @@ pub(super) fn parse_form_child_item_data_path(
             FormOwnerScopedDataPath::Resolved(data_path) => Some(data_path),
             FormOwnerScopedDataPath::Unknown | FormOwnerScopedDataPath::Ambiguous => None,
         });
-    // The multiple-value editor keeps its own two bound slots in a twenty-member
+    // The multiple-value editor keeps its own three bound slots in a twenty-member
     // bag the extended option bag carries at slot 62. Across all 34 838
     // `InputField` items UT 11.5.27.75 spells out, only 6 carry that bag at all
     // and only 3 have its first binding set -- exactly the 3 the platform writes
@@ -25650,14 +25658,22 @@ pub(super) fn parse_form_child_item_data_path(
     // `DocumentJournals/ЭлектроннаяПочта/Forms/МК_ФормаСписка`, the only item in
     // the configuration the platform writes `<MultipleValuePictureDataPath>`
     // for -- and leaves it `{0}` on the other fifteen that carry the bag.
-    let multiple_value_paths = (tag == "InputField")
+    // On a value list the same relative segments name built-in members.
+    // The isolated 8.3.27 bindings are Value {1,{0}}, Picture {1,{3}} and
+    // Presentation {1,{1}}. Only the field's primary slot names the owner.
+    let editor = ibcmd_form_schema::FormInputBindingLayout::applies_to(tag)
         .then(|| form_input_field_extended_options(fields))
         .flatten()
         .and_then(|options| {
-            let members = split_1c_braced_fields(options.get(62)?.trim(), 0)?;
-            if members.len() != 20 {
-                return None;
-            }
+            let raw = options
+                .get(InputFieldSlot::MultipleValuesOptions.index())?
+                .trim();
+            let members = split_1c_braced_fields(raw, 0)?;
+            ibcmd_schema::form_slots::is_multiple_values_tuple(&members).then_some(members)
+        });
+    let multiple_value_paths = editor
+        .as_ref()
+        .and_then(|members| {
             let attribute_id =
                 parse_form_single_segment_chain_id(fields.get(input_slots[0])?.trim())?;
             let resolve = |member: usize| {
@@ -25668,7 +25684,11 @@ pub(super) fn parse_form_child_item_data_path(
                     owner_scoped_bindings,
                 )
             };
-            Some((resolve(9), resolve(12), resolve(15)))
+            Some((
+                resolve(MULTIPLE_VALUE_MEMBER),
+                resolve(MULTIPLE_VALUE_PICTURE_MEMBER),
+                resolve(MULTIPLE_VALUE_PRESENT_MEMBER),
+            ))
         })
         .unwrap_or((None, None, None));
     let data_path = match tag {
@@ -25762,21 +25782,14 @@ pub(super) fn parse_form_child_item_data_path(
     // `Копия` and `СкрытаяКопия` over `Объект.ПолучателиПисьма` and its two
     // siblings, each the additional column `Значение` (id 3) of its table.
     let multiple_value = multiple_value_paths.0.or_else(|| {
-        if !ibcmd_form_schema::FormInputBindingLayout::applies_to(tag) {
-            return None;
-        }
+        let members = editor.as_ref()?;
         let primary = data_path.as_ref()?.data_path.as_str();
         let primary_chain = parse_form_bound_chain_segments(fields.get(input_slots[0])?.trim())?;
         let [attribute_id] = primary_chain.first()?.as_slice() else {
             return None;
         };
         let attribute_id = parse_form_chain_numeric_id(attribute_id)?.to_string();
-        let options = form_input_field_extended_options(fields)?;
-        let members = split_1c_braced_fields(options.get(62)?.trim(), 0)?;
-        if members.len() != 20 {
-            return None;
-        }
-        let segments = parse_form_bound_chain_segments(members.get(9)?.trim())?;
+        let segments = parse_form_bound_chain_segments(members.get(MULTIPLE_VALUE_MEMBER)?.trim())?;
         let [segment] = segments.as_slice() else {
             return None;
         };
@@ -25808,15 +25821,8 @@ pub(super) fn parse_form_child_item_data_path(
     // platform writes `Объект.АнализыПретензии.СписокСотрудников.Ответственный`
     // for both.
     let metadata_member = |member: usize| -> Option<String> {
-        if !ibcmd_form_schema::FormInputBindingLayout::applies_to(tag) {
-            return None;
-        }
+        let members = editor.as_ref()?;
         let primary = data_path.as_ref()?.data_path.as_str();
-        let options = form_input_field_extended_options(fields)?;
-        let members = split_1c_braced_fields(options.get(62)?.trim(), 0)?;
-        if members.len() != 20 {
-            return None;
-        }
         let segments = parse_form_bound_chain_segments(members.get(member)?.trim())?;
         let [segment] = segments.as_slice() else {
             return None;
@@ -25831,9 +25837,13 @@ pub(super) fn parse_form_child_item_data_path(
         let name = relative_path.rsplit('.').next()?;
         (!name.is_empty()).then(|| format!("{primary}.{name}"))
     };
-    let multiple_value = multiple_value.or_else(|| metadata_member(9));
-    let multiple_value_picture = multiple_value_paths.1.or_else(|| metadata_member(12));
-    let multiple_value_present = multiple_value_paths.2.or_else(|| metadata_member(15));
+    let multiple_value = multiple_value.or_else(|| metadata_member(MULTIPLE_VALUE_MEMBER));
+    let multiple_value_picture = multiple_value_paths
+        .1
+        .or_else(|| metadata_member(MULTIPLE_VALUE_PICTURE_MEMBER));
+    let multiple_value_present = multiple_value_paths
+        .2
+        .or_else(|| metadata_member(MULTIPLE_VALUE_PRESENT_MEMBER));
 
     FormChildItemDataPaths {
         primary: data_path,
@@ -28435,14 +28445,9 @@ fn form_type_reference_is_value_list(reference: &str) -> bool {
 /// already reads through the platform-column index, so a value list reached
 /// through a chain and one held by a form attribute spell their members alike.
 fn form_value_list_member_name(column_id: &str) -> Option<&'static str> {
-    [
-        FORM_VALUE_LIST_VALUE_COLUMN,
-        FORM_VALUE_LIST_PRESENTATION_COLUMN,
-        FORM_VALUE_LIST_CHECK_COLUMN,
-        FORM_VALUE_LIST_PICTURE_COLUMN,
-    ]
-    .iter()
-    .find_map(|column| (column.id == column_id).then_some(column.name))
+    FORM_VALUE_LIST_DATA_PATH_COLUMNS
+        .iter()
+        .find_map(|column| (column.id == column_id).then_some(column.name))
 }
 
 /// The built-in standard period's own columns. `1` and `2` are already reached

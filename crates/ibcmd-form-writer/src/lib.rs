@@ -95,20 +95,7 @@ mod measured_slots {
         }
     }
 
-    fn binding(
-        item: &FormXmlChildItem,
-        name: &str,
-        path: &[usize],
-        paths: &NativeDataPaths<'_>,
-    ) -> Result<String> {
-        if let [_, _, member] = path {
-            let settings = native_input_drop_list_settings(item, paths, paths.source)?;
-            let members = scan_braced_fields(&settings, 0)?;
-            let range = members
-                .get(*member)
-                .context("inactive multiple-values binding")?;
-            return Ok(settings[range.clone()].to_owned());
-        }
+    fn binding(item: &FormXmlChildItem, name: &str, paths: &NativeDataPaths<'_>) -> Result<String> {
         let target = &item.scalars[name];
         let mut declared = paths.attributes.iter().filter(|attr| attr.name == *target);
         let attr = declared.next().context("undeclared attribute")?;
@@ -160,6 +147,10 @@ mod measured_slots {
                     FormColumnGroupSchema::header_binding(tag, &self.raw, &raw)
                         .context("unknown column group options")?;
                 }
+                anyhow::ensure!(
+                    form_slots::valid_service_payload(tag, name, &raw),
+                    "unknown service payload"
+                );
                 if depth > 0 {
                     anyhow::ensure!(
                         form_slots::is_multiple_values_tuple(&raw),
@@ -169,6 +160,43 @@ mod measured_slots {
                 range = members.get(child).context("missing option")?.clone();
             }
             Ok(range)
+        }
+
+        fn stage_multiple_values(
+            &self,
+            item: &FormXmlChildItem,
+            paths: &NativeDataPaths<'_>,
+            bindings: &[(&str, &[usize])],
+            edits: &mut Vec<(Range<usize>, String)>,
+        ) -> Result<()> {
+            let &(name, path) = bindings.first().context("missing editor binding")?;
+            let (_, parent_path) = path.split_last().context("missing binding slot")?;
+            // A skipped child can retain a different primary binding. Its
+            // relative column numbers would silently address another owner.
+            let owner = item
+                .data_path
+                .as_deref()
+                .and_then(|path| paths.resolve(path));
+            let primary = self.range(&item.tag, name, &[form_slots::INPUT_DATA_PATH_SLOT])?;
+            anyhow::ensure!(
+                owner.is_some_and(|raw| one_c_values_equal_ignoring_ws(&self.text[primary], &raw)),
+                "multiple-value owner differs from stored field binding"
+            );
+            let settings = native_input_drop_list_settings(item, paths, paths.source)?;
+            let parent = self.range(&item.tag, name, parent_path)?;
+            // Activate the tuple once for all three paths. On an active
+            // editor only replace requested members, retaining its appearance.
+            if one_c_values_equal_ignoring_ws(&self.text[parent.clone()], "{0}") {
+                return self.compare(parent, settings, edits);
+            }
+            let members = scan_braced_fields(&settings, 0)?;
+            for &(name, path) in bindings {
+                let member = path.last().context("missing binding slot")?;
+                let range = members.get(*member).context("missing editor binding")?;
+                let target = self.range(&item.tag, name, path)?;
+                self.compare(target, settings[range.clone()].to_owned(), edits)?;
+            }
+            Ok(())
         }
 
         fn implicit_url(&self, paths: &NativeDataPaths<'_>) -> bool {
@@ -206,10 +234,7 @@ mod measured_slots {
         ) -> Result<()> {
             let tag = &item.tag;
             let (range, expected) = if let Some(path) = form_slots::binding_path(tag, name) {
-                (
-                    self.range(tag, name, path)?,
-                    binding(item, name, path, paths)?,
-                )
+                (self.range(tag, name, path)?, binding(item, name, paths)?)
             } else {
                 if tag == FormTableSchema::XML_TAG
                     && item.scalars.get(name).is_some_and(|value| {
@@ -406,17 +431,30 @@ mod measured_slots {
             let wrapper = record
                 .and_then(|record| record.raw.first().copied())
                 .unwrap_or("missing");
+            let context = |name: &str| {
+                format!(
+                    "cannot patch {}.{name} on {} in layout {wrapper}",
+                    item.tag, item.name
+                )
+            };
+            let mut bindings = Vec::new();
             for name in names {
-                let context = || {
-                    format!(
-                        "cannot patch {}.{name} on {} in layout {wrapper}",
-                        item.tag, item.name
-                    )
-                };
+                if let Some(path) = form_slots::binding_path(&item.tag, name)
+                    && matches!(path, [_, _, _])
+                {
+                    bindings.push((name, path));
+                    continue;
+                }
                 record
-                    .with_context(context)?
+                    .with_context(|| context(name))?
                     .stage(item, name, &paths, assets, &mut edits)
-                    .with_context(context)?;
+                    .with_context(|| context(name))?;
+            }
+            if let Some(&(name, _)) = bindings.first() {
+                record
+                    .with_context(|| context(name))?
+                    .stage_multiple_values(item, &paths, &bindings, &mut edits)
+                    .with_context(|| context(name))?;
             }
         }
         edits.sort_by_key(|(range, _)| range.start);
@@ -5205,7 +5243,9 @@ fn native_container_payload(
             })
             .ok_or_else(|| anyhow!("<Page> names a spelling the writer cannot place"))
         }
-        "ContextMenu" => Ok("{1,1}".to_string()),
+        tag if tag == ibcmd_form_schema::FormControlKind::ContextMenu.xml_tag() => {
+            Ok(native::context_menu_payload(item.autofill).to_owned())
+        }
         _ if ibcmd_form_schema::FormNestedAutoCommandBarSchema::is_item_tag(&item.tag) => Ok(
             native_command_bar_payload(item.horizontal_align, item.autofill),
         ),
@@ -7536,9 +7576,49 @@ fn native_extra_picture(
     )
 }
 
-/// Slot 62 of an input payload, see `format_input_drop_list_settings`. A
-/// multiple-value path names a column of a value-table attribute and stores
-/// that column's own id alone.
+/// A bare column id must resolve back to the supplied member on this owner.
+/// The general path walker also knows aggregate and type properties, which
+/// are not item columns of the multiple-value editor.
+fn editor_column_matches(paths: &NativeDataPaths<'_>, owner: &str, member: &str, id: &str) -> bool {
+    use ibcmd_format_schema::form_commands::{
+        FORM_VALUE_LIST_TYPE_UUID, form_value_type_property_name,
+    };
+
+    let Some(attr) = paths.attributes.iter().find(|attr| attr.name == owner) else {
+        return false;
+    };
+    if paths
+        .attributes
+        .iter()
+        .filter(|other| other.name == owner || other.id == attr.id)
+        .count()
+        != 1
+    {
+        return false;
+    }
+    if attr
+        .types
+        .iter()
+        .any(|ty| builtin_v8_type_id(ty) == Some(FORM_VALUE_LIST_TYPE_UUID))
+    {
+        return attr.types.len() == 1
+            && attr.type_sets.is_empty()
+            && attr.columns.is_empty()
+            && id.parse::<i64>().is_ok_and(|index| {
+                form_value_type_property_name(FORM_VALUE_LIST_TYPE_UUID, &[index]) == Some(member)
+            });
+    }
+    let mut columns = attr
+        .columns
+        .iter()
+        .filter(|c| c.name == member || c.id == id);
+    columns
+        .next()
+        .is_some_and(|c| c.name == member && c.id == id)
+        && columns.next().is_none()
+}
+
+/// The three editor bindings store only the segment relative to the field.
 fn native_input_drop_list_settings(
     item: &FormXmlChildItem,
     data_paths: &NativeDataPaths<'_>,
@@ -7556,6 +7636,15 @@ fn native_input_drop_list_settings(
         let Some(path) = item.scalars.get(name).map(|value| value.trim()) else {
             return Ok(None);
         };
+        let owner = item
+            .data_path
+            .as_deref()
+            .context("missing editor DataPath")?;
+        let member = path
+            .strip_prefix(owner)
+            .and_then(|tail| tail.strip_prefix('.'))
+            .filter(|member| !member.is_empty() && !member.contains('.'))
+            .ok_or_else(|| anyhow!("{name} must name a member of {owner}"))?;
         let resolved = data_paths
             .resolve(path)
             .ok_or_else(|| anyhow!("<{name}> names {path}, which the writer cannot place"))?;
@@ -7576,10 +7665,6 @@ fn native_input_drop_list_settings(
         // Ответственный`; the exporter reads it back the same way).
         if let Some(last) = ranges.last().map(|range| resolved[range.clone()].trim())
             && ranges.len() > 3
-            && item.data_path.as_deref().is_some_and(|own| {
-                path.strip_prefix(own)
-                    .is_some_and(|rest| rest.starts_with('.'))
-            })
             && scan_braced_fields(last, 0)
                 .ok()
                 .is_some_and(|inner| inner.len() == 2 && last[inner[1].clone()].trim().len() == 36)
@@ -7591,10 +7676,17 @@ fn native_input_drop_list_settings(
                 "<{name}> names {path}, which is not an attribute column"
             ));
         }
-        Ok(Some(format!(
-            "{{1,{}}}",
-            resolved[ranges[2].clone()].trim()
-        )))
+        let last = resolved[ranges[2].clone()].trim();
+        let segment = scan_braced_fields(last, 0)?;
+        if let [id] = segment.as_slice() {
+            let id = last[id.clone()].trim();
+            anyhow::ensure!(
+                canonical_root_id(id).is_some()
+                    && editor_column_matches(data_paths, owner, member, id),
+                "unresolved or ambiguous {name} column {path}"
+            );
+        }
+        Ok(Some(format!("{{1,{last}}}")))
     };
     let value_path = column("MultipleValueDataPath")?;
     let picture_path = column("MultipleValuePictureDataPath")?;

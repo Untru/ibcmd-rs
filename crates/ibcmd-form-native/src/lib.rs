@@ -490,6 +490,15 @@ pub fn format_field_context_menu(
     )
 }
 
+/// Both a standalone group of kind 8 and a field's companion menu use
+/// the same payload. Omission enables automatic filling.
+pub fn context_menu_payload(autofill: Option<bool>) -> &'static str {
+    match autofill {
+        Some(false) => "{1,0}",
+        Some(true) | None => "{1,1}",
+    }
+}
+
 fn format_field_context_menu_with_identity(
     identity: &str,
     name: &str,
@@ -511,9 +520,9 @@ fn format_field_context_menu_with_identity(
     }
     format!(
         "{{22,{identity},0,0,0,8,{name},{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},\
-         {{7,3,0,1,100}},{{0,0,0}},1,{{1,{autofill}}},{count}{records},1,0,0,0,3,3,0}}",
+         {{7,3,0,1,100}},{{0,0,0}},1,{payload},{count}{records},1,0,0,0,3,3,0}}",
         name = quoted(name),
-        autofill = u8::from(autofill.unwrap_or(true)),
+        payload = context_menu_payload(autofill),
         count = children.len(),
     )
 }

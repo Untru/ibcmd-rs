@@ -4872,7 +4872,7 @@ impl FormFieldSchema {
         matches!((field, property), ("InputField", "MultipleValuesPicture"))
     }
 
-    /// Validates a scalar property value for the ten measured field properties
+    /// Validates a scalar property value for measured field properties
     /// during write parsing. Returns `Some(true)` for a valid spelling,
     /// `Some(false)` for an empty or unmeasured spelling, or `None` for other
     /// `(field, property)` pairs.
@@ -4883,6 +4883,12 @@ impl FormFieldSchema {
     ) -> Option<bool> {
         let value = value.trim();
         match (field, property) {
+            (
+                "InputField",
+                "MultipleValueDataPath"
+                | "MultipleValuePictureDataPath"
+                | "MultipleValuePresentDataPath",
+            ) => Some(!value.is_empty()),
             ("ColumnGroup", FormColumnGroupSchema::HEADER_PATH)
             | ("PeriodField", "FooterDataPath") => Some(
                 FormPeriodFieldSchema::xml_scalar_is_measured("FooterDataPath", value),
