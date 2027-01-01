@@ -532,7 +532,14 @@ fn bound_group_header_and_period_footer_use_the_declared_attribute() -> Result<(
 
 fn patch(body: &str, xml: &str) -> Result<ParsedFormBodyBlob> {
     let properties = adopted_form::parse_template_form(xml.as_bytes())?;
-    let packed = pack_form_template(body.to_owned(), Some(&properties), None, None, None)?;
+    let packed = pack_form_template(
+        body.to_owned(),
+        Some(&properties),
+        None,
+        None,
+        None,
+        Some(xml.as_bytes()),
+    )?;
     parse_form_body_blob(&packed.blob)
 }
 

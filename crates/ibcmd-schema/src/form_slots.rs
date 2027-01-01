@@ -321,6 +321,66 @@ pub fn picture_path(spec: &Property) -> Option<&[usize]> {
     (reference.strip_suffix(&[2])? == parent).then_some(parent)
 }
 
+/// Collections in a patch replace membership. Retained records still own
+/// their individual properties, even under an explicitly supplied list.
+pub mod patch_xml {
+    pub const CHILDREN: &str = "ChildItems";
+    pub const ID: &str = "id";
+    pub const NAME: &str = "name";
+
+    pub fn collection(tag: &str) -> bool {
+        matches!(
+            tag,
+            "ChildItems" | "Attributes" | "Commands" | "Parameters" | "Columns"
+        )
+    }
+
+    pub fn section(index: usize) -> Option<&'static str> {
+        ["Attributes", "Parameters", "Commands", "CommandInterface"]
+            .get(index)
+            .copied()
+    }
+}
+
+/// Readback owns an independent list of the members an XML property
+/// may change. Structured appearances own the complete value tuple.
+pub fn patch_paths(tag: &str, name: &str) -> Vec<&'static [usize]> {
+    if let Some(path) = binding_path(tag, name) {
+        return vec![path];
+    }
+    match (tag, name) {
+        ("LabelField", "Border") => return vec![&[39, 14, 3]],
+        ("PictureField", "Border") => return vec![&[39, 13, 3]],
+        ("LabelDecoration", "Border") => return vec![&[18, 8, 3]],
+        ("PictureDecoration", "Border") => return vec![&[18, 7, 3]],
+        ("Button", "CommandName") => return vec![&[BUTTON_COMMAND_SLOT]],
+        ("Button", "DataPath") => return vec![&[BUTTON_DATA_PATH_SLOT]],
+        (tag, "DataPath") if tag.ends_with("Field") => return vec![&[INPUT_DATA_PATH_SLOT]],
+        ("InputField", "AutoEditMode") => return patch_paths(tag, EDIT_MODE),
+        _ => {}
+    }
+    let Some(spec) = property(tag, name) else {
+        return Vec::new();
+    };
+    if let Some(path) = spec.path().or_else(|| picture_path(spec)) {
+        return vec![path];
+    }
+    spec.slot_access.iter().map(Vec::as_slice).collect()
+}
+
+pub fn activates_editor(old: &[&str], new: &[&str], paths: &[&[usize]]) -> bool {
+    old == ["0"]
+        && is_multiple_values_tuple(new)
+        && paths.iter().any(|path| {
+            matches!(
+                *path,
+                [MULTIPLE_VALUE_MEMBER
+                    | MULTIPLE_VALUE_PICTURE_MEMBER
+                    | MULTIPLE_VALUE_PRESENT_MEMBER]
+            )
+        })
+}
+
 /// Compact records have their own grammar. In particular a compact group
 /// with many children is still compact, irrespective of its total length.
 pub fn native_candidate(wrapper: &str, fields: &[&str]) -> bool {

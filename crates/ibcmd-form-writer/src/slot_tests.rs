@@ -584,7 +584,7 @@ fn overlay_in_group(table: &str, properties: &str, shifted: bool) -> Result<Stri
         </ChildItems></UsualGroup></ChildItems></Form>"#
     );
     let props = adopted_form::parse_template_form(xml.as_bytes())?;
-    let packed = pack_form_template(plain, Some(&props), None, None, None)?;
+    let packed = pack_form_template(plain, Some(&props), None, None, None, Some(xml.as_bytes()))?;
     let text = String::from_utf8(inflate_raw(&packed.blob)?)?;
     assert_eq!(at(&text, &[1, 1])?, "1");
     Ok(at(&text, &[1, 3, 23 + usize::from(shifted)])?.to_owned())
@@ -680,7 +680,7 @@ pub(super) fn overlay_field(
         r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><ChildItems>{requested}</ChildItems></Form>"#
     );
     let props = adopted_form::parse_template_form(xml.as_bytes())?;
-    let packed = pack_form_template(plain, Some(&props), None, None, None)?;
+    let packed = pack_form_template(plain, Some(&props), None, None, None, Some(xml.as_bytes()))?;
     let text = String::from_utf8(inflate_raw(&packed.blob)?)?;
     let child = at(&text, &[1, 3])?;
     Ok(if nested { at(child, &[12])? } else { child }.to_owned())

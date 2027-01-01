@@ -155,3 +155,25 @@ fn unresolved_appearance_keeps_the_stored_reference_and_checks_the_rest() -> Res
     assert!(overlay_field(&full, tag, &changed, false).is_err());
     Ok(())
 }
+
+#[test]
+fn readback_rejects_collateral_changes_before_packing() -> Result<()> {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let item = xml_item("InputField", "Width", "42")?;
+    let original = write_record(&item)?;
+    let body = |field: &str| format!(r#"{{4,{{59,1,{uuid},{field}}},"Module",{{0}}}}"#);
+    let request = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+        <ChildItems><InputField name="Control" id="1"><Width>65</Width></InputField></ChildItems></Form>"#;
+    let old = body(&original);
+    let edited = overlay_field(&original, "InputField", "<Width>65</Width>", false)?;
+    assert_ne!(edited, original);
+    let valid = body(&edited);
+    let check = |after: &str| patch_guard::verify(&old, after, request, None);
+    check(&valid)?;
+    let mut damaged = edited.clone();
+    replace_braced_field(&mut damaged, 10, r#"{1,1,{"en","Unexpected"}}"#)?;
+    assert!(check(&body(&damaged)).is_err());
+    assert!(check(&valid.replace("Module", "Other")).is_err());
+    assert!(check(&valid.replace(r#""Module",{0}"#, r#""Module",{1}"#)).is_err());
+    Ok(())
+}
