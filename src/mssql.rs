@@ -15589,6 +15589,62 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_and_import_keep_the_optional_queue_manager_module() -> anyhow::Result<()> {
+        let root = crate::test_scratch::TestScratch::new("queue-module");
+        let metadata = root.join("Queues/Jobs.xml");
+        let relative = "Queues/Jobs/Ext/ManagerModule.bsl";
+        let module = root.join(relative);
+        let xml = br#"<MetaDataObject version="2.22"><Queue uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Jobs</Name></Properties></Queue></MetaDataObject>"#;
+        fs::create_dir_all(module.parent().unwrap())?;
+        fs::write(&metadata, xml)?;
+        let properties = super::parse_simple_metadata_xml_properties(xml)?;
+        let axes = super::mssql_compile_axes_from_metadata_xml(xml)?;
+        let expected = format!("{}.1", properties.uuid);
+
+        for text in [
+            None,
+            Some(b"\xef\xbb\xbf".as_slice()),
+            Some(b"// queue\r\n".as_slice()),
+        ] {
+            if let Some(bytes) = text {
+                fs::write(&module, bytes)?;
+            }
+            let source = MetadataSourceContext::new(root.to_path_buf());
+            let planned = super::metadata_body_bootstrap_rows(
+                &root,
+                &source,
+                &metadata,
+                xml,
+                &properties,
+                "Queues/Jobs",
+            )?;
+            let rows = super::prepare_metadata_body_rows(
+                &test_sql(),
+                "",
+                &metadata,
+                xml,
+                &properties,
+                Some(&source),
+                &axes,
+                None,
+            )?;
+            let Some(bytes) = text else {
+                assert!(planned.is_empty() && rows.is_empty());
+                continue;
+            };
+            assert_eq!(planned.len(), 1);
+            assert_eq!(planned[0].config_file_name, expected);
+            assert_eq!(planned[0].source_path, relative);
+            assert!(!planned[0].current_staging_fetches_base_blob);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].body_id, expected);
+            assert_eq!(rows[0].path, module);
+            assert_eq!(module_blob_text_sha256(&rows[0].blob)?, hex_sha256(bytes));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn packs_recalculation_record_set_module_under_its_own_uuid() {
         let root =
             std::env::temp_dir().join(format!("ibcmd-recalculation-{}", uuid::Uuid::new_v4()));
