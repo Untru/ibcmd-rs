@@ -308,6 +308,7 @@ mod measured_slots {
                         _ => None,
                     };
                     if let Some(values) = localized
+                        && !form_slots::uses_nested_service_text(tag, &self.raw, path)
                         && parse_1c_localized_strings(&self.text[range.clone()])
                             .ok()
                             .as_ref()

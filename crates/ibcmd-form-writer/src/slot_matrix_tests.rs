@@ -309,6 +309,10 @@ fn check_storage(
             anyhow::ensure!(stored == "{7,2,0,{-31},1,100}", "{path:?}: {stored}");
         } else if name == "RowPictureDataPath" {
             anyhow::ensure!(stored == "{1,{2}}", "{path:?}: {stored}");
+        } else if matches!(tag, "ContextMenu" | "AutoCommandBar")
+            && matches!(name, "Title" | "ToolTip")
+        {
+            anyhow::ensure!(stored == r#"{1,1,{"en","Example"}}"#, "{path:?}: {stored}");
         } else if name == "Mask" || value.starts_with('<') {
             anyhow::ensure!(stored.contains("Example"), "{path:?}: {stored}");
         } else {

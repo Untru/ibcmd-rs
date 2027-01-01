@@ -129,6 +129,13 @@ pub fn uses_nested_bar_codec(tag: &str, name: &str) -> bool {
         && matches!(name, "Enabled" | "GroupVerticalAlign" | "Title" | "ToolTip")
 }
 
+/// Native service groups use nested language pairs even for the first
+/// translation. Compact templates have separate, flat title slots.
+pub fn uses_nested_service_text(tag: &str, fields: &[&str], path: &[usize]) -> bool {
+    matches!(tag, "ContextMenu" | "AutoCommandBar")
+        && matches!(path, [slot] if record_slot(tag, fields, *slot).is_some())
+}
+
 pub fn needs_layout_check(tag: &str) -> bool {
     tag.ends_with("Field") || tag == "Table"
 }
