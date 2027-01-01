@@ -1,0 +1,317 @@
+//! Isolated 8.3.27.2214 managed-form contrasts (tools/import_form_slots.py).
+//! Coordinates describe the unshifted record. Consumers must first recognize
+//! the layout and account for counted or conditional members.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+pub struct Property {
+    pub slot_access: Vec<Vec<usize>>,
+    pub bag_key: Option<usize>,
+    pub default_xml: Option<String>,
+    #[serde(default)]
+    pub control_wire: Vec<String>,
+    #[serde(default)]
+    pub wire_mappings: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub replacement: BTreeMap<String, Option<String>>,
+}
+
+impl Property {
+    /// Single-code properties only. A missing optional bag has no child code.
+    pub fn code(&self, xml: &str) -> Option<&str> {
+        let [code] = self.wire_mappings.get(xml)?.as_slice() else {
+            return None;
+        };
+        Some(code)
+    }
+
+    pub fn code_or_default(&self, xml: Option<&str>) -> Option<&str> {
+        self.code(xml.or(self.default_xml.as_deref())?)
+    }
+
+    pub fn xml(&self, code: &str) -> Option<&str> {
+        self.wire_mappings.iter().find_map(|(xml, codes)| {
+            (matches!(codes.as_slice(), [value] if value == code)
+                && self.default_xml.as_ref() != Some(xml)
+                && !self.replacement.contains_key(xml))
+            .then_some(xml.as_str())
+        })
+    }
+
+    pub fn non_default(&self, value: &str) -> bool {
+        self.default_xml.as_deref() != Some(value)
+    }
+
+    /// Address the whole appearance tuple, never just the colour-space flag.
+    pub fn path(&self) -> Option<&[usize]> {
+        if self.bag_key.is_some() {
+            return None;
+        }
+        match self.slot_access.as_slice() {
+            [path] => Some(path),
+            [space, payload] => {
+                let parent = space.strip_suffix(&[1])?;
+                (payload.strip_suffix(&[2, 0])? == parent).then_some(parent)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Oracle {
+    build: String,
+    controls: BTreeMap<String, BTreeMap<String, Property>>,
+}
+
+fn oracle() -> &'static Oracle {
+    static TABLE: OnceLock<Oracle> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let data: Oracle =
+            serde_json::from_str(include_str!("../data/form-oracle-slots-8.3.27.2214.json"))
+                .expect("generated form slots");
+        assert_eq!(data.build, "8.3.27.2214");
+        data
+    })
+}
+
+/// Native import normalizes deprecated spellings. A lost variant
+/// (UsualGroup.Line) writes the same code as the control.
+pub fn canonical<'a>(tag: &str, name: &str, xml: &'a str) -> &'a str {
+    let Some(spec) = property(tag, name) else {
+        return xml;
+    };
+    match spec.replacement.get(xml) {
+        Some(replacement) => replacement
+            .as_deref()
+            .or(spec.default_xml.as_deref())
+            .unwrap_or(xml),
+        None => xml,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    FooterBackColor,
+    Title,
+    ToolTip,
+    HeaderFormat,
+    Font,
+    TitleFont,
+    Color,
+    Number,
+    Code,
+}
+
+pub fn kind(name: &str) -> Kind {
+    match name {
+        "FooterBackColor" => Kind::FooterBackColor,
+        "Title" => Kind::Title,
+        "ToolTip" => Kind::ToolTip,
+        "HeaderFormat" => Kind::HeaderFormat,
+        "Font" => Kind::Font,
+        "TitleFont" => Kind::TitleFont,
+        "Width" | "Height" | "MinWidth" | "MaxWidth" | "MaxHeight" | "ImageScale"
+        | "HeightInTableRows" => Kind::Number,
+        _ if name.ends_with("Color") => Kind::Color,
+        _ => Kind::Code,
+    }
+}
+
+pub fn uses_nested_bar_codec(tag: &str, name: &str) -> bool {
+    tag == "AutoCommandBar"
+        && matches!(name, "Enabled" | "GroupVerticalAlign" | "Title" | "ToolTip")
+}
+
+pub fn needs_layout_check(tag: &str) -> bool {
+    tag.ends_with("Field") || tag == "Table"
+}
+
+pub fn property(tag: &str, name: &str) -> Option<&'static Property> {
+    oracle().controls.get(tag)?.get(name)
+}
+
+/// Properties still constant in the base record templates. The original
+/// codecs retain their typed values and layout-specific omission rules.
+/// Only these properties may overlay a template or extend its XML output.
+pub fn supplements(tag: &str) -> &'static [(&'static str, &'static Property)] {
+    type Bindings = BTreeMap<&'static str, Vec<(&'static str, &'static Property)>>;
+    static TABLE: OnceLock<Bindings> = OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let mut table = Bindings::new();
+            for (control, properties) in &oracle().controls {
+                for (name, spec) in properties {
+                    if supplemental(control, name) {
+                        table.entry(control).or_default().push((name, spec));
+                    }
+                }
+            }
+            table
+        })
+        .get(tag)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn supplemental(tag: &str, name: &str) -> bool {
+    match name {
+        "MinWidth" => tag != "ProgressBarField",
+        "OnMainServerUnavalableBehavior" | "PlacementArea" | "FooterBackColor" => true,
+        _ => match tag {
+            "InputField" => matches!(
+                name,
+                "MultipleValuesTextColor"
+                    | "MultipleValuePictureSize"
+                    | "MultipleValuePictureShape"
+            ),
+            "PlannerField" => matches!(
+                name,
+                "HorizontalStretch"
+                    | "VerticalStretch"
+                    | "TimeScaleItemHyperlink"
+                    | "DimensionItemHyperlink"
+                    | "WrappedTimeScaleHeaderHyperlink"
+            ),
+            "CalendarField" => matches!(name, "MaxWidth" | "BorderColor"),
+            "TrackBarField" => matches!(name, "MaxHeight" | "BorderColor"),
+            "TextDocumentField" => name == "TextColor",
+            "FormattedDocumentField" => name == "MaxWidth",
+            "PictureField" => matches!(name, "EnableStartDrag" | "ImageScale"),
+            "SpreadSheetDocumentField" => name == "BlackAndWhiteView",
+            "ColumnGroup" => name == "HeaderFormat",
+            "ContextMenu" | "AutoCommandBar" => matches!(
+                name,
+                "EnableContentChange"
+                    | "Enabled"
+                    | "ReadOnly"
+                    | "Visible"
+                    | "Title"
+                    | "TitleFont"
+                    | "TitleTextColor"
+                    | "ToolTip"
+                    | "ToolTipRepresentation"
+                    | "Width"
+                    | "Height"
+                    | "HorizontalStretch"
+                    | "VerticalStretch"
+                    | "GroupHorizontalAlign"
+                    | "GroupVerticalAlign"
+            ),
+            "SearchControlAddition" | "SearchStringAddition" | "ViewStatusAddition" => {
+                name.ends_with("Color")
+                    || name.ends_with("Font")
+                    || name == "GroupVerticalAlign"
+                    || (tag != "SearchStringAddition"
+                        && matches!(name, "MaxWidth" | "GroupHorizontalAlign"))
+                    || (tag == "SearchControlAddition" && name == "HorizontalStretch")
+                    || (tag == "ViewStatusAddition" && name == "Width")
+            }
+            _ => false,
+        },
+    }
+}
+
+/// A functional-option prefix shifts the long button's type and its suffix together.
+pub fn long_button_offset(tag: &str, wrapper: &str, len: usize) -> Option<usize> {
+    match (tag, wrapper, len) {
+        ("Button", "31", 52) => Some(0),
+        ("Button", "31", 53) => Some(1),
+        _ => None,
+    }
+}
+
+/// Resolve only the record families covered by the sweep. The table tail
+/// follows both the bag and the column pairs. Service groups have no tooltip
+/// record, unlike ordinary groups. Their suffix follows the child pairs.
+pub fn record_slot(tag: &str, fields: &[&str], index: usize) -> Option<usize> {
+    let len = fields.len();
+    let wrapper = fields.first()?.trim();
+    let after_children = |count: usize, base: usize| {
+        let extra = fields
+            .get(count)?
+            .trim()
+            .parse::<usize>()
+            .ok()?
+            .checked_mul(2)?;
+        (base.checked_add(extra)? == len).then_some(if index > count { extra } else { 0 })
+    };
+    let offset = match (wrapper, tag) {
+        ("37", field) if field.ends_with("Field") => {
+            let offset = usize::from(fields.get(5)?.trim().starts_with('{'));
+            let size = len.checked_sub(offset)?;
+            let extra_service = match field {
+                "PDFDocumentField" => fields.get(57 + offset)?.trim() == "1",
+                "GanttChartField" => fields.get(58 + offset)?.trim() == "1",
+                _ => false,
+            };
+            if size != 59 + usize::from(extra_service) {
+                return None;
+            }
+            offset
+        }
+        ("31", "Button") => long_button_offset(tag, wrapper, len)?,
+        ("12", "LabelDecoration" | "PictureDecoration") if matches!(len, 36 | 37) => len - 36,
+        ("55", "Table") if len >= 99 && index < 54 => 0,
+        ("55", "Table") if index >= 62 => len.checked_sub(99)?,
+        ("22", "ContextMenu" | "AutoCommandBar") => after_children(21, 29)?,
+        ("22", "ColumnGroup" | "ButtonGroup" | "Popup") if index == 20 => {
+            usize::from(fields.get(5)?.trim().starts_with('{'))
+        }
+        ("5", addition) if addition.ends_with("Addition") => after_children(20, 24)?,
+        _ => return None,
+    };
+    index.checked_add(offset).filter(|slot| *slot < len)
+}
+
+pub fn is_multiple_values_tuple(values: &[&str]) -> bool {
+    values.len() == 20 && values.first().map(|field| field.trim()) == Some("1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supplemental_properties_have_reversible_scalar_codes_or_typed_slots() {
+        let mut errors = Vec::new();
+        let mut bindings = 0;
+        for tag in oracle().controls.keys() {
+            for &(name, spec) in supplements(tag) {
+                bindings += 1;
+                if spec.path().is_none() {
+                    errors.push(format!("{tag}.{name} unresolved {:?}", spec.slot_access));
+                }
+                match kind(name) {
+                    Kind::Number if spec.control_wire.len() != 1 => {
+                        errors.push(format!("{tag}.{name} missing numerical control"));
+                    }
+                    Kind::Code => {
+                        if spec.wire_mappings.is_empty() {
+                            errors.push(format!("{tag}.{name} missing codes"));
+                        }
+                        for xml in spec.wire_mappings.keys() {
+                            let expected = canonical(tag, name, xml);
+                            let expected = spec.non_default(expected).then_some(expected);
+                            let code = spec.code(xml);
+                            if code.is_none() || code.and_then(|value| spec.xml(value)) != expected
+                            {
+                                errors.push(format!(
+                                    "{tag}.{name}={xml} code {code:?} expected {expected:?}"
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+        // 146 reported constants, except the unisolated header path and
+        // two typed command-bar settings. Two additions also need alignment.
+        assert_eq!(bindings, 145);
+    }
+}

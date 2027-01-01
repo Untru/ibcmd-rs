@@ -23,6 +23,7 @@ pub mod external_artifact;
 pub mod external_data_source;
 pub mod external_data_source_children;
 pub mod external_named;
+pub mod form_slots;
 pub mod form_source_defaults;
 pub mod graphical_scheme;
 pub mod interface;

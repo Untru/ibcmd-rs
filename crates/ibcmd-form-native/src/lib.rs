@@ -830,7 +830,12 @@ pub fn format_field_item(item: &NativeFieldItem<'_>) -> Option<String> {
     )?;
     let footer_horizontal = root_code(
         item.footer_horizontal_align,
-        &[("Left", "0"), ("Center", "1"), ("Right", "2")],
+        &[
+            ("Left", "0"),
+            ("Center", "1"),
+            ("Right", "2"),
+            ("Auto", "3"),
+        ],
         "3",
     )?;
     let vertical = root_code(
@@ -845,7 +850,7 @@ pub fn format_field_item(item: &NativeFieldItem<'_>) -> Option<String> {
     )?;
     let warning = root_code(
         item.warning_on_edit,
-        &[("Show", "0"), ("DontShow", "1")],
+        &[("Show", "0"), ("DontShow", "1"), ("Auto", "2")],
         "2",
     )?;
     let fixing = root_code(
@@ -1061,7 +1066,7 @@ pub fn format_input_drop_list_settings(
     value_path: &str,
     picture_path: &str,
     present_path: &str,
-    hyperlink: bool,
+    hyperlink: Option<bool>,
     font: &str,
     back_color: &str,
 ) -> String {
@@ -1076,7 +1081,7 @@ pub fn format_input_drop_list_settings(
          {{\"Pattern\"}},{present_path},\"\",{{\"Pattern\"}},0,0}}",
         allow_empty = u8::from(allow_empty_multiple_values),
         allow_duplicates = u8::from(allow_multiple_values_duplicates),
-        hyperlink = if hyperlink { 1 } else { 2 },
+        hyperlink = native_tristate(hyperlink),
     )
 }
 
@@ -1695,13 +1700,13 @@ pub struct NativeCheckBoxPayload<'a> {
     pub three_state: bool,
     /// Slots 4 and 12.
     pub check_box_type: Option<&'a str>,
-    /// Slot 2, the text colour.
+    /// Slot 6, the text colour.
     pub text_color: &'a str,
     /// Slot 3, the background colour.
     pub back_color: &'a str,
     /// Slot 5, the format.
     pub format: &'a str,
-    /// Slot 6, the border.
+    /// Slot 2, the border.
     pub border_color: &'a str,
     /// Slot 7, the font.
     pub font: &'a str,
@@ -1759,7 +1764,7 @@ pub fn format_check_box_payload(payload: &NativeCheckBoxPayload<'_>) -> Option<S
         "2",
     )?;
     Some(format!(
-        "{{11,{three_state},{text_color},{back_color},{kind},{format},{border_color},{font},{item_title_height},{item_width},{item_height},{equal},{tail}}}",
+        "{{11,{three_state},{border_color},{back_color},{kind},{format},{text_color},{font},{item_title_height},{item_width},{item_height},{equal},{tail}}}",
         three_state = u8::from(payload.three_state),
         text_color = payload.text_color,
         back_color = payload.back_color,
@@ -1783,7 +1788,7 @@ pub struct NativeRadioButtonPayload<'a> {
     pub radio_button_type: Option<&'a str>,
     /// Slot 1, the choice list the field offers.
     pub choice_list: &'a str,
-    /// Slot 3, the text colour; slot 5, the background; slot 8, the border.
+    /// The text, border and background colours occupy slots 3, 5 and 8.
     pub text_color: &'a str,
     pub back_color: &'a str,
     pub border_color: &'a str,
@@ -1923,7 +1928,7 @@ pub fn format_radio_button_payload(payload: &NativeRadioButtonPayload<'_>) -> Op
         "2",
     )?;
     Some(format!(
-        "{{8,{choice_list},{columns},{text_color},{font},{back_color},{item_height},{kind},{border_color},{item_title_height},{item_width},{equal}}}",
+        "{{8,{choice_list},{columns},{text_color},{font},{border_color},{item_height},{kind},{back_color},{item_title_height},{item_width},{equal}}}",
         choice_list = payload.choice_list,
         columns = payload.columns,
         text_color = payload.text_color,
@@ -1953,8 +1958,7 @@ pub struct NativePicturePayload<'a> {
     pub height: &'a str,
     pub horizontal_stretch: bool,
     pub vertical_stretch: bool,
-    /// `<PictureSize>`: `Stretch` 1, `Proportionally` 2, `AutoSize` 4,
-    /// `AutoSizeIgnoreScale` 6, `ByFontSize` 7.
+    /// The eight picture-size spellings are encoded by `format_picture_payload`.
     pub picture_size: Option<&'a str>,
     pub hyperlink: bool,
     pub auto_max_width: bool,
@@ -2011,7 +2015,9 @@ pub fn format_picture_payload(payload: &NativePicturePayload<'_>) -> Option<Stri
             ("RealSize", "0"),
             ("Stretch", "1"),
             ("Proportionally", "2"),
+            ("Tile", "3"),
             ("AutoSize", "4"),
+            ("RealSizeIgnoreScale", "5"),
             ("AutoSizeIgnoreScale", "6"),
             ("ByFontSize", "7"),
         ],
@@ -2139,6 +2145,8 @@ pub fn format_spreadsheet_payload(payload: &NativeSpreadsheetPayload<'_>) -> Opt
             ("WhenActive", "0"),
             ("DontShow", "1"),
             ("WhenMultipleCellsSelected", "1"),
+            ("WhenMultipleCellsSelectedWhenActive", "1"),
+            ("Always", "1"),
         ],
         "1",
     )?;
@@ -2148,6 +2156,8 @@ pub fn format_spreadsheet_payload(payload: &NativeSpreadsheetPayload<'_>) -> Opt
             ("WhenActive", "0"),
             ("DontShow", "2"),
             ("WhenMultipleCellsSelected", "3"),
+            ("WhenMultipleCellsSelectedWhenActive", "4"),
+            ("Always", "1"),
         ],
         "1",
     )?;
@@ -2157,7 +2167,11 @@ pub fn format_spreadsheet_payload(payload: &NativeSpreadsheetPayload<'_>) -> Opt
         &[("Normal", "1"), ("Large", "2")],
         "0",
     )?;
-    let drawing_selection = root_code(payload.drawing_selection_show_mode, &[("Show", "0")], "2")?;
+    let drawing_selection = root_code(
+        payload.drawing_selection_show_mode,
+        &[("Show", "0"), ("DontShow", "1"), ("Auto", "2")],
+        "2",
+    )?;
     Some(format!(
         "{{13,{width},{height},{horizontal_stretch},{vertical_stretch},{show_grid},{show_headers},{vertical},{horizontal},0,{protection},{selection},{output},{edit},{show_groups},{border_color},{enable_start_drag},{enable_drag},{events},{scaling},{auto_max_width},{max_width},0,{auto_max_height},{max_height},{show_cell_names},{show_row_and_column_names},0,{vertical_tail},{horizontal_tail},{selection_tail},{drawing_selection}}}",
         width = payload.width,
@@ -2451,7 +2465,11 @@ pub fn format_table_head(head: &NativeTableHead<'_>) -> Option<String> {
         Some(block) => format!("1,{block}"),
         None => "0".to_string(),
     };
-    let representation = root_code(head.representation, &[("List", "0"), ("Tree", "2")], "1")?;
+    let representation = root_code(
+        head.representation,
+        &[("List", "0"), ("HierarchicalList", "1"), ("Tree", "2")],
+        "1",
+    )?;
     let title_location = root_code(
         head.title_location,
         &[
@@ -2726,7 +2744,12 @@ pub fn format_table_tail(tail: &NativeTableTail<'_>) -> Option<String> {
     )?;
     let refresh = root_code(
         tail.refresh_request,
-        &[("PullFromTop", "1"), ("PullFromTopOrBottom", "3")],
+        &[
+            ("None", "0"),
+            ("PullFromTop", "1"),
+            ("PullFromBottom", "2"),
+            ("PullFromTopOrBottom", "3"),
+        ],
         "0",
     )?;
     let height_variant = root_code(
@@ -2867,7 +2890,12 @@ fn format_table_addition_with_identity(
     )?;
     let align = root_code(
         addition.group_horizontal_align,
-        &[("Left", "0"), ("Right", "2")],
+        &[
+            ("Left", "0"),
+            ("Center", "1"),
+            ("Right", "2"),
+            ("Auto", "3"),
+        ],
         "3",
     )?;
     let importance = root_code(
@@ -2935,27 +2963,30 @@ pub fn format_search_control_addition_payload(width: &str, auto_max_width: bool)
     )
 }
 
-/// Member 13 of a `<ViewStatusAddition>` -- sixteen slots, two of them read.
+/// The sixteen-member payload of a `<ViewStatusAddition>`.
 pub fn format_view_status_addition_payload(
     horizontal_location: Option<&str>,
     auto_max_width: bool,
     horizontal_stretch: Option<bool>,
 ) -> Option<String> {
     // `1` is `Center`, as the exporter reads member 11 of the option tuple.
-    let location = root_code(horizontal_location, &[("Left", "0"), ("Center", "1")], "3")?;
+    let location = root_code(
+        horizontal_location,
+        &[
+            ("Left", "0"),
+            ("Center", "1"),
+            ("Right", "2"),
+            ("Auto", "3"),
+        ],
+        "3",
+    )?;
     Some(format!(
         "{{1,0,{stretch},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},\
          {{7,3,0,1,100}},{{7,3,0,1,100}},\
          {{3,0,{{0}},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}},{location},{{0,1,0}},\
          {auto_max_width},0,0}}",
         auto_max_width = u8::from(auto_max_width),
-        // Option member 2 is `<HorizontalStretch>`: `0` when written `false`,
-        // `2` when unwritten (exporter: parse_form_view_status_addition_horizontal_stretch).
-        stretch = if horizontal_stretch == Some(false) {
-            0
-        } else {
-            2
-        },
+        stretch = native_tristate(horizontal_stretch),
     ))
 }
 
@@ -3301,12 +3332,22 @@ pub fn format_label_decoration_payload(
 ) -> Option<String> {
     let horizontal = root_code(
         payload.horizontal_align,
-        &[("Center", "1"), ("Right", "2"), ("Auto", "3")],
+        &[
+            ("Left", "0"),
+            ("Center", "1"),
+            ("Right", "2"),
+            ("Auto", "3"),
+        ],
         "0",
     )?;
     let vertical = root_code(
         payload.vertical_align,
-        &[("Top", "0"), ("Center", "1"), ("Bottom", "2")],
+        &[
+            ("Top", "0"),
+            ("Center", "1"),
+            ("Bottom", "2"),
+            ("Auto", "3"),
+        ],
         "3",
     )?;
     Some(format!(
@@ -3402,6 +3443,7 @@ pub fn format_picture_decoration_payload(
     let size = root_code(
         payload.picture_size,
         &[
+            ("RealSize", "0"),
             ("Stretch", "1"),
             ("Proportionally", "2"),
             ("Tile", "3"),
@@ -4274,6 +4316,7 @@ pub fn format_usual_group_payload(payload: &NativeUsualGroupPayload<'_>) -> Opti
         &[
             ("Vertical", "0"),
             ("Horizontal", "1"),
+            ("HorizontalIfPossible", "1"),
             ("AlwaysHorizontal", "1"),
         ],
         "1",
@@ -4283,6 +4326,7 @@ pub fn format_usual_group_payload(payload: &NativeUsualGroupPayload<'_>) -> Opti
         &[
             ("Vertical", "0"),
             ("Horizontal", "1"),
+            ("HorizontalIfPossible", "2"),
             ("AlwaysHorizontal", "1"),
         ],
         "2",
@@ -4292,6 +4336,7 @@ pub fn format_usual_group_payload(payload: &NativeUsualGroupPayload<'_>) -> Opti
         &[
             ("Vertical", "0"),
             ("Horizontal", "1"),
+            ("HorizontalIfPossible", "2"),
             ("AlwaysHorizontal", "3"),
         ],
         "2",
@@ -4328,6 +4373,7 @@ pub fn format_usual_group_payload(payload: &NativeUsualGroupPayload<'_>) -> Opti
         &[
             ("None", "0"),
             ("StrongSeparation", "1"),
+            ("WeakSeparation", "2"),
             ("NormalSeparation", "3"),
         ],
         "2",
@@ -4395,7 +4441,11 @@ pub fn format_button_group_payload(
     command_source: &str,
     representation: Option<&str>,
 ) -> Option<String> {
-    let representation = root_code(representation, &[("Usual", "1"), ("Compact", "2")], "0")?;
+    let representation = root_code(
+        representation,
+        &[("Auto", "0"), ("Usual", "1"), ("Compact", "2")],
+        "0",
+    )?;
     Some(format!("{{2,{command_source},2,{representation}}}"))
 }
 
@@ -4409,7 +4459,12 @@ pub fn format_command_bar_payload(
 ) -> Option<String> {
     let location = root_code(
         horizontal_location,
-        &[("Center", "1"), ("Right", "2"), ("Auto", "3")],
+        &[
+            ("Left", "0"),
+            ("Center", "1"),
+            ("Right", "2"),
+            ("Auto", "3"),
+        ],
         "0",
     )?;
     Some(format!("{{1,{location},{command_source}}}"))
@@ -4741,7 +4796,7 @@ impl NativePagePayload<'_> {
 }
 
 pub fn format_page_payload(payload: &NativePagePayload<'_>) -> Option<String> {
-    let named = u8::from(payload.group.is_some());
+    let named = root_code(payload.group, GROUP_HEADER_CODES, "0")?;
     let horizontal = root_code(
         payload.group,
         &[
@@ -5031,7 +5086,7 @@ pub struct NativeRootHead<'a> {
     /// Already formatted -- see [`format_russian_title`]. A form that names no
     /// title writes `{1,0}`.
     pub title: &'a str,
-    /// `<Group>`: member 11 only says whether the form names one at all.
+    /// Member 11 distinguishes vertical layout from the other three group modes.
     pub group: Option<&'a str>,
     /// `<ChildItemsWidth>`: `Equal`, `LeftWide`, `LeftWidest`, `LeftNarrow` or
     /// `LeftNarrowest`.
@@ -5094,7 +5149,7 @@ pub fn format_root_head(head: &NativeRootHead<'_>) -> Option<String> {
             .to_string(),
         u8::from(head.auto_title).to_string(),
         head.title.to_string(),
-        u8::from(head.group.is_some()).to_string(),
+        root_code(head.group, GROUP_HEADER_CODES, "0")?,
         root_code(
             head.child_items_width,
             &[
@@ -5241,7 +5296,15 @@ fn root_code(value: Option<&str>, table: &[(&str, &str)], absent: &'static str) 
     }
 }
 
+const GROUP_HEADER_CODES: &[(&str, &str)] = &[
+    ("Vertical", "0"),
+    ("Horizontal", "1"),
+    ("HorizontalIfPossible", "1"),
+    ("AlwaysHorizontal", "1"),
+];
+
 const CHILDREN_ALIGNMENT_CODES: &[(&str, &str)] = &[
+    ("Auto", "0"),
     ("None", "1"),
     ("ItemsLeftTitlesLeft", "2"),
     ("ItemsRightTitlesLeft", "3"),
@@ -7467,21 +7530,13 @@ mod tests {
             )
         );
 
-        // Neither corpus stores `<HorizontalAlign>Left` or `<VerticalAlign>Auto`
-        // anywhere, so nothing says what they would write.
         assert_eq!(
             format_label_decoration_payload(&NativeLabelDecorationPayload {
                 horizontal_align: Some("Left"),
-                ..NativeLabelDecorationPayload::default()
-            }),
-            None
-        );
-        assert_eq!(
-            format_label_decoration_payload(&NativeLabelDecorationPayload {
                 vertical_align: Some("Auto"),
                 ..NativeLabelDecorationPayload::default()
             }),
-            None
+            format_label_decoration_payload(&NativeLabelDecorationPayload::default())
         );
         assert_eq!(format_native_control_border(Some("Dotted"), "1"), None);
     }
@@ -7571,14 +7626,12 @@ mod tests {
             )
         );
 
-        // `<PictureSize>RealSize` is never stored, so it is refused rather than
-        // taking the 0 an absent `<PictureSize>` writes.
         assert_eq!(
             format_picture_decoration_payload(&NativePictureDecorationPayload {
                 picture_size: Some("RealSize"),
                 ..NativePictureDecorationPayload::default()
             }),
-            None
+            format_picture_decoration_payload(&NativePictureDecorationPayload::default())
         );
     }
 
@@ -8429,13 +8482,12 @@ mod tests {
         .expect("a payload");
         assert!(vertical.starts_with("{29,0,0,2,1,"));
         assert!(vertical.ends_with(",0,3}"));
-        // A spelling the corpus never stores is refused, not defaulted.
-        assert!(
+        assert_eq!(
             format_usual_group_payload(&NativeUsualGroupPayload {
                 group: Some("HorizontalIfPossible"),
                 ..NativeUsualGroupPayload::plain()
-            })
-            .is_none()
+            }),
+            Some(plain)
         );
     }
 
@@ -8569,8 +8621,11 @@ mod tests {
             .expect("a payload")
             .contains(",0,0,1,1,{3,4,{0}},")
         );
-        // A spelling the corpus never stores is refused, not defaulted.
-        assert!(format_button_group_payload("{0}", Some("Auto")).is_none());
+        assert_eq!(
+            format_button_group_payload("{0}", Some("Auto")),
+            format_button_group_payload("{0}", None)
+        );
+        assert!(format_button_group_payload("{0}", Some("Unknown")).is_none());
     }
 
     /// The document and picture payloads, exactly as ERP УХ bodies store
@@ -8629,12 +8684,14 @@ mod tests {
         assert!(spoken.starts_with("{10,0,0,0,0,"));
         assert!(spoken.contains(",0,0,1,{1,0},"));
         assert!(spoken.ends_with(",{0,1,0},0,6,0,0,3,1,100}"));
-        assert_eq!(
+        assert!(picture(Some("Tile")).contains("-1,-1,1,0,\"\"},3,0,0,{1,0},"));
+        assert!(picture(Some("RealSizeIgnoreScale")).contains("-1,-1,1,0,\"\"},5,0,0,{1,0},"));
+        assert!(
             format_picture_payload(&NativePicturePayload {
-                picture_size: Some("Tile"),
+                picture_size: Some("Unknown"),
                 ..NativePicturePayload::default()
-            }),
-            None
+            })
+            .is_none()
         );
 
         // A spreadsheet field that names neither scroll bar carries 1 in the

@@ -809,6 +809,10 @@ impl FormAutoCommandBarHorizontalAlign {
 impl FormNestedAutoCommandBarSchema {
     pub const XML_TAG: &'static str = "AutoCommandBar";
 
+    pub fn is_property(name: &[u8]) -> bool {
+        name != b"ChildItems"
+    }
+
     pub fn is_item_tag(tag: &str) -> bool {
         tag == Self::XML_TAG
     }
@@ -2352,7 +2356,12 @@ impl FormFieldHeaderPictureSchema {
             || top_level_offset > 1
             || !matches!(
                 item_tag,
-                "LabelField" | "InputField" | "CheckBoxField" | "PictureField" | "PDFDocumentField"
+                "LabelField"
+                    | "InputField"
+                    | "PeriodField"
+                    | "CheckBoxField"
+                    | "PictureField"
+                    | "PDFDocumentField"
             )
         {
             return None;
@@ -2442,7 +2451,12 @@ impl FormFieldHeaderPictureSchema {
             || top_level_offset > 1
             || !matches!(
                 item_tag,
-                "LabelField" | "InputField" | "CheckBoxField" | "PictureField" | "PDFDocumentField"
+                "LabelField"
+                    | "InputField"
+                    | "PeriodField"
+                    | "CheckBoxField"
+                    | "PictureField"
+                    | "PDFDocumentField"
             )
         {
             return None;
@@ -3874,6 +3888,7 @@ pub struct FormFieldTitleLocationSchema {
 pub enum FormWarningOnEditRepresentation {
     Show,
     DontShow,
+    Auto,
 }
 
 impl FormWarningOnEditRepresentation {
@@ -3881,6 +3896,7 @@ impl FormWarningOnEditRepresentation {
         match self {
             Self::Show => "Show",
             Self::DontShow => "DontShow",
+            Self::Auto => "Auto",
         }
     }
 
@@ -3888,6 +3904,7 @@ impl FormWarningOnEditRepresentation {
         match value {
             "Show" => Some(Self::Show),
             "DontShow" => Some(Self::DontShow),
+            "Auto" => Some(Self::Auto),
             _ => None,
         }
     }
@@ -3896,6 +3913,7 @@ impl FormWarningOnEditRepresentation {
         match self {
             Self::Show => "0",
             Self::DontShow => "1",
+            Self::Auto => "2",
         }
     }
 }
@@ -4499,13 +4517,34 @@ impl FormPeriodFieldSchema {
     pub const BORDER: usize = 8;
     pub const AUTO_MAX_WIDTH: usize = 9;
     pub const MAX_WIDTH: usize = 10;
+    pub const MIN_WIDTH: usize = 11;
     pub const AUTO_MAX_HEIGHT: usize = 12;
     pub const MAX_HEIGHT: usize = 13;
 
     pub fn supports_xml_property(name: &str) -> bool {
         matches!(
             name,
-            "DataPath"
+            "Title"
+                | "ToolTip"
+                | "WarningOnEdit"
+                | "WarningOnEditRepresentation"
+                | "EditMode"
+                | "AutoCellHeight"
+                | "CellHyperlink"
+                | "ShowInHeader"
+                | "ShowInFooter"
+                | "HeaderPicture"
+                | "FooterPicture"
+                | "HeaderHorizontalAlign"
+                | "FooterHorizontalAlign"
+                | "FooterText"
+                | "FooterTextColor"
+                | "FooterBackColor"
+                | "FooterFont"
+                | "FixingInTable"
+                | "MinWidth"
+                | "OnMainServerUnavalableBehavior"
+                | "DataPath"
                 | "Width"
                 | "Height"
                 | "HorizontalStretch"
@@ -4548,7 +4587,18 @@ impl FormPeriodFieldSchema {
     pub fn is_xml_service_property(name: &str) -> bool {
         matches!(
             name,
-            "ContextMenu" | "ExtendedTooltip" | "Font" | "TitleFont" | "Border"
+            "ContextMenu"
+                | "ExtendedTooltip"
+                | "Font"
+                | "TitleFont"
+                | "Border"
+                | "Title"
+                | "ToolTip"
+                | "WarningOnEdit"
+                | "HeaderPicture"
+                | "FooterPicture"
+                | "FooterText"
+                | "FooterFont"
         )
     }
 
@@ -4562,19 +4612,32 @@ impl FormPeriodFieldSchema {
                         !segment.is_empty() && !segment.chars().any(char::is_whitespace)
                     })
             }
-            "Width" | "Height" | "MaxWidth" | "MaxHeight" | "TitleHeight" => trimmed
+            "WarningOnEditRepresentation" => matches!(trimmed, "Show" | "DontShow" | "Auto"),
+            "EditMode" => matches!(trimmed, "Directly" | "EnterOnInput"),
+            "FixingInTable" => matches!(trimmed, "None" | "Left" | "Right"),
+            "OnMainServerUnavalableBehavior" => {
+                matches!(trimmed, "Auto" | "MakeDisable" | "DontChangeBehavior")
+            }
+            "AutoCellHeight" | "CellHyperlink" | "ShowInHeader" | "ShowInFooter" => {
+                matches!(trimmed, "true" | "false")
+            }
+            "Width" | "Height" | "MinWidth" | "MaxWidth" | "MaxHeight" | "TitleHeight" => trimmed
                 .parse::<u32>()
                 .is_ok_and(|number| number.to_string() == trimmed),
             "HorizontalStretch" | "VerticalStretch" | "AutoMaxWidth" | "AutoMaxHeight"
             | "ReadOnly" | "Visible" | "Enabled" | "DefaultItem" => {
                 matches!(trimmed, "true" | "false")
             }
-            "BorderColor" | "TitleBackColor" | "TitleTextColor" => !trimmed.is_empty(),
+            "BorderColor" | "TitleBackColor" | "TitleTextColor" | "FooterTextColor"
+            | "FooterBackColor" => !trimmed.is_empty(),
             "TitleLocation" => matches!(
                 trimmed,
                 "Auto" | "None" | "Left" | "Top" | "Right" | "Bottom"
             ),
-            "HorizontalAlign" | "GroupHorizontalAlign" => {
+            "HorizontalAlign"
+            | "GroupHorizontalAlign"
+            | "HeaderHorizontalAlign"
+            | "FooterHorizontalAlign" => {
                 matches!(trimmed, "Auto" | "Left" | "Center" | "Right")
             }
             "VerticalAlign" | "GroupVerticalAlign" => {
@@ -4682,14 +4745,96 @@ impl FormPeriodFieldSchema {
             && compact(options[Self::EVENTS]) == "{0,1,0}"
             && (compact(options[Self::BORDER]).starts_with("{3,0,")
                 || compact(options[Self::BORDER]).starts_with("{4,0,"))
-            && options[11] == "0"
+            && options[Self::MIN_WIDTH].parse::<u32>().is_ok()
     }
 }
 
 impl FormFieldSchema {
+    pub fn supports_title_font_slot(wrapper: &str, tag: &str) -> bool {
+        matches!(wrapper, "37" | "48")
+            && matches!(
+                tag,
+                "InputField"
+                    | FormPeriodFieldSchema::XML_TAG
+                    | "LabelField"
+                    | "CheckBoxField"
+                    | "PictureField"
+                    | "RadioButtonField"
+                    | "TextDocumentField"
+                    | "FormattedDocumentField"
+                    | "HTMLDocumentField"
+                    | "CalendarField"
+                    | "GraphicalSchemaField"
+                    | "SpreadSheetDocumentField"
+                    | "ProgressBarField"
+                    | "TrackBarField"
+                    | "ChartField"
+            )
+    }
+
+    pub fn has_simple_header(tag: &str) -> bool {
+        matches!(
+            tag,
+            "InputField"
+                | FormPeriodFieldSchema::XML_TAG
+                | "LabelField"
+                | "CheckBoxField"
+                | "PictureField"
+        )
+    }
+
+    pub fn has_early_tooltip(tag: &str) -> bool {
+        matches!(
+            tag,
+            "InputField"
+                | FormPeriodFieldSchema::XML_TAG
+                | "LabelField"
+                | "CheckBoxField"
+                | "PictureField"
+                | "RadioButtonField"
+                | "CalendarField"
+                | "ProgressBarField"
+                | "TrackBarField"
+                | "ChartField"
+                | "GanttChartField"
+                | "ColumnGroup"
+                | "TextDocumentField"
+                | "FormattedDocumentField"
+                | "HTMLDocumentField"
+        )
+    }
+
+    pub fn has_late_tooltip(tag: &str) -> bool {
+        !Self::has_early_tooltip(tag)
+            && !matches!(
+                tag,
+                "SpreadSheetDocumentField"
+                    | "Table"
+                    | "LabelDecoration"
+                    | "PictureDecoration"
+                    | "UsualGroup"
+                    | "ButtonGroup"
+                    | "Popup"
+                    | "Pages"
+                    | "Page"
+                    | "CommandBar"
+            )
+    }
+
+    pub fn multiple_values_hyperlink(members: &[&str]) -> Option<bool> {
+        match members.get(1)?.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        }
+    }
+
     /// Known XML declarations without a measured storage mapping for this field kind.
-    pub fn has_unmapped_xml_property(_field: &str, _property: &str) -> bool {
-        false
+    pub fn has_unmapped_xml_property(field: &str, property: &str) -> bool {
+        matches!(
+            (field, property),
+            ("InputField", "MultipleValuesPicture") | ("ColumnGroup", "HeaderDataPath")
+        )
     }
 
     /// Validates a scalar property value for the ten measured field properties
@@ -4783,6 +4928,7 @@ impl FormFieldSchema {
                 | "PDFDocumentField"
                 | "SpreadSheetDocumentField"
                 | "CheckBoxField"
+                | "RadioButtonField"
                 | "ProgressBarField"
                 | "PeriodField"
         )
@@ -4793,6 +4939,7 @@ impl FormFieldSchema {
         matches!(
             item_tag,
             "InputField"
+                | "PeriodField"
                 | "LabelField"
                 | "CheckBoxField"
                 | "PictureField"
@@ -4919,16 +5066,16 @@ impl FormFieldSchema {
             // `InformationRegisters/НастройкиПравДоступаПользователейБланки/
             // Forms/ФормаСписка` and two of
             // `Catalogs/БланкиОтчетов/Forms/МастерСозданияНовыхСтрок` -- with no
-            // counter-example on any corpus. Members 2 and 6 read the unset
-            // shape on every check box of every corpus, so neither is claimed.
-            "CheckBoxField" => ("3", 13, "11", None, Some(3), None),
+            // counter-example on any corpus. The isolated colour sweep
+            // distinguishes the other two slots (border 2, text 6).
+            "CheckBoxField" => ("3", 13, "11", Some(6), Some(3), Some(2)),
             // Option slot 10 holds the text colour on all 2 212 native
             // `PictureField` items: unset on the 2 195 without a `<TextColor>`,
             // readable on all 17 that carry one.
             "PictureField" => ("4", 24, "10", Some(10), None, Some(11)),
             // Likewise option slot 3 on all 1 381 native `RadioButtonField`
             // items.
-            "RadioButtonField" => ("5", 12, "8", Some(3), None, None),
+            "RadioButtonField" => ("5", 12, "8", Some(3), Some(8), Some(5)),
             "SpreadSheetDocumentField" => ("6", 32, "13", None, None, Some(15)),
             "TextDocumentField" => ("7", 16, "5", None, None, Some(8)),
             "CalendarField" => ("8", 24, "6", None, None, None),
@@ -5019,7 +5166,7 @@ impl FormFieldSchema {
             vertical_stretch_option_slot: (item_tag == "PictureField").then_some(4),
             show_in_header_slot: matches!(
                 item_tag,
-                "InputField" | "LabelField" | "CheckBoxField" | "PictureField"
+                "InputField" | "PeriodField" | "LabelField" | "CheckBoxField" | "PictureField"
             )
             .then_some(20 + top_level_offset),
             // `CheckBoxField` reads the flag out of the very same
@@ -5031,7 +5178,7 @@ impl FormFieldSchema {
             // throughout and no check box there carries the element.
             auto_cell_height_slot: matches!(
                 item_tag,
-                "InputField" | "LabelField" | "PictureField" | "CheckBoxField"
+                "InputField" | "PeriodField" | "LabelField" | "PictureField" | "CheckBoxField"
             )
             .then_some(28 + top_level_offset),
             // Slot `22 + top_level_offset` carries `CellHyperlink` for every
@@ -5044,11 +5191,14 @@ impl FormFieldSchema {
             // slot at the shifted index and never carry the property.
             cell_hyperlink_slot: matches!(
                 item_tag,
-                "InputField" | "LabelField" | "PictureField" | "CheckBoxField"
+                "InputField" | "PeriodField" | "LabelField" | "PictureField" | "CheckBoxField"
             )
             .then_some(22 + top_level_offset),
-            show_in_footer_slot: matches!(item_tag, "InputField" | "LabelField" | "PictureField")
-                .then_some(21 + top_level_offset),
+            show_in_footer_slot: matches!(
+                item_tag,
+                "InputField" | "PeriodField" | "LabelField" | "PictureField"
+            )
+            .then_some(21 + top_level_offset),
             read_only_slot: matches!(
                 item_tag,
                 "InputField"
@@ -5082,6 +5232,7 @@ impl FormFieldSchema {
             fixing_in_table_slot: matches!(
                 item_tag,
                 "InputField"
+                    | "PeriodField"
                     | "LabelField"
                     | "CheckBoxField"
                     | "PictureField"
@@ -5442,6 +5593,10 @@ pub struct FormButtonCommonSchema {
 }
 
 impl FormButtonCommonSchema {
+    pub fn is_item_tag(tag: &str) -> bool {
+        tag == "Button"
+    }
+
     pub fn from_raw_layout(
         wrapper: &str,
         field_count: usize,
@@ -6898,10 +7053,19 @@ impl FormRootPropertyBagSchema {
         Self::CATALOG_STORAGE_UNDEFINED_KEY,
         Self::CATALOG_STORAGE_FLAG_KEY,
     ];
-    pub const DOCUMENT_AUTO_TIME_VALUES: [(&'static str, &'static str); 2] =
-        [("DontUse", "0"), ("CurrentOrLast", "3")];
-    pub const DOCUMENT_POSTING_MODE_VALUES: [(&'static str, &'static str); 2] =
-        [("Regular", "0"), ("Auto", "3")];
+    pub const DOCUMENT_AUTO_TIME_VALUES: [(&'static str, &'static str); 5] = [
+        ("DontUse", "0"),
+        ("Last", "1"),
+        ("First", "2"),
+        ("CurrentOrLast", "3"),
+        ("CurrentOrFirst", "4"),
+    ];
+    pub const DOCUMENT_POSTING_MODE_VALUES: [(&'static str, &'static str); 4] = [
+        ("Regular", "0"),
+        ("RealTime", "1"),
+        ("Ask", "2"),
+        ("Auto", "3"),
+    ];
     pub const SETTINGS_COMPOSER_TYPE: &'static str = "dcsset:SettingsComposer";
     /// On the measured settings-composer forms these storage-only fields
     /// are fixed. They share key numbers with report fields, but not their
@@ -6926,12 +7090,16 @@ impl FormRootPropertyBagSchema {
     pub const REPORT_RESULT_APPLICATION_MODE_KEY: &'static str = "29";
     pub const REPORT_FORM_TYPE_VALUES: [(&'static str, &'static str); 3] =
         [("Main", "0"), ("Settings", "1"), ("Variant", "2")];
-    pub const REPORT_AUTO_SHOW_STATE_VALUES: [(&'static str, &'static str); 3] =
-        [("Auto", "0"), ("DontShow", "1"), ("ShowOnComposition", "3")];
+    pub const REPORT_AUTO_SHOW_STATE_VALUES: [(&'static str, &'static str); 4] = [
+        ("Auto", "0"),
+        ("DontShow", "1"),
+        ("Show", "2"),
+        ("ShowOnComposition", "3"),
+    ];
     pub const REPORT_RESULT_VIEW_MODE_VALUES: [(&'static str, &'static str); 3] =
         [("Auto", "0"), ("Default", "1"), ("Compact", "2")];
-    pub const REPORT_RESULT_APPLICATION_MODE_VALUES: [(&'static str, &'static str); 1] =
-        [("Auto", "0")];
+    pub const REPORT_RESULT_APPLICATION_MODE_VALUES: [(&'static str, &'static str); 3] =
+        [("Auto", "0"), ("Apply", "1"), ("DontApply", "2")];
     pub const REPORT_SOURCE_KEYS: [&'static str; 8] = [
         Self::REPORT_RESULT_KEY,
         Self::REPORT_DETAILS_DATA_KEY,
@@ -8893,6 +9061,7 @@ pub enum FormTableXmlProperty {
 pub fn normalize_form_table_command_bar_location_xml(value: &str) -> Option<&'static str> {
     match value {
         "None" => Some("None"),
+        "Auto" => Some("Auto"),
         "Top" => Some("Top"),
         "Bottom" => Some("Bottom"),
         _ => None,
@@ -9489,6 +9658,44 @@ pub fn form_table_counted_property_bag_bounds(fields: &[&str]) -> Option<(usize,
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct FormTableSchema;
 
+/// Short wrapper-55 patch templates end with a counted patch bag directly
+/// after the command/event markers. Full records instead have the complete
+/// appearance run, a different bag and a fixed suffix. The keys overlap.
+#[derive(Clone, Copy)]
+pub enum FormTableTemplateProperty {
+    UseAlternationRowColor,
+    DefaultItem,
+    RestoreCurrentRow,
+    RowPictureDataPath,
+}
+
+impl FormTableTemplateProperty {
+    pub fn slot(self, fields: &[&str]) -> Option<usize> {
+        const COUNT: usize = 49;
+        if fields.first()?.trim() != "55" || !fields.get(5)?.trim().starts_with('"') {
+            return None;
+        }
+        let count = fields.get(COUNT)?.trim().parse::<usize>().ok()?;
+        let pairs = fields.get(COUNT + 1..)?;
+        if pairs.len() != count.checked_mul(2)? || fields.len() >= FormTableSchema::BASE_FIELD_COUNT
+        {
+            return None;
+        }
+        let key = match self {
+            Self::UseAlternationRowColor => "9",
+            Self::DefaultItem => "11",
+            Self::RestoreCurrentRow => "12",
+            Self::RowPictureDataPath => "19",
+        };
+        let mut found = pairs
+            .chunks_exact(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0].trim() == key);
+        let (index, _) = found.next()?;
+        found.next().is_none().then_some(COUNT + 2 + index * 2)
+    }
+}
+
 impl FormTableSchema {
     /// Standard command for clearing stored marks on a table.
     pub const CLEAR_MARKS_COMMAND: &str = "ClearTableMarksAppearance";
@@ -9645,6 +9852,35 @@ impl FormTableSchema {
         form_table_counted_property_bag_bounds(fields)
     }
 
+    /// The sweep inserts an explicit boolean even for false. Only extend a
+    /// well-formed, ordered bag with enough room for the full record suffix.
+    pub fn missing_property_insertion_slot(
+        self,
+        fields: &[&str],
+        missing: FormTablePropertyBagKey,
+    ) -> Option<usize> {
+        let (start, end) = self.counted_property_bag_bounds(fields)?;
+        let reserve = Self::BASE_FIELD_COUNT.checked_sub(start)?;
+        if fields.len().checked_sub(end)? < reserve {
+            return None;
+        }
+        let wanted = missing.key().parse::<usize>().ok()?;
+        let mut previous = None;
+        let mut insertion = end;
+        for index in (start..end).step_by(2) {
+            let raw = fields[index].trim();
+            let key = raw.parse::<usize>().ok()?;
+            if key == wanted || key.to_string() != raw || previous.is_some_and(|p| key <= p) {
+                return None;
+            }
+            if key > wanted && insertion == end {
+                insertion = index;
+            }
+            previous = Some(key);
+        }
+        Some(insertion)
+    }
+
     pub fn counted_property_bag_value_slot(
         self,
         fields: &[&str],
@@ -9701,6 +9937,14 @@ impl FormTableSchema {
     }
 
     pub const XML_TAG: &str = "Table";
+
+    pub fn empty_picture_binding(raw: &str) -> bool {
+        raw.trim() == "{0}"
+    }
+
+    pub fn populated_picture_string(compact: &str) -> bool {
+        compact != r#"{"S",""}"#
+    }
 
     pub const fn data_path_slot(self) -> usize {
         Self::DATA_PATH_SLOT
@@ -9971,11 +10215,10 @@ impl FormTableSchema {
         // 3.0.21.3, 1 551 tables: `0` on the 1 503 that write nothing, `1` on
         // all 43 that say `PullFromTop` and `3` on all 5 that say
         // `PullFromTopOrBottom`.  ERP УХ 3.2.12.6, 7 967 tables: `0` on 7 627
-        // and `1` on all 30 that say `PullFromTop`, with no `3`.  Code `2` is
-        // observed nowhere and stays unspelled rather than being guessed into
-        // the run.
+        // and `1` on all 30 that say `PullFromTop`, with no `3`. The isolated sweep adds 2.
         match fields.get(slot)?.trim() {
             "1" => Some("PullFromTop"),
+            "2" => Some("PullFromBottom"),
             "3" => Some("PullFromTopOrBottom"),
             _ => None,
         }
@@ -9991,6 +10234,14 @@ impl FormTableSchema {
 
     pub fn read_only(self, fields: &[&str]) -> Option<bool> {
         self.explicit_true(fields, FormTableSlot::ReadOnly)
+    }
+
+    pub const fn default_item_slot(self) -> usize {
+        FormTableSlot::DefaultItem.index()
+    }
+
+    pub const fn use_alternation_row_color_slot(self) -> usize {
+        FormTableSlot::UseAlternationRowColor.index()
     }
 
     pub fn default_item(self, fields: &[&str]) -> Option<bool> {
@@ -10247,6 +10498,7 @@ impl FormSpreadsheetDocumentFieldProperties {
                 Some("0") => Some("WhenActive"),
                 Some("2") => Some("DontShow"),
                 Some("3") => Some("WhenMultipleCellsSelected"),
+                Some("4") => Some("WhenMultipleCellsSelectedWhenActive"),
                 _ => None,
             },
             // Slot 12 is one code, not a flag with a hole in it, and it uses
@@ -10277,12 +10529,10 @@ impl FormSpreadsheetDocumentFieldProperties {
             // platform writes `<ShowGroups>false</ShowGroups>` on.  No other
             // code occurs.
             show_groups: explicit_false(14),
-            // The last slot of the tuple: `2` on the 221 items with no
-            // `<DrawingSelectionShowMode>` and `0` on the one that says
-            // `Show`.  No other code occurs, so the two remaining codes are
-            // unobserved and go unread rather than guessed.
+            // The isolated sweep also produced 1 for DontShow.
             drawing_selection_show_mode: match option(31) {
                 Some("0") => Some("Show"),
+                Some("1") => Some("DontShow"),
                 _ => None,
             },
         })
@@ -10314,14 +10564,12 @@ pub enum FormTablePropertyBagKey {
     AutoRefreshPeriod,
     Period,
     ChoiceFoldersAndItems,
-    UseAlternationRowColor,
     RowFilter,
-    DefaultItem,
     RestoreCurrentRow,
     UpdateOnDataChange,
     TopLevelParent,
     UserSettingsGroup,
-    RowPictureDataPath,
+    PicturePathString,
     AllowGettingCurrentRowUrl,
 }
 
@@ -10336,7 +10584,6 @@ impl FormTablePropertyBagKey {
             Self::AutoRefreshPeriod => "6",
             Self::Period => "7",
             Self::ChoiceFoldersAndItems => "8",
-            Self::UseAlternationRowColor => "9",
             // `RowFilter` is key 13, not key 10.  Walking the counted bag of
             // all 4 543 native `Table` items of UT 11.5.27.75 (the walk reads
             // cleanly on every one of them): key 13 is present, and always as
@@ -10346,12 +10593,11 @@ impl FormTablePropertyBagKey {
             // of which writes a `<RowFilter>` -- so reading it as the filter
             // answered for a different member on every dynamic list.
             Self::RowFilter => "13",
-            Self::DefaultItem => "11",
-            Self::RestoreCurrentRow => "12",
+            Self::RestoreCurrentRow => "9",
             Self::UpdateOnDataChange => "14",
             Self::TopLevelParent => "15",
             Self::UserSettingsGroup => "16",
-            Self::RowPictureDataPath => "19",
+            Self::PicturePathString => "19",
             Self::AllowGettingCurrentRowUrl => "20",
         }
     }
@@ -10395,7 +10641,6 @@ pub enum FormInputFieldExtendedOptionSlot {
     ChoiceListHeight,
     DropListWidth,
     QuickChoice,
-    AutoCellHeight,
     ChoiceFoldersAndItems,
     ChoiceForm,
     ChoiceParameterLinks,
@@ -10435,15 +10680,6 @@ pub enum FormInputFieldExtendedOptionSlot {
 }
 
 impl FormInputFieldExtendedOptionSlot {
-    /// Measured InputField codes, also the SpecialTextInputMode values in
-    /// EDT 2025.2.3 Form.xcore. Zero omits the XML property.
-    pub const SPECIAL_TEXT_INPUT_MODES: &[(&str, &str)] = &[
-        ("DigitsAndPunctuation", "2"),
-        ("Email", "4"),
-        ("PhoneNumber", "5"),
-        ("Digits", "6"),
-    ];
-
     pub const fn index(self) -> usize {
         match self {
             Self::ChoiceList => 1,
@@ -10487,7 +10723,6 @@ impl FormInputFieldExtendedOptionSlot {
             Self::ChoiceForm => 25,
             Self::ChoiceParameterLinks => 26,
             Self::ChoiceParameters => 27,
-            Self::AutoCellHeight => 28,
             Self::AutoChoiceIncomplete => 28,
             Self::Format => 29,
             Self::EditFormat => 30,
@@ -10579,6 +10814,7 @@ impl FormInputFieldExtendedOptionSlot {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum FormFieldTopLevelSlot {
     DefaultItem,
+    AutoCellHeight,
     TitleTextColor,
     TitleFont,
     FooterTextColor,
@@ -10586,9 +10822,13 @@ pub enum FormFieldTopLevelSlot {
 }
 
 impl FormFieldTopLevelSlot {
+    /// Unspecified part of a newly created extended input header, up to the payload.
+    pub const EXTENDED_HEADER: std::ops::Range<usize> = 25..FormFieldSchema::OPTIONS_BASE_SLOT;
+
     pub const fn index(self, top_level_offset: usize) -> usize {
         match self {
             Self::DefaultItem => 16 + top_level_offset,
+            Self::AutoCellHeight => 28 + top_level_offset,
             // The title colour is the slot immediately ahead of the title font,
             // exactly as it is for the grouping controls (16 before 17) and for
             // `Table` (49 before 50). On the 90 000-odd field items of the
