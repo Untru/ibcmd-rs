@@ -106,3 +106,11 @@ Zero in both directions means unmeasured, even if transitivity fixes the order.
 The comparison covers every rank, including services and options absent from both
 trees. Existing tie order is not a native measurement. This is a table comparison,
 without a compiled export or a new parity run.
+
+The combined ordering test uses native_sibling_order.txt. Each section is one owner,
+with * for identical chains on both builds. A line gives a chain of precedence,
+without claiming adjacency. The 1,152 and 1,150 edges in the transitive reductions
+preserve all measured pairs. For the four absent fields only the isolated sample
+envelope is included. The test queues the union of the observed children and the
+build's isolated properties on one element per owner and build. This checks insertion
+order separately from the validity of combinations of values.

@@ -932,6 +932,76 @@ mod tests {
     }
 
     #[test]
+    fn all_modern_siblings_together_follow_native_constraints() -> Result<()> {
+        use ibcmd_schema::form_slots::Build;
+        use std::collections::BTreeSet;
+
+        // Each line is an ordered chain, independent of the other lines.
+        // The transitive reduction retains every observed comparison without
+        // imposing a tie-break on unrelated siblings. See form-slots-85.md.
+        let cases = include_str!("native_sibling_order.txt").replace("\r\n", "\n");
+        for (build, version) in [(Build::V851, "2.21"), (Build::V854, "2.22")] {
+            let mut owners = BTreeSet::new();
+            for case in cases.trim().split("\n\n") {
+                let (header, chains) = case.split_once('\n').expect("owner and sibling chains");
+                let (dialect, tag) = header.split_once(' ').expect("dialect and owner");
+                if dialect != "*" && dialect != version {
+                    continue;
+                }
+                assert!(owners.insert(tag), "{version} duplicate <{tag}>");
+                let mut names: BTreeSet<_> = chains.split_ascii_whitespace().collect();
+                let probes = build.controls().get(tag);
+                if let Some(properties) = probes {
+                    names.extend(properties.keys().map(String::as_str));
+                }
+                // Ordering only. These placeholders need no property values,
+                // bindings or mutually exclusive control modes.
+                let source = format!("<{tag}>\r\n</{tag}>");
+                let mut edits = XmlEdits::new(&source)?;
+                for &name in names.iter().rev() {
+                    edits.insert_child(0, name, &format!("<{name}/>\r\n"))?;
+                }
+                let xml = edits.finish_with_order(slots::child_order)?;
+                let result = XmlEdits::new(&xml)?;
+                let ranks: BTreeMap<_, _> = result.elements[0]
+                    .children
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &child)| (result.elements[child].tag.as_str(), i))
+                    .collect();
+                assert_eq!(ranks.len(), names.len(), "{version} <{tag}>");
+                for chain in chains.lines() {
+                    let path: Vec<_> = chain.split_ascii_whitespace().collect();
+                    for pair in path.windows(2) {
+                        assert!(
+                            ranks[pair[0]] < ranks[pair[1]],
+                            "{version} <{tag}> expected {} before {}",
+                            pair[0],
+                            pair[1]
+                        );
+                    }
+                }
+                // The isolated field sweeps supply these anchors even for
+                // the four kinds absent from the native trees.
+                if FIELD_TAGS.contains(&tag) {
+                    for name in probes.expect("field sweep").keys() {
+                        let rank = ranks[name.as_str()];
+                        assert!(
+                            ranks["DataPath"] < rank && rank < ranks["ContextMenu"],
+                            "{version} <{tag}> {name} outside the field anchors"
+                        );
+                    }
+                }
+            }
+            assert_eq!(owners.len(), build.controls().len() + 2);
+            for tag in build.controls().keys() {
+                assert!(owners.contains(tag.as_str()), "{version} missing <{tag}>");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn auto_edit_follows_the_column_header_footer_and_required_mark() -> Result<()> {
         let xml = concat!(
             "<InputField>\r\n",
