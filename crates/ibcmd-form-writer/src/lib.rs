@@ -9479,6 +9479,7 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
     validate_form_document_with(
         xml,
         writes_8_5_layout(xml),
+        true,
         Period::supports_xml_property,
         Period::xml_scalar_is_measured,
     )
@@ -9491,6 +9492,7 @@ pub fn validate_stored_form_xml_document(xml: &[u8]) -> Result<()> {
     validate_form_document_with(
         xml,
         false,
+        false,
         Period::supports_stored_xml_property,
         Period::stored_xml_scalar_is_measured,
     )
@@ -9499,6 +9501,7 @@ pub fn validate_stored_form_xml_document(xml: &[u8]) -> Result<()> {
 fn validate_form_document_with(
     xml: &[u8],
     modern: bool,
+    full_writer: bool,
     supports_period_property: fn(&str) -> bool,
     period_scalar_is_measured: fn(&str, &str) -> bool,
 ) -> Result<()> {
@@ -9555,6 +9558,14 @@ fn validate_form_document_with(
                     let mut attribute_count = 0;
                     for attribute in event.attributes() {
                         let attribute = attribute?;
+                        if full_writer && attribute.key.as_ref() == b"DisplayImportance" {
+                            let value = attribute.unescape_value()?;
+                            if ibcmd_form_native::native_display_importance(Some(&value)).is_none()
+                            {
+                                anyhow::bail!("unmeasured PeriodField.DisplayImportance {value}");
+                            }
+                            continue;
+                        }
                         if !ibcmd_form_schema::FormPeriodFieldSchema::xml_attribute_is_measured(
                             attribute.key.as_ref(),
                             &attribute.unescape_value()?,

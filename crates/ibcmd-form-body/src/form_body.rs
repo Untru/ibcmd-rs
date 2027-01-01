@@ -33263,7 +33263,6 @@ fn format_form_body_open_xml_with_dcs_profiles(
             .map(|value| format!(" DisplayImportance=\"{}\"", escape_xml_text(value)))
             .unwrap_or_default();
         if !command_bar.measured.is_empty()
-            || command_bar.display_importance.is_some()
             || command_bar.horizontal_align.is_some()
             || command_bar.autofill == Some(false)
             || !command_bar.child_items.is_empty()
@@ -33287,7 +33286,7 @@ fn format_form_body_open_xml_with_dcs_profiles(
             xml.push_str("\t</AutoCommandBar>\r\n");
         } else {
             xml.push_str(&format!(
-                "\t<AutoCommandBar name=\"{}\" id=\"{}\"/>\r\n",
+                "\t<AutoCommandBar name=\"{}\" id=\"{}\"{display_importance}/>\r\n",
                 escape_xml_text(&command_bar.name),
                 escape_xml_text(&command_bar.id)
             ));
@@ -34484,11 +34483,7 @@ pub(super) fn format_form_child_item_xml(
         && item.tooltip.is_empty()
         && item.measured.is_empty()
     {
-        return Ok(empty_form_service_item_xml(
-            item,
-            &tab,
-            Some(&display_importance),
-        ));
+        return Ok(empty_form_service_item_xml(item, &tab, &display_importance));
     }
     let early_title_for_field = matches!(
         item.tag,
@@ -38770,20 +38765,10 @@ pub(super) fn should_emit_explicit_table_skip_on_input(item: &FormChildItem) -> 
                 && (item.row_picture_data_path.is_some() || item.rows_picture_ref.is_some())))
 }
 
-fn empty_form_service_item_xml(
-    item: &FormChildItem,
-    tab: &str,
-    command_bar_importance: Option<&str>,
-) -> String {
-    if let Some(display_importance) = command_bar_importance {
-        return format!(
-            "{tab}<AutoCommandBar name=\"{}\" id=\"{}\"{display_importance}/>\r\n",
-            escape_xml_text(&item.name),
-            escape_xml_text(&item.id)
-        );
-    }
+fn empty_form_service_item_xml(item: &FormChildItem, tab: &str, importance: &str) -> String {
     format!(
-        "{tab}<ContextMenu name=\"{}\" id=\"{}\"/>\r\n",
+        "{tab}<{} name=\"{}\" id=\"{}\"{importance}/>\r\n",
+        item.tag,
         escape_xml_text(&item.name),
         escape_xml_text(&item.id)
     )
@@ -38794,9 +38779,13 @@ pub(super) fn format_form_context_menu_xml(
     indent: usize,
 ) -> Result<String, FormSchemaWriteError> {
     let tab = "\t".repeat(indent);
+    let importance = item
+        .display_importance
+        .map(|value| format!(" DisplayImportance=\"{value}\""))
+        .unwrap_or_default();
     if !item.measured.is_empty() || item.autofill == Some(false) || !item.child_items.is_empty() {
         let mut xml = format!(
-            "{tab}<ContextMenu name=\"{}\" id=\"{}\">\r\n",
+            "{tab}<ContextMenu name=\"{}\" id=\"{}\"{importance}>\r\n",
             escape_xml_text(&item.name),
             escape_xml_text(&item.id)
         );
@@ -38808,7 +38797,7 @@ pub(super) fn format_form_context_menu_xml(
         xml.push_str(&format!("{tab}</ContextMenu>\r\n"));
         Ok(xml)
     } else {
-        Ok(empty_form_service_item_xml(item, &tab, None))
+        Ok(empty_form_service_item_xml(item, &tab, &importance))
     }
 }
 

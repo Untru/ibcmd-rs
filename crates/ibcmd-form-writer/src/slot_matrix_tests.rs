@@ -1211,3 +1211,45 @@ fn standalone_service_autofill_uses_its_own_payload() -> Result<()> {
     assert_eq!(at(only_child(&parsed.layout)?, &[42, 20])?, "{1,0}");
     Ok(())
 }
+
+fn round_trip_control(source: &str, dialect: &str) -> Result<String> {
+    let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+    let parsed = parse_form_body_plain(&body)?;
+    if dialect == "2.20" {
+        export(&parsed)
+    } else {
+        modern_export(&parsed, dialect)
+    }
+}
+
+#[test]
+fn importance_survives_field_services_and_empty_groups() -> Result<()> {
+    for tag in [
+        "GanttChartField",
+        "DendrogramField",
+        "GeographicalSchemaField",
+        "PeriodField",
+        "PDFDocumentField",
+        "ContextMenu",
+    ] {
+        let source = form(tag, "", "")
+            .replace(
+                r#"name="Probe" id="1""#,
+                r#"name="Probe" id="1" DisplayImportance="Low""#,
+            )
+            .replace(r#"id="-1""#, r#"id="-1" DisplayImportance="High""#);
+        let xml = round_trip_control(&source, "2.20")?;
+        let end = if tag == "ContextMenu" { "/>" } else { ">" };
+        assert!(
+            xml.contains(&format!(
+                r#"<{tag} name="Probe" id="1" DisplayImportance="Low"{end}"#
+            )),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"id="-1" DisplayImportance="High"/>"#),
+            "{xml}"
+        );
+    }
+    Ok(())
+}

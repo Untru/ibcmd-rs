@@ -3476,7 +3476,7 @@ impl FormChildItemDisplayImportanceSchema {
                 "22",
                 field_count,
                 "CommandBar" | "Popup" | "ColumnGroup" | "Pages" | "Page" | "UsualGroup"
-                | "ButtonGroup" | "AutoCommandBar",
+                | "ButtonGroup" | "AutoCommandBar" | "ContextMenu",
                 0,
             ) if field_count >= 29 => field_count.checked_sub(1)?,
             ("12", 36, "LabelDecoration" | "PictureDecoration", 0) => 34,
@@ -3501,28 +3501,13 @@ impl FormChildItemDisplayImportanceSchema {
                 0,
             ) => 23,
             ("31", 52, "Button", 0) | ("31", 53, "Button", 1) => field_count.checked_sub(4)?,
-            (
-                "37",
-                59,
-                "LabelField"
-                | "InputField"
-                | "CheckBoxField"
-                | "PictureField"
-                | "RadioButtonField"
-                | "SpreadSheetDocumentField"
-                | "TextDocumentField"
-                | "CalendarField"
-                | "GraphicalSchemaField"
-                | "HTMLDocumentField"
-                | "FormattedDocumentField"
-                | "PlannerField"
-                | "ProgressBarField"
-                | "TrackBarField"
-                | "ChartField",
-                0,
-            )
-            | ("37", 60, "LabelField" | "InputField" | "CheckBoxField" | "PictureField", 1) => {
-                field_count.checked_sub(4)?
+            // The optional rights tuple shifts the header. Additions and the
+            // nested table follow it and never move the importance member.
+            ("37", count, tag, offset @ 0..=1)
+                if (59..=61).contains(&(count.saturating_sub(offset)))
+                    && FormFieldSchema::has_common_header(tag) =>
+            {
+                55 + offset
             }
             ("55", field_count, "Table", 0) if field_count >= 99 && (field_count - 99) % 2 == 0 => {
                 field_count.checked_sub(3)?
@@ -4834,6 +4819,14 @@ impl FormFieldSchema {
                     | "TrackBarField"
                     | "ChartField"
             )
+    }
+
+    pub fn has_common_header(tag: &str) -> bool {
+        FormControlKind::from_xml_tag(tag).is_some_and(|kind| {
+            kind.is_standard_field()
+                || kind.is_special_field()
+                || kind == FormControlKind::GeographicalSchemaField
+        })
     }
 
     pub fn has_simple_header(tag: &str) -> bool {
