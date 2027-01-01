@@ -51,8 +51,18 @@ pub(super) fn build_metadata_command_reference_index(
 pub(super) fn build_metadata_command_reference_index_from_texts(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, MetadataCommandReference> {
+    build_metadata_command_reference_index_from_sources(&SourceRows::new(rows, None))
+}
+
+pub(super) fn build_metadata_command_reference_index_from_sources(
+    sources: &SourceRows<'_>,
+) -> BTreeMap<String, MetadataCommandReference> {
+    let rows = sources.texts;
     // Read in parallel, inserted in row order.
     let per_row = |row: &MetadataTextRow| {
+        if !sources.may_own(row) {
+            return None;
+        }
         let (Some(kind), Some(header)) = (row.kind.as_deref(), row.header.as_ref()) else {
             return None;
         };
@@ -4458,20 +4468,24 @@ pub(super) fn build_command_interface_reference_index(
 pub(super) fn build_command_interface_reference_index_from_texts(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, String> {
-    let row_entries = parallel::install(|| {
-        rows.par_iter()
-            .enumerate()
-            .map(|(index, row)| (index, command_interface_reference_entries_from_text(row)))
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_else(|_| {
-        rows.iter()
-            .enumerate()
-            .map(|(index, row)| (index, command_interface_reference_entries_from_text(row)))
-            .collect::<Vec<_>>()
-    });
+    build_command_interface_reference_index_from_sources(&SourceRows::new(rows, None))
+}
+
+pub(super) fn build_command_interface_reference_index_from_sources(
+    sources: &SourceRows<'_>,
+) -> BTreeMap<String, String> {
+    let rows = sources.texts;
+    let per_row = |row: &MetadataTextRow| {
+        if sources.may_own(row) {
+            command_interface_reference_entries_from_text(row)
+        } else {
+            Vec::new()
+        }
+    };
+    let row_entries = parallel::install(|| rows.par_iter().map(per_row).collect::<Vec<_>>())
+        .unwrap_or_else(|_| rows.iter().map(per_row).collect());
     let mut index = BTreeMap::new();
-    for (_, entries) in row_entries {
+    for entries in row_entries {
         for (uuid, reference) in entries {
             index.insert(uuid, reference);
         }

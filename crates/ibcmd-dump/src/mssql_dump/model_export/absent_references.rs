@@ -2177,6 +2177,78 @@ fn assert_asset_refusal(
 }
 
 #[test]
+fn interface_and_home_page_resolve_only_listed_descriptors() -> Result<()> {
+    use ibcmd_ir::brace_codec::{encode_common_command_row, encode_role_row};
+    use ibcmd_metadata_model::metadata_model::brace::serialize;
+
+    let _engine = ibcmd_cancel::engine();
+    let (version, profile) = DIALECTS[0];
+    let resolver = MapResolver::default();
+    let mut command = object(Kind::CommonCommand, profile, COMMON, "Launch")?;
+    command.set(
+        ibcmd_format_schema::common_command::F_GROUP,
+        IrValue::Ref(String::new()),
+    );
+    let command = encode_common_command_row(&command, profile, &resolver)?;
+    let role = encode_role_row(
+        &object(Kind::Role, profile, OTHER, "User")?,
+        profile,
+        &resolver,
+    )?;
+    let visibility = format!(r#"{{0,{{0,{{"B",1}},1,{OTHER},{{"B",0}}}}}}"#);
+    let interface = format!("{{7,1,1,{{0,{COMMON}}},{visibility},0,0,1,1,{ATTRIBUTE},0,0}}");
+    let home = format!("{{1,2,1,{{0,{{0,{GONE}}},10,{visibility}}},0,2}}");
+    for listed in [true, false] {
+        let mut members = vec![("Subsystem", "Root", SUBSYSTEM)];
+        if listed {
+            members.extend([
+                ("CommonCommand", "Launch", COMMON),
+                ("Role", "User", OTHER),
+                ("Subsystem", "Sales", ATTRIBUTE),
+            ]);
+        }
+        let tree = configuration_tree(version, version, &members, "", false)?;
+        let owner = parse_configuration_header_uuid(&serialize(&tree))
+            .context("missing configuration interface owner")?;
+        let rows = vec![
+            descriptor_row(ROOT.into(), &tree),
+            subsystem(profile, &[])?,
+            other_subsystem(profile, "Sales")?,
+            descriptor_row(COMMON.into(), &command),
+            descriptor_row(OTHER.into(), &role),
+            asset_row(&owner, "a", &interface)?,
+            asset_row(&owner, "8", &home)?,
+        ];
+        let out = TestScratch::new("interface-roster");
+        dump_full_rows(&out, rows, version)?;
+        let xml = std::fs::read_to_string(out.join("Ext/CommandInterface.xml"))?;
+        let page = std::fs::read_to_string(out.join("Ext/HomePageWorkArea.xml"))?;
+        let command_name = if listed {
+            "CommonCommand.Launch".to_owned()
+        } else {
+            format!("0:{COMMON}")
+        };
+        let subsystem_name = if listed { "Subsystem.Sales" } else { ATTRIBUTE };
+        let role_name = if listed { "Role.User" } else { OTHER };
+        assert!(
+            xml.contains(&format!(r#"<Command name="{command_name}">"#)),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(&format!("<Subsystem>{subsystem_name}</Subsystem>")),
+            "{xml}"
+        );
+        for document in [xml, page] {
+            assert!(
+                document.contains(&format!(r#"<xr:Value name="{role_name}">false</xr:Value>"#)),
+                "{document}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn interface_visibility_and_placement_preserve_absent_command_ids() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     use ibcmd_metadata_blob::pack_command_interface_blob_from_xml_base_free as pack;

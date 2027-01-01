@@ -4169,7 +4169,7 @@ fn dump_table_rows_with_options_mode(
                     },
                     || {
                         if extract_metadata_xml {
-                            build_command_interface_reference_index_from_texts(metadata_texts)
+                            build_command_interface_reference_index_from_sources(&sources)
                         } else {
                             BTreeMap::new()
                         }
@@ -4182,9 +4182,7 @@ fn dump_table_rows_with_options_mode(
                         rayon::join(
                             || {
                                 Arc::new(if extract_metadata_xml {
-                                    build_metadata_command_reference_index_from_texts(
-                                        metadata_texts,
-                                    )
+                                    build_metadata_command_reference_index_from_sources(&sources)
                                 } else {
                                     BTreeMap::new()
                                 })
@@ -5940,7 +5938,7 @@ fn dump_table_rows_streamed(
     let command_refs = if extract_metadata_xml
         && (source_reference_needs.command_refs || build_selected_local_refs)
     {
-        build_command_interface_reference_index_from_texts(&index_metadata_texts)
+        build_command_interface_reference_index_from_sources(&sources)
     } else {
         BTreeMap::new()
     };
@@ -5952,7 +5950,7 @@ fn dump_table_rows_streamed(
         if extract_metadata_xml
             && (source_reference_needs.metadata_refs || build_selected_local_refs)
         {
-            build_metadata_command_reference_index_from_texts(&index_metadata_texts)
+            build_metadata_command_reference_index_from_sources(&sources)
         } else {
             BTreeMap::new()
         },
