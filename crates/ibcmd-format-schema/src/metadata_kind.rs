@@ -397,6 +397,7 @@ pub fn form_wrapper_for_owner_folder(owner_folder: &str) -> Option<OwnerFormWrap
         | "Tasks"
         | "ChartsOfAccounts"
         | "ChartsOfCharacteristicTypes"
+        | "ExternalDataSources"
         | "AccountingRegisters" => OwnerFormWrapper::Bare,
         "Catalogs"
         | "Documents"

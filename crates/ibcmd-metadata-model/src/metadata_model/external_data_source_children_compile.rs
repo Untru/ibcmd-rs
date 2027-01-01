@@ -93,9 +93,8 @@ fn named_member(context: &DescriptorContext, full: &str, kind: &str, name: &str)
     identity(&entry.uuid)
 }
 
-/// A form slot cannot name an arbitrary object or an inline field. Choice
-/// forms may also refer to a common form; default owner-form slots name Form.
-fn form_reference(context: &DescriptorContext, text: &str, allow_common: bool) -> Result<Brace> {
+/// Both choice and default form slots can name an owned or a common form.
+fn form_reference(context: &DescriptorContext, text: &str) -> Result<Brace> {
     if text.is_empty() {
         return Ok(Brace::nil_uuid());
     }
@@ -106,10 +105,39 @@ fn form_reference(context: &DescriptorContext, text: &str, allow_common: bool) -
         .ok_or_else(|| anyhow!("missing EDS form {text}"))?;
     ensure!(
         object.kind == schema::FORM_KIND
-            || (allow_common && object.kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND),
+            || object.kind == ibcmd_schema::configuration_root::COMMON_FORM_KIND,
         "EDS form slot names a non-form object: {text}"
     );
     Ok(Brace::uuid(&identity(&object.uuid)?))
+}
+
+#[test]
+fn default_form_reference_checks_the_indexed_kind() -> Result<()> {
+    let mut cx = DescriptorContext::standalone("2.20");
+    let id = uuid::Uuid::from_u128(1).to_string();
+    for (kind, accepted) in [
+        (ibcmd_schema::configuration_root::COMMON_FORM_KIND, true),
+        (schema::FORM_KIND, true),
+        (ibcmd_schema::metadata_kind::CATALOG_KIND, false),
+    ] {
+        let full_name = format!("{kind}.Example");
+        cx.index.objects.insert(
+            full_name.clone(),
+            super::index::ObjectEntry {
+                kind: kind.into(),
+                name: "Example".into(),
+                uuid: id.clone(),
+                full_name: full_name.clone(),
+                path: Default::default(),
+            },
+        );
+        if accepted {
+            assert_eq!(form_reference(&cx, &full_name)?, Brace::uuid(&id));
+        } else {
+            assert!(form_reference(&cx, &full_name).is_err());
+        }
+    }
+    Ok(())
 }
 
 fn field_id(context: &DescriptorContext, full: &str, text: &str) -> Result<String> {
@@ -169,11 +197,7 @@ fn validate_members(obj: &Obj<'_>, full: &str, kind: &str) -> Result<()> {
             let props = child
                 .child(schema::XML_PROPERTIES)
                 .ok_or_else(|| anyhow!("EDS inline member has no Properties"))?;
-            form_reference(
-                obj.cx,
-                props.child_text("ChoiceForm").unwrap_or_default(),
-                true,
-            )?;
+            form_reference(obj.cx, props.child_text("ChoiceForm").unwrap_or_default())?;
             id
         } else {
             bail!("unrepresented EDS {kind} child {tag}")
@@ -464,7 +488,7 @@ fn finish_descriptor(
         "DefaultListForm",
         "DefaultChoiceForm",
     ] {
-        form_reference(obj.cx, obj.text(name), false)?;
+        form_reference(obj.cx, obj.text(name))?;
     }
     let mut ir = super::decode_metadata_element(obj.xml.element, object_kind, obj.cx)?;
     let mut data_type_normalized = false;

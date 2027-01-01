@@ -1017,6 +1017,59 @@ fn catalog_scalar_presence_survives_designer_projection() {
 }
 
 #[test]
+fn catalog_attribute_binary_storage_tail_round_trips() -> anyhow::Result<()> {
+    let profile = ProfileId::V8_3_27;
+    let resolver = demo_resolver();
+    let history = "\t\t\t\t\t<DataHistory>Use</DataHistory>";
+    for (tag, value, mode, target) in [
+        (
+            "BinaryDataStorageLocationUse",
+            "DontUse",
+            1,
+            Brace::nil_uuid(),
+        ),
+        (
+            "BinaryDataStorageLocationUseField",
+            "Catalog.DemoGroups",
+            0,
+            Brace::uuid("10000000-0000-4000-8000-000000000099"),
+        ),
+    ] {
+        let xml = make_catalog_xml("2.20").replacen(
+            history,
+            &format!("{history}\r\n\t\t\t\t\t<{tag}>{value}</{tag}>"),
+            1,
+        );
+        let object = decode_metadata_xml_with_resolver(
+            xml.as_bytes(),
+            ObjectKind::Catalog,
+            profile,
+            true,
+            &resolver,
+        )?;
+        let mut row = encode_catalog_row(&object, profile, DbWriteCompat::Modern8_3_27, &resolver)?;
+        let decoded = decode_catalog_row(&row, profile, &resolver)?;
+        assert_eq!(
+            encode_metadata_xml_with_resolver(&decoded, profile, &resolver)?,
+            xml
+        );
+        let collection = row
+            .as_list_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c.at(&[0]).and_then(Brace::as_atom) == Some(catalog::CATALOG_ATTRIBUTE_CLASS))
+            .unwrap();
+        let wrapper = &mut collection.as_list_mut().unwrap()[2].as_list_mut().unwrap()[0];
+        assert_eq!(wrapper.at(&[6]), Some(&Brace::num(mode)));
+        assert_eq!(wrapper.at(&[7, 0]), Some(&Brace::num(1)));
+        assert_eq!(wrapper.at(&[7, 1]), Some(&target));
+        wrapper.as_list_mut().unwrap()[7] = parse_row(b"{0,00000000-0000-0000-0000-000000000000}")?;
+        assert!(decode_catalog_row(&row, profile, &resolver).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn catalog_and_document_native_xml_brace_roundtrip_both_profiles() {
     let resolver = demo_resolver();
     for (profile, version) in [(ProfileId::V8_3_27, "2.20"), (ProfileId::V8_5_1, "2.21")] {

@@ -2648,6 +2648,36 @@ pub(crate) fn compile_dcs_template_body(
     }
 }
 
+// 2.20 can store an ActiveDocument declaration without a body row. Any
+// companion file still needs a codec, including files with unknown names.
+fn is_bodyless_active_document(
+    xml_path: &Path,
+    xml: &[u8],
+    template_type: &str,
+    source: Option<&MetadataSourceContext>,
+) -> Result<bool> {
+    if template_type != "ActiveDocument"
+        || source_xml_version_from_bytes(xml)?.as_deref() != Some("2.20")
+    {
+        return Ok(false);
+    }
+    if let Some(tree) = source.and_then(MetadataSourceContext::original_source) {
+        let relative = xml_path.strip_prefix(tree.canonical_root())?;
+        let companions = relative.with_extension("");
+        let mut found = false;
+        for (path, _) in tree.original_digests().context("missing template census")? {
+            let path = Path::new(path);
+            if path.starts_with(&companions) {
+                return Ok(false);
+            }
+            found |= path == relative;
+        }
+        return Ok(found);
+    }
+    Ok(fs::symlink_metadata(xml_path.with_extension(""))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+}
+
 fn template_bootstrap_rows(
     source_root: &Path,
     source_context: &MetadataSourceContext,
@@ -2659,6 +2689,9 @@ fn template_bootstrap_rows(
     let Some(template_type) = parse_template_type_from_xml(xml)? else {
         return Ok(Vec::new());
     };
+    if is_bodyless_active_document(xml_path, xml, &template_type, Some(source_context))? {
+        return Ok(Vec::new());
+    }
     let mut rows = Vec::new();
     let kind = match TemplateKind::parse(&template_type) {
         Ok(kind) => kind,
@@ -6200,6 +6233,9 @@ fn prepare_template_body_row(
         return Ok(Vec::new());
     };
     ensure_template_axes(axes)?;
+    if is_bodyless_active_document(xml_path, xml, &template_type, source)? {
+        return Ok(Vec::new());
+    }
     let kind = TemplateKind::parse(&template_type)
         .map_err(|error| anyhow!("unsupported Template body: {error}"))?;
     match kind {
@@ -15685,6 +15721,85 @@ mod tests {
         );
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+    }
+
+    #[test]
+    fn active_document_only_stages_the_declaration_when_no_body_exists() {
+        let root = std::env::temp_dir().join(format!("ibcmd-rs-active-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let context = MetadataSourceContext::new(root.clone());
+        let id = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
+        for (kind, folder) in [
+            ("CommonTemplate", "CommonTemplates"),
+            ("Template", "Catalogs/Items/Templates"),
+        ] {
+            let path = root.join(folder).join("Sample.xml");
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind} uuid="{id}"><Properties>
+                <Name>Sample</Name><TemplateType>ActiveDocument</TemplateType>
+                </Properties></{kind}></MetaDataObject>"#
+            );
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &xml).unwrap();
+            let properties = test_simple_metadata_properties(kind, id, "Sample");
+            let stage = || {
+                super::prepare_template_body_row(
+                    &test_sql(),
+                    "missing-database",
+                    &path,
+                    xml.as_bytes(),
+                    &properties,
+                    None,
+                    &test_compile_axes(),
+                )
+            };
+            let inspect = || {
+                super::template_bootstrap_rows(
+                    &root,
+                    &context,
+                    &path,
+                    xml.as_bytes(),
+                    &properties,
+                    &format!("{kind}.Sample"),
+                )
+                .unwrap()
+            };
+            assert!(stage().unwrap().is_empty());
+            assert!(inspect().is_empty());
+            let held = || {
+                let tree =
+                    crate::mssql_source_change::HeldSourceRoot::open_compiler_operation(&root)
+                        .unwrap();
+                let canonical = tree
+                    .canonical_root()
+                    .join(path.strip_prefix(&root).unwrap());
+                let source = MetadataSourceContext::with_original_source(std::sync::Arc::new(tree));
+                super::is_bodyless_active_document(
+                    &canonical,
+                    xml.as_bytes(),
+                    "ActiveDocument",
+                    Some(&source),
+                )
+                .unwrap()
+            };
+            assert!(held());
+            assert!(
+                !super::is_bodyless_active_document(
+                    &path,
+                    xml.replace("2.20", "2.21").as_bytes(),
+                    "ActiveDocument",
+                    None,
+                )
+                .unwrap()
+            );
+
+            let ext = path.with_extension("").join("Ext");
+            fs::create_dir_all(&ext).unwrap();
+            fs::write(ext.join("Template.bin"), b"opaque").unwrap();
+            assert!(!held());
+            assert!(stage().is_err());
+            assert_eq!(inspect()[0].generation, "requires_base_blob");
+        }
     }
 
     #[test]

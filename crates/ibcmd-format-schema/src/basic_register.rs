@@ -49,6 +49,8 @@ pub const BINARY_DATA_STORAGE_LOCATION_USE_VALUES: ValueMap = ValueMap::new(&[
 pub const F_DENY_INCOMPLETE_VALUES: FieldId = FieldId("RegisterDimension.DenyIncompleteValues");
 pub const F_BINARY_DATA_STORAGE_LOCATION_USE: FieldId =
     FieldId("RegisterAttribute.BinaryDataStorageLocationUse");
+pub const F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD: FieldId =
+    FieldId("BasicFeature.BinaryDataStorageLocationUseField");
 pub const F_ENABLE_TOTALS_SPLITTING: FieldId = FieldId("BasicRegister.EnableTotalsSplitting");
 pub const F_RECORD_PRESENTATION: FieldId = FieldId("BasicRegister.RecordPresentation");
 pub const F_EXTENDED_RECORD_PRESENTATION: FieldId =
@@ -71,6 +73,30 @@ pub const BINARY_DATA_STORAGE_LOCATION_USE_FIELD: FieldSpec = FieldSpec {
     edt: Some(EdtBinding {
         tag: "binaryDataStorageLocationUse",
         implicit_default: None,
+        list_mode: EdtListMode::None,
+    }),
+    si: None,
+};
+
+/// The optional MdObject reference following the storage-use enumeration.
+pub const STORAGE_LOCATION_REFERENCE: FieldSpec = FieldSpec {
+    id: F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
+    property_id: Some("5a78d87a-1b1d-4145-ad00-62891d1eadb1"),
+    since: SchemaRevision::V3,
+    value_kind: ValueKind::WrappedDesignTimeRef {
+        expected_kind: None,
+    },
+    min_profile: ProfileId::V8_3_27,
+    brace: BraceSlot::RecordField,
+    xml: XmlBinding {
+        tag: "BinaryDataStorageLocationUseField",
+        namespace: None,
+        empty_style: XmlEmptyStyle::OmitWhenDefault,
+        default_xml: None,
+    },
+    edt: Some(EdtBinding {
+        tag: "binaryDataStorageLocationUseField",
+        implicit_default: Some(""),
         list_mode: EdtListMode::None,
     }),
     si: None,

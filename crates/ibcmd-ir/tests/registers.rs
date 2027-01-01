@@ -93,6 +93,44 @@ fn round_trip(
 }
 
 #[test]
+fn resource_binary_storage_field_is_a_wrapped_reference() -> Result<()> {
+    let profile = ProfileId::V8_3_27;
+    let mut resolver = MapResolver::default();
+    let target = "InformationRegister.Other";
+    resolver.insert(target, id(42));
+    let mut register = descriptor(Kind::InformationRegister, 1, profile)?;
+    register
+        .children
+        .push(descriptor(Kind::InformationRegisterResource, 2, profile)?);
+    let spec = db_wire_spec(register.kind).unwrap();
+    let mut row = encode_db_object_row(
+        &register,
+        spec,
+        profile,
+        DbWriteCompat::Modern8_3_27,
+        &resolver,
+    )?;
+    let resources = row
+        .as_list_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|c| {
+            c.at(&[0]).and_then(Brace::as_atom) == Some(info::INFORMATION_REGISTER_RESOURCE_CLASS)
+        })
+        .unwrap();
+    let wrapper = &mut resources.as_list_mut().unwrap()[2].as_list_mut().unwrap()[0];
+    wrapper.as_list_mut().unwrap()[6] = Brace::List(vec![Brace::num(1), Brace::uuid(&id(42))]);
+    let decoded = decode_db_object_row(&row, spec, profile, &resolver)?;
+    let (rebuilt, xml) = round_trip(&decoded, profile, &resolver)?;
+    assert!(xml.contains(&format!(
+        "<BinaryDataStorageLocationUseField>{target}</BinaryDataStorageLocationUseField>"
+    )));
+    assert!(!xml.contains("<BinaryDataStorageLocationUse>"));
+    assert_eq!(rebuilt, row);
+    Ok(())
+}
+
+#[test]
 fn information_register_adoption_storage_and_filter() -> Result<()> {
     for profile in [ProfileId::V8_3_27, ProfileId::V8_5_1] {
         let resolver = MapResolver::default();

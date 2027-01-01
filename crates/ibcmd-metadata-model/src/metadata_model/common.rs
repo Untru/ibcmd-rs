@@ -626,6 +626,11 @@ mod tests {
         );
         for (kind, path, properties) in [
             ("Form", "Catalogs/Owner/Forms/Example.xml", form),
+            (
+                "Form",
+                "ExternalDataSources/Source/Tables/Items/Forms/Example.xml",
+                form,
+            ),
             ("CommonForm", "CommonForms/Example.xml", common.as_str()),
             (
                 "Template",
@@ -641,6 +646,10 @@ mod tests {
                  {properties}</Properties></{kind}></MetaDataObject>"
             );
             let row = compile_descriptor(kind, Path::new(path), xml.as_bytes(), &context)?;
+            if path.starts_with("ExternalDataSources/") {
+                let stored = ibcmd_restructure::brace::parse_row(&row)?;
+                assert_eq!(stored.at(&[1, 0]).and_then(Brace::as_atom), Some("13"));
+            }
             // CFE compilation uses the already parsed document.
             let doc = MetadataXml::parse(xml.as_bytes())?;
             let object = ObjectXml {

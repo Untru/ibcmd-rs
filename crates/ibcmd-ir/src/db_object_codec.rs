@@ -27,6 +27,9 @@ use ibcmd_format_schema::basic_feature::{
     F_MULTI_LINE, F_PASSWORD_MODE, F_QUICK_CHOICE, F_TOOL_TIP, F_TYPE,
 };
 use ibcmd_format_schema::basic_form;
+use ibcmd_format_schema::basic_register::{
+    F_BINARY_DATA_STORAGE_LOCATION_USE, F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
+};
 use ibcmd_format_schema::basic_tabular_section::{
     self, F_LINE_NUMBER_LENGTH, F_STANDARD_ATTRIBUTES as F_TS_STANDARD_ATTRIBUTES,
     F_USE as F_TS_USE,
@@ -1136,6 +1139,7 @@ fn decode_db_field_value(
             spec.value_kind,
             ValueKind::TypedValue
                 | ValueKind::DesignTimeRef { .. }
+                | ValueKind::WrappedDesignTimeRef { .. }
                 | ValueKind::DesignTimeRefList { .. }
                 | ValueKind::FieldRefList
                 | ValueKind::StandardTabularSections
@@ -1181,6 +1185,9 @@ fn decode_db_field_value(
         ValueKind::Localized => Ok(IrValue::Localized(decode_localized_brace(node, label)?)),
         ValueKind::Uuid => Ok(IrValue::Uuid(as_atom(node, label)?.to_ascii_lowercase())),
         ValueKind::Enum(map) => Ok(IrValue::Enum(decode_enum_wire(node, map)?)),
+        ValueKind::WrappedDesignTimeRef { .. } => {
+            crate::brace_codec::decode_field_value(node, spec.value_kind, resolver, label)
+        }
         ValueKind::DesignTimeRef { .. } => {
             let uuid = as_atom(node, label)?;
             let resolved = resolve_name_or_raw(uuid, resolver)?;
@@ -1770,14 +1777,30 @@ pub fn encode_attribute_item(
     let revisions = basic_feature::attribute_wrapper_revisions(object.kind)
         .ok_or_else(|| anyhow!("unsupported attribute kind {:?}", object.kind))?;
     // A register dimension gained TypeReductionMode without a binary-storage tail.
+    // A measured storage reference replaces the constant nil UUID in some wrappers.
+    let storage_ref = revisions[0].slots.contains(&SlotAccounting::Field(
+        F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
+    ));
     let revision = if !compat.is_modern()
         && revisions.len() > 1
         && (object.kind == ObjectKind::InformationRegisterDimension
+            || storage_ref
             || revisions[0]
                 .slots
                 .iter()
                 .any(|s| matches!(s, SlotAccounting::ConstDefault(_))))
     {
+        if storage_ref
+            && [
+                F_BINARY_DATA_STORAGE_LOCATION_USE,
+                F_BINARY_DATA_STORAGE_LOCATION_USE_FIELD,
+            ]
+            .into_iter()
+            .filter_map(|id| object.get(id))
+            .any(|value| !value.matches_default(Some("")))
+        {
+            bail!("binary storage settings require a modern attribute wrapper");
+        }
         &revisions[1]
     } else {
         &revisions[0]
@@ -1789,7 +1812,6 @@ pub fn encode_attribute_item(
                 let field = schema
                     .field(*id)
                     .ok_or_else(|| anyhow!("missing FieldSpec {}", id.0))?;
-                use ibcmd_format_schema::basic_register::F_BINARY_DATA_STORAGE_LOCATION_USE;
                 use ibcmd_format_schema::information_register::F_TYPE_REDUCTION_MODE;
                 let default;
                 let value = match object.get(*id) {
@@ -1803,15 +1825,25 @@ pub fn encode_attribute_item(
                     }
                     value => value,
                 };
-                encode_db_field_value(
-                    value,
-                    field,
-                    &[],
-                    object.kind.xml_name(),
-                    compat,
-                    adopted,
-                    resolver,
-                )?
+                if matches!(field.value_kind, ValueKind::WrappedDesignTimeRef { .. }) {
+                    crate::brace_codec::encode_field_value(
+                        value.unwrap_or(&IrValue::Ref(String::new())),
+                        field.value_kind,
+                        profile,
+                        resolver,
+                        field.id.0,
+                    )?
+                } else {
+                    encode_db_field_value(
+                        value,
+                        field,
+                        &[],
+                        object.kind.xml_name(),
+                        compat,
+                        adopted,
+                        resolver,
+                    )?
+                }
             }
             SlotAccounting::ConstDefault(value) => parse_const_default(value)?,
             _ => bail!("unexpected attribute wrapper slot {slot:?}"),
