@@ -1481,7 +1481,7 @@ impl ModelExport {
         {
             // The physical row is real, but no longer a reference target.
             if let Some(names) = legacy {
-                for id in &names.orphans.unclaimed {
+                for id in names.orphans.unclaimed.keys() {
                     if detached(id) {
                         inventory.remove(&id.to_ascii_lowercase());
                     }

@@ -2945,6 +2945,32 @@ fn saved_reference_to_a_removed_current_descriptor_uses_its_uuid() -> Result<()>
 }
 
 #[test]
+fn include_config_save_warns_for_each_skipped_descriptor_without_a_checkpoint() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    let out = TestScratch::new("saved-orphans");
+    let (version, profile) = DIALECTS[0];
+    let root = configuration(version, &[("Subsystem", "Root", SUBSYSTEM)])?;
+    let current = snapshot(&[
+        root.clone(),
+        subsystem(profile, &[])?,
+        other_subsystem(profile, "Old")?,
+    ])?;
+    let saved = snapshot(&[root, other_subsystem(profile, "Removed")?])?;
+    let report = export_with_saved_descriptors(&out, version, &current, &saved)?;
+    assert_eq!(
+        report.warnings,
+        ["Old", "Removed"].map(|name| format!(
+            "orphan_descriptor: no source file written [id={ATTRIBUTE} kind=Subsystem name=Subsystem.{name}]"
+        ))
+    );
+    assert!(out.join("Subsystems/Root.xml").is_file());
+    assert!(!out.join("Subsystems/Old.xml").exists());
+    assert!(!out.join("Subsystems/Removed.xml").exists());
+    assert!(!out.join("ConfigDumpInfo.xml").exists());
+    Ok(())
+}
+
+#[test]
 fn saved_stream_writes_a_renamed_child_below_its_current_parent() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     let out = TestScratch::new("saved-child");

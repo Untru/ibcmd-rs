@@ -3058,7 +3058,8 @@ const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
 /// roster. External data sources index their children separately.
 #[derive(Default)]
 struct OrphanDescriptors {
-    unclaimed: BTreeSet<String>,
+    // Retain labels for diagnostics only, including sync without conversion.
+    unclaimed: BTreeMap<String, String>,
     uncertainty: Option<String>,
 }
 
@@ -3073,15 +3074,22 @@ impl OrphanDescriptors {
         };
         let unclaimed = metadata
             .iter()
-            .filter(|row| {
-                row.header.is_some()
-                    && plan.kind_of(&row.file_name).is_none()
-                    && eds
+            .filter_map(|row| {
+                let header = row.header.as_ref()?;
+                if plan.kind_of(&row.file_name).is_some()
+                    || eds
                         .and_then(|index| index.reference_name(&row.file_name))
-                        .is_none()
+                        .is_some()
+                {
+                    return None;
+                }
+                let label = match &row.kind {
+                    Some(kind) => format!("{kind}.{}", header.name),
+                    None => header.name.clone(),
+                };
+                Some((row.file_name.clone(), label))
             })
-            .map(|row| row.file_name.clone())
-            .collect::<BTreeSet<_>>();
+            .collect::<BTreeMap<_, _>>();
         if unclaimed.is_empty() {
             return Self::default();
         }
@@ -3093,7 +3101,7 @@ impl OrphanDescriptors {
 
     fn unclaimed_row(&self, id: &str) -> bool {
         self.unclaimed
-            .contains(id.split_once('.').map_or(id, |(owner, _)| owner))
+            .contains_key(id.split_once('.').map_or(id, |(owner, _)| owner))
     }
 
     fn contains_row(&self, id: &str) -> bool {
@@ -3284,18 +3292,13 @@ impl DumpRowContext<'_> {
         let kind = kind
             .or_else(|| row.and_then(|row| row.kind.as_deref()))
             .unwrap_or("unknown");
-        // Preserve the diagnostic label without publishing it as a reference.
-        let detached_name = row
-            .filter(|_| self.orphans.contains_row(owner))
-            .and_then(|row| row.kind.as_ref().zip(row.header.as_ref()))
-            .map(|(kind, header)| format!("{kind}.{}", header.name));
         let name = self
             .asset_names
             .name(owner)
             .filter(|name| *name != kind)
             .or_else(|| self.object_refs.get(owner).map(String::as_str))
             .or_else(|| body.map(|owner| owner.canonical_name.as_str()))
-            .or(detached_name.as_deref())
+            .or_else(|| self.orphans.unclaimed.get(owner).map(String::as_str))
             .or_else(|| {
                 row.and_then(|row| row.header.as_ref())
                     .map(|h| h.name.as_str())
@@ -5143,7 +5146,7 @@ impl ConfigDumpInfoInventory<'_> {
                 continue;
             }
             if self.orphans.contains_row(id) {
-                let name = names.get(owner).map_or("unknown", String::as_str);
+                let name = &self.orphans.unclaimed[owner];
                 warnings.push(format!(
                     "{ORPHAN_DESCRIPTOR}: skipped by sync [id={id} name={name}]"
                 ));
@@ -5828,8 +5831,9 @@ fn dump_table_rows_streamed(
     }
     // Keep the header batches, writer and audit scoped to the requested table.
     // Only the lookup indexes can borrow descriptors from the other table.
+    let include_config_save = current_descriptors.is_some();
     let complete_ownership =
-        inventory_scope == RootMetadataInventoryScope::Full || current_descriptors.is_some();
+        inventory_scope == RootMetadataInventoryScope::Full || include_config_save;
     if let Some(current) =
         current_descriptors.take_if(|_| inventory_plan.role() == MssqlConfigurationTableRole::Saved)
         && !headers.is_empty()
@@ -7172,7 +7176,11 @@ fn dump_table_rows_streamed(
             cpu_add(&mut timings, "process_rows", process_cpu);
             for dumped in dumped_rows? {
                 let mut dumped = dumped?;
-                if generate_config_dump_info {
+                // Both tables report skipped descriptors even when the combined
+                // export has no checkpoint. Keep failure gates checkpoint-only.
+                if generate_config_dump_info
+                    || (include_config_save && orphans.unclaimed_row(&dumped.manifest.file_name))
+                {
                     context.account_source_row(
                         &mut dumped,
                         SourceOrigin::FullInfobase,
