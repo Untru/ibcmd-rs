@@ -159,6 +159,14 @@ impl SourceBytes {
     }
 }
 
+/// Inputs shared by fresh list and report writers. A missing child list
+/// disables common field ranking without hiding the script variant.
+#[derive(Debug)]
+pub struct FormConfiguration {
+    pub script_variant: String,
+    pub common_attributes: Option<Vec<String>>,
+}
+
 /// Common attribute names indexed by main table.
 pub type CommonFields = BTreeMap<String, Vec<String>>;
 
@@ -172,6 +180,8 @@ pub struct InterfaceResolutionMemo {
     /// The commands an owner's file declares, name -> uuid, by path; `None`
     /// when it cannot be read.
     pub commands: BTreeMap<PathBuf, Option<Arc<BTreeMap<String, String>>>>,
+    /// Ordinary configuration facts, absent for extensions or unreadable XML.
+    pub form_configuration: Arc<std::sync::OnceLock<Option<Arc<FormConfiguration>>>>,
     /// Explicit common fields available to automatic lists, by main table.
     /// A completed lookup with no index also belongs to the source snapshot.
     pub list_common_fields: Arc<std::sync::OnceLock<Option<CommonFields>>>,

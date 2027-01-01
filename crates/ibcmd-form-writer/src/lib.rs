@@ -721,6 +721,7 @@ use ibcmd_form_schema::{
     form_tooltip_representation_supports_xml_tag, normalize_form_table_command_bar_location_xml,
 };
 use ibcmd_schema::form_source_defaults::{FormBinaryDataQualifier, FormBinaryDataType};
+use ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant;
 use ibcmd_schema::{
     FormTextDocumentContextMenuMultiplicity, bundled_dcs_conditional_appearance_policy,
     bundled_dcs_filter_policy, bundled_dcs_form_attributes_conditional_appearance_policy,
@@ -4408,7 +4409,14 @@ impl RootPatchDefaults {
         }
     }
 
-    fn initialize_report(&mut self, properties: &FormXmlBodyProperties, configuration: &str) {
+    // Native imports also initialize an active report's own Settings form.
+    // The 8.5 fallback for previously stored forms has a different rule.
+    fn initialize_report(
+        &mut self,
+        properties: &FormXmlBodyProperties,
+        configuration: &str,
+        script: ConfigurationScriptVariant,
+    ) {
         if !self.fresh_ordinary
             || properties.report_form_type.is_none()
             || (properties.events.is_empty() && properties.command_set_excluded_commands.is_empty())
@@ -4430,12 +4438,15 @@ impl RootPatchDefaults {
         } else if let Some((FormRootPropertyBagSchema::REPORT_OBJECT_TYPE, name)) =
             ty.split_once('.')
         {
-            format!("Отчет.{name}")
+            match script {
+                ConfigurationScriptVariant::Russian => format!("Отчет.{name}"),
+                ConfigurationScriptVariant::English => format!("Report.{name}"),
+            }
         } else {
             return;
         };
         self.report_values =
-            form::load_8_5_1::report_state_values(&report, configuration).collect();
+            form::load_8_5_1::report_state_values(&report, configuration, script).collect();
     }
 
     fn for_adopted_form() -> Self {
@@ -9103,9 +9114,12 @@ fn format_native_form_body_with_bindings(
     let one_slot_commands = defaults.one_slot_commands;
     if defaults.fresh_ordinary
         && properties.report_form_type.is_some()
-        && let Some(configuration) = source.and_then(MetadataSource::configuration_uuid)
+        && let Some(source) = source
+        && let Some(config) = dynamic_list::automatic::configuration(source)
+        && let Some(script) = ConfigurationScriptVariant::from_metadata_name(&config.script_variant)
+        && let Some(configuration) = source.configuration_uuid()
     {
-        defaults.initialize_report(properties, &configuration);
+        defaults.initialize_report(properties, &configuration, script);
     }
     let root_bag = native_root_property_bag(
         properties,
@@ -31085,7 +31099,11 @@ mod tests {
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
         let configuration = "11111111-2222-3333-4444-555555555555";
         let mut defaults = super::RootPatchDefaults::for_new_form(xml.as_bytes());
-        defaults.initialize_report(&properties, configuration);
+        defaults.initialize_report(
+            &properties,
+            configuration,
+            super::ConfigurationScriptVariant::Russian,
+        );
         let bag = super::native_root_property_bag(
             &properties,
             &properties.attributes,
@@ -31103,7 +31121,11 @@ mod tests {
         assert_eq!(values["12"], r#"{"S","Отчет.Probe"}"#);
         assert!(values["17"].contains(r#"{"S","Основной"}"#));
         let mut patch = super::RootPatchDefaults::default();
-        patch.initialize_report(&properties, configuration);
+        patch.initialize_report(
+            &properties,
+            configuration,
+            super::ConfigurationScriptVariant::Russian,
+        );
         assert!(patch.report_values.is_empty());
         Ok(())
     }

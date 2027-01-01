@@ -1074,7 +1074,8 @@ pub(crate) mod automatic {
         parse_form_dynamic_list_query_selection_diagnostic,
     };
     use ibcmd_form_schema::automatic_list as schema;
-    use ibcmd_metadata_source::MetadataSource;
+    use ibcmd_metadata_source::{FormConfiguration, MetadataSource};
+    use std::sync::Arc;
 
     use super::{
         CATALOG, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, XmlChildren, direct_children, element,
@@ -1127,26 +1128,54 @@ pub(crate) mod automatic {
         Some(())
     }
 
-    fn read_common_fields(source: &dyn MetadataSource) -> Option<BTreeMap<String, Vec<String>>> {
-        let root = source.source_root();
+    fn read_configuration(source: &dyn MetadataSource) -> Option<Arc<FormConfiguration>> {
         let xml = source.configuration_xml().ok()?;
         let configuration = object(std::str::from_utf8(&xml).ok()?, "Configuration")?;
         let props = children(&configuration, "Properties")?;
-        if scalar(&props, "ScriptVariant")? != schema::RUSSIAN_SCRIPT {
+        // An extension's UUID cannot stand in for the base UUID in form URNs.
+        if element(&props, "ConfigurationExtensionPurpose").is_some()
+            || element(&props, "ObjectBelonging").is_some()
+        {
+            return None;
+        }
+        let script_variant = scalar(&props, "ScriptVariant")?;
+        let common_attributes = children(&configuration, "ChildObjects").map(|items| {
+            items
+                .into_iter()
+                .filter(|(tag, _)| tag == schema::COMMON_ATTRIBUTE)
+                .map(|(_, raw)| text_of(&raw))
+                .collect()
+        });
+        Some(Arc::new(FormConfiguration {
+            script_variant,
+            common_attributes,
+        }))
+    }
+
+    pub(crate) fn configuration(source: &dyn MetadataSource) -> Option<Arc<FormConfiguration>> {
+        let memo = source
+            .interface_memo()
+            .lock()
+            .ok()?
+            .form_configuration
+            .clone();
+        memo.get_or_init(|| read_configuration(source)).clone()
+    }
+
+    fn read_common_fields(source: &dyn MetadataSource) -> Option<BTreeMap<String, Vec<String>>> {
+        let root = source.source_root();
+        let config = configuration(source)?;
+        if config.script_variant != schema::RUSSIAN_SCRIPT {
             return None;
         }
         let mut fields = BTreeMap::new();
-        for (tag, raw) in children(&configuration, "ChildObjects")? {
-            if tag != schema::COMMON_ATTRIBUTE {
-                continue;
-            }
-            let name = text_of(&raw);
-            if !identifier(&name) {
+        for name in config.common_attributes.as_ref()? {
+            if !identifier(name) {
                 return None;
             }
             let path = root.join("CommonAttributes").join(format!("{name}.xml"));
             let xml = source.read_source(&path).ok()?;
-            common_fields(std::str::from_utf8(&xml).ok()?, &name, &mut fields)?;
+            common_fields(std::str::from_utf8(&xml).ok()?, name, &mut fields)?;
         }
         Some(fields)
     }

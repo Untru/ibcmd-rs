@@ -270,6 +270,65 @@ fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -
 }
 
 #[test]
+fn fresh_report_variants_follow_the_configuration_script() -> Result<()> {
+    let xml = format!(
+        r#"{FORM_HEADER}<ReportFormType>Settings</ReportFormType>
+        <Events><Event name="OnOpen">Start</Event></Events>
+        <AutoCommandBar name="Bar" id="-1"/>
+        <Attributes><Attribute name="Output" id="1"><Type><v8:Type>cfg:ReportObject.Probe</v8:Type></Type>
+        <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+    );
+    let compile = |form: &str, script: &str, extra: &str| {
+        let mut source = StubMetadataSource::default();
+        source.type_ids.insert(
+            "cfg:ReportObject.Probe".into(),
+            "20000000-0000-4000-8000-000000000003".into(),
+        );
+        source.files.insert(
+            "Configuration.xml".into(),
+            format!(
+                "<MetaDataObject><Configuration><Properties>{extra}\
+                 <ScriptVariant>{script}</ScriptVariant></Properties></Configuration></MetaDataObject>"
+            )
+            .into_bytes(),
+        );
+        let items = Path::new("Reports/Probe/Forms/View/Ext/Form/Items");
+        compile_native_form_body_through(form.as_bytes(), None, Some(&source), Some(items))
+    };
+    let english = compile(&xml, "English", "")?;
+    assert!(english.contains(r#",12,{"S","Report.Probe"},13,{"S","Default"}"#));
+    assert!(english.contains(r#"{"Основной",0,{"S","Default"}"#));
+    assert!(english.contains(r#",18,{"S","Основной"}"#));
+    for version in ["2.21", "2.22"] {
+        let active = xml.replace("2.20", version).replace(">Settings<", ">Main<");
+        let quiet = active.replace(r#"<Events><Event name="OnOpen">Start</Event></Events>"#, "");
+        let body = compile(&active, "English", "")?;
+        assert!(body.contains("Report.Probe"));
+        assert!(!body.contains("Отчет.Probe"));
+        assert!(!compile(&quiet, "English", "")?.contains("urn:form:md:"));
+    }
+    let russian = compile(&xml, "Russian", "")?;
+    assert!(russian.contains(r#",12,{"S","Отчет.Probe"},13,{"S","Основной"}"#));
+    for body in [
+        compile(&xml, "Unknown", "")?,
+        compile(
+            &xml,
+            "Russian",
+            "<ObjectBelonging>Adopted</ObjectBelonging>",
+        )?,
+        compile(
+            &xml,
+            "English",
+            "<ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>",
+        )?,
+    ] {
+        assert!(!body.contains("urn:form:md:"));
+        assert!(!body.contains("Основной"));
+    }
+    Ok(())
+}
+
+#[test]
 fn report_defaults_keep_explicit_attribute_references() -> Result<()> {
     let ty = "cfg:ReportObject.Probe";
     let type_id = "20000000-0000-4000-8000-000000000003";

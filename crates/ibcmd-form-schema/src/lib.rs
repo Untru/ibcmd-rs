@@ -7606,6 +7606,7 @@ impl FormRootPropertyBagSchema {
         FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY,
         "28",
     ];
+    pub const MAIN_REPORT_FORM: &'static str = "Main";
     pub const REPORT_OBJECT_TYPE: &'static str = "cfg:ReportObject";
     pub const REPORT_RESULT_KEY: &'static str = "5";
     pub const REPORT_DETAILS_DATA_KEY: &'static str = "6";
