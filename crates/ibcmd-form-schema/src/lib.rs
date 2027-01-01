@@ -7614,6 +7614,17 @@ impl FormRootPropertyBagSchema {
         "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "22",
     ];
 
+    pub fn uses_fixed_object_storage(class: &str) -> bool {
+        matches!(
+            class,
+            "cfg:TaskObject"
+                | "cfg:ExchangePlanObject"
+                | "cfg:BusinessProcessObject"
+                | "cfg:ChartOfAccountsObject"
+                | "cfg:ChartOfCalculationTypesObject"
+        )
+    }
+
     /// The measured writer cohorts, not a union of individually known keys.
     /// In particular, the storage-only catalog subset overlaps the fixed
     /// object defaults, so the keys alone cannot identify the precise class.
@@ -7657,11 +7668,7 @@ impl FormRootPropertyBagSchema {
             }
             "cfg:DynamicList" => exact(&[FormRootItemReferenceSchema::GROUP_LIST_KEY]),
             "cfg:DocumentObject" => exact(&Self::DOCUMENT_KEYS),
-            "cfg:TaskObject"
-            | "cfg:ExchangePlanObject"
-            | "cfg:BusinessProcessObject"
-            | "cfg:ChartOfAccountsObject"
-            | "cfg:ChartOfCalculationTypesObject" => {
+            class if Self::uses_fixed_object_storage(class) => {
                 exact(&[Self::AUTO_FILL_CHECK_KEY]) || exact(&Self::CATALOG_STORAGE_KEYS)
             }
             Self::REPORT_OBJECT_TYPE => {

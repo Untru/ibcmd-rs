@@ -4419,7 +4419,7 @@ impl RootPatchDefaults {
     fn initialize_report(&mut self, properties: &FormXmlBodyProperties, configuration: &str) {
         if !self.fresh_ordinary
             || properties.report_form_type.is_none()
-            || (properties.events.is_empty() && properties.command_set_excluded_commands.is_empty())
+            || !root_action(properties, FormRootPropertyBagSchema::REPORT_OBJECT_TYPE)
         {
             return;
         }
@@ -4689,13 +4689,33 @@ fn has_child_action(properties: &FormXmlBodyProperties) -> bool {
                 .flat_map(|bar| bar.child_items.iter()),
         )
         .any(|item| {
-            !item.events.is_empty()
-                || (ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&item.tag)
-                    && item
-                        .command_name
-                        .as_deref()
-                        .is_some_and(|path| !path.is_empty()))
+            if ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&item.tag) {
+                item.command_name
+                    .as_deref()
+                    .is_some_and(|path| !path.is_empty())
+            } else {
+                !item.events.is_empty()
+            }
         })
+}
+
+// The report's attribute references and variant state are created together.
+// A child command can activate both even on a form with no root events.
+fn root_action(properties: &FormXmlBodyProperties, class: &str) -> bool {
+    if !properties.events.is_empty() || !properties.command_set_excluded_commands.is_empty() {
+        return true;
+    }
+    match class {
+        FormRootPropertyBagSchema::CATALOG_OBJECT_TYPE
+        | ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE => {
+            properties.group_list.is_none() && has_child_action(properties)
+        }
+        FormRootPropertyBagSchema::REPORT_OBJECT_TYPE => has_child_action(properties),
+        class if FormRootPropertyBagSchema::uses_fixed_object_storage(class) => {
+            has_child_action(properties)
+        }
+        _ => false,
+    }
 }
 
 fn native_root_property_bag(
@@ -4736,13 +4756,7 @@ fn native_root_property_bag(
     const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
     let write_defaults = defaults.fresh_ordinary
         && !main_attribute_class.is_empty()
-        && (!properties.events.is_empty()
-            || !properties.command_set_excluded_commands.is_empty()
-            || (matches!(
-                main_attribute_class,
-                CATALOG_OBJECT | ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE
-            ) && properties.group_list.is_none()
-                && has_child_action(properties)));
+        && root_action(properties, main_attribute_class);
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
     defaults.validate_native_destination(properties, main_attribute_class)?;
     match main_attribute_class {
@@ -4815,11 +4829,7 @@ fn native_root_property_bag(
                 }
             }
         }
-        "cfg:TaskObject"
-        | "cfg:ExchangePlanObject"
-        | "cfg:BusinessProcessObject"
-        | "cfg:ChartOfAccountsObject"
-        | "cfg:ChartOfCalculationTypesObject" => {
+        class if FormRootPropertyBagSchema::uses_fixed_object_storage(class) => {
             // Both the short and complete stored sets have fixed values.
             // validate_destination checked the entire set before this point.
             if write_defaults || defaults.stored_keys.len() == CATALOG_STORAGE_DEFAULTS.len() {
@@ -30921,6 +30931,10 @@ mod tests {
         for (control, active) in [
             ("<Button name='Run' id='1'/>", false),
             (
+                "<Button name='Run' id='1'><CommandName>Form.StandardCommand.CustomizeForm</CommandName></Button>",
+                true,
+            ),
+            (
                 "<Button name='Run' id='1'><CommandName>Form.Command.Run</CommandName></Button>",
                 true,
             ),
@@ -30947,6 +30961,68 @@ mod tests {
                 assert!(list.is_empty() && catalog.is_empty());
             }
             assert!(bag("cfg:CatalogObject", Default::default())?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn object_commands_activate_the_complete_storage_defaults() -> anyhow::Result<()> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<ChildItems><Button name='Run' id='1'>\
+             <CommandName>Form.StandardCommand.CustomizeForm</CommandName>\
+             </Button></ChildItems></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        for class in [
+            "cfg:TaskObject",
+            "cfg:BusinessProcessObject",
+            "cfg:ExchangePlanObject",
+            "cfg:ChartOfAccountsObject",
+            "cfg:ChartOfCalculationTypesObject",
+        ] {
+            let bag = |defaults| {
+                super::native_root_property_bag(
+                    &properties,
+                    &[],
+                    &Default::default(),
+                    class,
+                    defaults,
+                )
+            };
+            let fresh = super::RootPatchDefaults::for_new_form(xml.as_bytes());
+            assert_eq!(
+                bag(fresh)?,
+                super::CATALOG_STORAGE_DEFAULTS.map(|(key, value)| (key, value.to_owned()))
+            );
+            assert_eq!(bag(Default::default())?, [("24", r#"{"B",0}"#.to_owned())]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_command_activates_references_and_variant_together() -> anyhow::Result<()> {
+        let command = "<CommandName>Form.StandardCommand.CustomizeForm</CommandName>";
+        for (button, active) in [(command, true), ("", false)] {
+            let xml = format!(
+                "{FORM_XML_HEAD}<ReportFormType>Main</ReportFormType>\
+                 <ChildItems><Button name='Run' id='1'>{button}</Button></ChildItems>\
+                 <Attributes><Attribute name='Output' id='1'>\
+                 <Type><v8:Type>cfg:ReportObject.Probe</v8:Type></Type>\
+                 <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+            );
+            let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let mut defaults = super::RootPatchDefaults::for_new_form(xml.as_bytes());
+            defaults.initialize_report(&properties, "11111111-2222-3333-4444-555555555555");
+            let bag = super::native_root_property_bag(
+                &properties,
+                &properties.attributes,
+                &Default::default(),
+                "cfg:ReportObject",
+                defaults,
+            )?;
+            for key in ["5", "6", "8", "12", "17", "20", "23"] {
+                assert_eq!(bag.iter().any(|(k, _)| *k == key), active, "{key}");
+            }
         }
         Ok(())
     }
