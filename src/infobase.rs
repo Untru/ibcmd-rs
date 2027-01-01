@@ -554,7 +554,13 @@ fn export_config_report_policy(
         file_names,
         source_version,
     );
-    dump_args.base = base.map(Path::to_path_buf);
+    // Use the resolved output path for both reads. After an interrupted
+    // sync the local inventory is missing, even through a directory alias.
+    dump_args.base = if native_versions && sync {
+        Some(output_dir.join(crate::mssql_dump::incremental::CONFIG_DUMP_INFO))
+    } else {
+        base.map(Path::to_path_buf)
+    };
     dump_args.sync = sync;
     dump_args.overwrite = overwrite;
     dump_args.chart_series_names = chart_series_names;

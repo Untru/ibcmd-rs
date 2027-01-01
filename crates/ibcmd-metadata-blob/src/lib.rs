@@ -989,6 +989,13 @@ impl MetadataSourceContext {
         }
 
         let root = self.source_root();
+        let descriptor = |relative: &Path| {
+            let relative = relative.to_string_lossy();
+            is_descriptor_xml(&relative)
+                && !relative
+                    .split_once(['/', '\\'])
+                    .is_some_and(|(name, _)| ibcmd_xml::source_tree::is_export_scratch(name))
+        };
         let mut paths = BTreeSet::new();
         if let Some(source) = self.original_source() {
             let files = source
@@ -996,18 +1003,16 @@ impl MetadataSourceContext {
                 .context("missing source descriptor census")?;
             paths.extend(
                 files
-                    .filter(|(path, _)| is_descriptor_xml(path))
+                    .filter(|(path, _)| descriptor(Path::new(path)))
                     .map(|(path, _)| root.join(path)),
             );
         } else {
+            ibcmd_xml::source_tree::check_overwrite(root)?;
             paths.extend(
                 self.preloaded
                     .0
                     .keys()
-                    .filter(|path| {
-                        path.strip_prefix(root)
-                            .is_ok_and(|relative| is_descriptor_xml(&relative.to_string_lossy()))
-                    })
+                    .filter(|path| path.strip_prefix(root).is_ok_and(descriptor))
                     .cloned(),
             );
             let mut pending = Vec::new();
@@ -1019,6 +1024,15 @@ impl MetadataSourceContext {
                     let entry = entry?;
                     let kind = entry.file_type()?;
                     let path = entry.path();
+                    if kind.is_dir()
+                        && path.parent() == Some(root)
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(ibcmd_xml::source_tree::is_export_scratch)
+                    {
+                        continue;
+                    }
                     if kind.is_dir()
                         && !entry
                             .file_name()
@@ -1803,6 +1817,10 @@ mod style_body_profile_tests {
                 ),
             ),
             ("StyleItems/Tint.xml", format!(r#"<StyleItem uuid="{item}"/>"#)),
+            (
+                ".ibcmd-export-10000000-0000-4000-8000-000000000006/old/Catalogs/Old.xml",
+                format!(r#"<Catalog uuid="{gone}"/>"#),
+            ),
         ]
         .map(|(path, object)| {
             let xml = format!("<MetaDataObject>{object}</MetaDataObject>");

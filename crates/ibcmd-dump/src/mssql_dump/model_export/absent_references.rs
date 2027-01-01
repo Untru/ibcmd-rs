@@ -1,4 +1,4 @@
-//! Stored references in full configuration exports (#1646).
+//! Stored references in configuration exports and views (#1646).
 use super::tests::descriptor_row;
 use super::*;
 use crate::test_scratch::TestScratch;
@@ -57,6 +57,17 @@ fn configuration_in_mode(
     members: &[(&str, &str, &str)],
     properties: &str,
 ) -> Result<ConfigRow> {
+    let tree = configuration_tree(version, compatibility, members, properties, false)?;
+    Ok(descriptor_row(ROOT.into(), &tree))
+}
+
+fn configuration_tree(
+    version: InfobaseConfigSourceVersion,
+    compatibility: InfobaseConfigSourceVersion,
+    members: &[(&str, &str, &str)],
+    properties: &str,
+    extension: bool,
+) -> Result<Brace> {
     let dialect = version.as_str();
     let mut context = DescriptorContext::standalone(dialect);
     let mut children = String::new();
@@ -76,10 +87,20 @@ fn configuration_in_mode(
     }
     let mode =
         ibcmd_platform_spec::platform::of_xml_dialect(compatibility.as_str()).compatibility_mode();
+    let properties = if extension {
+        format!(
+            r#"<ObjectBelonging>Adopted</ObjectBelonging>
+            <ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>
+            <NamePrefix>Own_</NamePrefix>
+            <ConfigurationExtensionCompatibilityMode>{mode}</ConfigurationExtensionCompatibilityMode>"#
+        )
+    } else {
+        format!("<CompatibilityMode>{mode}</CompatibilityMode>{properties}")
+    };
     let xml = format!(
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{dialect}">
         <Configuration uuid="{ROOT}"><Properties><Name>Example</Name>
-        <CompatibilityMode>{mode}</CompatibilityMode>{properties}</Properties>
+        {properties}</Properties>
         <ChildObjects>{children}</ChildObjects></Configuration></MetaDataObject>"#
     );
     let bytes = compile_descriptor(
@@ -88,7 +109,31 @@ fn configuration_in_mode(
         xml.as_bytes(),
         &context,
     )?;
-    Ok(descriptor_row(ROOT.into(), &parse_row(&bytes)?))
+    parse_row(&bytes)
+}
+
+fn extension_configuration(
+    version: InfobaseConfigSourceVersion,
+    members: &[(&str, &str, &str)],
+) -> Result<(ConfigRow, extension::ExtensionGuard)> {
+    use ibcmd_metadata_model::metadata_model::brace::serialize;
+
+    let compatibility = if version == InfobaseConfigSourceVersion::V2_20 {
+        version
+    } else {
+        InfobaseConfigSourceVersion::V2_21
+    };
+    let tree = configuration_tree(version, compatibility, members, "", true)?;
+    let normalized = extension::normalize_descriptor(&serialize(&tree))?;
+    let header = normalized
+        .adopted
+        .first()
+        .context("missing root adoption")?;
+    let module = header.uuid.clone();
+    let context =
+        extension::ExtensionContext::new(normalized.adopted).with_root_header(Some(module));
+    let row = descriptor_row(ROOT.into(), &parse_row(normalized.text.as_bytes())?);
+    Ok((row, extension::activate(context)?))
 }
 
 fn binary_row(id: &str, binary: Vec<u8>) -> ConfigRow {
@@ -367,7 +412,12 @@ fn catalog_projects_absent_lists_forms_and_owned_groups() -> Result<()> {
             )?,
             catalog_row(profile, &items)?,
         ];
-        assert_catalog_omitted(version, "Config", rows)?;
+        let out = TestScratch::new("catalog-unreadable-owner");
+        let report = dump_full_rows_mode(&out, rows, version, true)?;
+        let expected = format!("no name for the Catalog {GONE}");
+        let root = report.failed_rows.iter().find(|row| row.file_name == ROOT);
+        assert!(root.is_some_and(|row| row.message.contains(&expected)));
+        assert_catalog_diagnostic(&out, report);
     }
     Ok(())
 }
@@ -1766,6 +1816,11 @@ fn assert_catalog_omitted(
     } else {
         dump_table_rows_with_options(&out, table, rows, false, false, false, true, version)?
     };
+    assert_catalog_diagnostic(&out, report);
+    Ok(())
+}
+
+fn assert_catalog_diagnostic(out: &Path, report: DumpedTable) {
     assert!(!out.join("Catalogs/Items.xml").exists());
     let inventory = report.metadata_root_inventory;
     assert!(inventory.missing > 0);
@@ -1781,7 +1836,6 @@ fn assert_catalog_omitted(
         "metadata_model_export_failed"
     );
     assert_eq!(diagnostic.class, MetadataSourceFailureClass::Unknown);
-    Ok(())
 }
 
 #[test]
@@ -1816,9 +1870,20 @@ fn unreadable_catalog_hides_its_reference_type() -> Result<()> {
         ))?;
         assert!(text.contains(type_id));
         let incomplete = text.replace(type_id, NIL);
+        let rows = vec![
+            configuration(version, &members)?,
+            catalog(profile, type_id, NIL)?,
+            binary_row(
+                OTHER,
+                ibcmd_module_blob::deflate_raw(incomplete.as_bytes())?,
+            ),
+        ];
+        assert_catalog_omitted(version, "Config", rows)?;
+
+        // Without even a header, the root also fails. Collect both row
+        // diagnostics as the CF exporter does.
         for broken in [
             None,
-            Some(ibcmd_module_blob::deflate_raw(incomplete.as_bytes())?),
             Some(vec![0xff; 4]),
             Some(ibcmd_module_blob::deflate_raw(&[0xff])?),
             Some(ibcmd_module_blob::deflate_raw(b"{0}")?),
@@ -1830,7 +1895,25 @@ fn unreadable_catalog_hides_its_reference_type() -> Result<()> {
             if let Some(bytes) = broken {
                 rows.push(binary_row(OTHER, bytes));
             }
-            assert_catalog_omitted(version, "Config", rows)?;
+            let expected = format!("no name for the Catalog {OTHER}");
+            let strict = TestScratch::new("unnamed-catalog-strict");
+            let error = dump_full_rows(&strict, rows.clone(), version)
+                .err()
+                .context("expected Configuration.xml refusal")?;
+            let message = format!("{error:#}");
+            assert!(message.contains(&expected), "{message}");
+            assert!(!strict.join("Configuration.xml").exists());
+
+            let out = TestScratch::new("unnamed-catalog");
+            let report = dump_full_rows_mode(&out, rows, version, true)?;
+            let failure = report
+                .failed_rows
+                .iter()
+                .find(|row| row.file_name == ROOT)
+                .context("missing root failure in the CF report")?;
+            assert!(failure.message.contains(&expected), "{}", failure.message);
+            assert!(!out.join("Configuration.xml").exists());
+            assert_catalog_diagnostic(&out, report);
         }
         // ConfigSave can contain just the changed descriptor without a root.
         assert_catalog_omitted(version, "ConfigSave", vec![catalog(profile, type_id, NIL)?])?;
@@ -2135,7 +2218,15 @@ fn style_omits_only_absent_keys_and_detaches_colors_when_the_default_is_gone() -
                 descriptor_row(LIVE.into(), &item),
                 asset_row(OTHER, "0", &body)?,
             ];
-            let model = full_model(version, &rows)?;
+            let mut model = full_model(version, &rows)?;
+            let audit = build_metadata_text_rows_audited(&rows);
+            let texts = audit
+                .rows
+                .iter()
+                .map(|row| (row.file_name.as_str(), row))
+                .collect();
+            model.prepare_configuration(&BTreeSet::from([ROOT.to_owned()]), &rows, &texts)?;
+            assert_eq!(model.absent_default_style(), default);
             let out = TestScratch::new("style-references");
             dump_full_rows(&out, rows, version)?;
             let xml = std::fs::read_to_string(out.join("Styles/Main/Ext/Style.xml"))?;
@@ -2449,6 +2540,137 @@ fn staged_export_names_a_whole_prepared_configuration_without_a_base() -> Result
     Ok(())
 }
 
+#[test]
+fn strict_overwrite_keeps_both_inventories_outside_the_previous_tree() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    let scratch = TestScratch::new("strict-overwrite");
+    let out = scratch.join("tree");
+    std::fs::create_dir(&out)?;
+    std::fs::write(out.join("manifest.json"), b"old manifest")?;
+    std::fs::write(out.join("Configuration.xml"), b"old tree")?;
+
+    // The catalog has a name but cannot render its manager as a reference.
+    // A separate unreadable row leaves source asset discovery incomplete.
+    let (version, profile) = DIALECTS[0];
+    let items = object(Kind::Catalog, profile, CATALOG, "Items")?;
+    let manager = &items.generated_type("Manager").unwrap().type_id;
+    let mut rows = snapshot(&[
+        configuration(version, &[("Catalog", "Items", CATALOG)])?,
+        catalog(profile, manager, NIL)?,
+        binary_row(GONE, vec![0xff; 4]),
+    ])?;
+    rows.extend(snapshot(&service_rows(version, &[ROOT, CATALOG, GONE])?)?);
+    for (root, assets, collect) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let mut args = stream_args(&out, version)?;
+        args.overwrite = true;
+        args.require_complete_root_metadata = root;
+        args.require_complete_source_assets = assets;
+        args.collect_all_source_asset_diagnostics = collect;
+        let error = dump_config_with(&args, stream_hooks(rows.clone())).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("previous export was kept"), "{message}");
+        assert!(message.contains("empty directory"), "{message}");
+        if root {
+            assert!(message.contains(CATALOG), "{message}");
+        }
+        if assets {
+            assert!(message.contains("source asset check failed"), "{message}");
+            assert!(message.contains("first affected Config row"), "{message}");
+        }
+        assert_eq!(std::fs::read(out.join("manifest.json"))?, b"old manifest");
+        assert_eq!(std::fs::read(out.join("Configuration.xml"))?, b"old tree");
+        assert_eq!(std::fs::read_dir(&out)?.count(), 2);
+        if collect {
+            let candidate = std::fs::read_dir(&*scratch)?
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path != &out)
+                .context("no diagnostic directory")?
+                .join("manifest.json")
+                .canonicalize()?;
+            assert!(
+                message.contains(&candidate.display().to_string()),
+                "{message}"
+            );
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(candidate)?)?;
+            assert_eq!(
+                manifest["tables"][0]["metadata_root_inventory"]["missing"],
+                1
+            );
+            assert_eq!(
+                manifest["source_assets"]["candidate_set_complete"].as_bool(),
+                Some(false)
+            );
+            assert!(
+                manifest["source_assets"]["affected_assets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["source_row_id"] == GONE
+                        && entry["code"] == "source_asset.discovery.metadata_decode_miss.inflate")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn overwrite_names_the_saved_row_that_changed_after_preflight() -> Result<()> {
+    use crate::sql::{SqlRow, SqlValue};
+
+    let _engine = ibcmd_cancel::engine();
+    let out = TestScratch::new("saved-row-overwrite");
+    let previous = out.join("Configuration.xml");
+    std::fs::write(&previous, b"previous")?;
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let mut args = stream_args(&out, version)?;
+    args.database = "Example".into();
+    args.overwrite = true;
+    args.include_config_save = true;
+
+    // Each table reads headers, metadata for preflight, then the actual batch.
+    let root = configuration(version, &[])?.binary_bytes()?.into_owned();
+    let row = |bytes: &[u8], header: bool| {
+        let mut values = vec![
+            SqlValue::Text(ROOT.into()),
+            SqlValue::Int(0),
+            SqlValue::Int(bytes.len() as i64),
+        ];
+        if !header {
+            values.push(SqlValue::Binary(bytes.to_vec()));
+        }
+        vec![SqlRow {
+            result_set: 0,
+            values,
+        }]
+    };
+    let (sql, _) = fetch::activation_capture_tests::capture(vec![
+        row(&root, true),
+        row(&root, false),
+        row(&root, false),
+        row(&root, true),
+        row(&root, false),
+        row(&ibcmd_module_blob::deflate_raw(b"{")?, false),
+    ]);
+    let error = dump_config_with_sql(&args, Some(sql)).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&format!("ConfigSave row {ROOT}")),
+        "{message}"
+    );
+    assert!(
+        message.contains("Configuration.xml not written"),
+        "{message}"
+    );
+    assert!(message.contains("previous export was kept"), "{message}");
+    assert!(message.contains("empty directory"), "{message}");
+    assert_eq!(std::fs::read(previous)?, b"previous");
+    Ok(())
+}
+
 fn assert_saved_stream_refuses(
     descriptors: &Snapshot,
     version: InfobaseConfigSourceVersion,
@@ -2534,10 +2756,45 @@ fn staged_descriptors_and_cf_subsets_cannot_rule_out_an_unchanged_body() -> Resu
             version,
             None,
         )
-        .expect_err("a CF update omits unchanged bodies");
+        .expect_err("detached descriptors omit unchanged bodies");
         assert_wrong_owner(error, Kind::Catalog);
 
         let base = snapshot(&[predefined_body(version, GONE)?])?;
+        let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(b"// edited\r\n", None)?;
+        let update = |lists: &Snapshot, suffix: &str, scratch: &Path| {
+            let changed = BTreeSet::from([format!("{OTHER}.{suffix}")]);
+            let entries = descriptors
+                .iter()
+                .chain(lists)
+                .map(|(id, bytes)| (id.clone(), bytes.as_ref().clone()))
+                .chain([(format!("{OTHER}.0"), module.blob.clone())])
+                .collect();
+            export_cf_update_to_source("storage:cf-cli", entries, &changed, scratch, version)
+        };
+        let flag = "Constants/Flag.xml";
+        let partial = out.join("partial");
+        let error = update(&Snapshot::new(), "0", &partial)
+            .expect_err("a module edit cannot prove an omitted list empty");
+        assert!(error.is::<FullCfExportRequired>(), "{error:#}");
+        assert_wrong_owner(error, Kind::Catalog);
+        assert!(!partial.join(flag).exists());
+
+        // A retained list supplies positive names even in a partial render.
+        let retained = out.join("retained");
+        update(&base, "0", &retained)?;
+        let xml = std::fs::read_to_string(retained.join(flag))?;
+        assert!(xml.contains(">Catalog.Targets.Open</app:value>"), "{xml}");
+        assert!(
+            !retained
+                .join("Catalogs/Targets/Ext/Predefined.xml")
+                .exists()
+        );
+
+        let changed = out.join("changed");
+        let error = update(&base, "1c", &changed)
+            .expect_err("a changed list can affect unchanged descriptors");
+        assert!(error.is::<FullCfExportRequired>(), "{error:#}");
+        assert!(!changed.join(flag).exists());
         let sink = Arc::new(DescriptorSink::new("Constants/Flag.xml"));
         export_staged_state(
             StateBase::Memory(&base),
@@ -2688,8 +2945,17 @@ fn service_rows(version: InfobaseConfigSourceVersion, names: &[&str]) -> Result<
 
 pub(super) fn dump_full_rows(
     out: &Path,
+    rows: Vec<ConfigRow>,
+    version: InfobaseConfigSourceVersion,
+) -> Result<DumpedTable> {
+    dump_full_rows_mode(out, rows, version, false)
+}
+
+fn dump_full_rows_mode(
+    out: &Path,
     mut rows: Vec<ConfigRow>,
     version: InfobaseConfigSourceVersion,
+    continue_on_row_error: bool,
 ) -> Result<DumpedTable> {
     let names = rows
         .iter()
@@ -2710,7 +2976,7 @@ pub(super) fn dump_full_rows(
         version,
         RootMetadataInventoryScope::Full,
         SourceAssetCompletenessScope::Full,
-        false,
+        continue_on_row_error,
         false,
         false,
         SourceOrigin::FullCf,
@@ -2907,25 +3173,32 @@ fn staged_and_storage_exports_cannot_infer_an_empty_list_from_partial_rows() -> 
     Ok(())
 }
 
+// Native inventories can include pairs beyond the declared count.
+fn with_nil_tail(rows: &Snapshot, name: &str) -> Result<Snapshot> {
+    let mut text = String::from_utf8(inflate_raw_deflate(&rows["versions"])?)?;
+    assert_eq!(text.pop(), Some('}'));
+    let tail = format!(r#"{text},"{name}",{NIL}}}"#);
+    let mut result = rows.clone();
+    result.insert(
+        "versions".into(),
+        Arc::new(ibcmd_module_blob::deflate_raw(tail.as_bytes())?),
+    );
+    Ok(result)
+}
+
 #[test]
 fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
     let _engine = ibcmd_cancel::engine();
     for (version, profile) in DIALECTS {
         let (ty, mut rows) = empty_catalog_rows(version, profile)?;
         rows.extend(service_rows(version, &[ROOT, OTHER, CONSTANT])?);
-        let mut base = snapshot(&rows)?;
-        // Native inventories can include pairs beyond the declared count.
-        let mut text = String::from_utf8(inflate_raw_deflate(&base["versions"])?)?;
-        assert_eq!(text.pop(), Some('}'));
+        let base = snapshot(&rows)?;
         let missing = format!("{OTHER}.1c");
         for name in ["deleted", missing.as_str()] {
-            let tail = format!(r#"{text},"{name}",{NIL}}}"#);
-            base.insert(
-                "versions".into(),
-                Arc::new(ibcmd_module_blob::deflate_raw(tail.as_bytes())?),
-            );
             let out = TestScratch::new("nil-inventory");
-            let result = dump_config_with(&stream_args(&out, version)?, stream_hooks(base.clone()));
+            let inventory = with_nil_tail(&base, name)?;
+            let hooks = stream_hooks(inventory.clone());
+            let result = dump_config_with(&stream_args(&out, version)?, hooks);
             if name == "deleted" {
                 result?;
                 let xml = std::fs::read_to_string(out.join("Constants/Flag.xml"))?;
@@ -2942,7 +3215,7 @@ fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
                     )
                 };
                 let refused = TestScratch::new("nil-verified-dead");
-                let mut graph = graph_snapshot(base.clone(), version, EMPTY_CATALOG_MEMBERS)?;
+                let mut graph = graph_snapshot(inventory, version, EMPTY_CATALOG_MEMBERS)?;
                 let error = verified(&graph, &refused).expect_err("unproven CF value");
                 assert_wrong_owner(error, Kind::Catalog);
                 assert!(!refused.join("Constants/Flag.xml").exists());
@@ -2959,7 +3232,7 @@ fn only_the_unstored_nil_service_entry_preserves_absence_proof() -> Result<()> {
                 args.extract_module_text = true;
                 args.overwrite = true;
                 std::fs::write(out.join("previous.xml"), b"<previous/>")?;
-                let mut clean_rows = base.clone();
+                let mut clean_rows = with_nil_tail(&base, name)?;
                 clean_rows.extend(clean_flag);
                 dump_config_with(&args, stream_hooks(clean_rows))?;
                 assert!(!out.join("previous.xml").exists());
@@ -2987,19 +3260,50 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
         assert_eq!(document.attr("version"), Some(version.as_str()));
         assert!(xml.contains(&raw_member(GONE)), "{xml}");
 
-        for route in ["object", "file-name", "sync"] {
+        let mut sync = stream_args(&out.join("sync"), version)?;
+        sync.sync = true;
+        sync.extract_module_text = true;
+        dump_config_with(&sync, stream_hooks(rows.clone()))?;
+        let path = "Subsystems/Root.xml";
+        assert_eq!(std::fs::read_to_string(sync.output_dir.join(path))?, xml);
+
+        // A listed body is missing even though all descriptor versions
+        // still match the base. Refuse before sync can prune or publish.
+        let index = sync.output_dir.join("ConfigDumpInfo.xml");
+        let before = std::fs::read(&index)?;
+        sync.base = Some(index.clone());
+        let missing = format!("{OTHER}.1c");
+        let partial = with_nil_tail(&rows, &missing)?;
+        let error = dump_config_with(&sync, stream_hooks(partial)).expect_err("incomplete sync");
+        assert!(format!("{error:#}").contains(&missing), "{error:#}");
+        assert_eq!(std::fs::read(&index)?, before);
+        assert_eq!(std::fs::read_to_string(sync.output_dir.join(path))?, xml);
+
+        // A point read over the whole main view has the same evidence.
+        let view = stream_args(&out.join("view"), version)?;
+        let sink = Arc::new(DescriptorSink::new(path));
+        let mut hooks = stream_hooks(rows.clone());
+        hooks.sink = Some(sink.clone());
+        dump_config_with_descriptor_validation(&view, hooks, path)?;
+        assert_eq!(sink.xml.get(), Some(&xml));
+
+        for route in ["object", "file-name", "point"] {
             let mut args = stream_args(&out.join(route), version)?;
-            match route {
-                "object" => args.objects.push("Subsystem.Root".into()),
-                "file-name" => args.file_names.push(SUBSYSTEM.into()),
-                _ => {
-                    args.sync = true;
-                    args.extract_module_text = true;
-                }
+            if route == "object" {
+                args.objects.push("Subsystem.Root".into());
+            } else {
+                args.file_names.push(SUBSYSTEM.into());
             }
-            let error = dump_config_with(&args, stream_hooks(rows.clone())).unwrap_err();
+            let hooks = stream_hooks(rows.clone());
+            let error = if route == "point" {
+                dump_config_with_descriptor_validation(&args, hooks, path)
+            } else {
+                dump_config_with(&args, hooks)
+            }
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("full export"), "{error:#}");
             assert_missing_member(error, GONE);
-            assert!(!args.output_dir.join("Subsystems/Root.xml").exists());
+            assert!(!args.output_dir.join(path).exists());
         }
 
         let active = graph_snapshot(rows, version, members)?
@@ -3007,10 +3311,7 @@ fn streamed_export_requires_a_full_main_configuration_for_absent_members() -> Re
             .map(|(id, bytes)| (id, Arc::unwrap_or_clone(bytes)))
             .collect();
         let checked = config_check::checked_settled((active, BTreeMap::new()))?;
-        let error = checked
-            .verify(stream_args(&out.join("check"), version)?)
-            .unwrap_err();
-        assert_missing_member(error, GONE);
+        checked.verify(stream_args(&out.join("check"), version)?)?;
     }
     Ok(())
 }
@@ -3057,14 +3358,15 @@ fn staged_removal_keeps_the_reference_in_an_unstaged_subsystem() -> Result<()> {
 #[test]
 fn streamed_extension_preserves_inherited_members_and_refuses_a_missing_style() -> Result<()> {
     // Extension mode affects all exports in the process.
-    if std::env::var_os("IBCMD_RS_EXTENSION_MODE").is_none() {
+    if std::env::var_os("IBCMD_TEST_STREAMED_EXTENSION").is_none() {
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 "mssql_dump::model_export::absent_references::streamed_extension_preserves_inherited_members_and_refuses_a_missing_style",
                 "--nocapture",
             ])
-            .env("IBCMD_RS_EXTENSION_MODE", "1")
+            .env_remove("IBCMD_RS_EXTENSION_MODE")
+            .env("IBCMD_TEST_STREAMED_EXTENSION", "1")
             .output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -3077,19 +3379,29 @@ fn streamed_extension_preserves_inherited_members_and_refuses_a_missing_style() 
     let _engine = ibcmd_cancel::engine();
     let out = TestScratch::new("streamed-extension");
     for (version, profile) in DIALECTS {
+        let (root, _extension) = extension_configuration(
+            version,
+            &[
+                ("CommonAttribute", "Shared", COMMON),
+                ("Subsystem", "Root", SUBSYSTEM),
+            ],
+        )?;
         let rows = snapshot(&[
-            configuration(
-                version,
-                &[
-                    ("CommonAttribute", "Shared", COMMON),
-                    ("Subsystem", "Root", SUBSYSTEM),
-                ],
-            )?,
+            root,
             subsystem(profile, &[GONE])?,
             descriptor_row(COMMON.into(), &common(profile, "")?),
         ])?;
         let args = stream_args(&out.join(version.as_str()), version)?;
         dump_config_with(&args, stream_hooks(rows))?;
+        let xml = std::fs::read_to_string(args.output_dir.join("Configuration.xml"))?;
+        assert!(
+            xml.contains("<ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>")
+        );
+        assert!(
+            xml.contains("<CommonAttribute>Shared</CommonAttribute>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<Subsystem>Root</Subsystem>"), "{xml}");
         let xml = std::fs::read_to_string(args.output_dir.join("Subsystems/Root.xml"))?;
         assert!(xml.contains(&raw_member(GONE)), "{xml}");
         let xml = std::fs::read_to_string(args.output_dir.join("CommonAttributes/Shared.xml"))?;
@@ -3101,8 +3413,10 @@ fn streamed_extension_preserves_inherited_members_and_refuses_a_missing_style() 
 
     // Palette XML requires a resolved style name even for extensions.
     let version = InfobaseConfigSourceVersion::V2_21;
+    let (root, _extension) =
+        extension_configuration(version, &[("PaletteColor", "Example", OTHER)])?;
     let rows = snapshot(&[
-        configuration(version, &[("PaletteColor", "Example", OTHER)])?,
+        root,
         descriptor_row(OTHER.into(), &super::tests::palette_tree(OTHER, GONE)),
     ])?;
     let args = stream_args(&out.join("palette"), version)?;

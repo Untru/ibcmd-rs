@@ -775,7 +775,7 @@ fn compile_candidates_two_tier(
 
     // Tier 2: full ConfigIndex from source_root (needed when the new object
     // references existing types/objects/modules/roles).
-    let walked = source_listing::walk(source_root);
+    let walked = source_listing::walk(source_root)?;
     let descriptor_paths = descriptor_xmls_of(source_root, &walked.files);
     let files = read_descriptor_xmls(&descriptor_paths)?;
     let ctx = EmptyStageContext::for_incremental(

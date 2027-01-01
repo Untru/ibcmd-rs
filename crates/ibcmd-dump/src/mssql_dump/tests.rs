@@ -4290,6 +4290,24 @@ fn keeps_form_module_but_suppresses_opaque_choice_list_asset() {
 }
 
 #[test]
+fn opaque_configuration_keeps_the_inventory_reason_of_its_own_row() {
+    let reason = "Configuration.xml not written (header)";
+    let entries = vec![
+        StorageExportEntryReport::opaque_packed("other", "other", 1, 1, "unrelated"),
+        StorageExportEntryReport::opaque_packed("descriptor", "descriptor", 1, 1, reason),
+    ];
+    let report = StorageImageSourceExportReport {
+        output_dir: "output".into(),
+        source_version: "2.20".to_owned(),
+        files_written: 0,
+        configuration_id: Some("descriptor".to_owned()),
+        storage: StorageExportReport::from_parts(None, 2, 2, entries),
+        source_receipt: None,
+    };
+    assert_eq!(report.missing_configuration_reason(), Some(reason));
+}
+
+#[test]
 fn protected_source_receipt_uses_typed_completeness_not_informational_messages() {
     let mut root = StorageExportEntryReport::supported_packed(
         "root",
@@ -4316,6 +4334,7 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         output_dir: "output".into(),
         source_version: "2.20".to_owned(),
         files_written: 1,
+        configuration_id: None,
         storage: StorageExportReport::from_parts(None, 2, 2, vec![root, omitted]),
         source_receipt: Some(StorageImageSourceReceipt {
             paths: BTreeSet::from([PathBuf::from("Configuration.xml")]),
@@ -15757,15 +15776,23 @@ fn writes_role_rights_to_source_layout() {
             )
             .as_bytes(),
         );
-    // Canonical root envelope: the declared section count matches the actual
-    // section slots and the evidenced CF root-control tail is present (see
-    // `parse_configuration_root_envelope`).
-    let configuration_metadata = deflate_for_test(
-            format!(
-                "{{2,\r\n{{{configuration_uuid}}},1,\r\n{{9cd510cd-abfc-11d4-9434-004095e12fc7,\r\n{{1,\r\n{{68,\r\n{{0,\r\n{{3,\r\n{{1,0,eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee}},\"DemoApp\",{{1,\"en\",\"Demo app\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}}\r\n}}\r\n}}\r\n}}\r\n}},\r\n{{{{1,\"\",\"\"}},{{-1648891888}}}}\r\n}}"
-            )
-            .as_bytes(),
-        );
+    // Rights refer to the configuration by its envelope UUID. Exercise the
+    // full descriptor writer alongside the rights name lookup.
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+    let configuration_xml = format!(
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+        <Configuration uuid="{configuration_uuid}"><Properties><Name>DemoApp</Name>
+        <CompatibilityMode>Version8_3_27</CompatibilityMode></Properties>
+        <ChildObjects/></Configuration></MetaDataObject>"#
+    );
+    let configuration = compile_descriptor(
+        "Configuration",
+        Path::new("Configuration.xml"),
+        configuration_xml.as_bytes(),
+        &DescriptorContext::standalone("2.20"),
+    )
+    .unwrap();
+    let configuration_metadata = deflate_for_test(&configuration);
     let catalog_metadata = deflate_for_test(
             format!(
                 "{{1,\r\n{{57,\r\n{{0,\r\n{{3,\r\n{{1,0,{catalog_uuid}}},\"Products\",{{1,\"en\",\"Products\"}},\"\"}}\r\n}}\r\n}}\r\n}}"
@@ -15839,6 +15866,7 @@ fn writes_role_rights_to_source_layout() {
     ];
     let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
 
+    assert!(root.join("Configuration.xml").is_file());
     assert_eq!(dumped.source_asset_rows, 1);
     let xml = fs::read_to_string(root.join("Roles/Editor/Ext/Rights.xml")).unwrap();
     assert!(xml.starts_with('\u{feff}'));

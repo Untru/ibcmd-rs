@@ -935,37 +935,39 @@ fn run_export(mut request: ExportRequest) -> i32 {
         None
     };
     operation.start();
-    if request.sync {
-        if !args.output_dir.is_dir() {
-            let message = format!(
-                "Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог {} не существует.",
-                args.output_dir.display()
-            );
-            eprintln!("[ERROR] {message}");
-            // An ordinary report could create the missing sync directory.
-            if matches!(report, OutputReport::Protected(_)) {
-                report.record_failure(operation, &message);
-            } else {
-                crate::error_report::record_error(Some(operation.command), &message);
-            }
-            return EXIT_FAILED;
+    if request.sync && !args.output_dir.is_dir() {
+        let message = format!(
+            "Операция невозможна, при выполнении экспорта конфигурации в XML обнаружены ошибки: Каталог {} не существует.",
+            args.output_dir.display()
+        );
+        eprintln!("[ERROR] {message}");
+        // An ordinary report could create the missing sync directory.
+        if matches!(report, OutputReport::Protected(_)) {
+            report.record_failure(operation, &message);
+        } else {
+            crate::error_report::record_error(Some(operation.command), &message);
         }
-        args.base = Some(args.output_dir.join("ConfigDumpInfo.xml"));
+        return EXIT_FAILED;
     }
+    // Sync selects against the same inventory it will publish. A --base
+    // patch must also avoid creating its destination on a no-op.
     if let Some(base_path) = &args.base {
-        let changes = (|| -> anyhow::Result<String> {
-            let base = std::fs::read(base_path)?;
+        let changes = (|| -> anyhow::Result<_> {
+            use crate::native_export_status::ConfigDumpInfoSnapshot;
+            crate::mssql_dump::incremental::SyncPublication::check_patch_target(&args.output_dir)?;
+            let base = ConfigDumpInfoSnapshot::parse(&std::fs::read(base_path)?)?;
             let current = crate::infobase::export_commands::info(&args)?;
-            crate::infobase::export_commands::status(&current, &base, false)
+            let current = ConfigDumpInfoSnapshot::parse(&current)?;
+            Ok(current.compare(&base))
         })();
         match changes {
-            Ok(changes) if changes == "modified: all\n" => {
+            Ok(status) if status.full_required => {
                 let message = full_export_required_message(request.sync);
                 eprintln!("[ERROR] {message}");
                 report.record_failure(operation, &message);
                 return EXIT_FAILED;
             }
-            Ok(changes) if changes.is_empty() => {
+            Ok(status) if status.changes.is_empty() => {
                 return report.succeed(operation, &serde_json::json!({ "unchanged": true }));
             }
             Ok(_) => {}
@@ -981,6 +983,19 @@ fn run_export(mut request: ExportRequest) -> i32 {
     }
     match crate::infobase::export_config_native(&args) {
         Ok(value) => {
+            if let Some(summary) = &value.incremental {
+                if let Some(reason) = &summary.reason {
+                    println!("[INFO] Выполнена полная выгрузка ({reason}).");
+                } else if summary.sync
+                    && summary.written_files == 0
+                    && summary.removed_files.is_empty()
+                {
+                    return report.succeed(
+                        operation,
+                        &serde_json::json!({ "unchanged": true, "incremental": summary }),
+                    );
+                }
+            }
             if let (Some(dest), Some(staging)) = (archive_dest.as_deref(), archive_staging.as_ref())
                 && let Err(error) = xml_archive::pack_directory_to_zip(staging.path(), dest)
             {

@@ -224,7 +224,7 @@ pub(super) fn build(
     }
 
     let root = tree.root;
-    let walked = source_listing::walk(root);
+    let walked = source_listing::walk(root)?;
     let descriptor_paths = descriptor_xmls_of(root, &walked.files);
     let files = read_descriptor_xmls(&descriptor_paths)?;
     let version = tree.version;

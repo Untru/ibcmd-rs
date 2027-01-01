@@ -84,30 +84,31 @@ struct WalkPart {
 }
 
 /// Lists `root` on the file-bound pool: one task per folder.
-pub(crate) fn walk(root: &Path) -> TreeWalk {
+pub(crate) fn walk(root: &Path) -> std::io::Result<TreeWalk> {
     walk_root(root, None)
 }
 
 /// The export index belongs to the source root, never to a nested object.
-pub(crate) fn walk_cf_bootstrap(root: &Path) -> TreeWalk {
+pub(crate) fn walk_cf_bootstrap(root: &Path) -> std::io::Result<TreeWalk> {
     walk_root(root, Some(crate::load::index::INDEX_DIR))
 }
 
-fn walk_root(root: &Path, excluded_dir: Option<&str>) -> TreeWalk {
-    let part = parallel::install_io_bound(|| walk_folder(root, "", excluded_dir))
-        .unwrap_or_else(|_| walk_folder(root, "", excluded_dir));
+fn walk_root(root: &Path, excluded_dir: Option<&str>) -> std::io::Result<TreeWalk> {
+    ibcmd_xml::source_tree::check_overwrite(root)?;
+    let part = parallel::install_io_bound(|| walk_folder(root, "", true, excluded_dir))
+        .unwrap_or_else(|_| walk_folder(root, "", true, excluded_dir));
     let listing = if part.complete {
         SourceListing::from_entries(root, part.entries).map(Arc::new)
     } else {
         None
     };
-    TreeWalk {
+    Ok(TreeWalk {
         files: part.files,
         listing,
-    }
+    })
 }
 
-fn walk_folder(dir: &Path, key: &str, excluded_dir: Option<&str>) -> WalkPart {
+fn walk_folder(dir: &Path, key: &str, root: bool, excluded_dir: Option<&str>) -> WalkPart {
     let Ok(entries) = fs::read_dir(dir) else {
         return WalkPart::default();
     };
@@ -136,7 +137,13 @@ fn walk_folder(dir: &Path, key: &str, excluded_dir: Option<&str>) -> WalkPart {
             continue;
         };
         let name = entry.file_name();
-        if kind == Kind::Dir && excluded_dir.is_some_and(|excluded| name == excluded) {
+        if root
+            && kind == Kind::Dir
+            && (excluded_dir.is_some_and(|excluded| name == excluded)
+                || name
+                    .to_str()
+                    .is_some_and(ibcmd_xml::source_tree::is_export_scratch))
+        {
             continue;
         }
         let child_key = match name.to_str() {
@@ -157,7 +164,7 @@ fn walk_folder(dir: &Path, key: &str, excluded_dir: Option<&str>) -> WalkPart {
     }
     let children = folders
         .par_iter()
-        .map(|(path, key)| walk_folder(path, key, None))
+        .map(|(path, key)| walk_folder(path, key, false, None))
         .collect::<Vec<_>>();
     for child in children {
         part.complete &= child.complete;
@@ -308,6 +315,34 @@ mod tests {
     }
 
     #[test]
+    fn imports_ignore_root_scratch_but_keep_nested_and_similarly_named_folders() {
+        let scratch = ".ibcmd-export-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let root = tree(&[
+            "Configuration.xml",
+            &format!("{scratch}/tree/Configuration.xml"),
+            &format!("{scratch}/old/Catalogs/A.xml"),
+            &format!("Nested/{scratch}/B.xml"),
+            ".ibcmd-export-not-scratch/C.xml",
+        ]);
+        for walked in [walk(&root).unwrap(), walk_cf_bootstrap(&root).unwrap()] {
+            assert_eq!(walked.files.len(), 3);
+            assert!(
+                walked
+                    .files
+                    .iter()
+                    .all(|p| !p.starts_with(root.join(scratch)))
+            );
+        }
+        assert_eq!(
+            crate::metadata_model::audit::descriptor_xmls(&root).len(),
+            3
+        );
+        fs::write(root.join(".ibcmd-overwrite-pending"), "").unwrap();
+        assert!(walk(&root).is_err());
+        assert!(walk_cf_bootstrap(&root).is_err());
+    }
+
+    #[test]
     fn a_listing_answers_every_probe_as_the_file_system_does() {
         let root = tree(&[
             "Configuration.xml",
@@ -316,7 +351,7 @@ mod tests {
             "Catalogs/A/Forms/F/Ext/Form.xml",
             "Languages/Русский.xml",
         ]);
-        let walked = walk(&root);
+        let walked = walk(&root).unwrap();
         let listing = walked.listing.clone().expect("a plain tree is listed");
         assert_eq!(walked.files.len(), 5);
         let probes = [
@@ -363,7 +398,7 @@ mod tests {
     #[test]
     fn a_listing_is_only_answered_on_the_thread_it_is_installed_on() {
         let root = tree(&["Catalogs/A.xml"]);
-        let listing = walk(&root).listing;
+        let listing = walk(&root).unwrap().listing;
         let path = root.join("Catalogs/A.xml");
         {
             let _installed = install(listing);

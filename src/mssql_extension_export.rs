@@ -15,8 +15,8 @@ use crate::cli::{
 };
 use crate::mssql_dump::StorageImageSourceExportReport;
 use crate::mssql_dump::cas::{
-    CasHash, CasStorageRow, MssqlStorageTable, fetch_cas_storage_image,
-    fetch_cas_storage_image_layered,
+    CasHash, CasStorageRow, MssqlStorageTable, fetch_cas_storage_image_layered,
+    fetch_cas_storage_image_with_manifest,
 };
 use crate::mssql_extension_stage::extension_namespace_prefix;
 use crate::mssql_extensions::{MssqlExtensionInfo, list_extensions};
@@ -101,7 +101,7 @@ pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDu
             } else {
                 args.output_dir.clone()
             };
-            let export = crate::mssql_dump::extension::export_extension_image_to_source(
+            let mut export = crate::mssql_dump::extension::export_extension_image_to_source(
                 image,
                 &staging_dir,
                 args.source_version,
@@ -112,7 +112,9 @@ pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDu
                 )),
             )
             .with_context(|| format!("failed to export extension {:?}", extension.name))?;
-            let storage_rows_complete = export.storage.failed == 0 && export.storage.opaque == 0;
+            let storage_rows_complete =
+                check_extension_export(&mut export, source.configuration_id)
+                    .with_context(|| format!("failed to export extension {:?}", extension.name))?;
             // Every converter reads fail-closed: a row it cannot state exactly
             // is reported as opaque or failed and never written approximately,
             // so a tree without such rows is the native one. Measured on the
@@ -127,7 +129,6 @@ pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDu
                     export.storage.opaque, export.storage.failed
                 ));
             }
-            let mut export = export;
             export.output_dir = final_dir.clone();
             extensions.push(MssqlExtensionDumpEntry {
                 name: extension.name.clone(),
@@ -148,6 +149,11 @@ pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDu
         Ok(value) => value,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging_root);
+            if args.overwrite && args.output_dir.is_dir() {
+                return Err(error).context(
+                    "The previous export was kept. Use a separate empty directory for any partial output",
+                );
+            }
             return Err(error);
         }
     };
@@ -168,8 +174,21 @@ pub fn dump_extensions(args: &MssqlDumpExtensionArgs) -> Result<MssqlExtensionDu
     })
 }
 
+fn check_extension_export(
+    export: &mut StorageImageSourceExportReport,
+    configuration_id: Uuid,
+) -> Result<bool> {
+    // The manifest still identifies a root rejected before model construction.
+    export.configuration_id = Some(configuration_id.to_string());
+    if let Some(reason) = export.missing_configuration_reason() {
+        bail!("Configuration.xml (row {configuration_id}): {reason}");
+    }
+    Ok(export.storage.failed == 0 && export.storage.opaque == 0)
+}
+
 /// Which stored image of an extension was read.
 pub(crate) struct ImageSource {
+    configuration_id: Uuid,
     /// `active` or `staged`.
     pub(crate) image: &'static str,
     pub(crate) root: CasHash,
@@ -221,17 +240,23 @@ pub(crate) fn fetch_extension_image(
         }
         let root = CasHash::parse_hex(&extension.active_cas_root)
             .with_context(|| "the extension has an invalid CAS root")?;
-        let image = fetch_cas_storage_image(sql, database, MssqlStorageTable::ConfigCas, root)?;
+        let (image, manifest) = fetch_cas_storage_image_with_manifest(
+            sql,
+            database,
+            MssqlStorageTable::ConfigCas,
+            root,
+        )?;
         return Ok((
             image,
             ImageSource {
+                configuration_id: manifest.identity().configuration_id,
                 image: "active",
                 root,
             },
         ));
     }
     let (root, supplied) = staged_cas_rows(staged)?;
-    let (image, _) = fetch_cas_storage_image_layered(
+    let (image, manifest) = fetch_cas_storage_image_layered(
         sql,
         database,
         MssqlStorageTable::ConfigCas,
@@ -241,6 +266,7 @@ pub(crate) fn fetch_extension_image(
     Ok((
         image,
         ImageSource {
+            configuration_id: manifest.identity().configuration_id,
             image: "staged",
             root,
         },
@@ -453,6 +479,77 @@ mod tests {
             update_timestamp: "2026-08-29T00:00:00".to_owned(),
             active_cas_root: "e1a4957cd700e47cea9ad20e66d489f9e5b0bac2".to_owned(),
         }
+    }
+
+    #[test]
+    fn extension_without_a_root_is_refused_before_publication() {
+        use ibcmd_cf::export::{StorageExportEntryReport, StorageExportReport};
+        let opaque = StorageExportEntryReport::opaque_packed(
+            "id",
+            "id",
+            1,
+            10,
+            "Configuration.xml not written (unrelated row)",
+        );
+        let mut report = StorageImageSourceExportReport {
+            output_dir: "out".into(),
+            source_version: "2.20".into(),
+            files_written: 0,
+            configuration_id: None,
+            source_receipt: None,
+            storage: StorageExportReport::from_parts(None, 1, 1, vec![opaque.clone()]),
+        };
+        let id = Uuid::new_v4();
+        let error = check_extension_export(&mut report, id).unwrap_err();
+        assert!(error.to_string().contains("Configuration.xml"));
+        assert!(!error.to_string().contains("unrelated row"));
+
+        // Normalization can drop the descriptor before the model sees it.
+        // Only the manifest identifies which refusal explains the missing root.
+        let name = id.to_string();
+        for refused in [
+            StorageExportEntryReport::failed_packed(
+                &name,
+                &name,
+                1,
+                10,
+                "invalid md header in descriptor row",
+            ),
+            StorageExportEntryReport::opaque_packed(
+                &name,
+                &name,
+                1,
+                10,
+                "Configuration revision 76 requires 77 fields, found 76",
+            ),
+        ] {
+            let reason = refused.message.clone().unwrap();
+            report.configuration_id = None;
+            report.storage =
+                StorageExportReport::from_parts(None, 2, 2, vec![opaque.clone(), refused]);
+            let error = check_extension_export(&mut report, id).unwrap_err();
+            assert!(error.to_string().contains(&name), "{error}");
+            assert!(error.to_string().contains(&reason), "{error}");
+        }
+
+        let mut root = StorageExportEntryReport::supported_packed(
+            "root",
+            "root",
+            1,
+            10,
+            vec!["Configuration.xml".into()],
+        );
+        report.storage =
+            StorageExportReport::from_parts(None, 2, 2, vec![root.clone(), opaque.clone()]);
+        assert!(!check_extension_export(&mut report, id).unwrap());
+
+        // SQL apply consumes this tree. A diagnostic root suitable for
+        // inspecting a file export cannot replace a supported descriptor.
+        root.disposition = ibcmd_cf::export::StorageExportDisposition::Failed;
+        root.message = Some("extension root: unknown controlled property".into());
+        report.storage = StorageExportReport::from_parts(None, 2, 2, vec![opaque, root]);
+        let error = check_extension_export(&mut report, id).unwrap_err();
+        assert!(error.to_string().contains("unknown controlled property"));
     }
 
     #[test]
