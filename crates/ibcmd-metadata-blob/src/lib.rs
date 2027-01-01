@@ -12949,6 +12949,72 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_stored_document_sizes_leave_the_entire_body_intact() -> anyhow::Result<()> {
+        // 8.3.27.2214 field options, with distinct CellHyperlink and HorizontalAlign.
+        for (tag, kind, revision, count) in [
+            ("SpreadSheetDocumentField", "6", "13", 32),
+            ("TextDocumentField", "7", "5", 16),
+            ("CalendarField", "8", "6", 24),
+            ("ProgressBarField", "9", "4", 16),
+            ("TrackBarField", "10", "2", 18),
+            ("ChartField", "11", "1", 11),
+            ("GanttChartField", "12", "3", 16),
+            ("DendrogramField", "13", "1", 11),
+            ("GraphicalSchemaField", "14", "3", 14),
+            ("HTMLDocumentField", "15", "3", 13),
+            ("GeographicalSchemaField", "16", "2", 13),
+            ("FormattedDocumentField", "17", "1", 16),
+            ("PlannerField", "19", "1", 11),
+            ("PDFDocumentField", "20", "1", 14),
+        ] {
+            let mut options = vec!["0"; count];
+            options[..3].copy_from_slice(&[revision, "52", "11"]);
+            let bag = format!("{{{}}}", options.join(","));
+            let mut fields = vec!["0"; 59];
+            fields[0] = "37";
+            fields[1] = "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+            fields[5] = kind;
+            fields[6] = r#""Probe""#;
+            fields[22] = "1";
+            fields[23] = "2";
+            fields[39] = &bag;
+            let xml = format!(
+                r#"<{tag} name="Probe" id="1"><Width>52</Width><Height>11</Height></{tag}>"#
+            );
+            for variant in ["plain", "prefix", "modern"] {
+                let mut record = fields.clone();
+                if variant != "plain" && kind != "7" {
+                    continue;
+                }
+                if variant == "prefix" {
+                    record[4] = "1";
+                    record.insert(5, r#"{0,{0,{"B",0},0}}"#);
+                } else if variant == "modern" {
+                    record[0] = "48";
+                    record.extend(["0"; 15]);
+                }
+                let body = stored_table_body(&record);
+                for unchanged in [
+                    &xml,
+                    &xml.replace("<Width>52</Width>", ""),
+                    &xml.replace("<Height>11</Height>", ""),
+                ] {
+                    assert_eq!(
+                        overlay_children(&body, unchanged, "")?,
+                        body.as_bytes(),
+                        "{tag}"
+                    );
+                }
+                for (property, old) in [("Width", "52"), ("Height", "11")] {
+                    let error = overlay_children(&body, &xml.replace(old, "17"), "").unwrap_err();
+                    assert!(format!("{error:#}").contains(property), "{tag} {error:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn packs_form_body_xml_existing_text_document_field() -> anyhow::Result<()> {
         let base = super::deflate_raw(
             br#"{4,{59,1,11111111-1111-4111-8111-111111111111,{48,{20,22222222-2222-4222-8222-222222222222},0,0,0,7,"OldEditor",1,0,{1,0},{1,0},{1,{8}},{0},1,0,2,0,2,{1,0},{1,0},1,1,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}},"Old module",{4,1,{9,{8},0,"ProcedureText",0,0,0,0,0,0,0}},{0},{0}}"#,
@@ -14896,6 +14962,329 @@ mod tests {
             super::inflate_raw(&changed.blob)?,
             stored_table_body(&fields).as_bytes()
         );
+        Ok(())
+    }
+
+    fn bound_table_body(fields: &[&str]) -> String {
+        format!(
+            r#"{{4,{{59,1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{{{}}}}},"Old module",{{4,1,{{9,{{7}},0,"Rows"}}}}}}"#,
+            fields.join(",")
+        )
+    }
+
+    fn overlay_table(fields: &[&str], properties: &str) -> anyhow::Result<Vec<u8>> {
+        let base = super::deflate_raw(bound_table_body(fields).as_bytes())?;
+        let xml = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20"><ChildItems><Table name="Rows" id="1">{properties}</Table></ChildItems></Form>"#
+        );
+        let packed = super::pack_form_body_blob_from_form_xml(&base, xml.as_bytes(), None)?;
+        super::inflate_raw(&packed.blob)
+    }
+
+    fn refused_table_edit(fields: &[&str], property: &str, value: &str) {
+        let xml = format!("<{property}>{value}</{property}>");
+        let error = overlay_table(fields, &xml).expect_err("unsupported table change");
+        assert!(format!("{error:#}").contains(property), "{error:#}");
+    }
+
+    fn table_revision<'a>(mut fields: Vec<&'a str>, revision: &'static str) -> Vec<&'a str> {
+        fields[0] = revision;
+        match revision {
+            "54" => {
+                fields.pop();
+            }
+            "55" => {}
+            "73" => fields.extend(["0"; 28]),
+            _ => unreachable!(),
+        }
+        fields
+    }
+
+    fn overlay_children(body: &str, children: &str, attributes: &str) -> anyhow::Result<Vec<u8>> {
+        let base = super::deflate_raw(body.as_bytes())?;
+        let dialect = if body.contains("{73,") || body.contains("{48,") {
+            "2.21"
+        } else {
+            "2.20"
+        };
+        let xml = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}"><ChildItems>{children}</ChildItems>{attributes}</Form>"#
+        );
+        let packed = super::pack_form_body_blob_from_form_xml(&base, xml.as_bytes(), None)?;
+        super::inflate_raw(&packed.blob)
+    }
+
+    #[test]
+    fn section_bindings_without_metadata_never_use_control_names() -> anyhow::Result<()> {
+        let mut column = ["0"; 59];
+        column[0] = "37";
+        column[1] = "{2,dddddddd-dddd-4ddd-8ddd-dddddddddddd}";
+        column[5] = "2";
+        column[6] = r#""AlternateEditor""#;
+        column[11] = "{3,{7},{0,cccccccc-cccc-4ccc-8ccc-cccccccccccc},{4,5bdad865-f2c5-434b-8041-ba4aad3b6687}}";
+        let record = format!("{{{}}}", column.join(","));
+        let mut fields: Vec<&str> = stored_table_fields();
+        fields[11] = "{2,{7},{0,cccccccc-cccc-4ccc-8ccc-cccccccccccc}}";
+        fields[43] = "{1,{4,5bdad865-f2c5-434b-8041-ba4aad3b6687}}";
+        fields[54] = "1";
+        fields.splice(55..55, ["19", r#"{"S",""}"#]);
+        // After the counted pair, events, command set and two service controls.
+        fields[63] = "1";
+        fields.splice(
+            64..64,
+            ["eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", record.as_str()],
+        );
+        let table = r#"<Table name="Rows" id="1"><DataPath>Объект.Товары</DataPath><RowPictureDataPath>Объект.Товары.Icon</RowPictureDataPath></Table>"#;
+        for revision in ["54", "55", "73"] {
+            let fields = table_revision(fields.clone(), revision);
+            let body =
+                bound_table_body(&fields).replace(r#"{9,{7},0,"Rows"}"#, r#"{9,{7},0,"Объект"}"#);
+            for attributes in [
+                "",
+                r#"<Attributes><Attribute name="Объект" id="7"/></Attributes>"#,
+            ] {
+                assert_eq!(
+                    overlay_children(&body, table, attributes)?,
+                    body.as_bytes(),
+                    "{revision}"
+                );
+            }
+            let attributes = r#"<Attributes><Attribute name="Объект" id="7"/><Attribute name="Other" id="8"/></Attributes>"#;
+            let changed = table.replace("Объект.", "Other.");
+            let error = overlay_children(&body, &changed, attributes).unwrap_err();
+            assert!(format!("{error:#}").contains("Table DataPath"), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn row_picture_follows_the_resulting_attribute_binding() -> anyhow::Result<()> {
+        let mut fields = stored_table_fields();
+        fields[11] = "{1,{7}}";
+        fields[43] = "{1,{10000000}}";
+        let table = r#"<Table name="Rows" id="1"><DataPath>New</DataPath><RowPictureDataPath>New.DefaultPicture</RowPictureDataPath></Table>"#;
+        let rename = r#"<Attributes><Attribute name="New" id="7"/></Attributes>"#;
+        let both = r#"<Attributes><Attribute name="Rows" id="7"/><Attribute name="New" id="8"/></Attributes>"#;
+        for revision in ["54", "55", "73"] {
+            let fields = table_revision(fields.clone(), revision);
+            let body = bound_table_body(&fields);
+            let expected = body.replace(r#"{9,{7},0,"Rows"}"#, r#"{9,{7},0,"New"}"#);
+            assert_eq!(overlay_children(&body, table, rename)?, expected.as_bytes());
+            let body = body.replace(
+                r#"{4,1,{9,{7},0,"Rows"}}"#,
+                r#"{4,2,{9,{7},0,"Rows"},{9,{8},0,"New"}}"#,
+            );
+            if revision == "54" {
+                let error = overlay_children(&body, table, both).unwrap_err();
+                assert!(format!("{error:#}").contains("Table DataPath"), "{error:#}");
+                continue;
+            }
+            let expected = body.replace("{1,{7}}", "{1,{8}}");
+            assert_eq!(overlay_children(&body, table, both)?, expected.as_bytes());
+            for edit in [
+                table.replace("New.Default", "Rows.Default"),
+                table.replace("DefaultPicture", "Other"),
+            ] {
+                let error = overlay_children(&body, &edit, both).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("RowPictureDataPath"),
+                    "{error:#}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefixed_85_table_edits_only_the_measured_members() -> anyhow::Result<()> {
+        let mut fields = table_revision(stored_table_fields(), "73");
+        fields[4] = "1";
+        fields[10] = r#"{1,1,{"en","Tip"}}"#;
+        fields[11] = "{1,{7}}";
+        fields[20] = "17";
+        fields[21] = "6";
+        fields[43] = "{1,{10000000}}";
+        fields[54] = "1";
+        fields.splice(55..55, ["19", r#"{"S",""}"#]);
+        fields.insert(5, r#"{0,{0,{"B",0},0}}"#);
+        let attrs = r#"<Attributes><Attribute name="Rows" id="7"/><Attribute name="More" id="8"/></Attributes>"#;
+        let body = bound_table_body(&fields).replace(
+            r#"{4,1,{9,{7},0,"Rows"}}"#,
+            r#"{4,2,{9,{7},0,"Rows"},{9,{8},0,"More"}}"#,
+        );
+        let xml = r#"<Table name="Rows" id="1"><DataPath>Rows</DataPath><HeightInTableRows>6</HeightInTableRows><RowPictureDataPath>Rows.DefaultPicture</RowPictureDataPath></Table>"#;
+        assert_eq!(overlay_children(&body, xml, attrs)?, body.as_bytes());
+        let edit = xml.replace(">Rows", ">More").replace(">6<", ">9<");
+        let expected = body
+            .replace("{1,{7}}", "{1,{8}}")
+            .replace(",17,6,", ",17,9,");
+        assert_eq!(overlay_children(&body, &edit, attrs)?, expected.as_bytes());
+        let error =
+            overlay_children(&body, &xml.replace("DefaultPicture", "Other"), attrs).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("RowPictureDataPath"),
+            "{error:#}"
+        );
+        let explicit = body.replace(r#"{"S",""}"#, r#"{"S","Rows.Icon"}"#);
+        // A populated binding takes precedence over a stale string on export.
+        assert_eq!(
+            overlay_children(&explicit, xml, attrs)?,
+            explicit.as_bytes()
+        );
+        let error =
+            overlay_children(&explicit, &xml.replace("DefaultPicture", "Icon"), attrs).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("RowPictureDataPath"),
+            "{error:#}"
+        );
+        let explicit = explicit.replace("{1,{10000000}}", "{0}");
+        let expected = explicit.replace("Rows.Icon", "Rows.DefaultPicture");
+        assert_eq!(
+            overlay_children(&explicit, xml, attrs)?,
+            expected.as_bytes()
+        );
+        let absent = body.replace("{1,{10000000}}", "{0}");
+        let error = overlay_children(&absent, xml, attrs).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("RowPictureDataPath"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_table_row_picture_uses_string_only_without_binding() -> anyhow::Result<()> {
+        let mut fields = stored_table_fields();
+        fields[11] = "{1,{7}}";
+        fields[43] = "{1,{10000000}}";
+        fields[54] = "1";
+        fields.splice(55..55, ["19", r#"{"S",""}"#]);
+        let path = "RowPictureDataPath";
+        let xml = format!("<{path}>Rows.DefaultPicture</{path}>");
+        assert_eq!(
+            overlay_table(&fields, &xml)?,
+            bound_table_body(&fields).as_bytes()
+        );
+        refused_table_edit(&fields, path, "Rows.Other");
+        refused_table_edit(&fields, path, "Other.DefaultPicture");
+        fields[43] = "{1,{0,cccccccc-cccc-4ccc-8ccc-cccccccccccc}}";
+        assert_eq!(
+            overlay_table(&fields, &xml)?,
+            bound_table_body(&fields).as_bytes()
+        );
+        fields[43] = "{0}";
+        refused_table_edit(&fields, path, "Rows.DefaultPicture");
+        fields[56] = r#"{"S","Rows.DefaultPicture"}"#;
+        assert_eq!(
+            overlay_table(&fields, &xml)?,
+            bound_table_body(&fields).as_bytes()
+        );
+        let changed = overlay_table(&fields, &xml.replace("DefaultPicture", "Other"))?;
+        fields[56] = r#"{"S","Rows.Other"}"#;
+        assert_eq!(changed, bound_table_body(&fields).as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_table_accepts_only_exported_root_defaults() -> anyhow::Result<()> {
+        let mut fields = stored_table_fields();
+        fields[11] = "{1,{7}}";
+        let plain = bound_table_body(&fields);
+        let list = plain.replace(
+            r#"{9,{7},0,"Rows"}"#,
+            r##"{9,{7},0,"Rows",0,{"Pattern",{"#",65abad24-838b-4987-8b35-ed9e2bd4d9c8}},0,0,0,0,0,0,0,0,{0,2,"KeyType",{"N",3},"ManualQuery",{"B",1}}}"##,
+        );
+        for (name, default) in [
+            ("ShowRoot", true),
+            ("AllowRootChoice", false),
+            ("RestoreCurrentRow", false),
+        ] {
+            let xml =
+                |value| format!(r#"<Table name="Rows" id="1"><{name}>{value}</{name}></Table>"#);
+            assert_eq!(overlay_children(&list, &xml(default), "")?, list.as_bytes());
+            let error = overlay_children(&list, &xml(!default), "").unwrap_err();
+            assert!(format!("{error:#}").contains(name), "{error:#}");
+            // Without evidence of a dynamic list the absent key has no known default.
+            assert_eq!(
+                overlay_children(&plain, &xml(!default), "")?,
+                plain.as_bytes()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revision_54_compares_explicit_properties_and_handlers() -> anyhow::Result<()> {
+        let mut fields = stored_table_fields();
+        fields[0] = "54";
+        fields.pop();
+        fields[9] = r#"{1,1,{"en","Old"}}"#;
+        fields[10] = fields[9];
+        fields[11] = "{1,{7}}";
+        fields[21] = "6";
+        fields[43] = "{0}";
+        fields[54] = "8";
+        fields[55] = r#"{1,fe115cc8-9e33-4684-a166-bd5136fe7a9f,"RowsChange"}"#;
+        fields.splice(
+            55..55,
+            [
+                "5",
+                r#"{"B",0}"#,
+                "6",
+                r#"{"N",60}"#,
+                "7",
+                r##"{"#",2fdc88ec-7c9b-43cd-8b0d-7d4dbbd0d1b3}"##,
+                "8",
+                r##"{"#",59ef2b80-c86b-11d5-a3c1-0050bae0a776,0}"##,
+                "14",
+                r##"{"#",eac7bfa0-10b4-4369-996c-d258871ad519,0}"##,
+                "20",
+                r#"{"B",1}"#,
+                "16",
+                r#"{"N",42}"#,
+                "19",
+                r#"{"S","Rows.Icon"}"#,
+            ],
+        );
+        let events = r#"<Event name="OnChange">RowsChange</Event>"#;
+        let old = "<v8:item><v8:lang>en</v8:lang><v8:content>Old</v8:content></v8:item>";
+        let xml = format!(
+            "<Title>{old}</Title><ToolTip>{old}</ToolTip><DataPath>Rows</DataPath><HeightInTableRows>6</HeightInTableRows><AutoRefresh>false</AutoRefresh><AutoRefreshPeriod>60</AutoRefreshPeriod><UserSettingsGroup>42:02023637-7868-4a5f-8576-835a76e0c9ba</UserSettingsGroup><RowPictureDataPath>Rows.Icon</RowPictureDataPath><Events>{events}</Events>"
+        );
+        assert_eq!(
+            overlay_table(&fields, &xml)?,
+            bound_table_body(&fields).as_bytes()
+        );
+        let title = "<v8:item><v8:lang>en</v8:lang><v8:content>New</v8:content></v8:item>";
+        for (name, value) in [
+            ("Title", title),
+            ("ToolTip", title),
+            ("DataPath", "Other"),
+            ("HeightInTableRows", "7"),
+            ("AutoRefresh", "true"),
+            ("AutoRefreshPeriod", "30"),
+            (
+                "Period",
+                "<v8:variant>Custom</v8:variant><v8:startDate>2026-01-01T00:00:00</v8:startDate><v8:endDate>2026-01-31T23:59:59</v8:endDate>",
+            ),
+            ("SearchOnInput", "Use"),
+            ("InitialListView", "Beginning"),
+            ("InitialTreeView", "ExpandAllLevels"),
+            ("ChoiceFoldersAndItems", "FoldersAndItems"),
+            ("UpdateOnDataChange", "DontUpdate"),
+            (
+                "UserSettingsGroup",
+                "43:02023637-7868-4a5f-8576-835a76e0c9ba",
+            ),
+            ("AllowGettingCurrentRowURL", "false"),
+            ("RowPictureDataPath", "Rows.Other"),
+            ("Events", r#"<Event name="OnChange">Other</Event>"#),
+        ] {
+            refused_table_edit(&fields, name, value);
+        }
+        fields[5] = r#""Previous""#;
+        let error = overlay_table(&fields, "").expect_err("revision 54 rename");
+        assert!(format!("{error:#}").contains("Table name"), "{error:#}");
         Ok(())
     }
 
