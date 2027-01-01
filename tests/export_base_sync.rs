@@ -227,6 +227,30 @@ fn a_missing_subsystem_interface_blocks_streamed_overwrite_and_sync() -> anyhow:
     for body in [&id, &help] {
         assert!(failed.iter().any(|row| row["file_name"] == body.as_str()));
     }
+
+    // The same routes with the two native stubs can advance the checkpoint.
+    for (body, text) in [(&id, "\u{feff}{7,0,0,0,0,0,0}"), (&help, "\u{feff}{5,0,0}")] {
+        fs::write(
+            rows.join(format!("{body}__part0.bin")),
+            deflate_raw(text.as_bytes())?,
+        )?;
+    }
+    dump(
+        &rows,
+        &out,
+        &["--base".as_ref(), base.as_os_str(), "--sync".as_ref()],
+    );
+    let info = config_dump_info(&out);
+    for role in ["Help", "CommandInterface"] {
+        assert!(
+            info.contains(&format!("Subsystem.Section.{role}")),
+            "{info}"
+        );
+        assert!(
+            !out.join(format!("Subsystems/Section/Ext/{role}.xml"))
+                .exists()
+        );
+    }
     Ok(())
 }
 

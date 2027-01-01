@@ -326,19 +326,47 @@ pub fn update_incrementally(
             .filter(|path| indexed.contains(path.as_str()))
             .collect::<Vec<_>>()
     } else {
+        let mut empty_help = BTreeSet::new();
         for entry in &report.storage.entries {
             if changed.contains(&entry.logical_key) {
+                if entry.no_file_kind == Some("EmptyHelp") {
+                    empty_help.insert(entry.logical_key.as_str());
+                }
                 for path in &entry.outputs {
                     outputs.insert(path.replace('\\', "/"), entry.logical_key.clone());
                 }
             }
         }
-        index
-            .keys()
-            .into_iter()
-            .filter(|(path, key)| changed.contains(key) && !outputs.contains_key(path))
-            .map(|(path, _)| path)
-            .collect()
+        // Only Help.xml carries the row key. Its pages and attachments
+        // have digests in the index but no keys of their own.
+        let mut help_dirs = BTreeSet::new();
+        let mut removed = Vec::new();
+        for (path, key) in index.keys() {
+            if changed.contains(&key) && !outputs.contains_key(&path) {
+                if empty_help.contains(key.as_str()) && Path::new(&path).ends_with("Ext/Help.xml") {
+                    help_dirs.insert(Path::new(&path).with_extension(""));
+                }
+                removed.push(path);
+            }
+        }
+        if !help_dirs.is_empty() {
+            for path in index.paths() {
+                let file = Path::new(path);
+                let Some(dir) = file.parent() else {
+                    continue;
+                };
+                let page = file.extension().is_some_and(|ext| ext == "html");
+                let attachment = dir.parent().filter(|_| dir.ends_with("_files"));
+                if (page && help_dirs.contains(dir))
+                    || attachment.is_some_and(|help| help_dirs.contains(help))
+                {
+                    removed.push(path.clone());
+                }
+            }
+            removed.sort();
+            removed.dedup();
+        }
+        removed
     };
 
     index::begin_update(tree)?;

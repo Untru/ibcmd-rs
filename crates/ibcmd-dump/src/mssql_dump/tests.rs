@@ -8837,6 +8837,54 @@ fn writes_chart_of_characteristic_types_predefined_data_with_types() {
     );
 }
 
+fn help_form_descriptor(form_uuid: &str) -> String {
+    format!(
+        "{{1,\r\n{{0,\r\n{{13,\r\n{{3,\r\n{{1,0,{form_uuid}}},\"ItemForm\",{{1,\"en\",\"Item form\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,{{0}}\r\n}}\r\n}},0}}"
+    )
+}
+
+#[test]
+fn only_typed_help_rows_account_for_the_exact_empty_stub() {
+    let root = std::env::temp_dir().join(format!("ibcmd-empty-help-{}", uuid::Uuid::new_v4()));
+    let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+    fs::create_dir(&root).unwrap();
+    let catalog = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let form = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+    let subsystem = "cccccccc-cccc-4ccc-cccc-cccccccccccc";
+    let stub = "\u{feff}{5,0,0}";
+    let record = |name: &str, text: &str| {
+        packed_config_row(name.to_owned(), deflate_for_test(text.as_bytes())).unwrap()
+    };
+    let rows = vec![
+        record(
+            catalog,
+            &catalog_metadata_text_for_test("57", catalog, "Products", &[form], &[]),
+        ),
+        record(form, &help_form_descriptor(form)),
+        record(
+            subsystem,
+            &subsystem_source_for_test(subsystem, "Admin", "Admin", true, false, false, &[]),
+        ),
+        record(&format!("{catalog}.1"), stub),
+        record(&format!("{form}.1"), stub),
+        record(&format!("{subsystem}.0"), stub),
+        record(&format!("{catalog}.99"), stub),
+    ];
+    let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
+    let row = |id: &str| dumped.rows.iter().find(|row| row.file_name == id).unwrap();
+    for id in [
+        format!("{catalog}.1"),
+        format!("{form}.1"),
+        format!("{subsystem}.0"),
+    ] {
+        assert_eq!(row(&id).no_file_kind, Some("EmptyHelp"), "{id}");
+        assert!(row(&id).source_outputs().is_empty());
+        let affected = &dumped.source_assets.affected_assets;
+        assert!(!affected.iter().any(|a| a.source_row_id == id));
+    }
+    assert_eq!(row(&format!("{catalog}.99")).no_file_kind, None);
+}
+
 #[test]
 fn writes_form_help_xml_and_html_to_source_layout() {
     let root = std::env::temp_dir().join(format!(
@@ -8851,12 +8899,7 @@ fn writes_form_help_xml_and_html_to_source_layout() {
         catalog_metadata_text_for_test("57", catalog_uuid, "Products", &[form_uuid], &[])
             .as_bytes(),
     );
-    let form_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{0,\r\n{{13,\r\n{{3,\r\n{{1,0,{form_uuid}}},\"ItemForm\",{{1,\"en\",\"Item form\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,{{0}}\r\n}}\r\n}},0}}"
-            )
-            .as_bytes(),
-        );
+    let form_metadata = deflate_for_test(help_form_descriptor(form_uuid).as_bytes());
     let help = deflate_for_test(b"{5,1,\"ru\",{#base64:PGgxPkZvcm08L2gxPg==},0}");
     let rows = vec![
         ConfigRow {
@@ -17783,6 +17826,8 @@ fn an_empty_subsystem_command_interface_is_a_native_omission() {
             omitted.then_some("EmptyCommandInterface"),
             "{payload}"
         );
+        let affected = &dumped.source_assets.affected_assets;
+        assert_eq!(affected.iter().any(|a| a.source_row_id == body), !omitted);
     }
 }
 

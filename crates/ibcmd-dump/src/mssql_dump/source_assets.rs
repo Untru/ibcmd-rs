@@ -355,18 +355,36 @@ pub(super) fn dynamic_source_asset(
     None
 }
 
-pub(super) fn empty_aggregate_body(context: &DumpRowContext<'_>, id: &str, bytes: &[u8]) -> bool {
-    let Some((owner, suffix)) = id.split_once('.') else {
-        return false;
-    };
-    context
-        .owner_kind(owner)
-        .and_then(|kind| {
-            ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
-                .route_by_suffix(kind, suffix)
-        })
-        .is_some_and(|route| route.role() == SourceAssetRole::Aggregates)
-        && parse_accumulation_register_aggregates_blob(bytes).is_some_and(|items| items.is_empty())
+// Stable storage report codes for rows retained only in ConfigDumpInfo.
+pub(super) const EMPTY_HELP: &str = "EmptyHelp";
+pub(super) const EMPTY_AGGREGATES: &str = "EmptyAggregates";
+pub(super) const EMPTY_COMMAND_INTERFACE: &str = "EmptyCommandInterface";
+pub(super) const EMPTY_PREDEFINED_DATA: &str = "EmptyPredefinedData";
+
+// Keep the generic help probe page-based. An empty HTML template has the
+// same bytes, so only a known Help route can prove the omission.
+fn empty_help_body(bytes: &[u8]) -> bool {
+    use ibcmd_metadata_model::metadata_model::bodies_rows::EMPTY_HELP_ROW as STUB;
+    ibcmd_restructure::configuration_service::inflate_complete_row_bounded(bytes, STUB.len())
+        .is_ok_and(|plain| plain == STUB)
+}
+
+pub(super) fn empty_body_kind(
+    context: &DumpRowContext<'_>,
+    id: &str,
+    bytes: &[u8],
+) -> Option<&'static str> {
+    let row = ConfigRowId::parse(id).ok()?;
+    let kind = context.owner_kind(row.owner())?;
+    let route = ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+        .route_by_suffix(kind, row.suffix_component())?;
+    match route.role() {
+        SourceAssetRole::Help if empty_help_body(bytes) => Some(EMPTY_HELP),
+        SourceAssetRole::Aggregates => parse_accumulation_register_aggregates_blob(bytes)?
+            .is_empty()
+            .then_some(EMPTY_AGGREGATES),
+        _ => None,
+    }
 }
 
 pub(super) fn dynamic_owner_bound_source_asset(
@@ -1231,8 +1249,44 @@ pub(super) fn source_asset_paths_with_indexes(
 }
 
 pub(super) const TEMPLATE_TYPE_MISS: &str = "template_source_asset_type_unclassified";
+const COMMAND_INTERFACE_EMPTY_MISS: &str = "command_interface_empty";
+const COMMAND_INTERFACE_DECODER_MISS: &str = "command_interface_decoder_failed";
+const CONFIGURATION_INTERFACE_DECODER_MISS: &str = "configuration_command_interface_decoder_failed";
+const PREDEFINED_DATA_DECODER_MISS: &str = "predefined_data_decoder_failed";
+
 pub(super) const FORM_HELP_DISCOVERY_MISS: &str = "form_help_decoder_failed";
 pub(super) const HELP_DISCOVERY_MISS: &str = "help_decoder_failed";
+
+impl super::MssqlDumpRowManifest {
+    // A header-only probe can miss an asset the payload later proves
+    // empty. Keep unrelated discovery and owner diagnostics intact.
+    pub(super) fn reconcile_empty_body(&self, misses: &mut BTreeMap<String, String>) {
+        let Some(kind) = self.no_file_kind else {
+            return;
+        };
+        let Some(reason) = misses.get(&self.file_name) else {
+            return;
+        };
+        if matches!(
+            (kind, reason.as_str()),
+            (EMPTY_HELP, FORM_HELP_DISCOVERY_MISS | HELP_DISCOVERY_MISS)
+                | (
+                    EMPTY_AGGREGATES,
+                    ACCUMULATION_REGISTER_AGGREGATES_EMPTY
+                        | ACCUMULATION_REGISTER_AGGREGATES_DECODER_MISS
+                )
+                | (
+                    EMPTY_COMMAND_INTERFACE,
+                    COMMAND_INTERFACE_EMPTY_MISS
+                        | COMMAND_INTERFACE_DECODER_MISS
+                        | CONFIGURATION_INTERFACE_DECODER_MISS
+                )
+                | (EMPTY_PREDEFINED_DATA, PREDEFINED_DATA_DECODER_MISS)
+        ) {
+            misses.remove(&self.file_name);
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn source_asset_discovery_misses(
@@ -1316,10 +1370,7 @@ pub(super) fn source_asset_discovery_misses(
                     parse_command_interface_blob(&bytes, command_refs, metadata_refs).is_some()
                 });
             if !parsed {
-                misses.insert(
-                    body_id,
-                    "configuration_command_interface_decoder_failed".to_string(),
-                );
+                misses.insert(body_id, CONFIGURATION_INTERFACE_DECODER_MISS.to_string());
             }
         }
     }
@@ -1974,10 +2025,10 @@ pub(super) fn source_assets_from_metadata_text_inner(
                 ));
             }
             Some(_) => {
-                misses.insert(body_id, "command_interface_empty".to_string());
+                misses.insert(body_id, COMMAND_INTERFACE_EMPTY_MISS.to_string());
             }
             None => {
-                misses.insert(body_id, "command_interface_decoder_failed".to_string());
+                misses.insert(body_id, COMMAND_INTERFACE_DECODER_MISS.to_string());
             }
         }
     }
@@ -2057,7 +2108,7 @@ pub(super) fn source_assets_from_metadata_text_inner(
                 None => {
                     misses.insert(
                         (*body_id).to_string(),
-                        "predefined_data_decoder_failed".to_string(),
+                        PREDEFINED_DATA_DECODER_MISS.to_string(),
                     );
                 }
             }
@@ -3074,18 +3125,18 @@ fn write_source_asset_inner(
                 ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
                     .help_relative_path(),
             );
-            let help = parse_help_blob_inner(bytes, is_template).with_context(|| {
-                format!(
+            let Some(help) = parse_help_blob_inner(bytes, is_template) else {
+                // Configuration help is routed before discovery reads the payload.
+                if !is_template && empty_help_body(bytes) {
+                    return Ok(WrittenSourceAsset::NativeOmission(EMPTY_HELP));
+                }
+                bail!(
                     "failed to extract help from source asset {}",
                     asset.primary_path.display()
-                )
-            })?;
+                );
+            };
             if help.pages.is_empty() {
-                return Ok(WrittenSourceAsset::NativeOmission(if is_template {
-                    "EmptyHtmlTemplate"
-                } else {
-                    "EmptyHelp"
-                }));
+                return Ok(WrittenSourceAsset::NativeOmission("EmptyHtmlTemplate"));
             }
             let mut seen_pages = BTreeSet::new();
             for page in &help.pages {
@@ -3499,7 +3550,7 @@ fn write_source_asset_inner(
             // Decoded cleanly to zero predefined items: the platform keeps the
             // row identity without creating `Ext/Predefined.xml`.
             if items.is_empty() {
-                return Ok(WrittenSourceAsset::NativeOmission("EmptyPredefinedData"));
+                return Ok(WrittenSourceAsset::NativeOmission(EMPTY_PREDEFINED_DATA));
             }
             // A stored string code longer than the catalog's `CodeLength` is
             // written cut to that length: ЛИМС КОРП
@@ -3591,7 +3642,7 @@ fn write_source_asset_inner(
             let entries = asset.command_interface(context, bytes, Some(context.asset_names))?;
             // The platform keeps the row identity without creating an XML file.
             if entries.is_empty() {
-                return Ok(WrittenSourceAsset::NativeOmission("EmptyCommandInterface"));
+                return Ok(WrittenSourceAsset::NativeOmission(EMPTY_COMMAND_INTERFACE));
             }
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {

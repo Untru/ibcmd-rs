@@ -129,6 +129,9 @@ impl StubPart {
     }
 }
 
+/// Exact stored help text after all pages have been deleted.
+pub const EMPTY_HELP_ROW: &[u8] = b"\xef\xbb\xbf{5,0,0}";
+
 /// The stored text (BOM included) of a content-free row of `part`, for an
 /// owner of `owner_kind` whose descriptor XML is `owner_xml`; `None` when
 /// the row `suffix` is not the one that part takes for that kind.
@@ -147,7 +150,7 @@ pub fn stub_row_text(
     context: &DescriptorContext,
 ) -> Result<Option<Vec<u8>>> {
     let tree = match part {
-        StubPart::Help => return Ok(Some("\u{feff}{5,0,0}".as_bytes().to_vec())),
+        StubPart::Help => return Ok(Some(EMPTY_HELP_ROW.to_vec())),
         StubPart::CommandInterface => {
             return Ok(Some("\u{feff}{7,0,0,0,0,0,0}".as_bytes().to_vec()));
         }
