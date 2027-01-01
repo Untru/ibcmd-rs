@@ -436,6 +436,64 @@ fn an_empty_root_roster_omits_common_templates_and_warns_about_other_orphans() {
     assert!(tree.join("Configuration.xml").is_file());
 }
 
+// First contained object of the generated root (the properties section).
+const GROUP: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000101";
+const INTERFACE: &str = r#"{7,1,1,{0},{{0,{{"B",1}},0}},0,0,0,0,0}"#;
+
+fn interface_archive(id: &str, body: &str, stamp: &str) -> Vec<u8> {
+    let mut entries = canonical_configuration_entries("Demo");
+    entries.push(packed(id, body));
+    entries.push(packed(
+        "versions",
+        &format!(r#"{{1,3,"",{stamp},"{CONFIG}",{FIRST_VERSION},"{id}",{stamp}}}"#),
+    ));
+    write_format15_to_vec(&Format15Document::new(7, entries)).unwrap()
+}
+
+#[test]
+fn unreadable_root_interfaces_preserve_the_index_and_the_existing_file() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("interface.cf");
+    for (group, suffix, file) in [
+        (GROUP, "9", "MainSectionCommandInterface"),
+        (GROUP, "a", "CommandInterface"),
+        (
+            "00000000-0000-0000-0000-000000000002",
+            "a",
+            "CommandInterface",
+        ),
+    ] {
+        let id = format!("{group}.{suffix}");
+        let tree = temp.0.join(&id);
+        fs::write(&input, interface_archive(&id, INTERFACE, FIRST_VERSION)).unwrap();
+        success(run(&input, &tree, "2.20", &["--index"]));
+        assert!(tree.join(format!("Ext/{file}.xml")).is_file());
+        let before = common::files(&tree);
+        fs::write(&input, interface_archive(&id, "{8,0}", NEXT_VERSION)).unwrap();
+        for flag in ["--overwrite", "--update"] {
+            let output = run(&input, &tree, "2.20", &[flag]);
+            assert!(!output.status.success());
+            let error = String::from_utf8_lossy(&output.stderr);
+            for token in [
+                id.clone(),
+                format!("Ext/{file}.xml"),
+                "kind=Configuration name=Configuration.Demo".to_owned(),
+            ] {
+                assert!(error.contains(&token), "{error}");
+            }
+            assert_eq!(common::files(&tree), before);
+        }
+        fs::write(
+            &input,
+            interface_archive(&id, "{7,0,0,0,0,0,0}", NEXT_VERSION),
+        )
+        .unwrap();
+        let updated = success(run(&input, &tree, "2.20", &["--update"]));
+        assert_eq!(updated["update"]["mode"], "incremental", "{updated}");
+        assert!(!tree.join(format!("Ext/{file}.xml")).exists());
+    }
+}
+
 #[test]
 fn a_declared_descriptor_with_no_file_blocks_overwrite() {
     use ibcmd_rs::metadata_model::index::ObjectEntry;

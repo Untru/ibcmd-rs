@@ -56,6 +56,12 @@ pub(super) const DYNAMIC_UPDATE_SERVICE_NAME: &str = "DynamicallyUpdated";
 /// references that don't correspond to their own exportable child object.
 const CONFIGURATION_COMMAND_INTERFACE_UUID: &str = "00000000-0000-0000-0000-000000000002";
 
+pub(super) fn is_configuration_alias(id: &str, object_refs: &BTreeMap<String, String>) -> bool {
+    id == CONFIGURATION_COMMAND_INTERFACE_UUID
+        && !object_refs.contains_key(id)
+        && configuration_top_level_reference(object_refs).is_some()
+}
+
 /// Where the raw `versions` row/record came from, since its *content* shape
 /// differs by source even though `validate_versions_inventory`'s separate
 /// manifest-membership check (are `root`/`version`/`versions` present as

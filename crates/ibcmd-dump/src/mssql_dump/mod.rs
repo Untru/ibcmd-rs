@@ -1147,6 +1147,8 @@ struct MssqlDumpRowManifest {
     no_file_kind: Option<&'static str>,
     #[serde(skip)]
     omission_identity: Option<String>,
+    #[serde(skip)]
+    omission_failure: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<&'static str>,
 }
@@ -2993,80 +2995,113 @@ const UNRESOLVED_PARENT_LIST: &str = "unresolved_parent_configurations";
 const UNRESOLVED_PARENT_BODY: &str = "unresolved_parent_configuration_body";
 
 impl DumpRowContext<'_> {
+    // ConfigDumpInfo names both the header group and the fixed alias
+    // even when a reduced update has no application module to index.
+    fn is_configuration_group(&self, owner: &str) -> bool {
+        self.configuration_module_groups.contains(owner)
+            || config_dump_info::is_configuration_alias(owner, self.object_refs)
+    }
+
+    fn owner_kind(&self, owner: &str) -> Option<&str> {
+        self.model_export
+            .and_then(|model| model.declared_kind(owner))
+            .or_else(|| {
+                self.is_configuration_group(owner)
+                    .then_some("Configuration")
+            })
+            .or_else(|| self.form_refs.contains_key(owner).then_some("Form"))
+            .or_else(|| {
+                self.subsystem_refs
+                    .contains_key(owner)
+                    .then_some("Subsystem")
+            })
+            .or_else(|| self.body_owners.get(owner).map(|body| body.kind.as_str()))
+    }
+
+    /// A recognized descriptor or routed companion owes a file. An unknown
+    /// suffix alone cannot establish that obligation, even on a known owner.
     fn classify_omission(
         &self,
         row: &mut MssqlDumpRowManifest,
         templates: &BTreeMap<String, TemplateSourceReference>,
-        has_diagnostic: bool,
+        diagnostic: Option<&str>,
+        discovery: Option<&str>,
     ) {
+        use ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry;
+
         let id = row.file_name.as_str();
-        let owner = id.split_once('.').map_or(id, |(base, _)| base);
+        let (owner, suffix) = id
+            .split_once('.')
+            .map_or((id, None), |(base, suffix)| (base, Some(suffix)));
         if templates
             .get(owner)
             .is_some_and(|template| template.orphaned)
         {
             row.no_file_kind = Some("OrphanCommonTemplate");
-        } else if !has_diagnostic {
-            row.warning = self.omission_warning(id);
+            return;
         }
-    }
-
-    /// A recognized descriptor or routed companion owes a file. An unknown
-    /// suffix alone cannot establish that obligation, even on a known owner.
-    fn omission_warning(&self, id: &str) -> Option<&'static str> {
-        use ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry;
-
-        let (owner, suffix) = id
-            .split_once('.')
-            .map_or((id, None), |(base, suffix)| (base, Some(suffix)));
-        let model = self.model_export?;
-        // Without the root graph the missing row can be the root itself.
-        model.configuration_id()?;
-        let declared = model.declared_kind(owner);
+        let kind = self.owner_kind(owner);
+        let declared = self
+            .model_export
+            .and_then(|model| model.declared_kind(owner));
         let eds = self
             .eds_export
             .and_then(|index| index.reference_name(owner));
-        if declared.is_none()
-            && eds.is_none()
-            && self
-                .metadata_texts_by_file_name
-                .get(owner)
-                .is_some_and(|row| row.header.is_some())
+        if let Some(message) = diagnostic {
+            row.omission_failure = Some(message.to_owned());
+        } else if discovery == Some(source_assets::TEMPLATE_TYPE_MISS) {
+            row.omission_failure = Some(source_assets::TEMPLATE_TYPE_MISS.to_owned());
+        } else if let Some(route) = kind
+            .zip(suffix)
+            .and_then(|(kind, suffix)| SourceAssetRegistry.route_by_suffix(kind, suffix))
         {
-            return Some("orphan_descriptor");
-        }
-        let routed = match suffix {
-            None => declared.is_some() || eds.is_some(),
-            Some(suffix) => declared
-                .is_some_and(|kind| SourceAssetRegistry.route_by_suffix(kind, suffix).is_some()),
-        };
-        if routed
+            row.omission_failure = Some(format!("{} not written", route.relative_path()));
+        } else if (suffix.is_none() && (declared.is_some() || eds.is_some()))
             || self.module_text_paths.contains_key(id)
             || self.source_assets.contains_key(id)
             || self.refused_output_paths.metadata_xml.contains_key(id)
             || self.refused_output_paths.module_text.contains_key(id)
         {
-            return None;
-        }
-        if (model.configuration_id() == Some(owner)
-            || self.configuration_module_groups.contains(owner))
-            && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
+            row.omission_failure = Some("required source file not written".to_owned());
+        } else if let Some(root) = self
+            .model_export
+            .and_then(model_export::ModelExport::configuration_id)
         {
-            return Some(UNRESOLVED_PARENT_BODY);
+            row.warning = Some(
+                if declared.is_none()
+                    && eds.is_none()
+                    && self
+                        .metadata_texts_by_file_name
+                        .get(owner)
+                        .is_some_and(|row| row.header.is_some())
+                {
+                    "orphan_descriptor"
+                } else if (root == owner || self.configuration_module_groups.contains(owner))
+                    && suffix.is_some_and(|id| is_uuid_like_ascii(id.as_bytes()))
+                {
+                    UNRESOLVED_PARENT_BODY
+                } else {
+                    "unknown_storage_row"
+                },
+            );
         }
-        Some("unknown_storage_row")
     }
 
     /// Preserve the graph's declared kind even if the descriptor reader
     /// failed. For a companion, identify its owner and retain the full row id.
     fn row_identity(&self, id: &str) -> String {
         let owner = id.split_once('.').map_or(id, |(base, _)| base);
+        let kind = self.owner_kind(owner);
+        let owner = if self.is_configuration_group(owner) {
+            self.model_export
+                .and_then(model_export::ModelExport::configuration_id)
+                .unwrap_or(owner)
+        } else {
+            owner
+        };
         let row = self.metadata_texts_by_file_name.get(owner);
         let body = self.body_owners.get(owner);
-        let kind = self
-            .model_export
-            .and_then(|model| model.declared_kind(owner))
-            .or_else(|| body.map(|owner| owner.kind.as_str()))
+        let kind = kind
             .or_else(|| row.and_then(|row| row.kind.as_deref()))
             .unwrap_or("unknown");
         let name = self
@@ -3340,6 +3375,20 @@ fn export_direct_storage_rows_to_source(
             .cloned()
             .collect::<Vec<_>>();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
+        if let Some(reason) = row.and_then(|row| row.omission_failure.as_deref()) {
+            let reason = note.as_deref().unwrap_or(reason);
+            let identity = row
+                .and_then(|row| row.omission_identity.as_deref())
+                .unwrap_or("kind=unknown name=unknown");
+            entries.push(StorageExportEntryReport::failed_packed(
+                record.logical_name.clone(),
+                record.logical_key.clone(),
+                record.part_count,
+                record.packed_bytes,
+                format!("{reason} [id={} {identity}]", record.logical_name),
+            ));
+            continue;
+        }
         let no_file_kind = if ordinary_cf && row.is_none() && cf_dynamic_alias(&record.logical_name)
         {
             Some("DynamicUpdateAlias")
@@ -4576,7 +4625,8 @@ fn dump_table_rows_with_options_mode(
                 context.classify_omission(
                     &mut dumped.manifest,
                     &template_refs,
-                    source_asset_diagnostics.contains_key(id),
+                    source_asset_diagnostics.get(id).map(String::as_str),
+                    source_asset_discovery_misses.get(id).map(String::as_str),
                 );
             }
             if dumped.manifest.module_text_path.is_none()
@@ -6790,8 +6840,14 @@ fn dump_table_rows_streamed(
                         .map(String::as_str)
                         != Some(ACCUMULATION_REGISTER_AGGREGATES_EMPTY)
                 {
-                    let diagnosed = source_asset_diagnostics.contains_key(&row.file_name);
-                    context.classify_omission(row, &template_refs, diagnosed);
+                    let diagnosed = source_asset_diagnostics.get(&row.file_name);
+                    let discovery = source_asset_discovery_misses.get(&row.file_name);
+                    context.classify_omission(
+                        row,
+                        &template_refs,
+                        diagnosed.map(String::as_str),
+                        discovery.map(String::as_str),
+                    );
                     if row.warning.is_some() {
                         row.omission_identity = Some(context.row_identity(&row.file_name));
                     }
@@ -8205,6 +8261,7 @@ fn dump_table_row_bytes(
             emitted_help,
             no_file_kind,
             omission_identity: None,
+            omission_failure: None,
             warning: static_source_asset
                 .filter(|asset| matches!(asset.kind, SourceAssetKind::UnresolvedParentList))
                 .map(|_| UNRESOLVED_PARENT_LIST),

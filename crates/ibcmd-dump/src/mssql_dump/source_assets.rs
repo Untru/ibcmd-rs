@@ -261,7 +261,7 @@ pub(super) fn dynamic_source_asset(
 
     // An empty interface (`{7,0,0,0,0,0,0}`) is named in ConfigDumpInfo.xml
     // but never written (fixture `empty_root_interface`, 8.3.27.2214).
-    if context.configuration_module_groups.contains(owner_uuid)
+    if context.is_configuration_group(owner_uuid)
         && let Some(route) =
             ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
                 .route_by_suffix("Configuration", suffix)
@@ -1208,6 +1208,7 @@ pub(super) fn source_asset_paths_with_indexes(
     paths
 }
 
+pub(super) const TEMPLATE_TYPE_MISS: &str = "template_source_asset_type_unclassified";
 pub(super) const FORM_HELP_DISCOVERY_MISS: &str = "form_help_decoder_failed";
 pub(super) const HELP_DISCOVERY_MISS: &str = "help_decoder_failed";
 
@@ -1326,10 +1327,7 @@ pub(super) fn source_asset_discovery_misses(
         if file_names.contains(body_id.as_str())
             && template_body_source_asset(template_ref.template_type).is_none()
         {
-            misses.insert(
-                body_id,
-                "template_source_asset_type_unclassified".to_string(),
-            );
+            misses.insert(body_id, TEMPLATE_TYPE_MISS.to_string());
         }
     }
     misses
