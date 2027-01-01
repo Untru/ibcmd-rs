@@ -2388,6 +2388,30 @@ fn named_extension_stdout_queries_only_create_new_reports() {
 }
 
 #[test]
+fn busy_sync_does_not_write_a_failure_report_into_the_export() {
+    let root = TempDir::new("busy-sync-report");
+    let report = root.path().join("sync.json");
+    fs::write(&report, b"previous").unwrap();
+    let _lock = ibcmd_dump::mssql_dump::ExportLock::acquire(root.path()).unwrap();
+    let output = run(&[
+        "--telemetry",
+        "infobase",
+        "config",
+        "export",
+        "--sync",
+        &format!("--db-path={}", root.path().join("missing-db").display()),
+        &format!("--report={}", report.display()),
+        root.path().to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(FAILED), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("another export"),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(report).unwrap(), b"previous");
+}
+
+#[test]
 fn named_extension_sync_reports_missing_directory() {
     let root = TempDir::new("extension-sync-report");
     let missing = root.path().join("missing");

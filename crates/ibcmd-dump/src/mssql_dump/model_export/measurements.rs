@@ -31,6 +31,14 @@ pub(super) struct Trace {
 }
 
 impl Trace {
+    pub(super) fn assert_decodes(&self, platform: &str, ids: &BTreeSet<String>) {
+        let decoded = self.decoded.lock().unwrap();
+        assert!(
+            exactly_once(ids, &decoded),
+            "{platform}: missing or duplicate decode"
+        );
+    }
+
     pub(super) fn record(&self, id: &str) {
         self.decoded.lock().unwrap().push(id.to_owned());
     }
@@ -168,6 +176,57 @@ pub(super) fn combined_archive(
     (root, archive)
 }
 
+// Keep recompiled descriptors first, in the caller's discovery order. The
+// configuration root and every other row still come from the same full CF.
+pub(super) fn combined_rows(
+    archive: &ibcmd_cf::archive::PackedCfArchive,
+    mut rows: Vec<ConfigRow>,
+) -> Vec<ConfigRow> {
+    let replaced: BTreeSet<_> = rows.iter().map(|row| row.file_name.clone()).collect();
+    assert_eq!(replaced.len(), rows.len());
+    for entry in archive.entries() {
+        if !replaced.contains(entry.name()) {
+            rows.push(config_row_from_binary(BinaryConfigRow {
+                file_name: entry.name().to_owned(),
+                part_no: 0,
+                data_size: entry.payload().len() as i64,
+                binary: entry.payload().to_vec(),
+            }));
+        }
+    }
+    assert_eq!(rows.len(), archive.entries().len());
+    rows
+}
+
+pub(super) fn combined_plan(
+    rows: &[ConfigRow],
+    version: InfobaseConfigSourceVersion,
+) -> (ModelPlan, Vec<MetadataTextRow>, Vec<ConfigRow>) {
+    let files = rows.iter().map(|row| row.file_name.clone()).collect();
+    assert!(
+        check_reference_inventory(
+            config_versions_blob(rows).unwrap().as_deref(),
+            &files,
+            VersionsBlobOrigin::CfStorageImage,
+            InventoryRequirement::AllowExtraRows,
+        )
+        .unwrap(),
+        "combined CF must prove its inventory"
+    );
+    let (audit, mut inputs) = audit_for_model(rows, true);
+    let texts = audit.rows;
+    validate_interfaces_with_inputs(&texts, &mut inputs, version.as_str()).unwrap();
+    let plan = ModelPlan::from_rows(rows, &texts, version, true, inputs, Some(&files));
+    assert!(plan.has_root());
+    let predefined = plan.predefined_body_file_names();
+    let items = rows
+        .iter()
+        .filter(|r| predefined.contains(&r.file_name))
+        .cloned()
+        .collect();
+    (plan, texts, items)
+}
+
 fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, check: bool) {
     let mut prepare = Duration::ZERO;
     let mut index = Duration::ZERO;
@@ -176,22 +235,8 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
     for _ in 0..copies {
         let start = Instant::now();
         let (root, archive) = combined_archive(platform);
-        let rows = archive
-            .entries()
-            .iter()
-            .map(|entry| {
-                config_row_from_binary(BinaryConfigRow {
-                    file_name: entry.name().to_string(),
-                    part_no: 0,
-                    data_size: entry.payload().len() as i64,
-                    binary: entry.payload().to_vec(),
-                })
-            })
-            .collect::<Vec<_>>();
-        let (audit, mut inputs) = audit_for_model(&rows, true);
-        let texts = audit.rows;
-        validate_interfaces_with_inputs(&texts, &mut inputs, version.as_str()).unwrap();
-        let mut plan = ModelPlan::from_inputs(&rows, &texts, version, true, inputs);
+        let rows = combined_rows(&archive, Vec::new());
+        let (mut plan, texts, items) = combined_plan(&rows, version);
         assert!(!plan.owned.is_empty());
         for (owner, _, _) in &plan.owned {
             assert!(
@@ -199,12 +244,6 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
                 "{platform}/{owner}: ownership must retain the stored tree for decoding"
             );
         }
-        let predefined = plan.predefined_body_file_names();
-        let items = rows
-            .iter()
-            .filter(|r| predefined.contains(&r.file_name))
-            .cloned()
-            .collect::<Vec<_>>();
         prepare += start.elapsed();
         let mut parses = BTreeMap::<String, Arc<Parses>>::new();
         if check {
@@ -314,11 +353,7 @@ fn run(platform: &str, version: InfobaseConfigSourceVersion, copies: usize, chec
                     "{platform}/PaletteColor/{id}"
                 );
             }
-            let decoded = trace.decoded.lock().unwrap();
-            assert!(
-                exactly_once(&ids, &decoded),
-                "{platform}: missing or duplicate decode"
-            );
+            trace.assert_decodes(platform, &ids);
             assert_eq!(ids, trace.prepared.keys().cloned().collect());
             let normalized_total: usize = counts.values().map(|c| c.normalized).sum();
             let upgraded_total: usize = counts.values().map(|c| c.upgraded).sum();

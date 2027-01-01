@@ -273,6 +273,59 @@ fn a_tree_without_an_index_is_refused_and_left_alone() {
 }
 
 #[test]
+fn update_refuses_a_file_as_the_destination() {
+    let tree = common::temp_file("update-file", "txt");
+    fs::write(&*tree, b"keep").unwrap();
+    let (ok, report) = update_status(&common::fixture("choice_list_dates/input.cf"), &tree);
+    assert!(!ok, "{report}");
+    assert_eq!(report["errors"][0]["code"], "update_refused", "{report}");
+    assert_eq!(fs::read(&*tree).unwrap(), b"keep");
+}
+
+#[test]
+fn first_extension_update_checks_the_manifest_before_creating_the_tree() {
+    let tree = common::temp_dir("update-extension-manifest");
+    let bad = common::fixture("configinfo_mismatch/input.cfe");
+    let (ok, report) = update_status(&bad, &tree);
+    assert!(!ok, "{report}");
+    assert_eq!(report["errors"][0]["code"], "export_failed", "{report}");
+    assert!(
+        report.to_string().contains(
+            "CFE storage row 11111111-1111-4111-8111-111111111111 is absent from configinfo"
+        ),
+        "{report}"
+    );
+    assert!(!tree.exists());
+
+    let good = common::fixture("test_extension/input.cfe");
+    let (ok, report) = update_status(&good, &tree);
+    assert!(ok, "{report}");
+    assert!(tree.join(".ibcmd/index.tsv").is_file());
+    assert_like_full_export(&tree, &good, "update-extension-manifest");
+}
+
+#[cfg(unix)]
+#[test]
+fn first_update_names_the_directory_it_cannot_create() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = common::Scratch::new("update-parent");
+    let tree = parent.join("out");
+    let permissions = fs::metadata(&*parent).unwrap().permissions();
+    fs::set_permissions(&*parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let (ok, report) = update_status(&common::fixture("test_extension/input.cfe"), &tree);
+    fs::set_permissions(&*parent, permissions).unwrap();
+    if ok {
+        // Privileged users can still create directories here.
+        assert!(tree.join(".ibcmd/index.tsv").is_file());
+        return;
+    }
+    assert!(!tree.exists());
+    let message = report["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains(&tree.display().to_string()), "{message}");
+}
+
+#[test]
 fn an_update_into_a_new_directory_exports_in_full() {
     let base = common::fixture("choice_list_dates").join("input.cf");
     let tree = common::temp_dir("update-new-tree");

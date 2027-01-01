@@ -1654,6 +1654,54 @@ fn overwrite_keeps_the_directory_link_and_replaces_its_contents() {
     assert!(!tree.join("stale").exists());
 }
 
+fn assert_root_recovery(output: &Output, code: &str, cause: &str) {
+    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let error = &report["errors"][0];
+    assert_eq!(error["code"], code, "{report}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains(cause), "{message}");
+    assert!(message.contains("previous export was kept"), "{message}");
+    assert!(message.contains("partial result"), "{message}");
+    assert!(message.contains("empty directory"), "{message}");
+}
+
+#[test]
+fn missing_extension_root_preserves_the_tree_and_explains_recovery() {
+    let temp = common::Scratch::new("missing-extension-root");
+    let source = fs::read(common::fixture("test_extension/input.cfe")).unwrap();
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        std::io::Cursor::new(&source),
+        ResourceLimits::for_input_bytes(source.len() as u64),
+        ibcmd_core::artifact::StorageProfileId::parse("storage:cf-cli").unwrap(),
+    )
+    .unwrap();
+    let manifest = archive
+        .entries()
+        .iter()
+        .find(|entry| entry.name() == "configinfo")
+        .unwrap();
+    let entries = vec![Format15Element::named(
+        "configinfo",
+        Some(manifest.payload().to_vec()),
+    )];
+    let input = temp.join("missing.cfe");
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let tree = temp.join("tree");
+    let empty = common::export(&input, &tree);
+    assert_eq!(empty.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&empty.stderr).contains("previous export was kept"));
+    fs::write(tree.join("Configuration.xml"), b"previous").unwrap();
+    let before = common::files(&tree);
+    let output = common::export(&input, &tree);
+    assert_eq!(output.status.code(), Some(2));
+    assert_root_recovery(&output, "export_failed", "configuration root");
+    assert_eq!(common::files(&tree), before);
+}
+
 #[test]
 fn missing_root_reports_the_decoder_error_even_after_other_opaque_entries() {
     use ibcmd_rs::metadata_model::brace::{Brace, parse_row, serialize_row};
@@ -1692,6 +1740,7 @@ fn missing_root_reports_the_decoder_error_even_after_other_opaque_entries() {
     let before = common::files(&existing);
     let output = run(&input, &existing, "2.20", &["--overwrite", "--index"]);
     assert_eq!(output.status.code(), Some(2));
+    assert_root_recovery(&output, "missing_root_descriptor", "field 40");
     assert_eq!(common::files(&existing), before);
     success(run(&base, &existing, "2.20", &["--overwrite", "--index"]));
     assert!(existing.join(".ibcmd/index.tsv").is_file());

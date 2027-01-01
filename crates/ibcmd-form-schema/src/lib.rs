@@ -4578,7 +4578,6 @@ impl FormPeriodFieldSchema {
                 | "FooterBackColor"
                 | "FooterFont"
                 | "FixingInTable"
-                | "MinWidth"
                 | "OnMainServerUnavalableBehavior"
                 | "FooterDataPath"
         ) || Self::supports_stored_xml_property(name)
@@ -4590,6 +4589,7 @@ impl FormPeriodFieldSchema {
             name,
             "DataPath"
                 | "Width"
+                | FormFieldSchema::MIN_WIDTH_XML_TAG
                 | "Height"
                 | "HorizontalStretch"
                 | "VerticalStretch"
@@ -4956,64 +4956,6 @@ impl FormFieldSchema {
     pub const PATCH_READ_ONLY_SLOT: usize = 14;
     pub const PATCH_SKIP_ON_INPUT_SLOT: usize = 15;
     pub const PATCH_EDIT_MODE_SLOT: usize = 26;
-
-    /// The sparse range writer also handles short records with no native
-    /// options tuple. Only explicit sizes with their own mapping can change.
-    pub fn is_compact_patch_field(fields: &[&str], tag: &str) -> bool {
-        fields.first() == Some(&"48")
-            && matches!(tag, "InputField" | "LabelField" | "TextDocumentField")
-            && fields.len() <= 43
-    }
-
-    /// A conditional input header can carry the abbreviated options used
-    /// by header-only patches. It provides no native omission defaults.
-    pub fn is_short_patch_input(fields: &[&str], options: &[&str]) -> bool {
-        fields.len() == 60
-            && fields[5].starts_with('{')
-            && fields[6] == "2"
-            && options.len() == 53
-            && options[0] == "38"
-    }
-
-    /// The compact document template has no nested size tuple. Its two
-    /// explicit dimensions occupy header members used for other properties
-    /// in a full field. Never apply them to a native revision 48 record.
-    pub fn compact_document_size(fields: &[&str], name: &str) -> Option<usize> {
-        if fields.len() != 43
-            || fields[0] != "48"
-            || fields[5] != "7"
-            || fields[Self::OPTIONS_BASE_SLOT] != "0"
-        {
-            return None;
-        }
-        match name {
-            "Width" => Some(22),
-            "Height" => Some(23),
-            _ => None,
-        }
-    }
-
-    /// Explicit sizes supported by the compact input writer. Its shortened
-    /// revision 38 options do not establish a MinWidth or omission defaults.
-    pub fn compact_input_size(fields: &[&str], options: &[&str], name: &str) -> Option<usize> {
-        use FormInputFieldExtendedOptionSlot as Slot;
-        if fields.len() != Self::OPTIONS_BASE_SLOT + 1
-            || fields[0] != "48"
-            || fields[5] != "2"
-            || !matches!(options.len(), 51 | 53 | 54)
-            || options[0] != "38"
-        {
-            return None;
-        }
-        let slot = match name {
-            "Width" => Slot::Width,
-            "Height" => Slot::Height,
-            "MaxWidth" => Slot::MaxWidth,
-            "MaxHeight" => Slot::MaxHeight,
-            _ => return None,
-        };
-        Some(slot.index())
-    }
 
     pub fn supports_patch_read_only(tag: &str) -> bool {
         matches!(tag, "InputField" | "TextDocumentField")
@@ -9261,28 +9203,21 @@ pub enum FormTableXmlProperty {
     AllowGettingCurrentRowURL,
 }
 
-pub fn normalize_form_table_command_bar_location_xml(value: &str) -> Option<&'static str> {
-    match value {
-        "Auto" => Some("Auto"),
-        _ => normalize_patch_table_command_bar_location_xml(value),
-    }
-}
+// Table head member 8 (table-head-20260921). The native omission probe
+// confirms Auto's code, None and Top. Bottom comes from the head model.
+const TABLE_COMMAND_BAR_LOCATIONS: [(&str, &str); 4] =
+    [("None", "0"), ("Auto", "1"), ("Top", "2"), ("Bottom", "3")];
 
-pub fn normalize_patch_table_command_bar_location_xml(value: &str) -> Option<&'static str> {
-    match value {
-        "None" => Some("None"),
-        "Top" => Some("Top"),
-        "Bottom" => Some("Bottom"),
-        _ => None,
-    }
+pub fn normalize_form_table_command_bar_location_xml(value: &str) -> Option<&'static str> {
+    TABLE_COMMAND_BAR_LOCATIONS
+        .into_iter()
+        .find_map(|(name, _)| (value == name).then_some(name))
 }
 
 pub fn encode_form_table_command_bar_location(value: &str) -> Option<&'static str> {
-    match value {
-        "None" => Some("0"),
-        "Top" => Some("1"),
-        _ => None,
-    }
+    TABLE_COMMAND_BAR_LOCATIONS
+        .into_iter()
+        .find_map(|(name, code)| (value == name).then_some(code))
 }
 
 pub const FORM_TABLE_XML_ORDER: &[FormTableXmlProperty] = &[
@@ -10052,7 +9987,7 @@ impl FormTableSchema {
     /// A damaged full record must never fall back to short-template keys.
     /// Validate the header and the counted bag separately before writing.
     pub fn has_full_record_size(wrapper: &str, field_count: usize) -> bool {
-        wrapper == "55" && field_count >= Self::BASE_FIELD_COUNT
+        wrapper == Self::REVISION && field_count >= Self::BASE_FIELD_COUNT
     }
 
     pub fn name_slots(wrapper: &str) -> &'static [usize] {
@@ -10160,9 +10095,9 @@ impl FormTableSchema {
     const REFRESH_REQUEST_REVERSE_OFFSET: usize = 16;
 
     pub fn from_raw_layout(wrapper: &str, item_tag: &str, fields: &[&str]) -> Option<Self> {
-        if wrapper != "55"
-            || item_tag != "Table"
-            || fields.first().map(|field| field.trim()) != Some("55")
+        if wrapper != Self::REVISION
+            || item_tag != Self::XML_TAG
+            || fields.first().map(|field| field.trim()) != Some(Self::REVISION)
             || fields.len() < Self::BASE_FIELD_COUNT
         {
             return None;
@@ -10220,8 +10155,113 @@ impl FormTableSchema {
         Some(Self)
     }
 
+    pub const REVISION: &str = "55";
+    pub const CHANGE_ROW_ORDER: &str = "ChangeRowOrder";
+    pub const SHOW_ROOT: &str = "ShowRoot";
+    pub const ALLOW_ROOT_CHOICE: &str = "AllowRootChoice";
+
+    pub fn is_revision_54(wrapper: &str, field_count: usize) -> bool {
+        Self::is_previous_revision(wrapper) && field_count >= Self::BASE_FIELD_COUNT - 1
+    }
+
+    pub fn is_short_record(wrapper: &str, field_count: usize) -> bool {
+        matches!(wrapper, Self::REVISION | "73") && field_count < Self::BASE_FIELD_COUNT
+    }
+
+    /// Slots in the normalized record accepted by `from_raw_layout`.
+    /// Counted pairs have separate keys and are never addressed as scalars.
+    pub fn overlay_slot(self, fields: &[&str], property: FormTableXmlProperty) -> Option<usize> {
+        use FormTableXmlProperty as P;
+        Some(match property {
+            P::Representation if matches!(fields.get(3)?.trim(), "0" | "1" | "2") => 3,
+            P::CommandBarLocation => {
+                let current = fields.get(8)?.trim();
+                TABLE_COMMAND_BAR_LOCATIONS
+                    .iter()
+                    .any(|&(_, code)| code == current)
+                    .then_some(8)?
+            }
+            P::Title => 9,
+            P::ToolTip => self.tooltip_slot(),
+            P::DataPath => self.data_path_slot(),
+            P::HeightInTableRows => 21,
+            P::DefaultItem => FormTableSlot::DefaultItem.index(),
+            P::ChangeRowOrder => FormTableSlot::ChangeRowOrder.index(),
+            P::UseAlternationRowColor => FormTableSlot::UseAlternationRowColor.index(),
+            P::RowSelectionMode => FormTableSlot::RowSelectionMode.index(),
+            P::EnableStartDrag => FormTableSlot::EnableStartDrag.index(),
+            P::EnableDrag => FormTableSlot::EnableDrag.index(),
+            P::HorizontalScrollBar => self.horizontal_scroll_bar_slot(),
+            P::InitialTreeView => self.initial_tree_view_slot(fields)?,
+            P::InitialListView => self.initial_list_view_slot(fields)?,
+            P::SkipOnInput => fields
+                .len()
+                .checked_sub(Self::SKIP_ON_INPUT_REVERSE_OFFSET)?,
+            P::MultipleChoice => self.multiple_choice_slot(fields)?,
+            P::CurrentRowUse => self.current_row_use_slot(fields)?,
+            P::SearchOnInput => self.search_on_input_slot(fields)?,
+            P::FileDragMode => self.file_drag_mode_slot(fields)?,
+            _ => return None,
+        })
+    }
+
+    pub fn representation_code(self, value: &str) -> Option<&'static str> {
+        match value {
+            "List" => Some("0"),
+            "Tree" => Some("2"),
+            _ => None,
+        }
+    }
+
+    pub fn row_selection_mode_code(self, value: &str) -> Option<&'static str> {
+        match value {
+            "Cell" => Some("0"),
+            "Row" => Some("1"),
+            _ => None,
+        }
+    }
+
+    /// XML 2.21 reads RowSelectionMode from the appended members. In
+    /// particular, the code for an omitted property is distinct from Cell.
+    pub fn v85_row_selection_matches(self, revision: &str, tail: &[&str], requested: &str) -> bool {
+        use ibcmd_format_schema::form_v85_rules::{FACT_RULES, FactSource};
+
+        FACT_RULES.iter().any(|rule| {
+            if rule.element == "RowSelectionMode"
+                && rule.tags.contains(&Self::XML_TAG)
+                && let FactSource::Item(owner, slot) = rule.source
+                && owner == revision
+                && let Some(code) = tail.get(slot)
+            {
+                return rule
+                    .values_for(Self::XML_TAG)
+                    .iter()
+                    .any(|entry| entry.brace == code.trim() && entry.xml == Some(requested));
+            }
+            false
+        })
+    }
+
+    // The short synthetic wrapper has its own vocabulary. These offsets
+    // must never be applied to a native table, including a truncated one.
+    pub const COMPACT_SKIP_ON_INPUT: usize = 12;
+    pub const COMPACT_ROW_SELECTION_MODE: usize = 24;
+    pub const COMPACT_ENABLE_START_DRAG: usize = 26;
+    pub const COMPACT_ENABLE_DRAG: usize = 29;
+    pub const COMPACT_FILE_DRAG_MODE: usize = 30;
+
+    /// Only the short synthetic wrapper uses this member for Representation.
+    pub fn compact_representation_slot(wrapper: &str, field_count: usize) -> Option<usize> {
+        (wrapper == "73" && field_count < Self::BASE_FIELD_COUNT).then_some(8)
+    }
+
     pub const fn counted_property_bag_pair_count_slot(self) -> usize {
         Self::COUNTED_PROPERTY_BAG_PAIR_COUNT_SLOT
+    }
+
+    pub fn bag_fits_before_tail(self, fields: &[&str], end: usize) -> bool {
+        let fixed = Self::BASE_FIELD_COUNT - Self::COUNTED_PROPERTY_BAG_PAIR_COUNT_SLOT - 1;
+        fields.len().saturating_sub(end) >= fixed
     }
 
     pub fn counted_property_bag_bounds(self, fields: &[&str]) -> Option<(usize, usize)> {
@@ -10232,8 +10272,7 @@ impl FormTableSchema {
     /// belong to columns, independently of the property count.
     pub fn patch_bag_bounds(self, fields: &[&str]) -> Option<(usize, usize)> {
         let (start, end) = self.counted_property_bag_bounds(fields)?;
-        let reserve = Self::BASE_FIELD_COUNT.checked_sub(start)?;
-        if fields.len().checked_sub(end)? < reserve {
+        if !self.bag_fits_before_tail(fields, end) {
             return None;
         }
         let mut previous = None;
@@ -10748,6 +10787,7 @@ impl FormTableSchema {
     pub fn file_drag_mode_raw_code(self, value: &str) -> Option<&'static str> {
         match value {
             "AsFile" => Some("0"),
+            "AsFileRef" => Some("1"),
             _ => None,
         }
     }

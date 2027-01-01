@@ -1,4 +1,5 @@
 """Reconstructed owner controls for the three saved coverage profiles."""
+from hashlib import sha256
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest import TestCase
@@ -15,9 +16,18 @@ class HistoryTests(TestCase):
         self.assertEqual(len(index.keys() - pm.PILOT), 141)
         item = index["Subsystem", "IncludeHelpInContents"]
         self.assertEqual((item["line"], item["conditions"]), ("57925|57952", "57907|57933"))
+        # Sorted top-level owner paths from combined/native at CONTROL_LINK.
+        # A replacement in the same class would preserve the read count.
+        owners = {
+            "8.3.27.2214": "5a93483302033d78123eb8d04756e1d80aba891ef5a6324b57f8c23b77848453",
+            "8.5.1.1150": "8fc50cba50eeca1e9e5800b00cbf2c9d4ad6434117b7222215306434b5de07e3",
+            "8.5.1.1529": "ea9b825fbadbccf447ea933c90fb5b80ba1c2f47814f56bf5d298dd293fa2809",
+        }
         for build, total in zip(pm.pilot.BUILDS, (4243, 4291, 4833), strict=True):
             fields = pm.controls(build, index)
             self.assertEqual(sum(map(len, fields.values())), total)
+            paths = {path for values in fields.values() for path in values}
+            self.assertEqual(sha256("\n".join(sorted(paths)).encode()).hexdigest(), owners[build])
             values = fields[pm.TASK]
             self.assertEqual(len(values), 17)
             cases = list(pm.edit_cases(index[pm.TASK], values))

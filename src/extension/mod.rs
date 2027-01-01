@@ -46,7 +46,13 @@ pub fn export_packed_cf_archive_to_source(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
-    export_packed_cf_archive_with_base(archive, output_dir, overwrite, source_version, None)
+    export_packed_cf_archive_with_reference_index(
+        archive,
+        output_dir,
+        overwrite,
+        source_version,
+        None,
+    )
 }
 
 /// A CFE may need the main configuration's names for design-time values.
@@ -56,16 +62,18 @@ pub(crate) fn export_packed_cf_archive_with_base(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
     base_source: Option<&Path>,
+    prepare_extension: impl FnOnce() -> Result<()>,
 ) -> Result<StorageImageSourceExportReport> {
     let base = base_source
         .map(|root| base_context::read(root, source_version))
         .transpose()?;
-    export_packed_cf_archive_with_reference_index(
+    export_with_reference_index(
         archive,
         output_dir,
         overwrite,
         source_version,
         base.as_ref(),
+        prepare_extension,
     )
 }
 
@@ -75,6 +83,19 @@ pub(crate) fn export_packed_cf_archive_with_reference_index(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
     base: Option<&mssql_dump::extension::ResolvedIndexes>,
+) -> Result<StorageImageSourceExportReport> {
+    export_with_reference_index(archive, output_dir, overwrite, source_version, base, || {
+        Ok(())
+    })
+}
+
+fn export_with_reference_index(
+    archive: PackedCfArchive,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    base: Option<&mssql_dump::extension::ResolvedIndexes>,
+    prepare_extension: impl FnOnce() -> Result<()>,
 ) -> Result<StorageImageSourceExportReport> {
     if !is_extension(&archive) {
         if base.is_some() {
@@ -88,7 +109,7 @@ pub(crate) fn export_packed_cf_archive_with_reference_index(
         );
     }
     let (_, source_profile, entries) = archive.into_parts();
-    mssql_dump::extension::export_extension_entries_with_base_to_source(
+    mssql_dump::extension::export_extension_entries_after_validation(
         source_profile.as_str(),
         entries
             .into_iter()
@@ -98,6 +119,7 @@ pub(crate) fn export_packed_cf_archive_with_reference_index(
         overwrite,
         source_version,
         base.map(base_context::provider),
+        prepare_extension,
     )
 }
 

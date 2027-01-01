@@ -24524,6 +24524,8 @@ fn names_the_http_patch_method() {
 
 // Tests of the onecdec fork, kept apart from the upstream file.
 mod configuration_rights_436;
+#[cfg(any(unix, windows))]
+mod export_lock;
 mod flowchart_references;
 mod header_routing;
 mod onecdec;

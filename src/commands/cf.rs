@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anyhow::Context;
 use ibcmd_cf::{
     archive::{decode_archive_uniform, decode_packed_archive},
     bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new},
@@ -30,7 +31,7 @@ use ibcmd_core::{
     },
     version::XmlDialect,
 };
-use ibcmd_dump::overwrite::Overwrite;
+use ibcmd_dump::{mssql_dump::ExportLocks, overwrite::Overwrite};
 use ibcmd_v8::{
     format::Revision,
     reader::{ContainerIndex, EntryIndex, StreamingReader},
@@ -134,6 +135,8 @@ pub struct CfReport {
 
 #[derive(Debug, Serialize)]
 pub struct CfExportReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub schema_version: u32,
     pub command: &'static str,
     pub ok: bool,
@@ -1489,6 +1492,29 @@ impl Drop for ExportScratch {
 }
 
 fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
+    let locks = ExportLocks::deferred();
+    let mut result = export_with_locks(args, &locks);
+    let warnings = locks.warnings();
+    // Failure stderr must remain one parseable JSON document.
+    let report = match &mut result {
+        Ok(report) => {
+            for warning in &warnings {
+                eprintln!("[WARN] {warning}");
+            }
+            report
+        }
+        Err(error) => error.report.as_mut(),
+    };
+    if let CfCommandReport::Export(report) = report {
+        report.warnings = warnings;
+    }
+    result
+}
+
+fn export_with_locks(
+    args: CfExportArgs,
+    locks: &ExportLocks,
+) -> Result<CfCommandReport, CfCommandError> {
     let profile = profile_report_values(&args.profile, args.compression);
     let source_profile = StorageProfileId::parse(&args.profile).map_err(|source| {
         export_failure(
@@ -1498,6 +1524,22 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("invalid storage profile `{}`: {source}", args.profile),
         )
     })?;
+    let destination = if args.overwrite || args.update {
+        locks.existing(&args.output_dir).map_err(|error| {
+            let code = if args.update
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotADirectory)
+            {
+                "update_refused"
+            } else {
+                "export_failed"
+            };
+            export_failure(&args, profile.clone(), code, format!("{error:#}"))
+        })?
+    } else {
+        None
+    };
     let limits = input_limits(&args.input)
         .map_err(|message| export_failure(&args, profile.clone(), "open_failed", message))?;
     let source = File::open(&args.input).map_err(|source| {
@@ -1508,7 +1550,8 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             format!("failed to open `{}`: {source}", args.input.display()),
         )
     })?;
-    if args.update && crate::load::index::update_interrupted(&args.output_dir) {
+    let existing_update = args.update && destination.is_some();
+    if existing_update && crate::load::index::update_interrupted(&args.output_dir) {
         return Err(export_failure(
             &args,
             profile.clone(),
@@ -1516,7 +1559,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             crate::update::interrupted(&args.output_dir),
         ));
     }
-    let skipped = if args.update {
+    let skipped = if existing_update {
         Overwrite::clean_abandoned(&args.output_dir).map_err(|error| {
             export_failure(
                 &args,
@@ -1528,12 +1571,13 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     } else {
         BTreeSet::new()
     };
-    if args.update
+    if existing_update
         && !args.fail_on_opaque
         && let Some(summary) =
             crate::update::already_current(&args.output_dir, &args.input, args.source_version)
     {
         return Ok(CfCommandReport::Export(CfExportReport {
+            warnings: Vec::new(),
             schema_version: REPORT_SCHEMA_VERSION,
             command: "export",
             ok: true,
@@ -1559,8 +1603,10 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     // Validate the new tree before an update replaces indexed files.
     let mut aside = None;
     if args.update {
-        let fresh = crate::update::preflight(&args.output_dir)
-            .map_err(|reason| export_failure(&args, profile.clone(), "update_refused", reason))?;
+        let fresh = !existing_update
+            || crate::update::preflight(&args.output_dir).map_err(|reason| {
+                export_failure(&args, profile.clone(), "update_refused", reason)
+            })?;
         let entries = crate::external::export::entries_of(&archive);
         let planned = if args.fail_on_opaque {
             Err("--fail-on-opaque checks every entry of the current image".to_owned())
@@ -1598,6 +1644,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 match result {
                     Ok((partial, summary)) => {
                         return Ok(CfCommandReport::Export(CfExportReport {
+                            warnings: Vec::new(),
                             schema_version: REPORT_SCHEMA_VERSION,
                             command: "export",
                             ok: true,
@@ -1679,11 +1726,38 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         crate::extension::base_context::require_separate_destination(base_source, &args.output_dir)
             .map_err(export_error)?;
     }
+    let create_output = || {
+        fs::create_dir_all(&args.output_dir)
+            .with_context(|| format!("failed to create {}", args.output_dir.display()))
+    };
+    // A first update holds the lock through the index write. For a CFE,
+    // defer creation until the adapter has checked the complete manifest.
+    let first_update = args.update && !existing_update;
+    let defer_extension = first_update
+        && crate::extension::is_extension(&archive)
+        && crate::external::export::detect_in_archive(&archive)
+            .map_err(export_error)?
+            .is_none();
+    let mut _new_update_lock = None;
+    let mut lock_new_output = || -> anyhow::Result<()> {
+        create_output()?;
+        _new_update_lock = Some(locks.acquire(&args.output_dir)?);
+        Ok(())
+    };
+    if first_update && !defer_extension {
+        lock_new_output().map_err(export_error)?;
+    }
     let mut overwrite = if aside.is_some() {
         None
     } else if !args.update && args.overwrite {
-        fs::create_dir_all(&args.output_dir).map_err(|e| export_error(e.into()))?;
-        Some(Overwrite::prepare(&args.output_dir).map_err(export_error)?)
+        create_output().map_err(export_error)?;
+        let stage = match destination {
+            Some(lock) => Overwrite::prepare_with_lock(&args.output_dir, lock),
+            None => locks
+                .acquire(&args.output_dir)
+                .and_then(|lock| Overwrite::prepare_with_lock(&args.output_dir, lock)),
+        };
+        Some(stage.map_err(export_error)?)
     } else {
         let skipped = if args.update {
             skipped
@@ -1712,10 +1786,15 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
                 )
             })?;
     let is_external = external.is_some();
-    let recovery = if aside.is_some() {
-        format!(". {}", crate::update::KEPT_EXPORT)
-    } else {
-        String::new()
+    let recovery = |stage: Option<&Overwrite>| {
+        if aside.is_some()
+            || (args.overwrite
+                && stage.is_some_and(|stage| matches!(stage.destination_is_empty(), Ok(false))))
+        {
+            format!(". {}", crate::update::KEPT_EXPORT)
+        } else {
+            String::new()
+        }
     };
     let export = match external {
         Some(report) => report,
@@ -1725,13 +1804,22 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
             false,
             args.source_version,
             args.base_source.as_deref(),
+            || {
+                if defer_extension {
+                    lock_new_output()?;
+                }
+                Ok(())
+            },
         )
         .map_err(|source| {
             export_failure(
                 &args,
                 profile.clone(),
                 "export_failed",
-                format!("failed to export CF storage image: {source:#}{recovery}"),
+                format!(
+                    "failed to export CF storage image: {source:#}{}",
+                    recovery(overwrite.as_ref())
+                ),
             )
         })?,
     };
@@ -1752,22 +1840,23 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         export.missing_configuration_reason().map(str::to_owned)
     };
     if partial || (args.fail_on_opaque && export.storage.opaque > 0) || missing_root.is_some() {
-        // Only a non-strict diagnostic render with a root may populate an
-        // empty destination. The restricted stage rechecks it at publication.
-        if !keep_existing
-            && !args.fail_on_opaque
-            && missing_root.is_none()
-            && let Some(stage) = overwrite
-        {
-            stage.publish().map_err(export_error)?;
-        }
         export.output_dir = args.output_dir.clone();
         let mut errors = Vec::new();
         if let Some(message) = missing_root {
+            let recovery = recovery(overwrite.as_ref());
             errors.push(diagnostic(
                 "missing_root_descriptor",
                 format!("{message}{recovery}. See export.storage.entries for names and reasons"),
             ));
+        }
+        // Only a non-strict diagnostic render with a root may populate an
+        // empty destination. The restricted stage rechecks it at publication.
+        if !keep_existing
+            && !args.fail_on_opaque
+            && errors.is_empty()
+            && let Some(stage) = overwrite
+        {
+            stage.publish().map_err(export_error)?;
         }
         if (args.fail_on_opaque && export.storage.opaque > 0) || unaccounted {
             let mut message = format!("{} opaque CF storage entries", export.storage.opaque);
@@ -1821,6 +1910,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         }
         return Err(CfCommandError {
             report: Box::new(CfCommandReport::Export(CfExportReport {
+                warnings: Vec::new(),
                 schema_version: REPORT_SCHEMA_VERSION,
                 command: "export",
                 ok: false,
@@ -1873,6 +1963,7 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
         ));
     }
     let report = CfExportReport {
+        warnings: Vec::new(),
         schema_version: REPORT_SCHEMA_VERSION,
         command: "export",
         ok: true,
@@ -1901,6 +1992,7 @@ fn export_failure(
 ) -> CfCommandError {
     CfCommandError {
         report: Box::new(CfCommandReport::Export(CfExportReport {
+            warnings: Vec::new(),
             schema_version: REPORT_SCHEMA_VERSION,
             command: "export",
             ok: false,

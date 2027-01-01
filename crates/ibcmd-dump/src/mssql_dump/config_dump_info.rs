@@ -854,7 +854,8 @@ pub(super) fn check_reference_inventory(
         && let Some(id) = &omitted
     {
         bail!(
-            "incremental export requires a verified Config inventory: missing nil-stamped row {id}"
+            "incremental export requires a verified Config inventory: missing nil-stamped row {id}. \
+             Run a full export into an empty directory without --sync or --base"
         );
     }
     Ok(exact && omitted.is_none())
