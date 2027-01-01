@@ -94,6 +94,15 @@ pub fn apply_with_target(
     if let Some(expected) = expected_stage {
         expected.require_first(&raw.configuration)?;
     }
+    // A stage left by an older writer can select object storage on apply.
+    // Check it before planning, even when it cannot form a complete plan.
+    if session.has_object_tables()? {
+        for row in &raw.configuration.staged {
+            if row.name.eq_ignore_ascii_case("version") {
+                ibcmd_filedb::ConfigStorage::require_classic_version(&row.bytes)?;
+            }
+        }
+    }
     let (source, pending_files) = repair::resume(&mut session, raw)?;
     let state = source.configuration.validate_for_publication()?;
     if state.staged.is_none() {
@@ -106,7 +115,7 @@ pub fn apply_with_target(
     // platform: 8.5.1 can apply configurations at 8.3.27 compatibility.
     // The empty-stage return above is independent of the publication profile.
     let profile = profile.context(
-        "nonempty File stage requires an explicit target platform (--platform=8.3.27 or --platform=8.5.1, or an explicit target setting); XML source version and configuration compatibility do not identify it",
+        "nonempty File stage requires an explicit target platform (--platform=8.3.27, 8.3.27.1989, 8.3.27.2214, 8.3.27.2342, 8.5.1, 8.5.1.1150, 8.5.1.1529, 8.5.4, 8.5.4.2072 or an explicit target setting). XML source version and configuration compatibility do not identify it",
     )?;
     let options = BootstrapOptions {
         profile,
@@ -325,6 +334,7 @@ pub fn apply_plan(
         "File publication output has a different active generation"
     );
     let config = physical(&output.active)?;
+    session.require_config_write(&config)?;
     let stage = physical(&output.staged)?;
     let params = physical(&output.params)?;
     let files = physical(&output.files)?;

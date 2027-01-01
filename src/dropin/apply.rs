@@ -268,7 +268,7 @@ fn connect(request: &ApplyRequest) -> Result<(SqlExec, ConfigApplyOptions)> {
         db_user: common.db_user.as_deref(),
         db_pwd: common.db_pwd.as_deref(),
         db_pwd_env: &db_pwd_env,
-        need: PlatformNeed::Publish,
+        need: PlatformNeed::Apply,
     })?;
     ensure_mssql(&config.dbms)?;
     let profile = native_profile(common, &config.db_server, &config.db_name)?;
@@ -340,6 +340,7 @@ fn native_profile(
 /// The native storage profile of a platform: its own for an exact build; for
 /// a release the build this apply was measured on.
 pub fn profile_of(spec: PlatformSpec) -> Result<MssqlNativePlatformProfile> {
+    crate::platform::require_apply_profile(spec)?;
     if let Some(profile) = spec.native_profile() {
         return Ok(profile);
     }
@@ -1080,6 +1081,10 @@ mod tests {
                 .require_config_apply_dynamic_supported()
                 .is_err()
         );
+        for build in ["8.5.1.1621", "8.5.4.2145"] {
+            let error = profile_of(crate::platform::parse(build).unwrap()).unwrap_err();
+            assert!(error.to_string().contains(build), "{error}");
+        }
         assert!(crate::platform::parse("8.5.1.1151").is_err());
     }
 

@@ -433,11 +433,13 @@ export async function activate(context: vscode.ExtensionContext) {
               )
                 status.text = `$(database) ${label(f, base)} · ${base.platform} · pending unknown`;
             }
-          }
-          if (result)
+            const advice =
+              result.report?.warning ??
+              "Используйте ibcmd-rs: Apply CONFIGSAVE.";
             void vscode.window.showInformationMessage(
-              "Выбранные изменения загружены в CONFIGSAVE. Используйте ibcmd-rs: Apply CONFIGSAVE.",
+              `Выбранные изменения загружены в CONFIGSAVE. ${advice}`,
             );
+          }
         } catch (error) {
           void vscode.window.showErrorMessage(importErrorMessage(error));
         } finally {

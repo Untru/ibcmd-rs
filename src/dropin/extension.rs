@@ -59,6 +59,10 @@ fn target(
             crate::settings::PlatformHint::Import { source_root }
         }),
     )?;
+    if source.is_none() {
+        config.check_apply_build(common.platform)?;
+        crate::platform::require_apply_profile(resolved.value)?;
+    }
     let profile = extension_write_profile(resolved.value)?;
     Ok((config, profile))
 }
