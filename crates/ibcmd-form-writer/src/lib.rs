@@ -8586,13 +8586,29 @@ fn form_appearance_fields(form: &str) -> Result<AppearanceFields> {
                 };
                 // Skip the whole literal, including nested v8:value elements.
                 let ty = appearance_field_type(&reader, &element);
-                let span = reader.read_to_end(element.name())?;
+                // Plain events keep the namespace scopes balanced. `read_to_end`
+                // of quick-xml 0.38 leaves the scope of the skipped element open.
+                let start = reader.buffer_position();
+                let mut depth = 0usize;
+                let end = loop {
+                    let at = reader.buffer_position();
+                    match reader.read_event()? {
+                        Event::Start(_) => depth += 1,
+                        Event::End(_) if depth == 0 => break at,
+                        Event::End(_) => depth -= 1,
+                        Event::Eof => {
+                            fields.incomplete = true;
+                            return Ok(fields);
+                        }
+                        _ => {}
+                    }
+                };
                 if ty != Some(true) {
                     fields.incomplete |= ty.is_none();
                     continue;
                 }
                 let raw = form
-                    .get(usize::try_from(span.start)?..usize::try_from(span.end)?)
+                    .get(usize::try_from(start)?..usize::try_from(end)?)
                     .unwrap_or_default();
                 if raw.is_empty() || raw.contains('<') {
                     fields.incomplete = true;
@@ -29806,6 +29822,17 @@ mod tests {
             bind(&literal)?.as_deref(),
             Some(r#"2,"Rows.Cost","Rows.Cost",{2,{8},{3}},{1,{8}},"Rows.Missing","",{0},{0}"#)
         );
+        // A prefix rebound inside one item must not reach the next item.
+        let end = "</dcscor:item>";
+        let first = section.find("<dcscor:item").unwrap()..section.find(end).unwrap() + end.len();
+        let rebound = section.replace(
+            &section[first],
+            r#"<c:item xmlns:c="http://v8.1c.ru/8.1/data-composition-system/core"
+                xmlns:dcscor="urn:other" xsi:type="dcsset:SettingsParameterValue">
+                <c:value xsi:type="c:Field">Rows</c:value>
+            </c:item>"#,
+        );
+        assert_eq!(bind(&rebound)?.as_deref(), Some(expected));
         Ok(())
     }
 
